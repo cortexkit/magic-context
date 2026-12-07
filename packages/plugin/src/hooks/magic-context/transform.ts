@@ -80,10 +80,16 @@ import { getHarness } from "../../shared/harness";
 import { piModelRefToCanonical } from "../../shared/harness-provider-map";
 import { sessionLog } from "../../shared/logger";
 import type { ModelInput } from "../../shared/model-resolution";
-import { getSdkContextLimit, logCatalogModelLimitIssues } from "../../shared/models-dev-cache";
+import {
+    getSdkContextLimit,
+    logCatalogModelLimitIssues,
+    resolveInputCap,
+    resolveInputCapAdmission,
+} from "../../shared/models-dev-cache";
 import type { PromptSurfaceConfig } from "../../shared/prompt-surface";
 import type { PromptSurfaceRuntime } from "../../shared/prompt-surface-runtime";
 import { isTransientSqliteError, withoutSqliteTransformPass } from "../../shared/sqlite";
+import { capGeometryForInputCap } from "../../shared/window-geometry";
 import { canConsumeDeferredOnThisPass } from "./cache-busting-signals";
 import type { CavemanWordRules } from "./caveman";
 import { replayCavemanCompression } from "./caveman-cleanup";
@@ -590,6 +596,7 @@ export interface TransformDeps {
             usage: ContextUsage;
             updatedAt: number;
             lastResponseTime?: number;
+            cacheReadTokens?: number;
             hasUsageTokens?: boolean;
         }
     >;
@@ -2015,12 +2022,35 @@ export function createTransform(deps: TransformDeps) {
                   sessionID: sessionId,
               })
             : undefined;
-        const windowGeometry = modelForBudget
+        let windowGeometry = modelForBudget
             ? resolveContextWindowGeometry(modelForBudget.providerID, modelForBudget.modelID, {
                   db,
                   sessionID: sessionId,
               })
             : undefined;
+        const inputCap = modelForBudget
+            ? resolveInputCap(modelForBudget.providerID, modelForBudget.modelID)
+            : undefined;
+        // Apply the user's per-request cap here rather than inside
+        // resolveContextWindowGeometry: the geometry is the model's window,
+        // while the cap depends on this session's cache state and can change
+        // from pass to pass.
+        if (inputCap !== undefined && windowGeometry) {
+            const admission = resolveInputCapAdmission(deps.contextUsageMap.get(sessionId));
+            const uncappedGeometry = windowGeometry;
+            windowGeometry = capGeometryForInputCap(
+                windowGeometry,
+                inputCap,
+                admission.cachedInputTokens,
+                admission.cacheIsCold,
+            );
+            if (windowGeometry && windowGeometry.usableSoft < uncappedGeometry.usableSoft) {
+                sessionLog(
+                    sessionId,
+                    `input_cap binds: cap=${inputCap} cachedInputTokens=${admission.cachedInputTokens} cacheIsCold=${admission.cacheIsCold} usableSoft=${uncappedGeometry.usableSoft}->${windowGeometry.usableSoft}`,
+                );
+            }
+        }
         const hostEstimate = deps.hostInputEstimate?.(sessionId);
         // Text an OpenCode 2 host adds after this transform (its checkpoint
         // message wraps the history head); a recovery pass counts it too.
@@ -3620,6 +3650,23 @@ export function createTransform(deps: TransformDeps) {
                 ...renderOptions,
                 hardSignals: m0HardSignals,
             }).value;
+        if (
+            inputCap !== undefined &&
+            windowGeometry &&
+            (isCacheBusting || protectionFoldWillBust)
+        ) {
+            // A fold or prefix rewrite moves the cache boundary, so the last
+            // response's cache-read count no longer describes this request.
+            // The whole prompt is new input again and must fit the cap alone.
+            const beforeFoldCap = windowGeometry;
+            windowGeometry = capGeometryForInputCap(windowGeometry, inputCap, 0, true);
+            if (windowGeometry && windowGeometry.usableSoft < beforeFoldCap.usableSoft) {
+                sessionLog(
+                    sessionId,
+                    `input_cap binds after a fold/rewrite: cap=${inputCap} cold=true usableSoft=${beforeFoldCap.usableSoft}->${windowGeometry.usableSoft}`,
+                );
+            }
+        }
         const pricedBeyondExecute = (canConsumeDeferred: boolean) =>
             isCacheBusting ||
             contextUsage.percentage >= forceMaterializationPercentage ||

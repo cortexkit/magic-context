@@ -6,6 +6,7 @@ import type {
     AGENTIC_DREAM_TASKS,
     DreamTaskName,
 } from "../../features/magic-context/dreamer/task-registry";
+import type { ProviderErrorPatterns } from "../../features/magic-context/overflow-detection";
 import { toolTemplateError } from "../../shared/historian-tool-template";
 import { isValidPromptSurfaceModelKey } from "../../shared/prompt-surface";
 import { DEFAULT_PROTECTED_TOOLS, mergeProtectedTools } from "../../shared/protected-tools-policy";
@@ -1046,6 +1047,12 @@ export interface MagicContextConfig {
     prompt_surface: PromptSurfaceConfig;
     /** User-only output-token reservation override. Zero disables reservation. */
     output_reserve?: number | { default: number; [modelKey: string]: number };
+    /** User-only cap on NEW (uncached) prompt tokens per request. Warm sessions may exceed this total; the cap applies to the delta. */
+    input_cap?: number | { default?: number; [modelKey: string]: number | undefined };
+    /** User-only cache lifetime used to decide whether the whole prompt counts as new. Default: 4h. */
+    input_cap_cache_ttl_ms?: number;
+    /** User-only regex fallbacks for provider overflow wordings that are not built in. */
+    provider_error_patterns?: ProviderErrorPatterns;
     /** Deprecated user-only window metadata path; parsed only so loaders can warn and ignore it. */
     models?: { window_overlay_path?: unknown };
     /** TUI toast lifetime in milliseconds for Magic Context notifications. Default: 5000. */
@@ -1351,6 +1358,64 @@ export const MagicContextConfigSchema = z
             .optional()
             .describe(
                 "Absolute token thresholds per model. When matched, overrides execute_threshold_percentage for that model. Accepts `default` for all models or per-model keys. Values above 90% × context_limit are clamped with a warning log. Min 5_000, max 2_000_000.",
+            ),
+        provider_error_patterns: z
+            .object({
+                overflow: z
+                    .array(z.string().min(1).max(500))
+                    .max(50)
+                    .optional()
+                    .describe("Regex sources; any match marks the error as a context overflow."),
+                cold_request: z
+                    .array(z.string().min(1).max(500))
+                    .max(50)
+                    .optional()
+                    .describe(
+                        "Regex sources; any match marks the error as a cold-request / new-context cap.",
+                    ),
+                limit: z
+                    .union([
+                        z.string().min(1).max(500),
+                        z.array(z.string().min(1).max(500)).max(50),
+                    ])
+                    .optional()
+                    .describe(
+                        "Regex source or array with one capture group for the token limit; the first matching pattern wins.",
+                    ),
+                input: z
+                    .union([
+                        z.string().min(1).max(500),
+                        z.array(z.string().min(1).max(500)).max(50),
+                    ])
+                    .optional()
+                    .describe(
+                        "Regex source or array with one capture group for the rejected input tokens; the first matching pattern wins.",
+                    ),
+            })
+            .strict()
+            .optional()
+            .describe(
+                "User-only regex fallbacks for provider context-overflow errors whose wording is not built in. `overflow` and `cold_request` are arrays; a match marks the error as an overflow, and cold_request also marks the per-request cap. `limit` and `input` accept a single regex or an array of regexes, and each needs one capture group for the token count; the first matching pattern wins. Invalid regexes are ignored with a log.",
+            ),
+        input_cap: z
+            .union([
+                z.number().int().min(1_024).max(2_000_000),
+                z
+                    .object({ default: z.number().int().min(1_024).max(2_000_000).optional() })
+                    .catchall(z.number().int().min(1_024).max(2_000_000)),
+            ])
+            .optional()
+            .describe(
+                "User-only cap on NEW (uncached) prompt tokens per request. The delta is totalPrompt minus the last cache-read count; a cold cache counts the whole prompt. Warm sessions may exceed this total. Number or per-model object ({ default: 350000, 'provider/model': 350000 }).",
+            ),
+        input_cap_cache_ttl_ms: z
+            .number()
+            .int()
+            .min(60_000)
+            .max(7 * 24 * 60 * 60_000)
+            .optional()
+            .describe(
+                "User-only cache lifetime used by input_cap to decide whether the whole prompt counts as new. Default: 4 hours (14400000).",
             ),
         protected_tokens: z
             .number()

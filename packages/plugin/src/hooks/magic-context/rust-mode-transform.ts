@@ -50,7 +50,13 @@ import { writeRustTransformDecision } from "../../features/magic-context/transfo
 import type { ContextUsage } from "../../features/magic-context/types";
 import { canonicalModelIdentity } from "../../shared/harness-provider-map";
 import { log, sessionLog } from "../../shared/logger";
-import { getSdkOutputLimit, getSdkWindowGeometry } from "../../shared/models-dev-cache";
+import {
+    getSdkOutputLimit,
+    getSdkWindowGeometry,
+    type InputCapUsageEntry,
+    resolveInputCap,
+    resolveInputCapAdmission,
+} from "../../shared/models-dev-cache";
 import { promptSurfaceConfigIdentity, resolvePromptSurface } from "../../shared/prompt-surface";
 import { createPromptSurfaceGuidanceEpochCache } from "../../shared/prompt-surface-runtime";
 import {
@@ -61,7 +67,7 @@ import {
     withSqliteTransformPass,
 } from "../../shared/sqlite";
 import { renderUserFacingFailure } from "../../shared/user-facing-codes";
-import type { WindowGeometryResult } from "../../shared/window-geometry";
+import { capGeometryForInputCap, type WindowGeometryResult } from "../../shared/window-geometry";
 import { markerUpdateDefinitelyDidNotCut } from "./compaction-marker-manager";
 import {
     cachedToolPermissionDenied,
@@ -1261,6 +1267,23 @@ function readUpgradeState(db: TransformDeps["db"], sessionId: string): string {
         .prepare("SELECT COUNT(*) AS count FROM compartments WHERE session_id = ? AND legacy = 1")
         .get(sessionId) as { count?: number } | undefined;
     return (row?.count ?? 0) > 0 ? "legacy" : "ready";
+}
+
+function applyConfiguredInputCap(
+    geometry: WindowGeometryResult | undefined,
+    providerID: string,
+    modelID: string,
+    lastUsageEntry: InputCapUsageEntry | undefined,
+): WindowGeometryResult | undefined {
+    const inputCap = resolveInputCap(providerID, modelID);
+    if (inputCap === undefined || !geometry) return geometry;
+    const admission = resolveInputCapAdmission(lastUsageEntry);
+    return capGeometryForInputCap(
+        geometry,
+        inputCap,
+        admission.cachedInputTokens,
+        admission.cacheIsCold,
+    );
 }
 
 function passUsage(usage: ContextUsage, limit: number): Record<string, number> {
@@ -2538,7 +2561,16 @@ export function createRustModeTransform(
                     usage: loadContextUsage(deps.contextUsageMap, deps.db, sessionId),
                     geometry: transformGeometryForWire(
                         model
-                            ? resolveContextWindowGeometry(model.providerID, model.modelID, limits)
+                            ? applyConfiguredInputCap(
+                                  resolveContextWindowGeometry(
+                                      model.providerID,
+                                      model.modelID,
+                                      limits,
+                                  ),
+                                  model.providerID,
+                                  model.modelID,
+                                  deps.contextUsageMap.get(sessionId),
+                              )
                             : undefined,
                     ),
                     trustedContextLimit: model
@@ -2873,6 +2905,12 @@ export function createRustModeTransform(
                     model.providerID,
                     model.modelID,
                     { db: deps.db, sessionID: sessionId },
+                );
+                resolvedWindowGeometry = applyConfiguredInputCap(
+                    resolvedWindowGeometry,
+                    model.providerID,
+                    model.modelID,
+                    deps.contextUsageMap.get(sessionId),
                 );
             } catch (error) {
                 preflightError ??= error;
@@ -5715,6 +5753,7 @@ export const __rustModeTransformTest = {
     materializedCompactionBoundary,
     shouldDisarmRustEmergencyRecovery,
     createRustModeTransform,
+    applyConfiguredInputCap,
     directiveTextOf,
 };
 

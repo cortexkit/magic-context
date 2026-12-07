@@ -1,5 +1,6 @@
 import type { ContextLimitProvenance } from "../../shared/context-limit-provenance";
 import { hiddenTerminalFailure } from "../../shared/hidden-provider-failure";
+import { sessionLog } from "../../shared/logger";
 
 /**
  * Provider-agnostic context-overflow error detection.
@@ -27,7 +28,7 @@ import { hiddenTerminalFailure } from "../../shared/hidden-provider-failure";
 const TOKEN_COUNT = String.raw`(?<![\d+_-])(?:\d+(?:[,_ .\u202f]+\d+)*(?=\s*tokens?\b)|\d+(?:[,_ \u202f]+\d+)*)(?!\w|[,_\s.]+\d)`;
 const ESTIMATED_REQUEST = String.raw`\bthis request has an estimated\b`;
 const COLD_REQUEST_CODE = "cold_request_too_large";
-const COLD_START = String.raw`\btoo large to start a new session\b`;
+const COLD_START = String.raw`\btoo large to (?:start a new session|resume)\b`;
 const COLD_BATCH = String.raw`\badds about ${TOKEN_COUNT} new tokens to the session at once\b`;
 
 function overflowPattern(strings: TemplateStringsArray, ...fragments: string[]): RegExp {
@@ -36,6 +37,58 @@ function overflowPattern(strings: TemplateStringsArray, ...fragments: string[]):
 
 const COLD_REQUEST_LIMIT = overflowPattern`(?:${COLD_START}|${COLD_BATCH})\s*\(limit\s+(${TOKEN_COUNT})(?:\s+per request)?\s*\)`;
 const GENERIC_LIMIT_EXCEEDED = /exceeds the limit of \d+/i;
+
+/** User-supplied regex sources for provider wordings that are not built in. */
+export interface ProviderErrorPatterns {
+    /** Regex sources that mark any provider error as a context overflow. */
+    overflow?: string[];
+    /** Regex sources that mark a cold-request / new-context cap. */
+    cold_request?: string[];
+    /** Regex sources with one capture group for the token limit. First match wins. */
+    limit?: string | string[];
+    /** Regex sources with one capture group for the rejected input tokens. First match wins. */
+    input?: string | string[];
+}
+
+let userOverflowPatterns: RegExp[] = [];
+let userColdRequestPatterns: RegExp[] = [];
+let userLimitPatterns: RegExp[] = [];
+let userInputPatterns: RegExp[] = [];
+
+function compileUserPattern(source: string, field: string): RegExp | undefined {
+    try {
+        return new RegExp(source, "i");
+    } catch (error) {
+        sessionLog(
+            "global",
+            `overflow-detection: ignoring invalid ${field} regex ${JSON.stringify(source)}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return undefined;
+    }
+}
+
+function compileUserPatterns(sources: string[] | undefined, field: string): RegExp[] {
+    if (!Array.isArray(sources)) return [];
+    return sources
+        .map((source) => compileUserPattern(source, field))
+        .filter((pattern): pattern is RegExp => pattern !== undefined);
+}
+
+function compileUserPatternList(value: string | string[] | undefined, field: string): RegExp[] {
+    if (typeof value === "string") {
+        const pattern = compileUserPattern(value, field);
+        return pattern ? [pattern] : [];
+    }
+    return compileUserPatterns(value, field);
+}
+
+/** Install user-configured text fallbacks; called once when the config loads. */
+export function setProviderErrorPatterns(config?: ProviderErrorPatterns): void {
+    userOverflowPatterns = compileUserPatterns(config?.overflow, "overflow");
+    userColdRequestPatterns = compileUserPatterns(config?.cold_request, "cold_request");
+    userLimitPatterns = compileUserPatternList(config?.limit, "limit");
+    userInputPatterns = compileUserPatternList(config?.input, "input");
+}
 
 /**
  * Regexes that match provider-reported context-overflow errors. Keep in sync
@@ -449,20 +502,25 @@ function detectOverflowText(
     // A 413 alone also covers non-context limits, such as image upload sizes.
     const hasStatus413 = status413 && has413OverflowWord(message);
 
-    const matched = OVERFLOW_PATTERNS.find((pattern) => pattern.test(message));
+    const matchedUserCold = userColdRequestPatterns.find((pattern) => pattern.test(message));
+    const matched =
+        matchedUserCold ??
+        [...OVERFLOW_PATTERNS, ...userOverflowPatterns].find((pattern) => pattern.test(message));
     if (!matched && !hasStatus413 && !hasColdRequestCode(error)) {
         return unitlessLiteLLMOverflow(error, message) ?? { isOverflow: false };
     }
 
-    const reportedLimit = matchReportedLimit(message);
+    const reportedLimit = matchReportedLimit(message, matchedUserCold !== undefined);
     const reportedInputTokens = parseReportedInputTokens(message);
+    const coldRequestCap =
+        matchedUserCold !== undefined || reportedLimit?.pattern === COLD_REQUEST_LIMIT;
 
     return {
         isOverflow: true,
         reportedInputTokens,
         reportedLimit: reportedLimit?.value,
         reportedLimitProvenance: reportedLimit?.provenance,
-        ...(reportedLimit?.pattern === COLD_REQUEST_LIMIT ? { coldRequestCap: true } : {}),
+        ...(coldRequestCap ? { coldRequestCap: true } : {}),
         matchedPattern: matched?.source,
     };
 }
@@ -719,7 +777,7 @@ const INPUT_EXTRACTION_PATTERNS = [
     overflowPattern`\(\s*(${TOKEN_COUNT})\s+in the messages,\s*${TOKEN_COUNT}\s+in the completion\s*\)`,
     overflowPattern`${ESTIMATED_REQUEST}\s+(${TOKEN_COUNT})`,
     // The cold-request wording that counts "new tokens" omits already-cached input.
-    overflowPattern`\bat about (${TOKEN_COUNT}) tokens?,\s*this request is ${COLD_START}`,
+    overflowPattern`\bat about (${TOKEN_COUNT}) tokens?,\s*(?:this request is|is)\s*${COLD_START}`,
 ];
 
 /**
@@ -729,7 +787,11 @@ const INPUT_EXTRACTION_PATTERNS = [
  */
 export function parseReportedInputTokens(message: string): number | undefined {
     if (!message) return undefined;
-    for (const pattern of INPUT_EXTRACTION_PATTERNS) {
+    const patterns =
+        userInputPatterns.length > 0
+            ? [...userInputPatterns, ...INPUT_EXTRACTION_PATTERNS]
+            : INPUT_EXTRACTION_PATTERNS;
+    for (const pattern of patterns) {
         const value = parseTokenCount(message.match(pattern)?.[1]);
         if (value !== null && value > 0) return value;
     }
@@ -738,8 +800,21 @@ export function parseReportedInputTokens(message: string): number | undefined {
 
 function matchReportedLimit(
     message: string,
+    coldRequest = false,
 ): (ReportedContextLimit & { pattern: RegExp }) | undefined {
     if (!message) return undefined;
+    if (userLimitPatterns.length > 0) {
+        for (const pattern of userLimitPatterns) {
+            const value = parseTokenCount(message.match(pattern)?.[1]);
+            if (value !== null && value >= MIN_PLAUSIBLE_LIMIT && value <= MAX_PLAUSIBLE_LIMIT) {
+                return {
+                    value,
+                    provenance: coldRequest ? "prompt_only" : "combined",
+                    pattern,
+                };
+            }
+        }
+    }
     for (const { pattern, provenance } of LIMIT_EXTRACTION_PATTERNS) {
         const value = parseTokenCount(message.match(pattern)?.[1]);
         if (value === null || value < MIN_PLAUSIBLE_LIMIT || value > MAX_PLAUSIBLE_LIMIT) continue;

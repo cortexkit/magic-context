@@ -70,6 +70,7 @@ import {
 } from "../../plugin/messages-transform";
 import { ABSOLUTE_EMERGENCY_PERCENTAGE } from "../../shared/escalation-bands";
 import * as logger from "../../shared/logger";
+import * as modelsDevCache from "../../shared/models-dev-cache";
 import { clearModelsDevCache, refreshModelLimitsFromApi } from "../../shared/models-dev-cache";
 import { promptSurfaceConfigIdentity } from "../../shared/prompt-surface";
 import { createPromptSurfaceRuntime } from "../../shared/prompt-surface-runtime";
@@ -86,6 +87,7 @@ import {
 } from "../../shared/sqlite-write-locker-test-support";
 import { beginTestWriterLock } from "../../shared/sqlite-writer-lock-test-support";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
+import * as windowGeometry from "../../shared/window-geometry";
 import { applyProvenInputFloor, deriveWindowGeometry } from "../../shared/window-geometry";
 import { createCtxSearchTools } from "../../tools/ctx-search/tools";
 import {
@@ -11198,4 +11200,78 @@ describe.skipIf(!rawReplayProbe)("Rust external raw-tail provider bytes", () => 
             rmSync(baseline, { recursive: true, force: true });
         },
     );
+});
+
+describe("Rust mode input_cap parity", () => {
+    afterEach(() => {
+        modelsDevCache.setInputCapConfig(undefined);
+    });
+
+    it("caps warm, cold, and missing-usage passes exactly like the TS path", () => {
+        const geometry = deriveWindowGeometry("test-provider", "test-model", {
+            context: 1_000_000,
+        })!;
+        expect(geometry).toBeDefined();
+        modelsDevCache.setInputCapConfig(350_000);
+        const now = Date.now();
+        const cases = [
+            {
+                label: "warm cache",
+                entry: { updatedAt: now, lastResponseTime: now, cacheReadTokens: 100_000 },
+                cachedInputTokens: 100_000,
+                cacheIsCold: false,
+            },
+            {
+                label: "expired cache",
+                entry: {
+                    updatedAt: now - 5 * 60 * 60 * 1000,
+                    lastResponseTime: now - 5 * 60 * 60 * 1000,
+                    cacheReadTokens: 100_000,
+                },
+                cachedInputTokens: 100_000,
+                cacheIsCold: true,
+            },
+            {
+                label: "missing entry",
+                entry: undefined,
+                cachedInputTokens: 0,
+                cacheIsCold: true,
+            },
+        ];
+        for (const testCase of cases) {
+            const rust = __rustModeTransformTest.applyConfiguredInputCap(
+                geometry,
+                "test-provider",
+                "test-model",
+                testCase.entry,
+            );
+            const typescript = windowGeometry.capGeometryForInputCap(
+                geometry,
+                350_000,
+                testCase.cachedInputTokens,
+                testCase.cacheIsCold,
+            );
+            expect(rust, testCase.label).toEqual(typescript);
+        }
+        expect(
+            __rustModeTransformTest.applyConfiguredInputCap(
+                geometry,
+                "test-provider",
+                "test-model",
+                {
+                    updatedAt: now,
+                    lastResponseTime: now,
+                    cacheReadTokens: 100_000,
+                },
+            )?.usableSoft,
+        ).toBe(450_000);
+        expect(
+            __rustModeTransformTest.applyConfiguredInputCap(
+                geometry,
+                "test-provider",
+                "test-model",
+                undefined,
+            )?.usableSoft,
+        ).toBe(350_000);
+    });
 });

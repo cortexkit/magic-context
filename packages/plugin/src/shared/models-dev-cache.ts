@@ -340,6 +340,103 @@ export function setOutputReserveConfig(config: OutputReserveConfig | undefined):
     outputReserveConfig = config;
 }
 
+export type InputCapConfig = number | { default?: number; [modelKey: string]: number | undefined };
+const DEFAULT_INPUT_CAP_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
+let inputCapConfig: InputCapConfig | undefined;
+let inputCapCacheTtlMs = DEFAULT_INPUT_CAP_CACHE_TTL_MS;
+
+const warnedUnmatchedInputCapKeys = new Set<string>();
+
+/** Install the user's per-model cap on NEW (uncached) prompt tokens. */
+export function setInputCapConfig(config: InputCapConfig | undefined, ttlMs?: number): void {
+    inputCapConfig = config;
+    inputCapCacheTtlMs =
+        typeof ttlMs === "number" && Number.isFinite(ttlMs) && ttlMs >= 60_000
+            ? ttlMs
+            : DEFAULT_INPUT_CAP_CACHE_TTL_MS;
+    warnedUnmatchedInputCapKeys.clear();
+    logResolvedInputCaps();
+    warnUnmatchedInputCapKeys();
+}
+
+function logResolvedInputCaps(): void {
+    if (inputCapConfig === undefined) {
+        sessionLog("global", "input_cap: not configured");
+        return;
+    }
+    if (typeof inputCapConfig === "number") {
+        sessionLog("global", `input_cap: ${inputCapConfig} for every model`);
+        return;
+    }
+    const entries = Object.entries(inputCapConfig)
+        .filter(([, value]) => typeof value === "number")
+        .map(([key, value]) => `${key}=${value}`);
+    sessionLog(
+        "global",
+        `input_cap: ${entries.length > 0 ? entries.join(", ") : "no entries"} (cache TTL ${inputCapCacheTtlMs}ms)`,
+    );
+}
+
+function warnUnmatchedInputCapKeys(): void {
+    if (!apiCache || typeof inputCapConfig !== "object" || !inputCapConfig) return;
+    for (const key of Object.keys(inputCapConfig)) {
+        if (key === "default" || warnedUnmatchedInputCapKeys.has(key)) continue;
+        if (apiCache.has(key)) continue;
+        warnedUnmatchedInputCapKeys.add(key);
+        sessionLog(
+            "global",
+            `input_cap: configured key ${key} matches no model in the provider catalog; the cap applies only if a model resolves to that key`,
+        );
+    }
+}
+
+/** Resolve the maximum NEW tokens a single request may carry for this model. */
+export function resolveInputCap(providerID: string, modelID: string): number | undefined {
+    if (typeof inputCapConfig === "number") {
+        return Number.isFinite(inputCapConfig) && inputCapConfig > 0 ? inputCapConfig : undefined;
+    }
+    if (!inputCapConfig) return undefined;
+    for (const candidate of modelKeyLookupOrder(providerID, modelID)) {
+        const value = inputCapConfig[candidate];
+        if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+    }
+    const fallback = inputCapConfig.default;
+    return typeof fallback === "number" && Number.isFinite(fallback) && fallback > 0
+        ? fallback
+        : undefined;
+}
+
+/** The usage-map fields the input cap needs to judge the cache. */
+export interface InputCapUsageEntry {
+    lastResponseTime?: number;
+    updatedAt: number;
+    cacheReadTokens?: number;
+}
+
+/**
+ * Decide whether the provider cache is still warm and how many prompt tokens it
+ * covers. A missing completion time cannot prove warmth, so it counts as cold.
+ */
+export function resolveInputCapAdmission(
+    lastUsageEntry: InputCapUsageEntry | undefined,
+    now = Date.now(),
+    cacheTtlMs = inputCapCacheTtlMs,
+): { cachedInputTokens: number; cacheIsCold: boolean } {
+    const cacheIsCold =
+        !lastUsageEntry ||
+        lastUsageEntry.lastResponseTime === undefined ||
+        now - lastUsageEntry.lastResponseTime > cacheTtlMs;
+    return {
+        cachedInputTokens: cacheIsCold ? 0 : Math.max(0, lastUsageEntry?.cacheReadTokens ?? 0),
+        cacheIsCold,
+    };
+}
+
+/** How long a provider cache stays warm for the input_cap delta calculation. */
+export function resolveInputCapCacheTtlMs(): number {
+    return inputCapCacheTtlMs;
+}
+
 /**
  * Resolve the usable prompt budget from raw provider metadata.
  *
@@ -652,6 +749,7 @@ async function refreshModelLimitsOnce(
             producerModeHints = modeHints;
         }
         apiLoadedAt = Date.now();
+        warnUnmatchedInputCapKeys();
         // Persist the freshly-resolved (sane-filtered) limits so the next process
         // cold-starts with the real values instead of the 128k default.
         persistApiCache();
@@ -951,6 +1049,7 @@ export function clearModelsDevCache(): void {
     v2DraftModelLimits.clear();
     apiLoadedAt = 0;
     persistSeedLoaded = false;
+    warnedUnmatchedInputCapKeys.clear();
 }
 
 /** Inspection helpers (for logging / debugging). */

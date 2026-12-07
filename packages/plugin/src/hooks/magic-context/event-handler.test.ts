@@ -832,6 +832,7 @@ describe("createEventHandler", () => {
         expect(usageEntry?.usage.inputTokens).toBe(135_000);
         expect(usageEntry?.usage.percentage).toBeCloseTo(expectedPercentage, 5);
         expect(usageEntry?.hasUsageTokens).toBe(true);
+        expect(usageEntry?.cacheReadTokens).toBe(15_000);
         expect(usageEntry?.lastResponseTime).toBeGreaterThanOrEqual(before);
         expect(
             getOrCreateSessionMeta(openDatabase(), "ses-usage").lastResponseTime,
@@ -839,6 +840,33 @@ describe("createEventHandler", () => {
         expect(getOrCreateSessionMeta(openDatabase(), "ses-usage").observedSafeInputTokens).toBe(
             135_000,
         );
+    });
+
+    it("leaves cacheReadTokens unset when the provider reports no cache read", async () => {
+        useTempDataHome("context-event-no-cache-read-");
+        const contextUsageMap = new Map<string, ContextUsageCacheEntry>();
+        const handler = createEventHandler(createDeps(contextUsageMap));
+
+        await handler({
+            event: {
+                type: "message.updated",
+                properties: {
+                    info: {
+                        role: "assistant",
+                        finish: "stop",
+                        sessionID: "ses-no-cache-read",
+                        tokens: {
+                            input: 100_000,
+                            output: 10,
+                            reasoning: 0,
+                            cache: { read: 0, write: 0 },
+                        },
+                    },
+                },
+            },
+        });
+
+        expect(contextUsageMap.get("ses-no-cache-read")?.cacheReadTokens).toBeUndefined();
     });
 
     it("counts provider usage beyond a catalog window as pressure on every reading", async () => {

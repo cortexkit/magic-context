@@ -333,6 +333,10 @@ function makeProjectThresholdWarning(field: string, reason: string): string {
  *    into a durable project identity.
  *  - `output_reserve` — only the user may change process-wide window geometry.
  *    The deprecated `models.window_overlay_path` field is ignored at every tier.
+ *  - `provider_error_patterns` — a repo must not inject regexes that rewrite
+ *    overflow detection for every provider error in the process.
+ *  - `input_cap` / `input_cap_cache_ttl_ms` — a repo must not change the
+ *    process-wide admission cap on new provider context.
  *  - `language`: a repo must not inject prompt text through a user preference.
  *  - `sqlite` — `sqlite.cache_size_mb` / `mmap_size_mb` become PRAGMAs on the
  *    process-global shared DB handle (one connection across every project in the
@@ -422,6 +426,27 @@ export function stripUnsafeProjectConfigFields(projectRaw: Record<string, unknow
         delete projectRaw.output_reserve;
         warnings.push(
             "Ignoring output_reserve from project config (security: output-token reservation only honors user-level config).",
+        );
+    }
+
+    if ("provider_error_patterns" in projectRaw) {
+        delete projectRaw.provider_error_patterns;
+        warnings.push(
+            "Ignoring provider_error_patterns from project config (security: overflow text fallbacks only honor user-level config).",
+        );
+    }
+
+    if ("input_cap" in projectRaw) {
+        delete projectRaw.input_cap;
+        warnings.push(
+            "Ignoring input_cap from project config (security: the new-context admission cap only honors user-level config).",
+        );
+    }
+
+    if ("input_cap_cache_ttl_ms" in projectRaw) {
+        delete projectRaw.input_cap_cache_ttl_ms;
+        warnings.push(
+            "Ignoring input_cap_cache_ttl_ms from project config (security: the new-context admission cap only honors user-level config).",
         );
     }
 

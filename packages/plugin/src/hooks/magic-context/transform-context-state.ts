@@ -10,6 +10,7 @@ type ContextUsageCacheEntry = {
     usage: ContextUsage;
     updatedAt: number;
     lastResponseTime?: number;
+    cacheReadTokens?: number;
     hasUsageTokens?: boolean;
 };
 
@@ -279,7 +280,9 @@ export function loadContextUsage(
         if (persisted) {
             contextUsageMap.set(sessionId, {
                 ...persisted,
-                lastResponseTime: persistedLastResponseTime ?? persisted.updatedAt,
+                // Keep a missing completion time missing: the input-cap cold
+                // check must not read a process-stamped timestamp as freshness.
+                lastResponseTime: persistedLastResponseTime ?? undefined,
                 // last_response_time also advances on provider errors that carry no usage.
                 // A persisted percentage therefore has no process-local freshness proof.
                 hasUsageTokens: false,

@@ -72,9 +72,11 @@ import type { ContextUsage } from "../../features/magic-context/types";
 import { buildSidebarSnapshot } from "../../plugin/rpc-handlers";
 import type { PluginContext } from "../../plugin/types";
 import * as loggerModule from "../../shared/logger";
+import * as modelsDevCache from "../../shared/models-dev-cache";
 import { clearModelsDevCache, refreshModelLimitsFromApi } from "../../shared/models-dev-cache";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import * as windowGeometry from "../../shared/window-geometry";
 import type { MarkerUpdateOutcome } from "./compaction-marker-manager";
 import { getActiveCompartmentRun, registerActiveCompartmentRun } from "./compartment-runner";
 import { createToolExecuteAfterHook } from "./hook-handlers";
@@ -6225,4 +6227,156 @@ describe("sticky nudge request-byte stability", () => {
             }
         }
     }, 30000);
+});
+
+describe("input_cap transform wiring", () => {
+    const model = { providerID: "test-provider", modelID: "test-model" };
+
+    async function runPass(
+        sessionId: string,
+        entry:
+            | {
+                  usage: ContextUsage;
+                  hasUsageTokens: true;
+                  updatedAt: number;
+                  lastResponseTime?: number;
+                  cacheReadTokens?: number;
+              }
+            | undefined,
+        cap = 350_000,
+    ) {
+        useTempDataHome("input-cap-");
+        const db = openDatabase()!;
+        await refreshModelLimitsFromApi({
+            config: {
+                providers: async () => ({
+                    data: {
+                        providers: [
+                            {
+                                id: model.providerID,
+                                models: {
+                                    [model.modelID]: { limit: { context: 1_000_000 } },
+                                },
+                            },
+                        ],
+                    },
+                }),
+            },
+        });
+        modelsDevCache.setInputCapConfig(cap);
+        const contextUsageMap = new Map<string, NonNullable<typeof entry>>();
+        if (entry) contextUsageMap.set(sessionId, entry);
+        const spy = spyOn(windowGeometry, "capGeometryForInputCap");
+        const transform = createTransform({
+            db,
+            tagger: createTagger(),
+            scheduler: { shouldExecute: () => "defer" },
+            contextUsageMap,
+            liveModelBySession: new Map([[sessionId, model]]),
+            getModelKey: () => `${model.providerID}/${model.modelID}`,
+            historyRefreshSessions: new Set(),
+            pendingMaterializationSessions: new Set(),
+            lastHeuristicsTurnId: new Map(),
+            clearReasoningAge: 50,
+            protectedTokens: 0,
+        });
+        try {
+            await transform(
+                {},
+                {
+                    messages: [
+                        {
+                            info: { id: "u1", role: "user", sessionID: sessionId },
+                            parts: [{ type: "text", text: "hello" }],
+                        },
+                    ],
+                },
+            );
+            return spy.mock.calls.map((call, index) => ({
+                cachedInputTokens: call[2] as number,
+                cacheIsCold: call[3] as boolean,
+                usableSoft: (spy.mock.results[index]?.value as { usableSoft?: number } | undefined)
+                    ?.usableSoft,
+            }));
+        } finally {
+            spy.mockRestore();
+            modelsDevCache.setInputCapConfig(undefined);
+            closeQuietly(db);
+        }
+    }
+
+    it("uses the last cache-read count while the cache is warm", async () => {
+        const calls = await runPass("ses-input-cap-warm", {
+            usage: { inputTokens: 250_000, percentage: 25 },
+            hasUsageTokens: true,
+            updatedAt: Date.now(),
+            lastResponseTime: Date.now(),
+            cacheReadTokens: 100_000,
+        });
+        expect(calls[0]).toEqual({
+            cachedInputTokens: 100_000,
+            cacheIsCold: false,
+            usableSoft: 450_000,
+        });
+    });
+
+    it("counts the whole prompt once the cache is older than the TTL", async () => {
+        const calls = await runPass("ses-input-cap-cold", {
+            usage: { inputTokens: 250_000, percentage: 25 },
+            hasUsageTokens: true,
+            updatedAt: Date.now() - 5 * 60 * 60 * 1000,
+            lastResponseTime: Date.now() - 5 * 60 * 60 * 1000,
+            cacheReadTokens: 100_000,
+        });
+        expect(calls[0]).toEqual({ cachedInputTokens: 0, cacheIsCold: true, usableSoft: 350_000 });
+    });
+
+    it("treats a missing usage entry as a cold cache", async () => {
+        const calls = await runPass("ses-input-cap-missing", undefined);
+        expect(calls[0]).toEqual({ cachedInputTokens: 0, cacheIsCold: true, usableSoft: 350_000 });
+    });
+
+    it("treats a reading with no completion time as a cold cache", async () => {
+        const calls = await runPass("ses-input-cap-no-completion", {
+            usage: { inputTokens: 250_000, percentage: 25 },
+            hasUsageTokens: true,
+            updatedAt: Date.now(),
+            cacheReadTokens: 100_000,
+        });
+        expect(calls[0]).toEqual({ cachedInputTokens: 0, cacheIsCold: true, usableSoft: 350_000 });
+    });
+
+    it("logs only when the cap lowers the window", async () => {
+        const log = spyOn(loggerModule, "sessionLog");
+        const bindLogs = () =>
+            log.mock.calls
+                .map((call) => String(call[1]))
+                .filter((message) => message.includes("input_cap binds"));
+        try {
+            await runPass("ses-input-cap-log-binds", {
+                usage: { inputTokens: 250_000, percentage: 25 },
+                hasUsageTokens: true,
+                updatedAt: Date.now(),
+                lastResponseTime: Date.now(),
+                cacheReadTokens: 100_000,
+            });
+            expect(bindLogs().some((message) => message.includes("cacheIsCold=false"))).toBe(true);
+
+            log.mockClear();
+            await runPass(
+                "ses-input-cap-log-does-not-bind",
+                {
+                    usage: { inputTokens: 250_000, percentage: 25 },
+                    hasUsageTokens: true,
+                    updatedAt: Date.now(),
+                    lastResponseTime: Date.now(),
+                    cacheReadTokens: 100_000,
+                },
+                2_000_000,
+            );
+            expect(bindLogs()).toEqual([]);
+        } finally {
+            log.mockRestore();
+        }
+    });
 });

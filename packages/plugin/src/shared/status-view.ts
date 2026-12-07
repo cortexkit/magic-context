@@ -32,6 +32,7 @@ import {
     userFacingFailureCode,
 } from "./user-facing-codes";
 import {
+    formatCompactTokens,
     formatWindowDerivationLine,
     formatWindowSource,
     type WindowGeometryResult,
@@ -106,6 +107,8 @@ export interface StatusViewSource {
     readonly executeThreshold: number;
     readonly executeThresholdClamped?: boolean;
     readonly windowGeometry?: WindowGeometryResult;
+    /** Effective per-request cap on NEW tokens, when input_cap is configured. */
+    readonly inputCap?: number;
     readonly tailHygiene?: TailHygieneStatus;
     readonly systemPromptTokens: number;
     readonly docsTokens: number;
@@ -687,6 +690,15 @@ function statusSections(source: StatusViewSource, now: number): StatusSection[] 
                     value: formatWindowSource(source.windowGeometry),
                     tone: "muted",
                 },
+                ...(source.inputCap !== undefined
+                    ? [
+                          {
+                              label: "Input cap",
+                              value: `${formatCompactTokens(source.inputCap)} new tokens/request`,
+                              tone: "muted" as const,
+                          },
+                      ]
+                    : []),
             ],
         },
         { title: "Cache TTL", labelWidth: 14, rows: cacheRows(source, now) },

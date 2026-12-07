@@ -120,6 +120,7 @@ interface ContextUsageEntry {
     usage: ContextUsage;
     updatedAt: number;
     lastResponseTime?: number;
+    cacheReadTokens?: number;
     hasUsageTokens?: boolean;
 }
 
@@ -1033,6 +1034,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
                             info.sessionID,
                             `event message.updated: totalInputTokens=${pressureInputTokens} contextLimit=${pressure.contextLimit} percentage=${pressure.percentage.toFixed(1)}%`,
                         );
+                        const cacheReadTokens = info.tokens?.cache?.read ?? 0;
                         const entry = {
                             usage: {
                                 percentage: pressure.percentage,
@@ -1041,6 +1043,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
                             updatedAt: now,
                             lastResponseTime: now,
                             hasUsageTokens: true,
+                            ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
                         };
                         deps.contextUsageMap.set(info.sessionID, entry);
 

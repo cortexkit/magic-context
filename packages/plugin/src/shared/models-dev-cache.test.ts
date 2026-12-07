@@ -27,12 +27,19 @@ import {
     refreshModelLimitsAfterAuthOnce,
     refreshModelLimitsFromApi,
     resetAuthRewarmLatchForTest,
+    resolveInputCap,
+    resolveInputCapAdmission,
     resolveLimit,
+    setInputCapConfig,
     setOutputReserveConfig,
     useV2DraftModelLimits,
 } from "./models-dev-cache";
 import { createTestTempDirFromPath } from "./test-temp-dir";
-import { formatWindowSource } from "./window-geometry";
+import {
+    capGeometryForInputCap,
+    deriveWindowGeometry,
+    formatWindowSource,
+} from "./window-geometry";
 
 /**
  * Model context limits resolve from OpenCode's SDK only (`config.providers()`),
@@ -40,6 +47,88 @@ import { formatWindowSource } from "./window-geometry";
  * cold start. We no longer read OpenCode's `models.json` file ourselves (a torn
  * read produced impossible limits and a stale copy out-voted the live cap).
  */
+describe("input cap", () => {
+    afterEach(() => setInputCapConfig(undefined));
+
+    test("resolves a per-model cap and falls back to default", () => {
+        setInputCapConfig({ "example/model": 350_000, default: 300_000 });
+        expect(resolveInputCap("example", "model")).toBe(350_000);
+        expect(resolveInputCap("other", "model")).toBe(300_000);
+    });
+
+    test("caps the geometry to the cached prefix plus the new-token cap", () => {
+        const geometry = deriveWindowGeometry("example", "model", {
+            context: 500_000,
+            output: 32_000,
+        });
+        expect(geometry?.usableSoft).toBe(468_000);
+        expect(capGeometryForInputCap(geometry, 350_000, 0, true)?.usableSoft).toBe(350_000);
+        expect(capGeometryForInputCap(geometry, 350_000, 100_000, false)?.usableSoft).toBe(450_000);
+        expect(capGeometryForInputCap(geometry, 350_000, 200_000, false)?.usableSoft).toBe(468_000);
+        expect(capGeometryForInputCap(geometry, undefined, 0, true)?.usableSoft).toBe(468_000);
+        // A cap under the geometry floor cannot push the window below 1024.
+        expect(capGeometryForInputCap(geometry, 1_000, 0, true)?.usableSoft).toBe(1_024);
+    });
+
+    test("resolves cold, warm, and missing admission", () => {
+        const now = 1_000_000_000;
+        expect(resolveInputCapAdmission(undefined, now, 1_000)).toEqual({
+            cachedInputTokens: 0,
+            cacheIsCold: true,
+        });
+        expect(
+            resolveInputCapAdmission(
+                { updatedAt: now, lastResponseTime: now - 500, cacheReadTokens: 50 },
+                now,
+                1_000,
+            ),
+        ).toEqual({ cachedInputTokens: 50, cacheIsCold: false });
+        expect(
+            resolveInputCapAdmission(
+                { updatedAt: now, lastResponseTime: now - 2_000, cacheReadTokens: 50 },
+                now,
+                1_000,
+            ),
+        ).toEqual({ cachedInputTokens: 0, cacheIsCold: true });
+        expect(
+            resolveInputCapAdmission({ updatedAt: now, cacheReadTokens: 50 }, now, 1_000),
+        ).toEqual({ cachedInputTokens: 0, cacheIsCold: true });
+    });
+
+    test("logs resolved caps and warns on an unmatched key", async () => {
+        const log = spyOn(logger, "sessionLog");
+        try {
+            setInputCapConfig({ "example/model": 350_000, default: 300_000 });
+            expect(
+                log.mock.calls.some((call) => String(call[1]).includes("example/model=350000")),
+            ).toBe(true);
+
+            await refreshModelLimitsFromApi({
+                config: {
+                    providers: async () => ({
+                        data: {
+                            providers: [
+                                {
+                                    id: "example",
+                                    models: { model: { limit: { context: 500_000 } } },
+                                },
+                            ],
+                        },
+                    }),
+                },
+            });
+            log.mockClear();
+            setInputCapConfig({ "missing/model": 350_000 });
+            expect(
+                log.mock.calls.some((call) => String(call[1]).includes("matches no model")),
+            ).toBe(true);
+        } finally {
+            log.mockRestore();
+            clearModelsDevCache();
+        }
+    });
+});
+
 describe("output-token reservation", () => {
     beforeEach(() => setOutputReserveConfig(undefined));
 

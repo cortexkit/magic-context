@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-
+import { setProviderErrorPatterns } from "../features/magic-context/overflow-detection";
 import { getMagicContextBuiltinCommands } from "../shared/builtin-commands";
 import {
     CONFIG_WARNING_CLASS,
@@ -12,7 +12,7 @@ import {
     parseJsoncRecovering,
 } from "../shared/jsonc-parser";
 import { log } from "../shared/logger";
-import { setOutputReserveConfig } from "../shared/models-dev-cache";
+import { setInputCapConfig, setOutputReserveConfig } from "../shared/models-dev-cache";
 import type { PromptSurfaceConfig } from "../shared/prompt-surface";
 import { isCompactionEnabled, migrateLegacyAgentEnabledInMemory } from "./agent-disable";
 import { applyCommitRetentionRecovery } from "./commit-retention-recovery";
@@ -891,6 +891,8 @@ export function loadPluginConfigDetailed(
     if (profileResolution.activeProfile) config.profile = profileResolution.activeProfile;
     if (applyRuntimeGlobals) {
         setOutputReserveConfig(config.output_reserve);
+        setInputCapConfig(config.input_cap, config.input_cap_cache_ttl_ms);
+        setProviderErrorPatterns(config.provider_error_patterns);
     }
     const recoveryWarnings = config.configWarnings ?? [];
     applyCommitRetentionRecovery(config, recoveredFieldPaths, recoveryWarnings);

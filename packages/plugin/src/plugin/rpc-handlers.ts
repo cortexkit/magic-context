@@ -117,6 +117,7 @@ import { hiddenModelCooldowns } from "../shared/hidden-model-cooldown";
 import { listHiddenVariantWarnings } from "../shared/hidden-variant-warnings";
 import { activeHostLimitations } from "../shared/host-limitations";
 import { getLoggerDiagnostics, log } from "../shared/logger";
+import { resolveInputCap } from "../shared/models-dev-cache";
 import { resolveOpenCodeDbPath } from "../shared/opencode-db-path";
 import { pluginPackageVersion } from "../shared/plugin-package-version";
 import { canonicalProjectDirectory } from "../shared/project-directory-key";
@@ -1013,6 +1014,11 @@ export function buildStatusDetail(
                 modelKey.slice(modelSlash + 1),
                 { db, sessionID: sessionId },
             );
+            const inputCap = resolveInputCap(
+                modelKey.slice(0, modelSlash),
+                modelKey.slice(modelSlash + 1),
+            );
+            if (inputCap !== undefined) detail.inputCap = inputCap;
         }
 
         // Derived context limit needed for tokens-based threshold resolution.

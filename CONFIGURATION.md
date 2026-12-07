@@ -291,6 +291,9 @@ Set it to your provider's real cache lifetime so the diagnostics match what the 
 | `language` | `string` | unset | User-config-only output language for Magic Context generated prose and primary guidance, as a 2-letter ISO 639-1 code, for example `"tr"`, `"es"`, or `"pt"`. Structural tokens stay in English. |
 | `cache_ttl` | `string` or `object` | `"5m"` | How long Magic Context assumes the provider keeps its cache. Used for diagnostics; it triggers no rebuild. String or per-model map. |
 | `output_reserve` | `number` or `object` | automatic | User-config-only output-token reservation override. `0` disables reservation; supports per-model maps. See below. |
+| `input_cap` | `number` or `object` | unset | User-config-only cap on **new (uncached)** prompt tokens per request. The delta is the total prompt minus the last cache-read count; a cold cache counts the whole prompt. Warm sessions may exceed this total. Minimum 1024, maximum 2,000,000. Supports per-model maps. See below. |
+| `input_cap_cache_ttl_ms` | `number` | `14400000` (4h) | How long a provider cache stays warm for the `input_cap` delta. A missing completion time counts as cold. Range 60,000 to 604,800,000. |
+| `provider_error_patterns` | `object` | unset | User-config-only regex fallbacks for provider overflow wordings that are not built in. `overflow` and `cold_request` are arrays; `limit` and `input` accept a string or array, need one capture group, and the first match wins. Invalid regexes are ignored with a log. See below. |
 | `protected_tokens` | absolute integer (4,000–1,000,000) | derived | Token floor protected from automatic reclaim. This is a token count, not a tag count — values below 4,000 are rejected with a pointer message. When omitted, derives as `clamp(round(0.05 × usableSoft), min(16,000, round(0.08 × usableSoft)), 64,000)`. Project config may only raise the resolved user-or-derived floor. |
 | `toast_duration_ms` | `number` (0–60000) | `5000` | TUI toast lifetime for Magic Context notifications in milliseconds. Increase this if toasts disappear too quickly, or set to `0` to disable Magic Context toasts entirely. |
 | `execute_threshold_percentage` | `number` (20–90) or `object` | `65` | Context usage that forces queued ops to execute. Capped at 90% of the output-reserved safe window, leaving about 10% for in-turn input growth. Supports per-model maps. |
@@ -461,6 +464,52 @@ Use `output_reserve` in user config to override rules 2 and 3. A number applies 
 Set `0` to disable reservation. Project configs cannot set this field. Very large values are clamped so the usable window remains at least half of the raw context (and never below the module's plausibility floor); Magic Context logs when a clamp is required.
 
 Percentages in `/ctx-status`, the sidebar, and the Pi TUI use this safe window. Consequently, the displayed percentage rises and absolute compaction points move earlier for shared-window models even when the raw provider context number is unchanged.
+
+### `input_cap`
+
+Some providers accept a total prompt larger than the context window they report, but reject a single request whose **new** input exceeds a smaller per-request ceiling. `input_cap` sets that ceiling. It limits new (uncached) tokens, not the total prompt: the delta is the total prompt minus the last response's cache-read count. A warm session may therefore hold far more than the cap in total while every request still carries at most the cap in new tokens.
+
+A cold cache counts the whole prompt, because the provider must read all of it. Magic Context treats a cache as cold when the usage entry is missing, when it has no completion time, or when the last completion is older than `input_cap_cache_ttl_ms` (default 4 hours). A fold or prefix rewrite also counts as cold: it moves the cache boundary, so the previous cache-read count no longer describes the request.
+
+```jsonc
+{
+  "input_cap": 350000,
+  "input_cap_cache_ttl_ms": 14400000
+}
+```
+
+A number applies to every model; an object supports exact `provider/model`, bare-model, and `default` entries:
+
+```jsonc
+{
+  "input_cap": {
+    "default": 350000,
+    "example/large-window-model": 500000
+  }
+}
+```
+
+The value must be between 1,024 and 2,000,000 tokens. Project configs cannot set this field or its TTL; the cap is process-wide admission policy.
+
+### `provider_error_patterns`
+
+Magic Context already recognizes the overflow wordings of many providers. Use this user-only field to add regex fallbacks for a provider whose wording is not built in. Invalid regexes are ignored with a log.
+
+```jsonc
+{
+  "provider_error_patterns": {
+    "overflow": ["prompt budget exhausted"],
+    "cold_request": ["request exceeds the per-turn budget"],
+    "limit": ["budget is (\\d+) tokens"],
+    "input": "request used (\\d+) new tokens"
+  }
+}
+```
+
+- `overflow` and `cold_request` are arrays. Any match marks the error as a context overflow; a `cold_request` match also marks it as a per-request cap, which is not stored as the model's total window.
+- `limit` and `input` accept a single regex or an array. Each needs exactly one capture group for the token count, and the first matching pattern wins.
+
+Project configs cannot set this field: a cloned repository must not rewrite overflow detection for every provider error in the process.
 
 ### `execute_threshold_tokens`
 

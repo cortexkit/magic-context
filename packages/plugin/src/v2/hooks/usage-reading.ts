@@ -21,6 +21,8 @@ export interface UsageReadingInput {
 
 export interface UsageReading {
     inputTokens: number;
+    /** Cached input tokens reported by the provider for this completion. */
+    cacheReadTokens?: number;
     /** Window of the model that produced the persisted reading. */
     limit: number;
     /** Window the outgoing draft will use for admission. */
@@ -81,6 +83,9 @@ export function resolveUsageReading(input: UsageReadingInput): UsageReading | un
         inputTokens,
         limit,
         admissionLimit: Number.isFinite(draftLimit) && draftLimit > 0 ? draftLimit : limit,
+        ...(numeric(tokens?.cache?.read) > 0
+            ? { cacheReadTokens: numeric(tokens?.cache?.read) }
+            : {}),
         ...(rowProviderID !== undefined && rowModelID !== undefined
             ? { modelKey: `${measuredProviderID}/${measuredModelID}` }
             : {}),

@@ -76,6 +76,29 @@ describe("stripUnsafeProjectConfigFields", () => {
         expect(warnings.some((w) => w.includes("output_reserve"))).toBe(true);
     });
 
+    it("strips provider_error_patterns from project config", () => {
+        const raw: Record<string, unknown> = {
+            provider_error_patterns: { cold_request: ["too large to resume"] },
+            dreamer: { model: "x" },
+        };
+        const warnings = stripUnsafeProjectConfigFields(raw);
+        expect("provider_error_patterns" in raw).toBe(false);
+        expect(raw.dreamer).toEqual({ model: "x" });
+        expect(warnings.some((w) => w.includes("provider_error_patterns"))).toBe(true);
+    });
+
+    it("strips input_cap from project config", () => {
+        const raw: Record<string, unknown> = {
+            input_cap: 350_000,
+            input_cap_cache_ttl_ms: 14_400_000,
+            dreamer: { model: "x" },
+        };
+        const warnings = stripUnsafeProjectConfigFields(raw);
+        expect("input_cap" in raw).toBe(false);
+        expect("input_cap_cache_ttl_ms" in raw).toBe(false);
+        expect(warnings.some((w) => w.includes("input_cap"))).toBe(true);
+    });
+
     it("strips prompt-surface text overrides but keeps project routing", () => {
         const raw: Record<string, unknown> = {
             prompt_surface: {

@@ -21,6 +21,7 @@ import {
     getSdkWindowGeometry,
     isSaneLimit,
     logCatalogModelLimitIssues,
+    resolveInputCap,
 } from "../../shared/models-dev-cache";
 import { applyProvenInputFloor, hasTrustedAbsoluteWall } from "../../shared/window-geometry";
 import { resolveOpenCodeProvenInputFloor } from "./opencode-proven-floor";
@@ -264,6 +265,13 @@ export function resolveOpenCodeOverflowLimit(
 ): number | undefined {
     return overflowLimitToStore(detection, () => {
         if (!providerID || !modelID) return undefined;
+        // With input_cap configured, the cap on NEW tokens is authoritative.
+        // A cold-request cap describes the whole prompt, so storing it as the
+        // session's total-prompt limit would later fold warm sessions at 82%
+        // of that smaller number and defeat the delta cap.
+        if (detection.coldRequestCap && resolveInputCap(providerID, modelID) !== undefined) {
+            return undefined;
+        }
         return (
             resolveContextWindowGeometry(providerID, modelID, ctx)?.usableSoft ??
             resolveTrustedContextLimit(providerID, modelID, ctx)

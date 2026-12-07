@@ -3,7 +3,11 @@ import { runMigrations } from "../../features/magic-context/migrations";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
 import { updateSessionMeta } from "../../features/magic-context/storage-meta";
 import { recordDetectedContextLimit } from "../../features/magic-context/storage-meta-persisted";
-import { clearModelsDevCache, refreshModelLimitsFromApi } from "../../shared/models-dev-cache";
+import {
+    clearModelsDevCache,
+    refreshModelLimitsFromApi,
+    setInputCapConfig,
+} from "../../shared/models-dev-cache";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import { clearWindowGeometryLogForTest } from "../../shared/window-geometry";
@@ -15,6 +19,7 @@ import {
     resolveExecuteThreshold,
     resolveExecuteThresholdDetail,
     resolveModelKey,
+    resolveOpenCodeOverflowLimit,
     resolveOpenCodeWrapupWindow,
     resolveSessionId,
     resolveTrustedContextLimit,
@@ -922,6 +927,57 @@ describe("event-resolvers", () => {
             expect(detail.clamped).toBeUndefined();
             expect(detail.configuredValue).toBeUndefined();
             expect(detail.percentage).toBe(65);
+        });
+    });
+
+    describe("resolveOpenCodeOverflowLimit", () => {
+        it("does not store a cold-request cap as the total prompt limit when input_cap is configured", async () => {
+            const db = new Database(":memory:");
+            initializeDatabase(db);
+            runMigrations(db);
+            const sessionId = "ses-cold-cap-with-input-cap";
+            try {
+                await refreshModelLimitsFromApi({
+                    config: {
+                        providers: async () => ({
+                            data: {
+                                providers: [
+                                    {
+                                        id: "test-provider",
+                                        models: {
+                                            "test-model": { limit: { context: 500_000 } },
+                                        },
+                                    },
+                                ],
+                            },
+                        }),
+                    },
+                });
+                const detection = {
+                    isOverflow: true,
+                    reportedLimit: 350_000,
+                    reportedLimitProvenance: "prompt_only" as const,
+                    coldRequestCap: true as const,
+                };
+                const ctx = { db, sessionID: sessionId };
+
+                // The warm window is above the cold-request cap, so without a
+                // configured input cap the smaller cap is stored.
+                expect(
+                    resolveOpenCodeOverflowLimit(detection, "test-provider", "test-model", ctx),
+                ).toBe(350_000);
+
+                // With input_cap the delta cap is authoritative; the cold cap
+                // must not become the session's total-prompt limit.
+                setInputCapConfig(350_000);
+                expect(
+                    resolveOpenCodeOverflowLimit(detection, "test-provider", "test-model", ctx),
+                ).toBeUndefined();
+            } finally {
+                setInputCapConfig(undefined);
+                clearModelsDevCache();
+                closeQuietly(db);
+            }
         });
     });
 

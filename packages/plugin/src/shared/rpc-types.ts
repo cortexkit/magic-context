@@ -199,6 +199,8 @@ export interface CheckpointInstructionEstimate {
 }
 
 export interface StatusDetail extends SidebarSnapshot {
+    /** Effective per-request cap on NEW tokens, when input_cap is configured. */
+    inputCap?: number;
     checkpointInstructions?: CheckpointInstructionEstimate;
     /**
      * Version of the Magic Context package the answering server runs. The TUI

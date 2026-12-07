@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import type { ContextLimitProvenance } from "../../shared/context-limit-provenance";
 import {
     detectOverflow,
@@ -6,8 +6,10 @@ import {
     extractErrorMessage,
     isPrefixBoundThinkingModel,
     isProviderSizeRefusal,
+    overflowLimitToStore,
     parseReportedInputTokens,
     parseReportedLimit,
+    setProviderErrorPatterns,
 } from "./overflow-detection";
 
 describe("overflow-detection / extractErrorMessage", () => {
@@ -235,6 +237,10 @@ describe("overflow-detection / detectOverflow", () => {
             "This request adds about 383,000 new tokens to the session at once (limit 350,000 per request). Please shorten the new context or split it across several requests.",
             undefined,
         ],
+        [
+            "This session was inactive for more than 4 hours and, at about 416,000 tokens, is too large to resume (limit 350,000). To avoid slowing down other users, please start a new session.",
+            416_000,
+        ],
     ])("detects the cold-request wording and reads its input-only limit: %s", (message, input) => {
         expect(detectOverflow({ status: 400, message })).toMatchObject({
             isOverflow: true,
@@ -251,6 +257,62 @@ describe("overflow-detection / detectOverflow", () => {
             parseReportedLimit("too large to start a new session (limit 350,00)"),
         ).toBeUndefined();
         expect(parseReportedLimit("attachment too large (limit 350,000)")).toBeUndefined();
+    });
+
+    describe("user-configured provider error patterns", () => {
+        afterEach(() => setProviderErrorPatterns(undefined));
+
+        test("recognises a configured cold-request wording and reads its limit and input", () => {
+            setProviderErrorPatterns({
+                cold_request: ["quota wall at \\d+ tokens"],
+                limit: "wall at (\\d+)",
+                input: "reached (\\d+) tokens",
+            });
+            expect(
+                detectOverflow("quota wall at 400000 tokens (reached 410000 tokens)"),
+            ).toMatchObject({
+                isOverflow: true,
+                reportedLimit: 400_000,
+                reportedLimitProvenance: "prompt_only",
+                reportedInputTokens: 410_000,
+                coldRequestCap: true,
+            });
+        });
+
+        test("tries configured limit and input patterns in order (first match wins)", () => {
+            setProviderErrorPatterns({
+                cold_request: ["quota"],
+                limit: ["first (\\d+)", "second (\\d+)"],
+                input: ["first-in (\\d+)", "second-in (\\d+)"],
+            });
+            expect(
+                detectOverflow("quota first 100000 second 200000 first-in 110000 second-in 220000"),
+            ).toMatchObject({
+                isOverflow: true,
+                reportedLimit: 100_000,
+                reportedInputTokens: 110_000,
+                coldRequestCap: true,
+            });
+        });
+
+        test("skips an invalid pattern and uses the next valid one", () => {
+            setProviderErrorPatterns({
+                cold_request: ["quota"],
+                limit: ["(", "wall (\\d+)"],
+                input: ["(", "reached (\\d+) tokens"],
+            });
+            expect(detectOverflow("quota wall 400000 reached 410000 tokens")).toMatchObject({
+                isOverflow: true,
+                reportedLimit: 400_000,
+                reportedInputTokens: 410_000,
+                coldRequestCap: true,
+            });
+        });
+
+        test("ignores an invalid configured regex", () => {
+            setProviderErrorPatterns({ cold_request: ["("] });
+            expect(detectOverflow("ordinary error")).toEqual({ isOverflow: false });
+        });
     });
 
     // JSON escapes keep these cases independent of the plain-text code match.
@@ -1006,5 +1068,32 @@ describe("overflow-detection / plain-text status of a measured size refusal", ()
     ])("a released provider wording still arms a measured refusal: %s", (_, text) => {
         expect(detectOverflow(text).isOverflow).toBe(true);
         expect(isProviderSizeRefusal(text)).toBe(true);
+    });
+});
+
+describe("overflow-detection / overflowLimitToStore", () => {
+    // The configured input_cap guard lives in resolveOpenCodeOverflowLimit
+    // (event-resolvers.test.ts); this matrix pins the pure store rule.
+    const coldRequestCap = {
+        isOverflow: true,
+        reportedLimit: 350_000,
+        coldRequestCap: true as const,
+    };
+
+    test("stores a cold-request cap only when it is below the current window", () => {
+        expect(overflowLimitToStore(coldRequestCap, () => 468_000)).toBe(350_000);
+        expect(overflowLimitToStore(coldRequestCap, () => 350_000)).toBeUndefined();
+        expect(overflowLimitToStore(coldRequestCap, () => 300_000)).toBeUndefined();
+        expect(overflowLimitToStore(coldRequestCap, () => undefined)).toBeUndefined();
+    });
+
+    test("stores a measured non-cold limit even above the current window", () => {
+        expect(
+            overflowLimitToStore({ isOverflow: true, reportedLimit: 400_000 }, () => 350_000),
+        ).toBe(400_000);
+    });
+
+    test("returns undefined when no limit was reported", () => {
+        expect(overflowLimitToStore({ isOverflow: true }, () => 468_000)).toBeUndefined();
     });
 });

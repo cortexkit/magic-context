@@ -102,6 +102,55 @@ describe("MagicContextConfigSchema", () => {
             ).toEqual({ default: 16_384, "google/gemini": 0 });
             expect(MagicContextConfigSchema.safeParse({ output_reserve: -1 }).success).toBe(false);
         });
+
+        it("parses provider_error_patterns and rejects unknown fields", () => {
+            expect(
+                MagicContextConfigSchema.parse({
+                    provider_error_patterns: {
+                        cold_request: ["too large to resume"],
+                        limit: "\\(limit ([\\d.,]+)\\)",
+                        input: "at about ([\\d.,]+) tokens",
+                    },
+                }).provider_error_patterns,
+            ).toEqual({
+                cold_request: ["too large to resume"],
+                limit: "\\(limit ([\\d.,]+)\\)",
+                input: "at about ([\\d.,]+) tokens",
+            });
+            expect(
+                MagicContextConfigSchema.safeParse({
+                    provider_error_patterns: { unknown: [] },
+                }).success,
+            ).toBe(false);
+        });
+
+        it("accepts string and array forms for provider_error_patterns limit and input", () => {
+            expect(
+                MagicContextConfigSchema.parse({
+                    provider_error_patterns: { limit: "a", input: ["b", "c"] },
+                }).provider_error_patterns,
+            ).toEqual({ limit: "a", input: ["b", "c"] });
+            expect(
+                MagicContextConfigSchema.parse({
+                    provider_error_patterns: { limit: ["a", "b"], input: "c" },
+                }).provider_error_patterns,
+            ).toEqual({ limit: ["a", "b"], input: "c" });
+        });
+
+        it("parses input_cap and input_cap_cache_ttl_ms", () => {
+            expect(
+                MagicContextConfigSchema.parse({
+                    input_cap: { "example/model": 350_000 },
+                    input_cap_cache_ttl_ms: 14_400_000,
+                }),
+            ).toMatchObject({
+                input_cap: { "example/model": 350_000 },
+                input_cap_cache_ttl_ms: 14_400_000,
+            });
+            expect(MagicContextConfigSchema.safeParse({ input_cap: 500 }).success).toBe(false);
+            expect(MagicContextConfigSchema.safeParse({ input_cap: 1_023 }).success).toBe(false);
+            expect(MagicContextConfigSchema.safeParse({ input_cap: 1_024 }).success).toBe(true);
+        });
     });
 
     describe("valid config", () => {

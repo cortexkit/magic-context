@@ -374,3 +374,30 @@ export function formatCompactTokens(value: number): string {
     }
     return Math.round(value).toLocaleString();
 }
+
+/**
+ * Lower a resolved geometry to the request's new-context ceiling. The ceiling is
+ * the last cache-read count plus the configured input cap; a cold cache counts
+ * the whole prompt, so cachedTokens is zero.
+ */
+export function capGeometryForInputCap(
+    geometry: WindowGeometryResult | undefined,
+    inputCap: number | undefined,
+    cachedInputTokens: number,
+    cacheIsCold: boolean,
+): WindowGeometryResult | undefined {
+    if (inputCap === undefined || !geometry) return geometry;
+    const newTokenCeiling = (cacheIsCold ? 0 : Math.max(0, cachedInputTokens)) + inputCap;
+    // Never lower the window below the geometry plausibility floor, even if a
+    // hand-edited config slips under the schema minimum.
+    const usableSoft = Math.max(
+        MIN_PLAUSIBLE_CONTEXT_LIMIT,
+        Math.min(geometry.usableSoft, newTokenCeiling),
+    );
+    const usableHard = Math.max(usableSoft, Math.min(geometry.usableHard, newTokenCeiling));
+    return {
+        ...geometry,
+        usableSoft,
+        usableHard: Math.max(usableSoft, usableHard),
+    };
+}

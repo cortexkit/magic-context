@@ -123,6 +123,16 @@ describe("status view model", () => {
         ]);
     });
 
+    test("shows the effective input cap in Context Details", () => {
+        expect(rowLabels("Context Details", { inputCap: 350_000 })).toContain("Input cap");
+        const section = view({ inputCap: 350_000 }).sections.find(
+            (entry) => entry.title === "Context Details",
+        );
+        expect(section?.rows.find((row) => row.label === "Input cap")?.value).toBe(
+            "350k new tokens/request",
+        );
+    });
+
     test("carries the section rows the status view is made of", () => {
         expect(rowLabels("Tags")).toEqual(["Active", "Dropped", "Total"]);
         expect(rowLabels("Reductions")).toEqual(["Execute threshold", "Last reduce anchor"]);
