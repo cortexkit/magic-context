@@ -49,6 +49,9 @@ pub fn start<C: RunnerClient + Router + Send + Sync + 'static>(
     let journal = Arc::new(Journal::load(crate::agent_data::journal::path(
         context_path,
     )));
+    if let Some(contents) = journal.contents() {
+        db.with_connection(|conn| crate::agent_data::outgoing::reconcile(conn, &contents))?;
+    }
     journal.log_held(agent_data);
     crate::agent_data::source::sweep(context_path, &journal);
     let module = build(db, journal);

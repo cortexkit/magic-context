@@ -1,7 +1,5 @@
 use super::*;
 
-#[path = "finished_store_pin.rs"]
-mod finished_store_pin;
 use crate::summary::stretch::{fingerprint, writer_input};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -222,13 +220,11 @@ pub(super) fn runner_only_request() -> MoveRequest {
 }
 
 #[test]
-fn runner_only_move_preserves_base_store_reply_and_view_bytes() {
-    let _clock = writer::fixed_clock(writer::Clock::Stop, 1);
+fn runner_only_move_refuses_an_empty_chat_without_writing_either_store() {
     let temp = tempfile::tempdir().unwrap();
     let context = temp.path().join("context.db");
     let state = temp.path().join("sessions.db");
     let db = ContextDb::create_for_tests(&context).unwrap();
-    db.with_connection(|conn| conn.execute_batch("PRAGMA secure_delete=ON; UPDATE replica_state SET store_id='12345678901234567890123456789012'; UPDATE schema_migrations SET applied_at=0; VACUUM; PRAGMA wal_checkpoint(TRUNCATE)" )).unwrap();
     let store = Store::open(&state).unwrap();
     store
         .save(
@@ -239,49 +235,23 @@ fn runner_only_move_preserves_base_store_reply_and_view_bytes() {
             },
         )
         .unwrap();
-    let request = runner_only_request();
-    let config = crate::pass::Settings::default().into();
-    let moved = move_in(db, &store, &config, &request).unwrap();
-    let refusal = move_in(
-        ContextDb::open(&context).unwrap(),
+    let before = [read(&context), read(&state)];
+    let error = move_in(
+        db,
         &store,
-        &config,
-        &request,
+        &crate::pass::Settings::default().into(),
+        &runner_only_request(),
     )
     .unwrap_err();
-    assert!(refusal.starts_with("session_already_moved:"), "{refusal}");
-    drop(store);
-    // The logical pin covers every readable row, including rowids. The
-    // physical pin also catches changes to data SQLite no longer references.
-    let context_bytes = read(&context);
-    finished_store_pin::assert_finished_context(
-        &context,
-        include_str!("../../testdata/harness-change-move/runner-only-full.json"),
+    assert_eq!(
+        error,
+        "invalid_request: A move must change the harness or the session name; use rekey-runner to change only the runner."
     );
-    // The physical file pin includes the current migration and bookkeeping.
-    // Only the projected rows pin compares this store with the schema-113 mover.
-    compare_pin(
-        "MC_CAPTURE_RUNNER_ONLY_COMPAT",
-        include_str!("../../testdata/harness-change-move/runner-only-bytes.sha256"),
-        [
-            ("context.db", context_bytes),
-            ("sessions.db", read(&state)),
-            ("reply", serde_json::to_vec(&moved).unwrap()),
-            ("view", serde_json::to_vec(&moved.view).unwrap()),
-        ],
-    );
-    compare_pin(
-        "MC_CAPTURE_RUNNER_ONLY_113",
-        include_str!("../../testdata/harness-change-move/runner-only-113.sha256"),
-        [(
-            "context.db projected rows",
-            canonical_context(&context, true),
-        )],
-    );
+    assert!([read(&context), read(&state)] == before);
 }
 
 #[test]
-fn runner_only_move_keeps_the_occupied_context_refusal() {
+fn runner_only_move_refuses_before_checking_for_occupied_context() {
     let temp = tempfile::tempdir().unwrap();
     let context = temp.path().join("context.db");
     let state = temp.path().join("sessions.db");
@@ -298,9 +268,6 @@ fn runner_only_move_keeps_the_occupied_context_refusal() {
         &runner_only_request(),
     )
     .unwrap_err();
-    assert_eq!(
-        error,
-        "target_exists: notes already holds rows under opencode2/shared"
-    );
+    assert_eq!(error, format!("invalid_request: {RUNNER_ONLY_GUIDANCE}"));
     assert!([read(&context), read(&state)] == before);
 }

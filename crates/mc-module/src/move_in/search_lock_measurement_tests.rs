@@ -22,6 +22,7 @@ struct Sample {
     phase: String,
     held: Duration,
     work: Work,
+    statements: usize,
     leaves: u64,
     crossings: u64,
 }
@@ -31,6 +32,7 @@ struct Profile {
     pending: Work,
     samples: Vec<Sample>,
     written: u64,
+    statements: usize,
 }
 
 thread_local! {
@@ -97,10 +99,32 @@ pub(crate) fn transaction_sample(conn: &Connection, phase: &str, held: Duration,
             phase: phase.into(),
             held,
             work,
+            statements: profile.statements,
             leaves,
             crossings,
         });
     });
+}
+
+fn count_statements(event: TraceEvent<'_>) {
+    if let TraceEvent::Stmt(stmt, fallback) = event {
+        if fallback.starts_with("--") {
+            return;
+        }
+        PROFILE.with(|profile| {
+            let Ok(mut profile) = profile.try_borrow_mut() else {
+                return;
+            };
+            let Some(profile) = profile.as_mut() else {
+                return;
+            };
+            match stmt.sql().trim() {
+                "BEGIN IMMEDIATE" => profile.statements = 0,
+                "COMMIT" | "ROLLBACK" => {}
+                _ => profile.statements += 1,
+            }
+        });
+    }
 }
 
 fn structure(conn: &Connection) -> (Vec<u64>, u64) {
@@ -178,6 +202,9 @@ fn runner_move_search_index_lock_measurement() {
     assert!([1, 10].contains(&scale));
     let samples =
         std::env::var("MC_MOVE_SEARCH_SAMPLES").map_or(3, |count| count.parse::<usize>().unwrap());
+    // Measure the mover's start transaction on the full fixture without
+    // timing the independent index append or replaying every move batch.
+    let ready_only = std::env::var_os("MC_MOVE_SEARCH_READY_ONLY").is_some();
     let messages = 30_000 * scale;
     let other_search = 2_000_000 * scale;
     let cases: &[bool] = if scale == 1 { &[false, true] } else { &[false] };
@@ -208,7 +235,7 @@ fn runner_move_search_index_lock_measurement() {
         let (before, written) = structure(&conn);
         drop(conn);
         eprintln!("MOVE_SEARCH_FIXTURE scale={scale} oversized={oversized} messages={messages} other_search={other_search} segments={before:?}");
-        if !oversized {
+        if !oversized && !ready_only {
             measure_appends(&base, scale);
         }
         for changes_id in [true, false] {
@@ -218,6 +245,10 @@ fn runner_move_search_index_lock_measurement() {
                 let context = dir.path().join("context.db");
                 std::fs::copy(&base, &context).unwrap();
                 let db = ContextDb::open_for_move(&context).unwrap();
+                db.with_connection(|conn| {
+                    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_statements))
+                        .unwrap();
+                });
                 let store = Store::open(&dir.path().join("sessions.db")).unwrap();
                 let label = format!(
                     "scale={scale} oversized={oversized} changed_id={changes_id} sample={sample}"
@@ -228,18 +259,33 @@ fn runner_move_search_index_lock_measurement() {
                         pending: Work::default(),
                         samples: Vec::new(),
                         written,
+                        statements: 0,
                     })
                 });
                 let started = Instant::now();
+                #[cfg(feature = "context-db-timing")]
+                let transactions = crate::context_db::timing::transactions();
+                if ready_only {
+                    exit_after_phase("stage/ready");
+                }
                 let moved = move_in(
                     db,
                     &store,
                     &crate::pass::Settings::default().into(),
                     &request,
-                )
-                .unwrap();
+                );
                 let wall = started.elapsed();
-                assert!(!moved.source_advanced && moved.late_source_rows.is_empty());
+                if ready_only {
+                    let stopped = moved.unwrap_err();
+                    assert!(stopped.starts_with(MOVE_INCOMPLETE), "{stopped}");
+                    assert!(
+                        stopped.contains("simulated process exit after commit"),
+                        "{stopped}"
+                    );
+                } else {
+                    let moved = moved.unwrap();
+                    assert!(!moved.source_advanced && moved.late_source_rows.is_empty());
+                }
                 let profile = PROFILE.with_borrow_mut(Option::take).unwrap();
                 let after = structure(&Connection::open(context).unwrap()).0;
                 eprintln!(
@@ -247,6 +293,14 @@ fn runner_move_search_index_lock_measurement() {
                     wall.as_secs_f64() * 1000.0
                 );
                 report(&label, &profile.samples);
+                #[cfg(feature = "context-db-timing")]
+                for transaction in transactions
+                    .take()
+                    .iter()
+                    .filter(|tx| tx.phase == "stage/ready")
+                {
+                    eprintln!("MOVE_READY_ROWS {label} rows={}", transaction.rows);
+                }
             }
         }
     }
@@ -285,7 +339,7 @@ fn report(label: &str, samples: &[Sample]) {
 
 fn print_sample(label: &str, kind: &str, details: &str, sample: &Sample) {
     let Work { bytes, rows, units } = sample.work;
-    eprintln!("{kind} {label} {details} hold_ms={:.3} bytes={bytes} rows={rows} units={units} leaves={} crossings={}", sample.held.as_secs_f64()*1000.0, sample.leaves, sample.crossings);
+    eprintln!("{kind} {label} {details} hold_ms={:.3} statements={} bytes={bytes} rows={rows} units={units} leaves={} crossings={}", sample.held.as_secs_f64()*1000.0, sample.statements, sample.leaves, sample.crossings);
 }
 
 fn append_trace(event: TraceEvent<'_>) {
@@ -329,7 +383,9 @@ fn measure_appends(base: &std::path::Path, scale: i64) {
         conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
             .unwrap();
         let holds = APPENDS.with_borrow_mut(|(_, samples)| std::mem::take(samples));
-        assert_eq!(holds.len(), 1);
+        // The text cap fits five 50,000-byte entries per write. The ordinary
+        // append still fits in one transaction.
+        assert_eq!(holds.len(), if large { 40 } else { 1 });
         let stored: i64 = conn
             .query_row(
                 "SELECT sum(length(CAST(c4 AS blob))) FROM message_history_fts_content WHERE c0=?1",
@@ -341,6 +397,7 @@ fn measure_appends(base: &std::path::Path, scale: i64) {
             crate::search::messages::watermark(&conn, session).unwrap(),
             200
         );
-        eprintln!("MOVE_SEARCH_APPEND scale={scale} large={large} rows=200 text_bytes={stored} hold_ms={:.3}", holds[0].as_secs_f64()*1000.0);
+        let longest = holds.iter().max().unwrap();
+        eprintln!("MOVE_SEARCH_APPEND scale={scale} large={large} rows=200 text_bytes={stored} transactions={} hold_ms={:.3}", holds.len(), longest.as_secs_f64()*1000.0);
     }
 }

@@ -257,11 +257,9 @@ pub(crate) fn parse(
             "The list moves other chats than the request's source and destination.",
         ));
     }
-    if (from_harness == request.session.harness && from_session == request.session.session)
-        || !request.translates_ids()
-    {
+    if !request.changes_name() {
         return Err(unreadable(
-            "The list keeps the chat's name; this service moves a chat only to a new name.",
+            crate::move_in::RUNNER_ONLY_GUIDANCE,
             Some(json!({"cause": "name_kept"})),
         ));
     }

@@ -290,11 +290,74 @@ fn read_context(
         // A session-store sidecar means the module may still be running, so
         // report sharing state only when neither store has signs of an active writer.
         sharing(conn, unix_ms, findings)?;
+        stale_local_moves(conn, unix_ms, findings)?;
         let plans = retire_left_stored(conn, sessions_unknown, findings)?;
         search_rows_without_owner(conn, findings)?;
         return Ok(plans);
     }
     Ok(Default::default())
+}
+
+fn stale_local_moves(
+    conn: &Connection,
+    unix_ms: i64,
+    findings: &mut Vec<Finding>,
+) -> rusqlite::Result<()> {
+    use crate::move_in::{fence_key, FENCE_PREFIX};
+
+    const TEN_MINUTES_MS: u64 = 10 * 60 * 1_000;
+    let Ok(now) = u64::try_from(unix_ms) else {
+        return Ok(());
+    };
+    let end = format!("{};", FENCE_PREFIX.trim_end_matches(':'));
+    let mut statement = conn.prepare(
+        "SELECT key,value FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1
+         WHERE key >= ?1 AND key < ?2 ORDER BY key",
+    )?;
+    let mut scan = statement.query(rusqlite::params![FENCE_PREFIX, end])?;
+    let mut seen = 0;
+    let mut names = Vec::new();
+    while let Some(row) = scan.next()? {
+        let key: String = row.get(0)?;
+        let raw: String = row.get(1)?;
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if record["state"] != "moving"
+            || !record["prepared"]["moved_at"]
+                .as_u64()
+                .is_some_and(|start| now.saturating_sub(start) > TEN_MINUTES_MS)
+        {
+            continue;
+        }
+        let (Some(from), Some(source), Some(to), Some(target)) = (
+            record["source_harness"].as_str(),
+            record["source_session"].as_str(),
+            record["harness"].as_str(),
+            record["session"].as_str(),
+        ) else {
+            continue;
+        };
+        if key != fence_key(from, source) {
+            continue;
+        }
+        seen += 1;
+        if names.len() + 2 < MOST_EVIDENCE {
+            let chat = |harness: &str, session: &str| {
+                let name = format!("{harness}/{session}");
+                EvidenceValue::Ref(name[..name.floor_char_boundary(256)].to_owned())
+            };
+            names.push(evidence(&format!("source_{seen}"), chat(from, source)));
+            names.push(evidence(&format!("destination_{seen}"), chat(to, target)));
+        }
+    }
+    if seen != 0 {
+        let mut details = vec![count("count", seen)];
+        details.extend(names);
+        findings.push(finding("moves.unfinished_local", Severity::Warning,
+            "A chat move has been unfinished for more than 10 minutes. Send the same move request again to finish it.", details));
+    }
+    Ok(())
 }
 
 fn search_rows_without_owner(
@@ -1030,3 +1093,7 @@ fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusq
 #[cfg(test)]
 #[path = "stores_retire_tests.rs"]
 mod retire_tests;
+
+#[cfg(test)]
+#[path = "install_marker_tests.rs"]
+mod install_marker_tests;

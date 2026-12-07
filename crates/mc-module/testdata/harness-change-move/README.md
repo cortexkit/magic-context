@@ -13,8 +13,8 @@ watch gets one change notification. Each recording also moves
 `claude-code/app-target` to `opencode2/app-return` and captures the refusal
 from a cold restart and from the earliest name after Setup.
 
-`apps-runner-only.json` was recorded on the pre-hold build for a move that
-changes only the runner, keeping both harness and session ID. The current
-test compares its reads and lists to that recording byte for byte.
+`apps-runner-only.json` records a host import that keeps both harness and
+session ID. Its list has no source runner entries. The current test compares
+its reads and lists to that recording byte for byte.
 
 App recordings normalize only `as_of_ms` and process-specific watch cursors.

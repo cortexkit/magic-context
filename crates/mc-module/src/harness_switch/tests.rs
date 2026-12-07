@@ -1125,6 +1125,34 @@ async fn the_recorded_samples_are_what_the_code_answers() {
     ));
     drop(hold);
 
+    // The switch's in-memory gate does not know this install claim. The
+    // mover must still refuse in the transaction that would put up its fences.
+    let durable = Fixture::new();
+    let durable_params = forward("switch-install-claim");
+    assert_eq!(
+        settle(&durable, MOVE_CHECK, &durable_params).await,
+        Ok(ok_check())
+    );
+    let conn = Connection::open(durable.path("context.db")).unwrap();
+    let cut = "d4e5f60718293a4b5c6d7e8f901123456";
+    crate::retire::rows::name_plan(
+        &conn,
+        &["cc-synthetic".to_owned()],
+        &crate::agent_data::install::key(cut, "claude-code", "cc-synthetic"),
+    )
+    .unwrap();
+    let before = durable.dump();
+    let refusal = durable
+        .outcome(MOVE_RUN, &durable_params)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, CHAT_HELD, "{refusal:?}");
+    assert_eq!(durable.dump(), before);
+    samples.push((
+        "refusal-chat-held-durable-install.json",
+        refused(MOVE_RUN, &durable_params, &refusal),
+    ));
+
     // The mover refuses before any write: the destination already has state.
     let target = forward("switch-6");
     assert_eq!(settle(&fixture, MOVE_CHECK, &target).await, Ok(ok_check()));

@@ -376,6 +376,10 @@ fn a_list_that_keeps_the_chats_name_is_refused() {
     let refusal = parse(kept.to_string().as_bytes(), &source(), &same).unwrap_err();
     assert_eq!(refusal.code, LIST_UNREADABLE, "{refusal:?}");
     assert_eq!(refusal.detail, Some(json!({"cause": "name_kept"})));
+    assert!(refusal
+        .message
+        .contains("must change the harness or the session name"));
+    assert!(refusal.message.contains("rekey-runner"));
 }
 
 /// A runner that answers each page with the next raw reply body, passed

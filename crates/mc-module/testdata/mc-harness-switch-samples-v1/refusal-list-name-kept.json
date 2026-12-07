@@ -4,7 +4,7 @@
     "detail": {
       "cause": "name_kept"
     },
-    "message": "The list keeps the chat's name; this service moves a chat only to a new name."
+    "message": "A move must change the harness or the session name; use rekey-runner to change only the runner."
   },
   "request": {
     "method": "move.check",
