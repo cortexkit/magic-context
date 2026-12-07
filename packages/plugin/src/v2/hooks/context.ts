@@ -130,6 +130,7 @@ import {
     snapshotRefusalHistory,
     withProviderRefusalPass,
 } from "../../hooks/magic-context/provider-refusal-count";
+import { createV2HistorianReader } from "../../hooks/magic-context/raw-historian-read";
 import { setBoundedRawMessageProvider } from "../../hooks/magic-context/read-session-chunk";
 import {
     estimateTokens,
@@ -259,6 +260,7 @@ import { createHiddenChildSweeper, HIDDEN_CHILD_SWEEP_INTERVAL_MS } from "../hid
 import {
     createLateHiddenExecutor,
     createV2HiddenCompletionExecutor,
+    settleWithin,
     type V2HiddenCompletionExecutor,
 } from "../hidden-completion";
 import { HiddenModelActivity, waitForEventSubscriptionRetry } from "../hidden-model-activity";
@@ -1185,6 +1187,7 @@ const contextDisposalOrder = [
     "idle",
     "abortUsage",
     "hidden",
+    "historianReader",
     "joinUsage",
     "rpc",
     "transform",
@@ -1202,7 +1205,11 @@ const contextDisposalOrder = [
 type ContextCleanup = Partial<
     Record<
         (typeof contextDisposalOrder)[number],
-        (failedSetup: boolean, deadlinePassed: () => boolean) => void | Promise<void>
+        (
+            failedSetup: boolean,
+            deadlinePassed: () => boolean,
+            remainingMs: () => number,
+        ) => void | Promise<void>
     >
 >;
 export async function registerContext(context: V2Context) {
@@ -1271,6 +1278,7 @@ export async function registerContext(context: V2Context) {
     const drainContext = async (failedSetup: boolean, outerDeadline?: number) => {
         const startedAt = performance.now();
         const deadline = outerDeadline ?? startedAt + SHUTDOWN_WAIT_MS;
+        const remainingMs = () => Math.max(0, deadline - performance.now());
         const elapsed = Promise.withResolvers<false>();
         let expired = false;
         const observeDeadline = () => {
@@ -1298,7 +1306,7 @@ export async function registerContext(context: V2Context) {
                     log(`[magic-context] v2 ${resource} cleanup failed (${kind})`);
                 };
                 try {
-                    const drain = cleanup[resource]?.(failedSetup, observeDeadline);
+                    const drain = cleanup[resource]?.(failedSetup, observeDeadline, remainingMs);
                     if (!drain) continue;
                     const watched = Promise.resolve(drain).then(
                         () => true,
@@ -1641,6 +1649,12 @@ async function setupContext(
     });
     let hiddenAgentsReady: Promise<void> | undefined;
     const readerPool = new V2StoreReaderPool();
+    const historianReads = createV2HistorianReader(isDisposed);
+    cleanup.historianReader = (_failedSetup, deadlinePassed, remainingMs) =>
+        settleWithin(historianReads.stop(), Math.min(2_000, remainingMs())).then((joined) => {
+            if (!joined && !deadlinePassed())
+                log("[magic-context] v2 historian reader still running after cleanup");
+        });
     let poolDrainExpired = false;
     cleanup.readerPool = (_failedSetup, deadlinePassed) => {
         const drain = readerPool.closeWhenIdle(STORE_POOL_DISPOSE_WAIT_MS);
@@ -1974,14 +1988,10 @@ async function setupContext(
     // Commands can precede the first context pass after a restart. Their background
     // historian reads need the same durable v2 source as automatic historian work.
     const prepareHistorySession = (sessionID: string): void => {
-        if (!rawProviders.has(sessionID))
-            rawProviders.set(
-                sessionID,
-                setBoundedRawMessageProvider(
-                    sessionID,
-                    createV2RawMessageProvider(pagedRead, sessionID),
-                ),
-            );
+        if (rawProviders.has(sessionID)) return;
+        const provider = createV2RawMessageProvider(pagedRead, sessionID);
+        if (provider.workerSource) provider.workerSource.historian = historianReads;
+        rawProviders.set(sessionID, setBoundedRawMessageProvider(sessionID, provider));
     };
     if (db && isDatabasePersisted(db)) {
         const backfillDb = db;
@@ -2631,6 +2641,7 @@ async function setupContext(
                                 failures.push(error);
                             }
                             try {
+                                historianReads.forget(sessionID);
                                 rawProviders.get(sessionID)?.();
                                 rawProviders.delete(sessionID);
                                 usage.delete(sessionID);

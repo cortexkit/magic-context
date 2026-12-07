@@ -1,11 +1,11 @@
-import { afterEach, describe, expect, jest, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MessageChannel, type Worker } from "node:worker_threads";
-import { reuseWorker } from "./reusable-worker";
+import { MessageChannel, Worker } from "node:worker_threads";
+import { createReusableWorkerScope, reuseWorker } from "./reusable-worker";
 import { withTestTempDir } from "./test-temp-dir";
 
 const entry = new URL("./reusable-worker.fixture.ts", import.meta.url);
@@ -30,6 +30,70 @@ describe("reusable job workers", () => {
         const second = await result(start(path, { value: "second" }));
         expect(second.threadId).toBe(first.threadId);
         expect(second.value).toBe("second");
+    });
+
+    test("a scoped reader reuses one thread and joins its exit on stop", async () => {
+        const scope = createReusableWorkerScope();
+        try {
+            const first = await result(scope.reuse(entry, { workerData: { path: "source-a" } }));
+            const held = scope.reuse(entry, {
+                workerData: { path: "source-b", hang: true, acknowledgeHang: true },
+            });
+            const events: string[] = [];
+            held.once("exit", () => events.push("exit"));
+            const [reply] = await once(held, "message");
+            expect(reply).toEqual({ threadId: first.threadId, hanging: true });
+            await scope.stop();
+            events.push("stop complete");
+            expect(events).toEqual(["exit", "stop complete"]);
+            expect(() => scope.reuse(entry, {})).toThrow("worker scope is stopped");
+        } finally {
+            await scope.stop();
+        }
+    });
+
+    test("a scoped reader replaces an idle worker before exit and joins both on stop", async () => {
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const scope = createReusableWorkerScope();
+        const terminate = Worker.prototype.terminate;
+        const release = Promise.withResolvers<void>();
+        let retiring: Worker | undefined;
+        let oldExit: Promise<unknown> | undefined;
+        const replacementExit = Promise.withResolvers<void>();
+        const end = spyOn(Worker.prototype, "terminate").mockImplementation(function (
+            this: Worker,
+        ) {
+            if (!retiring) {
+                retiring = this;
+                oldExit = once(this, "exit");
+                return release.promise.then(() => terminate.call(this));
+            }
+            if (this === retiring) return release.promise.then(() => 0);
+            this.once("exit", replacementExit.resolve);
+            return terminate.call(this);
+        });
+        try {
+            const run = () => result(scope.reuse(entry, { workerData: { value: "read" } }));
+            const first = await run();
+            jest.advanceTimersByTime(60_000);
+            expect(retiring?.threadId).toBe(first.threadId);
+            const next = await run();
+            expect(next.threadId).not.toBe(first.threadId);
+            expect(next.value).toBe("read");
+
+            const order: string[] = [];
+            const exited = oldExit?.then(() => order.push("old exit"));
+            const stopped = scope.stop().then(() => order.push("stopped"));
+            await replacementExit.promise;
+            release.resolve();
+            await Promise.all([exited, stopped]);
+            expect(order).toEqual(["old exit", "stopped"]);
+        } finally {
+            release.resolve();
+            end.mockRestore();
+            await scope.stop();
+            await oldExit;
+        }
     });
 
     test("replaces a crashed worker and fails its job", async () => {
@@ -95,6 +159,30 @@ describe("reusable job workers", () => {
         ]);
         expect(a.threadId).toBe(b.threadId);
         expect([a.value, b.value]).toEqual(["a", "b"]);
+    });
+
+    test("a scoped worker starts queued jobs in arrival order", async () => {
+        const scope = createReusableWorkerScope();
+        try {
+            const shared = new SharedArrayBuffer(4);
+            const held = scope.reuse(entry, { workerData: { shared } });
+            const [reply] = await once(held, "message");
+            expect(reply.shared).toBe(0);
+            const heldExit = once(held, "exit");
+            const order: string[] = [];
+            const enqueue = (value: string) => {
+                const job = scope.reuse(entry, { workerData: { value } });
+                job.once("message", (message) => order.push(message.value));
+                return once(job, "exit");
+            };
+            const first = enqueue("first");
+            const second = enqueue("second");
+            held.postMessage({ read: true });
+            await Promise.all([heldExit, first, second]);
+            expect(order).toEqual(["first", "second"]);
+        } finally {
+            await scope.stop();
+        }
     });
 
     test("a crash does not fail a queued job that never entered the thread", async () => {
