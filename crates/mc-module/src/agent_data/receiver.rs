@@ -44,8 +44,9 @@
 //!
 //! On a repeat of `activate` or at startup ([`super::Service::recover`]),
 //! first check the claims again, then resume at step 5 from the saved cursor.
-//! No receipt exists before step 7, so a repeat after a failure finishes
-//! the remaining work instead of replaying success.
+//! No activation receipt (the saved record that `activate` succeeded) is
+//! written before step 7, so a repeat after a failure finishes the remaining
+//! work instead of answering with a success that never completed.
 //!
 //! Reads and writes of `context.db` run on a blocking thread over a
 //! connection of their own, as on the source.

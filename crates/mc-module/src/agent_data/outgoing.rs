@@ -158,8 +158,9 @@ pub(super) fn lift(
     Ok(())
 }
 
-/// On startup the durable journal is authoritative. Read just the outgoing
-/// family and repair the differences in small transactions before serving.
+/// On startup the journal file is authoritative. Read only the outgoing hold
+/// records from `context.db` (not the whole metadata table) and repair the
+/// differences in small transactions before the module serves.
 pub(crate) fn reconcile(conn: &mut Connection, contents: &Contents) -> Result<usize, String> {
     let held = active(contents);
     // A retired chat stays closed even if its old journal tombstone is kept.

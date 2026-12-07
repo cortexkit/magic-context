@@ -232,8 +232,9 @@ async fn prepare_one<H: Host>(
     check_running(host, r, session, parked.as_ref())?;
     check_facts(db, r, session).await?;
     switch_refusal(host.journal().gate(), r, session)?;
-    // 2. First take the SQLite owner, so a competing local move and this
-    // freeze have one ordering point. Reserve and read only after the freeze.
+    // 2. First record this move's hold on the chat in `context.db`, so a
+    // competing local move and this freeze are ordered by one SQLite write
+    // lock. Reserve and read only after the freeze.
     #[cfg(test)]
     crash::point("prepare ready to freeze").await;
     let at = session.clone();

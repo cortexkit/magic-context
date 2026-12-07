@@ -470,8 +470,11 @@ impl Journal {
         self.contents.lock().expect("agent-data journal").clone()
     }
 
-    /// A failed journal write may already have renamed the new file before
-    /// reporting a sync failure. Keep the store's owner if it did.
+    /// What the journal file on disk holds now, which can be newer than the
+    /// copy in memory: a failed journal write may already have renamed the new
+    /// file into place before it reported a sync failure. A caller that
+    /// decides whether to keep a chat's outgoing hold record in `context.db`
+    /// reads this, so a hold the file already records is not dropped.
     pub(super) fn durable_contents(&self) -> Option<Contents> {
         match &self.path {
             Some(path) => read(path).ok(),
