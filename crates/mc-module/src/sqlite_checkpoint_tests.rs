@@ -115,6 +115,7 @@ fn fixture_source(path: &str) -> bool {
         path.to_str().unwrap(),
         "context_db_creation_probe.rs"
             | "store_commit_probe.rs"
+            | "harness_switch/rehearsal_fixture.rs"
             | "legacy_projects/r2_joins_perf.rs"
             | "move_in/finished_store_pin.rs"
             | "retire/metadata_test_guard.rs"
