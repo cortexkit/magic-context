@@ -680,3 +680,35 @@ async fn a_file_size_written_with_a_fraction_is_no_size() {
         );
     }
 }
+
+/// On several threads a caller can join a read in the instant it ends for
+/// want of callers. That caller still has time, so it reads again and gets
+/// the pack, as it would have alone; it never takes the `loading` meant for
+/// the callers that left.
+#[tokio::test(start_paused = true)]
+async fn a_caller_that_joins_a_read_as_it_ends_for_want_of_callers_reads_again() {
+    let pack = legal(|_| {});
+    let fake = Fake::serving(&[&pack]);
+    let loader: Arc<Loader> = Arc::default();
+    // A read in flight that is about to end because its callers left.
+    let ending = Inflight::new();
+    loader
+        .lock()
+        .inflight
+        .insert(pack.pack.clone(), ending.clone());
+    let caller = {
+        let (loader, fake, pin) = (loader.clone(), fake.clone(), pack.pack.clone());
+        tokio::spawn(async move { loader.get(fake, &pin, &[], far()).await })
+    };
+    for _ in 0..100 {
+        if *ending.waiters.borrow() == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(*ending.waiters.borrow(), 1, "the caller joined the read");
+    loader.finish(&pack.pack, &ending, Err(Failure::loading()));
+    let held = caller.await.unwrap().expect("read again and loaded");
+    assert_eq!(held.package().env["name"], "@acme/memory-legal");
+    assert_eq!(fake.reads_of("ck.json").len(), 1, "one new read");
+}

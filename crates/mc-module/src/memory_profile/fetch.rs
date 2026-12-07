@@ -813,9 +813,19 @@ impl Loader {
         if !pack.valid() {
             return Err(Failure::invalid_pin());
         }
-        match self.join(source, pack, deadline) {
-            Ok((inflight, waiting)) => self.wait(inflight, waiting, deadline).await,
-            Err(outcome) => outcome,
+        loop {
+            let outcome = match self.join(source.clone(), pack, deadline) {
+                Ok((inflight, waiting)) => self.wait(inflight, waiting, deadline).await,
+                Err(outcome) => return outcome,
+            };
+            // A read ends as `loading` before its result only when every
+            // caller it counted had left. A caller that joined as it ended
+            // still has time, so it starts the read again instead of taking
+            // an answer that depends on when the others left.
+            match &outcome {
+                Err(failure) if failure.code == "loading" && Instant::now() < deadline => {}
+                _ => return outcome,
+            }
         }
     }
 
@@ -931,7 +941,8 @@ impl Loader {
     }
 
     /// Read `pack`'s own part, trying a read that may succeed later again
-    /// with growing pauses while a caller still waits.
+    /// with growing pauses while a caller still waits. Once none waits, it
+    /// ends as `loading`, whatever the last try's failure was.
     async fn run(
         self: &Arc<Self>,
         source: Arc<dyn PackSource>,
@@ -947,7 +958,7 @@ impl Loader {
                 outcome => return outcome,
             };
             if !inflight.wanted() {
-                return Err(failure);
+                return Err(Failure::loading());
             }
             if !reported && started.elapsed() >= REPORT_AFTER {
                 reported = true;
@@ -961,7 +972,7 @@ impl Loader {
             }
             tokio::select! {
                 biased;
-                () = inflight.abandoned() => return Err(failure),
+                () = inflight.abandoned() => return Err(Failure::loading()),
                 () = tokio::time::sleep(pause) => {}
             }
             pause = (pause * 2).min(MAX_RETRY);
