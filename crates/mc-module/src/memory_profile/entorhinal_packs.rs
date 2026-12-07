@@ -79,11 +79,15 @@ pub(crate) fn member_request(archive_sha256: &str, path: &str, offset: u64, leng
 
 /// Entorhinal's answer: `{"result": {bytes, offset, total}}` with the bytes
 /// in standard base64, or a refusal `{code, message, detail?}`. Anything
-/// else is no answer.
+/// else is no answer: a reply that is not strict JSON (one that repeats a
+/// key), or one that carries both a result and a refusal.
 pub(crate) fn decode(reply: &[u8]) -> Result<Chunk, ReadError> {
-    let Ok(reply) = serde_json::from_slice::<Value>(reply) else {
+    let Ok(reply) = crate::strict_json::from_slice(reply) else {
         return Err(ReadError::NotAnswering);
     };
+    if reply.get("result").is_some() && reply.get("code").is_some() {
+        return Err(ReadError::NotAnswering);
+    }
     if let Some(result) = reply.get("result") {
         let bytes = result["bytes"]
             .as_str()

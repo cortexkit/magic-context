@@ -214,3 +214,24 @@ async fn a_refused_manifest_means_the_pack_is_not_served_and_is_not_retried() {
         assert_eq!(calls.len(), 1, "{code}: one read, nothing parsed");
     }
 }
+
+#[test]
+fn a_reply_that_repeats_a_key_or_carries_both_answers_is_no_answer() {
+    let served = recorded("records.json", "whole_member")["reply_bytes"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(decode(served.as_bytes()).is_ok());
+    for reply in [
+        served.replacen(r#""total":"#, r#""total":1,"total":"#, 1),
+        served.replacen(r#"{"result""#, r#"{"result":{},"result""#, 1),
+        served.replacen('{', r#"{"code":"member_not_found","#, 1),
+    ] {
+        assert_ne!(reply, served);
+        assert_eq!(
+            decode(reply.as_bytes()),
+            Err(ReadError::NotAnswering),
+            "{reply}"
+        );
+    }
+}

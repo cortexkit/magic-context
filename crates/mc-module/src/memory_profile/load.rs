@@ -57,8 +57,28 @@ pub(crate) struct Package {
 
 impl Package {
     pub fn decode(ck: &[u8], files: BTreeMap<String, Vec<u8>>) -> Result<Self> {
-        let env: Value = serde_json::from_slice(ck)
-            .map_err(|e| refuse("profile_schema_invalid", e.to_string()))?;
+        let env = Self::read_manifest(ck)?;
+        Self::from_manifest(ck, env, files)
+    }
+
+    /// `ck` read by the module's strict JSON reader (a repeated key at any
+    /// depth is refused), with every number the schema could accept as an
+    /// integer held as that exact integer, so each later reader of an
+    /// integer field reads the value the schema accepted.
+    pub(crate) fn read_manifest(ck: &[u8]) -> Result<Value> {
+        let mut env = crate::strict_json::from_slice(ck)
+            .map_err(|error| refuse("profile_schema_invalid", error))?;
+        crate::strict_json::integral_numbers_as_integers(&mut env);
+        Ok(env)
+    }
+
+    /// The package of `ck`, whose manifest `env` was read from it by
+    /// [`Self::read_manifest`], and its files.
+    pub(crate) fn from_manifest(
+        ck: &[u8],
+        env: Value,
+        files: BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self> {
         let pkg = Self {
             env,
             files,

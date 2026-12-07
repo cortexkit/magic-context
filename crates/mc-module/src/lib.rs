@@ -157,6 +157,7 @@ pub mod start;
 mod stop_session;
 pub mod store;
 mod store_text;
+mod strict_json;
 pub mod summary;
 mod synapse_catalog;
 #[cfg(test)]

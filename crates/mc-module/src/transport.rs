@@ -2571,6 +2571,58 @@ impl Handler {
         Some(self.module.app_read().pack_change_preview(params).await)
     }
 
+    /// The answer of every route that needs no more of the request than its
+    /// channel and body, in the order `handle` asks them: the pack preview,
+    /// the catalog consumer, flows, the attribution read and commands. A
+    /// command that deletes data asks the computer's check through `check`.
+    /// `None` leaves the request to the session and tool routes, which need
+    /// the request's context.
+    async fn routed(
+        &self,
+        channel: u16,
+        body: &[u8],
+        check: crate::user_commands::delete_approval::Check<'_>,
+    ) -> Option<HandlerOutcome> {
+        let answer = match self.pack_preview_dispatch(channel, body).await {
+            Some(answer) => Some(answer),
+            None => self.catalog_consumer_dispatch(channel, body).await,
+        };
+        if let Some(answer) = answer {
+            return Some(match answer {
+                Ok(result) => HandlerOutcome::Response(crate::app_read::result_bytes(result)),
+                Err(error) => match error.detail {
+                    Some(detail) => HandlerOutcome::ErrorWithDetail {
+                        code: error.code,
+                        message: error.message,
+                        detail,
+                    },
+                    None => HandlerOutcome::Error {
+                        code: error.code,
+                        message: error.message,
+                    },
+                },
+            });
+        }
+        if let Some(answer) = self.flow_request(channel, body).await {
+            return Some(answer);
+        }
+        if let Some(answer) = self.attribution_read(channel, body) {
+            return Some(answer);
+        }
+        self.command_with_check(channel, body, check)
+            .await
+            .map(|answer| match answer {
+                Ok(value) => {
+                    HandlerOutcome::Response(serde_json::to_vec(&value).expect("command reply"))
+                }
+                Err(error) => HandlerOutcome::ErrorWithDetail {
+                    code: error.code,
+                    message: error.message,
+                    detail: error.detail.unwrap_or(Value::Null),
+                },
+            })
+    }
+
     /// `catalog_consumer.check` or `catalog_consumer.prefetch` on a bound
     /// catalog consumer route: the answer or the refusal. `None` for any
     /// other channel.
@@ -2587,7 +2639,18 @@ impl Handler {
         {
             return None;
         }
-        let mut request = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+        // Read strictly, like every document the memory pack checks read: a
+        // repeated key is refused, never resolved to its last value.
+        let mut request = match crate::strict_json::from_slice(body) {
+            Ok(request) => request,
+            Err(_) => {
+                return Some(Err(Refusal::new(
+                    "invalid_params",
+                    "The request is not strict JSON: it does not parse, or it repeats a key.",
+                    None,
+                )))
+            }
+        };
         let method = match request.get("method").and_then(Value::as_str) {
             Some(method) if crate::memory_profile::consumer::OPS.contains(&method) => {
                 method.to_owned()
@@ -3882,48 +3945,16 @@ impl ModuleHandler for Handler {
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         let started = Instant::now();
         let channel = ctx.route_handle().channel;
-        let outcome = if let Some(answer) = match self.pack_preview_dispatch(channel, &body).await {
-            Some(answer) => Some(answer),
-            None => self.catalog_consumer_dispatch(channel, &body).await,
-        } {
-            match answer {
-                Ok(result) => HandlerOutcome::Response(crate::app_read::result_bytes(result)),
-                Err(error) => match error.detail {
-                    Some(detail) => HandlerOutcome::ErrorWithDetail {
-                        code: error.code,
-                        message: error.message,
-                        detail,
-                    },
-                    None => HandlerOutcome::Error {
-                        code: error.code,
-                        message: error.message,
-                    },
-                },
-            }
-        } else if let Some(answer) = self.flow_request(channel, &body).await {
-            answer
-        } else if let Some(answer) = self.attribution_read(channel, &body) {
-            answer
-        } else if let Some(answer) = self
-            .command_with_check(
+        let outcome = match self
+            .routed(
                 channel,
                 &body,
                 crate::user_commands::delete_approval::Check::Daemon(&ctx),
             )
             .await
         {
-            match answer {
-                Ok(value) => {
-                    HandlerOutcome::Response(serde_json::to_vec(&value).expect("command reply"))
-                }
-                Err(error) => HandlerOutcome::ErrorWithDetail {
-                    code: error.code,
-                    message: error.message,
-                    detail: error.detail.unwrap_or(Value::Null),
-                },
-            }
-        } else {
-            self.handle_non_command(&ctx, &body, started).await
+            Some(answer) => answer,
+            None => self.handle_non_command(&ctx, &body, started).await,
         };
         let elapsed = started.elapsed();
         if elapsed >= Duration::from_millis(500) && !matches!(outcome, HandlerOutcome::Streamed) {

@@ -2,37 +2,47 @@
 //! Entorhinal and held in memory.
 //!
 //! A pack is identified by its exact name, version and the SHA-256 of its
-//! `ck.json` bytes ([`PackId`]). The module reads `ck.json` by that hash and
-//! every file `ck.json` lists from the pack's archive, and uses the pack only
-//! after it has checked every byte itself: the manifest's hash, the manifest
-//! against the schema and role rules (the same [`Package::decode`] and
-//! [`load_chain`] compiled packs go through), every file's size and hash,
-//! and the texts that become prompt text. Entorhinal checks too; the module
-//! checks again because these bytes are sent to models as instructions.
+//! `ck.json` bytes ([`PackId`]). The module reads `ck.json` and every file
+//! `ck.json` lists from the pack's archive, and uses the pack only after it
+//! has checked every byte itself: the manifest's hash, the manifest against
+//! the schema and role rules (the same [`Package::decode`] and [`load_chain`]
+//! compiled packs go through), every file's size and hash, the texts that
+//! become prompt text, and every constructor that later reads the pack (the
+//! summarizer's prompts with its calibration corpus, the nightly tasks'
+//! prompts, the category list). Entorhinal checks too; the module checks
+//! again because these bytes are sent to models as instructions.
 //!
 //! A pack is held whole or not at all: a load that fails at any point keeps
 //! nothing of that pack. Held packs live in memory only (at most
 //! [`MAX_HELD`], the least recently used dropped first, never one still in
 //! use); Entorhinal's store is the copy on disk.
 //!
-//! One load per pack runs at a time, and a later caller joins it. A read
-//! that may succeed later (the link is down, Entorhinal timed out, or it has
-//! not stored the bytes yet) is tried again with growing pauses while anyone
-//! still waits for the pack. A refusal that will not change on its own, and
-//! every failed check, ends the load; a new load of that pack starts at most
-//! once a minute.
+//! One load per pack runs at a time, and a later caller joins it. A load
+//! lives only while someone waits for it: a caller until its deadline, a
+//! pack being built on it until nobody waits for that pack. A read that may
+//! succeed later (the link is down, Entorhinal timed out, or it has not
+//! stored the bytes yet) is tried again with growing pauses while anyone
+//! still waits. A refusal that will not change on its own, and every failed
+//! check, ends the load; a new load of that pack starts at most once a
+//! minute.
+//!
+//! What callers can make the loader hold is bounded by constants: at most
+//! [`MAX_LOADS`] loads read at a time in the whole module, at most
+//! [`MAX_REMEMBERED`] final failures remembered, each for [`REFUSED_FOR`],
+//! and a reason of at most [`MAX_REASON_BYTES`]. A reason quotes only names
+//! that passed their grammar, so text a pack author wrote never reaches it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
+use regex::Regex;
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use super::load::{merge_chain, parent_matches, validate_manifest, validate_members, Role};
-use super::{bundled, load_chain, render, sha256, text, Package, Profile, FRAMES};
+use super::{bundled, compile_regex, load_chain, render, sha256, text, Package, Profile, FRAMES};
 
 /// Most bytes a pack's `ck.json` may have, the cap the compiled packs'
 /// decoder applies too.
@@ -46,16 +56,87 @@ pub(crate) const MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_FILE_BYTES: u64 = 1024 * 1024;
 /// Most file reads of one load in flight at a time.
 pub(crate) const PARALLEL_READS: usize = 8;
+/// Most loads reading at a time in the whole module. A load waiting for its
+/// parent does not count: it gives its place up while it waits.
+pub(crate) const MAX_LOADS: usize = 8;
 /// Most packs held in memory at a time.
 pub(crate) const MAX_HELD: usize = 16;
+/// Most final failures remembered at a time; the oldest goes first.
+pub(crate) const MAX_REMEMBERED: usize = 64;
+/// Most bytes of a failure's reason.
+pub(crate) const MAX_REASON_BYTES: usize = 512;
+/// Most bytes of a package name, as the schema's package grammar allows.
+pub(crate) const MAX_NAME_BYTES: usize = 105;
+/// Most bytes of a version or a version range.
+pub(crate) const MAX_VERSION_BYTES: usize = 64;
 /// The first pause before a read that may succeed later is tried again.
 pub(crate) const FIRST_RETRY: Duration = Duration::from_secs(1);
 /// The longest pause between two tries of such a read.
 pub(crate) const MAX_RETRY: Duration = Duration::from_secs(60);
 /// How long a load may keep retrying before it is reported in the log.
 pub(crate) const REPORT_AFTER: Duration = Duration::from_secs(5 * 60);
-/// How long after a final failure a new load of the same pack may start.
+/// How long a final failure is remembered: a new load of the same pack starts
+/// only after it.
 pub(crate) const REFUSED_FOR: Duration = Duration::from_secs(60);
+
+/// Whether `name` is a package name: `@scope/name`, both parts lowercase
+/// kebab-case, at most [`MAX_NAME_BYTES`].
+pub(crate) fn name_ok(name: &str) -> bool {
+    static GRAMMAR: LazyLock<Regex> = LazyLock::new(|| {
+        compile_regex(r"^@[a-z0-9]+(?:-[a-z0-9]+)*/[a-z0-9]+(?:-[a-z0-9]+)*$").unwrap()
+    });
+    name.len() <= MAX_NAME_BYTES && GRAMMAR.is_match(name)
+}
+
+/// Whether `version` is a semantic version of at most [`MAX_VERSION_BYTES`].
+pub(crate) fn version_ok(version: &str) -> bool {
+    version.len() <= MAX_VERSION_BYTES && semver::Version::parse(version).is_ok()
+}
+
+/// Whether `hash` is a SHA-256 as Entorhinal writes it: 64 lowercase hex.
+pub(crate) fn hash_ok(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// A version range, quoted when it is one, described otherwise.
+fn range_text(range: &str) -> String {
+    if range.len() <= MAX_VERSION_BYTES && semver::VersionReq::parse(range).is_ok() {
+        range.to_owned()
+    } else {
+        format!("a version range of {} bytes that is not valid", range.len())
+    }
+}
+
+/// A member path, quoted when it is one the schema's path grammar allows,
+/// described otherwise: a path is text the pack's author wrote.
+fn path_text(path: &str) -> String {
+    static GRAMMAR: LazyLock<Regex> =
+        LazyLock::new(|| compile_regex(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$").unwrap());
+    let dots = path.split('/').any(|part| part == "." || part == "..");
+    if path == "ck.json" || (path.len() <= 255 && GRAMMAR.is_match(path) && !dots) {
+        path.to_owned()
+    } else {
+        format!(
+            "a member path of {} bytes that is not a valid name",
+            path.len()
+        )
+    }
+}
+
+/// `reason`, cut to at most [`MAX_REASON_BYTES`] on a character boundary.
+fn bounded(mut reason: String) -> String {
+    if reason.len() > MAX_REASON_BYTES {
+        let mut at = MAX_REASON_BYTES;
+        while !reason.is_char_boundary(at) {
+            at -= 1;
+        }
+        reason.truncate(at);
+    }
+    reason
+}
 
 /// A pack's exact identity, as Entorhinal pins it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -81,6 +162,17 @@ impl PackId {
 pub(crate) struct PackRef {
     pub id: PackId,
     pub archive_sha256: String,
+}
+
+impl PackRef {
+    /// Whether every part has the shape a pin's part can have, so it may be
+    /// quoted and kept.
+    pub(crate) fn valid(&self) -> bool {
+        name_ok(&self.id.name)
+            && version_ok(&self.id.version)
+            && hash_ok(&self.id.manifest_sha256)
+            && hash_ok(&self.archive_sha256)
+    }
 }
 
 /// One piece of a file, as Entorhinal serves it.
@@ -115,9 +207,18 @@ impl ReadError {
         }
     }
 
+    /// The code, when it is a word of at most 64 lowercase letters and
+    /// underscores; a code of another shape is not quoted.
     fn code(&self) -> &str {
         match self {
-            Self::Refused(code) => code,
+            Self::Refused(code)
+                if !code.is_empty()
+                    && code.len() <= 64
+                    && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') =>
+            {
+                code
+            }
+            Self::Refused(_) => "unknown_refusal",
             Self::NotAnswering => "entorhinal_not_answering",
         }
     }
@@ -139,7 +240,8 @@ pub(crate) trait PackSource: Send + Sync {
 }
 
 /// Why a pack could not be loaded. `code` is a fixed word; `reason` is a
-/// sentence for a person, naming the pack, the file or the limit concerned.
+/// sentence for a person, naming the pack, the file or the limit concerned,
+/// and quoting only names that passed their grammar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Failure {
     pub code: String,
@@ -154,10 +256,10 @@ pub(crate) struct Failure {
 }
 
 impl Failure {
-    fn check(code: &str, reason: impl Into<String>) -> Self {
+    pub(crate) fn check(code: &str, reason: impl Into<String>) -> Self {
         Self {
             code: code.to_owned(),
-            reason: reason.into(),
+            reason: bounded(reason.into()),
             retried: false,
             remembered: true,
         }
@@ -166,14 +268,61 @@ impl Failure {
     fn read(id: &PackId, what: &str, error: &ReadError) -> Self {
         Self {
             code: error.code().to_owned(),
-            reason: format!(
-                "{} {}: reading {what} through Entorhinal failed ({})",
+            reason: bounded(format!(
+                "{} {}: reading {} through Entorhinal failed ({})",
                 id.name,
                 id.version,
+                path_text(what),
                 error.code()
-            ),
+            )),
             retried: error.retried(),
             remembered: true,
+        }
+    }
+
+    /// The module's own check of a pack refused it. The check's detail may
+    /// quote text the pack's author wrote, so the reason says only which
+    /// check it was, by its code.
+    fn refused_by(id: &PackId, refusal: &super::Refusal) -> Self {
+        let what = match refusal.code.as_str() {
+            "profile_schema_invalid" => "its ck.json does not pass the memory pack schema",
+            "body_ref_missing" => {
+                "its ck.json, its files and the files its body names do not agree"
+            }
+            "default_scope_mismatch" => "it is a default for a domain its publisher does not own",
+            "profile_chain_invalid" => "the chain of packs it builds on is not valid",
+            "base_version_mismatch" => {
+                "the pack it builds on has a version outside the range it asks for"
+            }
+            "namespace_violation" | "override_not_allowed" => {
+                "it changes an entry of the pack it builds on in a way that is not allowed"
+            }
+            "tag_conflict" | "category_invalid" | "category_cap" => {
+                "its memory categories are not valid"
+            }
+            "prompt_invalid" => "one of its prompt texts does not render",
+            _ => "its manifest is refused",
+        };
+        let code = if refusal
+            .code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'_')
+        {
+            refusal.code.as_str()
+        } else {
+            "profile_invalid"
+        };
+        Self::check(code, format!("{} {}: {what} ({code})", id.name, id.version))
+    }
+
+    /// Nobody waits for the load any more, or the caller's deadline came
+    /// first: the pack may still be read later.
+    pub(crate) fn loading() -> Self {
+        Self {
+            code: "loading".to_owned(),
+            reason: "the memory pack is still being read on this computer".to_owned(),
+            retried: true,
+            remembered: false,
         }
     }
 }
@@ -220,10 +369,37 @@ impl Held {
 
 type Outcome = Result<Arc<Held>, Failure>;
 
-/// One load in flight: its result once it ends, and how many callers wait.
+/// One load in flight: its result once it ends, and how many wait for it.
 struct Inflight {
     result: watch::Sender<Option<Outcome>>,
-    waiters: AtomicUsize,
+    waiters: watch::Sender<usize>,
+}
+
+impl Inflight {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            result: watch::Sender::new(None),
+            waiters: watch::Sender::new(0),
+        })
+    }
+
+    /// Whether anyone still waits for this load.
+    fn wanted(&self) -> bool {
+        *self.waiters.borrow() > 0
+    }
+
+    /// Ends once nobody waits for this load.
+    async fn abandoned(&self) {
+        let mut waiters = self.waiters.subscribe();
+        // The sender lives as long as `self`, so the wait ends only on zero.
+        let _ = waiters.wait_for(|count| *count == 0).await;
+    }
+
+    /// Count a caller as waiting for this load until the guard is dropped.
+    fn waiting(self: &Arc<Self>) -> Waiting {
+        self.waiters.send_modify(|count| *count += 1);
+        Waiting(self.clone())
+    }
 }
 
 /// Counts a caller as waiting for a load until it is dropped.
@@ -231,7 +407,68 @@ struct Waiting(Arc<Inflight>);
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.0.waiters.fetch_sub(1, Ordering::SeqCst);
+        self.0
+            .waiters
+            .send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
+/// How long a caller waits for a load: until its deadline, or, for a load
+/// of a parent started by the pack built on it, as long as anyone waits for
+/// that pack.
+#[derive(Clone)]
+enum Until {
+    Deadline(Instant),
+    Wanted(Arc<Inflight>),
+}
+
+impl Until {
+    fn passed(&self) -> bool {
+        match self {
+            Self::Deadline(deadline) => Instant::now() >= *deadline,
+            Self::Wanted(child) => !child.wanted(),
+        }
+    }
+
+    async fn reached(&self) {
+        match self {
+            Self::Deadline(deadline) => tokio::time::sleep_until(*deadline).await,
+            Self::Wanted(child) => child.abandoned().await,
+        }
+    }
+}
+
+/// Ends a load's in-flight entry when its task ends for any reason: a
+/// task that panics or is dropped still tells its callers and leaves
+/// nothing behind.
+struct Ending {
+    loader: Arc<Loader>,
+    id: PackId,
+    inflight: Arc<Inflight>,
+    done: bool,
+}
+
+impl Ending {
+    fn end(mut self, outcome: Outcome) {
+        self.done = true;
+        self.loader.finish(&self.id, &self.inflight, outcome);
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        if !self.done {
+            let failure = Failure {
+                code: "load_stopped".to_owned(),
+                reason: format!(
+                    "{} {}: the load stopped before it ended",
+                    self.id.name, self.id.version
+                ),
+                retried: true,
+                remembered: false,
+            };
+            self.loader.finish(&self.id, &self.inflight, Err(failure));
+        }
     }
 }
 
@@ -243,18 +480,52 @@ struct State {
     tick: u64,
 }
 
+impl State {
+    /// Remember a final failure for [`REFUSED_FOR`], keeping at most
+    /// [`MAX_REMEMBERED`]: expired ones go first, then the oldest.
+    fn remember(&mut self, id: &PackId, failure: Failure) {
+        let now = Instant::now();
+        self.refused
+            .retain(|_, (at, _)| now.duration_since(*at) < REFUSED_FOR);
+        while self.refused.len() >= MAX_REMEMBERED {
+            let oldest = self
+                .refused
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(id, _)| id.clone());
+            match oldest {
+                Some(oldest) => {
+                    self.refused.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+        self.refused.insert(id.clone(), (now, failure));
+    }
+}
+
 /// The packs this module loaded, and the loads in flight.
-#[derive(Default)]
 pub(crate) struct Loader {
     state: Mutex<State>,
+    /// One place per load reading at a time, in the whole module.
+    slots: Arc<Semaphore>,
+}
+
+impl Default for Loader {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            slots: Arc::new(Semaphore::new(MAX_LOADS)),
+        }
+    }
 }
 
 impl Loader {
     /// The pack `pack`: a compiled one as it is (never read), a held one, or
     /// one loaded now. Waits for a load until `deadline` at most; the load
-    /// goes on after that, so a later call finds the pack. A parent that is
-    /// not compiled in comes from `closure`, the packs the caller was sent
-    /// with.
+    /// goes on after that only while someone else waits for it. No load
+    /// starts once `deadline` has passed. A parent that is not compiled in
+    /// comes from `closure`, the packs the caller was sent with.
     pub(crate) async fn get(
         self: &Arc<Self>,
         source: Arc<dyn PackSource>,
@@ -267,7 +538,7 @@ impl Loader {
             pack.clone(),
             closure.to_vec(),
             Vec::new(),
-            Some(deadline),
+            Until::Deadline(deadline),
         )
         .await
     }
@@ -297,29 +568,39 @@ impl Loader {
         pack: PackRef,
         closure: Vec<PackRef>,
         ancestors: Vec<PackId>,
-        deadline: Option<Instant>,
+        until: Until,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Outcome> + Send + '_>> {
         Box::pin(async move {
+            // Nothing of a pin of another shape is kept or quoted.
+            if !pack.valid() {
+                return Err(Failure {
+                    code: "identity_invalid".to_owned(),
+                    reason: "a pin whose name, version or hashes do not have a valid shape"
+                        .to_owned(),
+                    retried: false,
+                    remembered: false,
+                });
+            }
             if let Some(at) = pack.id.compiled() {
                 return Ok(Arc::new(Held::compiled(at)));
             }
-            let joined = self.join(source, pack, closure, ancestors);
-            match joined {
-                Ok((inflight, waiting)) => self.wait(inflight, waiting, deadline).await,
+            match self.join(source, pack, closure, ancestors, &until) {
+                Ok((inflight, waiting)) => self.wait(inflight, waiting, until).await,
                 Err(outcome) => outcome,
             }
         })
     }
 
     /// Under the lock: the held pack or a remembered final failure, or the
-    /// load in flight for `pack` (started now if none is), with this caller
-    /// counted as waiting for it.
+    /// load in flight for `pack` (started now if none is and the caller can
+    /// still wait), with this caller counted as waiting for it.
     fn join(
         self: &Arc<Self>,
         source: Arc<dyn PackSource>,
         pack: PackRef,
         closure: Vec<PackRef>,
         ancestors: Vec<PackId>,
+        until: &Until,
     ) -> Result<(Arc<Inflight>, Waiting), Outcome> {
         let mut state = self.lock();
         state.tick += 1;
@@ -334,38 +615,34 @@ impl Loader {
             }
             state.refused.remove(&pack.id);
         }
-        let inflight = match state.inflight.get(&pack.id) {
-            Some(inflight) => inflight.clone(),
-            None => {
-                let inflight = Arc::new(Inflight {
-                    result: watch::Sender::new(None),
-                    waiters: AtomicUsize::new(0),
-                });
-                state.inflight.insert(pack.id.clone(), inflight.clone());
-                let loader = self.clone();
-                let task = inflight.clone();
-                // Counted before the load starts, so its first failed read
-                // already sees this caller waiting.
-                inflight.waiters.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let outcome = loader.run(source, &pack, &closure, &ancestors, &task).await;
-                    loader.finish(&pack.id, &task, outcome);
-                });
-                let waiting = Waiting(inflight.clone());
-                return Ok((inflight, waiting));
-            }
+        if until.passed() {
+            return Err(Err(Failure::loading()));
+        }
+        if let Some(inflight) = state.inflight.get(&pack.id) {
+            let waiting = inflight.waiting();
+            return Ok((inflight.clone(), waiting));
+        }
+        let inflight = Inflight::new();
+        state.inflight.insert(pack.id.clone(), inflight.clone());
+        // Counted before the load starts, so its first look already sees
+        // this caller waiting.
+        let waiting = inflight.waiting();
+        let ending = Ending {
+            loader: self.clone(),
+            id: pack.id.clone(),
+            inflight: inflight.clone(),
+            done: false,
         };
-        inflight.waiters.fetch_add(1, Ordering::SeqCst);
-        let waiting = Waiting(inflight.clone());
+        tokio::spawn(async move {
+            let loader = ending.loader.clone();
+            let task = ending.inflight.clone();
+            let outcome = loader.run(source, &pack, &closure, &ancestors, &task).await;
+            ending.end(outcome);
+        });
         Ok((inflight, waiting))
     }
 
-    async fn wait(
-        &self,
-        inflight: Arc<Inflight>,
-        waiting: Waiting,
-        deadline: Option<Instant>,
-    ) -> Outcome {
+    async fn wait(&self, inflight: Arc<Inflight>, waiting: Waiting, until: Until) -> Outcome {
         let mut result = inflight.result.subscribe();
         let ended = async {
             result
@@ -374,28 +651,18 @@ impl Loader {
                 .ok()
                 .and_then(|outcome| outcome.clone())
         };
-        let outcome = match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, ended)
-                .await
-                .ok()
-                .flatten(),
-            None => ended.await,
+        let outcome = tokio::select! {
+            outcome = ended => outcome,
+            () = until.reached() => None,
         };
         drop(waiting);
-        outcome.unwrap_or_else(|| {
-            Err(Failure {
-                code: "loading".to_owned(),
-                reason: "the memory pack is still being read on this computer".to_owned(),
-                retried: true,
-                remembered: false,
-            })
-        })
+        outcome.unwrap_or_else(|| Err(Failure::loading()))
     }
 
     /// End a load: hold the pack, or remember a final failure, then tell the
     /// callers. The pack is held before the load stops being in flight, so a
     /// caller never starts a second load of a pack that just arrived.
-    fn finish(&self, id: &PackId, inflight: &Inflight, outcome: Outcome) {
+    fn finish(&self, id: &PackId, inflight: &Arc<Inflight>, outcome: Outcome) {
         {
             let mut state = self.lock();
             state.tick += 1;
@@ -406,13 +673,17 @@ impl Loader {
                     evict(&mut state.held);
                 }
                 Err(failure) if !failure.retried && failure.remembered => {
-                    state
-                        .refused
-                        .insert(id.clone(), (Instant::now(), failure.clone()));
+                    state.remember(id, failure.clone());
                 }
                 Err(_) => {}
             }
-            state.inflight.remove(id);
+            if state
+                .inflight
+                .get(id)
+                .is_some_and(|entry| Arc::ptr_eq(entry, inflight))
+            {
+                state.inflight.remove(id);
+            }
         }
         match &outcome {
             Ok(held) => tracing::info!(
@@ -442,17 +713,20 @@ impl Loader {
         pack: &PackRef,
         closure: &[PackRef],
         ancestors: &[PackId],
-        inflight: &Inflight,
+        inflight: &Arc<Inflight>,
     ) -> Outcome {
         let started = Instant::now();
         let mut pause = FIRST_RETRY;
         let mut reported = false;
         loop {
-            let failure = match self.attempt(source.clone(), pack, closure, ancestors).await {
+            let failure = match self
+                .attempt(source.clone(), pack, closure, ancestors, inflight)
+                .await
+            {
                 Err(failure) if failure.retried => failure,
                 outcome => return outcome,
             };
-            if inflight.waiters.load(Ordering::SeqCst) == 0 {
+            if !inflight.wanted() {
                 return Err(failure);
             }
             if !reported && started.elapsed() >= REPORT_AFTER {
@@ -465,10 +739,26 @@ impl Loader {
                     "ck-mc: memory pack: reading it through Entorhinal has failed for minutes; it is still tried"
                 );
             }
-            tokio::time::sleep(pause).await;
+            tokio::select! {
+                biased;
+                () = inflight.abandoned() => return Err(failure),
+                () = tokio::time::sleep(pause) => {}
+            }
             pause = (pause * 2).min(MAX_RETRY);
-            if inflight.waiters.load(Ordering::SeqCst) == 0 {
-                return Err(failure);
+        }
+    }
+
+    /// A place to read in, waited for in order while someone still waits
+    /// for the load.
+    async fn slot(&self, inflight: &Inflight) -> Result<OwnedSemaphorePermit, Failure> {
+        if !inflight.wanted() {
+            return Err(Failure::loading());
+        }
+        tokio::select! {
+            biased;
+            () = inflight.abandoned() => Err(Failure::loading()),
+            permit = self.slots.clone().acquire_owned() => {
+                Ok(permit.expect("the loader never closes its slots"))
             }
         }
     }
@@ -480,14 +770,11 @@ impl Loader {
         pack: &PackRef,
         closure: &[PackRef],
         ancestors: &[PackId],
+        inflight: &Arc<Inflight>,
     ) -> Outcome {
         let id = &pack.id;
-        let named = |refusal: super::Refusal| {
-            Failure::check(
-                &refusal.code,
-                format!("{} {}: {}", id.name, id.version, refusal.detail),
-            )
-        };
+        let refused = |refusal: super::Refusal| Failure::refused_by(id, &refusal);
+        let slot = self.slot(inflight).await?;
         let ck = read_pages(&*source, pack, "ck.json", None, MAX_MANIFEST_BYTES).await?;
         if sha256(&ck) != id.manifest_sha256 {
             return Err(Failure::check(
@@ -498,10 +785,15 @@ impl Loader {
                 ),
             ));
         }
-        let manifest: Value = serde_json::from_slice(&ck).map_err(|_| {
+        // Parsed once, by the strict reader the compiled packs go through
+        // too, and passed on as it is.
+        let manifest = Package::read_manifest(&ck).map_err(|_| {
             Failure::check(
                 "profile_schema_invalid",
-                format!("{} {}: ck.json is not JSON", id.name, id.version),
+                format!(
+                    "{} {}: ck.json is not strict JSON: it does not parse, or it repeats a key",
+                    id.name, id.version
+                ),
             )
         })?;
         if manifest["name"] != id.name.as_str() || manifest["version"] != id.version.as_str() {
@@ -513,7 +805,7 @@ impl Loader {
                 ),
             ));
         }
-        validate_manifest(&manifest).map_err(named)?;
+        validate_manifest(&manifest).map_err(refused)?;
         let declared = declared_files(id, &manifest)?;
         if declared.iter().any(|(path, ..)| path == "ck.json") {
             return Err(Failure::check(
@@ -521,20 +813,25 @@ impl Loader {
                 format!("{} {}: ck.json lists itself as a file", id.name, id.version),
             ));
         }
-        validate_members(&manifest, None, ck.len()).map_err(named)?;
+        validate_members(&manifest, None, ck.len()).map_err(refused)?;
+        // A pack waiting for its parent holds no place to read in, so the
+        // parent can always get one.
+        drop(slot);
         let parent = self
-            .parent(source.clone(), id, &manifest, closure, ancestors)
+            .parent(source.clone(), id, &manifest, closure, ancestors, inflight)
             .await?;
-        let files = read_files(source, pack, &declared).await?;
-        let package = Package::decode(&ck, files).map_err(named)?;
+        let _slot = self.slot(inflight).await?;
+        let files = read_files(source, pack, &declared, inflight).await?;
+        let package = Package::from_manifest(&ck, manifest, files).map_err(refused)?;
         check_texts(id, &package)?;
         let (mut chain, parent) = match parent {
             Parent::None => (Vec::new(), None),
             Parent::Compiled(at) => (bundled::packages()[..=at].to_vec(), None),
             Parent::Loaded(held) => (held.chain.clone(), Some(held)),
         };
+        let is_abstract = package.env["body"]["abstract"] == true;
         chain.push(package);
-        let profile = if manifest["body"]["abstract"] == true {
+        let profile = if is_abstract {
             // An abstract pack is only ever a parent. Its chain is checked
             // when a pack built on it loads; alone it would be refused as a
             // chat's pack, so it gets no profile.
@@ -544,12 +841,12 @@ impl Loader {
                 Err((_, refusal))
                     if refusal.code == "profile_chain_invalid" && is_abstract_refusal(&refusal) => {
                 }
-                Err((_, refusal)) => return Err(named(refusal)),
+                Err((_, refusal)) => return Err(refused(refusal)),
             }
             None
         } else {
-            let profile = load_chain(&chain).map_err(named)?;
-            render_all(&profile).map_err(named)?;
+            let profile = load_chain(&chain).map_err(refused)?;
+            consumers(id, &profile)?;
             Some(profile)
         };
         Ok(Arc::new(Held {
@@ -562,7 +859,7 @@ impl Loader {
     /// The pack `manifest` extends: the compiled pack of that name when its
     /// version is in the range `manifest` asks for, otherwise the newest
     /// pack of that name and a matching version among `closure`, loaded by
-    /// the same rules.
+    /// the same rules for as long as anyone waits for the pack built on it.
     async fn parent(
         self: &Arc<Self>,
         source: Arc<dyn PackSource>,
@@ -570,10 +867,12 @@ impl Loader {
         manifest: &Value,
         closure: &[PackRef],
         ancestors: &[PackId],
+        inflight: &Arc<Inflight>,
     ) -> Result<Parent, Failure> {
         let Some(parent) = manifest["body"]["extends"].as_str() else {
             return Ok(Parent::None);
         };
+        // The schema has checked `extends` against the package grammar.
         let range = text(&manifest["requires"]["packages"], parent);
         // The chain from the base pack to this one may have at most
         // `MAX_LAYERS` packs, so a parent is at most that minus one deep.
@@ -612,8 +911,10 @@ impl Loader {
                 ..Failure::check(
                     "parent_missing",
                     format!(
-                        "{} {}: it extends {parent} {range}, which is neither compiled into the module nor among the packs it came with",
-                        id.name, id.version
+                        "{} {}: it extends {parent} {}, which is neither compiled into the module nor among the packs it came with",
+                        id.name,
+                        id.version,
+                        range_text(range)
                     ),
                 )
             });
@@ -621,14 +922,20 @@ impl Loader {
         let mut ancestors = ancestors.to_vec();
         ancestors.push(id.clone());
         let held = self
-            .get_from(source, candidate, closure.to_vec(), ancestors, None)
+            .get_from(
+                source,
+                candidate,
+                closure.to_vec(),
+                ancestors,
+                Until::Wanted(inflight.clone()),
+            )
             .await
             .map_err(|failure| Failure {
                 code: failure.code,
-                reason: format!(
+                reason: bounded(format!(
                     "{} {}: its parent {parent} could not be loaded: {}",
                     id.name, id.version, failure.reason
-                ),
+                )),
                 retried: failure.retried,
                 remembered: false,
             })?;
@@ -644,6 +951,42 @@ enum Parent {
 
 fn is_abstract_refusal(refusal: &super::Refusal) -> bool {
     refusal.detail == "an abstract profile cannot be an agent root"
+}
+
+/// Build what the module's users of a profile build from it, so a pack they
+/// would refuse is refused here, before anyone is asked to install it:
+/// every prompt document rendered as the summarizer and the nightly tasks
+/// render it, the summarizer's prompt set with its calibration corpus
+/// parsed and its decisions frame found, the category list, and each
+/// category's decay class.
+fn consumers(id: &PackId, profile: &Profile) -> Result<(), Failure> {
+    render_all(profile).map_err(|refusal| Failure::refused_by(id, &refusal))?;
+    crate::summary::prompts::SummaryPrompts::from_profile(profile).map_err(|_| {
+        Failure::check(
+            "prompt_invalid",
+            format!(
+                "{} {}: its summarizer prompts do not build (a prompt, the calibration corpus or the decisions frame)",
+                id.name, id.version
+            ),
+        )
+    })?;
+    let categories = crate::memory_categories::Categories::of_profile(profile);
+    let classes = crate::head_memories::decay_classes(profile);
+    let declared = super::list(&profile.body, "categories");
+    if categories.all().count() != declared.len()
+        || declared
+            .iter()
+            .any(|category| !classes.contains_key(text(category, "id")))
+    {
+        return Err(Failure::check(
+            "category_invalid",
+            format!(
+                "{} {}: its memory categories do not build",
+                id.name, id.version
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Drop the least recently used held packs beyond [`MAX_HELD`]. A pack
@@ -695,14 +1038,15 @@ fn declared_files(id: &PackId, manifest: &Value) -> Result<Vec<(String, u64, Str
         let Some(size) = member["bytes"].as_u64() else {
             return refuse(
                 "profile_schema_invalid",
-                format!("ck.json gives no size for {path}"),
+                format!("ck.json gives no size for {}", path_text(path)),
             );
         };
         if size > MAX_FILE_BYTES {
             return refuse(
                 "limit_file_bytes",
                 format!(
-                    "{path} is {size} bytes, more than the {MAX_FILE_BYTES} one file of a memory pack may have"
+                    "{} is {size} bytes, more than the {MAX_FILE_BYTES} one file of a memory pack may have",
+                    path_text(path)
                 ),
             );
         }
@@ -721,11 +1065,13 @@ fn declared_files(id: &PackId, manifest: &Value) -> Result<Vec<(String, u64, Str
 }
 
 /// Read every declared file, at most [`PARALLEL_READS`] at a time. The first
-/// failure stops the others and nothing read is kept.
+/// failure stops the others and nothing read is kept; so does the last
+/// waiter leaving, apart from the reads already in flight.
 async fn read_files(
     source: Arc<dyn PackSource>,
     pack: &PackRef,
     declared: &[(String, u64, String)],
+    inflight: &Inflight,
 ) -> Result<BTreeMap<String, Vec<u8>>, Failure> {
     let mut pending = declared.iter().cloned();
     let mut running = tokio::task::JoinSet::new();
@@ -735,6 +1081,9 @@ async fn read_files(
             let Some((path, size, sha)) = pending.next() else {
                 break;
             };
+            if !inflight.wanted() {
+                return Err(Failure::loading());
+            }
             let source = source.clone();
             let pack = pack.clone();
             running.spawn(async move { read_file(&*source, &pack, path, size, &sha).await });
@@ -767,8 +1116,10 @@ async fn read_file(
         return Err(Failure::check(
             "member_hash_mismatch",
             format!(
-                "{} {}: {path}: its bytes do not have the SHA-256 ck.json gives",
-                id.name, id.version
+                "{} {}: {}: its bytes do not have the SHA-256 ck.json gives",
+                id.name,
+                id.version,
+                path_text(&path)
             ),
         ));
     }
@@ -779,7 +1130,8 @@ async fn read_file(
 /// file must have exactly that length (the size `ck.json` gives it);
 /// without, it may have at most `most` bytes. Either is known from the
 /// first page, so a file of the wrong length is refused before the rest of
-/// it is read.
+/// it is read. A page must start where it was asked to and carry no byte
+/// past the file's stated length.
 async fn read_pages(
     source: &dyn PackSource,
     pack: &PackRef,
@@ -791,7 +1143,7 @@ async fn read_pages(
     let wrong = |code: &str, reason: String| {
         Failure::check(
             code,
-            format!("{} {}: {path}: {reason}", id.name, id.version),
+            format!("{} {}: {}: {reason}", id.name, id.version, path_text(path)),
         )
     };
     let mut bytes = Vec::new();
@@ -829,6 +1181,7 @@ async fn read_pages(
         let size = size.expect("known from the first page");
         if chunk.offset != offset
             || chunk.bytes.len() as u64 > length
+            || chunk.offset.saturating_add(chunk.bytes.len() as u64) > chunk.total
             || (chunk.bytes.is_empty() && offset < size)
         {
             return Err(wrong(
@@ -838,7 +1191,6 @@ async fn read_pages(
         }
         bytes.extend_from_slice(&chunk.bytes);
         if bytes.len() as u64 >= size {
-            bytes.truncate(size as usize);
             return Ok(bytes);
         }
     }
@@ -859,8 +1211,10 @@ fn check_texts(id: &PackId, package: &Package) -> Result<(), Failure> {
             return Err(Failure::check(
                 "text_invalid",
                 format!(
-                    "{} {}: {path} is not UTF-8 text with plain line ends",
-                    id.name, id.version
+                    "{} {}: {} is not UTF-8 text with plain line ends",
+                    id.name,
+                    id.version,
+                    path_text(path)
                 ),
             ));
         }
@@ -886,3 +1240,7 @@ fn render_all(profile: &Profile) -> super::Result<()> {
 #[cfg(test)]
 #[path = "fetch_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "fetch_bounds_tests.rs"]
+mod bounds_tests;

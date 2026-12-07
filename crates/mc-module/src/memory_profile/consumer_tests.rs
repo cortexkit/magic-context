@@ -419,3 +419,24 @@ async fn a_refused_prefetch_has_the_recorded_shape() {
         params["packages"][0]["name"]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_task_its_pack_turns_off_is_not_counted() {
+    let swe = compiled_at(1, "1.3.0");
+    let mut env: Value = serde_json::from_slice(&swe.files["ck.json"]).unwrap();
+    let mut turned_off = 0;
+    for task in env["body"]["tasks"].as_array_mut().unwrap() {
+        if task["id"] == "swe:maintain-docs" {
+            task["enabled"] = json!(false);
+            turned_off += 1;
+        }
+    }
+    assert_eq!(turned_off, 1);
+    let mut files = swe.files.clone();
+    files.remove("ck.json");
+    let off = crate::memory_profile::pack_fixtures::build(env, files);
+    assert_eq!(
+        card(&[&off]).await,
+        "This project memory pack has 12 memory categories and 11 background maintenance tasks. It builds on @cortexkit/memory-base, which brings 5 of the categories and 1 of the tasks."
+    );
+}

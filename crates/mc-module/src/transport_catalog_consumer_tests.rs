@@ -95,32 +95,58 @@ async fn only_entorhinal_opens_the_catalog_consumer_route() {
     assert!(handler.bound.lock().unwrap().is_empty());
 }
 
+/// `body` sent on `channel` through the handler's request path (the routes
+/// `handle` answers before any session route): the result, or the refusal's
+/// code and message.
+async fn served(
+    handler: &Handler,
+    channel: u16,
+    body: &[u8],
+) -> Option<Result<Value, (String, String)>> {
+    Some(match handler.routed(channel, body).await? {
+        HandlerOutcome::Response(bytes) => {
+            let reply: Value = serde_json::from_slice(&bytes).unwrap();
+            Ok(reply.get("result").cloned().unwrap_or(reply))
+        }
+        HandlerOutcome::Error { code, message }
+        | HandlerOutcome::ErrorWithDetail { code, message, .. } => Err((code, message)),
+        _ => panic!("the consumer route answered with neither a result nor a refusal"),
+    })
+}
+
 #[tokio::test]
 async fn the_route_serves_both_operations_and_nothing_else() {
     let handler = handler();
     handler
         .on_bind(&consumer_route(Some(reserved("entorhinal"))))
         .await;
-    let check = handler
-        .catalog_consumer_dispatch(CHANNEL, &compiled_request("check", CHECK))
+    let check = served(&handler, CHANNEL, &compiled_request("check", CHECK))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(check["ok"], true, "{check}");
-    let prefetch = handler
-        .catalog_consumer_dispatch(CHANNEL, &compiled_request("prefetch", PREFETCH))
+    let prefetch = served(&handler, CHANNEL, &compiled_request("prefetch", PREFETCH))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(prefetch, json!({"ready": true}));
     for method in ["memory.pack_change_preview", "commands.run", "tool.catalog"] {
         let body = serde_json::to_vec(&json!({"method": method, "params": {}})).unwrap();
-        let refusal = handler
-            .catalog_consumer_dispatch(CHANNEL, &body)
+        let (code, _) = served(&handler, CHANNEL, &body).await.unwrap().unwrap_err();
+        assert_eq!(code, "unknown_method", "{method}");
+    }
+    // A request that repeats a key, at the top or inside, is refused whole.
+    let request = String::from_utf8(compiled_request("check", CHECK)).unwrap();
+    for repeated in [
+        request.replacen('{', r#"{"method":"catalog_consumer.prefetch","#, 1),
+        request.replacen(r#""plan_id":"#, r#""plan_id":"x","plan_id":"#, 1),
+    ] {
+        assert_ne!(repeated, request);
+        let (code, _) = served(&handler, CHANNEL, repeated.as_bytes())
             .await
             .unwrap()
             .unwrap_err();
-        assert_eq!(refusal.code, "unknown_method", "{method}");
+        assert_eq!(code, "invalid_params", "{repeated}");
     }
     // Another channel is not this route's.
     assert!(handler
@@ -144,18 +170,18 @@ async fn the_capability_is_declared_with_a_service_that_serves_each_operation() 
         assert_eq!(service["operations"], json!(OPS));
         assert_eq!(service["agent_facing"], false);
     }
-    // Every declared operation is answered on the route, so declaring the
-    // capability never sends Entorhinal to an operation this build lacks.
+    // Every declared operation is answered through the handler's request
+    // path, so declaring the capability never sends Entorhinal to an
+    // operation this build does not serve.
     let handler = handler();
     handler
         .on_bind(&consumer_route(Some(reserved("entorhinal"))))
         .await;
     for op in OPS {
         let file = if op == CHECK { "check" } else { "prefetch" };
-        let answer = handler
-            .catalog_consumer_dispatch(CHANNEL, &compiled_request(file, op))
+        let answer = served(&handler, CHANNEL, &compiled_request(file, op))
             .await
-            .unwrap();
+            .expect("the consumer route answers");
         assert!(answer.is_ok(), "{op}: {answer:?}");
     }
 }

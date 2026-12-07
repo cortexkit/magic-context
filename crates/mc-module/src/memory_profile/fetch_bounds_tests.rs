@@ -1,0 +1,519 @@
+//! What the loader may hold and for how long, and what it reads strictly:
+//! a load ends with its last waiter (a parent's included), loads in flight
+//! and remembered failures are capped, a pack's repeated keys, pages past
+//! their total, integral floats and calibration corpus are read as the
+//! module's other readers read them, and reasons quote only valid names.
+//! Every wait runs on tokio's paused clock.
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::time::Instant;
+
+use super::*;
+use crate::memory_profile::consumer;
+use crate::memory_profile::pack_fixtures::{
+    build, built_as_is, compiled_at, far, legal, legal_parts, Built, Fake, NoReads,
+};
+
+/// How many loads are in flight and how many failures are remembered.
+fn counts(loader: &Loader) -> (usize, usize) {
+    let state = loader.lock();
+    (state.inflight.len(), state.refused.len())
+}
+
+fn failure(outcome: Outcome) -> Failure {
+    match outcome {
+        Ok(_) => panic!("the pack loaded"),
+        Err(failure) => failure,
+    }
+}
+
+/// A source that refuses every read of one archive with `error`, counting
+/// those reads, and serves the rest from a fake.
+struct FailArchive {
+    inner: Arc<Fake>,
+    archive: String,
+    error: ReadError,
+    reads: StdMutex<Vec<Instant>>,
+}
+
+#[async_trait::async_trait]
+impl PackSource for FailArchive {
+    async fn member(
+        &self,
+        archive: &str,
+        path: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Chunk, ReadError> {
+        if archive == self.archive {
+            self.reads.lock().unwrap().push(Instant::now());
+            return Err(self.error.clone());
+        }
+        self.inner.member(archive, path, offset, length).await
+    }
+}
+
+/// The compiled base republished at `version`, and the legal fixture at
+/// `child_version` built on exactly that version.
+fn chain_parts(version: &str, child_version: &str) -> (Built, Built) {
+    let parent = compiled_at(0, version);
+    let child = legal(|env| {
+        env["version"] = json!(child_version);
+        env["requires"]["packages"]["@cortexkit/memory-base"] = json!(format!("={version}"));
+    });
+    (parent, child)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parent_load_ends_once_nobody_waits_for_the_pack_built_on_it() {
+    for error in [
+        ReadError::Refused("blob_not_found".into()),
+        ReadError::NotAnswering,
+    ] {
+        let (parent, child) = chain_parts("9.0.0", "1.0.0");
+        let fake = Fake::serving(&[&parent, &child]);
+        let source = Arc::new(FailArchive {
+            inner: fake.clone(),
+            archive: parent.pack.archive_sha256.clone(),
+            error: error.clone(),
+            reads: StdMutex::default(),
+        });
+        let loader: Arc<Loader> = Arc::default();
+        let start = Instant::now();
+        let outcome = loader
+            .get(
+                source.clone(),
+                &child.pack,
+                std::slice::from_ref(&parent.pack),
+                start + consumer::LOAD_BOUND,
+            )
+            .await;
+        assert_eq!(failure(outcome).code, "loading", "{error:?}");
+        // A read that starts at the very instant of the deadline, while the
+        // caller still waits, may still run; none starts after it.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let at_bound = source.reads.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        let reads = source.reads.lock().unwrap().clone();
+        assert_eq!(
+            reads.len(),
+            at_bound,
+            "{error:?}: no parent read after the caller left"
+        );
+        assert!(
+            reads
+                .iter()
+                .all(|at| at.duration_since(start) <= consumer::LOAD_BOUND),
+            "{error:?}"
+        );
+        assert_eq!(counts(&loader).0, 0, "{error:?}: nothing in flight");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_load_whose_task_panics_still_ends_for_its_callers() {
+    // `NoReads` panics on the first read, inside the load's own task.
+    let pack = legal(|_| {});
+    let loader: Arc<Loader> = Arc::default();
+    let failure = failure(loader.get(Arc::new(NoReads), &pack.pack, &[], far()).await);
+    assert_eq!(failure.code, "load_stopped");
+    assert_eq!(
+        counts(&loader),
+        (0, 0),
+        "nothing in flight, nothing remembered"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_more_than_eight_loads_read_at_once_and_none_starts_after_its_deadline() {
+    let packs: Vec<Built> = (0..50)
+        .map(|i| legal(|env| env["version"] = json!(format!("1.0.{i}"))))
+        .collect();
+    let fake = Fake::serving(&packs.iter().collect::<Vec<_>>());
+    *fake.delay.lock().unwrap() = Duration::from_secs(20);
+    let loader: Arc<Loader> = Arc::default();
+    let start = Instant::now();
+    let deadline = start + consumer::LOAD_BOUND;
+    let callers: Vec<_> = packs
+        .iter()
+        .map(|pack| {
+            let (loader, fake, pack) = (loader.clone(), fake.clone(), pack.pack.clone());
+            tokio::spawn(async move { loader.get(fake, &pack, &[], deadline).await })
+        })
+        .collect();
+    for caller in callers {
+        assert_eq!(failure(caller.await.unwrap()).code, "loading");
+    }
+    assert_eq!(fake.most_in_flight.load(Ordering::SeqCst), MAX_LOADS);
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    let reads = fake.reads.lock().unwrap().clone();
+    assert_eq!(
+        reads.len(),
+        MAX_LOADS,
+        "only the first eight loads ever read"
+    );
+    assert!(reads.iter().all(|read| read.at < deadline));
+    assert_eq!(counts(&loader).0, 0);
+    // A caller whose deadline has passed starts nothing.
+    let late = loader
+        .get(fake.clone(), &packs[0].pack, &[], Instant::now())
+        .await;
+    assert_eq!(failure(late).code, "loading");
+    assert_eq!(fake.read_count(), MAX_LOADS);
+    assert_eq!(counts(&loader).0, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn eight_children_each_needing_its_own_parent_all_load_under_the_cap() {
+    let parts: Vec<(Built, Built)> = (0..MAX_LOADS)
+        .map(|i| chain_parts(&format!("9.0.{i}"), &format!("1.0.{i}")))
+        .collect();
+    let all: Vec<&Built> = parts.iter().flat_map(|(p, c)| [p, c]).collect();
+    let fake = Fake::serving(&all);
+    *fake.delay.lock().unwrap() = Duration::from_millis(10);
+    let closure: Vec<PackRef> = all.iter().map(|built| built.pack.clone()).collect();
+    let loader: Arc<Loader> = Arc::default();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let callers: Vec<_> = parts
+        .iter()
+        .map(|(_, child)| {
+            let (loader, fake, child, closure) = (
+                loader.clone(),
+                fake.clone(),
+                child.pack.clone(),
+                closure.clone(),
+            );
+            tokio::spawn(async move { loader.get(fake, &child, &closure, deadline).await })
+        })
+        .collect();
+    for caller in callers {
+        let held = caller.await.unwrap().unwrap();
+        assert!(held.chain[0].env["version"]
+            .as_str()
+            .unwrap()
+            .starts_with("9.0."));
+    }
+    assert!(Instant::now() < deadline, "no slot was held while waiting");
+    assert_eq!(counts(&loader).0, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn at_most_sixty_four_failures_are_remembered_each_for_a_minute() {
+    let fake = Arc::new(Fake::default());
+    let loader: Arc<Loader> = Arc::default();
+    // 4,000 refused packages in requests of the most a request may name.
+    for request in 0..125 {
+        let packages: Vec<Value> = (0..consumer::MAX_PACKAGES)
+            .map(|i| {
+                json!({
+                    "name": format!("@x/p{request}-{i}"),
+                    "version": "1.0.0",
+                    "kind": consumer::KIND,
+                    "manifest_sha256": sha256(format!("m{request}-{i}").as_bytes()),
+                    "archive_sha256": sha256(format!("a{request}-{i}").as_bytes()),
+                    "root": true,
+                })
+            })
+            .collect();
+        let answer = consumer::answer(
+            &loader,
+            fake.clone(),
+            consumer::CHECK,
+            json!({"plan_id": "p", "packages": packages}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer["ok"], false);
+        assert!(counts(&loader).1 <= MAX_REMEMBERED);
+    }
+    assert_eq!(fake.read_count(), 125 * consumer::MAX_PACKAGES);
+    assert_eq!(counts(&loader).1, MAX_REMEMBERED);
+    // A minute later the next failure finds every earlier one expired.
+    tokio::time::sleep(REFUSED_FOR).await;
+    let one = legal(|env| env["version"] = json!("2.0.0"));
+    let _ = loader.get(fake.clone(), &one.pack, &[], far()).await;
+    assert_eq!(counts(&loader).1, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pin_naming_another_name_or_version_is_refused_and_nothing_is_held() {
+    for (name, version) in [
+        ("@acme/memory-other", "1.0.0"),
+        ("@acme/memory-legal", "1.0.1"),
+    ] {
+        let mut pack = legal(|_| {});
+        pack.pack.id.name = name.to_owned();
+        pack.pack.id.version = version.to_owned();
+        let fake = Fake::serving(&[&pack]);
+        let loader: Arc<Loader> = Arc::default();
+        let failure = failure(loader.get(fake.clone(), &pack.pack, &[], far()).await);
+        assert_eq!(failure.code, "identity_mismatch", "{name} {version}");
+        assert!(loader.held(&pack.pack.id).is_none());
+        assert_eq!(fake.read_count(), 1, "only ck.json was read");
+    }
+}
+
+/// The legal fixture's ck.json with `prefix` put first in its top-level
+/// object, hashed as crafted.
+fn with_prefix(prefix: &str) -> Built {
+    let (env, mut files) = legal_parts();
+    let compact = serde_json::to_string(&env).unwrap();
+    let ck = format!("{{{prefix}{}", &compact[1..]).into_bytes();
+    let pack = PackRef {
+        id: PackId {
+            name: "@acme/memory-legal".to_owned(),
+            version: "1.0.0".to_owned(),
+            manifest_sha256: sha256(&ck),
+        },
+        archive_sha256: sha256(&[ck.as_slice(), b" crafted"].concat()),
+    };
+    files.insert("ck.json".to_owned(), ck);
+    Built { pack, files }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_manifest_that_repeats_a_key_is_refused_at_any_depth() {
+    for prefix in [
+        r#""summary":"FIRST","#,
+        r#""files":[],"#,
+        r#""requires":{"capabilities":[],"packages":{}},"#,
+        r#""body":{},"#,
+    ] {
+        let pack = with_prefix(prefix);
+        let fake = Fake::serving(&[&pack]);
+        let loader: Arc<Loader> = Arc::default();
+        let failure = failure(loader.get(fake.clone(), &pack.pack, &[], far()).await);
+        assert_eq!(failure.code, "profile_schema_invalid", "{prefix}");
+        assert!(
+            failure.reason.contains("repeats a key"),
+            "{}",
+            failure.reason
+        );
+        assert_eq!(fake.read_count(), 1, "{prefix}: no file read");
+        assert!(loader.held(&pack.pack.id).is_none());
+    }
+    // Nested: a repeated key inside the body.
+    let (env, files) = legal_parts();
+    let compact = serde_json::to_string(&env).unwrap();
+    let nested = compact.replacen("\"body\":{", "\"body\":{\"serves\":[],", 1);
+    assert_ne!(nested, compact);
+    let mut crafted = built_as_is(env, files);
+    let ck = nested.into_bytes();
+    crafted.pack.id.manifest_sha256 = sha256(&ck);
+    crafted.files.insert("ck.json".into(), ck);
+    let fake = Fake::serving(&[&crafted]);
+    let failure = failure(
+        Arc::<Loader>::default()
+            .get(fake, &crafted.pack, &[], far())
+            .await,
+    );
+    assert!(
+        failure.reason.contains("repeats a key"),
+        "{}",
+        failure.reason
+    );
+}
+
+/// Serves `ck.json`'s first page with bytes past its stated total.
+struct Trailing(Arc<Fake>);
+
+#[async_trait::async_trait]
+impl PackSource for Trailing {
+    async fn member(
+        &self,
+        archive: &str,
+        path: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Chunk, ReadError> {
+        let mut chunk = self.0.member(archive, path, offset, length).await?;
+        if path == "ck.json" {
+            chunk.bytes.extend_from_slice(b"TRAILING");
+        }
+        Ok(chunk)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_carrying_bytes_past_its_total_is_refused() {
+    let pack = legal(|_| {});
+    let fake = Fake::serving(&[&pack]);
+    let failure = failure(
+        Arc::<Loader>::default()
+            .get(Arc::new(Trailing(fake)), &pack.pack, &[], far())
+            .await,
+    );
+    assert_eq!(failure.code, "member_read_invalid");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_integer_written_with_a_fraction_of_zero_is_read_as_that_integer() {
+    let pack = compiled_at(1, "1.3.0");
+    let (mut env, files) = (pack_env(&pack), pack_files(&pack));
+    env["body"]["overrides"]["calibration"]["per_call"] = json!(3.0);
+    let pack = build(env, files);
+    let fake = Fake::serving(&[&pack]);
+    let held = Arc::<Loader>::default()
+        .get(fake, &pack.pack, &[], far())
+        .await
+        .unwrap();
+    let prompts =
+        crate::summary::prompts::SummaryPrompts::from_profile(held.profile.as_ref().unwrap())
+            .unwrap();
+    assert_eq!(prompts.seeds_per_call, 3);
+}
+
+fn pack_env(pack: &Built) -> Value {
+    serde_json::from_slice(&pack.files["ck.json"]).unwrap()
+}
+
+fn pack_files(pack: &Built) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut files = pack.files.clone();
+    files.remove("ck.json");
+    files
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_calibration_corpus_the_summarizer_would_refuse_is_refused_at_load() {
+    const CORPUS: &str = "prompts/historian/reference-seeds.json";
+    for corpus in [
+        r#"[{"importance":50,"block":"a","block":"b"}]"#,
+        r#"[{"importance":50.5,"block":"a"}]"#,
+        r#"{"importance":50,"block":"a"}"#,
+    ] {
+        let pack = compiled_at(1, "1.3.0");
+        let (env, mut files) = (pack_env(&pack), pack_files(&pack));
+        files.insert(CORPUS.into(), format!("{corpus}\n").into_bytes());
+        let pack = build(env, files);
+        let fake = Fake::serving(&[&pack]);
+        let failure = failure(
+            Arc::<Loader>::default()
+                .get(fake, &pack.pack, &[], far())
+                .await,
+        );
+        assert_eq!(failure.code, "prompt_invalid", "{corpus}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reason_quotes_no_text_the_pack_wrote() {
+    // A listed path that is not a valid name, with no size.
+    let (mut env, files) = legal_parts();
+    env["files"] = json!([{"path": "INJECTED\nline that is not a path", "sha256": "0".repeat(64)}]);
+    let pack = built_as_is(env, files);
+    let fake = Fake::serving(&[&pack]);
+    let refusal = failure(
+        Arc::<Loader>::default()
+            .get(fake, &pack.pack, &[], far())
+            .await,
+    );
+    assert!(!refusal.reason.contains("INJECTED"), "{}", refusal.reason);
+    assert!(refusal
+        .reason
+        .contains("a member path of 32 bytes that is not a valid name"));
+    // A schema refusal whose detail would quote the author's value.
+    let pack = legal(|env| env["body"]["categories"][0]["tag"] = json!("INJECTED tag"));
+    let fake = Fake::serving(&[&pack]);
+    let refusal = failure(
+        Arc::<Loader>::default()
+            .get(fake, &pack.pack, &[], far())
+            .await,
+    );
+    assert_eq!(refusal.code, "profile_schema_invalid");
+    assert!(!refusal.reason.contains("INJECTED"), "{}", refusal.reason);
+}
+
+#[test]
+fn a_reason_is_cut_to_its_cap_on_a_character_boundary() {
+    let long = Failure::check("x", "é".repeat(MAX_REASON_BYTES));
+    assert!(long.reason.len() <= MAX_REASON_BYTES);
+    assert!(long.reason.len() >= MAX_REASON_BYTES - 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pin_of_another_shape_is_refused_without_a_read_or_a_memory() {
+    let mut pack = legal(|_| {});
+    pack.pack.id.name = format!("@x/{}", "n".repeat(200));
+    let fake = Fake::serving(&[&pack]);
+    let loader: Arc<Loader> = Arc::default();
+    let failure = failure(loader.get(fake.clone(), &pack.pack, &[], far()).await);
+    assert_eq!(failure.code, "identity_invalid");
+    assert!(!failure.reason.contains("nnnn"));
+    assert_eq!(fake.read_count(), 0);
+    assert_eq!(counts(&loader), (0, 0));
+}
+
+/// A request naming `packages`, for either operation.
+fn request(method: &str, packages: Vec<Value>) -> Value {
+    if method == consumer::CHECK {
+        json!({"plan_id": "p", "packages": packages})
+    } else {
+        json!({"generation_id": "g", "packages": packages})
+    }
+}
+
+fn package(pack: &PackRef) -> Value {
+    json!({
+        "name": pack.id.name,
+        "version": pack.id.version,
+        "kind": consumer::KIND,
+        "manifest_sha256": pack.id.manifest_sha256,
+        "archive_sha256": pack.archive_sha256,
+        "root": true,
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_is_refused_whole_before_anything_is_read_or_remembered() {
+    let swe = crate::memory_profile::pack_fixtures::compiled(1);
+    let unread = legal(|_| {});
+    let mut long_name = package(&unread.pack);
+    long_name["name"] = json!(format!("@x/{}", "n".repeat(1_000_000)));
+    let mut upper_hash = package(&unread.pack);
+    upper_hash["manifest_sha256"] = json!(unread.pack.id.manifest_sha256.to_uppercase());
+    let mut bad_version = package(&unread.pack);
+    bad_version["version"] = json!("v1.0.0");
+    for method in consumer::OPS {
+        let fake = Fake::serving(&[&unread]);
+        let loader: Arc<Loader> = Arc::default();
+        // At the limit: answered (the compiled pack is never read).
+        let answer = consumer::answer(
+            &loader,
+            Arc::new(NoReads),
+            method,
+            request(method, vec![package(&swe); consumer::MAX_PACKAGES]),
+        )
+        .await
+        .unwrap();
+        assert!(
+            answer["ok"] == true || answer["ready"] == true,
+            "{method}: {answer}"
+        );
+        for (case, packages) in [
+            (
+                "one past the limit",
+                vec![package(&unread.pack); consumer::MAX_PACKAGES + 1],
+            ),
+            ("no package", vec![]),
+            ("a name of a million bytes", vec![long_name.clone()]),
+            ("an uppercase hash", vec![upper_hash.clone()]),
+            ("a version that is not one", vec![bad_version.clone()]),
+        ] {
+            let refusal =
+                consumer::answer(&loader, fake.clone(), method, request(method, packages))
+                    .await
+                    .unwrap_err();
+            assert_eq!(refusal.code, "invalid_params", "{method}: {case}");
+            assert!(
+                refusal.message.len() < 200,
+                "{method}: {case}: nothing quoted"
+            );
+            assert_eq!(fake.read_count(), 0, "{method}: {case}");
+            assert_eq!(counts(&loader), (0, 0), "{method}: {case}");
+        }
+    }
+}

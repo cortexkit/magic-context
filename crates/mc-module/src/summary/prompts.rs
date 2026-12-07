@@ -149,8 +149,24 @@ impl SummaryPrompts {
         if let Some(prompts) = cache.lock().unwrap().get(&profile.digest) {
             return Ok(prompts.clone());
         }
+        let prompts = Arc::new(Self::from_profile(&profile)?);
+        // Two runs may render the same profile at once; the first one stored
+        // is the one every caller shares.
+        Ok(cache
+            .lock()
+            .unwrap()
+            .entry(profile.digest.clone())
+            .or_insert(prompts)
+            .clone())
+    }
+
+    /// The texts `profile` gives the summarizer. Fails when the profile can't
+    /// be rendered or its calibration corpus doesn't read; the memory pack
+    /// loader builds them too, so a pack that fails here is refused before
+    /// it is installed.
+    pub(crate) fn from_profile(profile: &crate::memory_profile::Profile) -> Result<Self, String> {
         let render = |document: &str| {
-            render(&profile, document, FRAMES)
+            render(profile, document, FRAMES)
                 .map_err(|refusal| format!("{} {document}: {refusal:?}", profile.name))
         };
         let turn_two = render("historian/turn-two")?;
@@ -172,7 +188,10 @@ impl SummaryPrompts {
                 let file = profile
                     .member(calibration, "file")
                     .map_err(|refusal| format!("{} calibration: {refusal:?}", profile.name))?;
-                let seeds: Vec<ReferenceSeed> = serde_json::from_str(file)
+                let seeds: Vec<ReferenceSeed> = crate::strict_json::from_slice(file.as_bytes())
+                    .and_then(|corpus| {
+                        serde_json::from_value(corpus).map_err(|error| error.to_string())
+                    })
                     .map_err(|error| format!("{} calibration: {error}", profile.name))?;
                 (
                     seeds,
@@ -181,7 +200,7 @@ impl SummaryPrompts {
             }
             None => (Vec::new(), 0),
         };
-        let prompts = Arc::new(Self {
+        Ok(Self {
             digest: profile.digest.clone(),
             system: render("historian/system")?,
             turn_one: render("historian/turn-one")?,
@@ -189,16 +208,8 @@ impl SummaryPrompts {
             decisions_end,
             seeds,
             seeds_per_call,
-            categories: crate::memory_categories::Categories::of_profile(&profile),
-        });
-        // Two runs may render the same profile at once; the first one stored
-        // is the one every caller shares.
-        Ok(cache
-            .lock()
-            .unwrap()
-            .entry(profile.digest.clone())
-            .or_insert(prompts)
-            .clone())
+            categories: crate::memory_categories::Categories::of_profile(profile),
+        })
     }
 
     /// The bundled coding profile's texts, which every test without a memory

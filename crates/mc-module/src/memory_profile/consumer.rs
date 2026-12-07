@@ -45,6 +45,8 @@ pub(crate) const KIND: &str = "memory-profile";
 /// call after 20 seconds and refuses the whole install; ending earlier lets
 /// the answer say why.
 pub(crate) const LOAD_BOUND: Duration = Duration::from_secs(15);
+/// Most packages one request may name.
+pub(crate) const MAX_PACKAGES: usize = 32;
 
 /// One package of a plan or generation, as Entorhinal sends it. Members
 /// this module does not read are left out and ignored.
@@ -113,14 +115,41 @@ pub(crate) async fn answer(
     match method {
         CHECK => {
             let params: CheckParams = serde_json::from_value(params).map_err(invalid)?;
+            admit(&params.packages)?;
             Ok(check(loader, source, &params.packages).await)
         }
         PREFETCH => {
             let params: PrefetchParams = serde_json::from_value(params).map_err(invalid)?;
+            admit(&params.packages)?;
             prefetch(loader, source, &params.packages).await
         }
         other => Err(Refusal::unknown_method(other)),
     }
+}
+
+/// Refuse a request whole, before anything is read or remembered, when it
+/// is empty, carries more than [`MAX_PACKAGES`] packages, or names a package
+/// whose name, version or hashes do not have the shape a pin's do. What
+/// the module then holds for a request is bounded by constants, and every
+/// name a reason quotes has passed its grammar.
+fn admit(packages: &[Package]) -> Result<(), Refusal> {
+    let refuse = |message: String| Refusal::new("invalid_params", message, None);
+    if packages.is_empty() {
+        return Err(refuse("The request names no package.".to_owned()));
+    }
+    if packages.len() > MAX_PACKAGES {
+        return Err(refuse(format!(
+            "The request names {} packages, more than the {MAX_PACKAGES} this module checks at once.",
+            packages.len()
+        )));
+    }
+    if let Some(at) = packages.iter().position(|package| !package.pack().valid()) {
+        return Err(refuse(format!(
+            "Package {} of the request has a name, version or hash of another shape than a pin's.",
+            at + 1
+        )));
+    }
+    Ok(())
 }
 
 /// Every package loaded or refused, in the order sent, within one bound.
@@ -137,8 +166,8 @@ async fn load_all(
             Err(Failure {
                 code: "kind_invalid".to_owned(),
                 reason: format!(
-                    "{} {} is a {} package, not a memory pack",
-                    package.name, package.version, package.kind
+                    "{} {} is not a memory pack: its kind is not {KIND}",
+                    package.name, package.version
                 ),
                 retried: false,
                 remembered: false,
@@ -230,8 +259,10 @@ fn refusals(outcomes: &[(Package, Result<Arc<Held>, Failure>)]) -> Vec<Value> {
 /// The memory categories and background maintenance tasks a chat using
 /// `held` gets: its whole chain merged, parents included (a pack adds
 /// entries with new ids and replaces a parent's entry only with `override:
-/// true`; see `merge_entries` in `load.rs`). An abstract pack has no merged
-/// profile; it extends nothing, so its own entries are the whole set.
+/// true`; see `merge_entries` in `load.rs`). Only tasks that run by default
+/// count: the nightly engine never runs a task its pack declares with
+/// `enabled: false`, and no setting turns one on. An abstract pack has no
+/// merged profile; it extends nothing, so its own entries are the whole set.
 fn effective(held: &Held) -> (Vec<&Value>, Vec<&Value>) {
     let body = match &held.profile {
         Some(profile) => &profile.body,
@@ -239,7 +270,10 @@ fn effective(held: &Held) -> (Vec<&Value>, Vec<&Value>) {
     };
     (
         list(body, "categories").iter().collect(),
-        list(body, "tasks").iter().collect(),
+        list(body, "tasks")
+            .iter()
+            .filter(|task| task["enabled"].as_bool().unwrap_or(true))
+            .collect(),
     )
 }
 
