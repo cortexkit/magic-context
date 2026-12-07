@@ -1,8 +1,9 @@
 import { expect, spyOn, test } from "bun:test";
 import * as chunkWriter from "../../features/magic-context/chunk-embedding-writer";
-import { getLastIndexedOrdinal } from "../../features/magic-context/message-index";
+import { getLastIndexedOrdinal, markMessageIndexDirty } from "../../features/magic-context/message-index";
 import {
     __resetMessageIndexAsyncForTests,
+    clearSessionTracking,
     getMessageIndexQueueHeapStats,
     isMessageIndexSearchable,
     scheduleClearAndReindex,
@@ -147,6 +148,105 @@ async function drainIndex(queued: Array<() => void> = []): Promise<void> {
         await new Promise<void>((resolve) => setImmediate(resolve));
     }
 }
+
+test("changing a dirty floor above progress rejects the projected page", async () => {
+    __resetMessageIndexAsyncForTests();
+    const fixture = await oc2ContextFixture(1101, { temporal: false, instructions: false });
+    bootQuiet.setBootQuietPeriodForTests(null);
+    const gate = new Int32Array(new SharedArrayBuffer(12));
+    const replies: string[] = [];
+    const worker = holdIndexWorker(gate, undefined, (reply) => {
+        if (reply.value?.kind) replies.push(reply.value.kind);
+    });
+    try {
+        markMessageIndexDirty(fixture.db, fixture.session, 15);
+        await fixture.pass();
+        await waitForIndexGate(gate, 2);
+        markMessageIndexDirty(fixture.db, fixture.session, 12);
+        Atomics.store(gate, 1, 1);
+        await drainIndex();
+        expect(replies[0]).toBe("stale");
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(fixture.rows.length);
+    } finally {
+        Atomics.store(gate, 1, 1);
+        await drainIndex();
+        worker.mockRestore();
+        await fixture.cleanup();
+        __resetMessageIndexAsyncForTests();
+    }
+});
+
+test("a missing first anchor returns stale without committing from OFFSET", async () => {
+    const fixture = await oc2ContextFixture(1102, { temporal: false, instructions: false });
+    const reconciler = createMessageIndexReconciler(fixture.db, () => false);
+    try {
+        markMessageIndexDirty(fixture.db, fixture.session, 1);
+        expect(await reconciler.page({
+            hostPath: getSqliteDatabasePath(fixture.raw)!, sessionId: fixture.session,
+            cursor: 0, watermark: fixture.rows.length,
+            after: { id: "removed-anchor", timeCreated: 1 },
+        })).toEqual({ kind: "stale" });
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
+    } finally {
+        await reconciler.stop();
+        await fixture.cleanup();
+    }
+});
+
+test("a scheduled clear survives disposal until replacement catch-up; deletion releases its search block", async () => {
+    __resetMessageIndexAsyncForTests();
+    const fixture = await oc2ContextFixture(1104, { temporal: false, instructions: false });
+    const path = getSqliteDatabasePath(fixture.raw)!;
+    const reader = new V2StoreReader(path);
+    const source = createV2RawMessageReader(() => reader, path);
+    const old = createMessageIndexReconciler(fixture.db, () => false);
+    const queued: Array<() => void> = [];
+    const schedule = spyOn(bootQuiet, "scheduleAfterBootQuiet").mockImplementation((work) => {
+        queued.push(work);
+        return setTimeout(() => {}, 0);
+    });
+    try {
+        scheduleClearAndReindex(fixture.db, fixture.session, { ...source, reconciliationWorker: old });
+        await old.stop();
+        await drainIndex(queued);
+        expect(isMessageIndexSearchable(fixture.session)).toBe(false);
+        scheduleClearAndReindex(fixture.db, fixture.session, source);
+        await drainIndex(queued);
+        expect(isMessageIndexSearchable(fixture.session)).toBe(true);
+        scheduleClearAndReindex(fixture.db, fixture.session, source);
+        expect(isMessageIndexSearchable(fixture.session)).toBe(false);
+        clearSessionTracking(fixture.session);
+        expect(isMessageIndexSearchable(fixture.session)).toBe(true);
+    } finally {
+        schedule.mockRestore();
+        reader.close();
+        await fixture.cleanup();
+        __resetMessageIndexAsyncForTests();
+    }
+});
+
+test("a closing writer replies to reconciliation before releasing its job", async () => {
+    const fixture = await oc2ContextFixture(1103, { temporal: false, instructions: false });
+    const gate = new Int32Array(new SharedArrayBuffer(12));
+    const workers = holdIndexWorker(gate);
+    const writer = chunkWriter.createChunkEmbeddingWriter(fixture.db, "fts-reconciliation")!;
+    try {
+        const result = writer.reconcile({
+            hostPath: getSqliteDatabasePath(fixture.raw)!, sessionId: fixture.session,
+            cursor: 0, watermark: fixture.rows.length,
+            cancelled: new SharedArrayBuffer(4), ...indexCoordinationInput(),
+        }).then((value) => value.kind, () => "closed without a reply");
+        while (!Atomics.load(gate, 2)) await new Promise<void>((resolve) => setImmediate(resolve));
+        const closing = writer.close();
+        expect(await result).toBe("cancelled");
+        await closing;
+    } finally {
+        Atomics.store(gate, 1, 1);
+        workers.mockRestore();
+        await writer.close();
+        await fixture.cleanup();
+    }
+});
 
 test("OpenCode 2 reconciliation reads no host rows and writes no FTS statements on the serving thread", async () => {
     __resetMessageIndexAsyncForTests();
