@@ -185,3 +185,30 @@ async fn the_capability_is_declared_with_a_service_that_serves_each_operation() 
         assert!(answer.is_ok(), "{op}: {answer:?}");
     }
 }
+
+/// A consumer request sent through the module's real request handler, as
+/// the daemon delivers it, is answered by the consumer: the handler hands
+/// every request to the routes it answers first before any session route.
+#[tokio::test]
+async fn the_handler_answers_a_consumer_request_through_its_request_path() {
+    let mut harness = subc_client_rs::test_support::ModuleHarness::start(|_| handler(), []).await;
+    let route = harness
+        .bind_route(consumer_route(Some(reserved("entorhinal"))))
+        .await;
+    for (file, op) in [("check", CHECK), ("prefetch", PREFETCH)] {
+        let corr = harness
+            .send_request(route, compiled_request(file, op))
+            .await;
+        let reply = harness.read_reply(route, corr).await;
+        let body: Value =
+            serde_json::from_slice(&reply.body).unwrap_or_else(|_| panic!("{op}: {reply:?}"));
+        let result = body.get("result").cloned().unwrap_or(body);
+        let expected = if op == CHECK {
+            result["ok"] == true && result["card_section"].is_string()
+        } else {
+            result == json!({"ready": true})
+        };
+        assert!(expected, "{op}: {result}");
+    }
+    harness.shutdown().await;
+}

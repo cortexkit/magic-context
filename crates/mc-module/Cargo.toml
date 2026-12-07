@@ -147,6 +147,9 @@ subc-jsonc = "=0.1.5"
 subc-control = { workspace = true }
 subc-transport = { workspace = true }
 cortexkit-test-support = "=0.1.14"
+# The SDK's in-process stand-in daemon (`ModuleHarness`), so a test can send a
+# request through the module's real request handler.
+subc-client-rs = { workspace = true, features = ["test-support"] }
 webpki-roots = "1"
 
 [target.'cfg(unix)'.dev-dependencies]
