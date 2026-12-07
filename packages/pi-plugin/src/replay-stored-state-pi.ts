@@ -33,19 +33,25 @@ import { createPiTranscript } from "./transcript-pi";
  * behind it, served instead of a pass's own output) goes through one
  * function: the writer-admission replay of a pass that cannot get the store's
  * writer, the held tag-identity replay, and the replay of a pass that failed.
- * A saved request can be older than the store: another Oh My Pi process, or
- * an earlier pass of this one, may have dropped a message since it was saved.
- * So the request is first brought up to the store's current drops (a read of
- * the drop status of the messages in it; no writer is needed, and the store's
- * write-ahead log lets the read run while another connection holds the
- * writer), then dropped rich rows lose their rich copy so the host sends
- * their placeholder, then signed thinking behind a row whose bytes that
- * changed is removed for this request only, as a side pass removes it.
- * Nothing is saved. A
- * stored drop that cannot be attributed to a message of the request (on the
- * held tag-identity replay, one that matches only by a tag number; on any
- * replay, one of a message without an entry id that nothing placed) stops the
- * replay: a refused turn costs less than resent dropped text.
+ *
+ * The first two resend the saved request as it was saved (`asSaved`): the
+ * store is busy as the turn begins, and waiting for it, or refusing the turn,
+ * costs a person more than one request that still carries a message dropped
+ * since; the next ordinary request sends its placeholder.
+ *
+ * The replay of a pass that failed brings the request up to the store's
+ * current drops first, because that pass may itself have saved drops before it
+ * failed (a read of the drop status of the messages in it; no writer is
+ * needed, and the store's write-ahead log lets the read run while another
+ * connection holds the writer). Dropped rich rows then lose their rich copy so
+ * the host sends their placeholder. A drop that would change text in front of
+ * kept reasoning refuses the replay (`lkg-reasoning-prefix-changed`), and so
+ * does a stored drop of a message without an entry id that nothing placed: a
+ * refused turn costs less than resent dropped text there.
+ *
+ * On every path, a copy of the saved request that is not the newest one
+ * captured for the session (stale, below) is resent without its signed
+ * thinking on a prefix-bound model. Nothing is saved.
  */
 
 /** The store's tags could not be read while a resent request was prepared. */
@@ -59,9 +65,8 @@ export class PiReplayStoreUnreadableError extends Error {
 }
 
 /**
- * A stored drop that cannot be attributed to a message of the saved request
- * (by address on a held tag-identity replay, or a message without an entry
- * id): the request is not resent.
+ * A stored drop of a message without an entry id that several messages of
+ * the saved request could be: the failed pass's request is not resent.
  */
 export class PiReplayUnattributedDropError extends Error {
 	constructor(count: number, detail = "") {
@@ -167,11 +172,11 @@ export function applyPiStoredStateToReplay(args: {
 	model: { provider?: string; api?: string; id?: string } | undefined;
 	flushedToolTags: ReadonlySet<number> | undefined;
 	/**
-	 * Tag numbers are being repaired (the held tag-identity replay): stored
-	 * drops match only by message address, and a stored drop that matches by
-	 * number alone stops the replay.
+	 * Resend the saved request as it was saved (the writer-admission and held
+	 * tag-identity replays): no stored drop is applied, no rich copy is
+	 * removed, and only the stale-copy release below can change it.
 	 */
-	byAddress?: boolean;
+	asSaved?: boolean;
 	cause: unknown;
 	onStage?: (stage: string) => void;
 }): {
@@ -256,6 +261,21 @@ export function applyPiStoredStateToReplay(args: {
 			(readPiRichTextRowsSettledAt(db, sessionId) !== undefined ||
 				args.messages.some(piUserRowFromRichText)) &&
 			answeredBehindUncaptured(args.messages, own));
+	if (args.asSaved) {
+		const rich = finishPiRichTextReplay({
+			messages: args.messages,
+			provider: args.model?.provider,
+			model: args.model?.id,
+			stale,
+			asSaved: true,
+		});
+		return {
+			changed: false,
+			recoveryIds: entryIds.map((id) => id ?? null),
+			richRowsChanged: 0,
+			thinkingReleased: rich.released,
+		};
+	}
 	const placed = placeFallbackDrops(tags, args.messages, entryIds);
 	if (placed.unplaced > 0)
 		throw new PiReplayUnattributedDropError(placed.unplaced, placed.detail);
@@ -280,14 +300,7 @@ export function applyPiStoredStateToReplay(args: {
 				}),
 		},
 	);
-	const drops = projectPiReplayDrops(transcript, tags, {
-		byAddress: args.byAddress,
-	});
-	if (args.byAddress) {
-		const byNumber = projectPiReplayDrops(transcript, tags).length;
-		if (byNumber > drops.length)
-			throw new PiReplayUnattributedDropError(byNumber - drops.length);
-	}
+	const drops = projectPiReplayDrops(transcript, tags);
 	args.onStage?.("storedDropApplication");
 	const changed = applyFlushedStatuses(
 		sessionId,
@@ -307,7 +320,10 @@ export function applyPiStoredStateToReplay(args: {
 	// Applying already stored drops does not authorize new history edits.
 	// Removing every thinking block needs a successful rebuild that also
 	// persists those omissions. Refuse here instead of removing thinking on a
-	// fallback that may run while scheduled edits are deferred.
+	// fallback that may run while scheduled edits are deferred. This refusal
+	// (`lkg-reasoning-prefix-changed`) is reachable only from the replay of a
+	// failed pass, as before rich-text rows existed: the writer-admission and
+	// held tag-identity replays resend as saved and return above.
 	args.onStage?.("reasoningPrefixCheck");
 	if (
 		JSON.stringify(recoveryReasoningPrefixes(args.messages, "content")) !==

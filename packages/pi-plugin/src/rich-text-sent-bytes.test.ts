@@ -177,7 +177,7 @@ test("a rich row sent twice in the host's form with different bytes releases the
 	).toBe(true);
 });
 
-test("a warm process's resent request is brought up to a drop another process made", async () => {
+test("stated limit (busy store as a turn begins): a warm process resends its saved copy as it was, with a message dropped since", async () => {
 	const admission = observePiWriterAdmission();
 	const { dir, cleanup } = createTestTempDir("rich-stale-warm-");
 	const path = join(dir, "context.db");
@@ -232,10 +232,11 @@ test("a warm process's resent request is brought up to a drop another process ma
 		}
 		expect(f.logs.join("\n")).toContain("LKG replay served");
 		expect(await f.check(hostView(out))).toBeDefined();
-		expect(contentText(rowAt(out, start + 1))).toMatch(/\[dropped §\d+§\]$/);
-		expect(hostText(rowAt(out, start + 1))).not.toContain(
-			"STALE DROPPED SECRET",
-		);
+		// The saved copy byte for byte (it holds no signed thinking to release),
+		// with the host's newest message behind it.
+		const saved = JSON.parse(oldSlot.jsonPrefix) as Message[];
+		expect(JSON.stringify(out.slice(0, saved.length))).toBe(oldSlot.jsonPrefix);
+		expect(hostText(rowAt(out, start + 1))).toBe("STALE DROPPED SECRET");
 	} finally {
 		write.mockRestore();
 		if (locker) {

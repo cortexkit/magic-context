@@ -270,8 +270,9 @@ export function finishPiRichTextRows(args: {
 
 /**
  * A resent request (the saved request with the host's newest messages
- * behind it), after it was brought up to the store's drops: dropped rows go
- * out as their placeholder (deletePiRichTextOfDroppedRows), and when that
+ * behind it). Unless it is resent as saved, it was brought up to the store's
+ * drops: dropped rows go out as their placeholder
+ * (deletePiRichTextOfDroppedRows), and when that
  * changed a row in front of signed thinking on a prefix-bound model, every
  * signed block is removed from this request only, as a side pass does: the
  * thinking was produced behind the row's earlier bytes, and nothing is saved.
@@ -289,12 +290,15 @@ export function finishPiRichTextReplay(args: {
 	 * other bytes in front of the reasoning it holds.
 	 */
 	stale?: boolean;
+	/**
+	 * The request is resent as it was saved: no row loses its rich copy, and
+	 * only a stale copy's signed thinking is removed.
+	 */
+	asSaved?: boolean;
 }): { rows: number; released: boolean } {
-	const dropped = deletePiRichTextOfDroppedRows(
-		args.messages,
-		args.entryIds,
-		args.ownTags,
-	);
+	const dropped = args.asSaved
+		? { rows: 0, first: undefined }
+		: deletePiRichTextOfDroppedRows(args.messages, args.entryIds, args.ownTags);
 	const from = args.stale ? 0 : dropped.first;
 	if (
 		from === undefined ||

@@ -435,6 +435,11 @@ interface PassFacts {
 	otherWriterTargets: ReadonlySet<number>;
 	/** A resent request whose store read failed. */
 	replayUnreadable: boolean;
+	/**
+	 * The request was resent as saved: the writer-admission or the held
+	 * tag-identity replay.
+	 */
+	resentAsSaved: boolean;
 	/** Rows whose drop was first executed late, and why. */
 	lateDrops: ReadonlyMap<number, LateDrop>;
 	/**
@@ -458,6 +463,10 @@ interface PassFacts {
 const G1_LIMITS: Partial<
 	Record<PiRichTextStatedLimit, (pass: PassFacts, time: number) => boolean>
 > = {
+	// A request resent as saved when the store is busy as the turn begins
+	// (the writer-admission and held tag-identity replays). Its bytes are
+	// asserted instead: the saved request byte for byte (see below).
+	busyStoreResend: (pass) => pass.resentAsSaved,
 	// While the store cannot be read, a resent request goes out as this
 	// process last sent it.
 	replayUnreadable: (pass) => pass.replayUnreadable,
@@ -1239,6 +1248,7 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				pairs,
 				otherWriterTargets: writerTargets,
 				replayUnreadable: result.replayed && result.unreadableHits > 0,
+				resentAsSaved: result.admission || result.held,
 				lateDrops,
 				placeholderSent,
 				resentCopyText: resentCopy[active.name],
@@ -1270,6 +1280,47 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 					? wire({ ...source, richText: result.written })
 					: wire(source);
 			});
+
+			// A request resent as saved is the process's saved request as the
+			// pass began, byte for byte, with the host's newest messages behind
+			// it; only a stale copy's release can have removed signed thinking
+			// (and then every block is gone).
+			if (facts.resentAsSaved) {
+				const saved =
+					result.savedBefore === undefined
+						? undefined
+						: (JSON.parse(result.savedBefore) as Message[]);
+				const prefix = out.slice(0, saved?.length ?? 0);
+				const unsigned = (list: readonly Message[]) =>
+					JSON.stringify(
+						list.map((message) =>
+							message.role === "assistant" && Array.isArray(message.content)
+								? {
+										...message,
+										content: (message.content as Message[]).filter(
+											(part) =>
+												part.type !== "thinking" &&
+												part.type !== "redactedThinking" &&
+												part.type !== "redacted_thinking",
+										),
+									}
+								: message,
+						),
+					);
+				const same =
+					saved !== undefined &&
+					(JSON.stringify(prefix) === JSON.stringify(saved) ||
+						(!out.some((message) => thinkingSignatures(message).length > 0) &&
+							unsigned(prefix) === unsigned(saved)));
+				if (!same)
+					return fail(
+						"a request resent as saved differs from the saved request",
+						step,
+						saved === undefined
+							? "no saved request before the pass"
+							: `first difference at message ${prefix.findIndex((message, index) => JSON.stringify(message) !== JSON.stringify(saved[index]))}`,
+					);
+			}
 
 			// G1: a row whose drop the store records is sent as its placeholder,
 			// and none of its text is anywhere in the request. A row whose plain

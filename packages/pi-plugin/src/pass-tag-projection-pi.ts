@@ -7,14 +7,10 @@ import type { PiTagMetadata } from "./tag-snapshot-pi";
 
 /** Select dropped tags matching the transcript from the supplied tag snapshot.
  * Include every dropped row with a matching tag number, even duplicate numbers.
- * With `byAddress`, a tag matches only by its own message address or tool call
- * id, never by a tag number in the text, and only the rows that matched are
- * returned: while tag numbers are being repaired a number is not an identity.
  */
 export function projectPiReplayDrops(
 	transcript: Transcript,
 	metadata: readonly PiTagMetadata[],
-	options: { byAddress?: boolean } = {},
 ) {
 	const owners = new Set<string>();
 	const addresses = new Set<string>();
@@ -36,21 +32,19 @@ export function projectPiReplayDrops(
 		}
 	}
 	const numbers = new Set<number>();
-	const addressed = new Set<PiTagMetadata>();
 	for (const tag of metadata) {
 		if (tag.status !== "dropped") continue;
-		const byOwnAddress =
-			tag.type === "tool"
+		if (
+			prefixes.has(tag.tagNumber) ||
+			(tag.type === "tool"
 				? calls.has(tag.messageId) &&
 					(tag.toolOwnerMessageId === null ||
 						tag.toolOwnerMessageId === "" ||
 						owners.has(tag.toolOwnerMessageId))
-				: addresses.has(tag.messageId);
-		if (byOwnAddress) addressed.add(tag);
-		if ((!options.byAddress && prefixes.has(tag.tagNumber)) || byOwnAddress)
+				: addresses.has(tag.messageId))
+		)
 			numbers.add(tag.tagNumber);
 	}
-	if (options.byAddress) return metadata.filter((tag) => addressed.has(tag));
 	return metadata.filter(
 		(tag) => tag.status === "dropped" && numbers.has(tag.tagNumber),
 	);

@@ -1,6 +1,7 @@
 import { spyOn } from "bun:test";
 import * as settledStore from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
 import * as storage from "@magic-context/core/features/magic-context/storage";
+import { getSlot } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import * as servedCheck from "@magic-context/core/hooks/magic-context/served-check";
 import * as logger from "@magic-context/core/shared/logger";
 import { Database } from "@magic-context/core/shared/sqlite";
@@ -120,6 +121,8 @@ export interface ModelPassResult {
 	logs: string[];
 	/** The list the other writer left on the target row, if it ran. */
 	written?: unknown[];
+	/** This process's saved request as the pass began (its JSON), if any. */
+	savedBefore?: string;
 }
 
 export async function runModelPass(
@@ -213,7 +216,6 @@ export async function runModelPass(
 	// right after that chance, so the outcome is decided by the handler's own
 	// steps, not by a timer.
 	let locker: Database | undefined;
-	let admissionAttempts = 0;
 	const release = () => {
 		if (!locker) return;
 		try {
@@ -225,9 +227,7 @@ export async function runModelPass(
 	};
 	let busyTimeout: number | undefined;
 	if (request.lockWriter && request.path) {
-		const admission = observePiWriterAdmission(() => {
-			admissionAttempts += 1;
-		}, release);
+		const admission = observePiWriterAdmission(undefined, release);
 		spies.push({ mockRestore: () => admission.restore() });
 		busyTimeout = (
 			f.db.prepare("PRAGMA busy_timeout").get() as { timeout?: number }
@@ -246,6 +246,7 @@ export async function runModelPass(
 			),
 		);
 	}
+	const savedBefore = getSlot(session)?.jsonPrefix;
 	const idless = new Set(request.idless);
 	const pairTimes = new Set(request.pairTimes);
 	const result: ModelPassResult = {
@@ -287,12 +288,14 @@ export async function runModelPass(
 	} finally {
 		release();
 		result.replayed = replays.mock.calls.length > 0;
+		// The writer-admission replay is the one recovery that starts as a
+		// writer retry and is served without a failed pass behind it.
+		const passLogs = f.logs.slice(logsBefore);
 		result.admission =
 			result.replayed &&
-			admissionAttempts > 0 &&
-			f.logs
-				.slice(logsBefore)
-				.some((line) => line.includes("TRANSIENT STORAGE FAILURE"));
+			passLogs.some((line) => line.includes("attempt=writer_retry")) &&
+			!passLogs.some((line) => line.includes("attempt=failed_pass")) &&
+			passLogs.some((line) => line.includes("LKG replay served"));
 		for (const spy of spies.reverse()) spy.mockRestore();
 		if (busyTimeout !== undefined)
 			f.db.exec(`PRAGMA busy_timeout=${busyTimeout}`);
@@ -309,6 +312,7 @@ export async function runModelPass(
 	result.marked = piRichTextReplayMarked(f.db, session);
 	result.logs = f.logs.slice(logsBefore);
 	result.written = written;
+	result.savedBefore = savedBefore;
 	result.unreadableHits = unreadableHits;
 	return result;
 }

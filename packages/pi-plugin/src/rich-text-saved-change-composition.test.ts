@@ -170,8 +170,12 @@ test("a pass that settles rich rows for the first time and owes a saved change r
 	}
 });
 
-test("a first settling pass whose removal of kept thinking cannot be saved sends no settled row in front of that thinking", async () => {
-	const session = "rich-release-unsaved";
+/*
+ * The first pass that settles rich rows an older build sent removes the kept
+ * thinking behind them, and that removal must be saved: the end step of the
+ * pass (rich-text-release-pi.ts) refuses the turn when it cannot save it.
+ */
+async function olderBuildSession(session: string) {
 	const messages = [
 		plainRich(at(1)),
 		reply(at(2)),
@@ -183,29 +187,70 @@ test("a first settling pass whose removal of kept thinking cannot be saved sends
 	await f.pass(0, withoutRichText(messages.slice(0, 3)));
 	const older = await f.pass(0, withoutRichText(messages));
 	expect(thinkingOf(older)).toEqual([`THINK${at(4)}`]);
-	// The release must save its removal before any lane runs; here every
-	// such write fails.
-	const writes = spyOn(
-		persisted,
-		"addMergedReasoningStrippedIds",
-	).mockImplementation(() => {
-		throw new Error("disk I/O error");
-	});
-	let out: Message[] | undefined;
+	return { f, messages };
+}
+
+/** Fails the session's saves of thinking removals: every one, or the first. */
+function failRemovalWrites(which: "all" | "first") {
+	const real = persisted.addMergedReasoningStrippedIds;
+	let calls = 0;
+	return spyOn(persisted, "addMergedReasoningStrippedIds").mockImplementation(
+		((...args: Parameters<typeof real>) => {
+			calls += 1;
+			if (which === "all" || calls === 1) throw new Error("disk I/O error");
+			return real(...args);
+		}) as never,
+	);
+}
+
+test("a first settling pass whose every removal write fails is refused, and no kept reasoning leaves", async () => {
+	const { f } = await olderBuildSession("rich-release-all-fail");
+	const writes = failRemovalWrites("all");
+	try {
+		await expect(f.pass(0)).rejects.toThrow();
+	} finally {
+		writes.mockRestore();
+	}
+	// The next pass saves the removal and sends no kept reasoning.
+	expect(thinkingOf(await f.pass(0))).toEqual([]);
+});
+
+test("a first settling pass whose first removal write fails and a later one succeeds is served without kept reasoning, and the removal is saved", async () => {
+	const session = "rich-release-first-fails";
+	const { f } = await olderBuildSession(session);
+	const before = persisted.getMergedReasoningStrippedIds(f.db, session).size;
+	const writes = failRemovalWrites("first");
+	let out: Message[];
 	try {
 		out = await f.pass(0);
+	} finally {
+		writes.mockRestore();
+	}
+	expect(thinkingOf(out)).toEqual([]);
+	expect(persisted.getMergedReasoningStrippedIds(f.db, session).size).toBeGreaterThan(
+		before,
+	);
+});
+
+test("a first settling pass that also carries a queued drop, with every removal write failing, sends no kept reasoning behind the placeholder", async () => {
+	const session = "rich-release-all-fail-queued";
+	const { f } = await olderBuildSession(session);
+	const tag = getTagsBySession(f.db, session).find((row) =>
+		row.messageId.startsWith(`entry-${at(1)}`),
+	);
+	queuePendingOp(f.db, session, tag?.tagNumber as number, "drop");
+	const writes = failRemovalWrites("all");
+	let out: Message[] | undefined;
+	try {
+		out = await f.pass(90);
 	} catch {
 		out = undefined;
 	} finally {
 		writes.mockRestore();
 	}
-	// Refused, or the request the older build sent (its rows as Oh My Pi
-	// held them) resent with the thinking produced behind them; never the
-	// settled rows in front of that thinking.
-	if (out && thinkingOf(out).length > 0) {
-		const row = (list: Message[], time: number) =>
-			JSON.stringify(list.find((message) => message.timestamp === time));
-		expect(row(out, at(1))).toBe(row(older, at(1)));
-		expect(row(out, at(3))).toBe(row(older, at(3)));
+	// Refused, or sent without the reasoning made behind the dropped text.
+	if (out) {
+		const first = out.find((message) => message.timestamp === at(1)) as Message;
+		if (textOf(first).startsWith("[dropped")) expect(thinkingOf(out)).toEqual([]);
 	}
 });

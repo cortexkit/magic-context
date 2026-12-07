@@ -22,7 +22,6 @@ import {
 	runCleanups,
 } from "./__tests__/kept-call-fixture";
 import { contentText, hostText } from "./__tests__/rich-text-host-view";
-import { projectPiReplayDrops } from "./pass-tag-projection-pi";
 import { queuePiIdentityRebuild } from "./pi-tag-identity-repair";
 import { observePiWriterAdmission } from "./pi-writer-admission-test-support";
 import {
@@ -35,11 +34,10 @@ import * as tagSnapshot from "./tag-snapshot-pi";
 import { assistantMessage, heavyReasoningUsage } from "./test-utils.test";
 
 /*
- * Resent requests are brought up to the store's drops before they are sent
- * (applyPiStoredStateToReplay): the writer-admission replay when the store
- * cannot be read, or when its drops would change text in front of kept
- * reasoning, and the held tag-identity replay, which matches stored drops by
- * message address only.
+ * Resent requests (applyPiStoredStateToReplay). The writer-admission and held
+ * tag-identity replays resend the saved request as it was saved; only a stale
+ * copy loses its signed thinking. The replay of a failed pass is brought up
+ * to the store's drops first.
  */
 
 afterEach(runCleanups);
@@ -164,10 +162,10 @@ test("stated limit (a resent request while the store cannot be read): the writer
 	}
 });
 
-test("a writer-admission replay whose stored drops would change text in front of kept reasoning is not resent", async () => {
-	const { dir, cleanup } = createTestTempDir("rich-replay-prefix-");
+test("a writer-admission replay goes out as saved, with a message dropped since; the next ordinary request sends its placeholder and no reasoning made behind its text", async () => {
+	const { dir, cleanup } = createTestTempDir("rich-replay-as-saved-");
 	const path = join(dir, "context.db");
-	const session = "rich-replay-prefix";
+	const session = "rich-replay-as-saved";
 	const input: Message[] = [
 		rich(1, "FIRST QUESTION"),
 		assistantMessage("answer", start + 2, {
@@ -191,76 +189,82 @@ test("a writer-admission replay whose stored drops would change text in front of
 	// made after it.
 	await f.pass(0, input.slice(0, 1));
 	await f.pass(0, input);
-	expect(JSON.stringify(getSlot(session)?.jsonPrefix)).toContain("thinking");
-	// Another process dropped the first question; this process's saved
-	// request still holds its text, in front of the kept reasoning.
-	updateTagStatus(f.db, session, tagOf(f, session, 1).tagNumber, "dropped");
-	const out = await underWriterLock(f, path, () =>
-		f.pass(0, [
-			...input,
-			{
-				role: "user",
-				timestamp: start + 9,
-				content: [{ type: "text", text: "NEW TAIL" }],
-			},
-		]),
-	);
+	const saved = getSlot(session)?.jsonPrefix;
+	expect(saved).toContain("thinking");
+	// A /ctx-flush drops the first question; the saved request still holds
+	// its text, in front of the kept reasoning.
+	queuePendingOp(f.db, session, tagOf(f, session, 1).tagNumber, "drop");
+	await f.flush();
+	const withTail = [
+		...input,
+		{
+			role: "user",
+			timestamp: start + 9,
+			content: [{ type: "text", text: "NEW TAIL" }],
+		},
+	];
+	const out = await underWriterLock(f, path, () => f.pass(0, withTail));
 	const logs = f.logs.join("\n");
-	expect(logs).toContain(
-		"LKG replay before writer retries not sent: lkg-reasoning-prefix-changed",
+	expect(logs).toContain("LKG replay served");
+	expect(logs).not.toContain("lkg-reasoning-prefix-changed");
+	// The saved request as it was saved, byte for byte, with the new tail.
+	expect(JSON.stringify(out.slice(0, JSON.parse(saved as string).length))).toBe(
+		saved,
 	);
-	expect(logs).not.toContain("LKG replay served");
-	// The pass got the writer and sent the drop itself (its own release of
-	// the reasoning behind it is the drop lane's).
-	expect(contentText(rowAt(out, 1))).toMatch(/\[dropped §\d+§\]$/);
+	expect(contentText(rowAt(out, 1))).toContain("FIRST QUESTION");
+	// The next ordinary request sends the placeholder, without the reasoning
+	// made behind the dropped text.
+	const next = await f.pass(0, withTail);
+	expect(contentText(rowAt(next, 1))).toMatch(/\[dropped §\d+§\]$/);
+	expect(JSON.stringify(next)).not.toContain("FIRST QUESTION");
+	expect(JSON.stringify(next)).not.toContain('"reason"');
 	cleanup();
 });
 
-test("a held tag-identity replay matches stored drops by message address only, and is not resent when one cannot be attributed", async () => {
-	const session = "rich-replay-held-address";
+test("a resend as saved (writer admission, held tag-identity repair) applies no stored drop and removes no rich copy", async () => {
+	const session = "rich-replay-held-as-saved";
 	const input = [rich(1, "KEEP"), rich(3, "DROPPED")];
 	const f = fixture(session, input, opus, {}, true);
 	const served = await f.pass(0, input);
-	const dropped = tagOf(f, session, 3);
-	updateTagStatus(f.db, session, dropped.tagNumber, "dropped");
-	const ids = (withDroppedId: boolean) =>
-		served.map((message) =>
-			message.timestamp === start + 1 ||
-			(withDroppedId && message.timestamp === start + 3)
-				? `entry-${String(message.timestamp)}`
-				: null,
-		);
-	const replay = (withDroppedId: boolean) =>
-		applyPiStoredStateToReplay({
-			db: f.db,
-			sessionId: session,
-			messages: structuredClone(served),
-			entryIds: ids(withDroppedId),
-			model: opus,
-			flushedToolTags: undefined,
-			byAddress: true,
-			cause: undefined,
-		});
-	// The dropped row carries its tag number in its text, but without its
-	// entry id it has no address: the number alone names no message here.
-	expect(contentText(rowAt(served, 3))).toContain(`§${dropped.tagNumber}§`);
-	expect(() => replay(false)).toThrow(PiReplayUnattributedDropError);
-	// With its address the drop is brought in.
+	updateTagStatus(f.db, session, tagOf(f, session, 3).tagNumber, "dropped");
 	const messages = structuredClone(served);
+	// A rich copy the host would build the row from stays as it was saved.
+	rowAt(messages, 3).richText = ["DROPPED"];
+	const before = JSON.stringify(messages);
 	const result = applyPiStoredStateToReplay({
 		db: f.db,
 		sessionId: session,
 		messages,
-		entryIds: ids(true),
+		entryIds: messages.map((message) =>
+			message.timestamp === start + 1 || message.timestamp === start + 3
+				? `entry-${String(message.timestamp)}`
+				: null,
+		),
 		model: opus,
 		flushedToolTags: undefined,
-		byAddress: true,
+		asSaved: true,
 		cause: undefined,
 	});
-	expect(result.changed).toBe(true);
-	expect(contentText(rowAt(messages, 3))).toMatch(/\[dropped §\d+§\]$/);
-	expect(hostText(rowAt(messages, 3))).toBe(contentText(rowAt(messages, 3)));
-	expect(contentText(rowAt(messages, 1))).toContain("KEEP");
+	expect(result.changed).toBe(false);
+	expect(result.thinkingReleased).toBe(false);
+	expect(JSON.stringify(messages)).toBe(before);
+	// The same request brought up to the store's drops (the replay of a
+	// failed pass) sends the placeholder.
+	const failed = structuredClone(served);
+	applyPiStoredStateToReplay({
+		db: f.db,
+		sessionId: session,
+		messages: failed,
+		entryIds: failed.map((message) =>
+			message.timestamp === start + 1 || message.timestamp === start + 3
+				? `entry-${String(message.timestamp)}`
+				: null,
+		),
+		model: opus,
+		flushedToolTags: undefined,
+		cause: undefined,
+	});
+	expect(contentText(rowAt(failed, 3))).toMatch(/\[dropped §\d+§\]$/);
 });
 
 test("a resent request removes signed thinking behind a row whose drop it brought in, for that request only", () => {
@@ -453,33 +457,6 @@ test("a resent copy of a saved request that is not the newest one captured, or b
 	expect(hasThinking(replay().messages)).toBe(false);
 });
 
-test("while tag numbers are being repaired, a stored drop is matched by its own message address, never by a number it shares", () => {
-	const transcript = {
-		messages: [
-			{
-				info: { id: "entry-a" },
-				parts: [{ kind: "text", getText: () => "§5§ text of a" }],
-			},
-		],
-	} as never;
-	const tag = (messageId: string) =>
-		({
-			tagNumber: 5,
-			type: "message",
-			status: "dropped",
-			messageId,
-			toolOwnerMessageId: null,
-		}) as never;
-	const own = tag("entry-a:p0");
-	// Another message's tag that carries the same number during the repair.
-	const other = tag("entry-gone:p0");
-	expect(
-		projectPiReplayDrops(transcript, [own, other], { byAddress: true }),
-	).toEqual([own]);
-	// Outside a repair the number in the text matches every row with it.
-	expect(projectPiReplayDrops(transcript, [own, other])).toEqual([own, other]);
-});
-
 /*
  * Every resend that goes out without kept signed reasoning changes bytes the
  * provider has cached, and records that as a cache-rewriting decision, as a
@@ -646,70 +623,6 @@ test("a failed pass's resend that goes out without kept reasoning reports the ca
 		expect(hasThinking(out)).toBe(true);
 		expect(f.logs.join("\n")).not.toContain(REWRITE_LINE);
 		expect(decisions).toBe(0);
-	} finally {
-		cleanup();
-	}
-});
-
-// A saved request that an older build captured can still hold the rich copy
-// of a row it sent as a drop placeholder. While the store cannot be read the
-// request goes out as saved, but the rich copy is removed first, or the host
-// would build the row from it and send the dropped text.
-test("a resend while the store cannot be read removes the rich copy of a row its saved request sent dropped, and reports the rewrite", async () => {
-	const { dir, cleanup } = createTestTempDir("rich-resend-unreadable-copy-");
-	const path = join(dir, "context.db");
-	const session = "rich-resend-unreadable-copy";
-	const input = [
-		rich(1, "OLD DROPPED TEXT"),
-		reasoned(start + 2, "sig"),
-		rich(3, "TWO"),
-	];
-	const f = fixture(session, input, opus, {}, true, path);
-	try {
-		expect(settledStore.recordPiRichTextRowsSettledAt(f.db, session, 1)).toBe(
-			true,
-		);
-		await f.pass(0, input.slice(0, 1));
-		await f.pass(0, input);
-		const slot = getSlot(session);
-		if (!slot) throw new Error("missing slot");
-		const number = tagOf(f, session, 1).tagNumber;
-		const saved = JSON.parse(slot.jsonPrefix) as Message[];
-		const row = rowAt(saved, 1);
-		row.content = [{ type: "text", text: `[dropped §${number}§]` }];
-		row.richText = ["OLD DROPPED TEXT"];
-		expect(
-			captureSlot(session, { ...slot, jsonPrefix: JSON.stringify(saved) }),
-		).toBe(true);
-		const read = tagSnapshot.getPiPassTagSnapshotView;
-		const unreadable = spyOn(
-			tagSnapshot,
-			"getPiPassTagSnapshotView",
-		).mockImplementation((db, id) => {
-			if ((new Error().stack ?? "").includes("applyPiStoredStateToReplay"))
-				throw new Error("disk I/O error");
-			return read(db, id);
-		});
-		let result: Awaited<ReturnType<typeof resendDecisions<Message[]>>>;
-		try {
-			result = await resendDecisions(session, () =>
-				underWriterLock(f, path, () => f.pass(0, [...input, tail])),
-			);
-		} finally {
-			unreadable.mockRestore();
-		}
-		const logs = f.logs.join("\n");
-		expect(logs).toContain(
-			"resending the saved request as this process saved it",
-		);
-		expect(logs).toContain("LKG replay served");
-		const sent = rowAt(result.out, 1);
-		expect("richText" in sent).toBe(false);
-		expect(hostText(sent)).toBe(`[dropped §${number}§]`);
-		expect(JSON.stringify(result.out)).not.toContain("OLD DROPPED TEXT");
-		expect(hasThinking(result.out)).toBe(false);
-		expect(logs).toContain(`resent request (writer admission) ${REWRITE_LINE}`);
-		expect(result.decisions).toBe(1);
 	} finally {
 		cleanup();
 	}

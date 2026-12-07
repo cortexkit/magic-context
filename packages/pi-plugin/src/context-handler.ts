@@ -629,10 +629,7 @@ import {
 	PiReplayStoreUnreadableError,
 } from "./replay-stored-state-pi";
 import { reportPiResendThinkingRemoved } from "./resend-thinking-report-pi";
-import {
-	finishPiRichTextReplay,
-	finishPiRichTextRows,
-} from "./rich-text-release-pi";
+import { finishPiRichTextRows } from "./rich-text-release-pi";
 import {
 	type PiRichTextRowsSnapshot,
 	piRichTextPlainMismatchLine,
@@ -5444,15 +5441,16 @@ export function registerPiContextHandler(
 								// A copy: the replay's tail is the pass snapshot's own, and this
 								// request may not be sent.
 								const messages = structuredClone(replay.messages);
-								// The saved request may be older than the store's drops (another
-								// process may have dropped a message since): bring it up to them.
-								// A store that cannot be read sends it as this process saved it;
-								// a request that cannot be brought up safely is not resent, and
-								// the pass waits for the writer instead.
-								let storeChanged = false;
+								// Resent as it was saved, as before rich-text rows existed: the
+								// store is busy as the turn begins, and a wait for it here (or a
+								// refused turn) costs more than one request that still carries a
+								// message dropped since; the next ordinary request sends its
+								// placeholder. Only a stale copy (another process captured a newer
+								// request) loses its signed thinking. A store that cannot be read
+								// sends the copy unchanged.
 								let thinkingReleased = false;
 								try {
-									const state = applyPiStoredStateToReplay({
+									thinkingReleased = applyPiStoredStateToReplay({
 										db: options.db,
 										sessionId,
 										messages,
@@ -5462,11 +5460,10 @@ export function registerPiContextHandler(
 										),
 										model: ctx.model,
 										flushedToolTags: pendingFlushedToolTags.get(sessionId),
+										asSaved: true,
 										cause: error,
 										onStage: timing.start,
-									});
-									storeChanged = state.changed;
-									thinkingReleased = state.thinkingReleased;
+									}).thinkingReleased;
 								} catch (stateError) {
 									if (!(stateError instanceof PiReplayStoreUnreadableError)) {
 										logPiLkgRecovery(
@@ -5479,11 +5476,6 @@ export function registerPiContextHandler(
 										sessionId,
 										`LKG replay before writer retries: ${stateError.message}; resending the saved request as this process saved it`,
 									);
-									thinkingReleased = finishPiRichTextReplay({
-										messages,
-										provider: ctx.model?.provider,
-										model: ctx.model?.id,
-									}).released;
 								}
 								try {
 									timing.start("envelopeRead");
@@ -5501,7 +5493,7 @@ export function registerPiContextHandler(
 										(line) => logPiLkgRecovery(sessionId, line),
 										error,
 										envelope,
-										storeChanged ? undefined : replay.measuredPrefix,
+										replay.measuredPrefix,
 									);
 								} catch {
 									return;
@@ -6799,37 +6791,39 @@ export function registerPiContextHandler(
 							);
 							return;
 						}
-						// Bring the saved request up to the store's drops, by message
-						// address only: tag numbers are being repaired, so a number in the
-						// served text names no message. A drop that cannot be attributed by
-						// address, a store that cannot be read, or a change in front of
-						// kept reasoning stops this replay; the declared rebuild serves.
+						// Resent as it was saved, as before rich-text rows existed (see the
+						// writer-admission replay): only a stale copy loses its signed
+						// thinking, and a store that cannot be read sends it unchanged.
 						const messages = structuredClone(replay.messages);
-						let storeChanged = false;
 						let thinkingReleased = false;
 						try {
-							({ changed: storeChanged, thinkingReleased } =
-								applyPiStoredStateToReplay({
-									db: options.db,
-									sessionId,
-									messages,
-									entryIds: lkgCoordinator.recoveryEntryIds(
-										snapshot,
-										timing.start,
-									),
-									model: ctx.model,
-									flushedToolTags: pendingFlushedToolTags.get(sessionId),
-									byAddress: true,
-									cause: undefined,
-									onStage: timing.start,
-								}));
+							thinkingReleased = applyPiStoredStateToReplay({
+								db: options.db,
+								sessionId,
+								messages,
+								entryIds: lkgCoordinator.recoveryEntryIds(
+									snapshot,
+									timing.start,
+								),
+								model: ctx.model,
+								flushedToolTags: pendingFlushedToolTags.get(sessionId),
+								asSaved: true,
+								cause: undefined,
+								onStage: timing.start,
+							}).thinkingReleased;
 						} catch (error) {
-							timing.end();
+							if (!(error instanceof PiReplayStoreUnreadableError)) {
+								timing.end();
+								sessionLog(
+									sessionId,
+									`Pi held identity rebuild: the saved request cannot be prepared (${error instanceof DegradedPassRefusalError ? error.site : error instanceof Error ? error.message : String(error)}); applying the declared rebuild`,
+								);
+								return;
+							}
 							sessionLog(
 								sessionId,
-								`Pi held identity rebuild: the saved request cannot be brought up to the store's drops (${error instanceof DegradedPassRefusalError ? error.site : error instanceof Error ? error.message : String(error)}); applying the declared rebuild`,
+								`Pi held identity rebuild: ${error.message}; resending the saved request as this process saved it`,
 							);
-							return;
 						}
 						try {
 							timing.start("envelopeRead");
@@ -6847,7 +6841,7 @@ export function registerPiContextHandler(
 								(line) => logPiLkgRecovery(sessionId, line),
 								undefined,
 								envelope,
-								storeChanged ? undefined : replay.measuredPrefix,
+								replay.measuredPrefix,
 							);
 						} catch (error) {
 							timing.end();
@@ -11010,12 +11004,14 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			// strip must persist or the pass must fail (the compaction-off pipeline
 			// already requires this): an entry without a stable id or a failed
 			// ledger write refuses the pass instead of serving thinking bound to
-			// the old list and recording the new one.
+			// the old list and recording the new one. The first pass that settles
+			// rich-text rows (richTextRowsRelease) is not listed: its end step saves
+			// the removal it needs or refuses the pass (rich-text-release-pi.ts), so
+			// a failed write here followed by a successful one there still serves.
 			requirePersistence:
 				mustPersist ||
 				!!args.recoveryRebuildReason ||
 				!!args.requestToolsChange ||
-				args.richTextRowsRelease === true ||
 				(unservedRewrite && !args.sideTurn) ||
 				(flushedChangeUnderHold && !args.sideTurn),
 		});
