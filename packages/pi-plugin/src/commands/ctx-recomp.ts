@@ -224,16 +224,18 @@ export function registerCtxRecompCommand(
 			} satisfies RawMessageProvider;
 
 			// The command context can follow a session switch while the rebuild
-			// still belongs to the session that supplied its snapshot.
-			const loggedStatusSkips = new Set<string | undefined>();
+			// still belongs to the session that supplied its snapshot. A missing
+			// current ID does not establish that the session changed.
+			const loggedStatusSkips = new Set<string>();
 			const canShowStatus = () => {
 				const activeSessionId = resolveSessionId(ctx);
-				if (activeSessionId === sessionId) return true;
+				if (activeSessionId === undefined || activeSessionId === sessionId)
+					return true;
 				if (!loggedStatusSkips.has(activeSessionId)) {
 					loggedStatusSkips.add(activeSessionId);
 					sessionLog(
 						sessionId,
-						`/ctx-recomp: status not shown (rebuild session=${sessionId}, current session=${activeSessionId ?? "unknown"})`,
+						`/ctx-recomp: status not shown (rebuild session=${sessionId}, current session=${activeSessionId})`,
 					);
 				}
 				return false;

@@ -1683,6 +1683,52 @@ describe("Pi Magic Context commands", () => {
 		}
 	});
 
+	it("still posts detached recomp status when the current session ID becomes unknown", async () => {
+		const sessionId = "ses-recomp-unknown-current";
+		const db = createDb();
+		const { pi, handlers, sent } = createMockPi();
+		const ctx = createCtx(sessionId);
+		let activeSessionId: string | undefined = sessionId;
+		const notifications: string[] = [];
+		ctx.sessionManager.getSessionId = () => activeSessionId;
+		ctx.mode = "rpc";
+		ctx.ui.notify = (text) => notifications.push(text);
+		registerCtxRecompCommand(pi as never, {
+			db,
+			runner: {
+				run: async ({ userMessage }) => {
+					activeSessionId = undefined;
+					return {
+						ok: true,
+						assistantText: validCompartmentForPrompt(userMessage),
+						durationMs: 1,
+						cost: 0,
+					};
+				},
+			},
+			historianModel: "anthropic/claude",
+			historianChunkTokens: 10_000,
+			memoryEnabled: false,
+			autoPromote: false,
+		});
+		try {
+			const command = handlers.get("ctx-recomp")!;
+			await command("", ctx);
+			await command("", ctx);
+			await awaitInFlightRecomps(sessionId);
+			expect(getCompartments(db, sessionId)).toHaveLength(1);
+			expect(sent.at(-1)?.customType).toBe("ctx-status");
+			const text = sent.at(-1)?.data.text;
+			expect(text).toContain("Magic Recomp — Complete");
+			expect(notifications.at(-1)).toBe(text);
+		} finally {
+			await awaitInFlightRecomps(sessionId);
+			consumeDeferredHistoryRefresh(sessionId);
+			consumeDeferredMaterialization(sessionId);
+			db.close();
+		}
+	});
+
 	it("fences /ctx-recomp side effects when an aborted runner settles late", async () => {
 		const sessionId = "ses-recomp-late";
 		const db = createDb();
