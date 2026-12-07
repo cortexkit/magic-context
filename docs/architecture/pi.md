@@ -131,8 +131,9 @@ The resend that is refused on purpose:
 
 - When a stored drop belongs to one of several messages that were saved at the same moment without an id, Magic Context cannot tell which one it is and does not resend its saved request in place of a turn that could not be prepared: that turn is refused.
 
-More limits, outside the generated test (with their own tests: `packages/e2e-tests/tests/omp-rich-text-processes.test.ts` on the real host, `packages/pi-plugin/src/pi-dispatch-foreign-short-rich.test.ts` and `pi-dispatch-foreign-rich-text.test.ts`):
+More limits, outside the generated test (with their own tests: `packages/e2e-tests/tests/omp-rich-text-processes.test.ts` on the real host, `packages/pi-plugin/src/pi-dispatch-foreign-short-rich.test.ts`, `pi-dispatch-foreign-rich-text.test.ts` and `rich-text-resend-copy.test.ts`):
 
+- In a session with typed messages on Oh My Pi 19.4.2 or later, when the store is busy as a turn begins and a request since Magic Context's last saved request went out with other bytes (for example a resend that carried a dropped message as its placeholder), the resent request leaves out the kept reasoning on Claude models: one cache rewrite on that turn.
 - On Oh My Pi 19.4.1 and later, a second window opened on a session continues in its own copy of that session. A drop made in one window does not apply in the other. (Run on 19.4.3 and 19.4.4; 19.4.1 and 19.4.2 were read from the host's source.) So the two-process limits above never meet a session with rich-text messages, which start with 19.4.2.
 - A typed message whose own text, beside a secret mention or an item Magic Context does not know, holds fewer than 16 characters that are not white space is not used to recognise another extension's added row as session content: an unprepared copy of that one message would be accepted as such a row.
 
