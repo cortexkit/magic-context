@@ -947,6 +947,7 @@ export async function prepareRawSessionOrdinals(sessionId: string): Promise<bool
  * The cached array carries ABSOLUTE ordinals (`baseOrdinal+1 …`) so every
  * downstream absolute-ordinal computation matches the full read; the true total
  * is stashed in the parallel absolute-count cache for `.length`-style consumers.
+ * A provider caller can limit the cached range without changing that count.
  *
  * No-op (returns false) when the active provider cannot page and count, no
  * OpenCode DB exists, the cache is already populated, or no usable boundary
@@ -957,8 +958,9 @@ export function primeTailRawMessageCache(args: {
     sessionId: string;
     lastCompartmentEnd: number;
     anchorMessageId: string | null;
+    throughOrdinal?: number;
 }): boolean {
-    const { sessionId, lastCompartmentEnd, anchorMessageId } = args;
+    const { sessionId, lastCompartmentEnd, anchorMessageId, throughOrdinal } = args;
     if (!activeRawMessageCache) return false;
     if (activeRawMessageCache.has(sessionId)) return false;
     // Need a real boundary + anchor to read the tail; otherwise fall through to
@@ -969,10 +971,14 @@ export function primeTailRawMessageCache(args: {
     if (provider) {
         if (!provider.readMessagePage || !provider.getMessageCount) return false;
         const absoluteMessageCount = provider.getMessageCount();
+        const coveredToOrdinal = Math.min(
+            throughOrdinal ?? absoluteMessageCount,
+            absoluteMessageCount,
+        );
         const messages = readRawSessionMessageRangeFromSource(
             sessionId,
             lastCompartmentEnd,
-            absoluteMessageCount,
+            coveredToOrdinal,
             "anchored",
         );
         if (
@@ -983,13 +989,14 @@ export function primeTailRawMessageCache(args: {
         activeRawMessageCache.set(sessionId, {
             messages,
             coveredFromOrdinal: lastCompartmentEnd,
-            coveredToOrdinal: lastCompartmentEnd === 1 ? null : absoluteMessageCount,
+            coveredToOrdinal:
+                throughOrdinal === undefined && lastCompartmentEnd === 1 ? null : coveredToOrdinal,
         });
         activeAbsoluteCountCache?.set(sessionId, absoluteMessageCount);
         return true;
     }
 
-    if (!openCodeDbExists()) return false;
+    if (throughOrdinal !== undefined || !openCodeDbExists()) return false;
     const result = withReadOnlySessionDb((db) =>
         readRawSessionTailFromDb(db, sessionId, lastCompartmentEnd, anchorMessageId),
     );

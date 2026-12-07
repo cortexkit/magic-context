@@ -48,6 +48,7 @@ async function withLargeV2History(
         historian: V2HistorianReader;
         snapshot: ProtectedTailBoundarySnapshot;
         rowsRead: () => number;
+        pageSpans: () => Array<[number, number]>;
         clearRows: () => void;
     }) => Promise<void>,
     seed?: number,
@@ -199,6 +200,7 @@ async function withLargeV2History(
                     0,
                 ),
             clearRows: () => page.mockClear(),
+            pageSpans: () => page.mock.calls.map(([, after, , through]) => [after + 1, through]),
         });
     } finally {
         page.mockRestore();
@@ -664,7 +666,7 @@ it("reads on the serving thread once after three no-progress worker deferrals", 
 });
 
 it("primes the published tail only when the historian run selects the fallback", async () => {
-    await withLargeV2History(async ({ db, directory, snapshot, rowsRead }) => {
+    await withLargeV2History(async ({ db, directory, snapshot, rowsRead, pageSpans }) => {
         appendCompartments(db, SESSION, [
             {
                 sequence: 1,
@@ -722,6 +724,7 @@ it("primes the published tail only when the historian run selects the fallback",
             expect(selected).toEqual([201]);
             expect(counts).toEqual([241]);
             expect(rowsRead()).toBe(38);
+            expect(pageSpans()).toEqual([[200, 237]]);
         } finally {
             read.mockRestore();
             worker.mockRestore();

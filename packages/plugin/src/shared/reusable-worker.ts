@@ -40,6 +40,7 @@ function cloneJobValue<T>(value: T, transferList?: readonly object[]): T {
 interface Slot {
     worker: Worker;
     controller: AbortController;
+    owner: Map<string, Slot>;
     queue: Lease[];
     active?: Lease;
     idle?: ReturnType<typeof timers.setTimeout>;
@@ -105,7 +106,9 @@ export function createReusableWorkerScope() {
             return leaseWorker(entry, options, IDLE_MS, slots);
         },
         stop(): Promise<void> {
-            stopped ??= Promise.all([...slots.values()].map(stopSlot)).then(() => undefined);
+            stopped ??= Promise.all(
+                [...liveSlots].filter((slot) => slot.owner === slots).map(stopSlot),
+            ).then(() => undefined);
             return stopped;
         },
     };
@@ -175,7 +178,7 @@ function acquireSlot(
             () => new Worker(entry, { ...options, workerData: { reusableWorker: true } }),
         );
         const controller = new AbortController();
-        slot = { worker, controller, queue: [], advance: () => {} };
+        slot = { worker, controller, owner: slots, queue: [], advance: () => {} };
         slots.set(key, slot);
         liveSlots.add(slot);
         const owned = slot;
@@ -188,8 +191,8 @@ function acquireSlot(
                 worker.unref();
                 // A caller's temporary clock must not own a shared pool's lifetime.
                 owned.idle = timers.setTimeout(() => {
-                    if (slots === pools && slots.get(key) === owned) slots.delete(key);
-                    void worker.terminate();
+                    if (slots.get(key) === owned) slots.delete(key);
+                    controller.abort();
                 }, idleMs);
                 owned.idle.unref();
                 return;

@@ -137,11 +137,13 @@ import {
     hasRawMessageProvider,
     hasRawSessionMessageById,
     prepareRawSessionOrdinals,
+    primeTailRawMessageCache,
     rawMessageWorkerSource,
     readRawSessionMessageOrdinalById,
     readSessionChunk,
     resolveHistorianChunkStart,
     type SessionChunk,
+    withRawSessionMessageCache,
 } from "./read-session-chunk";
 import {
     getMessageTimesFromOpenCodeDb,
@@ -969,13 +971,19 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             chunk = decodeHistorianChunk(answer.chunk);
             worker.progress(sessionId);
         } else {
-            chunk = readSessionChunk(
-                sessionId,
-                chunkTokens,
-                offset,
-                eligibleEndOrdinal,
-                chunkOptions,
-            );
+            const readChunk = () =>
+                readSessionChunk(sessionId, chunkTokens, offset, eligibleEndOrdinal, chunkOptions);
+            chunk = useFallback
+                ? withRawSessionMessageCache(() => {
+                      primeTailRawMessageCache({
+                          sessionId,
+                          lastCompartmentEnd: offset - 1,
+                          anchorMessageId: getLastCompartmentEndMessageId(db, sessionId),
+                          throughOrdinal: eligibleEndOrdinal - 1,
+                      });
+                      return readChunk();
+                  })
+                : readChunk();
         }
         const forceKeepLastCompartmentForChunk =
             deps.forceKeepLastCompartment === true && !chunk.hasMore;

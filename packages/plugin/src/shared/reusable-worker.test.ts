@@ -59,6 +59,7 @@ describe("reusable job workers", () => {
         const release = Promise.withResolvers<void>();
         let retiring: Worker | undefined;
         let oldExit: Promise<unknown> | undefined;
+        const replacementExit = Promise.withResolvers<void>();
         const end = spyOn(Worker.prototype, "terminate").mockImplementation(function (
             this: Worker,
         ) {
@@ -68,6 +69,7 @@ describe("reusable job workers", () => {
                 return release.promise.then(() => terminate.call(this));
             }
             if (this === retiring) return release.promise.then(() => 0);
+            this.once("exit", replacementExit.resolve);
             return terminate.call(this);
         });
         try {
@@ -82,7 +84,7 @@ describe("reusable job workers", () => {
             const order: string[] = [];
             const exited = oldExit?.then(() => order.push("old exit"));
             const stopped = scope.stop().then(() => order.push("stopped"));
-            await Promise.resolve();
+            await replacementExit.promise;
             release.resolve();
             await Promise.all([exited, stopped]);
             expect(order).toEqual(["old exit", "stopped"]);
