@@ -32,6 +32,7 @@ pub mod install;
 pub mod journal;
 pub mod midstate;
 pub mod moved;
+pub(crate) mod outgoing;
 pub mod receiver;
 pub mod resolve;
 pub mod service;
@@ -147,13 +148,22 @@ pub fn refuse_offline<'a>(
 pub(crate) fn refuse_offline_move_journal<'a>(
     context_db: &Path,
     sessions: impl IntoIterator<Item = (&'a str, &'a str)>,
+    continuing: bool,
 ) -> Result<(), String> {
     let journal = Journal::load(journal::path(context_db));
     for (harness, session) in sessions {
-        journal
-            .gate()
-            .check_any_runner(harness, session)
-            .map_err(|gated| gated.line())?;
+        if let Err(held) = journal.gate().check_any_runner(harness, session) {
+            if continuing {
+                if journal.only_incoming(harness, session) {
+                    continue;
+                }
+                return Err(held.line());
+            }
+            return Err(match journal.incoming_cut(harness, session) {
+                Some(cut) => install::holds_move(harness, session, &cut),
+                None => held.line(),
+            });
+        }
     }
     Ok(())
 }

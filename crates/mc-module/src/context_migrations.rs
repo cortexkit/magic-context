@@ -265,8 +265,11 @@ fn open_rollback_store(path: &Path, mode: OpenFlags) -> Result<Connection, Strin
     if !path.is_file() {
         return Err("expected an existing database file".into());
     }
-    let conn = Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-        .map_err(|error| error.to_string())?;
+    let conn = crate::sqlite_checkpoint::open_context(
+        path.as_path(),
+        mode | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| error.to_string())?;
     conn.busy_timeout(CONTEXT_BUSY_TIMEOUT)
         .map_err(|error| error.to_string())?;
     Ok(conn)

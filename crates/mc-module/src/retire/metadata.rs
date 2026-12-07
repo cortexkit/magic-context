@@ -17,6 +17,7 @@ enum Class {
     Compartment,
     Kept,
     TransientMove,
+    OutgoingHold,
     Retire,
     Global,
 }
@@ -43,6 +44,7 @@ const FAMILIES: &[(&str, Class)] = &[
     (crate::harness_switch::RECORD_PREFIX, MoveRecord),
     ("agent_data_install:", Kept), // Receiver recovery receipt, not chat text.
     (move_batches::BATCH_PREFIX, TransientMove), // May contain staged chat text.
+    (crate::agent_data::outgoing::PREFIX, OutgoingHold),
     ("retire_plan:", Retire),
     ("retire_scrub:", Retire),
     (super::rows::PLAN_EPOCH_KEY, Retire),
@@ -102,6 +104,14 @@ pub(crate) fn move_families() -> [&'static str; 5] {
 
 pub(crate) fn session_keys(session: &str) -> impl Iterator<Item = String> + '_ {
     names(Session).map(move |prefix| format!("{prefix}{session}"))
+}
+
+pub(crate) fn outgoing_hold_range(session: &str) -> (String, String) {
+    debug_assert_eq!(
+        names(OutgoingHold).next(),
+        Some(crate::agent_data::outgoing::PREFIX)
+    );
+    crate::agent_data::outgoing::session_bounds(session)
 }
 
 pub(crate) fn compartment_keys(id: i64) -> impl Iterator<Item = String> {

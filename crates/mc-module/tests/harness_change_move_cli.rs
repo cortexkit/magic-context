@@ -121,6 +121,100 @@ fn unchanged(dir: &Path, before: &[Option<Vec<u8>>]) {
 }
 
 #[test]
+fn malformed_move_creates_no_files_and_leaves_the_context_store_unchanged() {
+    let stores = tempfile::tempdir().unwrap();
+    context_db::ContextDb::create_for_tests(&stores.path().join("context.db")).unwrap();
+    let files = || -> std::collections::BTreeMap<_, _> {
+        std::fs::read_dir(stores.path())
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let bytes = entry
+                    .file_type()
+                    .unwrap()
+                    .is_file()
+                    .then(|| std::fs::read(entry.path()).unwrap());
+                (entry.file_name(), bytes)
+            })
+            .collect()
+    };
+    let before = files();
+    assert_eq!(before.len(), 1);
+    assert!(before.contains_key(std::ffi::OsStr::new("context.db")));
+    let refused = invoke(stores.path(), "{\"session\":");
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("EOF while parsing"));
+    let after = files();
+    assert_eq!(
+        after.keys().collect::<Vec<_>>(),
+        before.keys().collect::<Vec<_>>()
+    );
+    assert!(after == before, "the malformed request changed context.db");
+}
+
+#[test]
+fn host_import_is_refused_by_the_serving_lock_without_store_or_wal_writes() {
+    let dir = fixture();
+    let mut list: Value = serde_json::from_str(LIST).unwrap();
+    list["session"]["harness"] = "opencode2".into();
+    list["session"]["session"] = "oc-synthetic".into();
+    list["source_runner_entries"] = false.into();
+    let members = list.as_object_mut().unwrap();
+    members.remove("source_session");
+    members.remove("messages");
+    list["newest"]["mid"] = "oc-6".into();
+    list["newest"]["ordinal"] = 6.into();
+    list["before_newest"] = "oc-5".into();
+    let lines = list.to_string();
+    let active = ["context.db", "sessions.db"].map(|name| {
+        let conn = Connection::open(dir.path().join(name)).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        conn.pragma_update(None, "journal_mode", "wal").unwrap();
+        conn.pragma_update(None, "user_version", version).unwrap();
+        conn
+    });
+    let serving = mc_module::serving_lock::try_acquire(&dir.path().join("context.db")).unwrap();
+    let before = images(dir.path());
+    assert!(before[2].is_some() && before[3].is_some());
+    let error = refuse(dir.path(), &lines);
+    assert!(
+        error.contains("stop the ck-mc that serves these stores first"),
+        "{error}"
+    );
+    unchanged(dir.path(), &before);
+
+    drop(serving);
+    drop(active);
+    let allowed = invoke(dir.path(), &lines);
+    assert!(
+        allowed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+}
+
+#[test]
+fn runner_only_command_refuses_before_creating_a_missing_sessions_store() {
+    let dir = fixture();
+    std::fs::remove_file(dir.path().join("sessions.db")).unwrap();
+    let mut list: Value =
+        serde_json::from_str(include_str!("../testdata/harness-change-move/forward.json")).unwrap();
+    list["session"]["harness"] = "opencode2".into();
+    list["session"]["session"] = "oc-synthetic".into();
+    let before = images(dir.path());
+    let refused = refuse(dir.path(), &list.to_string());
+    assert!(
+        refused.contains("must change the harness or the session name"),
+        "{refused}"
+    );
+    assert!(refused.contains("rekey-runner"), "{refused}");
+    unchanged(dir.path(), &before);
+}
+
+#[test]
 fn translated_move_command_refuses_old_and_new_schemas_without_startup_writes() {
     for newer in [false, true] {
         let dir = fixture();
@@ -273,7 +367,7 @@ fn name_change_without_source_ids_still_uses_no_write_opens() {
 }
 
 #[test]
-fn runner_only_command_keeps_its_startup_writes_even_when_refused() {
+fn runner_only_command_refuses_before_writing_an_existing_sessions_store() {
     let dir = fixture();
     let before = images(dir.path());
     let mut list: Value = serde_json::from_str(LIST).unwrap();
@@ -283,11 +377,8 @@ fn runner_only_command_keeps_its_startup_writes_even_when_refused() {
         .map(|i| serde_json::json!({"entry":i,"source_entry":i,"mid":format!("oc-{i}")}))
         .collect::<Vec<_>>());
     list["newest"]["mid"] = "oc-6".into();
-    assert!(refuse(dir.path(), &list.to_string()).contains("target_exists:"));
-    let after = images(dir.path());
-    assert!(after[0] == before[0], "context.db changed");
-    assert!(
-        after[1] != before[1],
-        "sessions.db did not write its version at startup"
-    );
+    let refused = refuse(dir.path(), &list.to_string());
+    assert!(refused.contains("invalid_request:"), "{refused}");
+    assert!(refused.contains("rekey-runner"), "{refused}");
+    unchanged(dir.path(), &before);
 }

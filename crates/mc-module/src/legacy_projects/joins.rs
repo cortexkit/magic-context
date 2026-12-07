@@ -255,13 +255,13 @@ impl<'a> Move<'a> {
         self.step_with(conn, Some(limit), || {})
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn set_reading(&mut self, reading: bool) {
         self.reading = reading;
     }
 
     /// Page reads inside this move's write transactions so far.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn write_reads(&self) -> Option<u64> {
         self.pace.reads
     }

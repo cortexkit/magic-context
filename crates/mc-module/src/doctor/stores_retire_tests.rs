@@ -3,6 +3,51 @@
 
 use rusqlite::Connection;
 
+#[test]
+fn doctor_names_both_sides_of_a_stalled_local_move_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    let fixture = |from: &str, to: &str, state: &str, started: Option<u64>| {
+        let mut marker = serde_json::json!({"version":3,"state":state,"source_runner_entries":true,
+            "source_harness":"pi","source_session":from,"harness":"opencode2","session":to});
+        conn.execute(
+            "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
+            rusqlite::params![
+                crate::move_in::fence_key("opencode2", to),
+                marker.to_string()
+            ],
+        )
+        .unwrap();
+        if let Some(started) = started {
+            marker["prepared"] = serde_json::json!({"moved_at":started});
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
+            rusqlite::params![crate::move_in::fence_key("pi", from), marker.to_string()],
+        )
+        .unwrap();
+    };
+    fixture("older", "older-destination", "moving", Some(10));
+    fixture("just-ten", "fresh-destination", "moving", Some(100_000));
+    fixture("finished", "finished-destination", "moved", Some(10));
+    fixture("no-time", "legacy-destination", "moving", None);
+    let mut findings = Vec::new();
+    super::stale_local_moves(&conn, 700_000, &mut findings).unwrap();
+    assert_eq!(findings.len(), 1);
+    let text = format!("{findings:?}");
+    for wanted in [
+        "moves.unfinished_local",
+        "pi/older",
+        "opencode2/older-destination",
+        "Send the same move request again",
+    ] {
+        assert!(text.contains(wanted), "{text}");
+    }
+    for unwelcome in ["just-ten", "finished-destination", "legacy-destination"] {
+        assert!(!text.contains(unwelcome), "{text}");
+    }
+}
+
 fn store(dir: &std::path::Path) -> Connection {
     crate::retire::tests::fixture_tests::store(dir)
 }

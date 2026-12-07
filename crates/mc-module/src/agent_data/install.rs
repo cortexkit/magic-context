@@ -17,8 +17,9 @@
 
 use std::collections::HashMap;
 
+use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, params_from_iter, Connection, ToSql};
+use rusqlite::{params, params_from_iter, Connection, ToSql, TransactionBehavior};
 use serde_json::{json, Map, Value};
 
 use super::moved::{self, Install, Mark, Reassigned, Scope, SessionKey, Table, MOVED, NOT_MOVED};
@@ -26,36 +27,117 @@ use super::snapshot::{quoted, scope_sql, stored, table_scope_sql, BaselineForm, 
 use crate::move_batches::{self, Plan};
 
 /// The key the install's plan and progress are saved under.
+pub(crate) const KEY_PREFIX: &str = "agent_data_install:";
+
 pub fn key(cut: &str, harness: &str, session: &str) -> String {
-    format!("agent_data_install:{}", json!([cut, harness, session]))
+    format!("{KEY_PREFIX}{}", json!([cut, harness, session]))
 }
 
-/// Claim the chats of an install for it, in one transaction with the
-/// store's write lock: each `(chat id, plan key)` of `claims`. When a
-/// retire has closed one of the chats, nothing is written and that chat id
-/// is returned; else each install is named as an unfinished plan of its
-/// chat. This is activate's first write to the store, so the check and the
-/// claim cannot be split by a retire's decision: a decision committed
-/// before it is seen here, and one committed after it sees an unfinished
-/// plan and leaves the chat stored. The plan's own staging names it again
-/// and its end unnames it.
-pub(super) fn claim(
-    conn: &mut Connection,
-    claims: &[(String, String)],
+pub(crate) fn holds_move(harness: &str, session: &str, cut: &str) -> String {
+    format!("chat_held: {harness}/{session} is held by install or restore cut {cut}; nothing of the chat was changed; run the same request again later")
+}
+
+/// A durable install claim of this exact name, regardless of runner.
+pub(crate) fn owner(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
 ) -> Result<Option<String>, String> {
+    let plans = crate::retire::rows::unfinished_plans(conn, session).map_err(|e| e.to_string())?;
+    Ok(plans.into_iter().find_map(|plan| {
+        let [cut, held_harness, held_session] =
+            serde_json::from_str::<[String; 3]>(plan.strip_prefix(KEY_PREFIX)?).ok()?;
+        (held_harness == harness && held_session == session).then_some(cut)
+    }))
+}
+
+/// Read the exact name's fence and any runner progress named by its retire
+/// index in one statement. A completed fence does not hold a name. The
+/// index is by session ID, so a progress row must match the harness too.
+pub(crate) const MOVER_HOLD_QUERY: &str =
+    "SELECT key, value FROM schema_migrations_meta WHERE key = ?1
+    UNION ALL
+    SELECT names.value, (SELECT value FROM schema_migrations_meta WHERE key = names.value)
+    FROM json_each((SELECT CASE WHEN json_valid(value) THEN value END
+                    FROM schema_migrations_meta WHERE key = ?2)) names
+    WHERE names.value GLOB (?3 || '*')";
+
+pub(super) fn mover_holds(conn: &Connection, at: &SessionRef) -> Result<bool, String> {
+    use crate::{move_in, retire::rows};
+
+    let fence = move_in::fence_key(&at.harness, &at.session);
+    let progress = move_in::runner_progress_key(&at.harness, &at.session);
+    let index = rows::plan_key(&at.session);
+    let read = || -> rusqlite::Result<bool> {
+        let mut stmt = conn.prepare_cached(MOVER_HOLD_QUERY)?;
+        let mut rows = stmt.query(params![fence, index, move_in::RUNNER_PROGRESS_PREFIX])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let raw: Option<String> = row.get(1)?;
+            let body = raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+            if key == fence {
+                if body.is_some_and(|body| body["state"] == "moving") {
+                    return Ok(true);
+                }
+            } else if key == progress
+                || body.is_some_and(|body| {
+                    body["target"]["harness"] == at.harness
+                        && body["target"]["session"] == at.session
+                })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    read().map_err(|e| e.to_string())
+}
+
+pub(crate) enum ClaimRefusal {
+    Retired(SessionRef),
+    Mover(usize),
+}
+
+/// The first context write of activation (including a retry that had not
+/// claimed yet). A retire or a runner move that wins the write lock first
+/// must be observed before any of the cut's names are taken.
+pub(crate) fn claim(
+    conn: &mut Connection,
+    cut: &str,
+    claims: &[SessionRef],
+) -> Result<Option<ClaimRefusal>, String> {
+    use crate::retire::rows;
+
     let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    for (session, _) in claims {
-        if crate::retire::rows::closed_chat(&tx, session).map_err(|e| e.to_string())? {
-            return Ok(Some(session.clone()));
+    #[cfg(feature = "context-db-timing")]
+    let (started, changes) = (std::time::Instant::now(), tx.total_changes());
+    for at in claims {
+        if rows::closed_chat(&tx, &at.session).map_err(|e| e.to_string())? {
+            return Ok(Some(ClaimRefusal::Retired(at.clone())));
         }
     }
-    for (session, plan_key) in claims {
-        crate::retire::rows::name_plan(&tx, std::slice::from_ref(session), plan_key)
-            .map_err(|e| e.to_string())?;
+    for (index, at) in claims.iter().enumerate() {
+        if mover_holds(&tx, at)? {
+            return Ok(Some(ClaimRefusal::Mover(index)));
+        }
+    }
+    for at in claims {
+        rows::name_plan(
+            &tx,
+            std::slice::from_ref(&at.session),
+            &key(cut, &at.harness, &at.session),
+        )
+        .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
+    #[cfg(feature = "context-db-timing")]
+    crate::context_db::timing::transaction(
+        "install/claim",
+        conn.total_changes() - changes,
+        started.elapsed(),
+    );
     Ok(None)
 }
 
@@ -94,7 +176,12 @@ pub(super) fn stage(
     cut: &str,
     mode: Mode,
 ) -> Result<(), String> {
-    prepare(conn, incoming, cut, mode)?.stage(conn)
+    prepare(conn, incoming, cut, mode)?.stage(conn)?;
+    unclaim(
+        conn,
+        &incoming.header.session,
+        &key(cut, &incoming.header.harness, &incoming.header.session),
+    )
 }
 
 /// The statements the trial exercises are the ones activation stages.
@@ -201,6 +288,32 @@ pub(super) fn done(conn: &Connection, key: &str, incoming: &str) -> Result<Optio
     Ok(move_batches::record(conn, key)?
         .filter(|record| record["state"] == "done")
         .map(|record| record["baseline"].as_str().unwrap_or(incoming).to_owned()))
+}
+
+const CHAT_COMPLETE: &str = "chat_complete";
+
+pub(super) fn completed(
+    conn: &Connection,
+    key: &str,
+    incoming: &str,
+) -> Result<Option<String>, String> {
+    Ok(move_batches::record(conn, key)?
+        .filter(|record| record["state"] == "done" && record[CHAT_COMPLETE] == true)
+        .map(|record| record["baseline"].as_str().unwrap_or(incoming).to_owned()))
+}
+
+pub(super) fn finish_chat(conn: &Connection, key: &str) -> Result<bool, String> {
+    // The chat's install is complete, including the separate runner-state
+    // clear. Record it before releasing ownership so recovery never clears
+    // state a local move wrote after that release.
+    let updated = conn
+        .execute(
+            "UPDATE schema_migrations_meta SET value=json_set(value, ?2, json('true'))
+         WHERE key=?1 AND json_extract(value,'$.state')='done'",
+            params![key, format!("$.{CHAT_COMPLETE}")],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(updated == 1)
 }
 
 /// Check that this store can hold every row of `incoming`: each carried

@@ -133,9 +133,27 @@ Some features depend on the session, not the platform:
 
 The stores are ordinary files, not encrypted on disk. The search index contains the text of your chats. On macOS and Linux, `ck doctor` reports files that others can read, and `ck doctor --fix` tightens them after asking.
 
+On macOS, Magic Context asks the drive to flush its cache when it checkpoints the write-ahead logs for `context.db` and `sessions.db` and when SQLite writes a new log header after a restart. This protects checkpoints and log restarts against power loss when the flush reaches the disk, but recent writes can still be lost: `context.db` normally does not sync every commit, and `sessions.db` syncs each commit without asking the drive to flush its cache.
+
 **Secrets.** An API key is not a setting. The setting names a credential in the Credential Vault, and Magic Context asks the vault for the key when it needs it.
 
 **What needs your approval.**
+
+A move of a chat already on a runner must change the harness or the session
+name. To change only the runner, use `ck-mc rekey-runner`. The app's move
+service and `ck-mc move-in` both refuse a runner-only move without changing
+either store.
+
+If an install from another computer or an archive restore holds either chat
+name, the local move answers `chat_held`. Nothing of the chat was changed;
+repeat the same move after the install ends. An install that replaces the
+destination of a completed move also clears its saved reply. Repeating the
+old move then answers `session_already_moved` instead of returning a stale view.
+
+| Operator's standalone host import (`ck-mc move-in`) | What to do |
+| --- | --- |
+| Refused because the module is serving | Stop the module first, then send the same request. The command has not read or changed either store. |
+| The module is stopped and the request runs | Leave the module stopped until the command exits. A module that starts during the import cannot take the serving lock until the import ends. |
 
 - Settings saved for Magic Context are used only once approved. Until then it runs on defaults and says so in its health.
 - A project's memory pack, which decides the memory categories and maintenance tasks for the project, is used only when it is trusted. A refused pack is reported by `ck doctor`; for that project memories are not saved and nightly tasks do not run.
@@ -153,6 +171,7 @@ The stores are ordinary files, not encrypted on disk. The search index contains 
 - With memory sharing on, every memory is shared with your other computers, including one marked sensitive.
 - Deleting a memory in the apps is permanent: its history, embeddings and search entries go with it.
 - A hosted embedding or reranking service you configure receives the text it is asked to embed or rank.
+- If a local move overlapped an install on an older build, recovering that install can still remove the moved rows or the saved move reply.
 
 ## App reads
 
@@ -756,6 +775,8 @@ Magic Context adds no `ck` commands of its own. Its commands are run in a chat o
 | Delete notes | Deletes the project's notes for good. |
 
 **Going back to an older build.** When a new build upgrades the memory store, it ships a command that takes the store back one version, for the case that you must return to the build before it: `ck-mc rollback-context-<version> --db PATH [--check]`. `--check` verifies that the rollback is possible without changing the store's content. Stop every program that uses the store before you run it.
+
+An older build still enforces the move journal but ignores the newer outgoing chat hold records; if it ends a hold without removing its record, the next start of a build that recognizes the record repairs it.
 
 ## Troubleshooting
 

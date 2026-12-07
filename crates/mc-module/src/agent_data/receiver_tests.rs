@@ -66,6 +66,7 @@ struct Shared {
     ready_participants: Mutex<Vec<String>>,
     transcript: Mutex<Vec<cortexkit_role_compaction::read::Entry>>,
     registry: Mutex<Option<Value>>,
+    local_move_list: Mutex<Option<Vec<u8>>>,
 }
 
 impl Shared {
@@ -76,6 +77,7 @@ impl Shared {
             ready_participants: Mutex::new(self.ready_participants.lock().unwrap().clone()),
             transcript: Mutex::new(self.transcript.lock().unwrap().clone()),
             registry: Mutex::new(self.registry.lock().unwrap().clone()),
+            local_move_list: Mutex::new(self.local_move_list.lock().unwrap().clone()),
         }
     }
 }
@@ -86,6 +88,26 @@ struct Mover(Arc<Shared>);
 impl RunnerClient for Mover {
     async fn ready_participants(&self, _: &str) -> Result<Vec<String>, String> {
         Ok(self.0.ready_participants.lock().unwrap().clone())
+    }
+
+    async fn harness_move_list_page(
+        &self,
+        _: &SessionRef,
+        request: Value,
+    ) -> Result<Vec<u8>, ClientError> {
+        use base64::Engine as _;
+
+        let lists = self.0.local_move_list.lock().unwrap();
+        let list = lists
+            .as_ref()
+            .ok_or_else(|| ClientError::new("no local move list"))?;
+        let offset = request["offset"].as_u64().unwrap() as usize;
+        Ok(serde_json::to_vec(&json!({
+            "list_id": request["list_id"], "offset": offset,
+            "data_base64": base64::engine::general_purpose::STANDARD.encode(&list[offset..]),
+            "next_offset": null,
+        }))
+        .unwrap())
     }
 
     async fn read(&self, _: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError> {
@@ -1669,6 +1691,12 @@ mod crash_tests;
 #[cfg(feature = "context-db-timing")]
 #[path = "install_lock_tests.rs"]
 mod install_lock_tests;
+
+#[path = "local_move_tests.rs"]
+mod local_move_tests;
+
+#[path = "operation_compat_tests.rs"]
+mod operation_compat_tests;
 
 #[path = "moved_surfaces_tests.rs"]
 mod moved_surfaces_tests;

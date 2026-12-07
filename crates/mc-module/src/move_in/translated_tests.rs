@@ -325,12 +325,17 @@ fn runner_move_checks_duplicate_ids_independently_on_both_sides() {
 }
 
 #[test]
-fn runner_move_translated_requires_a_new_session_id() {
+fn runner_only_request_with_translated_messages_is_refused_without_writes() {
     let fixture = Fixture::new();
     let mut req = request(FORWARD);
     req.session.session = SOURCE.into();
     req.session.harness = "opencode2".into();
-    fixture.refuses_unchanged(&req, "translated_move_requires_new_session:");
+    let before = fixture.bytes();
+    assert_eq!(
+        fixture.run(&req).unwrap_err(),
+        format!("invalid_request: {RUNNER_ONLY_GUIDANCE}")
+    );
+    assert!(fixture.bytes() == before);
 }
 
 #[test]

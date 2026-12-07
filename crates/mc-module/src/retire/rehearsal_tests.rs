@@ -18,6 +18,9 @@
 //!   `MC_RETIRE_PICK=<n>` to let the rehearsal pick `n` chats, each listed
 //!   opened under the harness it was found under.
 //!
+//! From the repository root on macOS, with the two copy paths exported:
+//! `MC_RETIRE_PICK=3 nice -n 10 cargo test -p mc-module --lib --locked retire_rehearse_on_store_copies -- --ignored --nocapture`.
+//!
 //! No daemon, Entorhinal or Engram is reached. Entorhinal's list is a
 //! stand-in that names the chosen chats the way its samples do (complete,
 //! caught up, nobody else holding them), read twice a minute apart on the
@@ -38,117 +41,12 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::agent_data::journal::{Imports, Journal};
+use crate::rehearsal_test_support::{guarded_copy, scratch_root, sidecar_of, SIDECARS};
 use crate::retire::listing::{Listing, RetiredChat};
 use crate::retire::tables::{Scope, DELETED};
 use crate::retire::tests::support_tests::Listed;
 use crate::retire::{rows, Host, Retire, REPEAT_AFTER};
 use crate::store::Store;
-
-/// The sidecar files SQLite may keep beside a database.
-const SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
-
-/// Where the copies must be: `target/scratch/` of this checkout.
-fn scratch_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/scratch")
-}
-
-/// The folders of a person's live stores, which a rehearsal never opens.
-fn live_folders(home: &Path) -> Vec<PathBuf> {
-    let mut folders = vec![
-        home.join(".local/share/cortexkit"),
-        home.join(".config/cortexkit"),
-    ];
-    for (name, under) in [
-        ("XDG_DATA_HOME", "cortexkit"),
-        ("XDG_CONFIG_HOME", "cortexkit"),
-    ] {
-        if let Some(base) = std::env::var_os(name) {
-            folders.push(PathBuf::from(base).join(under));
-        }
-    }
-    folders
-        .into_iter()
-        .map(|folder| folder.canonicalize().unwrap_or(folder))
-        .collect()
-}
-
-/// Refuse a file that is a symbolic link or has more than one name.
-fn plain_file(path: &Path, what: &str) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|error| format!("{what} {}: {error}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "refusing {what} {}: it is a symbolic link",
-            path.display()
-        ));
-    }
-    if !meta.is_file() {
-        return Err(format!(
-            "refusing {what} {}: it is not a regular file",
-            path.display()
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() != 1 {
-            return Err(format!(
-                "refusing {what} {}: it has {} names (a hard link)",
-                path.display(),
-                meta.nlink()
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// The copy at `given`, once it passes every guard: an absolute path that
-/// is already canonical (no link or `..` on the way), under `scratch`, not
-/// inside a live folder of `home`, and a plain file whose sidecars are
-/// plain files too.
-pub(super) fn guarded_copy(given: &str, scratch: &Path, home: &Path) -> Result<PathBuf, String> {
-    let path = PathBuf::from(given);
-    if !path.is_absolute() {
-        return Err(format!("refusing {given}: not an absolute path"));
-    }
-    plain_file(&path, "the store copy")?;
-    let real = path
-        .canonicalize()
-        .map_err(|error| format!("{given}: {error}"))?;
-    if real != path {
-        return Err(format!(
-            "refusing {given}: not its canonical path ({})",
-            real.display()
-        ));
-    }
-    for live in live_folders(home) {
-        if real.starts_with(&live) {
-            return Err(format!(
-                "refusing {given}: it is inside the live folder {}",
-                live.display()
-            ));
-        }
-    }
-    let scratch = scratch
-        .canonicalize()
-        .map_err(|error| format!("{}: {error}", scratch.display()))?;
-    if !real.starts_with(&scratch) || real == scratch {
-        return Err(format!("refusing {given}: not under {}", scratch.display()));
-    }
-    for sidecar in SIDECARS {
-        let side = sidecar_of(&real, sidecar);
-        if std::fs::symlink_metadata(&side).is_ok() {
-            plain_file(&side, "the sidecar")?;
-        }
-    }
-    Ok(real)
-}
-
-fn sidecar_of(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
-}
 
 /// A database and its sidecars that exist.
 fn files_of(path: &Path) -> Vec<PathBuf> {
@@ -598,6 +496,7 @@ fn mark_chosen(census: &Connection, chats: &BTreeSet<String>, chosen: &[Chosen])
             let ranges = [
                 super::metadata::index_skip_range(chat),
                 super::metadata::tag_owner_range(chat),
+                super::metadata::outgoing_hold_range(chat),
             ];
             for (low, high) in ranges {
                 census
@@ -2758,6 +2657,40 @@ fn the_rehearsal_refuses_a_chosen_chat_not_in_the_store() {
     ] {
         assert!(parse_entries(wrong).is_err(), "{wrong}");
     }
+}
+
+#[test]
+fn rehearsal_census_counts_the_retired_chats_outgoing_hold() {
+    let dir = scratch_dir();
+    let mut conn = super::tests::fixture_tests::store(dir.path());
+    let session = "ses_retired";
+    let neighbor = "ses_retired_extra";
+    let selected = Chosen {
+        harness: "pi".into(),
+        session: session.into(),
+        why: "fixture".into(),
+        entries: Vec::new(),
+    };
+    for (harness, chat) in [("pi", session), ("opencode2", session), ("pi", neighbor)] {
+        conn.execute(
+            "INSERT INTO schema_migrations_meta (key,value) VALUES (?1,?2)",
+            rusqlite::params![
+                crate::agent_data::outgoing::key(harness, chat),
+                r#"{"version":1,"cut":"fixture"}"#
+            ],
+        )
+        .unwrap();
+    }
+    mark_chosen(&conn, &BTreeSet::from([session.to_owned()]), &[selected]);
+    let before = census(&conn, chosen_rows)["schema_migrations_meta"];
+    assert_eq!(before.chosen, 2);
+
+    let agent = "retired-agent";
+    assert!(super::rows::begin_delete(&conn, session, agent, 1).unwrap());
+    super::delete::delete_session(&mut conn, super::delete::Target { session, agent }).unwrap();
+    let after = census(&conn, chosen_rows)["schema_migrations_meta"];
+    assert_eq!(after.chosen, 0);
+    assert_eq!(after.other, before.other);
 }
 
 /// Write a store pair to try the rehearsal on, into `MC_RETIRE_FIXTURE_DIR`

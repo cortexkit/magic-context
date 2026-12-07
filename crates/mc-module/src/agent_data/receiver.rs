@@ -28,22 +28,25 @@
 //! 2. Check divergence again, and refuse `local_advanced` touching nothing
 //!    when a copy here changed since.
 //! 3. Write an undo image of each session that has rows here.
-//! 4. Record every ref as being installed, in one journal write. From here
-//!    on the install is finished, never undone.
+//! 4. Claim every chat in the context store if no mover or retire owns it.
+//!    Then record all refs as being installed, in one journal write. From
+//!    here on the install is finished, never undone.
 //! 5. Install each snapshot with the write plan `ck-mc move-in` uses
 //!    ([`crate::move_batches`]): short transactions that each advance a
 //!    saved cursor.
 //! 6. Per ref, once every install is done: drop what this process keeps for
 //!    the session, clear what `sessions.db` holds for it, and make the facts
-//!    the cut holds reserved in its own publications `retryable`.
+//!    the cut holds reserved in its own publications `retryable`. Release
+//!    that chat's durable claim only after clearing the runner state.
 //! 7. Record every ref activated with its new baseline, and the receipt, in
 //!    one journal write.
 //! 8. Delete the cut's files. The gate lifts with step 7.
 //!
-//! A ref recorded as being installed resumes at step 5, on a repeat of
-//! `activate` or at startup ([`super::Service::recover`]), and its install
-//! goes on from its cursor. No receipt exists before step 7, so a repeat
-//! after a failure finishes the remaining work instead of replaying success.
+//! On a repeat of `activate` or at startup ([`super::Service::recover`]),
+//! first check the claims again, then resume at step 5 from the saved cursor.
+//! No activation receipt (the saved record that `activate` succeeded) is
+//! written before step 7, so a repeat after a failure finishes the remaining
+//! work instead of answering with a success that never completed.
 //!
 //! Reads and writes of `context.db` run on a blocking thread over a
 //! connection of their own, as on the source.
@@ -574,8 +577,13 @@ async fn check_local(
         &snapshot.header.session,
     );
     let version = snapshot.header.schema_version;
-    let (local, state, fit) = blocking(db, move |conn| {
+    let outcome = blocking(db, move |conn| {
         let tx = conn.transaction().map_err(|error| error.to_string())?;
+        if install::mover_holds(&tx, &SessionRef::new(
+            &snapshot.header.runner, &snapshot.header.harness, &snapshot.header.session,
+        ))? {
+            return Ok(None);
+        }
         let form = BaselineForm::of_saved(baseline.as_deref());
         let local = snapshot::local_on(&tx, &snapshot, mode.discards_lineage(), form)?;
         let state = verdict(&local, baseline.as_deref());
@@ -590,9 +598,12 @@ async fn check_local(
             Ok((plan, expected))
         });
         tx.finish().map_err(|error| error.to_string())?;
-        Ok((local, state, fit))
+        Ok(Some((local, state, fit)))
     })
     .await?;
+    let Some((local, state, fit)) = outcome else {
+        return Err(held_by_mover(r));
+    };
     log_empty_baseline(&local, recorded, comparison_cut, &session);
     if state != DivergedState::AtCut {
         return Err(ErrorBody::new(
@@ -976,6 +987,7 @@ pub(crate) async fn activate<H: Host>(
     let db = host.context_db().ok_or_else(no_store)?;
     let contents = host.journal().contents().ok_or_else(journal_unreadable)?;
     let mut staged = Vec::new();
+    let mut activating = Vec::new();
     let source = super::service::restore_source(record);
     let source = source.as_ref().map(|cut| cut.as_str());
     for one in &record.imported {
@@ -986,7 +998,9 @@ pub(crate) async fn activate<H: Host>(
             Some(moving) if moving.cut == cut && moving.state == MovingState::Staged => {
                 staged.push(one)
             }
-            Some(moving) if moving.cut == cut && moving.state == MovingState::Activating => {}
+            Some(moving) if moving.cut == cut && moving.state == MovingState::Activating => {
+                activating.push(one);
+            }
             _ => {
                 return Err(unavailable(format!(
                     "session {} is not staged by cut {cut} as its import left it; the journal was changed by hand",
@@ -995,10 +1009,27 @@ pub(crate) async fn activate<H: Host>(
             }
         }
     }
-    let mut plans = if staged.is_empty() {
+    let completed = completed_installs(&db, cut, activating).await?;
+    let pending = record
+        .imported
+        .iter()
+        .filter(|one| !completed.contains_key(&one.session_ref))
+        .collect::<Vec<_>>();
+    let refs = ActivateRefs { staged, pending };
+    let mut plans = if refs.staged.is_empty() {
+        // A previous build could record Activating without excluding a
+        // local move. The cut must wait rather than undo, even if its own
+        // plan was staged or the context part of that plan already ended.
+        match claim_install(&db, cut, &refs.pending).await? {
+            Some(install::ClaimRefusal::Mover(index)) => {
+                return Err(held_claim(refs.pending[index]))
+            }
+            Some(install::ClaimRefusal::Retired(session)) => return Err(closed_refusal(&session)),
+            None => {}
+        }
         BTreeMap::new()
     } else {
-        prepare_install(host, &db, cut, record, &staged, &contents, request).await?
+        prepare_install(host, &db, cut, record, &refs, &contents, request).await?
     };
     // 5. Every install, before any session's step 6.
     let mut installed = Vec::with_capacity(record.imported.len());
@@ -1013,6 +1044,10 @@ pub(crate) async fn activate<H: Host>(
                 BaselineForm::ProjectNeutral
             )
         });
+        if let Some(raw) = completed.get(&one.session_ref) {
+            installed.push((session, recorded.unwrap_or_else(|| raw.clone())));
+            continue;
+        }
         // A recovery does not have the original plan in memory. An extra
         // old-key scan is safe and finds any such rows it just installed.
         legacy_key |= fresh.as_ref().is_none_or(|trial| trial.plan.legacy_key);
@@ -1034,10 +1069,23 @@ pub(crate) async fn activate<H: Host>(
     }
     // 6. Per ref: what this process and sessions.db keep for the session, and
     // the facts the cut holds reserved in its own publications.
-    for one in &record.imported {
+    for one in refs.pending {
         release_one(host, &db, cut, one).await?;
     }
     let mut after = vec![After::Remove(cut_folder(&db, cut))];
+    let returned: Vec<_> = installed
+        .iter()
+        .filter_map(|(session, _)| {
+            let released = contents
+                .session(&session.runner, &session.harness, &session.session)?
+                .released
+                .as_ref()?;
+            Some((session.clone(), released.cut.clone()))
+        })
+        .collect();
+    if !returned.is_empty() {
+        after.push(After::ClearOutgoing(db.clone(), returned));
+    }
     if legacy_key {
         after.push(After::LegacyProjectRows);
     }
@@ -1114,15 +1162,21 @@ fn replacement(contents: &Contents, session: &SessionRef, source: Option<&str>) 
 }
 
 /// Steps 1 to 4 for the refs still staged.
+struct ActivateRefs<'a> {
+    staged: Vec<&'a Prepared>,
+    pending: Vec<&'a Prepared>,
+}
+
 async fn prepare_install<H: Host>(
     host: &H,
     db: &Path,
     cut: &str,
     record: &Cut,
-    staged: &[&Prepared],
+    refs: &ActivateRefs<'_>,
     contents: &Contents,
     request: String,
 ) -> Result<BTreeMap<String, Checked>, ErrorBody> {
+    let staged = refs.staged.as_slice();
     // 1–2. Check the staged bytes and local rows for every ref before
     // writing anything. Retain the exact plan that passed its trial.
     let mut plans = BTreeMap::new();
@@ -1225,26 +1279,33 @@ async fn prepare_install<H: Host>(
         crash::point("activate undo image written").await;
         images.insert(one.session_ref.clone(), snapshot::sha256_hex(&image));
     }
-    // The claim: activate's first write to the store, in one transaction
-    // with the check that no chat of the cut is closed by a retire
-    // ([`install::claim`]). A decision committed before it is refused here
-    // for good; one committed after it sees the install as an unfinished
-    // plan and leaves the chat stored. A refused chat's staged snapshot and
-    // undo image are its rows and can never be installed here, so they go
-    // now, because no abort follows a refused activate.
-    let claims: Vec<(String, String)> = staged
-        .iter()
-        .map(|one| {
-            (
-                one.session.clone(),
-                install::key(cut, &one.harness, &one.session),
-            )
-        })
-        .collect();
-    let closed = blocking(db, move |conn| install::claim(conn, &claims)).await?;
-    if closed.is_some() {
-        let closed = closed_chats(host, db, staged).await?;
-        return Err(refuse_closed(db, cut, staged, &closed));
+    // Take all the names in the same context write as the hold checks.
+    // A retire already closed is permanent and its staged files must go;
+    // a local move ends on its own, so keep the snapshot for another try.
+    #[cfg(test)]
+    if let Ok(plan) = BEFORE_INSTALL_CLAIM.try_with(std::sync::Arc::clone) {
+        crash::PLAN
+            .scope(plan, crash::point("activate before claim"))
+            .await;
+    }
+    match claim_install(db, cut, &refs.pending).await? {
+        Some(install::ClaimRefusal::Retired(at)) => {
+            let closed = closed_chats(host, db, staged).await?;
+            return Err(if closed.is_empty() {
+                closed_refusal(&at)
+            } else {
+                refuse_closed(db, cut, staged, &closed)
+            });
+        }
+        Some(install::ClaimRefusal::Mover(index)) => {
+            // The import is still staged and can be retried. These undo
+            // images were only for this refused activation attempt.
+            for session_ref in images.keys() {
+                let _ = std::fs::remove_file(undo_file(db, cut, session_ref));
+            }
+            return Err(held_claim(refs.pending[index]));
+        }
+        None => {}
     }
     // Between the claim and the journal's record of the install, the store
     // names the install as an unfinished plan while the journal still says
@@ -1283,6 +1344,65 @@ async fn prepare_install<H: Host>(
         );
     }
     Ok(plans)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BEFORE_INSTALL_CLAIM: std::sync::Arc<crash::Plan>;
+}
+
+async fn claim_install(
+    db: &Path,
+    cut: &str,
+    pending: &[&Prepared],
+) -> Result<Option<install::ClaimRefusal>, ErrorBody> {
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    let cut = cut.to_owned();
+    let claims = pending.iter().map(|one| key(one)).collect::<Vec<_>>();
+    blocking(db, move |conn| install::claim(conn, &cut, &claims)).await
+}
+
+async fn completed_installs(
+    db: &Path,
+    cut: &str,
+    activating: Vec<&Prepared>,
+) -> Result<BTreeMap<String, String>, ErrorBody> {
+    if activating.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let keys = activating
+        .into_iter()
+        .map(|one| {
+            (
+                install::key(cut, &one.harness, &one.session),
+                one.session_ref.clone(),
+                one.body.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    blocking(db, move |conn| {
+        let mut completed = BTreeMap::new();
+        for (plan, session_ref, incoming) in keys {
+            if let Some(raw) = install::completed(conn, &plan, &incoming)? {
+                completed.insert(session_ref, raw);
+            }
+        }
+        Ok(completed)
+    })
+    .await
+}
+
+fn held_claim(one: &Prepared) -> ErrorBody {
+    held_by_mover(&Ref::new(&one.ref_kind, &one.reference))
+}
+
+pub(crate) fn held_by_mover(r: &Ref) -> ErrorBody {
+    // Entorhinal retries busy automatically. A participant failure would
+    // leave the install stuck even after the local move ends.
+    const MESSAGE: &str = "This chat has an unfinished move to another harness on this computer. The install continues once that move is finished; if it has stopped, send the same move request again.";
+    super::source::mover_hold_refusal(r, MESSAGE)
 }
 
 /// A staged snapshot, checked against the digest `import` recorded for it.
@@ -1380,18 +1500,37 @@ async fn release_one<H: Host>(
     crash::point("activate state cleared").await;
     let owner = session.clone();
     let reservation = moved::reservation(cut);
+    let plan = install::key(cut, &owner.harness, &owner.session);
     let released = blocking(db, move |conn| {
-        conn.execute(
-            &format!(
-                "UPDATE memory_pending_facts SET state = 'retryable', reserved_stage_key = NULL
-                 WHERE state = 'in_flight' AND reserved_stage_key = ?3 AND publication_id IN ({})",
-                moved::publications()
-            ),
-            params![owner.session, owner.harness, reservation],
-        )
-        .map_err(|error| error.to_string())
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        #[cfg(feature = "context-db-timing")]
+        let (started, changes) = (std::time::Instant::now(), tx.total_changes());
+        let released = tx.execute(
+                &format!(
+                    "UPDATE memory_pending_facts SET state = 'retryable', reserved_stage_key = NULL
+                     WHERE state = 'in_flight' AND reserved_stage_key = ?3 AND publication_id IN ({})",
+                    moved::publications()
+                ),
+                params![owner.session, owner.harness, reservation],
+            ).map_err(|error| error.to_string())?;
+        // A local move can begin as soon as the claim goes. Do not
+        // release it while we could still clear the new runner state.
+        if !install::finish_chat(&tx, &plan)? {
+            return Ok(None);
+        }
+        crate::retire::rows::unname_plan(&tx, &[owner.session], &plan)
+            .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        #[cfg(feature = "context-db-timing")]
+        crate::context_db::timing::transaction("install/release", conn.total_changes() - changes, started.elapsed());
+        Ok(Some(released))
     })
-    .await?;
+    .await?
+    .ok_or_else(|| ErrorBody::with_participant_failed_detail(
+        ParticipantFailedDetail::new("the completed install's progress record is missing"),
+        format!("Cannot finish installing {}: the completed install's progress record is missing.", label(&session)),
+    ))?;
     crash::point("activate facts released").await;
     tracing::info!(
         cut = %cut,

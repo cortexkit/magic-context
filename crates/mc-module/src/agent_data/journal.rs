@@ -470,6 +470,56 @@ impl Journal {
         self.contents.lock().expect("agent-data journal").clone()
     }
 
+    /// What the journal file on disk holds now, which can be newer than the
+    /// copy in memory: a failed journal write may already have renamed the new
+    /// file into place before it reported a sync failure. A caller that
+    /// decides whether to keep a chat's outgoing hold record in `context.db`
+    /// reads this, so a hold the file already records is not dropped.
+    pub(super) fn durable_contents(&self) -> Option<Contents> {
+        match &self.path {
+            Some(path) => read(path).ok(),
+            None => self.contents(),
+        }
+    }
+
+    /// The receiving cut holding this chat name. The offline mover uses
+    /// this to give the same refusal as a claim found at its write boundary.
+    pub(super) fn incoming_cut(&self, harness: &str, session: &str) -> Option<String> {
+        let current = self.contents.lock().expect("agent-data journal");
+        current.as_ref()?.sessions.iter().find_map(|entry| {
+            let moving = entry.moving.as_ref()?;
+            (entry.harness == harness
+                && entry.session == session
+                && matches!(moving.state, MovingState::Staged | MovingState::Activating))
+            .then(|| moving.cut.clone())
+        })
+    }
+
+    /// Only an incoming cut may wait behind a local move that already owns
+    /// the chat. A freeze or tombstone under another runner is still a hold.
+    pub(super) fn only_incoming(&self, harness: &str, session: &str) -> bool {
+        let current = self.contents.lock().expect("agent-data journal");
+        let Some(contents) = current.as_ref() else {
+            return false;
+        };
+        let mut incoming = false;
+        for entry in contents
+            .sessions
+            .iter()
+            .filter(|entry| entry.harness == harness && entry.session == session)
+        {
+            if entry.released.is_some() {
+                return false;
+            }
+            match entry.moving.as_ref().map(|moving| moving.state) {
+                Some(MovingState::Frozen) => return false,
+                Some(MovingState::Staged | MovingState::Activating) => incoming = true,
+                None => {}
+            }
+        }
+        incoming
+    }
+
     /// Hold the chats named `names` (harness and session id) for one
     /// harness switch operation, under the journal lock, so that an
     /// agent-data freeze or install of the same chat, which checks

@@ -74,16 +74,19 @@ Every code below, with every `detail.cause` it can carry:
   runner `invalid_params`; `deadline` (the whole read took over 120 s) and
   `page_ceiling` (over 4,096 pages) come from the reader itself.
 - `refusal-list-name-kept.json`: `list_unreadable` with cause `name_kept`:
-  the list keeps the chat's name; this service moves a chat only to a new
-  name.
+  a move must change the harness or the session name. Use `rekey-runner`
+  to change only the runner.
 - `refusal-busy.json`: two operations are already running in this module;
   retry after `retry_after_ms`. Nothing was read.
 - `refusal-session-unknown.json`: the module holds no saved state of the
   chat (and no move of it is recorded).
-- `chat_held`, nothing written in each case:
+- `chat_held`:
   - `refusal-chat-held.json` (no cause): another check or move of the same
     chat runs on this computer (another switch, or an agent-data move,
     which moves a chat to another computer).
+  - `refusal-chat-held-durable-install.json` (no cause): an install or
+    archive restore has claimed one of the chat names. Nothing of either
+    chat changed. Send the same request again after the install finishes.
   - `refusal-chat-held-session-busy.json` (`session_busy`): a job of one of
     the chats did not finish within 30 seconds, or jobs kept starting.
   - `refusal-chat-held-started-outside.json` (`started_outside_service`):
@@ -104,7 +107,8 @@ Every code below, with every `detail.cause` it can carry:
 - `refusal-session-already-moved.json`: the old chat already moved, and
   this service cannot answer that move with its saved reply. Here: the
   identical `move.run` repeated after the new chat had run (its first save
-  drops the saved reply, whose view would be stale). `detail.moved_to`
+  drops the saved reply, whose view would be stale). An install over the
+  destination likewise clears its saved reply. `detail.moved_to`
   names the chat it moved to (`{runner, harness, session}`): the caller's
   own destination means the move is complete and no view is installed
   again; another chat means stop and alert. The same code and detail come
@@ -152,5 +156,7 @@ Every code below, with every `detail.cause` it can carry:
 `agent-data-busy-chat-held.json` is not this service's: it is what an
 agent-data freeze or install (Entorhinal's moves between computers) gets for
 a chat a harness switch holds: `busy` with `reason_code: "chat_held"`.
+`agent-data-busy-unfinished-local-move.json` records that same code and reason
+when a durable local move holds the chat, with the remedy if it stopped.
 
 `SHA256SUMS` lists the SHA-256 of every file here.

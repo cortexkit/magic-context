@@ -635,11 +635,18 @@ fn migrate_view_decisions(connection: &Connection) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+fn open_sessions_file(path: &Path) -> rusqlite::Result<Connection> {
+    crate::sqlite_checkpoint::open_sessions(path, rusqlite::OpenFlags::default())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self, String> {
         let lease = lock_store(path, false)?;
+        let connection = open_sessions_file(path)
+            .map_err(|error| format!("store {}: {error}", path.display()))?;
+        #[cfg(test)]
         let connection =
-            Connection::open(path).map_err(|error| format!("store {}: {error}", path.display()))?;
+            crate::harness_switch::rehearsal_tests::timing::attach_on_open(connection, path);
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|error| format!("store {}: {error}", path.display()))?;
@@ -740,9 +747,11 @@ impl Store {
     /// the two-store move has passed preflight.
     pub fn open_for_move(path: &Path) -> Result<Self, String> {
         let lease = lock_store(path, false)?;
-        let connection =
-            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-                .map_err(|error| format!("store {}: {error}", path.display()))?;
+        let connection = crate::sqlite_checkpoint::open_sessions(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .map_err(|error| format!("store {}: {error}", path.display()))?;
         connection
             .busy_timeout(Duration::ZERO)
             .map_err(|error| error.to_string())?;
@@ -1640,6 +1649,23 @@ impl Store {
             .unwrap();
     }
 
+    #[cfg(test)]
+    pub(crate) fn rehearsal_total_changes(&self) -> u64 {
+        self.lock().total_changes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trace_rehearsal(
+        &self,
+        trace: impl FnMut(rusqlite::trace::TraceEvent<'_>) + Send + 'static,
+    ) -> rusqlite::Result<()> {
+        use rusqlite::trace::TraceEventCodes as Events;
+        self.lock().trace_v2(
+            Events::SQLITE_TRACE_STMT | Events::SQLITE_TRACE_PROFILE,
+            Some(trace),
+        )
+    }
+
     /// Run a person's command whose subject is not a session at most once per
     /// subject and request id. The store's write lock is taken before `act`
     /// runs and held until its answer is stored, so a repeat of the same
@@ -1774,6 +1800,21 @@ mod commit_probe;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_flush_readback_for_sessions_openers() {
+        use crate::sqlite_checkpoint::assert_readback;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let store = Store::open(&path).unwrap();
+        assert_readback(&store.lock(), "foreground sessions writer");
+        drop(store);
+        let store = Store::open_for_move(&path).unwrap();
+        assert_readback(&store.lock(), "offline sessions mover");
+        drop(store);
+        let rollback = open_sessions_file(&path).unwrap();
+        assert_readback(&rollback, "offline removal of retire metadata");
+    }
 
     #[test]
     fn bundled_sqlite_has_wal_reset_fix() {
@@ -2241,7 +2282,7 @@ pub fn rollback_agent_gone(path: &std::path::Path) -> Result<usize, String> {
     if !path.is_file() {
         return Ok(0);
     }
-    let conn = Connection::open(path).map_err(|error| error.to_string())?;
+    let conn = open_sessions_file(path).map_err(|error| error.to_string())?;
     let has_table: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memory_contexts')",

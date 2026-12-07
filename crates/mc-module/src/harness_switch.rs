@@ -1565,6 +1565,8 @@ where
             .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error, None))?;
         let store = crate::store::Store::open_for_move(&sessions_db)
             .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error, None))?;
+        #[cfg(test)]
+        rehearsal_tests::timing::attach(&db, &store);
         let summaries = {
             let conn = read_only(&context_db)?;
             let summaries: u64 = conn
@@ -1832,6 +1834,8 @@ where
         // stores open without any startup write.
         let db = crate::context_db::ContextDb::open_for_move(&context_db).map_err(mover_refusal)?;
         let store = crate::store::Store::open_for_move(&sessions_db).map_err(mover_refusal)?;
+        #[cfg(test)]
+        rehearsal_tests::timing::attach(&db, &store);
         let record_key = record_key(&work.source.harness, &work.source.session);
         let prior = db.with_connection(|conn| {
             let standing = Standing::read(conn, &work)?;
@@ -1956,6 +1960,7 @@ where
 /// line is `move_failed` with its text.
 const MOVER_CODES: &[&str] = &[
     "added_row_first",
+    CHAT_HELD,
     "context_wal_required",
     "fact_link_crosses_publications",
     "harness_conflict",
@@ -2016,5 +2021,7 @@ fn mover_refusal(error: String) -> Refusal {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod rehearsal_tests;
 #[cfg(test)]
 mod tests;

@@ -290,11 +290,41 @@ fn read_context(
         // A session-store sidecar means the module may still be running, so
         // report sharing state only when neither store has signs of an active writer.
         sharing(conn, unix_ms, findings)?;
+        stale_local_moves(conn, unix_ms, findings)?;
         let plans = retire_left_stored(conn, sessions_unknown, findings)?;
         search_rows_without_owner(conn, findings)?;
         return Ok(plans);
     }
     Ok(Default::default())
+}
+
+fn stale_local_moves(
+    conn: &Connection,
+    unix_ms: i64,
+    findings: &mut Vec<Finding>,
+) -> rusqlite::Result<()> {
+    let moves = crate::move_in::stalled::overdue(conn, unix_ms)?;
+    if !moves.is_empty() {
+        let chat = |harness: &str, session: &str| {
+            let name = format!("{harness}/{session}");
+            EvidenceValue::Ref(name[..name.floor_char_boundary(256)].to_owned())
+        };
+        let mut details = vec![count("count", moves.len() as u64)];
+        for (index, movement) in moves.iter().take((MOST_EVIDENCE - 1) / 2).enumerate() {
+            let n = index + 1;
+            details.push(evidence(
+                &format!("source_{n}"),
+                chat(&movement.source_harness, &movement.source_session),
+            ));
+            details.push(evidence(
+                &format!("destination_{n}"),
+                chat(&movement.destination_harness, &movement.destination_session),
+            ));
+        }
+        findings.push(finding("moves.unfinished_local", Severity::Warning,
+            "A chat move has been unfinished for more than 10 minutes. Send the same move request again to finish it.", details));
+    }
+    Ok(())
 }
 
 fn search_rows_without_owner(
@@ -1030,3 +1060,7 @@ fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusq
 #[cfg(test)]
 #[path = "stores_retire_tests.rs"]
 mod retire_tests;
+
+#[cfg(test)]
+#[path = "install_marker_tests.rs"]
+mod install_marker_tests;

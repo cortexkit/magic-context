@@ -286,19 +286,7 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
             if let Some(arg) = args.iter().find(|arg| *arg != "--json") {
                 return Ok(usage_error(command, unknown_argument(arg)));
             }
-            return run_logged(|| {
-                if let Err(error) = move_in() {
-                    if let Some(incomplete) = error.downcast_ref::<IncompleteMove>() {
-                        eprintln!(
-                            "{}",
-                            serde_json::json!({"code":"move_incomplete", "message":incomplete.0, "detail":{"rerun":true}})
-                        );
-                        return Ok(ExitCode::FAILURE);
-                    }
-                    return Err(error);
-                }
-                Ok(ExitCode::SUCCESS)
-            });
+            return move_in();
         }
         Command::Serve => {
             return run_logged(|| {
@@ -671,19 +659,49 @@ async fn serve(
     Ok(())
 }
 
-fn move_in() -> Result<(), Box<dyn Error + Send + Sync>> {
+fn move_in() -> CliResult {
     let context_path = context_db_path()?;
     // A move installs a head into the store its summaries already live in;
     // a machine without one has nothing to move into.
     if !context_path.exists() {
         return Err(MISSING_STORE.into());
     }
-    let request: Result<mc_module::move_in::MoveRequest, _> =
-        serde_json::from_reader(std::io::stdin());
-    let translated = request
-        .as_ref()
-        .is_ok_and(mc_module::move_in::MoveRequest::translates_ids);
-    let (db, store) = if translated {
+    let request = serde_json::from_reader(std::io::stdin())?;
+    // An invalid body needs neither a command log nor an open store.
+    run_logged(|| {
+        if let Err(error) = move_in_request(context_path, request) {
+            if let Some(incomplete) = error.downcast_ref::<IncompleteMove>() {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"code":"move_incomplete", "message":incomplete.0, "detail":{"rerun":true}})
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+            return Err(error);
+        }
+        Ok(ExitCode::SUCCESS)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_HOST_IMPORT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn move_in_request(
+    context_path: PathBuf,
+    request: mc_module::move_in::MoveRequest,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    request.check_runner_move_name()?;
+    // A standalone-host import does not publish provisional mover fences.
+    // Exclude the serving process before opening either store and until the
+    // import's final fence is committed.
+    let _serving = if !request.source_runner_entries {
+        Some(mc_module::serving_lock::try_acquire(&context_path)?)
+    } else {
+        None
+    };
+    let (db, store) = if request.translates_ids() {
         let db = ContextDb::open_for_move(&context_path)?;
         let store = Store::open_for_move(&store_path(&context_path).map_err(CliPathRefusal)?)?;
         (db, store)
@@ -692,7 +710,6 @@ fn move_in() -> Result<(), Box<dyn Error + Send + Sync>> {
         let store = Store::open(&store_path(&context_path).map_err(CliPathRefusal)?)?;
         (db, store)
     };
-    let request = request?;
     // The session's rows are rewritten under both the harness it runs as and
     // the one the plugin kept it under; a move holding either is refused.
     let source_harness = request
@@ -727,6 +744,12 @@ fn move_in() -> Result<(), Box<dyn Error + Send + Sync>> {
                 None => error.into(),
             }
         })?;
+    #[cfg(test)]
+    if !request.source_runner_entries {
+        if let Some(hook) = AFTER_HOST_IMPORT.with_borrow_mut(Option::take) {
+            hook();
+        }
+    }
     println!("{}", serde_json::to_string(&moved)?);
     Ok(())
 }
@@ -924,6 +947,9 @@ mod rollback_tests {
 }
 
 #[cfg(test)]
+mod main_host_import_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn lab_requires_a_spec_and_lists_both_daemon_backed_verbs() {
@@ -942,10 +968,9 @@ mod tests {
     /// else reaches `serve`, which takes the serving lock before it opens
     /// either store. Every way in is a row of the command table, and the
     /// table's dispatch is an exhaustive match, so a new row fails this test
-    /// until it is named as not serving, or serves through `serve`; nothing
-    /// but `serve` takes the lock.
+    /// until it is named as not serving, or serves through `serve`.
     #[test]
-    fn only_serve_takes_the_serving_lock_and_it_does_so_before_opening_the_stores() {
+    fn serve_takes_the_serving_lock_before_opening_either_store() {
         const NOT_SERVING: &[&str] = &[
             "lab",
             // `lab run`, `lab summary` and `lab history`

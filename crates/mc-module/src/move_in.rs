@@ -53,6 +53,10 @@ use crate::session::Session;
 use crate::store::Store;
 
 mod runner;
+pub(crate) mod stalled;
+
+#[cfg(test)]
+pub(crate) use runner::{AFTER_ENTRY_JOURNAL, AFTER_READY_HOLD_READS};
 
 /// What the runner's move tool knows about the session. `ck-mc move-in`
 /// reads it as JSON on standard input.
@@ -103,6 +107,14 @@ pub struct MoveRequest {
 }
 
 impl MoveRequest {
+    /// Validate before opening stores: an offline store open may write.
+    pub fn check_runner_move_name(&self) -> Result<(), String> {
+        if self.source_runner_entries && !self.changes_name() {
+            return Err(format!("invalid_request: {RUNNER_ONLY_GUIDANCE}"));
+        }
+        Ok(())
+    }
+
     /// Translated moves must preflight the existing stores without upgrading them.
     pub fn translates_ids(&self) -> bool {
         self.source_runner_entries
@@ -123,6 +135,9 @@ impl MoveRequest {
                 .is_some_and(|session| session != self.session.session)
     }
 }
+
+pub(crate) const RUNNER_ONLY_GUIDANCE: &str =
+    "A move must change the harness or the session name; use rekey-runner to change only the runner.";
 
 /// Report independent coordinate obstacles without staging any move writes.
 pub fn inspect_runner_list(
@@ -260,6 +275,7 @@ pub fn move_in(
     config: &Config,
     request: &MoveRequest,
 ) -> Result<Moved, String> {
+    request.check_runner_move_name()?;
     if request.source_runner_entries {
         return runner::move_in(db, store, config, request);
     }

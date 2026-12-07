@@ -14,7 +14,15 @@ fn table_digests(conn: &Connection) -> Vec<(String, String)> {
     tables
         .into_iter()
         .filter_map(|t| {
-            let mut st = conn.prepare(&format!("SELECT * FROM \"{t}\"")).ok()?;
+            let query = if t == "schema_migrations_meta" {
+                // The historical fixture predates chat_complete and the
+                // outgoing owner. Keep every other part of the store.
+                "SELECT key, CASE WHEN key GLOB 'agent_data_install:*' THEN json_remove(value,'$.chat_complete') ELSE value END
+                 FROM schema_migrations_meta WHERE key NOT GLOB 'outgoing_hold:*'".into()
+            } else {
+                format!("SELECT * FROM \"{t}\"")
+            };
+            let mut st = conn.prepare(&query).ok()?;
             let w = st.column_count();
             let mut rows: Vec<String> = st
                 .query_map([], |row| {
@@ -164,6 +172,30 @@ async fn plain_move_scenario() -> Vec<String> {
     ));
     out.push(format!("a.commit_orders {:?}", commit_orders(&a.conn())));
     out.push(format!("a.gate {:?}", a.gate("s1")));
+    for (machine, cut) in [(&a, BACK), (&b, CUT)] {
+        let key = crate::agent_data::install::key(cut, HARNESS, "s1");
+        let record = crate::move_batches::record(&machine.conn(), &key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record["chat_complete"], true);
+    }
+    for (machine, expected) in [(&a, None), (&b, Some(BACK))] {
+        let conn = machine.conn();
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM schema_migrations_meta WHERE key GLOB 'outgoing_hold:*'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, i64::from(expected.is_some()));
+        assert_eq!(
+            crate::agent_data::outgoing::owner(&conn, HARNESS, "s1")
+                .unwrap()
+                .as_deref(),
+            expected
+        );
+    }
     for (t, d) in table_digests(&a.conn()) {
         out.push(format!("a.table {t} {d}"));
     }

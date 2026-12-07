@@ -32,6 +32,8 @@ mod cold_wrapup_command_tests;
 mod first_call_tests;
 #[path = "holds_and_cleanup_tests.rs"]
 mod holds_and_cleanup_tests;
+#[path = "owner_end_tests.rs"]
+mod owner_end_tests;
 #[path = "retire_tests.rs"]
 mod retire_tests;
 #[path = "setup_tests.rs"]
@@ -57,7 +59,7 @@ const REFUSE: &str = include_str!("../../testdata/harness-change-move/refuse.jso
 
 /// One test at a time: the store work's hook is process-wide, and a test
 /// that blocks the work must not catch another test's.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The runner both chats live on, as far as the list is concerned: it
 /// serves the lists it holds in one page each, and holds every page request
@@ -1143,6 +1145,45 @@ async fn the_recorded_samples_are_what_the_code_answers() {
         }),
     ));
     drop(hold);
+
+    let busy = crate::agent_data::receiver::held_by_mover(
+        &cortexkit_role_agent_data::refs::Ref::new("broca-session", "brs_example"),
+    );
+    samples.push((
+        "agent-data-busy-unfinished-local-move.json",
+        json!({
+            "note": "what an agent-data install is refused with while a durable local move holds the chat",
+            "refusal": {"code": busy.code.as_str(), "message": busy.message, "detail": busy.detail},
+        }),
+    ));
+
+    // The switch's in-memory gate does not know this install claim. The
+    // mover must still refuse in the transaction that would put up its fences.
+    let durable = Fixture::new();
+    let durable_params = forward("switch-install-claim");
+    assert_eq!(
+        settle(&durable, MOVE_CHECK, &durable_params).await,
+        Ok(ok_check())
+    );
+    let conn = Connection::open(durable.path("context.db")).unwrap();
+    let cut = "d4e5f60718293a4b5c6d7e8f901123456";
+    crate::retire::rows::name_plan(
+        &conn,
+        &["cc-synthetic".to_owned()],
+        &crate::agent_data::install::key(cut, "claude-code", "cc-synthetic"),
+    )
+    .unwrap();
+    let before = durable.dump();
+    let refusal = durable
+        .outcome(MOVE_RUN, &durable_params)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, CHAT_HELD, "{refusal:?}");
+    assert_eq!(durable.dump(), before);
+    samples.push((
+        "refusal-chat-held-durable-install.json",
+        refused(MOVE_RUN, &durable_params, &refusal),
+    ));
 
     // The mover refuses before any write: the destination already has state.
     let target = forward("switch-6");
