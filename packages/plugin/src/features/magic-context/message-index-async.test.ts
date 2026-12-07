@@ -651,6 +651,41 @@ describe("message-index-async", () => {
         expect(pages).toBe(1);
     });
 
+    it("limits distinct reconciliation stalls and clears the limit with session tracking", async () => {
+        const diagnostic = spyOn(logger, "sessionLog").mockImplementation(() => {});
+        const session = "moving-gap";
+        let count = 1;
+        let pages = 0;
+        const reader = {
+            getRevision: () => count,
+            getCount: () => count,
+            readPage: (_sessionId: string, after: number) => {
+                pages++;
+                return Array.from({ length: count - 1 - after }, (_, index) =>
+                    message(`m-${after + index + 1}`, after + index + 1, "indexed text"),
+                );
+            },
+        };
+        const run = async () => {
+            const before = pages;
+            scheduleReconciliation(db, session, reader);
+            await waitUntil(() => pages > before && queueIsEmpty());
+        };
+        try {
+            await run();
+            await run();
+            expect(diagnostic).toHaveBeenCalledTimes(1);
+            for (count = 2; count <= 16; count++) await run();
+            expect(getLastIndexedOrdinal(db, session)).toBe(15);
+            expect(diagnostic).toHaveBeenCalledTimes(8);
+            clearSessionTracking(session);
+            await run();
+            expect(diagnostic).toHaveBeenCalledTimes(9);
+        } finally {
+            diagnostic.mockRestore();
+        }
+    });
+
     it.each([
         "reader error",
         "revision error",
