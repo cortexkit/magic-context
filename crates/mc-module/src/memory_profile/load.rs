@@ -66,8 +66,8 @@ impl Package {
     /// could accept as an integer held as that exact integer, so each later
     /// reader of an integer field reads the value the schema accepted. The
     /// envelope's integers (a file's `bytes`) must be written as integers:
-    /// no pack Entorhinal records writes them otherwise, and a size written
-    /// `431.0` is refused as no size.
+    /// no pack in the module's test data writes them otherwise, and a size
+    /// written `431.0` is refused as no size.
     pub(crate) fn read_manifest(ck: &[u8]) -> Result<Value> {
         let mut env = crate::strict_json::from_slice(ck)
             .map_err(|error| refuse("profile_schema_invalid", error))?;
