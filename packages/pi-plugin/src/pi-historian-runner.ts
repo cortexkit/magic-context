@@ -517,7 +517,13 @@ export interface PiHistorianDeps {
 	) => string | undefined;
 	/** Optional raw Pi branch entries used to map raw ordinals back to entry ids. */
 	readBranchEntries?: () => unknown[];
-	/** Reads the current branch for publication when the model used a pass-owned snapshot. */
+	/**
+	 * Reads the session's branch as it is at the moment a summary is about to
+	 * be saved. Automatic runs give the model a copy of the branch taken when
+	 * the run started; the changed-input check before saving must not use that
+	 * copy, or a change made during the run is not seen. `null` means the
+	 * branch cannot be read now, and the run then saves nothing.
+	 */
 	readPublicationBranch?: () => readonly unknown[] | null;
 	/** Optional callback for surfacing failure notices (Pi UI / logs). */
 	notifyIssue?: (message: string) => void | Promise<void>;
