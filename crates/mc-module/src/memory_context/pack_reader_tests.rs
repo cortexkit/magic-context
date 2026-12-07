@@ -1,5 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use cortexkit_agent_identity::{ProjectPack, ProjectPackDependency};
 use serde_json::json;
 
 use super::*;
@@ -189,22 +190,28 @@ fn pack_metadata_does_not_change_resolution_prompts_or_authority() {
 
 #[test]
 fn unresolved_dependencies_stay_absent_and_a_resolved_empty_closure_stays_present() {
+    fn dependencies(reply: &SessionContext) -> Option<&[ProjectPackDependency]> {
+        let Presence::Present(ProjectPack::Set { dependencies, .. }) = &reply.project_pack else {
+            panic!("expected a set project pack");
+        };
+        dependencies.as_deref()
+    }
+
     let unresolved = exchanges(NEW, PACK, "project-pack-v1.4-unresolved.json");
     let reply = session(&unresolved[0]["reply"]);
     // Absent means the closure has not been resolved on this computer.
-    // Inspect the decoded type's serialization, not the input JSON.
-    assert_eq!(
-        serde_json::to_value(reply).unwrap()["project_pack"].get("dependencies"),
-        None
-    );
+    assert!(dependencies(&reply).is_none());
 
     let certified = exchanges(NEW, PACK, "project-pack-v1.4-certified.json");
     let mut empty = certified[0]["reply"].clone();
     empty["result"]["project_pack"]["dependencies"] = json!([]);
     let reply = session(&empty);
+    assert_eq!(dependencies(&reply), Some([].as_slice()));
+
+    empty["result"]["project_pack"]["dependencies"] = Value::Null;
     assert_eq!(
-        serde_json::to_value(reply).unwrap()["project_pack"].get("dependencies"),
-        Some(&json!([]))
+        decode::<SessionContext>(&empty),
+        ContextAnswer::NotAnswering
     );
 }
 
@@ -232,6 +239,14 @@ fn an_unrelated_unknown_member_still_does_not_answer() {
             ContextAnswer::NotAnswering
         );
     }
+
+    let rows = exchanges(NEW, PACK, "project-pack-v1.4-certified.json");
+    let mut reply = rows[0]["reply"].clone();
+    reply["result"]["project_pack"]["pack"]["publisher"]["first_party"] = json!(false);
+    assert_eq!(
+        decode::<SessionContext>(&reply),
+        ContextAnswer::NotAnswering
+    );
 }
 
 #[test]
@@ -244,12 +259,39 @@ fn the_stored_raw_memory_pin_preserves_the_publisher_object() {
         &ContextAnswer::Answer(session(reply)),
         &installed,
     );
-    let row = serde_json::to_string(&context).unwrap();
-    let stored: Value = serde_json::from_str(&row).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    let store = crate::store::Store::open(&path).unwrap();
+    store.keep_memory_context(&SessionRef::new("runner", "mock", "pin"), context);
+    let row: String = rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row("SELECT context FROM memory_contexts", [], |row| row.get(0))
+        .unwrap();
+    let mut stored: Value = serde_json::from_str(&row).unwrap();
     let publisher = &reply["result"]["pins"][0]["publisher"];
     assert!(publisher.is_object());
-    assert_eq!(&stored["profile"]["pin"]["publisher"], publisher);
+    assert_eq!(
+        stored["profile"]["pin"]
+            .as_object_mut()
+            .unwrap()
+            .remove("publisher")
+            .as_ref(),
+        Some(publisher)
+    );
+    let old = exchanges(OLD, CONTEXT, "context-session.json");
+    let old_context = resolve(
+        &project(OLD),
+        &ContextAnswer::Answer(session(&old[0]["reply"])),
+        &installed,
+    );
+    assert_eq!(stored, serde_json::to_value(&old_context).unwrap());
     if let Some(path) = std::env::var_os("MC_RECORD_PUBLISHER_PIN_ROW") {
-        std::fs::write(path, row).unwrap();
+        let path = PathBuf::from(path);
+        std::fs::write(&path, row).unwrap();
+        std::fs::write(
+            path.with_extension("legacy.json"),
+            serde_json::to_string(&old_context).unwrap(),
+        )
+        .unwrap();
     }
 }
