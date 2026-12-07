@@ -442,6 +442,31 @@ async fn catalog_selection_does_not_change_tool_call_admission() {
     }
 }
 #[tokio::test]
+async fn catalog_refuses_unsupported_text_override_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let subject = Subject {
+        preset: "head",
+        compacting: true,
+    };
+    let instance = subject.spawn(dir.path()).await.unwrap();
+    let route = subject
+        .route(&instance, &subject.plain_stamp())
+        .await
+        .unwrap();
+    let mut args = subject.catalog_arguments();
+    args["params"]["text_override"] = json!("operator-copy");
+    let exchange = route
+        .request(json!({"name": "tool.catalog", "arguments": args}))
+        .await
+        .unwrap();
+    let [ObservedFrame::Error(error)] = exchange.frames.as_slice() else {
+        panic!("a provider without text overrides must refuse the parameter");
+    };
+    assert_eq!(error.code, "invalid_request");
+    assert_eq!(error.detail, Some(json!({"field": "params.text_override"})));
+}
+
+#[tokio::test]
 async fn tools_only() {
     check("tools-only", false).await;
     // A frozen composition fixes its tool names, so the kit's preset-changing

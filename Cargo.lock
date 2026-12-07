@@ -911,9 +911,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider"
-version = "0.15.27"
+version = "0.15.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76535bdec99051f904e890f2cb567e78e0660ca575ceb2d5c2b5929b922aa6"
+checksum = "58fb5d8da7ca4e6173217b3f9fb59f596a9b2967a47ae2a35611d26b320f3f6b"
 dependencies = [
  "cortexkit-bus-naming",
  "cortexkit-role-tool-display",
@@ -926,9 +926,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider-conformance"
-version = "0.15.31"
+version = "0.15.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e447f1a0996d6afbd2f26aa128deec4b1a7240a6042b4d70d1f8279df0158285"
+checksum = "c29e42867124581c250139e469d93dd62d2c57a90036c251014980bae8ab7fcf"
 dependencies = [
  "async-trait",
  "cortexkit-role-harness",

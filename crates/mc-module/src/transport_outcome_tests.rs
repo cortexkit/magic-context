@@ -3,7 +3,10 @@
 //! lost, so the error has to say so.
 
 use super::*;
-use cortexkit_role_tool_provider::catalog::{CatalogRequest, SystemTextItem};
+use cortexkit_role_tool_provider::{
+    catalog::{check_capability_guides, CatalogRequest, SystemTextItem},
+    vectors::CAPABILITY_GUIDES_JSON,
+};
 
 pub(crate) fn sidekick_catalog_refusal_from_wire(body: &[u8]) -> ClientError {
     let refusal = serde_json::from_slice(body).expect("a typed module error body");
@@ -11,6 +14,22 @@ pub(crate) fn sidekick_catalog_refusal_from_wire(body: &[u8]) -> ClientError {
         cortexkit_role_tool_provider::ops::TOOL_CATALOG,
         &subc_client_rs::CallError::Module(refusal),
     )
+}
+
+#[test]
+fn catalog_reader_accepts_capability_guide_vectors() {
+    let vectors: Value = serde_json::from_str(CAPABILITY_GUIDES_JSON).unwrap();
+    for case in vectors["answers"].as_array().unwrap() {
+        let name = &case["name"];
+        let bytes = serde_json::to_vec(&case["answer"]).unwrap();
+        let answer = decode_tool_catalog(&bytes).unwrap_or_else(|error| panic!("{name}: {error}"));
+        check_capability_guides(&answer).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(
+            serde_json::to_value(&answer.capability_guides).unwrap(),
+            case["answer"]["capability_guides"],
+            "{name}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -62,7 +62,7 @@ cortexkit-role-compaction = "=0.5.4"
 cortexkit-compaction-view = "=0.7.0"
 # session.send and run.result, which the compaction contract reuses.
 cortexkit-role-llm-runner = "=0.10.12"
-cortexkit-role-tool-provider = "=0.15.27"
+cortexkit-role-tool-provider = "=0.15.31"
 cortexkit-role-step-transform-provider = "=0.5.1"
 
 # Internal crates.

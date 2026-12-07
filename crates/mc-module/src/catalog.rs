@@ -28,7 +28,9 @@ use std::sync::OnceLock;
 
 use cortexkit_persona::{FactsShape, GuidanceSet, RenderLimits};
 use cortexkit_role_compaction::wire::Refusal;
-use cortexkit_role_tool_provider::catalog::{self, CatalogRequest, SystemTextItem};
+use cortexkit_role_tool_provider::catalog::{
+    self, CapabilityGuide, CatalogRequest, SystemTextItem,
+};
 use cortexkit_role_tool_provider::{errors, ops, CATALOG_DIRECT, CATALOG_TOOLS, PROVIDES};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -554,6 +556,13 @@ fn catalog_answer_with_tools(
             served_names.contains(tool["name"].as_str().expect("catalog tool name"))
         });
     }
+    // Keep the unselected catalog and its digest stable for existing plans.
+    if request.params.contains_key("tools") {
+        let guides = capability_guides(&tools);
+        if !guides.is_empty() {
+            content.insert("capability_guides".into(), json!(guides));
+        }
+    }
     content.insert("tools".to_string(), Value::Array(tools));
     if config.user_commands && compacting && preset == Preset::Head {
         let declared = catalog::CatalogAnswer::new("", "").with_user_commands(vec![
@@ -617,6 +626,51 @@ fn catalog_answer_with_tools(
         answer.extend(content);
     }
     Ok(Value::Object(answer))
+}
+
+fn capability_guides(tools: &[Value]) -> BTreeMap<&'static str, CapabilityGuide> {
+    let tags: BTreeSet<_> = tools
+        .iter()
+        .filter_map(|tool| tool["capabilities"].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    [
+        (
+            "magic-context:context.reduce/v1",
+            "Context housekeeping",
+            "Mark messages and tool results that are no longer needed, so they leave the prompt.",
+        ),
+        (
+            "magic-context:context.keep/v1",
+            "Context keep list",
+            "When context runs out, name what to keep and write where the work stands.",
+        ),
+        (
+            "magic-context:history.expand/v1",
+            "History recall",
+            "Bring back the original text of summarized or removed parts of this chat.",
+        ),
+        (
+            "magic-context:archive.search/v1",
+            "Project archive search",
+            "Search memories, past chats, commits and notes of this project.",
+        ),
+        (
+            "magic-context:memory.write/v1",
+            "Project memory",
+            "Save, change and retire lasting facts about the project.",
+        ),
+        (
+            "magic-context:notes/v1",
+            "Notes",
+            "Keep notes on work to come back to.",
+        ),
+    ]
+    .into_iter()
+    .filter(|(tag, _, _)| tags.contains(tag))
+    .map(|(tag, title, summary)| (tag, CapabilityGuide::titled(title, summary)))
+    .collect()
 }
 
 fn request_preset(request: &CatalogRequest) -> Result<Preset, CatalogError> {
