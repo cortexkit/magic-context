@@ -656,7 +656,8 @@ describe("message-index-async", () => {
         const session = "moving-gap";
         const stalls = () =>
             diagnostic.mock.calls.filter(
-                ([id, line]) => id === session && line.startsWith("message FTS reconciliation stalled:"),
+                ([id, line]) =>
+                    id === session && line.startsWith("message FTS reconciliation stalled:"),
             );
         let count = 1;
         let pages = 0;
