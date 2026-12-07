@@ -350,9 +350,12 @@ async function reconcileSessionIndex(
                     if (
                         result.kind === "unavailable" ||
                         result.kind === "deadline" ||
-                        result.kind === "error"
+                        result.kind === "error" ||
+                        result.kind === "cooldown"
                     )
                         useWorker = false;
+                    if (result.kind === "cooldown")
+                        worker.logFallback(sessionId, "worker cooldown");
                     if (result.kind === "deadline" || result.kind === "error") {
                         worker.logFallback(
                             sessionId,

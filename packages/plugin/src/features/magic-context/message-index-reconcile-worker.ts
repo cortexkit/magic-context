@@ -109,25 +109,23 @@ export async function reconcileFtsPage(
         }
         const pageEnd = short ? expectedEnd : end;
         if (observer?.projected) await observer.projected(current);
-        if (
-            !host.matchesReconciliationPage(
-                input.sessionId,
-                input.cursor,
-                input.after?.id,
-                MAX_RAW_BYTES,
-                fingerprints,
-                short,
-                current,
-            )
-        )
-            return { kind: current() ? "stale" : "cancelled" };
-
-        // This page is valid at the host read snapshot. A later host commit
-        // must not prevent admission; the usual index invalidation handles it.
         const write = (): ReconcilePageResult => {
             if (!current()) return { kind: "cancelled" };
             if (getMessageIndexReconciliationStartOrdinal(db, input.sessionId) !== input.cursor)
                 return { kind: "stale" };
+            // Compare after admission, but before opening the context write transaction.
+            if (
+                !host.matchesReconciliationPage(
+                    input.sessionId,
+                    input.cursor,
+                    input.after?.id,
+                    MAX_RAW_BYTES,
+                    fingerprints,
+                    short,
+                    current,
+                )
+            )
+                return { kind: current() ? "stale" : "cancelled" };
             let holdMs: number | undefined;
             let writtenBytes = bytes;
             try {

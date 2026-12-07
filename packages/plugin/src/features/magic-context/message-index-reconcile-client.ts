@@ -4,6 +4,9 @@ import { type Database, indexCoordinationInput, releaseIndexOwner } from "../../
 import { createChunkEmbeddingWriter, ReconciliationDeadlineError } from "./chunk-embedding-writer";
 import type { ReconcilePageInput, ReconcilePageResult } from "./message-index-reconcile-worker";
 
+const MAX_CONSECUTIVE_FAILURES = 2;
+const COOLDOWN_RUNS = 2;
+
 export function createMessageIndexReconciler(db: Database, isDisposed: () => boolean) {
     const active = new Map<string, Set<Int32Array>>();
     const coordination = indexCoordinationInput();
@@ -15,6 +18,7 @@ export function createMessageIndexReconciler(db: Database, isDisposed: () => boo
     let pageTail = Promise.resolve();
     let activeRuns = 0;
     const fallbackReasons = new Map<string, Set<string>>();
+    const failures = new Map<string, { consecutive: number; remaining: number }>();
     const stats = {
         pages: 0,
         bytes: 0,
@@ -46,6 +50,7 @@ export function createMessageIndexReconciler(db: Database, isDisposed: () => boo
         forget(sessionId: string) {
             cancel(sessionId);
             fallbackReasons.delete(sessionId);
+            failures.delete(sessionId);
         },
         stats: () => ({ ...stats }),
         begin() {
@@ -61,7 +66,9 @@ export function createMessageIndexReconciler(db: Database, isDisposed: () => boo
         },
         async page(
             input: Omit<ReconcilePageInput, "cancelled" | "indexCoordination" | "indexOwner">,
-        ): Promise<ReconcilePageResult | { kind: "unavailable" | "deadline" | "error" }> {
+        ): Promise<
+            ReconcilePageResult | { kind: "unavailable" | "deadline" | "error" | "cooldown" }
+        > {
             if (disposed || isDisposed()) return { kind: "cancelled" };
             if (startUnavailable) return { kind: "unavailable" };
             const flag = new Int32Array(new SharedArrayBuffer(4));
@@ -77,6 +84,11 @@ export function createMessageIndexReconciler(db: Database, isDisposed: () => boo
                 if (closing) await closing;
                 if (disposed || isDisposed() || Atomics.load(flag, 0)) return { kind: "cancelled" };
                 if (startUnavailable) return { kind: "unavailable" };
+                const failure = failures.get(input.sessionId);
+                if (failure && failure.remaining > 0) {
+                    if (--failure.remaining === 0) failures.delete(input.sessionId);
+                    return { kind: "cooldown" };
+                }
                 if (!writer) {
                     try {
                         writer = createChunkEmbeddingWriter(db, "fts-reconciliation", poolScope);
@@ -106,18 +118,26 @@ export function createMessageIndexReconciler(db: Database, isDisposed: () => boo
                     if (writer === assignedWriter && (deadline || assignedWriter.failed))
                         closing = close();
                     await closing;
-                    if (disposed || isDisposed()) return { kind: "cancelled" };
-                    if (deadline) return { kind: "deadline" };
+                    if (disposed || isDisposed() || (!deadline && Atomics.load(flag, 0)))
+                        return { kind: "cancelled" };
                     if (
+                        !deadline &&
                         error instanceof Error &&
                         /sqlite_(busy|locked)|acquisition remained busy|database is locked/i.test(
                             error.message,
                         )
                     )
                         return { kind: "busy" };
-                    return { kind: "error" };
+                    const consecutive = (failure?.consecutive ?? 0) + 1;
+                    failures.set(input.sessionId, {
+                        consecutive,
+                        remaining: consecutive >= MAX_CONSECUTIVE_FAILURES ? COOLDOWN_RUNS : 0,
+                    });
+                    return { kind: deadline ? "deadline" : "error" };
                 }
                 if (disposed || isDisposed() || Atomics.load(flag, 0)) return { kind: "cancelled" };
+                if (result.kind !== "busy" && result.kind !== "cancelled")
+                    failures.delete(input.sessionId);
                 if (result.kind === "committed") {
                     stats.pages++;
                     stats.bytes += result.bytes;
@@ -144,6 +164,7 @@ export function createMessageIndexReconciler(db: Database, isDisposed: () => boo
         async stop() {
             disposed = true;
             fallbackReasons.clear();
+            failures.clear();
             for (const sessionId of active.keys()) cancel(sessionId);
             await Promise.all([close(), closing]);
         },
