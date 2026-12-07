@@ -107,15 +107,12 @@ fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::copy(from, to).map(|_| ())
 }
 
-/// Do not silently fall back to copying 14 GB byte-by-byte on the Mac.
+/// Keep copies on the same volume so the standard library can clone them
+/// on APFS instead of copying gigabytes of unchanged store pages.
 #[cfg(target_os = "macos")]
 fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::ffi::{c_char, c_int, CString};
-    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    use std::os::unix::fs::MetadataExt;
 
-    unsafe extern "C" {
-        fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
-    }
     if std::fs::metadata(from)?.dev()
         != std::fs::metadata(to.parent().expect("copy directory"))?.dev()
     {
@@ -123,13 +120,44 @@ fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
             "rehearsal input and working pair are on different volumes",
         ));
     }
-    let from = CString::new(from.as_os_str().as_bytes())?;
-    let to = CString::new(to.as_os_str().as_bytes())?;
-    // Both strings are live and NUL-terminated for the call; the destination
-    // doesn't exist and its containing directory was just created by us.
-    if unsafe { clonefile(from.as_ptr(), to.as_ptr(), 0) } != 0 {
-        return Err(std::io::Error::last_os_error());
+    std::fs::copy(from, to).map(|_| ())
+}
+
+/// Keep the probe's output until the caller measures the volume's free
+/// space; deleting it first would hide a full byte copy.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "measure a large working file on APFS; leaves the probe copy in scratch for df"]
+fn harness_switch_verify_apfs_copy() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let scratch = operator_scratch()?;
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
+    let source = crate::rehearsal_test_support::guarded_copy(
+        &std::env::var("MC_SWITCH_CONTEXT_COPY")?,
+        &scratch,
+        &home,
+    )?;
+    let stat = std::fs::metadata(&source)?;
+    if stat.len() < 128 * 1024 * 1024 {
+        return Err("the APFS probe needs at least 128 MiB of input".into());
     }
+    let directory = scratch.join("harness-switch-copy-probe");
+    std::fs::create_dir(&directory)?;
+    let target = directory.join("copy.db");
+    let started = Instant::now();
+    copy_file(&source, &target)?;
+    let elapsed = started.elapsed();
+    let copy = std::fs::metadata(&target)?;
+    if copy.ino() == stat.ino() || copy.len() != stat.len() {
+        return Err("the APFS probe did not make an independent equal-size file".into());
+    }
+    println!(
+        "APFS copy probe: {} bytes in {:.3} ms at {}",
+        stat.len(),
+        millis(elapsed),
+        target.display()
+    );
     Ok(())
 }
 
