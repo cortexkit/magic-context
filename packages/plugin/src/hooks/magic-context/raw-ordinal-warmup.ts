@@ -77,7 +77,7 @@ export type RawOrdinalWarmupReply =
     | { kind: "tag-delta"; delta: TagOwnerDelta }
     | { kind: "indexed"; inserted: boolean; measurements?: IndexWorkerMeasurements }
     | { kind: "exact-ordinal-ids"; ids: Array<[number, string | null]> }
-    | { kind: "v2-historian"; payload: string; store: string }
+    | { kind: "v2-historian"; payload: string }
     | { kind: "search-archive"; text: string | null }
     | { kind: "fts-rowid-backfill" }
     | { kind: "error"; error: string; code?: string; errcode?: number };
@@ -249,8 +249,7 @@ export function runSessionWarmupWorker(
             else if (reply.kind === "indexed")
                 finish({ inserted: reply.inserted, measurements: reply.measurements });
             else if (reply.kind === "exact-ordinal-ids") finish({ exactOrdinalIds: reply.ids });
-            else if (reply.kind === "v2-historian")
-                finish({ v2Historian: reply.payload, store: reply.store });
+            else if (reply.kind === "v2-historian") finish({ v2Historian: reply.payload });
             else if (reply.kind === "search-archive") finish({ searchArchive: reply.text });
             else if (reply.kind === "fts-rowid-backfill") finish({ ftsRowidBackfill: true });
             else
@@ -370,7 +369,7 @@ type WorkerResult =
     | { delta: TagOwnerDelta }
     | { inserted: boolean; measurements?: IndexWorkerMeasurements }
     | { exactOrdinalIds: Array<[number, string | null]> }
-    | { v2Historian: string; store: string }
+    | { v2Historian: string }
     | { searchArchive: string | null }
     | { ftsRowidBackfill: true }
     | { failure: RawOrdinalWarmupFailureReason; detail: string; code?: string; errcode?: number };

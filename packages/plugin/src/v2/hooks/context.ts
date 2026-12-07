@@ -1643,14 +1643,7 @@ async function setupContext(
     });
     let hiddenAgentsReady: Promise<void> | undefined;
     const readerPool = new V2StoreReaderPool();
-    const historianReads = createV2HistorianReader((path) => {
-        const reader = readerPool.open(path);
-        try {
-            return reader.readRevision();
-        } finally {
-            reader.close();
-        }
-    }, isDisposed);
+    const historianReads = createV2HistorianReader(isDisposed);
     cleanup.historianReader = () =>
         settleWithin(historianReads.stop(), DEFAULT_DISPOSE_DRAIN_MS).then((joined) => {
             if (!joined) log("[magic-context] v2 historian reader still running after cleanup");

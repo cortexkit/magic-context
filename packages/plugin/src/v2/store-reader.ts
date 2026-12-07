@@ -297,7 +297,6 @@ interface ReaderConnection {
     db: Database;
     statements: Map<string, Statement>;
     identity: string;
-    revisionKey: symbol;
     leases: number;
     retired: boolean;
     ordinalVersion?: number;
@@ -354,7 +353,6 @@ function connect(path: string, identity = fileIdentity(path)): ReaderConnection 
         db,
         statements: new Map(),
         identity,
-        revisionKey: Symbol(),
         leases: 0,
         retired: false,
         ordinalSequences: new Map(),
@@ -545,13 +543,6 @@ export class V2StoreReader {
         return createHash("sha256")
             .update(JSON.stringify([hostname(), resolve(this.path), this.connection.identity]))
             .digest("hex");
-    }
-
-    readRevision(): { store: string; connection: symbol; version: number } {
-        const { data_version: version } = this.prepare("PRAGMA data_version").get() as {
-            data_version: number;
-        };
-        return { store: this.hostIdentity(), connection: this.connection.revisionKey, version };
     }
 
     private prepare(sql: string): Statement {

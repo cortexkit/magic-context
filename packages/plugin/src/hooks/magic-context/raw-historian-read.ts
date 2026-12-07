@@ -19,7 +19,14 @@ export type HistorianRead =
           offset: number;
           currentContextLimit?: number;
       }
-    | { kind: "chunk"; args: Tail<Parameters<typeof readSessionChunk>> };
+    | { kind: "chunk"; args: Tail<Parameters<typeof readSessionChunk>> }
+    | {
+          kind: "validated-chunk";
+          snapshot: ProtectedTailBoundarySnapshot;
+          offset: number;
+          currentContextLimit?: number;
+          args: Tail<Parameters<typeof readSessionChunk>>;
+      };
 
 type Tail<T> = T extends [unknown, ...infer Rest] ? Rest : never;
 
@@ -35,7 +42,11 @@ export type WireChunk = Omit<SessionChunk, "inputDigests" | "lines" | "filteredN
 
 export type HistorianReply =
     | { kind: "validation"; result: BoundarySnapshotValidationResult }
-    | { kind: "chunk"; chunk: WireChunk };
+    | { kind: "chunk"; chunk: WireChunk }
+    | ({ kind: "validated-chunk" } & (
+          | { chunk: WireChunk }
+          | { result: BoundarySnapshotValidationResult }
+      ));
 
 export function decodeHistorianChunk(wire: WireChunk): SessionChunk {
     const { inputDigests, lines, filteredNoiseLines, ...chunk } = wire;
@@ -52,100 +63,89 @@ export function decodeHistorianChunk(wire: WireChunk): SessionChunk {
     };
 }
 
+export type HistorianReadCause = "row-limit" | "byte-limit" | "reply-size" | "deadline" | "crash";
+
 type NotReady = {
     kind: "not-ready";
-    reason: "read-outstanding" | "worker-failed" | "pass-cap" | "source-changed" | "cancelled";
+    reason: "worker-failed" | "pass-cap" | "cancelled";
+    cause?: HistorianReadCause;
 };
 
-type Revision = { store: string; connection: symbol; version: number };
-
-function sameRevision(a: Revision, b: Revision): boolean {
-    return a.store === b.store && a.connection === b.connection && a.version === b.version;
+function unavailable(cause: HistorianReadCause): NotReady {
+    return { kind: "not-ready", reason: "worker-failed", cause };
 }
 
-export function createV2HistorianReader(
-    revision: (path: string) => Revision,
-    isDisposed: () => boolean = () => false,
-) {
+export function createV2HistorianReader(isDisposed: () => boolean = () => false) {
     const workers = createReusableWorkerScope();
     const deferrals = new Map<string, number>();
-    let active:
-        | {
-              sessionId: string;
-              controller: AbortController;
-              passes: number;
-              cancel: (answer: NotReady) => void;
-              joined: Promise<void>;
-          }
-        | undefined;
+    type Request = {
+        sessionId: string;
+        passes: number;
+        cancel: (answer: NotReady) => void;
+        joined: Promise<void>;
+    };
+    const active = new Set<Request>();
     let stopped: Promise<void> | undefined;
 
-    function cancel(reason: NotReady["reason"]): void {
-        active?.cancel({ kind: "not-ready", reason });
-        active?.controller.abort();
-    }
-
     return {
-        capture(path: string): Revision | undefined {
-            try {
-                if (!stopped && !isDisposed()) return revision(path);
-            } catch {
-                return undefined;
-            }
-        },
         async read(
             path: string,
             sessionId: string,
             read: HistorianRead,
             isCurrent: () => boolean,
-            expected?: Revision,
         ): Promise<HistorianReply | NotReady> {
             if (stopped || isDisposed() || !isCurrent())
                 return { kind: "not-ready", reason: "cancelled" };
-            if (active) return { kind: "not-ready", reason: "read-outstanding" };
-            let before: Revision;
-            try {
-                before = revision(path);
-            } catch {
-                return { kind: "not-ready", reason: "worker-failed" };
-            }
-            if (expected && !sameRevision(expected, before))
-                return { kind: "not-ready", reason: "source-changed" };
             const controller = new AbortController();
-            let settle: (answer: NotReady) => void = () => {};
-            const cancelled = new Promise<NotReady>((resolve) => {
-                settle = resolve;
-            });
+            const cancelled = Promise.withResolvers<NotReady>();
+            const cancel = (answer: NotReady) => {
+                cancelled.resolve(answer);
+                controller.abort();
+            };
+            // The per-request budget includes time in the worker's FIFO queue.
+            const timer = setTimeout(() => cancel(unavailable("deadline")), RESULT_MS);
+            timer.unref();
             const result = runSessionWarmupWorker(
                 { path, sessionId, harness: "opencode2", v2HistorianRead: read },
                 { signal: controller.signal, resultMs: RESULT_MS, scope: workers },
             );
             const release = () => {
-                active = undefined;
+                active.delete(request);
             };
             const joined = result.then(release, release);
-            active = { sessionId, controller, passes: 0, cancel: settle, joined };
+            const request = { sessionId, passes: 0, cancel, joined };
+            active.add(request);
             try {
-                const answer = await Promise.race([result, cancelled]);
+                const answer = await Promise.race([result, cancelled.promise]);
                 if (stopped || isDisposed() || !isCurrent())
                     return { kind: "not-ready", reason: "cancelled" };
                 if ("kind" in answer) return answer;
-                if (!("v2Historian" in answer))
-                    return { kind: "not-ready", reason: "worker-failed" };
-                const after = revision(path);
-                // SQLite versions are comparable only on the same reader connection.
-                if (!sameRevision(before, after) || answer.store !== before.store)
-                    return { kind: "not-ready", reason: "source-changed" };
+                if (!("v2Historian" in answer)) {
+                    if ("failure" in answer) {
+                        if (answer.failure === "not-accepted" || answer.failure === "no-result")
+                            return unavailable("deadline");
+                        if (
+                            answer.code === "row-limit" ||
+                            answer.code === "byte-limit" ||
+                            answer.code === "reply-size"
+                        )
+                            return unavailable(answer.code);
+                    }
+                    return unavailable("crash");
+                }
                 const reply = JSON.parse(answer.v2Historian) as HistorianReply;
-                return reply.kind === read.kind
-                    ? reply
-                    : { kind: "not-ready", reason: "worker-failed" };
+                return reply.kind === read.kind ? reply : unavailable("crash");
             } catch {
-                return { kind: "not-ready", reason: "worker-failed" };
+                return unavailable("crash");
+            } finally {
+                clearTimeout(timer);
             }
         },
         notePass(sessionId: string): void {
-            if (active?.sessionId === sessionId && ++active.passes === PASS_CAP) cancel("pass-cap");
+            for (const request of active) {
+                if (request.sessionId === sessionId && ++request.passes === PASS_CAP)
+                    request.cancel({ kind: "not-ready", reason: "pass-cap" });
+            }
         },
         defer(sessionId: string): void {
             if (stopped || isDisposed()) return;
@@ -161,14 +161,20 @@ export function createV2HistorianReader(
         },
         forget(sessionId: string): void {
             deferrals.delete(sessionId);
-            if (active?.sessionId === sessionId) cancel("cancelled");
+            for (const request of active) {
+                if (request.sessionId === sessionId)
+                    request.cancel({ kind: "not-ready", reason: "cancelled" });
+            }
         },
         stop(): Promise<void> {
             if (stopped) return stopped;
-            const joined = active?.joined;
-            cancel("cancelled");
+            const pending = [...active];
+            for (const request of pending)
+                request.cancel({ kind: "not-ready", reason: "cancelled" });
             deferrals.clear();
-            stopped = Promise.resolve(joined).then(() => workers.stop());
+            stopped = Promise.all(pending.map((request) => request.joined)).then(() =>
+                workers.stop(),
+            );
             return stopped;
         },
     };

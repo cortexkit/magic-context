@@ -12,7 +12,6 @@ import {
     recordHistorianDrainFailure,
 } from "../../features/magic-context/storage-meta-persisted";
 import * as runner from "../../hooks/magic-context/compartment-runner";
-import * as exactRead from "../../hooks/magic-context/raw-exact-ordinal-read";
 import * as historianRead from "../../hooks/magic-context/raw-historian-read";
 import * as rawHistory from "../../hooks/magic-context/read-session-chunk";
 import * as v1Reader from "../../hooks/magic-context/read-session-db";
@@ -236,10 +235,18 @@ async function runnableFixture(seed: number) {
 
 test.each([
     "ordinal preparation",
-    "boundary validation",
+    "combined worker read",
 ] as const)("stops history reads if the instance was disposed while awaiting %s", async (stage) => {
-    const f = await runnableFixture(stage === "ordinal preparation" ? 10651 : 10652);
     const gate = runGate();
+    const create = historianRead.createV2HistorianReader;
+    const reader = spyOn(historianRead, "createV2HistorianReader").mockImplementation((...args) => {
+        const instance = create(...args);
+        return stage === "combined worker read"
+            ? { ...instance, read: (...request) => gate.hold(instance.read(...request)) }
+            : instance;
+    });
+    const f = await runnableFixture(stage === "ordinal preparation" ? 10651 : 10652);
+    f.onCleanup(() => reader.mockRestore());
     try {
         await f.pass();
         const before = runState(f);
@@ -251,17 +258,12 @@ test.each([
                 (...args) => gate.hold(prepare(...args)),
             );
             f.onCleanup(() => spy.mockRestore());
-        } else {
-            const validate = exactRead.validateBoundarySnapshotOffThread;
-            const spy = spyOn(exactRead, "validateBoundarySnapshotOffThread").mockImplementation(
-                (...args) => gate.hold(validate(...args)),
-            );
-            f.onCleanup(() => spy.mockRestore());
         }
         const readers = observeReaders(f);
         resume();
         await gate.expectReached(f, run);
-        expect(readers.v2.mock.calls.length).toBeGreaterThan(0);
+        if (stage === "ordinal preparation")
+            expect(readers.v2.mock.calls.length).toBeGreaterThan(0);
 
         const countRuns = () =>
             f.db
@@ -279,7 +281,7 @@ test.each([
         readers.expectNoReads();
         expect(runState(f)).toEqual({ ...before, inProgress: false });
         expectNoRunErrors(f, beforeLogs);
-        if (stage === "boundary validation") expect(countRuns()).toEqual(beforeRuns);
+        if (stage === "combined worker read") expect(countRuns()).toEqual(beforeRuns);
     } finally {
         gate.release();
         await f.cleanup();
