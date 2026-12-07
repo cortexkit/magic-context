@@ -88,9 +88,27 @@ function withoutHostOnlyFields(
 }
 
 /**
+ * The fields of a message object in one order (by name), at the top level
+ * only. Oh My Pi can write a message's fields in another order after reading
+ * the session file back (its model-agents notice does), and its conversion
+ * reads a message's top-level fields by name, so their order never reaches a
+ * request (the host lane checks this with the installed conversion and
+ * serializers). Nested values keep their own order: an object below the top
+ * level, such as a tool call's arguments, can be written into a request as it
+ * is, so a different key order there is still a different message.
+ */
+function topLevelFieldsInOrder(
+	source: Record<string, unknown>,
+): Record<string, unknown> {
+	const sorted: Record<string, unknown> = {};
+	for (const key of Object.keys(source).sort()) sorted[key] = source[key];
+	return sorted;
+}
+
+/**
  * A message as compared with the saved request, in the form the request
- * carries it: without the host-only fields above. A user message whose rich
- * copy holds only plain parts, rendered exactly as its single text part, is
+ * carries it: without the host-only fields above, its top-level fields in one
+ * order. A user message whose rich copy holds only plain parts, rendered exactly as its single text part, is
  * sent by Oh My Pi 19.4.2 to 19.4.4 as that text whether or not the field is
  * there (the host lane's rich-text tests check it on every pinned version
  * with rich copies), so it compares as the message without the field: a
@@ -118,10 +136,10 @@ function comparable(message: unknown): string {
 			texts[0] === rendering
 		) {
 			const { richText: _richText, ...rest } = source;
-			return JSON.stringify(rest);
+			return JSON.stringify(topLevelFieldsInOrder(rest));
 		}
 	}
-	return JSON.stringify(source);
+	return JSON.stringify(topLevelFieldsInOrder(source));
 }
 
 /**

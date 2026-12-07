@@ -235,3 +235,246 @@ describe(`Oh My Pi ${hostVersion}: fields the first-pass comparison leaves out`,
 		},
 	);
 });
+
+// The first-pass comparison treats a message's top-level fields as a set
+// (rich-text-first-pass-pi.ts, topLevelFieldsInOrder): Oh My Pi writes some
+// messages back from its session file with their fields in another order (its
+// model-agents notice, seen on 19.4.4). That is safe only if the order of a
+// message's top-level fields never reaches a request. For every kind of
+// message a session can hold, every rotation of its top-level fields, and the
+// reversed order, must give the same request bytes for every provider.
+function everyKind(): Record<string, unknown>[] {
+	const at = (n: number) => 1_800_000_000_000 + n;
+	return [
+		{
+			role: "user",
+			content: [{ type: "text", text: "first question" }],
+			attribution: "user",
+			timestamp: at(1),
+		},
+		{
+			role: "user",
+			content: [{ type: "text", text: "see issue://42 now" }],
+			richText: [
+				"see ",
+				{ type: "mention", url: "issue://42", category: "vcs", label: "#42" },
+				" now",
+			],
+			attribution: "user",
+			timestamp: at(2),
+		},
+		{
+			role: "user",
+			content: [{ type: "text", text: "steered words" }],
+			steering: true,
+			attribution: "user",
+			timestamp: at(3),
+		},
+		{
+			// The compaction carrier: a user summary with the provider's
+			// opaque replay items.
+			role: "user",
+			content: [{ type: "text", text: "Readable compaction summary" }],
+			providerPayload: {
+				type: "openaiResponsesHistory",
+				provider: "openai",
+				items: [{ type: "compaction", encrypted_content: "opaque" }],
+			},
+			timestamp: at(4),
+		},
+		{
+			role: "developer",
+			content: [{ type: "text", text: "developer note" }],
+			attribution: "agent",
+			timestamp: at(5),
+		},
+		{
+			role: "custom",
+			customType: "session-agent-notice",
+			content:
+				'<system-notice id="session-agents">\nNow available:\n- `m1`: Mock Opus 5.5\n</system-notice>',
+			display: false,
+			details: { added: ["m1"], removed: [] },
+			attribution: "agent",
+			timestamp: at(6),
+		},
+		{
+			role: "custom",
+			customType: "some-extension-note",
+			content: "an extension's note",
+			display: true,
+			details: { origin: "test" },
+			timestamp: at(7),
+		},
+		{
+			role: "custom",
+			customType: "irc:incoming",
+			content: "a message from another agent",
+			display: true,
+			attribution: "agent",
+			timestamp: at(8),
+		},
+		{
+			role: "hookMessage",
+			customType: "hook-note",
+			content: "a hook's note",
+			display: true,
+			timestamp: at(9),
+		},
+		{
+			role: "assistant",
+			api: anthropic.api,
+			provider: anthropic.provider,
+			model: anthropic.id,
+			stopReason: "toolUse",
+			timestamp: at(10),
+			content: [
+				{ type: "thinking", thinking: "plan", thinkingSignature: "sig-1" },
+				{ type: "text", text: "reading" },
+				{
+					type: "toolCall",
+					id: "call_1",
+					name: "read",
+					arguments: { path: "a", offset: 1 },
+				},
+			],
+		},
+		{
+			role: "toolResult",
+			toolCallId: "call_1",
+			toolName: "read",
+			isError: false,
+			content: [{ type: "text", text: "file a" }],
+			timestamp: at(11),
+		},
+		{
+			role: "bashExecution",
+			command: "ls",
+			output: "a\nb",
+			exitCode: 0,
+			cancelled: false,
+			truncated: false,
+			timestamp: at(12),
+		},
+		{
+			role: "pythonExecution",
+			code: "print(1)",
+			output: "1",
+			exitCode: 0,
+			cancelled: false,
+			truncated: false,
+			timestamp: at(13),
+		},
+		{
+			role: "fileMention",
+			files: [{ path: "notes.md", content: "the notes" }],
+			timestamp: at(14),
+		},
+		{
+			role: "branchSummary",
+			summary: "what the other branch did",
+			fromId: "entry-1",
+			timestamp: at(15),
+		},
+		{
+			role: "compactionSummary",
+			summary: "what came before",
+			tokensBefore: 1000,
+			timestamp: at(16),
+		},
+		{
+			role: "assistant",
+			api: anthropic.api,
+			provider: anthropic.provider,
+			model: anthropic.id,
+			stopReason: "stop",
+			timestamp: at(17),
+			content: [
+				{ type: "thinking", thinking: "done", thinkingSignature: "sig-2" },
+				{ type: "text", text: "answer" },
+			],
+		},
+		{
+			role: "user",
+			content: [{ type: "text", text: "last question" }],
+			attribution: "user",
+			timestamp: at(18),
+		},
+	];
+}
+
+/** The same message with its top-level fields in the order of `keys`. */
+function reordered(
+	message: Record<string, unknown>,
+	keys: readonly string[],
+): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	for (const key of keys) out[key] = message[key];
+	return out;
+}
+
+describe(`Oh My Pi ${hostVersion}: the order of a message's top-level fields`, () => {
+	const kinds = everyKind();
+	const base = requests(kinds);
+
+	test("every kind of message is in the request", () => {
+		// A kind the conversion leaves out could not show an order effect.
+		for (const provider of Object.keys(base))
+			for (const text of [
+				"first question",
+				"steered words",
+				"developer note",
+				"session-agents",
+				"an extension's note",
+				"a message from another agent",
+				"a hook's note",
+				"file a",
+				"notes.md",
+				"what came before",
+				"last question",
+			])
+				expect(`${provider}: ${base[provider]?.includes(text)}`).toBe(
+					`${provider}: true`,
+				);
+	});
+
+	for (const [index, message] of kinds.entries())
+		test(`${String(message.role)}${message.customType ? ` (${String(message.customType)})` : ""}${message.richText ? " (rich)" : ""}${message.steering ? " (steering)" : ""}${message.providerPayload ? " (carrier)" : ""} #${index}: every rotation and the reverse of its top-level fields give the same request`, () => {
+			const keys = Object.keys(message);
+			const orders = [
+				...keys.map((_, shift) => [...keys.slice(shift), ...keys.slice(0, shift)]),
+				[...keys].reverse(),
+			];
+			for (const order of orders) {
+				const messages = everyKind();
+				messages[index] = reordered(messages[index] as Record<string, unknown>, order);
+				expect(requests(messages)).toEqual(base);
+			}
+		});
+
+	test("the two orders Oh My Pi 19.4.4 wrote the model-agents notice in give the same request", () => {
+		const index = kinds.findIndex(
+			(message) => message.customType === "session-agent-notice",
+		);
+		const inMemory = ["role", "customType", "content", "details", "attribution", "display", "timestamp"];
+		const reloaded = ["role", "customType", "content", "display", "details", "attribution", "timestamp"];
+		const first = everyKind();
+		first[index] = reordered(first[index] as Record<string, unknown>, inMemory);
+		const second = everyKind();
+		second[index] = reordered(second[index] as Record<string, unknown>, reloaded);
+		expect(requests(second)).toEqual(requests(first));
+	});
+
+	test("a control: the key order of a tool call's arguments reaches the request", () => {
+		const messages = everyKind();
+		const call = (messages[9]?.content as Record<string, unknown>[])[2] as Record<
+			string,
+			unknown
+		>;
+		call.arguments = { offset: 1, path: "a" };
+		const changed = requests(messages);
+		expect(
+			Object.keys(base).filter((provider) => changed[provider] !== base[provider]),
+		).not.toEqual([]);
+	});
+});
