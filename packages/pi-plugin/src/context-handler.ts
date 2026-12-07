@@ -5950,6 +5950,7 @@ export function registerPiContextHandler(
 					sessionId,
 					`transform: model switch ${previousModelKey} -> ${currentModelKey} reset — percentage=${sessionMetaForUsage.lastContextPercentage.toFixed(1)}% tokens=${sessionMetaForUsage.lastInputTokens} — clearing stale model-specific state`,
 				);
+				clearPiCacheRead(sessionId);
 				updateSessionMeta(options.db, sessionId, {
 					...usageReset,
 					clearedReasoningThroughTag: 0,
@@ -6518,6 +6519,13 @@ export function registerPiContextHandler(
 				sessionId,
 				`transform: ${formatPiPressureForLog({ percentage: usagePercentage, inputTokens: usageInputTokens, contextLimit: usageContextLimit })} decision=${schedulerDecision}${forceMaterialization ? " force=true" : ""}${isEmergency ? " EMERGENCY=true" : ""}${isCacheBusting ? " busting=true" : ""}`,
 			);
+			if (isCacheBusting && inputCap !== undefined) {
+				// A history refresh rewrites the served prefix, so the outgoing
+				// request's cache is cold. Admit it against the cap alone and clear
+				// the stale count for the next pass.
+				usageContextLimit = Math.min(usageContextLimit ?? inputCap, inputCap);
+				clearPiCacheRead(sessionId);
+			}
 			logTransformTiming(
 				sessionId,
 				"emergencyRecoveryBlock",
@@ -11596,6 +11604,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// stripped, and queued drops and cleanup ride this pass instead of a
 	// second rewrite later.
 	let heldHeadReleasedForSystemChange = false;
+	if (effectiveSystemChangedThisPass) clearPiCacheRead(args.sessionId);
 	if (effectiveSystemChangedThisPass && protectedSignedPrefix) {
 		sessionLog(
 			args.sessionId,

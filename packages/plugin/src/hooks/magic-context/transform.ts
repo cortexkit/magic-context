@@ -2051,6 +2051,10 @@ export function createTransform(deps: TransformDeps) {
                 );
             }
         }
+        // Admission uses the capped window, not the raw model window, so a
+        // first-pass or no-usage request cannot slip between the cap and the
+        // model limit.
+        const admissionLimit = windowGeometry?.usableSoft ?? resolvedContextLimit;
         const hostEstimate = deps.hostInputEstimate?.(sessionId);
         // Text an OpenCode 2 host adds after this transform (its checkpoint
         // message wraps the history head); a recovery pass counts it too.
@@ -2063,12 +2067,12 @@ export function createTransform(deps: TransformDeps) {
         const hostOverWindow =
             fullFeatureMode &&
             !compactionOff &&
-            resolvedContextLimit !== undefined &&
-            resolvedContextLimit > 0 &&
+            admissionLimit !== undefined &&
+            admissionLimit > 0 &&
             hostEstimate !== undefined &&
             Number.isFinite(hostEstimate.tokens) &&
             Number.isFinite(hostEstimate.pressureTokens) &&
-            hostEstimate.tokens > resolvedContextLimit;
+            hostEstimate.tokens > admissionLimit;
         if (hostOverWindow) {
             // A host can add checkpoint text after this transform. Mark an
             // estimated over-window request as at least 100% pressure before
@@ -2079,7 +2083,7 @@ export function createTransform(deps: TransformDeps) {
                 percentage: Math.max(
                     100,
                     contextUsageEarly.percentage,
-                    (hostEstimate.pressureTokens / resolvedContextLimit) * 100,
+                    (hostEstimate.pressureTokens / admissionLimit) * 100,
                 ),
             };
             usagePercentageSynthetic = true;
@@ -2102,8 +2106,8 @@ export function createTransform(deps: TransformDeps) {
             !warmFitRetry &&
             fullFeatureMode &&
             !compactionOff &&
-            typeof resolvedContextLimit === "number" &&
-            resolvedContextLimit > 0 &&
+            typeof admissionLimit === "number" &&
+            admissionLimit > 0 &&
             (unmanagedOverWindowCarried ||
                 (isFirstTransformPassForSession &&
                     getLastCompartmentEndMessage(db, sessionId) < 0 &&
@@ -2132,17 +2136,17 @@ export function createTransform(deps: TransformDeps) {
                 // the system prompt and tool definitions stay as large as ever.
                 if (
                     unmanagedOverWindowCarried ||
-                    isClearlyOverWindow(incomingTokens, resolvedContextLimit)
+                    isClearlyOverWindow(incomingTokens, admissionLimit)
                 ) {
                     unmanagedOverWindowPass = {
                         tokens: incomingTokens,
-                        limit: resolvedContextLimit,
+                        limit: admissionLimit,
                     };
                     unmanagedOverWindowSessions.add(sessionId);
-                    const percentage = (incomingTokens / resolvedContextLimit) * 100;
+                    const percentage = (incomingTokens / admissionLimit) * 100;
                     sessionLog(
                         sessionId,
-                        `transform: over-window first pass${unmanagedOverWindowCarried ? " (refused before; checked until a pass fits)" : ""}: the incoming history is about ${incomingTokens} tokens (${percentage.toFixed(1)}% of the ${resolvedContextLimit}-token window) and Magic Context has nothing to send in its place; treating the pass as at the emergency band so it is reduced or refused, never sent as is`,
+                        `transform: over-window first pass${unmanagedOverWindowCarried ? " (refused before; checked until a pass fits)" : ""}: the incoming history is about ${incomingTokens} tokens (${percentage.toFixed(1)}% of the ${admissionLimit}-token window) and Magic Context has nothing to send in its place; treating the pass as at the emergency band so it is reduced or refused, never sent as is`,
                     );
                     contextUsageEarly = {
                         inputTokens: incomingTokens,
@@ -2381,7 +2385,7 @@ export function createTransform(deps: TransformDeps) {
         // lifts the signed-thinking hold only at 95% or more. Below 95% the
         // execute pass keeps its own bounded rebuild (see the postprocess
         // phase), so queued drops are not stranded until then.
-        const localReadingWindow = resolvedContextLimit ?? windowGeometry?.usableSoft;
+        const localReadingWindow = windowGeometry?.usableSoft ?? resolvedContextLimit;
         const localReadingModelKey = modelForBudget
             ? `${modelForBudget.providerID}/${modelForBudget.modelID}`
             : undefined;

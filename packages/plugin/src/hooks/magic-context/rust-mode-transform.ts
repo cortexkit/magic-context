@@ -3435,11 +3435,12 @@ export function createRustModeTransform(
             const usage = passUsageSnapshot;
             requestInputTokens = Math.max(0, Math.floor(usage.inputTokens));
             const contextLimit =
-                resolvedContextLimit && resolvedContextLimit > 0
+                resolvedWindowGeometry?.usableSoft ??
+                (resolvedContextLimit && resolvedContextLimit > 0
                     ? resolvedContextLimit
                     : usage.percentage > 0
                       ? Math.round(usage.inputTokens / (usage.percentage / 100))
-                      : 128_000;
+                      : 128_000);
             const threshold = resolveExecuteThreshold(
                 deps.executeThresholdPercentage ?? 65,
                 modelKey ?? undefined,

@@ -56,6 +56,7 @@ for (const location of ["native", "state"]) {
                 limitFor,
             });
             expect(reading?.inputTokens).toBe(cache ? 510_000 : 100_000);
+            expect(reading?.cacheReadTokens).toBe(cache ? 400_000 : undefined);
             expect(reading?.serverFallback).not.toBe(true);
             expect(tokens).toEqual({ input: 963_300, output: 100, cache: { read: 1, write: 2 } });
         });

@@ -237,6 +237,7 @@ import {
 import { buildPiHistorianCommandOptions } from "./pi-historian-command-options";
 import { notePiLkgProviderUsage } from "./pi-lkg";
 import {
+	clearPiCacheRead,
 	computePiPressure,
 	extractAssistantUsage,
 	isPiContextUsageRawBranchEstimate,
@@ -829,6 +830,10 @@ export async function persistPiPressureFromMessageEnd(args: {
 	// when it is not.
 	if (requestSucceeded && typeof usage?.cacheRead === "number") {
 		recordPiCacheRead(args.sessionId, usage.cacheRead);
+	} else if (!requestSucceeded) {
+		// A failed or rejected request proves nothing about the cache. Clear the
+		// old count so the next pass cannot admit a cold request as warm.
+		clearPiCacheRead(args.sessionId);
 	}
 
 	// The floor is proof about the model that served it; see pi-proven-floor.ts.

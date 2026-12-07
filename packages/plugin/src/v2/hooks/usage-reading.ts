@@ -67,10 +67,12 @@ export function resolveUsageReading(input: UsageReadingInput): UsageReading | un
     const measuredProviderID = rowProviderID ?? input.draftModel.providerID;
     const measuredModelID = rowModelID ?? input.draftModel.id;
     const fallback = readServerFallbackUsage(input.content);
+    const fallbackCacheRead = fallback?.kind === "usage" ? fallback.cacheReadTokens : undefined;
     const inputTokens =
         fallback?.kind === "usage"
             ? fallback.inputTokens
             : numeric(tokens?.input) + numeric(tokens?.cache?.read) + numeric(tokens?.cache?.write);
+    const cacheReadTokens = fallbackCacheRead ?? numeric(tokens?.cache?.read);
     const limit = input.limitFor(measuredProviderID, measuredModelID);
     if ((!Number.isFinite(limit) || limit <= 0) && !successfulCompletion) return undefined;
     const sameModel =
@@ -83,9 +85,7 @@ export function resolveUsageReading(input: UsageReadingInput): UsageReading | un
         inputTokens,
         limit,
         admissionLimit: Number.isFinite(draftLimit) && draftLimit > 0 ? draftLimit : limit,
-        ...(numeric(tokens?.cache?.read) > 0
-            ? { cacheReadTokens: numeric(tokens?.cache?.read) }
-            : {}),
+        ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
         ...(rowProviderID !== undefined && rowModelID !== undefined
             ? { modelKey: `${measuredProviderID}/${measuredModelID}` }
             : {}),

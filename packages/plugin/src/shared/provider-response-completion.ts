@@ -8,10 +8,12 @@ export function hasServerFallbackUsage(content: unknown): boolean {
 }
 
 type ServerFallbackUsage =
-    | { kind: "usage"; inputTokens: number }
+    | { kind: "usage"; inputTokens: number; cacheReadTokens: number }
     | { kind: "boundary"; invalidUsage: boolean };
 
-function parseServerFallbackInputTokens(json: string): number | undefined {
+function parseServerFallbackUsage(
+    json: string,
+): { inputTokens: number; cacheReadTokens: number } | undefined {
     try {
         const payload: unknown = JSON.parse(json);
         if (!isRecord(payload) || !Array.isArray(payload.iterations)) return undefined;
@@ -20,11 +22,13 @@ function parseServerFallbackInputTokens(json: string): number | undefined {
             if (isRecord(entry) && entry.type === "fallback_message") last = entry;
         }
         if (!isRecord(last)) return undefined;
-        const counts = [
-            last.input_tokens,
-            last.cache_read_input_tokens ?? 0,
-            last.cache_creation_input_tokens ?? 0,
-        ];
+        const cacheReadTokens =
+            typeof last.cache_read_input_tokens === "number" &&
+            Number.isFinite(last.cache_read_input_tokens) &&
+            last.cache_read_input_tokens >= 0
+                ? last.cache_read_input_tokens
+                : 0;
+        const counts = [last.input_tokens, cacheReadTokens, last.cache_creation_input_tokens ?? 0];
         if (
             !counts.every(
                 (count) => typeof count === "number" && Number.isFinite(count) && count >= 0,
@@ -32,7 +36,7 @@ function parseServerFallbackInputTokens(json: string): number | undefined {
         )
             return undefined;
         const inputTokens = counts.reduce<number>((sum, count) => sum + Number(count), 0);
-        return Number.isFinite(inputTokens) ? inputTokens : undefined;
+        return Number.isFinite(inputTokens) ? { inputTokens, cacheReadTokens } : undefined;
     } catch {
         // Invalid usage must not replace the previous pressure measurement.
         return undefined;
@@ -49,10 +53,10 @@ export function readServerFallbackUsage(content: unknown): ServerFallbackUsage |
             if (!isRecord(location) || typeof location.signature !== "string") continue;
             const signature = location.signature;
             if (signature.startsWith(SERVER_FALLBACK_USAGE_SIGNATURE_PREFIX)) {
-                const inputTokens = parseServerFallbackInputTokens(
+                const parsed = parseServerFallbackUsage(
                     signature.slice(SERVER_FALLBACK_USAGE_SIGNATURE_PREFIX.length),
                 );
-                if (inputTokens !== undefined) return { kind: "usage", inputTokens };
+                if (parsed !== undefined) return { kind: "usage", ...parsed };
                 invalidUsage = true;
             } else if (signature.startsWith(SERVER_FALLBACK_SIGNATURE_PREFIX)) {
                 boundary = true;

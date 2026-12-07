@@ -6,7 +6,7 @@ for (const location of ["native", "state"]) {
         for (const [signature, expected] of [
             [
                 'cortexkit-server-fallback-usage-v1:{"iterations":[{"type":"fallback_message","input_tokens":1}]}',
-                { kind: "usage", inputTokens: 1 },
+                { kind: "usage", inputTokens: 1, cacheReadTokens: 0 },
             ],
             [
                 "cortexkit-server-fallback-v1:primary|fallback",
@@ -19,6 +19,31 @@ for (const location of ["native", "state"]) {
         }
     });
 }
+
+test("keeps the fallback cache-read count", () => {
+    const content = [
+        {
+            type: "reasoning",
+            native: {
+                signature: `cortexkit-server-fallback-usage-v1:${JSON.stringify({
+                    iterations: [
+                        {
+                            type: "fallback_message",
+                            input_tokens: 100,
+                            cache_read_input_tokens: 40,
+                            cache_creation_input_tokens: 10,
+                        },
+                    ],
+                })}`,
+            },
+        },
+    ];
+    expect(completion.readServerFallbackUsage(content)).toEqual({
+        kind: "usage",
+        inputTokens: 150,
+        cacheReadTokens: 40,
+    });
+});
 
 test("detects server-fallback usage only in the marked reasoning part", () => {
     const content = [
