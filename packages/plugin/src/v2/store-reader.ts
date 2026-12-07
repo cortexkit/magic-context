@@ -556,7 +556,7 @@ export class V2StoreReader {
         after: number,
         afterId: string | undefined,
         maxBytes: number,
-    ): { row: StoreRow; digest: string } | null | "oversized" {
+    ): { row: StoreRow; digest: string } | null | "oversized" | "missing-anchor" {
         this.db.exec("BEGIN");
         try {
             return this.readReconciliationRow(sessionId, after, afterId, maxBytes);
@@ -586,11 +586,12 @@ export class V2StoreReader {
                     maxBytes,
                     false,
                 );
-                if (!row || row === "oversized" || row.digest !== expected) return false;
+                if (!row || typeof row === "string" || row.digest !== expected) return false;
                 anchor = row.id;
             }
             return (
-                !short || this.readReconciliationRow(sessionId, ordinal, anchor, maxBytes) === null
+                !short ||
+                this.readReconciliationRow(sessionId, ordinal, anchor, maxBytes, false) === null
             );
         } finally {
             this.db.exec("ROLLBACK");
@@ -603,22 +604,23 @@ export class V2StoreReader {
         afterId: string | undefined,
         maxBytes: number,
         hydrate?: true,
-    ): { id: string; row: StoreRow; digest: string } | null | "oversized";
+    ): { id: string; row: StoreRow; digest: string } | null | "oversized" | "missing-anchor";
     private readReconciliationRow(
         sessionId: string,
         after: number,
         afterId: string | undefined,
         maxBytes: number,
         hydrate: false,
-    ): { id: string; digest: string } | null | "oversized";
+    ): { id: string; digest: string } | null | "oversized" | "missing-anchor";
     private readReconciliationRow(
         sessionId: string,
         after: number,
         afterId: string | undefined,
         maxBytes: number,
         hydrate = true,
-    ): { id: string; row?: StoreRow; digest: string } | null | "oversized" {
+    ): { id: string; row?: StoreRow; digest: string } | null | "oversized" | "missing-anchor" {
         const seq = afterId ? this.sequenceForId(sessionId, afterId) : undefined;
+        if (afterId !== undefined && seq === undefined) return "missing-anchor";
         const row = this.prepare(`SELECT id, type, length(CAST(data AS BLOB)) AS bytes
                 FROM session_message WHERE session_id = ? AND type IN (${RAW_MESSAGE_TYPE_PARAMETERS})
                 AND seq > ? ORDER BY seq LIMIT 1 OFFSET ?`).get(

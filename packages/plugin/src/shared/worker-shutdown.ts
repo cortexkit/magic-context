@@ -49,6 +49,7 @@ export function exitOnWorkerClose(
     port: WorkerClosePort | null,
     closeConnections: () => void,
     exitThread = true,
+    receiveClose = true,
 ): { closePort(): void } {
     const listener = (message: unknown) => {
         if (!isWorkerCloseMessage(message)) return;
@@ -65,7 +66,7 @@ export function exitOnWorkerClose(
     };
     if (!port) return { closePort() {} };
     const owner = port;
-    owner.on("message", listener);
+    if (receiveClose) owner.on("message", listener);
     let closed = false;
     function closePort() {
         if (closed) return;

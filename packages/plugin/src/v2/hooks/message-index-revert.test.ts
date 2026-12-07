@@ -99,6 +99,7 @@ function eventBus() {
 }
 
 test("deleting a session after FTS projection prevents the page from writing", async () => {
+    __resetMessageIndexAsyncForTests();
     const events = eventBus();
     const fixture = await oc2ContextFixture(1096, {
         temporal: false,
@@ -153,11 +154,14 @@ test("deleting a session after FTS projection prevents the page from writing", a
     } finally {
         Atomics.store(release, 1, 1);
         Atomics.notify(release, 1);
-        await drained();
         workers.mockRestore();
         schedule.mockRestore();
-        await fixture.cleanup();
-        __resetMessageIndexAsyncForTests();
+        try {
+            await drained();
+        } finally {
+            await fixture.cleanup();
+            __resetMessageIndexAsyncForTests();
+        }
     }
 });
 

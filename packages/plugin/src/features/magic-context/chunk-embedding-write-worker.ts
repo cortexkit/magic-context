@@ -46,21 +46,34 @@ serveWorkerJobs<WriterJob>((workerData, port) => {
     if (!workerData.job) tryInstallChunkScopeRepairTriggers(db);
     // Close this writable connection before the thread ends; see worker-shutdown.ts.
     const readers = workerData.job ? new V2StoreReaderPool(1) : undefined;
-    exitOnWorkerClose(
-        port,
-        () => {
-            readers?.close();
-            db.close();
-        },
-        false,
-    );
+    let activeReconcile: Int32Array<SharedArrayBuffer> | undefined;
+    let closing = false;
+    const finishClose = () => {
+        readers?.close();
+        db.close();
+    };
+    const { closePort } = exitOnWorkerClose(port, finishClose, false, false);
+    const close = () => {
+        try {
+            finishClose();
+        } finally {
+            closePort();
+        }
+    };
     port.on("message", async (input: WriterRequest) => {
-        // The owner's close request is not an operation and gets no reply.
-        if (isWorkerCloseMessage(input)) return;
+        if (isWorkerCloseMessage(input)) {
+            if (closing) return;
+            closing = true;
+            if (activeReconcile) Atomics.store(activeReconcile, 0, 1);
+            else close();
+            return;
+        }
+        if (closing) return;
         try {
             let value: unknown;
             switch (input.kind) {
                 case "reconcile": {
+                    activeReconcile = new Int32Array(input.input.cancelled);
                     const { reconcileFtsPage } = await import("./message-index-reconcile-worker");
                     value = await reconcileFtsPage(db, input.input, workerData.writeGate, readers);
                     break;
@@ -110,6 +123,11 @@ serveWorkerJobs<WriterJob>((workerData, port) => {
             port.postMessage({ value });
         } catch (error) {
             port.postMessage({ error: error instanceof Error ? error.message : String(error) });
+        } finally {
+            if (input.kind === "reconcile") {
+                activeReconcile = undefined;
+                if (closing) close();
+            }
         }
     });
 }, false);

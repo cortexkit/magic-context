@@ -59,12 +59,6 @@ test("worker reconciliation matches the existing index after catch-up, edits and
     const control = await openTestDatabase(join(root.dir, "control.db"));
     const target = await openTestDatabase(join(root.dir, "target.db"));
     const worker = createMessageIndexReconciler(target, () => false);
-    const rssBefore = process.memoryUsage.rss();
-    let rssPeak = rssBefore;
-    const sample = setInterval(() => {
-        rssPeak = Math.max(rssPeak, process.memoryUsage.rss());
-    }, 10);
-    sample.unref();
     const source = createV2RawMessageReader(() => new V2StoreReader(path), path);
     const offThread = { ...source, reconciliationWorker: worker };
     let clears = 0;
@@ -246,11 +240,9 @@ test("worker reconciliation matches the existing index after catch-up, edits and
                     rawFallbackRows,
                     ...worker.stats(),
                 },
-                processRss: { before: rssBefore, idle: process.memoryUsage.rss(), peak: rssPeak },
             }),
         );
     } finally {
-        clearInterval(sample);
         await worker.stop();
         raw.close();
         control.close();

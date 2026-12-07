@@ -746,6 +746,7 @@ export function isSessionReconciled(sessionId: string): boolean {
 
 export function clearSessionTracking(sessionId: string): void {
     invalidateIncrementalWork(sessionId);
+    rebuildingSessions.delete(sessionId);
     heapHolder.clearAndReindexScheduledSessions.delete(sessionId);
     heapHolder.reconciledSessions.delete(sessionId);
     heapHolder.reconciledSnapshots.delete(sessionId);

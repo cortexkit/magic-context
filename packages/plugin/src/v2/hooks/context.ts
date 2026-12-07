@@ -1990,17 +1990,21 @@ async function setupContext(
             log("[magic-context] v2 Channel 2 delivery deferred", error);
         }
     });
-    const indexReconciler =
-        db && isDatabasePersisted(db) ? createMessageIndexReconciler(db, isDisposed) : undefined;
+    let indexReconciler: ReturnType<typeof createMessageIndexReconciler> | undefined;
     cleanup.cancelIndexReconciliation = () => indexReconciler?.cancelAll();
     cleanup.indexReconciler = () => indexReconciler?.stop();
-    const pagedRead = Object.assign(
-        createV2RawMessageReader(
+    const pagedRead = {
+        ...createV2RawMessageReader(
             openStoreReader,
             gaDatabasePath(getDataDir(), process.env.OPENCODE_CHANNEL ?? "latest"),
         ),
-        { reconciliationWorker: indexReconciler },
-    );
+        get reconciliationWorker() {
+            return (indexReconciler ??=
+                !isDisposed() && db && isDatabasePersisted(db)
+                    ? createMessageIndexReconciler(db, isDisposed)
+                    : undefined);
+        },
+    };
     // Commands can precede the first context pass after a restart. Their background
     // historian reads need the same durable v2 source as automatic historian work.
     const prepareHistorySession = (sessionID: string): void => {

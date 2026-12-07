@@ -1,6 +1,9 @@
 import { expect, spyOn, test } from "bun:test";
 import * as chunkWriter from "../../features/magic-context/chunk-embedding-writer";
-import { getLastIndexedOrdinal, markMessageIndexDirty } from "../../features/magic-context/message-index";
+import {
+    getLastIndexedOrdinal,
+    markMessageIndexDirty,
+} from "../../features/magic-context/message-index";
 import {
     __resetMessageIndexAsyncForTests,
     clearSessionTracking,
@@ -17,7 +20,11 @@ import {
     withSqliteTransformPass,
 } from "../../shared/sqlite";
 import { startGatedSqliteWriteLocker } from "../../shared/sqlite-write-locker-test-support";
-import { V2StoreReader } from "../store-reader";
+import {
+    getV2StoreReaderDebugCounters,
+    resetV2StoreReaderDebugCounters,
+    V2StoreReader,
+} from "../store-reader";
 import { lkgEvents, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 import { createV2RawMessageReader } from "./store";
 
@@ -181,11 +188,15 @@ test("a missing first anchor returns stale without committing from OFFSET", asyn
     const reconciler = createMessageIndexReconciler(fixture.db, () => false);
     try {
         markMessageIndexDirty(fixture.db, fixture.session, 1);
-        expect(await reconciler.page({
-            hostPath: getSqliteDatabasePath(fixture.raw)!, sessionId: fixture.session,
-            cursor: 0, watermark: fixture.rows.length,
-            after: { id: "removed-anchor", timeCreated: 1 },
-        })).toEqual({ kind: "stale" });
+        expect(
+            await reconciler.page({
+                hostPath: getSqliteDatabasePath(fixture.raw)!,
+                sessionId: fixture.session,
+                cursor: 0,
+                watermark: fixture.rows.length,
+                after: { id: "removed-anchor", timeCreated: 1 },
+            }),
+        ).toEqual({ kind: "stale" });
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
     } finally {
         await reconciler.stop();
@@ -197,8 +208,7 @@ test("a scheduled clear survives disposal until replacement catch-up; deletion r
     __resetMessageIndexAsyncForTests();
     const fixture = await oc2ContextFixture(1104, { temporal: false, instructions: false });
     const path = getSqliteDatabasePath(fixture.raw)!;
-    const reader = new V2StoreReader(path);
-    const source = createV2RawMessageReader(() => reader, path);
+    const source = createV2RawMessageReader(() => new V2StoreReader(path), path);
     const old = createMessageIndexReconciler(fixture.db, () => false);
     const queued: Array<() => void> = [];
     const schedule = spyOn(bootQuiet, "scheduleAfterBootQuiet").mockImplementation((work) => {
@@ -206,7 +216,12 @@ test("a scheduled clear survives disposal until replacement catch-up; deletion r
         return setTimeout(() => {}, 0);
     });
     try {
-        scheduleClearAndReindex(fixture.db, fixture.session, { ...source, reconciliationWorker: old });
+        await fixture.pass();
+        await drainIndex(queued);
+        scheduleClearAndReindex(fixture.db, fixture.session, {
+            ...source,
+            reconciliationWorker: old,
+        });
         await old.stop();
         await drainIndex(queued);
         expect(isMessageIndexSearchable(fixture.session)).toBe(false);
@@ -219,7 +234,6 @@ test("a scheduled clear survives disposal until replacement catch-up; deletion r
         expect(isMessageIndexSearchable(fixture.session)).toBe(true);
     } finally {
         schedule.mockRestore();
-        reader.close();
         await fixture.cleanup();
         __resetMessageIndexAsyncForTests();
     }
@@ -231,11 +245,19 @@ test("a closing writer replies to reconciliation before releasing its job", asyn
     const workers = holdIndexWorker(gate);
     const writer = chunkWriter.createChunkEmbeddingWriter(fixture.db, "fts-reconciliation")!;
     try {
-        const result = writer.reconcile({
-            hostPath: getSqliteDatabasePath(fixture.raw)!, sessionId: fixture.session,
-            cursor: 0, watermark: fixture.rows.length,
-            cancelled: new SharedArrayBuffer(4), ...indexCoordinationInput(),
-        }).then((value) => value.kind, () => "closed without a reply");
+        const result = writer
+            .reconcile({
+                hostPath: getSqliteDatabasePath(fixture.raw)!,
+                sessionId: fixture.session,
+                cursor: 0,
+                watermark: fixture.rows.length,
+                cancelled: new SharedArrayBuffer(4),
+                ...indexCoordinationInput(),
+            })
+            .then(
+                (value) => value.kind,
+                () => "closed without a reply",
+            );
         while (!Atomics.load(gate, 2)) await new Promise<void>((resolve) => setImmediate(resolve));
         const closing = writer.close();
         expect(await result).toBe("cancelled");
@@ -244,6 +266,64 @@ test("a closing writer replies to reconciliation before releasing its job", asyn
         Atomics.store(gate, 1, 1);
         workers.mockRestore();
         await writer.close();
+        await fixture.cleanup();
+    }
+});
+
+test("a Location that recovers from degraded storage starts the reconciliation worker", async () => {
+    __resetMessageIndexAsyncForTests();
+    const fixture = await oc2ContextFixture(1105, {
+        temporal: false,
+        instructions: false,
+        degradedStorageBoot: true,
+    });
+    bootQuiet.setBootQuietPeriodForTests(null);
+    const gate = new Int32Array(new SharedArrayBuffer(12));
+    Atomics.store(gate, 1, 1);
+    const replies: string[] = [];
+    const worker = holdIndexWorker(gate, undefined, (reply) => {
+        if (reply.value?.kind) replies.push(reply.value.kind);
+    });
+    try {
+        const queued: Array<() => void> = [];
+        const schedule = spyOn(bootQuiet, "scheduleAfterBootQuiet").mockImplementation((work) => {
+            queued.push(work);
+            return setTimeout(() => {}, 0);
+        });
+        try {
+            await fixture.pass();
+            await drainIndex(queued);
+        } finally {
+            schedule.mockRestore();
+        }
+        expect(replies).toContain("committed");
+    } finally {
+        worker.mockRestore();
+        await fixture.cleanup();
+        __resetMessageIndexAsyncForTests();
+    }
+});
+
+test("checking whether a short page grew does not hydrate the next row", async () => {
+    const fixture = await oc2ContextFixture(1106, { temporal: false, instructions: false });
+    const reader = new V2StoreReader(getSqliteDatabasePath(fixture.raw)!);
+    try {
+        resetV2StoreReaderDebugCounters();
+        expect(
+            reader.matchesReconciliationPage(
+                fixture.session,
+                0,
+                undefined,
+                8192,
+                [],
+                true,
+                () => true,
+            ),
+        ).toBe(false);
+        expect(getV2StoreReaderDebugCounters().decodedRows).toBe(0);
+    } finally {
+        reader.close();
+        resetV2StoreReaderDebugCounters();
         await fixture.cleanup();
     }
 });

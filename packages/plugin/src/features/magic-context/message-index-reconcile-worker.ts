@@ -60,7 +60,8 @@ export async function reconcileFtsPage(
         let revision = host.reconciliationRevision();
         if (revision === null) return { kind: "stale" };
         const sources: MessageIndexSource[] = [];
-        const dirty = getDirtyIndexFloor(db, input.sessionId) !== null;
+        const dirtyFloor = getDirtyIndexFloor(db, input.sessionId);
+        const dirty = dirtyFloor !== null;
         let bytes = 0;
         let end = input.cursor;
         let after = input.after;
@@ -70,6 +71,7 @@ export async function reconcileFtsPage(
         while (end < expectedEnd) {
             if (!current()) return { kind: "cancelled" };
             const row = host.reconciliationRow(input.sessionId, end, after?.id, MAX_RAW_BYTES);
+            if (row === "missing-anchor") return { kind: "stale" };
             if (row === "oversized") {
                 if (dirty || sources.length === 0)
                     return { kind: "fallback", reason: "raw-row-limit" };
@@ -119,7 +121,7 @@ export async function reconcileFtsPage(
                     indexBoundedMessagePage(db, input.sessionId, sources, pageEnd, {
                         current,
                         start: input.cursor,
-                        dirty,
+                        dirtyFloor,
                         maxBytes: MAX_BATCH_BYTES,
                         onBytes: (size) => {
                             writtenBytes = size;

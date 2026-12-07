@@ -744,7 +744,7 @@ export function indexSourcesAfterOrdinal(
 export interface MessageIndexPageFence {
     current(): boolean;
     start: number;
-    dirty: boolean;
+    dirtyFloor: number | null;
     maxBytes: number;
     onCommit?(holdMs: number): void;
     onBegin?(): void;
@@ -794,7 +794,7 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
             dirtyFloor === null
                 ? currentWatermark
                 : Math.min(currentWatermark, Math.max(0, dirtyFloor - 1));
-        if (fence && (effectiveWatermark !== fence.start || (dirtyFloor !== null) !== fence.dirty))
+        if (fence && (effectiveWatermark !== fence.start || dirtyFloor !== fence.dirtyFloor))
             return 0;
 
         // A dirty rewind may delete only rowid-mapped documents. Deferring keeps the
