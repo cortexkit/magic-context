@@ -1646,6 +1646,18 @@ impl Store {
             .unwrap();
     }
 
+    #[cfg(test)]
+    pub(crate) fn trace_rehearsal(
+        &self,
+        trace: impl FnMut(rusqlite::trace::TraceEvent<'_>) + Send + 'static,
+    ) -> rusqlite::Result<()> {
+        use rusqlite::trace::TraceEventCodes as Events;
+        self.lock().trace_v2(
+            Events::SQLITE_TRACE_STMT | Events::SQLITE_TRACE_PROFILE,
+            Some(trace),
+        )
+    }
+
     /// Run a person's command whose subject is not a session at most once per
     /// subject and request id. The store's write lock is taken before `act`
     /// runs and held until its answer is stored, so a repeat of the same

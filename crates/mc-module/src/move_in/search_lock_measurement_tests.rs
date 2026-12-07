@@ -81,6 +81,7 @@ pub(crate) mod replay_work {
 }
 
 pub(crate) fn transaction_sample(conn: &Connection, phase: &str, held: Duration, committed: bool) {
+    crate::harness_switch::rehearsal_tests::timing::mover_hold(conn, held);
     PROFILE.with_borrow_mut(|profile| {
         let Some(profile) = profile else { return };
         let work = std::mem::take(&mut profile.pending);

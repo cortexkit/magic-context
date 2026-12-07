@@ -470,16 +470,34 @@ fn seed_search_rows_with(
     oversized: bool,
     with_source: bool,
 ) -> Vec<usize> {
+    seed_search_rows_for(
+        tx,
+        "moving-chat",
+        "opencode2",
+        messages,
+        oversized,
+        with_source,
+    )
+}
+
+pub(crate) fn seed_search_rows_for(
+    tx: &Connection,
+    session: &str,
+    harness: &str,
+    messages: i64,
+    oversized: bool,
+    with_source: bool,
+) -> Vec<usize> {
     let mut source = tx.prepare("INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,source_version,normalized_content_hash,role,updated_at)
-        VALUES ('moving-chat','opencode2',?1,?2,'digest','hash','user',1)").unwrap();
+        VALUES (?3,?4,?1,?2,'digest','hash','user',1)").unwrap();
     let mut fts = tx
         .prepare(
             "INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content)
-        VALUES ('moving-chat',?1,?2,'user',?3)",
+         VALUES (?4,?1,?2,'user',?3)",
         )
         .unwrap();
     let mut map = tx.prepare("INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid,message_time_ms)
-        VALUES ('moving-chat',?1,?2,1)").unwrap();
+         VALUES (?3,?1,?2,1)").unwrap();
     let normal = "ordinary words in a realistic chat message about code and tests ".repeat(8);
     let large = "a large tool output line with paths and numbers 12345 ".repeat(900);
     let mut oversized_text = "a large tool output line with words and numbers ".repeat(5_000);
@@ -488,7 +506,7 @@ fn seed_search_rows_with(
     for n in 1..=messages {
         let mid = format!("s{n}");
         if with_source {
-            source.execute(params![mid, n]).unwrap();
+            source.execute(params![mid, n, session, harness]).unwrap();
         }
         let text = if oversized && n <= 32 {
             &oversized_text
@@ -497,8 +515,9 @@ fn seed_search_rows_with(
         } else {
             &normal
         };
-        fts.execute(params![mid, n, text]).unwrap();
-        map.execute(params![n, tx.last_insert_rowid()]).unwrap();
+        fts.execute(params![mid, n, text, session]).unwrap();
+        map.execute(params![n, tx.last_insert_rowid(), session])
+            .unwrap();
         bytes.push(text.len());
     }
     tx.execute_batch("INSERT OR REPLACE INTO message_fts_rowid_map_backfill_state(id,watermark_rowid,completed) VALUES (1,0,1)").unwrap();
@@ -516,7 +535,7 @@ fn seed_other_search_after(tx: &Connection, count: i64, after: i64) {
     seed_other_search_chunk(tx, count, after, 0);
 }
 
-pub(super) fn seed_other_search_chunk(tx: &Connection, count: i64, messages: i64, offset: i64) {
+pub(crate) fn seed_other_search_chunk(tx: &Connection, count: i64, messages: i64, offset: i64) {
     // Keep the text short and spread the map over thousands of unrelated
     // sessions, as opposed to a single anomalously large second chat.
     for sql in [

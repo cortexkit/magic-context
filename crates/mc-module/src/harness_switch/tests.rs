@@ -57,7 +57,7 @@ const REFUSE: &str = include_str!("../../testdata/harness-change-move/refuse.jso
 
 /// One test at a time: the store work's hook is process-wide, and a test
 /// that blocks the work must not catch another test's.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The runner both chats live on, as far as the list is concerned: it
 /// serves the lists it holds in one page each, and holds every page request

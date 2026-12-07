@@ -26,7 +26,7 @@ mod runner_only_index_tests;
 mod review_probe_tests;
 
 #[path = "memory_scan_measurement_tests.rs"]
-mod memory_scan_measurement;
+pub(crate) mod memory_scan_measurement;
 
 #[path = "search_lock_measurement_tests.rs"]
 mod search_lock_measurement;

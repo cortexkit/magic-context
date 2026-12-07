@@ -1,0 +1,287 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use super::{read_db, Pair, Result};
+use crate::rehearsal_test_support::guarded_copy;
+
+const DEFAULT_SEED: u64 = 1207;
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct Name {
+    pub harness: String,
+    pub session: String,
+}
+
+impl Name {
+    pub(super) fn new(harness: &str, session: &str) -> Self {
+        Self {
+            harness: harness.into(),
+            session: session.into(),
+        }
+    }
+
+    pub(super) fn short(&self) -> String {
+        format!("{:x}", Sha256::digest(self.session.as_bytes()))[..12].to_owned()
+    }
+}
+
+pub(super) enum Select {
+    Chats(Vec<Name>),
+    Pick(usize, u64),
+}
+
+impl Select {
+    pub(super) fn from_env() -> Result<Self> {
+        let env = |name| std::env::var(name).ok();
+        match (env("MC_SWITCH_CHATS"), env("MC_SWITCH_PICK")) {
+            (Some(chats), None) => {
+                let mut names = BTreeSet::new();
+                for chat in chats.split(',') {
+                    let (harness, id) = chat
+                        .split_once(':')
+                        .ok_or("expected <harness>:<session id>")?;
+                    if harness.trim().is_empty() || id.trim().is_empty() {
+                        return Err("expected <harness>:<session id>".into());
+                    }
+                    names.insert(Name::new(harness.trim(), id.trim()));
+                }
+                Ok(Self::Chats(names.into_iter().collect()))
+            }
+            (None, Some(pick)) => {
+                let n = pick
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("MC_SWITCH_PICK must be positive")?;
+                let seed = env("MC_SWITCH_SEED")
+                    .map(|raw| raw.parse())
+                    .transpose()
+                    .map_err(|_| "MC_SWITCH_SEED must be a u64")?
+                    .unwrap_or(DEFAULT_SEED);
+                Ok(Self::Pick(n, seed))
+            }
+            _ => Err("set exactly one of MC_SWITCH_CHATS or MC_SWITCH_PICK".into()),
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+pub(super) struct Census {
+    pub total: usize,
+    pub eligible: usize,
+    pub skips: BTreeMap<&'static str, usize>,
+}
+
+pub(super) struct Chat {
+    pub name: Name,
+    pub messages: u64,
+    pub runner: std::result::Result<String, &'static str>,
+}
+
+pub(super) fn census(pair: &Pair) -> Result<(BTreeMap<Name, Chat>, BTreeMap<String, Census>)> {
+    let c = read_db(&pair.context)?;
+    let s = read_db(&pair.sessions)?;
+    let mut names: BTreeSet<Name> = names(&s, "SELECT DISTINCT harness,session FROM sessions")?;
+    names.extend(self::names(
+        &c,
+        "SELECT harness,session_id FROM session_projects
+                                  UNION SELECT harness,session_id FROM session_meta
+                                  UNION SELECT harness,session_id FROM message_history_index
+                                  UNION SELECT harness,session FROM session_agent",
+    )?);
+    let mut counts = c.prepare(
+        "SELECT harness,session_id,COUNT(*),MIN(message_ordinal),MAX(message_ordinal),
+                COUNT(DISTINCT message_ordinal),COUNT(DISTINCT message_id),
+                COUNT(CASE WHEN message_id IS NOT NULL AND length(message_id)>0 THEN 1 END)
+           FROM message_history_source GROUP BY harness,session_id",
+    )?;
+    let summaries: BTreeMap<_, _> = counts
+        .query_map([], |r| {
+            Ok((
+                Name {
+                    harness: r.get(0)?,
+                    session: r.get(1)?,
+                },
+                [
+                    r.get::<_, i64>(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ],
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    names.extend(summaries.keys().cloned());
+    let mut holders = BTreeMap::<String, usize>::new();
+    for name in &names {
+        *holders.entry(name.session.clone()).or_default() += 1;
+    }
+    let mut groups = BTreeMap::<String, Census>::new();
+    let mut chats = BTreeMap::new();
+    for name in names {
+        let [count, first, last, ordinals, ids, nonempty] =
+            summaries.get(&name).copied().unwrap_or_default();
+        let runner = if count == 0 {
+            Err("no_rows")
+        } else if (first, last, ordinals, ids, nonempty) != (1, count, count, count, count) {
+            Err("gap")
+        } else if holders[&name.session] != 1 {
+            // Message full-text search is keyed by the session id alone.
+            // An id shared by two harnesses cannot identify one chat's rows.
+            Err("tip_disagrees")
+        } else if let Some(runner) = verified_tip(&c, &s, &name, last as u64)? {
+            Ok(runner)
+        } else {
+            Err("tip_disagrees")
+        };
+        let group = groups.entry(name.harness.clone()).or_default();
+        group.total += 1;
+        match runner {
+            Ok(_) => group.eligible += 1,
+            Err(reason) => *group.skips.entry(reason).or_default() += 1,
+        }
+        chats.insert(
+            name.clone(),
+            Chat {
+                name,
+                messages: count as u64,
+                runner,
+            },
+        );
+    }
+    Ok((chats, groups))
+}
+
+fn names(conn: &Connection, sql: &str) -> rusqlite::Result<BTreeSet<Name>> {
+    let mut query = conn.prepare(sql)?;
+    let rows = query.query_map([], |r| {
+        Ok(Name {
+            harness: r.get(0)?,
+            session: r.get(1)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// A durable runner key and an independently saved app-index tip must agree
+/// with the search coordinates. A newer app checkpoint makes a tip stale.
+fn verified_tip(c: &Connection, s: &Connection, name: &Name, last: u64) -> Result<Option<String>> {
+    let mut query = s.prepare_cached(
+        "SELECT runner FROM sessions WHERE harness=?1 AND session=?2 ORDER BY runner LIMIT 2",
+    )?;
+    let mut rows = query.query(params![name.harness, name.session])?;
+    let Some(first) = rows.next()? else {
+        return Ok(None);
+    };
+    let runner: String = first.get(0)?;
+    if runner.is_empty() || rows.next()?.is_some() {
+        return Ok(None);
+    }
+    let mut query = s.prepare_cached(
+        "SELECT ordinal,message_id FROM app_read_message_index WHERE runner=?1 AND harness=?2 AND session=?3 ORDER BY ordinal DESC LIMIT 2",
+    )?;
+    let mut rows = query.query(params![runner, name.harness, name.session])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let (ordinal, mid) = (
+        crate::store::read_unsigned::<u64>(row, 0)?,
+        row.get::<_, String>(1)?,
+    );
+    if ordinal != last
+        || rows
+            .next()?
+            .map(|row| crate::store::read_unsigned::<u64>(row, 0))
+            .transpose()?
+            == Some(last)
+    {
+        return Ok(None);
+    }
+    let tip: String = c.prepare_cached("SELECT message_id FROM message_history_source WHERE harness=?1 AND session_id=?2 AND message_ordinal=?3")?
+        .query_row(params![name.harness, name.session, last as i64], |row| row.get(0))?;
+    let checkpoint: Option<String> = s
+        .prepare_cached(
+            "SELECT header FROM app_read_headers WHERE runner=?1 AND harness=?2 AND session=?3",
+        )?
+        .query_row(params![runner, name.harness, name.session], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if let Some(raw) = checkpoint {
+        let header: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|_| "unreadable saved app header")?;
+        if header["newest"].as_u64() != Some(last) {
+            return Ok(None);
+        }
+    }
+    Ok((tip == mid).then_some(runner))
+}
+
+pub(super) fn coordinates(pair: &Pair, chat: &Chat) -> Result<Vec<(u64, String)>> {
+    let c = read_db(&pair.context)?;
+    let mut query = c.prepare("SELECT message_ordinal,message_id FROM message_history_source WHERE harness=?1 AND session_id=?2 ORDER BY message_ordinal")?;
+    let rows = query.query_map(params![chat.name.harness, chat.name.session], |r| {
+        Ok((crate::store::read_unsigned::<u64>(r, 0)?, r.get(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn picks(chats: &BTreeMap<Name, Chat>, select: Select) -> Vec<&Chat> {
+    match select {
+        Select::Chats(names) => names.iter().filter_map(|key| chats.get(key)).collect(),
+        Select::Pick(n, seed) => {
+            let mut groups = BTreeMap::<&str, Vec<&Chat>>::new();
+            for chat in chats.values().filter(|chat| chat.runner.is_ok()) {
+                groups.entry(&chat.name.harness).or_default().push(chat);
+            }
+            let mut selected = Vec::new();
+            for mut group in groups.into_values() {
+                group.sort_by_key(|chat| (std::cmp::Reverse(chat.messages), &chat.name));
+                selected.extend(group.drain(..n.min(group.len())));
+                // A fixed hash of each distinct name and the seed gives a
+                // repeatable shuffle independent of SQLite's scan order.
+                group.sort_by_cached_key(|chat| {
+                    let mut sha = Sha256::new();
+                    sha.update(seed.to_le_bytes());
+                    sha.update(chat.name.harness.as_bytes());
+                    sha.update([0]);
+                    sha.update(chat.name.session.as_bytes());
+                    sha.finalize()
+                });
+                selected.extend(group.into_iter().take(n));
+            }
+            selected
+        }
+    }
+}
+
+pub(super) fn inputs(
+    context: &str,
+    sessions: &str,
+    journal: Option<&str>,
+    scratch: &std::path::Path,
+    home: &std::path::Path,
+) -> Result<Pair> {
+    let context = guarded_copy(context, scratch, home)?;
+    let sessions = guarded_copy(sessions, scratch, home)?;
+    let journal = journal
+        .map(|given| guarded_copy(given, scratch, home))
+        .transpose()?;
+    if context == sessions
+        || journal
+            .as_ref()
+            .is_some_and(|p| *p == context || *p == sessions)
+    {
+        return Err("input copies must be different files".into());
+    }
+    Ok(Pair {
+        context,
+        sessions,
+        journal,
+    })
+}

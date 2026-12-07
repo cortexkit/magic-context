@@ -134,6 +134,8 @@ pub mod project_docs;
 pub mod prompt_notes;
 pub mod reads;
 pub mod reduce;
+#[cfg(test)]
+mod rehearsal_test_support;
 pub mod rekey;
 pub mod replica;
 /// Deleting a retired agent's chat data.
