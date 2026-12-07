@@ -146,6 +146,50 @@ test("a deadline falls back for one run without disabling the worker", async () 
     }
 });
 
+test("two deadlines skip two catch-ups for that session and then probe again", async () => {
+    const fixture = await oc2ContextFixture(1120, { temporal: false, instructions: false });
+    const reconciler = createMessageIndexReconciler(fixture.db, () => false);
+    const start = chunkWriter.createChunkEmbeddingWriter;
+    let requests = 0;
+    const starts = spyOn(chunkWriter, "createChunkEmbeddingWriter").mockImplementation((...args) => {
+        const writer = start(...args);
+        if (!writer) return writer;
+        const reconcile = writer.reconcile;
+        writer.reconcile = async (input) => {
+            if (++requests <= 2) throw new chunkWriter.ReconciliationDeadlineError();
+            return reconcile(input);
+        };
+        return writer;
+    });
+    const input = {
+        hostPath: getSqliteDatabasePath(fixture.raw)!,
+        sessionId: fixture.session,
+        cursor: 0,
+        watermark: 1,
+    };
+    const run = async (sessionId = input.sessionId) => {
+        reconciler.begin();
+        try {
+            return (await reconciler.page({ ...input, sessionId })).kind;
+        } finally {
+            await reconciler.retire();
+        }
+    };
+    try {
+        expect(await run()).toBe("deadline");
+        expect(await run()).toBe("deadline");
+        expect(await run("another-session")).toBe("gap");
+        expect([await run(), await run()]).toEqual(["cooldown", "cooldown"]);
+        expect(requests).toBe(3);
+        expect(await run()).toBe("committed");
+        expect(requests).toBe(4);
+    } finally {
+        starts.mockRestore();
+        await reconciler.stop();
+        await fixture.cleanup();
+    }
+});
+
 test("an undecodable session does not disable another session's worker or its own next run", async () => {
     const fixture = await oc2ContextFixture(1110, { temporal: false, instructions: false });
     const reconciler = createMessageIndexReconciler(fixture.db, () => false);
@@ -907,6 +951,87 @@ test("a host edit after projection invalidates the page before it writes", async
         __resetMessageIndexAsyncForTests();
     }
 });
+
+test.each(["message-with-step-event", "split-part-without-event"] as const)(
+    "OpenCode 2 indexes fresh text when a %s edit lands while admission is held",
+    async (mode) => {
+        __resetMessageIndexAsyncForTests();
+        const handled = Promise.withResolvers<void>();
+        const emit = Promise.withResolvers<string>();
+        const fixture = await oc2ContextFixture(1121, {
+            temporal: false,
+            instructions: false,
+            async *eventStream({ signal }) {
+                const id = await Promise.race([
+                    emit.promise,
+                    new Promise<null>((resolve) => {
+                        if (signal.aborted) resolve(null);
+                        else signal.addEventListener("abort", () => resolve(null), { once: true });
+                    }),
+                ]);
+                if (id === null) return;
+                yield { type: "session.step.ended", data: { sessionID: id } };
+                handled.resolve();
+            },
+        });
+        bootQuiet.setBootQuietPeriodForTests(null);
+        const gate = new Int32Array(new SharedArrayBuffer(16));
+        const workers = holdIndexWorker(gate);
+        const release = Promise.withResolvers<void>();
+        const reserved = Promise.withResolvers<void>();
+        let pass: Promise<void> | undefined;
+        try {
+            const part = mode === "split-part-without-event";
+            const id = part
+                ? (fixture.raw.prepare("SELECT id FROM session_message WHERE session_id=? AND type='assistant' LIMIT 1").get(fixture.session) as { id: string }).id
+                : fixture.rows[0]!.id;
+            if (part) {
+                fixture.raw.exec("CREATE TABLE session_part (message_id TEXT, ordinal INTEGER, data TEXT)");
+                fixture.raw.prepare("INSERT INTO session_part VALUES (?,1,?)").run(id, '{"type":"text","text":"priorprobe"}');
+            } else {
+                fixture.raw.prepare("UPDATE session_message SET data=? WHERE id=?").run('{"text":"priorprobe"}', id);
+            }
+            await fixture.pass();
+            await waitForIndexGate(gate, 2);
+            pass = withSqliteTransformPass(async () => {
+                reserved.resolve();
+                await release.promise;
+            });
+            await reserved.promise;
+            Atomics.store(gate, 1, 1);
+            Atomics.notify(gate, 1);
+            await waitForIndexGate(gate, 3);
+            expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
+            if (part) {
+                fixture.raw.prepare("UPDATE session_part SET data=? WHERE message_id=?").run('{"type":"text","text":"replacementprobe"}', id);
+            } else {
+                fixture.raw.prepare("UPDATE session_message SET data=? WHERE id=?").run('{"text":"replacementprobe"}', id);
+                emit.resolve(fixture.session);
+                await handled.promise;
+            }
+            release.resolve();
+            await pass;
+            await drainIndex();
+            await fixture.pass();
+            await drainIndex();
+            const hits = (text: string) => fixture.db.prepare(
+                "SELECT message_id FROM message_history_fts WHERE message_history_fts MATCH ? AND session_id=?",
+            ).all(text, fixture.session);
+            expect({ old: hits("priorprobe"), fresh: hits("replacementprobe") }).toEqual({
+                old: [],
+                fresh: [{ message_id: id }],
+            });
+        } finally {
+            release.resolve();
+            Atomics.store(gate, 1, 1);
+            Atomics.notify(gate, 1);
+            await pass;
+            workers.mockRestore();
+            await fixture.cleanup();
+            __resetMessageIndexAsyncForTests();
+        }
+    },
+);
 
 test("another session's write after projection does not invalidate a page", async () => {
     __resetMessageIndexAsyncForTests();
