@@ -212,7 +212,7 @@ function request(
     snapshot: HistorianRead["snapshot"],
     args: HistorianRead["args"] = [100, 1, 5],
 ): HistorianRead {
-    return { kind: "validated-chunk", snapshot, offset: 1, args };
+    return { kind: "validated-chunk", snapshot, offset: snapshot.offset, args };
 }
 
 it("validates a V2 historian boundary without reading host pages on the serving thread", async () => {
@@ -447,7 +447,6 @@ it("matches synchronous chunk text, ordinals and digests across generated V2 sto
     for (const seed of Array.from({ length: 20 }, (_, i) => 17 + i * 53)) {
         await withLargeV2History(async ({ db, snapshot, path, historian, rowsRead, clearRows }) => {
             for (const changed of [
-                { ...snapshot, offset: 2, offsetMessageId: "instruction" },
                 { ...snapshot, rawLastMessageIdAtTrigger: "previous-tail" },
                 { ...snapshot, rawRangeFingerprint: `${snapshot.rawRangeFingerprint}!` },
             ]) {
@@ -490,6 +489,38 @@ it("matches synchronous chunk text, ordinals and digests across generated V2 sto
                     expected.lines.filter((line) => line.messageId === "instruction").length,
                 );
             }
+            appendCompartments(db, SESSION, [
+                {
+                    sequence: 1,
+                    startMessage: 1,
+                    endMessage: 1,
+                    startMessageId: messageId(1),
+                    endMessageId: messageId(1),
+                    title: "Prior history",
+                    content: "An earlier summary.",
+                },
+            ]);
+            const resumed = {
+                ...snapshot,
+                offset: 2,
+                offsetMessageId: "instruction",
+                rawRangeFingerprint: computeRawRangeFingerprint(
+                    readRawSessionMessageRange(SESSION, 2, snapshot.eligibleEndOrdinal - 1),
+                    2,
+                    snapshot.eligibleEndOrdinal,
+                ),
+            };
+            expect(validateBoundarySnapshot({ db, snapshot: resumed })).toEqual({ ok: true });
+            const expected = readSessionChunk(SESSION, 200, 2, 39);
+            clearRows();
+            const reply = await historian.read(
+                path,
+                SESSION,
+                request(resumed, [200, 2, 39]),
+                () => true,
+            );
+            expect("chunk" in reply ? decodeHistorianChunk(reply.chunk) : reply).toEqual(expected);
+            expect(rowsRead()).toBe(0);
         }, seed);
     }
 }, 30_000);
