@@ -748,7 +748,9 @@ impl Cause {
                 %module,
                 "ck-mc: the Synapse module lists no default embedding model, so search uses words only"
             ),
-            Self::Unmarked => {} // Logged once per module across both tasks.
+            // Logged once per module, whichever of embedding and reranking
+            // meets it first.
+            Self::Unmarked => {}
             Self::NoLane(model, state) => tracing::info!(
                 %module,
                 %model,
