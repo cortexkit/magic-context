@@ -153,6 +153,7 @@ import {
 import {
 	getRawSessionTagKeysThrough,
 	type RawMessageProvider,
+	type ReadHistorianInputRange,
 	readRawSessionMessageRangeFromSource,
 	readSessionChunk,
 	withRawMessageProvider,
@@ -190,6 +191,7 @@ import {
 } from "./pi-ordinal-alignment";
 import { ZEN_FREE_TIER_FAILURE } from "./pi-zen-free-tier";
 import {
+	convertEntriesToRawMessagePage,
 	iterateEntriesToRawMessageRange,
 	SYNTH_USER_ID_PREFIX,
 } from "./read-session-pi";
@@ -515,6 +517,14 @@ export interface PiHistorianDeps {
 	) => string | undefined;
 	/** Optional raw Pi branch entries used to map raw ordinals back to entry ids. */
 	readBranchEntries?: () => unknown[];
+	/**
+	 * Reads the session's branch as it is at the moment a summary is about to
+	 * be saved. Automatic runs give the model a copy of the branch taken when
+	 * the run started; the changed-input check before saving must not use that
+	 * copy, or a change made during the run is not seen. `null` means the
+	 * branch cannot be read now, and the run then saves nothing.
+	 */
+	readPublicationBranch?: () => readonly unknown[] | null;
 	/** Optional callback for surfacing failure notices (Pi UI / logs). */
 	notifyIssue?: (message: string) => void | Promise<void>;
 	/**
@@ -534,6 +544,23 @@ export interface PiHistorianDeps {
 	reportDrainSkip?: import("@magic-context/core/hooks/magic-context/historian-drain-gate").HistorianDrainSkipReporter;
 	/** Persist the final weak-lookahead compartment for coverage while skipping promotion. */
 	forceKeepLastCompartment?: boolean;
+}
+
+export function createPiHistorianPublicationInput(
+	db: Database,
+	sessionId: string,
+	entries: readonly unknown[],
+): ReadHistorianInputRange | null {
+	const alignment = resolvePiOrdinalAlignment(db, sessionId, entries);
+	if (isPiOrdinalAlignmentUnanchored(alignment)) return null;
+	return (from, to) =>
+		convertEntriesToRawMessagePage(
+			entries,
+			from - 1,
+			to - from + 1,
+			to,
+			alignment.offset,
+		);
 }
 
 export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
@@ -566,6 +593,7 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 		onPublished,
 		compartmentLeaseHolderId,
 		readBranchEntries,
+		readPublicationBranch,
 		notifyIssue,
 		ensureProjectRegistered = ensureProjectRegisteredFromPiDirectory,
 		forceDrainQuota,
@@ -728,6 +756,15 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 		if (!drainReservation) return;
 		rollbackProtectedTailDrainReservation(db, drainReservation);
 		drainReservation = null;
+	};
+	const skipForUnavailableSource = (): void => {
+		telemetry.status = "noop";
+		telemetry.failureReason = "live publication branch unavailable";
+		retainDrainReservationForRetryThrottle = false;
+		sessionLog(
+			sessionId,
+			"historian no-op: live publication branch unavailable",
+		);
 	};
 
 	try {
@@ -1424,6 +1461,10 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				}
 			}
 
+			if (signal?.aborted && readPublicationBranch) {
+				skipForUnavailableSource();
+				return;
+			}
 			if (validatedPass.kind !== "ok") {
 				const errorMsg =
 					validatedPass.kind === "validation-failed"
@@ -1580,13 +1621,13 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 			const lastNewEndMessageId =
 				newCompartments[newCompartments.length - 1]?.endMessageId;
 			let firstKeptEntryId: string | null = null;
-			if (readBranchEntries) {
+			const placeMarkerFromBranch = (readEntries: () => readonly unknown[]) => {
 				try {
 					firstKeptEntryId = lastNewEndMessageId
 						? placePiMarkerKeptEntry(
 								db,
 								sessionId,
-								readBranchEntries(),
+								readEntries(),
 								lastNewEndMessageId,
 								lastNewEnd,
 							)
@@ -1603,7 +1644,9 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 						`historian: native compaction queue lookup failed: ${error instanceof Error ? error.message : String(error)}`,
 					);
 				}
-			}
+			};
+			if (!readPublicationBranch && readBranchEntries)
+				placeMarkerFromBranch(readBranchEntries);
 
 			// A wrapup caller may request final weak-lookahead preservation, but the
 			// runner is authoritative: a token-capped chunk (`chunk.hasMore`) still has
@@ -1680,10 +1723,32 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				lastNewEnd,
 				compartmentTagKeys,
 			);
+			let readPublicationInput: ReadHistorianInputRange = (from, to) =>
+				readRawSessionMessageRangeFromSource(sessionId, from, to);
+			let publicationEntries: readonly unknown[] | null = null;
+			if (readPublicationBranch) {
+				try {
+					if (!signal?.aborted) publicationEntries = readPublicationBranch();
+				} catch {
+					// A replaced Pi runtime can reject reads on the outgoing context.
+				}
+				const liveReader =
+					publicationEntries &&
+					createPiHistorianPublicationInput(db, sessionId, publicationEntries);
+				if (!liveReader) {
+					skipForUnavailableSource();
+					return;
+				}
+				readPublicationInput = liveReader;
+			}
 			const inputMatches = matchesHistorianInputWindow(
-				(from, to) => readRawSessionMessageRangeFromSource(sessionId, from, to),
+				readPublicationInput,
 				retainHistorianInputWindow(chunk, newCompartments, deps.expandTools),
 			);
+			if (inputMatches && publicationEntries) {
+				const entries = publicationEntries;
+				placeMarkerFromBranch(() => entries);
+			}
 			let committed = false;
 			db.exec("BEGIN IMMEDIATE");
 			const transactionStartedAt = performance.now();

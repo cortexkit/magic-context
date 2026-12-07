@@ -9312,13 +9312,18 @@ function spawnPiHistorianRun(args: {
 						? boundarySnapshot()
 						: boundarySnapshot;
 				if (!runBoundary) return;
+				const readBranchEntries = resolvePiReadBranchEntries(ctx);
 				await runPiHistorian({
 					db,
 					sessionId,
 					directory: ctx.cwd,
 					provider,
 					appendCompaction: resolvePiAppendCompaction(ctx),
-					readBranchEntries: resolvePiReadBranchEntries(ctx),
+					readBranchEntries,
+					readPublicationBranch: () =>
+						resolveSessionId(ctx) === sessionId
+							? (resolvePiReadBranchEntries(ctx)?.() ?? null)
+							: null,
 					runner: historian.runner,
 					signal: controller.signal,
 					historianModel: historian.model,
