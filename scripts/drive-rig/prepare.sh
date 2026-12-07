@@ -53,7 +53,8 @@ vacuum_into() {
     local destination=$2
     local escaped_destination=${destination//\'/\'\'}
     printf 'snapshotting %s\n' "$source"
-    sqlite3 "$source" "PRAGMA busy_timeout=30000; VACUUM INTO '$escaped_destination';" >/dev/null
+    # A writable source connection could checkpoint its write-ahead log on close.
+    sqlite3 -readonly "$source" "PRAGMA busy_timeout=30000; VACUUM INTO '$escaped_destination';" >/dev/null
 }
 
 vacuum_into \

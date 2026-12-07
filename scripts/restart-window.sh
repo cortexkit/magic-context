@@ -173,6 +173,7 @@ for _ in $(seq 1 60); do [ -z "$(holders)" ] && break; sleep 1; done
 [ -z "$(holders)" ] || restore_and_fail "a store is still held after stopping ck-mc: $(holders | tr '\n' ' ')"
 
 say "schema before: context=$(context_version) sessions=$(sessions_version) store=$(store_versions)"
+# Intentionally checkpoint before cloning, after the hosts and the Magic Context module have released the stores.
 sqlite3 "$DATA/context.db" 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null || restore_and_fail "context.db checkpoint"
 for db in store.db sessions.db "$PREVIOUS_SESSION_STORE"; do
     [ -f "$DATA/$db" ] || continue
