@@ -1722,6 +1722,8 @@ function casUpdateJsonArrayColumn<T>(
         if (encoded === currentBlob) return true;
         // Keep updates within one size step so SQLite need not rewrite the
         // adjacent wide columns. JSON readers ignore the trailing spaces.
+        // A callback that returns an equivalent array can repad a value from
+        // another step, but public callers return null for a no-op.
         let nextBlob = encoded;
         if (column === "auto_search_hint_decisions") {
             const remainder = Buffer.byteLength(encoded) % AUTO_SEARCH_HINT_PAD_BYTES;
