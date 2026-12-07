@@ -389,6 +389,7 @@ impl MaintainDocs {
         let text = input(tokens, BUDGET, &changes, &documents);
         let (system, message) = task_prompts(
             context.profile,
+            KIND,
             context.task_id(),
             "user",
             &[(INPUT_FRAME, text.as_str())],

@@ -753,6 +753,7 @@ fn the_message_bytes_are_pinned() {
     let text = input(&[first, second.clone()], &[second]);
     let (_, message) = task_prompts(
         &profile,
+        KIND,
         "swe:classify-memories",
         "user",
         &[(INPUT_FRAME, text.as_str())],

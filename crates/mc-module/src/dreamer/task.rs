@@ -314,12 +314,15 @@ impl Applied {
 /// `dreamer/<task id>/system` and `dreamer/<task id>/<user>`. `inputs` fills
 /// Magic Context's frames by name (`dreamer/classify-memories.input`) in
 /// place of their sample shape, and `values` fills the documents' runtime
-/// markers (`projectIdentity`). Text that still holds a marker afterwards is
+/// markers (`projectIdentity`): exactly the names task kind `kind` lists
+/// ([`crate::memory_profile::task_fills`]), the same names a pack's check
+/// renders its documents with. Text that still holds a marker afterwards is
 /// refused: a model is never sent an unfilled slot. The check runs before
 /// the inputs go in, so a memory whose own text contains `⟦` is sent as
 /// written.
 pub(crate) fn task_prompts(
     profile: &Profile,
+    kind: &str,
     task_id: &str,
     user: &str,
     inputs: &[(&str, &str)],
@@ -327,6 +330,7 @@ pub(crate) fn task_prompts(
 ) -> Result<(String, String), String> {
     document_prompts(
         profile,
+        kind,
         &format!("dreamer/{task_id}/system"),
         &format!("dreamer/{task_id}/{user}"),
         inputs,
@@ -339,11 +343,25 @@ pub(crate) fn task_prompts(
 /// runs under `dreamer/swe:verify/system`).
 pub(crate) fn document_prompts(
     profile: &Profile,
+    kind: &str,
     system: &str,
     user: &str,
     inputs: &[(&str, &str)],
     values: &[(&str, &str)],
 ) -> Result<(String, String), String> {
+    // A run fills exactly the names its kind lists, so a document that
+    // renders when a pack is checked renders when the task runs.
+    let listed = crate::memory_profile::task_fills(kind)
+        .ok_or_else(|| format!("{kind} is not a task kind a memory pack may declare"))?;
+    let mut filled: Vec<&str> = values.iter().map(|(name, _)| *name).collect();
+    filled.sort_unstable();
+    let mut expected = listed.to_vec();
+    expected.sort_unstable();
+    if filled != expected {
+        return Err(format!(
+            "a {kind} run fills the markers {filled:?}, but its kind lists {expected:?}"
+        ));
+    }
     // Each frame first holds a placeholder no profile text or frame can
     // contain (a private-use character), replaced by the real input once
     // the markers are checked. A frame's text ends with one newline that is

@@ -817,6 +817,7 @@ impl ReflectEvents {
                 let text = input(&prepared.kinds, &groups, &existing);
                 let (system, message) = task_prompts(
                     context.profile,
+                    KIND,
                     &prepared.task,
                     "user",
                     &[(INPUT_FRAME, text.as_str())],

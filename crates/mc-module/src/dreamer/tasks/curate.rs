@@ -933,10 +933,11 @@ struct Planned {
 /// keeps one category, by id or tag. Each part's message shows `docs`, the
 /// workspace guidance `guidance` (empty for none) and the memories every
 /// session sees (`shown`, read at `now`), and fills the profile's markers
-/// with `values`, then the category's tag.
+/// with `values`, then the category's tag, as task kind `kind` lists them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan(
     context: &TaskContext<'_>,
+    kind: &str,
     scope: &Scope,
     docs: &str,
     guidance: &str,
@@ -1037,6 +1038,7 @@ pub(crate) fn plan(
             filled.push(("curate.category", category.tag.as_str()));
             let (system, message) = task_prompts(
                 context.profile,
+                kind,
                 context.task_id(),
                 "user",
                 &[(frame, text.as_str())],
@@ -1114,6 +1116,7 @@ impl Curate {
             .map_err(|error| format!("reading the memories of {project}: {error}"))?;
         plan(
             context,
+            KIND,
             &Scope::project(project),
             &project_documents(root),
             context.guidance.unwrap_or_default(),

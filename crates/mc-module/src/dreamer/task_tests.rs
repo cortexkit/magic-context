@@ -8,6 +8,7 @@ fn a_task_fills_its_input_frame_and_the_profiles_markers() {
     let profile = prompt_profile(None).unwrap();
     let (system, user) = task_prompts(
         &profile,
+        "classify-memories",
         "swe:classify-memories",
         "user",
         &[(INPUT, "### Memory pool to classify\n[7] PROJECT_RULES (current: importance=50 scope=project shareable=false)\nRun the gate before pushing.")],
@@ -36,6 +37,7 @@ fn an_unfilled_marker_or_an_unknown_frame_is_refused() {
     let profile = prompt_profile(None).unwrap();
     let error = task_prompts(
         &profile,
+        "review-user-memories",
         "swe:classify-memories",
         "user",
         &[(INPUT, "pool")],
@@ -47,6 +49,7 @@ fn an_unfilled_marker_or_an_unknown_frame_is_refused() {
     // refused too.
     let error = task_prompts(
         &profile,
+        "classify-memories",
         "swe:classify-memories",
         "user",
         &[],
@@ -56,6 +59,7 @@ fn an_unfilled_marker_or_an_unknown_frame_is_refused() {
     assert!(error.contains("is not filled"), "{error}");
     let error = task_prompts(
         &profile,
+        "review-user-memories",
         "swe:classify-memories",
         "user",
         &[("dreamer/nope", "x")],
@@ -63,6 +67,55 @@ fn an_unfilled_marker_or_an_unknown_frame_is_refused() {
     )
     .unwrap_err();
     assert_eq!(error, "no frame dreamer/nope");
+}
+
+/// A run fills exactly the runtime markers its task kind lists, the same
+/// names a memory pack's check renders the kind's documents with: a run
+/// that fills another name, or leaves a listed one out, is refused before
+/// anything is rendered, so a document the check passed can't fail at run
+/// time over a marker the check did not fill.
+#[test]
+fn a_run_fills_exactly_the_markers_its_task_kind_lists() {
+    let profile = prompt_profile(None).unwrap();
+    let render = |kind: &str, values: &[(&str, &str)]| {
+        task_prompts(
+            &profile,
+            kind,
+            "swe:classify-memories",
+            "user",
+            &[(INPUT, "pool")],
+            values,
+        )
+    };
+    assert!(render("classify-memories", &[("projectIdentity", "p")]).is_ok());
+    let error = render(
+        "classify-memories",
+        &[("projectIdentity", "p"), ("reviewer-note", "x")],
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        r#"a classify-memories run fills the markers ["projectIdentity", "reviewer-note"], but its kind lists ["projectIdentity"]"#
+    );
+    let error = render("lift-workspace", &[("projectIdentity", "p")]).unwrap_err();
+    assert!(error.starts_with("a lift-workspace run fills"), "{error}");
+    let error = render("no-such-kind", &[]).unwrap_err();
+    assert_eq!(
+        error,
+        "no-such-kind is not a task kind a memory pack may declare"
+    );
+}
+
+/// Every task kind the module runs lists the markers its run fills.
+#[test]
+fn every_task_kind_the_module_runs_lists_its_markers() {
+    for task in crate::dreamer::tasks() {
+        assert!(
+            crate::memory_profile::task_fills(task.kind()).is_some(),
+            "{}",
+            task.kind()
+        );
+    }
 }
 
 /// A memory's own text may contain the marker brackets; it is input, not a
@@ -73,6 +126,7 @@ fn input_text_with_marker_brackets_is_sent_as_written() {
     let memory = "[9] NAMING (current: importance=50 scope=project shareable=false)\nFrames use ⟦mc:…⟧ markers; ⟦projectIdentity⟧ is filled at render.";
     let (_, user) = task_prompts(
         &profile,
+        "classify-memories",
         "swe:classify-memories",
         "user",
         &[(INPUT, memory)],

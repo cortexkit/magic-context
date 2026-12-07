@@ -1071,6 +1071,15 @@ fn is_abstract_refusal(refusal: &super::Refusal) -> bool {
 /// category's decay class.
 fn consumers(id: &PackId, profile: &Profile) -> Result<(), Failure> {
     render_all(profile).map_err(|refusal| Failure::refused_by(id, &refusal))?;
+    render_tasks(profile).map_err(|_| {
+        Failure::check(
+            "prompt_invalid",
+            format!(
+                "{} {}: the prompt documents of one of its nightly tasks do not render",
+                id.name, id.version
+            ),
+        )
+    })?;
     crate::summary::prompts::SummaryPrompts::from_profile(profile).map_err(|_| {
         Failure::check(
             "prompt_invalid",
@@ -1347,6 +1356,47 @@ fn render_all(profile: &Profile) -> super::Result<()> {
     Ok(())
 }
 
+/// Render every prompt document of every nightly task `profile` would run
+/// as the task's run renders it, through the same function: each of
+/// Magic Context's frames holds an input, and each runtime marker the
+/// task's kind fills holds a value. A marker no run fills, or a stray
+/// opening bracket, refuses the pack here instead of failing every run
+/// after the pack was approved. The documents are the ones the task's
+/// declaration names and the ones its id names
+/// (`dreamer/<task id>/system` and `/user`), which some kinds read instead.
+fn render_tasks(profile: &Profile) -> Result<(), String> {
+    let inputs: Vec<(&str, &str)> = FRAMES.iter().map(|(name, _)| (*name, "input")).collect();
+    for task in super::list(&profile.body, "tasks") {
+        if !task["enabled"].as_bool().unwrap_or(true) {
+            continue;
+        }
+        let kind = text(task, "kind");
+        let values: Vec<(&str, &str)> = super::task_fills(kind)
+            .unwrap_or_default()
+            .iter()
+            .map(|name| (*name, "value"))
+            .collect();
+        let id = text(task, "id");
+        let declared = task["prompts"]
+            .as_object()
+            .into_iter()
+            .flat_map(|prompts| prompts.values())
+            .filter_map(Value::as_str)
+            .map(str::to_owned);
+        let named = ["system", "user"]
+            .map(|role| format!("dreamer/{id}/{role}"))
+            .into_iter()
+            .filter(|document| profile.body["prompts"].get(document).is_some());
+        let documents: BTreeSet<String> = declared.chain(named).collect();
+        for document in &documents {
+            crate::dreamer::task::document_prompts(
+                profile, kind, document, document, &inputs, &values,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "fetch_tests.rs"]
 mod tests;
@@ -1358,3 +1408,7 @@ mod bounds_tests;
 #[cfg(test)]
 #[path = "fetch_loop_tests.rs"]
 mod loop_tests;
+
+#[cfg(test)]
+#[path = "fetch_render_tests.rs"]
+mod render_tests;

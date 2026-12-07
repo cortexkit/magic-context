@@ -74,6 +74,7 @@ impl CurateWorkspace {
         let projects = super::lift_workspace::project_names(workspace);
         plan(
             context,
+            KIND,
             &Scope::workspace(id),
             "",
             context.guidance.unwrap_or_default(),

@@ -683,6 +683,7 @@ impl ReviewUserMemories {
         let text = input(&shown, &candidates);
         let (system, message) = task_prompts(
             profile,
+            KIND,
             context.task_id(),
             "user",
             &[(INPUT_FRAME, text.as_str())],

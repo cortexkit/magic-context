@@ -875,6 +875,7 @@ impl Verify {
                 })?;
                 let (system, message) = document_prompts(
                     context.profile,
+                    self.kind(),
                     system,
                     user,
                     &[(frame, text.as_str())],

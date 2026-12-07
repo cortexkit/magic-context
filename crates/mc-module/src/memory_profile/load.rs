@@ -776,10 +776,23 @@ struct Interface {
     optional: &'static [&'static str],
     settings: &'static [&'static str],
     frames: &'static [&'static str],
+    /// The runtime markers (`⟦projectIdentity⟧`) a run of the kind fills in
+    /// its prompt documents. The run refuses to fill any other name, and a
+    /// pack's check renders every task's documents with exactly these
+    /// filled, so a document that passes the check renders at run time.
+    fills: &'static [&'static str],
 }
 
 fn interface(kind: &str) -> Option<Interface> {
-    let (reads, actions, roles, optional, settings, frames): (_, _, _, _, _, &[&str]) = match kind {
+    let (reads, actions, roles, optional, settings, frames, fills): (
+        _,
+        _,
+        _,
+        _,
+        _,
+        &[&str],
+        &[&str],
+    ) = match kind {
         "map-memories" => (
             &["memory-pool", "repo-files"][..],
             &["record-mapping"][..],
@@ -787,6 +800,7 @@ fn interface(kind: &str) -> Option<Interface> {
             &[][..],
             &["map_extensions", "seed_paths_per_memory"][..],
             &["map-memories.input", "map-memories.output-contract"],
+            &["projectIdentity"],
         ),
         "verify" => (
             &["memory-pool", "repo-files", "git"][..],
@@ -795,6 +809,7 @@ fn interface(kind: &str) -> Option<Interface> {
             &["user_without_diff"][..],
             &[][..],
             &["verify.input.with-diff", "verify.output-contract"],
+            &["projectIdentity"],
         ),
         "verify-broad" => (
             &["memory-pool", "repo-files"][..],
@@ -803,6 +818,7 @@ fn interface(kind: &str) -> Option<Interface> {
             &[][..],
             &[][..],
             &["verify.input", "verify.output-contract"],
+            &["projectIdentity"],
         ),
         "curate" => (
             &["memory-pool"][..],
@@ -811,6 +827,7 @@ fn interface(kind: &str) -> Option<Interface> {
             &[][..],
             &[][..],
             &["curate.input", "curate.output-contract"],
+            &["projectIdentity", "curate.category"],
         ),
         "curate-workspace" => (
             &["memory-pool"][..],
@@ -819,6 +836,12 @@ fn interface(kind: &str) -> Option<Interface> {
             &[][..],
             &[][..],
             &["curate-workspace.input", "curate-workspace.output-contract"],
+            &[
+                "workspace.name",
+                "workspace.count",
+                "workspace.projects",
+                "curate.category",
+            ],
         ),
         "compress-cues" => (
             &["memory-pool"][..],
@@ -827,6 +850,7 @@ fn interface(kind: &str) -> Option<Interface> {
             &[][..],
             &["cue_chars_high", "cue_chars_low", "cue_high_from"][..],
             &["compress-cues.input", "compress-cues.output-contract"],
+            &["projectIdentity"],
         ),
         "classify-memories" => (
             &["memory-pool"][..],
@@ -843,6 +867,7 @@ fn interface(kind: &str) -> Option<Interface> {
                 "classify-memories.input",
                 "classify-memories.output-contract",
             ],
+            &["projectIdentity"],
         ),
         "lift-workspace" => (
             &["memory-pool"][..],
@@ -851,6 +876,12 @@ fn interface(kind: &str) -> Option<Interface> {
             &[][..],
             &[][..],
             &["lift-workspace.input", "lift-workspace.output-contract"],
+            &[
+                "project.name",
+                "workspace.name",
+                "workspace.count",
+                "workspace.projects",
+            ],
         ),
         "reflect-events" => (
             &["historian-events", "session-transcripts", "memory-pool"][..],
@@ -859,6 +890,7 @@ fn interface(kind: &str) -> Option<Interface> {
             &[][..],
             &["min_proof_count", "group_events_by"][..],
             &["reflect-events.input", "reflect-events.output-contract"],
+            &["projectIdentity"],
         ),
         "maintain-docs" => (
             &["repo-files", "git"][..],
@@ -867,6 +899,7 @@ fn interface(kind: &str) -> Option<Interface> {
             &[][..],
             &[][..],
             &["maintain-docs.input", "maintain-docs.output-contract"],
+            &["projectIdentity"],
         ),
         "refresh-primers" => (
             &["primers", "repo-files", "session-transcripts"][..],
@@ -875,6 +908,7 @@ fn interface(kind: &str) -> Option<Interface> {
             &[][..],
             &[][..],
             &["refresh-primers.input", "refresh-primers.output-contract"],
+            &["projectIdentity"],
         ),
         "review-user-memories" => (
             &["historian-user-observations", "user-profile"][..],
@@ -887,6 +921,7 @@ fn interface(kind: &str) -> Option<Interface> {
                 "review-user-memories.safety-rules",
                 "review-user-memories.output-contract",
             ],
+            &[],
         ),
         _ => return None,
     };
@@ -897,7 +932,14 @@ fn interface(kind: &str) -> Option<Interface> {
         optional,
         settings,
         frames,
+        fills,
     })
+}
+
+/// The runtime markers a run of task kind `kind` fills in its prompt
+/// documents, or `None` for a kind no profile may declare.
+pub(crate) fn task_fills(kind: &str) -> Option<&'static [&'static str]> {
+    interface(kind).map(|interface| interface.fills)
 }
 
 fn frames(body: &Value, profile: Option<&Profile>, doc: &str) -> Result<Option<BTreeSet<String>>> {

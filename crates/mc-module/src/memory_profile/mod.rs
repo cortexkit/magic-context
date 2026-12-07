@@ -36,7 +36,7 @@ pub(crate) use entorhinal_packs::{EntorhinalPacks, READ_DEADLINE};
 pub(crate) use fetch::Loader;
 pub(crate) use frames::FRAMES;
 pub(crate) use history::history_settings;
-pub(crate) use load::{load_chain, Package, Profile};
+pub(crate) use load::{load_chain, task_fills, Package, Profile};
 pub use preview::pack_change_preview;
 pub(crate) use preview::PACK_CHANGE_PREVIEW;
 pub(crate) use render::render;

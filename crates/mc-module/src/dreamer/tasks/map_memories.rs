@@ -880,6 +880,7 @@ impl Run {
         let text = input(inputs);
         task_prompts(
             &self.profile,
+            KIND,
             &self.task_id,
             "user",
             &[(INPUT_FRAME, text.as_str())],
