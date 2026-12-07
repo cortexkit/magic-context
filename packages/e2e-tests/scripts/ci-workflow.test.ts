@@ -320,7 +320,6 @@ test("Windows uses an independent archive per native target and feature set", as
     expect(partCount).toBeGreaterThan(1);
     expect(partition.strategy.matrix.part).toEqual(Array.from({ length: partCount }, (_, index) => index + 1));
     expect(partCount).toBe(10);
-    expect(JSON.parse(windows.env.MC_WINDOWS_LIB_STEP_CAPS!)).toEqual([0, 33, 34, 18, 18, 21, 18, 18, 18, 32, 33]);
     for (const [job, run] of [[partition, "Run lib partition"], [probe, "Run existing lib probes from the default archive"]] as const) {
         expect(job.needs).toBe(archiveId);
         expect(job.if).toBe("${{ !cancelled() }}");
@@ -338,6 +337,25 @@ test("Windows uses an independent archive per native target and feature set", as
     ]);
     expect(windows.jobs["rust-windows-lib-summary"]?.steps.find((step) => step.env?.GH_TOKEN)?.env?.MC_WINDOWS_CARGO_TEST_OUTCOMES)
         .toBe("${{ toJSON(needs.rust-windows-lib-archive.outputs) }}");
+});
+
+test("Windows library hang guards leave 1.6x the observed partition runtime", () => {
+    const windows = allWorkflowDocuments.find(({ file }) => file === "ci-rust-windows.yml")!.workflow as typeof workflow & { env: Record<string, string> };
+    const stepCaps = JSON.parse(windows.env.MC_WINDOWS_LIB_STEP_CAPS!) as number[];
+    // Per-part maximum lib-run seconds from eight December 7, 2026 runs across
+    // both targets and features. Part 6 records the cutoff, not a completion.
+    const maxObservedSeconds = [702, 1137, 663, 679, 631, 1021, 696, 688, 1017, 1001];
+    expect(stepCaps).toHaveLength(maxObservedSeconds.length + 1);
+    expect(stepCaps[0]).toBe(0);
+    const belowMargin = maxObservedSeconds.flatMap((observed, index) => {
+        const part = index + 1;
+        const stepMinutes = stepCaps[part]!;
+        // The script's inner guard expires one minute before the Actions step.
+        return Number.isInteger(stepMinutes) && (stepMinutes - 1) * 60 >= 1.6 * observed
+            ? []
+            : [{ part, stepMinutes, observedSeconds: observed }];
+    });
+    expect(belowMargin).toEqual([]);
 });
 
 test("Windows archive-only consumers have no network tool install steps", () => {

@@ -358,7 +358,7 @@ def windows_fixture(root, scratch):
     stub("rustup", 'test "$*" = "run $RUSTUP_TOOLCHAIN rustc -vV"\nexec rustc -vV\n', compiler_dir)
     env = {**os.environ, "GITHUB_WORKSPACE": str(checkout), "GITHUB_SHA": "commit",
            "RUNNER_TEMP": str(scratch), "HOME": str(scratch), "USERPROFILE": str(scratch), "MC_WINDOWS_TARGET": target,
-           "MC_WINDOWS_LIB_PARTS": "10", "MC_WINDOWS_LIB_STEP_CAPS": "[0,33,34,18,18,21,18,18,18,32,33]",
+           "MC_WINDOWS_LIB_PARTS": "10", "MC_WINDOWS_LIB_STEP_CAPS": "[0,31,30,30,30,30,30,30,30,30,30]",
            "RUNNER_ARCH": "X64", "RUSTUP_TOOLCHAIN": f"stable-{target}",
            "CARGO": str(compiler_dir / "cargo"), "RUSTC": str(compiler_dir / "rustc"),
            "PATH": os.pathsep.join((str(bin_dir), str(compiler_dir), os.environ["PATH"]))}
@@ -429,7 +429,10 @@ class FreshCheckoutTests(unittest.TestCase):
                 log = logs / ("lib-run.log" if lane == "part" else "extract-archive.log")
                 self.assertTrue(log.is_file(), f"{lane} never ran from the fresh extraction directory")
                 if lane == "part":
-                    self.assertIn("running 1 test", log.read_text())
+                    run_log = log.read_text()
+                    # The 31-minute fixture cap for part 1 leaves one minute to report and clean up.
+                    self.assertTrue(run_log.startswith("+ with_windows_test_home bounded 30m "), run_log)
+                    self.assertIn("running 1 test", run_log)
                     self.assertGreaterEqual(int((logs / "lib-step-seconds.txt").read_text()), 0)
                     self.assertIn("cleanup_exit\n0\t0\tnot-needed\t0", (logs / "cleanup-result.tsv").read_text())
                 verification = (logs / "verify-archive.log").read_text()

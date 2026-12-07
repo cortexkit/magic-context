@@ -27,9 +27,12 @@ env:
   RUSTUP_AUTO_INSTALL: "0"
   PYTHONUTF8: "1"
   MC_WINDOWS_LIB_PARTS: "10"
-  # Indexed by part, with index zero unused. Allow eight minutes above each
-  # part's longest individual cap for the remainder and timeout reporting.
-  MC_WINDOWS_LIB_STEP_CAPS: '[0, 33, 34, 18, 18, 21, 18, 18, 18, 32, 33]'
+  # Indexed by part, with zero unused. These are hang guards, not runtime targets.
+  # After reserving one minute for reporting and cleanup, allow at least 1.6x
+  # the longest lib-run observed across both targets and feature sets in eight
+  # December 7, 2026 runs (including part 6's x64 live cutoff at 1021 seconds).
+  # Keep the existing allowance for the longest individual test in each part.
+  MC_WINDOWS_LIB_STEP_CAPS: '[0, 33, 34, 19, 20, 21, 29, 20, 20, 32, 33]'
 
 jobs:
   rust-windows:
