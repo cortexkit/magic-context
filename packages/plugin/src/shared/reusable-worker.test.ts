@@ -1,10 +1,10 @@
-import { afterEach, describe, expect, jest, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MessageChannel, type Worker } from "node:worker_threads";
+import { MessageChannel, Worker } from "node:worker_threads";
 import { createReusableWorkerScope, reuseWorker } from "./reusable-worker";
 import { withTestTempDir } from "./test-temp-dir";
 
@@ -49,6 +49,48 @@ describe("reusable job workers", () => {
             expect(() => scope.reuse(entry, {})).toThrow("worker scope is stopped");
         } finally {
             await scope.stop();
+        }
+    });
+
+    test("a scoped reader replaces an idle worker before exit and joins both on stop", async () => {
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const scope = createReusableWorkerScope();
+        const terminate = Worker.prototype.terminate;
+        const release = Promise.withResolvers<void>();
+        let retiring: Worker | undefined;
+        let oldExit: Promise<unknown> | undefined;
+        const end = spyOn(Worker.prototype, "terminate").mockImplementation(function (
+            this: Worker,
+        ) {
+            if (!retiring) {
+                retiring = this;
+                oldExit = once(this, "exit");
+                return release.promise.then(() => terminate.call(this));
+            }
+            if (this === retiring) return release.promise.then(() => 0);
+            return terminate.call(this);
+        });
+        try {
+            const run = () => result(scope.reuse(entry, { workerData: { value: "read" } }));
+            const first = await run();
+            jest.advanceTimersByTime(60_000);
+            expect(retiring?.threadId).toBe(first.threadId);
+            const next = await run();
+            expect(next.threadId).not.toBe(first.threadId);
+            expect(next.value).toBe("read");
+
+            const order: string[] = [];
+            const exited = oldExit?.then(() => order.push("old exit"));
+            const stopped = scope.stop().then(() => order.push("stopped"));
+            await Promise.resolve();
+            release.resolve();
+            await Promise.all([exited, stopped]);
+            expect(order).toEqual(["old exit", "stopped"]);
+        } finally {
+            release.resolve();
+            end.mockRestore();
+            await scope.stop();
+            await oldExit;
         }
     });
 

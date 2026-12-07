@@ -15,6 +15,7 @@ import * as logger from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
 import { createV2RawMessageProvider, createV2RawMessageReader } from "../../v2/hooks/store";
 import { V2StoreReader, V2StoreReaderPool } from "../../v2/store-reader";
+import { getActiveCompartmentRun, startCompartmentAgent } from "./compartment-runner";
 import { runCompartmentAgent } from "./compartment-runner-incremental";
 import type { HiddenCompletionExecutor } from "./compartment-runner-types";
 import { isHostUnservedRow, snapTerminalCompartmentToServedRow } from "./host-served-rows";
@@ -30,6 +31,7 @@ import {
 } from "./raw-historian-read";
 import { readV2Historian } from "./raw-historian-worker-read";
 import * as warmup from "./raw-ordinal-warmup";
+import * as rawHistory from "./read-session-chunk";
 import {
     readRawSessionMessageRange,
     readSessionChunk,
@@ -656,6 +658,72 @@ it("reads on the serving thread once after three no-progress worker deferrals", 
             expect(selected).toBe(1);
             expect(rowsRead()).toBe(0);
         } finally {
+            worker.mockRestore();
+        }
+    });
+});
+
+it("primes the published tail only when the historian run selects the fallback", async () => {
+    await withLargeV2History(async ({ db, directory, snapshot, rowsRead }) => {
+        appendCompartments(db, SESSION, [
+            {
+                sequence: 1,
+                startMessage: 1,
+                endMessage: 200,
+                startMessageId: messageId(1),
+                endMessageId: messageId(199),
+                title: "Prior history",
+                content: "An earlier summary.",
+            },
+        ]);
+        const worker = spyOn(warmup, "runSessionWarmupWorker").mockResolvedValue({
+            failure: "worker-error",
+            detail: "injected read failure",
+        });
+        const counts: Array<number | null> = [];
+        const readChunk = rawHistory.readSessionChunk;
+        const read = spyOn(rawHistory, "readSessionChunk").mockImplementation((...args) => {
+            counts.push(rawHistory.getCachedAbsoluteMessageCount(SESSION));
+            return readChunk(...args);
+        });
+        const selected: number[] = [];
+        const run = async () => {
+            startCompartmentAgent({
+                client: undefined,
+                db,
+                directory,
+                sessionId: SESSION,
+                boundarySnapshot: {
+                    ...snapshot,
+                    offset: 201,
+                    offsetMessageId: messageId(200),
+                    lastCompartmentEndMessageId: messageId(199),
+                    rawRangeFingerprint: "",
+                },
+                historianChunkTokens: 20_000,
+                memoryEnabled: false,
+                forceDrainQuota: true,
+                onChunkSelected: ({ start }) => {
+                    selected.push(start);
+                    throw new Error("stop after chunk selection");
+                },
+            });
+            const active = getActiveCompartmentRun(SESSION);
+            expect(active).toBeDefined();
+            await active?.promise;
+        };
+        try {
+            for (let i = 0; i < 3; i++) await run();
+            expect(worker).toHaveBeenCalledTimes(3);
+            expect(rowsRead()).toBe(0);
+            expect(selected).toEqual([]);
+            await run();
+            expect(worker).toHaveBeenCalledTimes(3);
+            expect(selected).toEqual([201]);
+            expect(counts).toEqual([241]);
+            expect(rowsRead()).toBe(38);
+        } finally {
+            read.mockRestore();
             worker.mockRestore();
         }
     });
