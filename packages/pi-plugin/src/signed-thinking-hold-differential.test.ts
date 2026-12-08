@@ -243,15 +243,18 @@ test.skipIf(!BASE || !HEAD)(
 			);
 		const base = await loadGraph(snapshotRoot("MC_HOLD_DIFF_BASE", BASE!));
 		const headCold = await loadGraph(snapshotRoot("MC_HOLD_DIFF_HEAD", HEAD!));
-		const quiet = (module: typeof logger) =>
-			spyOn(module, "sessionLog").mockImplementation(() => {});
-		const spies = [quiet(logger), quiet(base.logger), quiet(headCold.logger)];
 		const random = rng(SEED);
 		const pick = <T>(items: readonly T[]): T =>
 			items[Math.floor(random() * items.length)]!;
 		const sessionId = "pi-hold-diff";
 		const root = createTestTempDirFromPath(join(tmpdir(), "pi-hold-diff-"));
 		const db = createTestDb(join(root, "warm.db"));
+		// Quiet logging only after the graphs load and the database opens. Any
+		// of those setups can fail, and a failure must not leave the swallows
+		// installed for the following tests.
+		const quiet = (module: typeof logger) =>
+			spyOn(module, "sessionLog").mockImplementation(() => {});
+		const spies = [quiet(logger), quiet(base.logger), quiet(headCold.logger)];
 		const counts = {
 			passes: 0,
 			identical: 0,

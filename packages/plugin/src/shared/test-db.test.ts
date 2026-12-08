@@ -31,27 +31,33 @@ test("transform fixture opener opts into and joins both startup writers before r
     const timeStarted = Promise.withResolvers<void>();
     const releaseTime = Promise.withResolvers<void>();
     let blocker: ReturnType<typeof openTestDb> | undefined;
-    const fts = spyOn(warmup, "runSessionWarmupWorker").mockImplementation(async (input) => {
-        if (!input.ftsRowidBackfill) throw new Error("Unexpected startup job");
-        blocker = openTestDb(input.path);
-        blocker.exec("BEGIN IMMEDIATE");
-        ftsStarted.resolve();
-        await releaseFts.promise;
-        blocker.exec("ROLLBACK");
-        blocker.close();
-        blocker = undefined;
-        return { ftsRowidBackfill: true };
-    });
-    const time = spyOn(messageTime, "startMessageTimeBackfill").mockImplementation(async () => {
-        timeStarted.resolve();
-        await releaseTime.promise;
-    });
-    let returned = false;
-    const opening = openTestDatabase().then((db) => {
-        returned = true;
-        return db;
-    });
+    let fts: ReturnType<typeof spyOn<typeof warmup, "runSessionWarmupWorker">> | undefined;
+    let time: ReturnType<typeof spyOn<typeof messageTime, "startMessageTimeBackfill">> | undefined;
+    let opening: ReturnType<typeof openTestDatabase> | undefined;
+    // Install the worker mocks before the opener that spawns them, and run
+    // the opener inside the try: a failed open must not leave the mocks
+    // installed for the following tests.
     try {
+        fts = spyOn(warmup, "runSessionWarmupWorker").mockImplementation(async (input) => {
+            if (!input.ftsRowidBackfill) throw new Error("Unexpected startup job");
+            blocker = openTestDb(input.path);
+            blocker.exec("BEGIN IMMEDIATE");
+            ftsStarted.resolve();
+            await releaseFts.promise;
+            blocker.exec("ROLLBACK");
+            blocker.close();
+            blocker = undefined;
+            return { ftsRowidBackfill: true };
+        });
+        time = spyOn(messageTime, "startMessageTimeBackfill").mockImplementation(async () => {
+            timeStarted.resolve();
+            await releaseTime.promise;
+        });
+        let returned = false;
+        opening = openTestDatabase().then((db) => {
+            returned = true;
+            return db;
+        });
         await ftsStarted.promise;
         expect(returned).toBe(false);
         const dbPath = blocker!.prepare("PRAGMA database_list").all() as Array<{ file: string }>;
@@ -77,10 +83,10 @@ test("transform fixture opener opts into and joins both startup writers before r
             running: null,
         });
     } finally {
+        fts?.mockRestore();
+        time?.mockRestore();
         releaseFts.resolve();
         releaseTime.resolve();
-        await opening;
-        fts.mockRestore();
-        time.mockRestore();
+        if (opening) await opening;
     }
 });

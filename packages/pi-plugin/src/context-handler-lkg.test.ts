@@ -906,11 +906,14 @@ describe("Pi context handler LKG replay", () => {
 		const sessionId = "pi-lkg-miss";
 		sessions.add(sessionId);
 		const logLines: string[] = [];
+		// Open the locker before installing the log observer. Opening can
+		// fail, and a failure must not leave the observer installed for the
+		// following tests.
+		const locker = new Database(dbPath);
 		const restoreLog =
 			contextHandlerInternals.setLkgRecoveryLogObserverForTests((message) =>
 				logLines.push(message),
 			);
-		const locker = new Database(dbPath);
 		try {
 			updateSessionMeta(db, sessionId, { piStableIdScheme: 1 });
 			const handler = handlerFor(db);

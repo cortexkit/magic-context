@@ -10,15 +10,6 @@ import { createCtxSearchTool } from "./ctx-search";
 describe("createCtxSearchTool", () => {
 	it("hosted reranking reaches Pi output and cancellation without exposing the key", async () => {
 		const originalSearch = searchModule.unifiedSearch;
-		// Repeated comparisons must not change retrieval counters and reorder tied hits.
-		const search = spyOn(searchModule, "unifiedSearch").mockImplementation(
-			(database, session, project, query, options) =>
-				originalSearch(database, session, project, query, {
-					...options,
-					countRetrievals: false,
-					measurementDisabled: true,
-				}),
-		);
 		const db = createTestDb();
 		const key = "FAKE_PI_RERANK_KEY_765";
 		let mode = "success";
@@ -80,6 +71,18 @@ describe("createCtxSearchTool", () => {
 			);
 			return result.content[0]?.text;
 		};
+		// Spy only after the database, the fixture server and the fixture rows
+		// exist. Any of those setups can fail, and a failure must not leave
+		// the search mock installed for the following tests.
+		// Repeated comparisons must not change retrieval counters and reorder tied hits.
+		const search = spyOn(searchModule, "unifiedSearch").mockImplementation(
+			(database, session, project, query, options) =>
+				originalSearch(database, session, project, query, {
+					...options,
+					countRetrievals: false,
+					measurementDisabled: true,
+				}),
+		);
 		try {
 			const baseline = await invoke(createCtxSearchTool(deps));
 			expect(baseline).toBe(

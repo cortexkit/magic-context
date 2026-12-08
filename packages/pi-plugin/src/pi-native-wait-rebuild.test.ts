@@ -112,6 +112,10 @@ test("a rebuild deferred by writer contention is consumed exactly once after rel
 		signalPiHistoryRefresh(session);
 		signalPiPendingMaterialization(session);
 		let freshRenders = 0;
+		// Take the writer lock before installing the test doubles. Lock
+		// acquisition can fail, and a failure must not leave the M0/M1 hook
+		// or the allowance mock installed for the following tests.
+		await beginTestWriterLock(locker);
 		const restoreInject = internals.setInjectM0M1PiForTests(
 			(state, ...args) => {
 				const prepared = !!state.preparedPrefix;
@@ -125,7 +129,6 @@ test("a rebuild deferred by writer contention is consumed exactly once after rel
 			PiContextBudget.prototype,
 			"writerAllowance",
 		).mockReturnValue(80);
-		await beginTestWriterLock(locker);
 		try {
 			await pass(raw(), true);
 			expect(freshRenders).toBe(0);
@@ -153,6 +156,10 @@ test("writer contention still refuses an oversized LKG replay with a complete fi
 		await pass([userMessage("saved prefix", 1)]);
 		await new Promise<void>((resolve) => setImmediate(resolve));
 		const logs: string[] = [];
+		// Take the writer lock before installing the test doubles. Lock
+		// acquisition can fail, and a failure must not leave the log observer
+		// or the allowance mock installed for the following tests.
+		await beginTestWriterLock(locker);
 		const restoreLog = internals.setLkgRecoveryLogObserverForTests((line) =>
 			logs.push(line),
 		);
@@ -160,7 +167,6 @@ test("writer contention still refuses an oversized LKG replay with a complete fi
 			PiContextBudget.prototype,
 			"writerAllowance",
 		).mockReturnValue(80);
-		await beginTestWriterLock(locker);
 		try {
 			const raw = [
 				userMessage("saved prefix", 1),
