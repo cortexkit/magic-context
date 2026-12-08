@@ -2163,6 +2163,12 @@
       "minimum": 4000,
       "maximum": 1000000
     },
+    "protected_tail_tokens": {
+      "description": "Minimum number of recent raw conversation tokens to keep verbatim after a fold (min: 1_000, max: 1_000_000). When omitted, the target auto-scales with usable window and usage percentage up to 96_000.",
+      "type": "integer",
+      "minimum": 1000,
+      "maximum": 1000000
+    },
     "protected_tags": {
       "description": "Deprecated: number of recent tags to protect. Ignored for behaviour; use protected_tokens instead.",
       "deprecated": true

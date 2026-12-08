@@ -139,6 +139,7 @@ export interface MagicContextDeps {
     sampleDreamConfig?: () => MagicContextDeps["config"];
     config: {
         protected_tokens?: number;
+        protected_tail_tokens?: number;
         protectedTokenTierOverrides?: ProtectedTokensTierOverrides;
         /** User-level setting that lets a session started exactly in the canonical home directory use it as the project. */
         allow_home_project?: boolean;
@@ -687,6 +688,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
         channel1StateBySession,
         channel2DirectiveTextBySession,
         protectedTokens: deps.config.protected_tokens,
+        protectedTailTokens: deps.config.protected_tail_tokens,
         protectedTokenTierOverrides: deps.config.protectedTokenTierOverrides,
         protectedTools: deps.config.protected_tools,
         keepReasoningTokens: deps.config.keep_reasoning_tokens,

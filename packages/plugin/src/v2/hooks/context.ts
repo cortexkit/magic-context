@@ -3388,6 +3388,7 @@ async function setupContext(
                 retainedLineages: 0,
             }),
             protectedTokens: config.protected_tokens,
+            protectedTailTokens: config.protected_tail_tokens,
             protectedTokenTierOverrides: getProtectedTokensTierOverrides(config),
             liveModelBySession: liveModels,
             getToolSetHash: (sessionId) => {

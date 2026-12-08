@@ -88,6 +88,7 @@ export interface RegisterCtxWrapupDeps {
 		default?: number;
 		[modelKey: string]: number | undefined;
 	};
+	protectedTailTokens?: number;
 	runPiHistorianForWrapup?: typeof runPiHistorian;
 	wrapupLeaseWaitTimeoutMs?: number;
 	resolveRuntimeDeps?: (ctx: { cwd: string }) => CtxWrapupRuntimeDeps;
@@ -281,6 +282,7 @@ export async function runPiWrapup(
 			mode: "manual-wrapup",
 			contextLimit,
 			executeThresholdPercentage,
+			protectedTailTokens: deps.protectedTailTokens,
 			usage: { percentage: 0, inputTokens: 0 },
 			usageSource: "manual-none",
 			providerShapeVersion: "pi-folded-v1",
@@ -393,6 +395,7 @@ export async function runPiWrapup(
 					mode: "manual-wrapup",
 					contextLimit,
 					executeThresholdPercentage,
+					protectedTailTokens: deps.protectedTailTokens,
 					usage: { percentage: 0, inputTokens: 0 },
 					usageSource: "manual-none",
 					providerShapeVersion: "pi-folded-v1",
@@ -498,6 +501,7 @@ export async function runPiWrapup(
 								mode: "manual-wrapup",
 								contextLimit,
 								executeThresholdPercentage,
+								protectedTailTokens: deps.protectedTailTokens,
 								usage: { percentage: 0, inputTokens: 0 },
 								usageSource: "manual-none",
 								providerShapeVersion: "pi-folded-v1",

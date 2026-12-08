@@ -2010,6 +2010,7 @@ export interface PiHistorianOptions {
 	/** Commit-cluster trigger config. Mirrors OpenCode `commit_cluster_trigger`. */
 	commitClusterTrigger?: { enabled: boolean; min_clusters: number };
 	protectedTags?: number;
+	protectedTailTokens?: number;
 	clearReasoningAge?: number;
 	keepReasoningTokens?: number | Record<string, number>;
 	/** Fraction of executable context reserved for rendered <session-history>. */
@@ -2112,6 +2113,7 @@ export interface PiContextHandlerOptions {
 	protectedTags?: number;
 	/** Direct override for non-loader callers; production also passes tier provenance. */
 	protectedTokens?: number;
+	protectedTailTokens?: number;
 	protectedTokenTierOverrides?: ProtectedTokensTierOverrides;
 	language?: string;
 	/**
@@ -9759,6 +9761,7 @@ function maybeFireHistorian(args: {
 			contextLimit: boundaryContextLimit,
 			executeThresholdPercentage: triggerInputs.executeThresholdPercentage,
 			usagePercentage: usage.percentage,
+			protectedTailTokens: historian.protectedTailTokens,
 			recoveryUsagePercentage: args.providerRecovery
 				? usage.percentage
 				: undefined,
@@ -9783,6 +9786,7 @@ function maybeFireHistorian(args: {
 				mode: "pi-trigger",
 				contextLimit: boundaryContextLimit,
 				executeThresholdPercentage: triggerInputs.executeThresholdPercentage,
+				protectedTailTokens: historian.protectedTailTokens,
 				usage,
 				usageSource: "live",
 				providerShapeVersion: "pi-folded-v1",
@@ -10164,6 +10168,7 @@ interface RunPipelineArgs {
 	protectedTools?: Readonly<Record<string, number>>;
 	protectedTags: number;
 	protectedTokens?: number;
+	protectedTailTokens?: number;
 	protectedTokenTierOverrides?: ProtectedTokensTierOverrides;
 	usableSoft: number;
 	reclaimUsableWindow?: number;

@@ -28,6 +28,8 @@ export function resolveHistorianDrainBudgetGeometry(args: {
     contextLimit: number;
     executeThresholdPercentage: number;
     usagePercentage: number;
+    protectedTailTokens?: number;
+    sessionId?: string;
 }): { usable: number; perRunCap: number } {
     const target = deriveProtectedTailTokenTarget(args);
     return { usable: target.usable, perRunCap: selectPerRunCap({ ...args, N: target.N }) };
@@ -43,6 +45,7 @@ export function isHistorianDrainBudgetSpent(args: {
     now?: number;
     reportSkip?: HistorianDrainSkipReporter;
     recoveryUsagePercentage?: number;
+    protectedTailTokens?: number;
 }): boolean {
     const usagePercentage = args.recoveryUsagePercentage ?? args.usagePercentage;
     const state = getProtectedTailDrainBudgetSkip({

@@ -604,6 +604,8 @@ export interface TransformDeps {
     channel2DirectiveTextBySession?: Map<string, string>;
     /** Direct absolute override for callers that do not load tiered config. */
     protectedTokens?: number;
+    /** Minimum number of recent raw conversation tokens to keep verbatim after a fold. */
+    protectedTailTokens?: number;
     /** User/project values retained until the pass supplies usableSoft geometry. */
     protectedTokenTierOverrides?: ProtectedTokensTierOverrides;
     /**
@@ -2946,6 +2948,7 @@ export function createTransform(deps: TransformDeps) {
                     schedulerDecision === "execute",
                     drainBudgetUsagePercentage,
                     reportDrainSkip,
+                    deps.protectedTailTokens,
                 );
                 if (triggerResult.shouldFire) {
                     sessionLog(
@@ -3475,6 +3478,7 @@ export function createTransform(deps: TransformDeps) {
             drainBudgetUsagePercentage,
             reportDrainSkip,
             boundaryUsageSource,
+            protectedTailTokens: deps.protectedTailTokens,
             preResolvedBoundarySnapshot: triggerBoundarySnapshot,
             projectRecoveryRequest,
             resolveRecoveryBoundary: (emergencyTailScale) =>
@@ -3486,6 +3490,7 @@ export function createTransform(deps: TransformDeps) {
                     executeThresholdPercentage: boundaryExecuteThreshold,
                     usage: boundaryUsageForProtectedTail,
                     usageSource: boundaryUsageSource,
+                    protectedTailTokens: deps.protectedTailTokens,
                     emergencyTailScale,
                 }),
             client: deps.client,

@@ -9,7 +9,7 @@ import {
 } from "../../features/magic-context/storage-meta-persisted";
 import { getAllStatusTagTokenTotalsFlat } from "../../features/magic-context/storage-tags";
 import { escalationBands } from "../../shared/escalation-bands";
-import { sessionLog } from "../../shared/logger";
+import { log, sessionLog } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
 import { deriveTriggerBudget } from "./derive-budgets";
 import { omitIncompleteFileTokenTotals } from "./file-token-coverage";
@@ -55,6 +55,7 @@ export interface ResolvedBoundaryContext {
     contextLimit: number;
     executeThresholdPercentage: number;
     triggerBudget: number;
+    protectedTailTokens?: number;
     usage: BoundaryUsage | null;
     usageSource: "live" | "persisted" | "provisional-zero" | "manual-none";
     lastCompartmentEndOrdinal: number;
@@ -113,6 +114,7 @@ export interface ProtectedTailBoundarySnapshot {
     contextLimit: number;
     executeThresholdPercentage: number;
     triggerBudget: number;
+    protectedTailTokens?: number;
     priorBoundaryOrdinal: number;
     migrationFloorActive: boolean;
     emergencyTailScale?: 0.5 | 0.25;
@@ -199,6 +201,8 @@ export interface ProtectedTailTokenTarget {
     headroom: number;
     triggerBudget: number;
     reserve: number;
+    clamped?: boolean;
+    requestedFloor?: number;
 }
 
 export interface RawHistoryEligibility {
@@ -251,6 +255,8 @@ const NORMAL_HYSTERESIS_TOKENS = 256;
 
 export const RECOVERY_NO_HEAD_LIMIT = 2;
 
+const protectedTailClampWarnSeen = new Set<string>();
+
 function clampPercentage(value: number): number {
     if (!Number.isFinite(value)) return 0;
     return Math.max(0, Math.min(100, value));
@@ -265,6 +271,8 @@ export function deriveProtectedTailTokenTarget(args: {
     executeThresholdPercentage: number;
     usagePercentage: number;
     triggerBudget?: number;
+    protectedTailTokens?: number;
+    sessionId?: string;
 }): ProtectedTailTokenTarget {
     const safeContextLimit =
         Number.isFinite(args.contextLimit) && args.contextLimit > 0 ? args.contextLimit : 128_000;
@@ -277,8 +285,47 @@ export function deriveProtectedTailTokenTarget(args: {
         args.triggerBudget ?? deriveTriggerBudget(safeContextLimit, safeThreshold);
     const reserve = Math.max(RESERVED_HEADROOM_MIN, Math.round(usable * RESERVED_HEADROOM_RATIO));
     const rawN = Math.round(usable * ALPHA * (1 - usage / 100));
-    const floorN = Math.min(FLOOR_MAX, Math.max(FLOOR_MIN, Math.round(usable * FLOOR_RATIO)));
     const headroom = Math.min(triggerBudget + reserve, Math.floor(usable * 0.5));
+    const maxUsableCeiling = Math.max(1, usable - headroom);
+
+    if (
+        typeof args.protectedTailTokens === "number" &&
+        Number.isFinite(args.protectedTailTokens) &&
+        args.protectedTailTokens > 0
+    ) {
+        const configuredTail = Math.floor(args.protectedTailTokens);
+        const ceilingN = maxUsableCeiling;
+        const floorN = configuredTail;
+        const effectiveFloor = Math.min(floorN, ceilingN);
+        const N = Math.min(ceilingN, Math.max(effectiveFloor, rawN));
+        const clamped = configuredTail > ceilingN;
+        if (clamped) {
+            const dedupeKey = `${args.sessionId ?? "__global__"}|${configuredTail}|${ceilingN}`;
+            if (!protectedTailClampWarnSeen.has(dedupeKey)) {
+                protectedTailClampWarnSeen.add(dedupeKey);
+                const msg = `protected_tail_tokens clamped: ${configuredTail} → ${ceilingN} (usable=${usable}, headroom=${headroom}); requested floor exceeds usable window`;
+                if (args.sessionId) {
+                    sessionLog(args.sessionId, `WARN: ${msg}`);
+                } else {
+                    log(`[magic-context] WARN: ${msg}`);
+                }
+            }
+        }
+        return {
+            usable,
+            rawN,
+            floorN,
+            ceilingN,
+            effectiveFloor,
+            N,
+            headroom,
+            triggerBudget,
+            reserve,
+            ...(clamped ? { clamped: true, requestedFloor: configuredTail } : {}),
+        };
+    }
+
+    const floorN = Math.min(FLOOR_MAX, Math.max(FLOOR_MIN, Math.round(usable * FLOOR_RATIO)));
     const ceilingN = Math.max(
         1,
         Math.min(ABS_CAP, Math.floor(usable * MAX_USABLE_RATIO), usable - headroom),
@@ -635,6 +682,8 @@ export function resolveProtectedTailBoundary(
             executeThresholdPercentage: ctx.executeThresholdPercentage,
             usagePercentage: 0,
             triggerBudget: ctx.triggerBudget,
+            protectedTailTokens: ctx.protectedTailTokens,
+            sessionId: ctx.sessionId,
         });
         const recentOpenArcCutoff = index.findSuffixStartForTokens(recompTarget.N);
         const firstOpenArc = arcs.find(
@@ -691,6 +740,8 @@ export function resolveProtectedTailBoundary(
         executeThresholdPercentage: ctx.executeThresholdPercentage,
         usagePercentage,
         triggerBudget: ctx.triggerBudget,
+        protectedTailTokens: ctx.protectedTailTokens,
+        sessionId: ctx.sessionId,
     });
     const scaledN = ctx.emergencyTailScale
         ? Math.max(1, Math.floor(target.N * ctx.emergencyTailScale))
@@ -839,6 +890,9 @@ export function resolveProtectedTailBoundary(
         contextLimit: ctx.contextLimit,
         executeThresholdPercentage: ctx.executeThresholdPercentage,
         triggerBudget: ctx.triggerBudget,
+        ...(typeof ctx.protectedTailTokens === "number"
+            ? { protectedTailTokens: ctx.protectedTailTokens }
+            : {}),
         priorBoundaryOrdinal: ctx.priorBoundaryOrdinal,
         migrationFloorActive: ctx.migrationFloorActive,
         emergencyTailScale: ctx.emergencyTailScale,
@@ -896,6 +950,7 @@ export function resolveBoundaryContext(args: {
     mode: BoundaryMode;
     contextLimit: number;
     executeThresholdPercentage: number;
+    protectedTailTokens?: number;
     usage?: BoundaryUsage | null;
     usageSource?: ResolvedBoundaryContext["usageSource"];
     emergencyTailScale?: 0.5 | 0.25;
@@ -986,6 +1041,9 @@ export function resolveBoundaryContext(args: {
         contextLimit: args.contextLimit,
         executeThresholdPercentage: args.executeThresholdPercentage,
         triggerBudget,
+        ...(typeof args.protectedTailTokens === "number"
+            ? { protectedTailTokens: args.protectedTailTokens }
+            : {}),
         usage: args.usage ?? null,
         usageSource: args.usageSource ?? (args.usage ? "live" : "provisional-zero"),
         lastCompartmentEndOrdinal,
@@ -1125,6 +1183,8 @@ export function resolveWrapupProtectedTailBoundary(
         executeThresholdPercentage: ctx.executeThresholdPercentage,
         usagePercentage,
         triggerBudget: ctx.triggerBudget,
+        protectedTailTokens: ctx.protectedTailTokens,
+        sessionId: ctx.sessionId,
     });
     const perRunCap = selectPerRunCap({
         usagePercentage,

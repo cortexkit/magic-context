@@ -393,6 +393,7 @@ function getUnsummarizedTailInfo(
     inMemoryTail?: InMemoryTailSource,
     taggerFloor = 0,
     liftLivePromptFloor = false,
+    protectedTailTokens?: number,
 ): TailInfo {
     return withRawSessionMessageCache(() => {
         try {
@@ -454,6 +455,7 @@ function getUnsummarizedTailInfo(
                           usageSource: "live",
                           taggerFloor,
                           liftLivePromptFloor,
+                          protectedTailTokens,
                       });
             const hasProtectedEligibleHead =
                 boundary.offset <
@@ -529,6 +531,7 @@ function checkCompartmentTriggerImpl(
     primaryExecute = false,
     drainBudgetUsagePercentage?: number,
     reportDrainSkip?: HistorianDrainSkipReporter,
+    protectedTailTokens?: number,
 ): CompartmentTriggerResult {
     if (usage.percentage < executeThresholdPercentage) {
         writeExecuteReclaimState(db, sessionId, { floorOrdinal: null, floorPromptId: null });
@@ -550,6 +553,7 @@ function checkCompartmentTriggerImpl(
             reportSkip: reportDrainSkip,
             contextLimit: resolveBoundaryContextLimit(usage, contextLimit),
             executeThresholdPercentage,
+            protectedTailTokens,
         })
     )
         return { shouldFire: false };
@@ -768,6 +772,8 @@ function checkCompartmentTriggerImpl(
         contextLimit,
         resolvedInMemoryTail,
         taggerFloor,
+        undefined,
+        protectedTailTokens,
     );
     const markState = readExecuteReclaimState(db, sessionId);
     const mark = markState.floorOrdinal;
@@ -803,6 +809,7 @@ function checkCompartmentTriggerImpl(
                 resolvedInMemoryTail,
                 taggerFloor,
                 true,
+                protectedTailTokens,
             );
         }
     }
@@ -950,6 +957,7 @@ function checkCompartmentTriggerImpl(
                 usageSource: "live",
                 emergencyTailScale: scale,
                 recovery,
+                protectedTailTokens,
             });
             if (!hasRunnableCompartmentWindow(boundary)) return null;
             let formattedTokens: number | "unavailable";
@@ -1070,6 +1078,7 @@ function checkCompartmentTriggerImpl(
                 resolvedInMemoryTail,
                 taggerFloor,
                 true,
+                protectedTailTokens,
             );
             floorOnly =
                 withoutFloor.hasProtectedEligibleHead &&

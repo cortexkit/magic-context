@@ -700,6 +700,28 @@ describe("MagicContextConfigSchema", () => {
             ).toBe(30000);
         });
 
+        it("enforces protected_tail_tokens override range at both ends", () => {
+            expect(() => MagicContextConfigSchema.parse({ protected_tail_tokens: 999 })).toThrow();
+            expect(() =>
+                MagicContextConfigSchema.parse({ protected_tail_tokens: 1_000_001 }),
+            ).toThrow();
+            expect(() =>
+                MagicContextConfigSchema.parse({ protected_tail_tokens: 300000.5 }),
+            ).toThrow();
+            expect(
+                MagicContextConfigSchema.parse({ protected_tail_tokens: 1000 }).protected_tail_tokens,
+            ).toBe(1000);
+            expect(
+                MagicContextConfigSchema.parse({ protected_tail_tokens: 300_000 })
+                    .protected_tail_tokens,
+            ).toBe(300_000);
+            expect(
+                MagicContextConfigSchema.parse({ protected_tail_tokens: 1_000_000 })
+                    .protected_tail_tokens,
+            ).toBe(1_000_000);
+            expect(MagicContextConfigSchema.parse({}).protected_tail_tokens).toBeUndefined();
+        });
+
         it("accepts deprecated clear_reasoning_age without applying its old validation", () => {
             expect(
                 MagicContextConfigSchema.parse({ clear_reasoning_age: 9 }).keep_reasoning_tokens,

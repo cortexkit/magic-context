@@ -1112,6 +1112,7 @@ export function resolveHistorianFromConfig(
 		thinkingLevel: primary?.qualifier,
 		executeThresholdPercentage: config.execute_threshold_percentage,
 		executeThresholdTokens: config.execute_threshold_tokens,
+		protectedTailTokens: config.protected_tail_tokens,
 		commitClusterTrigger: config.commit_cluster_trigger,
 		protectedTags: config.protected_tags,
 		keepReasoningTokens: config.keep_reasoning_tokens,
@@ -1548,6 +1549,7 @@ async function startPiMagicContextRuntime(
 		cacheTtlConfigured: cfg.cacheTtlConfigured,
 		protectedTools: cfg.protected_tools,
 		protectedTokens: cfg.protected_tokens,
+		protectedTailTokens: cfg.protected_tail_tokens,
 		protectedTokenTierOverrides: getProtectedTokensTierOverrides(cfg) ?? {},
 		protectedTags: cfg.protected_tags ?? 20,
 		heuristics: {

@@ -163,6 +163,7 @@ interface RunCompartmentPhaseArgs {
     historianExpandTools?: Record<string, string | false>;
     /** Cross-session memory feature gate (`memory.enabled`). Issue #44. */
     memoryEnabled?: boolean;
+    protectedTailTokens?: number;
     /** Auto-promotion gate (`memory.auto_promote`). Issue #44. */
     autoPromote?: boolean;
     /** Forwarded to compartment runner — see CompartmentRunnerDeps.onCompartmentStatePublished. */
@@ -363,6 +364,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
             executeThresholdPercentage: args.boundaryExecuteThresholdPercentage,
             usage: args.boundaryUsage,
             usageSource: args.boundaryUsageSource,
+            protectedTailTokens: args.protectedTailTokens,
             emergencyTailScale,
             recovery: args.projectRecoveryRequest !== undefined,
         });

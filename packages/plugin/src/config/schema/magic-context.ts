@@ -1056,6 +1056,8 @@ export interface MagicContextConfig {
      *  matching provider input limits. Values above 90% × context_limit are clamped with a warning. */
     execute_threshold_tokens?: { default?: number; [modelKey: string]: number | undefined };
     protected_tokens?: number;
+    /** Minimum number of recent raw conversation tokens to keep verbatim after a fold. */
+    protected_tail_tokens?: number;
     protected_tags?: number;
     protected_tools: Record<string, number>;
     clear_reasoning_age?: unknown;
@@ -1360,6 +1362,15 @@ export const MagicContextConfigSchema = z
             .optional()
             .describe(
                 "Positive integer token floor to protect from automatic reclaim (min: 4_000, max: 1_000_000). When omitted, the derived default is clamp(round(0.05 × usableSoft), min(16_000, round(0.08 × usableSoft)), 64_000).",
+            ),
+        protected_tail_tokens: z
+            .number()
+            .int()
+            .min(1_000)
+            .max(1_000_000)
+            .optional()
+            .describe(
+                "Minimum number of recent raw conversation tokens to keep verbatim after a fold (min: 1_000, max: 1_000_000). When omitted, the target auto-scales with usable window and usage percentage up to 96_000.",
             ),
         protected_tags: z
             .unknown()

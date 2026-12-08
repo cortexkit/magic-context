@@ -724,6 +724,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                                   inputTokens: boundarySnapshot.usageInputTokens,
                               },
                               usageSource: boundarySnapshot.usageSource,
+                              protectedTailTokens: boundarySnapshot.protectedTailTokens,
                               emergencyTailScale: boundarySnapshot.emergencyTailScale,
                               // Honour exactly the trigger's one-pass floor lift for this run;
                               // the protected tail is still recomputed from live messages.

@@ -161,6 +161,8 @@ export const OMITTED_BY_DESIGN: Readonly<Record<string, string>> = {
     "deprecated and ignored; compress-cues uses each harness's dreamer model, set per task in the dreamer task list",
   debug_rpc:
     "developer-only diagnostics toggle (memory/heap endpoints on the local RPC); never a dashboard knob",
+  protected_tail_tokens:
+    "post-compaction raw tail floor for large-window tuning; raw JSONC until a form control is added",
 };
 
 /** True when `leaf` is covered by `prefix` (exact match or a dotted descendant). */
