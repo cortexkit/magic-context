@@ -119,8 +119,8 @@ test.each([
         const images = fiveImages();
         f.user(`Count these PNG images. ${extraText}`, 1000);
         const turn = await f.attempt((draft) => {
-                // Include only the unanswered turn. The fixture's earlier rows
-                // would also count towards the first-pass pressure.
+            // Include only the unanswered turn. The fixture's earlier rows
+            // would also count towards the first-pass pressure.
             draft.messages = draft.messages.slice(-1);
             draft.messages[0]!.content.push(...images);
         });

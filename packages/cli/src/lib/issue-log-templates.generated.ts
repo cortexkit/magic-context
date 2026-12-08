@@ -4059,6 +4059,7 @@ const SOURCE_FILE_DATA = [
 "t:generate.ts",
 "t:hidden-child.ts",
 "u:ttp-refusal-count.ts",
+"t:image-budget.ts",
 "t:model-limit-cache.ts",
 "t:overflow-recovery.ts",
 "t:payload.ts",
