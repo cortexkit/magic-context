@@ -50,6 +50,7 @@ Put each command, elapsed time, pass/fail counts and every failing test name in 
 - Regenerating a pinned hash, golden or fixture when the new output differs only by the cause you state (a version bump or your intended change). Say so in the commit message.
 - Updating a test that your intended change breaks, keeping what the test checks.
 - Moving tests into their own file to satisfy a source scan.
+- Regenerating `packages/cli/src/lib/issue-log-templates.generated.ts` (`bun packages/cli/scripts/generate-issue-log-templates.ts`) and `crates/mc-module/doctor-manifest.json` (run `doctor::tests::doctor_manifest_is_current` with `MC_DOCTOR_MANIFEST_OUT=<path>` and copy the file over) when your change adds or changes a log line, even though both files sit outside your file fence. Commit each on its own.
 
 ## Never
 
