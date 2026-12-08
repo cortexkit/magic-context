@@ -11,6 +11,11 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  # static.rust-lang.org and crates.io downloads fail now and then on hosted
+  # runners (a toolchain sync failure turned a whole master run red). rustup
+  # and cargo retry each download this many times before giving up.
+  RUSTUP_MAX_RETRIES: "10"
+  CARGO_NET_RETRY: "10"
 
 # Pipeline shape:
 #
