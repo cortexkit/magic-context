@@ -759,6 +759,10 @@ it("independent differential retains base content across the admitted-thinking-s
         // provider cache from rebuilding: on an expiry pass the OpenCode runs now
         // keep their signed thinking and their cut instead of stripping and
         // refolding (see referenceExpiryUpdate in the strip-gating fixture).
+        // The content digest covers the system text too, so the housekeeping
+        // rewording to stamp only in the same batch as a call moves both wire
+        // and content digests while every message part stays byte-identical
+        // pass by pass (verified for oc1-true-19).
         // Collect every row before asserting, so one run reports each drifted key.
         const actual: Record<string, string | undefined> = {};
         const expected: Record<string, string | undefined> = {};
