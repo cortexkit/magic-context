@@ -31,8 +31,8 @@ function hash(value: string): string {
 const TOOL_BYTES_SHA256 = {
 	omp: "76a6eb5bf46e2fc43a9ab84640ed7257bc5d1c63b2242f3f464cf3cec8a8280b",
 	pi: new Map([
-		["0.87.1", "48f402e1f457e352ff306ce49166f5ff0ccbe8aa5afd926c722864c22dc284e1"],
-		["1.8.0", "848d9bdccc8bf52ad2b3839e17cf4247a65f7616490370dc11a99b9787ac0fd1"],
+		["0.87.1", "c906d88b8b3876c4b50614e3681cd3d1970a21b40e967dc332e13d15f407b4dc"],
+		["1.8.0", "a64dc29712974c5ce96bc7b0e6c55ab70799aaf73178d0475ec24b4613137cae"],
 	]),
 } as const;
 
