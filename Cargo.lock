@@ -661,9 +661,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-claustrum-client"
-version = "0.19.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2c8d0333b594705b8e79a423842529bdb81ed2236286b9c8d88953a66b07d59"
+checksum = "39c8c131289311cd91759544b19219f609211eb0cf3356b37f17244bb66a9081"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -1884,7 +1884,7 @@ dependencies = [
  "sha2",
  "subc-client-rs",
  "subc-config",
- "subc-control",
+ "subc-control 0.48.1",
  "subc-daemon",
  "subc-jsonc",
  "subc-os",
@@ -2850,16 +2850,16 @@ dependencies = [
 
 [[package]]
 name = "subc-client-rs"
-version = "0.47.2"
+version = "0.48.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8a58a9ce37a18199e627ed7b9f119888c2017b5388195326ba2b2c06bdaee0d"
+checksum = "8880416cc1fb1ed49b65aaf1a2c700fff8ebd9a9e539c7e19145fd8b20c0f562"
 dependencies = [
  "async-trait",
  "serde",
  "serde_json",
  "sha2",
  "subc-config",
- "subc-control",
+ "subc-control 0.48.1",
  "subc-os",
  "subc-protocol",
  "subc-transport",
@@ -2894,6 +2894,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "subc-control"
+version = "0.48.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfd45ebc117a048a1bfd390758497da8bc528d116958e7592746e0f6225c7332"
+dependencies = [
+ "serde",
+ "serde_json",
+ "subc-config",
+ "subc-protocol",
+]
+
+[[package]]
 name = "subc-daemon"
 version = "0.56.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2917,7 +2929,7 @@ dependencies = [
  "sha2",
  "subc-cgroup",
  "subc-config",
- "subc-control",
+ "subc-control 0.47.1",
  "subc-jobobject",
  "subc-jsonc",
  "subc-os",
@@ -2983,9 +2995,9 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.39.3"
+version = "0.39.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "826f0a8915000edddabfe5a801d298be139f8399bb47d2e274f78beb1d1f19ba"
+checksum = "0c7343bd59b5d05bb7daed5252626896cb0e7953c974f8d84ff9310a6c4a8c72"
 dependencies = [
  "base64 0.22.1",
  "serde",

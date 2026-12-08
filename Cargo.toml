@@ -41,16 +41,16 @@ cortexkit-tokens = "0.2"
 # uncommitted, and never in a commit.
 # The vault client takes our SDK's SubcConsumer; the managed settings
 # loader uses the SDK's project-scoped config delivery.
-subc-protocol = "=0.39.3"
-subc-control = "=0.47.1"
+subc-protocol = "=0.39.8"
+subc-control = "=0.48.1"
 subc-transport = "=0.19.0"
-subc-client-rs = "=0.47.2"
+subc-client-rs = "=0.48.4"
 subc-config = "=0.1.24"
 subc-os = "=0.1.61"
 # The daemon the registration live suite boots in-process
 # (crates/mc-module/tests/registration_live.rs), with its test support on.
-# Use the same protocol, control, and transport crates as the SDK so SDK
-# values can pass directly to the test daemon.
+# It shares the SDK's subc-protocol and subc-transport versions. It can keep
+# an older subc-control crate because the tests send control messages over the wire.
 subc-daemon = { version = "=0.56.3", features = ["test-support"] }
 subc-core = { git = "https://github.com/cortexkit/subconscious", rev = "d15ee6aa72a32517ffb021e1a6b51ced184ede96" }
 

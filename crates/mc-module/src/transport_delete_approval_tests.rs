@@ -3,6 +3,7 @@ use subc_client_rs::{ModuleHandle, RequestPool};
 use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, Priority, PROTOCOL_VERSION};
 use subc_transport::{authenticate_server, read_frame, write_frame, ConnectionInfo, Endpoint};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, Semaphore};
 
 const COMMAND: u16 = 7;
 const APP: u16 = 8;
@@ -28,6 +29,36 @@ struct WireFixture {
     task: tokio::task::JoinHandle<()>,
     joins: tokio::sync::mpsc::UnboundedReceiver<()>,
     ids: [i64; 2],
+    entered: mpsc::UnboundedReceiver<u64>,
+    release: Arc<Semaphore>,
+}
+
+struct HeldHandlers {
+    handler: Handler,
+    hold: &'static [u64],
+    entered: mpsc::UnboundedSender<u64>,
+    release: Arc<Semaphore>,
+}
+
+#[async_trait]
+impl ModuleHandler for HeldHandlers {
+    fn request_pools(&self) -> subc_client_rs::RequestPools {
+        self.handler.request_pools()
+    }
+
+    async fn on_bind(&self, request: &RouteBindRequest) -> BindDecision {
+        self.handler.on_bind(request).await
+    }
+
+    async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+        if self.hold.contains(&ctx.corr()) {
+            // Hold the real SDK slot before the command can answer; otherwise
+            // even an in-flight repeat could finish before the next request.
+            self.entered.send(ctx.corr()).unwrap();
+            self.release.acquire().await.unwrap().forget();
+        }
+        self.handler.handle(ctx, body).await
+    }
 }
 
 impl Drop for WireFixture {
@@ -38,6 +69,10 @@ impl Drop for WireFixture {
 
 impl WireFixture {
     async fn start() -> Self {
+        Self::start_holding(&[]).await
+    }
+
+    async fn start_holding(hold: &'static [u64]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("connection.json");
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -72,14 +107,19 @@ impl WireFixture {
             Some(crate::store::Store::open(&dir.path().join("sessions.db")).unwrap()),
         );
         let joins = module.observe_delete_joins();
+        let (entered_tx, entered) = mpsc::unbounded_channel();
+        let release = Arc::new(Semaphore::new(0));
+        let handler = HeldHandlers {
+            handler: Handler::new(module),
+            hold,
+            entered: entered_tx,
+            release: Arc::clone(&release),
+        };
         let register = tokio::spawn(async move {
-            let (handle, serve) = subc_client_rs::serve_with_handle(
-                &path,
-                manifest(crate::MODULE_ID),
-                Handler::new(module),
-            )
-            .await
-            .unwrap();
+            let (handle, serve) =
+                subc_client_rs::serve_with_handle(&path, manifest(crate::MODULE_ID), handler)
+                    .await
+                    .unwrap();
             (
                 handle,
                 tokio::spawn(async move {
@@ -130,6 +170,8 @@ impl WireFixture {
             task,
             joins,
             ids,
+            entered,
+            release,
         };
         fixture
             .send(
@@ -269,13 +311,24 @@ impl WireFixture {
         for _ in 0..6 {
             self.joins.recv().await.unwrap();
         }
-        assert_eq!(self.delete_slots(), (8, 7, 0));
+        assert_eq!(self.delete_slots(), (9, 7, 0));
+    }
+
+    async fn hold_request(&mut self, corr: u64, run: &Value) {
+        self.send(FrameType::Request, COMMAND, corr, run.clone())
+            .await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(15), self.entered.recv())
+                .await
+                .expect("the request did not reach the handler"),
+            Some(corr)
+        );
     }
 
     async fn refuse_excess_repeat(&mut self, run: &Value) {
         self.send(FrameType::Request, COMMAND, 108, run.clone())
             .await;
-        assert_excess_repeat(self.next().await, 108);
+        assert_retryable_unavailable(self.next().await, 108);
         let id = run["params"]["request_id"].as_str().unwrap();
         assert_eq!(self.answers(id), [r#"{"outcome":"approval_unavailable"}"#]);
     }
@@ -319,24 +372,29 @@ impl WireFixture {
     }
 }
 
-fn assert_excess_repeat(frame: Frame, corr: u64) {
+fn assert_retryable_unavailable(frame: Frame, corr: u64) {
     assert_eq!(
         (frame.header.channel, frame.header.corr, frame.header.ty),
         (COMMAND, corr, FrameType::Error)
     );
     let error: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(error["code"], "unavailable");
+    assert_eq!(
+        error["message"],
+        "The command could not run now; nothing changed. Retry with the same request_id."
+    );
     assert!(error["detail"].is_null(), "{error}");
 }
 
 #[tokio::test]
-async fn six_repeats_leave_a_slot_for_other_deletes_and_ordinary_work() {
-    let mut fixture = WireFixture::start().await;
+async fn ninth_delete_replies_busy_while_eight_are_in_flight() {
+    let mut fixture = WireFixture::start_holding(&[108]).await;
     let first = fixture.prepare(fixture.ids[0], "leader", 10).await;
     let ninth = fixture.prepare(fixture.ids[1], "other", 11).await;
     let prompt = fixture.open_prompt(&first).await;
     fixture.fill_repeat_slots(&first).await;
-    fixture.refuse_excess_repeat(&first).await;
+    fixture.hold_request(108, &first).await;
+    assert_eq!(fixture.delete_slots(), (9, 8, 0));
     fixture.send(FrameType::Request, COMMAND, 109, ninth).await;
     assert_eq!(
         fixture.answer(109).await,
@@ -371,7 +429,9 @@ async fn six_repeats_leave_a_slot_for_other_deletes_and_ordinary_work() {
         "{}",
         ordinary[&111]
     );
-    assert_eq!(fixture.delete_slots(), (8, 7, 0));
+    assert_eq!(fixture.delete_slots(), (9, 8, 0));
+    fixture.release.add_permits(1);
+    assert_retryable_unavailable(fixture.next().await, 108);
 
     fixture
         .send(
@@ -386,6 +446,41 @@ async fn six_repeats_leave_a_slot_for_other_deletes_and_ordinary_work() {
 }
 
 #[tokio::test]
+async fn saturated_delete_pool_refuses_without_storing_the_request() {
+    let mut fixture = WireFixture::start_holding(&[108, 109]).await;
+    let first = fixture.prepare(fixture.ids[0], "leader", 10).await;
+    let excess = fixture.prepare(fixture.ids[1], "excess", 11).await;
+    fixture.open_prompt(&first).await;
+    fixture.fill_repeat_slots(&first).await;
+    fixture.hold_request(108, &first).await;
+    fixture.hold_request(109, &first).await;
+    assert_eq!(fixture.delete_slots(), (9, 9, 0));
+
+    fixture
+        .send(FrameType::Request, COMMAND, 110, excess.clone())
+        .await;
+    assert_retryable_unavailable(fixture.next().await, 110);
+    assert!(fixture.answers("excess").is_empty());
+    assert_eq!(fixture.delete_slots(), (9, 9, 0));
+
+    fixture.release.add_permits(2);
+    let mut released = [fixture.next().await, fixture.next().await];
+    released.sort_by_key(|frame| frame.header.corr);
+    for (frame, corr) in released.into_iter().zip(108..=109) {
+        assert_retryable_unavailable(frame, corr);
+    }
+    fixture.send(FrameType::Request, COMMAND, 111, excess).await;
+    assert_eq!(
+        fixture.answer(111).await,
+        json!({"outcome":"approval_busy"})
+    );
+    assert_eq!(
+        fixture.answers("excess"),
+        [r#"{"outcome":"approval_busy"}"#]
+    );
+}
+
+#[tokio::test]
 async fn three_thousand_delete_arrivals_drain_without_releasing_the_prompt() {
     let mut fixture = WireFixture::start().await;
     let first = fixture.prepare(fixture.ids[0], "leader", 10).await;
@@ -395,6 +490,16 @@ async fn three_thousand_delete_arrivals_drain_without_releasing_the_prompt() {
     let before = fixture.memories();
     let prompt = fixture.open_prompt(&first).await;
     fixture.fill_repeat_slots(&first).await;
+    fixture
+        .send(FrameType::Request, COMMAND, 9_999, malformed.clone())
+        .await;
+    let frame = fixture.next().await;
+    assert_eq!(
+        (frame.header.corr, frame.header.ty),
+        (9_999, FrameType::Error)
+    );
+    let error: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(error["code"], "invalid_params");
 
     // Send small bursts while the seven holders remain pinned. Unlike the
     // holders, each burst must drain completely before the daemon answers.
@@ -420,17 +525,21 @@ async fn three_thousand_delete_arrivals_drain_without_releasing_the_prompt() {
             if corr % 2 == 1 {
                 assert_eq!(frame.header.ty, FrameType::Error);
                 let error: Value = serde_json::from_slice(&frame.body).unwrap();
-                assert_eq!(error["code"], "invalid_params");
+                // A request refused before the handler gets a slot is not
+                // parsed. When admitted, the malformed run is still invalid.
+                if error["code"] != "invalid_params" {
+                    assert_retryable_unavailable(frame, corr);
+                }
             } else {
-                assert_excess_repeat(frame, corr);
+                assert_retryable_unavailable(frame, corr);
             }
             sampled_max = sampled_max.max(fixture.delete_slots().2);
         }
-        assert_eq!(fixture.delete_slots(), (8, 7, 0), "arrivals did not drain");
+        assert_eq!(fixture.delete_slots(), (9, 7, 0), "arrivals did not drain");
     }
-    assert!(
-        sampled_max < BURST as usize,
-        "waiting reached {sampled_max}"
+    assert_eq!(
+        sampled_max, 0,
+        "requests queued even though the pool refuses requests when full"
     );
     println!("3,000 arrivals while a prompt waited: sampled waiting maximum {sampled_max}, zero between bursts");
     assert_eq!(

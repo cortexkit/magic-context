@@ -9,7 +9,7 @@ pub(super) use confirmed::ask;
 pub(crate) use confirmed::Approval;
 pub(super) use wire::outcomes::{APPROVAL_BUSY, APPROVAL_UNAVAILABLE};
 
-pub(super) const DELETE_SLOTS: usize = 8;
+const DELETE_SLOTS: usize = 9;
 
 fn refusal(error: OperatorConfirmError) -> &'static str {
     use OperatorConfirmError as Error;
@@ -17,8 +17,7 @@ fn refusal(error: OperatorConfirmError) -> &'static str {
         Error::Declined => wire::outcomes::APPROVAL_DECLINED,
         Error::Backoff { .. } => APPROVAL_BUSY,
         Error::PresenceUnsupportedPlatform => APPROVAL_UNAVAILABLE,
-        // The pinned SDK reports both daemon-side prompt contention and a
-        // prompt that cannot be shown as PresenceUnavailable.
+        // A check that did not get a decision still leaves the delete unavailable.
         Error::PresenceUnavailable => APPROVAL_UNAVAILABLE,
         Error::SummaryInvalid => APPROVAL_UNAVAILABLE,
         Error::OperationInvalid => APPROVAL_UNAVAILABLE,
@@ -94,9 +93,11 @@ impl Command {
 }
 
 pub(crate) fn request_pools() -> RequestPools {
-    // Keep approval waits out of the ordinary pool. The SDK can still queue
-    // bursts before admission; the pending check may hold only seven slots.
-    RequestPools::new().with_long_held(DELETE_SLOTS, classify)
+    // Keep a slot for the handler to answer while eight requests are in flight.
+    // Beyond that, don't queue deletes behind a check that waits for a person.
+    RequestPools::new()
+        .with_long_held(DELETE_SLOTS, classify)
+        .with_long_held_wait_limit(0, |_| super::owner::unavailable_error())
 }
 
 fn classify(body: &[u8]) -> RequestClass {

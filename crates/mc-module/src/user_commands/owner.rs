@@ -824,9 +824,10 @@ impl PendingDelete {
                 if waiting.digest != key.digest {
                     return StartDelete::Answer(Ok(RunReply::new("request_conflict")));
                 }
-                // Keep one delete slot available for other arrivals. A
-                // cancelled listener drops its receiver and frees its place.
-                if waiting.reply.receiver_count() >= delete_approval::DELETE_SLOTS - 2 {
+                // Only six repeats can join a pending check. A cancelled
+                // listener drops its receiver and frees its place.
+                const MAX_REPEAT_JOINS: usize = 6;
+                if waiting.reply.receiver_count() >= MAX_REPEAT_JOINS {
                     return StartDelete::Answer(Err(excess_delete_repeat()));
                 }
                 let listener = waiting.reply.subscribe();
