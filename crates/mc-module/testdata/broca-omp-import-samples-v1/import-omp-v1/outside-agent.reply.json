@@ -1,0 +1,1 @@
+{"code":"import_path_refused","message":"the journal must resolve to sessions/<bucket>/<name>.jsonl in an Oh My Pi agent folder","detail":{"field":"source.path"}}

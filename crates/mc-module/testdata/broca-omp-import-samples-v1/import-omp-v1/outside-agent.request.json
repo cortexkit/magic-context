@@ -1,0 +1,1 @@
+{"method":"session.import","params":{"import_id":"outside-agent","origin":{"kind":"import","source_ref":"omp:synthetic-fixture"},"source":{"harness":"omp","path":"/tmp/broca-omp-samples/home/outside-agent.jsonl","session":"00000000-0000-4000-8000-00000000007e","sha256":"a74007d38f4faffbf63abda0af8ddc0c7d4b6b705768fb18652fb47eee3ee33f"},"tag_floor":40}}
