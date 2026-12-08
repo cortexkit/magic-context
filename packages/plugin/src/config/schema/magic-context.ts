@@ -1051,6 +1051,8 @@ export interface MagicContextConfig {
     /** TUI toast lifetime in milliseconds for Magic Context notifications. Default: 5000. */
     toast_duration_ms?: number;
     execute_threshold_percentage: number | { default: number; [modelKey: string]: number };
+    /** Optional middle water mark percentage at which Pi applies queued drops and reclaim heuristics once without waiting for the execute fold. 0 or unset disables. */
+    reclaim_threshold_percentage?: number | { default: number; [modelKey: string]: number };
     /** Absolute token thresholds per model. When set for a given model (or via `default`),
      *  this overrides `execute_threshold_percentage` for that model. Useful for hard caps
      *  matching provider input limits. Values above 90% × context_limit are clamped with a warning. */
@@ -1342,6 +1344,17 @@ export const MagicContextConfigSchema = z
             .default(DEFAULT_EXECUTE_THRESHOLD_PERCENTAGE)
             .describe(
                 'Context usage above which a pass counts as an execute pass. Queued drops and cleanup then apply on the next rewrite of the cached prompt (a new summary, a fold, /ctx-flush, or high pressure); the threshold does not start a rewrite for every queued drop. Number or per-model object ({ default: 65, "provider/model": 45 }). Values above 90 are rejected because the runtime caps at 90% of the output-reserved safe window (MAX_EXECUTE_THRESHOLD). Default: DEFAULT_EXECUTE_THRESHOLD_PERCENTAGE',
+            ),
+        reclaim_threshold_percentage: z
+            .union([
+                z.number().min(0).max(90, EXECUTE_THRESHOLD_CAP_MESSAGE),
+                z
+                    .object({ default: z.number().min(0).max(90, EXECUTE_THRESHOLD_CAP_MESSAGE) })
+                    .catchall(z.number().min(0).max(90, EXECUTE_THRESHOLD_CAP_MESSAGE)),
+            ])
+            .optional()
+            .describe(
+                'Optional middle water mark percentage at which Pi applies queued drops and reclaim heuristics once without waiting for the execute fold. 0 or unset disables this middle water mark (default behavior). Number or per-model object ({ default: 60, "provider/model": 50 }). Values above 90 are rejected because the runtime caps at 90% of the output-reserved safe window.',
             ),
         execute_threshold_tokens: z
             .object({

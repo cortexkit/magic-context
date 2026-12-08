@@ -90,6 +90,8 @@ export const RENDERED_PREFIXES: readonly string[] = [
  * omission was deliberate, not forgotten.
  */
 export const OMITTED_BY_DESIGN: Readonly<Record<string, string>> = {
+  reclaim_threshold_percentage:
+    "Pi-only middle water mark for queued reclaim; editable in Raw JSONC",
   rerank: "hosted reranking configuration; raw JSONC until a dedicated user-tier form is available",
   clear_reasoning_age: "deprecated and ignored; doctor removes it",
   ...Object.fromEntries(

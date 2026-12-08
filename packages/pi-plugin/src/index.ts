@@ -1571,6 +1571,7 @@ async function startPiMagicContextRuntime(
 		scheduler: {
 			executeThresholdPercentage: cfg.execute_threshold_percentage,
 			executeThresholdTokens: cfg.execute_threshold_tokens,
+			reclaimThresholdPercentage: cfg.reclaim_threshold_percentage,
 		},
 		historian: hist,
 		language: cfg.language,

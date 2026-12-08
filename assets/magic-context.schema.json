@@ -2141,6 +2141,34 @@
         }
       ]
     },
+    "reclaim_threshold_percentage": {
+      "description": "Optional middle water mark percentage at which Pi applies queued drops and reclaim heuristics once without waiting for the execute fold. 0 or unset disables this middle water mark (default behavior). Number or per-model object ({ default: 60, \"provider/model\": 50 }). Values above 90 are rejected because the runtime caps at 90% of the output-reserved safe window.",
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 90
+        },
+        {
+          "type": "object",
+          "properties": {
+            "default": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 90
+            }
+          },
+          "required": [
+            "default"
+          ],
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 90
+          }
+        }
+      ]
+    },
     "execute_threshold_tokens": {
       "description": "Absolute token thresholds per model. When matched, overrides execute_threshold_percentage for that model. Accepts `default` for all models or per-model keys. Values above 90% × context_limit are clamped with a warning log. Min 5_000, max 2_000_000.",
       "type": "object",

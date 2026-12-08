@@ -221,7 +221,10 @@ import {
 	estimateExecuteReclaimTokens,
 	maintainExecuteFloorMark,
 	originateExecuteReclaim,
+	RECLAIM_THRESHOLD_HYSTERESIS_DELTA,
 	readExecuteReclaimState,
+	readReclaimThresholdDisarmed,
+	setReclaimThresholdDisarmed,
 } from "@magic-context/core/hooks/magic-context/execute-reclaim";
 import { foldExecutesThisPass } from "@magic-context/core/hooks/magic-context/fold-execution-gate";
 import {
@@ -2068,6 +2071,9 @@ export interface PiSchedulerOptions {
 		default?: number;
 		[modelKey: string]: number | undefined;
 	};
+	reclaimThresholdPercentage?:
+		| number
+		| { default: number; [modelKey: string]: number };
 }
 
 export interface PiContextHandlerOptions {
@@ -6155,6 +6161,14 @@ export function registerPiContextHandler(
 			const { forceMaterializationPercentage } = escalationBands(
 				effectiveExecuteThresholdPercentage,
 			);
+			const effectiveReclaimThresholdPercentage =
+				schedulerConfig.reclaimThresholdPercentage !== undefined
+					? resolveExecuteThreshold(
+							schedulerConfig.reclaimThresholdPercentage,
+							modelKey,
+							0,
+						)
+					: 0;
 			// Fallback-path percentage correction: when we DIDN'T use persisted
 			// usage, `usagePercentage` is on Pi's raw denominator — which is wrong
 			// once we've corrected the limit (detected-overflow cap, or a sane
@@ -6706,6 +6720,7 @@ export function registerPiContextHandler(
 				// when the configured force percentage has not been reached.
 				forceMaterialization: forceMaterialization || isEmergency,
 				forceMaterializationPercentage,
+				reclaimThresholdPercentage: effectiveReclaimThresholdPercentage,
 				signedThinkingHold:
 					requestToolsChange === null &&
 					!richTextRowsRelease &&
@@ -10249,6 +10264,8 @@ interface RunPipelineArgs {
 	forceMaterialization?: boolean;
 	/** Resolved escalation band for this pass (defaults to 85 for test/direct callers). */
 	forceMaterializationPercentage?: number;
+	/** Resolved middle water mark percentage for queued reclaim (0 or omitted disables). */
+	reclaimThresholdPercentage?: number;
 	contextUsage: { percentage: number; inputTokens: number };
 	/**
 	 * One-shot signal that the injection cache should be invalidated and
@@ -11857,8 +11874,32 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// Deferred render requests and native marker retries do not prove that the
 	// served system/m[0]/m[1] prefix changed. A user flush is explicit permission;
 	// bounded execute reclaim is admitted separately after target checks below.
+	const reclaimThresholdPct = args.reclaimThresholdPercentage ?? 0;
+	let reclaimThresholdDisarmed =
+		!args.compactionOff && reclaimThresholdPct > 0
+			? readReclaimThresholdDisarmed(args.db, args.sessionId)
+			: false;
+	if (
+		reclaimThresholdDisarmed &&
+		(args.schedulerDecision === "execute" ||
+			foldExecutedThisPass ||
+			args.contextUsage.percentage <
+				Math.max(0, reclaimThresholdPct - RECLAIM_THRESHOLD_HYSTERESIS_DELTA))
+	) {
+		setReclaimThresholdDisarmed(args.db, args.sessionId, false);
+		reclaimThresholdDisarmed = false;
+	}
+	const reclaimThresholdTriggered =
+		!args.compactionOff &&
+		reclaimThresholdPct > 0 &&
+		args.schedulerDecision === "defer" &&
+		!foldExecutedThisPass &&
+		args.contextUsage.percentage >= reclaimThresholdPct &&
+		!reclaimThresholdDisarmed;
+
 	const rideSignals = {
 		executeReclaim: false,
+		reclaimThreshold: reclaimThresholdTriggered,
 		subagentExecute:
 			args.sessionMeta.isSubagent && args.schedulerDecision === "execute",
 		hardFold:
@@ -11896,6 +11937,9 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	};
 	let prefixMutationAllowed = prefixMutationPermitted(ridePermissionGate);
 	isCacheBustingPass = reclaimRidePermitted(rideSignals, ridePermissionGate);
+	if (reclaimThresholdTriggered && isCacheBustingPass) {
+		setReclaimThresholdDisarmed(args.db, args.sessionId, true);
+	}
 	let publishedWorkDrainAllowed = isCacheBustingPass;
 	// The served check (served-check.ts) compares the request this pass returns
 	// with the one served before it and needs the pass's permission to say
@@ -11956,6 +12000,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			systemPrefixChangedThisPass ||
 			requestToolListChanged ||
 			rideSignals.explicitFlush ||
+			rideSignals.reclaimThreshold === true ||
 			args.forceMaterialization === true ||
 			measuredSizeRefusal ||
 			hasPendingMaterializeSignal ||
@@ -12632,6 +12677,9 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	});
 	if (rideSignals.executeReclaim) {
 		isCacheBustingPass = reclaimRidePermitted(rideSignals, ridePermissionGate);
+	if (reclaimThresholdTriggered && isCacheBustingPass) {
+		setReclaimThresholdDisarmed(args.db, args.sessionId, true);
+	}
 		publishedWorkDrainAllowed = isCacheBustingPass;
 		noteServedPermission();
 		shouldRunHeuristics ||= isCacheBustingPass && args.heuristics !== undefined;
@@ -12777,7 +12825,13 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 					: foldBustsServedPrefixThisPass &&
 							args.schedulerDecision !== "execute"
 						? `m0_hard_fold (drain folded into executed m[0] bust, scheduler=${args.schedulerDecision})`
-						: `${reclaimRideLabel(rideSignals)} (scheduler=${args.schedulerDecision})`;
+						: rideSignals.reclaimThreshold &&
+								!rideSignals.hardFold &&
+								!rideSignals.force &&
+								!rideSignals.explicitFlush &&
+								!rideSignals.publishedHistory
+							? "reclaim_threshold"
+							: `${reclaimRideLabel(rideSignals)} (scheduler=${args.schedulerDecision})`;
 		const pendingOpsDepth = getPendingOpsCount(args.db, args.sessionId);
 		const pendingDecisionLog = `pending ops WILL APPLY — reason=${applyReason}, pendingOps=${pendingOpsDepth === null ? "not loaded (deferred pass)" : pendingOpsDepth} context=${args.contextUsage.percentage.toFixed(1)}%`;
 		sessionLog(args.sessionId, pendingDecisionLog);
@@ -13141,7 +13195,13 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			? "force_materialization"
 			: foldBustsServedPrefixThisPass && args.schedulerDecision !== "execute"
 				? `m0_hard_fold (drain folded into executed m[0] bust, scheduler=${args.schedulerDecision})`
-				: `${reclaimRideLabel(rideSignals)} (pendingOps=${pendingOps.length}, scheduler=${args.schedulerDecision})`;
+				: rideSignals.reclaimThreshold &&
+						!rideSignals.hardFold &&
+						!rideSignals.force &&
+						!rideSignals.explicitFlush &&
+						!rideSignals.publishedHistory
+					? "reclaim_threshold"
+					: `${reclaimRideLabel(rideSignals)} (pendingOps=${pendingOps.length}, scheduler=${args.schedulerDecision})`;
 		const heuristicsDecisionLog = `heuristics WILL RUN — reason=${reason}, context=${args.contextUsage.percentage.toFixed(1)}%, turn=n/a`;
 		sessionLog(args.sessionId, heuristicsDecisionLog);
 		pendingDecisionLogObserverForTests?.(heuristicsDecisionLog);
@@ -13195,6 +13255,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 					: args.sessionMeta.isSubagent || !routinePressureAlreadyApplied) ||
 				hasPendingMaterializeSignal ||
 				rideSignals.explicitFlush ||
+				rideSignals.reclaimThreshold === true ||
 				deferredMaterialize ||
 				independentMutationBeforeHeuristics;
 			let toolImageTokens: ReadonlyMap<string, number> | undefined;

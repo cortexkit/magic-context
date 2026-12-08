@@ -1318,6 +1318,171 @@ describe("Pi scheduler decision observability", () => {
 		}
 	});
 
+	it("applies queued reclaim once at reclaim_threshold_percentage with hysteresis and re-arms below threshold - delta", async () => {
+		const db = createTestDb();
+		const sessionId = "ses-reclaim-threshold-hysteresis";
+		const lines: string[] = [];
+		const restoreObserver =
+			contextHandlerInternals.setPendingDecisionLogObserverForTests((line) =>
+				lines.push(line),
+			);
+		try {
+			const fake = createFakePi();
+			registerPiContextHandler(fake.pi as never, {
+				db,
+				heuristics: {},
+				scheduler: {
+					executeThresholdPercentage: 85,
+					reclaimThresholdPercentage: 60,
+				},
+			});
+			const handler = fake.handlers.get("context") as Parameters<
+				typeof runPass
+			>[0];
+			const firstPass = [
+				userMessage("first", 1),
+				assistantMessage("answer", 2),
+			];
+			await runPass(handler, sessionId, firstPass);
+
+			// Below reclaimThresholdPercentage (50% < 60%): stays scheduler_defer.
+			lines.length = 0;
+			queuePendingOp(db, sessionId, 1, "drop");
+			updateSessionMeta(db, sessionId, {
+				lastContextPercentage: 50,
+				lastInputTokens: 50_000,
+				lastResponseTime: Date.now(),
+			});
+			await runPass(handler, sessionId, [
+				userMessage("second", 3),
+				assistantMessage("answer", 4),
+			]);
+			expect(lines).toContain(
+				"pending ops WILL NOT APPLY — reason=scheduler_defer pendingOps=1 context=50.0%",
+			);
+			expect(lines).toContain(
+				"heuristics WILL NOT RUN — reason=scheduler_defer",
+			);
+
+			// Crosses reclaimThresholdPercentage upward (61% >= 60%, < 85%): applies once.
+			lines.length = 0;
+			updateSessionMeta(db, sessionId, {
+				lastContextPercentage: 61,
+				lastInputTokens: 61_000,
+				lastResponseTime: Date.now(),
+			});
+			await runPass(handler, sessionId, [
+				userMessage("third", 5),
+				assistantMessage("answer", 6),
+			]);
+			expect(lines).toContain(
+				"pending ops WILL APPLY — reason=reclaim_threshold, pendingOps=1 context=61.0%",
+			);
+			expect(lines).toContain(
+				"heuristics WILL RUN — reason=reclaim_threshold, context=61.0%, turn=n/a",
+			);
+
+			// Still above threshold - delta (62% >= 55%): disarmed by hysteresis, stays scheduler_defer.
+			lines.length = 0;
+			queuePendingOp(db, sessionId, 3, "drop");
+			updateSessionMeta(db, sessionId, {
+				lastContextPercentage: 62,
+				lastInputTokens: 62_000,
+				lastResponseTime: Date.now(),
+			});
+			await runPass(handler, sessionId, [
+				userMessage("fourth", 7),
+				assistantMessage("answer", 8),
+			]);
+			expect(lines).toContain(
+				"pending ops WILL NOT APPLY — reason=scheduler_defer pendingOps=2 context=62.0%",
+			);
+			expect(lines).toContain(
+				"heuristics WILL NOT RUN — reason=scheduler_defer",
+			);
+
+			// Drops below threshold - delta (50% < 55%): re-arms without firing.
+			lines.length = 0;
+			updateSessionMeta(db, sessionId, {
+				lastContextPercentage: 50,
+				lastInputTokens: 50_000,
+				lastResponseTime: Date.now(),
+			});
+			await runPass(handler, sessionId, [
+				userMessage("fifth", 9),
+				assistantMessage("answer", 10),
+			]);
+			expect(lines).toContain(
+				"pending ops WILL NOT APPLY — reason=scheduler_defer pendingOps=2 context=50.0%",
+			);
+
+			// Crosses upward again (61% >= 60%): fires again.
+			lines.length = 0;
+			updateSessionMeta(db, sessionId, {
+				lastContextPercentage: 61,
+				lastInputTokens: 61_000,
+				lastResponseTime: Date.now(),
+			});
+			await runPass(handler, sessionId, [
+				userMessage("sixth", 11),
+				assistantMessage("answer", 12),
+			]);
+			expect(lines).toContain(
+				"pending ops WILL APPLY — reason=reclaim_threshold, pendingOps=2 context=61.0%",
+			);
+		} finally {
+			restoreObserver();
+			clearContextHandlerSession(sessionId);
+			closeQuietly(db);
+		}
+	});
+
+	it("disables middle-mark reclaim when reclaim_threshold_percentage is 0", async () => {
+		const db = createTestDb();
+		const sessionId = "ses-reclaim-threshold-disabled";
+		const lines: string[] = [];
+		const restoreObserver =
+			contextHandlerInternals.setPendingDecisionLogObserverForTests((line) =>
+				lines.push(line),
+			);
+		try {
+			const fake = createFakePi();
+			registerPiContextHandler(fake.pi as never, {
+				db,
+				heuristics: {},
+				scheduler: {
+					executeThresholdPercentage: 85,
+					reclaimThresholdPercentage: 0,
+				},
+			});
+			const handler = fake.handlers.get("context") as Parameters<
+				typeof runPass
+			>[0];
+			await runPass(handler, sessionId, [
+				userMessage("first", 1),
+				assistantMessage("answer", 2),
+			]);
+			lines.length = 0;
+			queuePendingOp(db, sessionId, 1, "drop");
+			updateSessionMeta(db, sessionId, {
+				lastContextPercentage: 65,
+				lastInputTokens: 65_000,
+				lastResponseTime: Date.now(),
+			});
+			await runPass(handler, sessionId, [
+				userMessage("second", 3),
+				assistantMessage("answer", 4),
+			]);
+			expect(lines).toContain(
+				"pending ops WILL NOT APPLY — reason=scheduler_defer pendingOps=1 context=65.0%",
+			);
+		} finally {
+			restoreObserver();
+			clearContextHandlerSession(sessionId);
+			closeQuietly(db);
+		}
+	});
+
 	it("drops explicitFlush from the label when only published history granted the pass", async () => {
 		const db = createTestDb();
 		const sessionId = "ses-decision-log-published-history-ride";

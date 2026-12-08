@@ -11,7 +11,10 @@ interface ExecuteReclaimState {
     heldPasses: number;
     floorOrdinal: number | null;
     floorPromptId: string | null;
+    reclaimThresholdDisarmed: boolean;
 }
+
+export const RECLAIM_THRESHOLD_HYSTERESIS_DELTA = 5;
 
 const NAMESPACE = "executeReclaim";
 const failedWrites = new WeakMap<Database, Set<string>>();
@@ -26,6 +29,7 @@ function parseState(lane: unknown): ExecuteReclaimState {
         heldPasses: typeof value?.heldPasses === "number" ? Math.max(0, value.heldPasses) : 0,
         floorOrdinal: typeof value?.floorOrdinal === "number" ? value.floorOrdinal : null,
         floorPromptId: typeof value?.floorPromptId === "string" ? value.floorPromptId : null,
+        reclaimThresholdDisarmed: value?.reclaimThresholdDisarmed === true,
     };
 }
 
@@ -67,7 +71,20 @@ export function clearExecuteReclaimState(db: Database, sessionId: string): void 
         heldPasses: 0,
         floorOrdinal: null,
         floorPromptId: null,
+        reclaimThresholdDisarmed: false,
     });
+}
+
+export function readReclaimThresholdDisarmed(db: Database, sessionId: string): boolean {
+    return readExecuteReclaimState(db, sessionId).reclaimThresholdDisarmed;
+}
+
+export function setReclaimThresholdDisarmed(
+    db: Database,
+    sessionId: string,
+    disarmed: boolean,
+): boolean {
+    return writeExecuteReclaimState(db, sessionId, { reclaimThresholdDisarmed: disarmed });
 }
 
 export function maintainExecuteFloorMark(

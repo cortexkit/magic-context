@@ -93,6 +93,26 @@ describe("MagicContextConfigSchema", () => {
             ).toBe(false);
         });
 
+        it("accepts reclaim_threshold_percentage from 0-90 or per-model map and rejects > 90", () => {
+            expect(
+                MagicContextConfigSchema.safeParse({ reclaim_threshold_percentage: 0 }).success,
+            ).toBe(true);
+            expect(
+                MagicContextConfigSchema.safeParse({ reclaim_threshold_percentage: 60 }).success,
+            ).toBe(true);
+            expect(
+                MagicContextConfigSchema.safeParse({
+                    reclaim_threshold_percentage: { default: 60, "deepseek/deepseek-flash": 50 },
+                }).success,
+            ).toBe(true);
+            expect(
+                MagicContextConfigSchema.safeParse({ reclaim_threshold_percentage: 91 }).success,
+            ).toBe(false);
+            expect(
+                MagicContextConfigSchema.safeParse({ reclaim_threshold_percentage: -1 }).success,
+            ).toBe(false);
+        });
+
         it("accepts numeric and per-model output reserves including zero", () => {
             expect(MagicContextConfigSchema.parse({ output_reserve: 0 }).output_reserve).toBe(0);
             expect(

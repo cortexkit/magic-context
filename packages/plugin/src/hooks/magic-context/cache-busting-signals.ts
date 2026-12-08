@@ -49,6 +49,8 @@ export interface ReclaimRideSignals {
     publishedHistory: boolean;
     subagentExecute?: boolean;
     executeReclaim?: boolean;
+    /** Middle water mark crossed upward: apply queued drops and reclaim heuristics once. */
+    reclaimThreshold?: boolean;
     servedShapeRepair?: boolean;
     /**
      * A change to bytes already sent was saved and no served main request has
@@ -67,6 +69,7 @@ export function hasReclaimRide(signals: ReclaimRideSignals): boolean {
         signals.publishedHistory ||
         signals.subagentExecute === true ||
         signals.executeReclaim === true ||
+        signals.reclaimThreshold === true ||
         signals.servedShapeRepair === true ||
         signals.unservedRewrite === true
     );
@@ -121,6 +124,7 @@ const RECLAIM_RIDE_NAMES = [
     "publishedHistory",
     "subagentExecute",
     "executeReclaim",
+    "reclaimThreshold",
     "servedShapeRepair",
     "unservedRewrite",
 ] as const;
