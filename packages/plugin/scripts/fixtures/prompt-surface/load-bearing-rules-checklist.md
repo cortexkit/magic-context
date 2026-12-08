@@ -253,7 +253,7 @@ Applicability is calculated from the fragment's `composedIn`/`statusByVariant` m
 - **Operative condition:** The agent has finished using a large output, logical step, or context area.
 - **Mechanism:** Consider ctx_reduce after acted-on reads, completed logical steps, before major context switches, and before the turn ends.
 - **Consequence:** The working set stays lean without changing task scope.
-- **Source evidence:** `Stamp as soon as an item has served its purpose`
+- **Source evidence:** `Stamp only when it costs nothing extra`
 
 | Variant | Applicability status |
 | --- | --- |
@@ -517,7 +517,7 @@ Applicability is calculated from the fragment's `composedIn`/`statusByVariant` m
 - **Operative condition:** The agent has acted on raw exploration or changes task area.
 - **Mechanism:** Reduce after acted-on reads/searches, completed logical steps, and before major context switches.
 - **Consequence:** Intermediate evidence is reclaimed at meaningful boundaries.
-- **Source evidence:** `Stamp as soon as an item has served its purpose`
+- **Source evidence:** `Stamp only when it costs nothing extra`
 
 | Variant | Applicability status |
 | --- | --- |
@@ -541,7 +541,7 @@ Applicability is calculated from the fragment's `composedIn`/`statusByVariant` m
 - **Operative condition:** A large read, search, diagnostic, build, or test output has already been analyzed.
 - **Mechanism:** Drop the raw output after acting on it; retain unresolved errors and current work context.
 - **Consequence:** Useful evidence remains while redundant volume is removed.
-- **Source evidence:** `Stamp as soon as an item has served its purpose`
+- **Source evidence:** `Stamp only when it costs nothing extra`
 
 | Variant | Applicability status |
 | --- | --- |
@@ -565,7 +565,7 @@ Applicability is calculated from the fragment's `composedIn`/`statusByVariant` m
 - **Operative condition:** The agent is selecting content to retain.
 - **Mechanism:** Keep task requirements, constraints, recent errors, unresolved decisions, active work, and files being edited.
 - **Consequence:** The current task remains grounded after reduction.
-- **Source evidence:** `Stamp as soon as an item has served its purpose`
+- **Source evidence:** `Stamp only when it costs nothing extra`
 
 | Variant | Applicability status |
 | --- | --- |
@@ -589,7 +589,7 @@ Applicability is calculated from the fragment's `composedIn`/`statusByVariant` m
 - **Operative condition:** The agent can choose between broad and focused context operations.
 - **Mechanism:** Prefer many small targeted operations and keep the working set tidy as routine maintenance.
 - **Consequence:** Reduction avoids broad irreversible-looking guesses.
-- **Source evidence:** `Stamp as soon as an item has served its purpose`
+- **Source evidence:** `Stamp only when it costs nothing extra`
 
 | Variant | Applicability status |
 | --- | --- |

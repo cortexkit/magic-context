@@ -326,7 +326,7 @@ describe("buildMagicContextSection — prompt-surface composition", () => {
         expect(explicitFull).toBe(implicit);
         expect(light).not.toBe(implicit);
         expect(light).toContain("### Your desk");
-        expect(light).toContain("Stamp as soon as an item has served its purpose, silently");
+        expect(light).toContain("Stamp only alongside a call you are making anyway");
         expect(light).toContain("DO NOT mimic this style");
         expect(light).toContain("Keep code, identifiers, file paths");
         expect(light).not.toContain("### Reduction Triggers");

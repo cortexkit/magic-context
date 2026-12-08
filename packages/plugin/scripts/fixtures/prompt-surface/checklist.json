@@ -383,7 +383,7 @@
         "file": "packages/plugin/src/agents/magic-context-prompt.ts",
         "symbol": "GENERIC_SECTION",
         "lines": "110-125",
-        "evidence": "Stamp as soon as an item has served its purpose"
+        "evidence": "Stamp only when it costs nothing extra"
       },
       "sharedAcrossPresets": false,
       "composedIn": [
@@ -808,7 +808,7 @@
       "operativeCondition": "The agent has finished using a large output, logical step, or context area.",
       "mechanism": "Consider ctx_reduce after acted-on reads, completed logical steps, before major context switches, and before the turn ends.",
       "consequence": "The working set stays lean without changing task scope.",
-      "evidence": "Stamp as soon as an item has served its purpose"
+      "evidence": "Stamp only when it costs nothing extra"
     },
     {
       "id": "G-011",
@@ -929,7 +929,7 @@
       "operativeCondition": "The agent has acted on raw exploration or changes task area.",
       "mechanism": "Reduce after acted-on reads/searches, completed logical steps, and before major context switches.",
       "consequence": "Intermediate evidence is reclaimed at meaningful boundaries.",
-      "evidence": "Stamp as soon as an item has served its purpose"
+      "evidence": "Stamp only when it costs nothing extra"
     },
     {
       "id": "G-022",
@@ -940,7 +940,7 @@
       "operativeCondition": "A large read, search, diagnostic, build, or test output has already been analyzed.",
       "mechanism": "Drop the raw output after acting on it; retain unresolved errors and current work context.",
       "consequence": "Useful evidence remains while redundant volume is removed.",
-      "evidence": "Stamp as soon as an item has served its purpose"
+      "evidence": "Stamp only when it costs nothing extra"
     },
     {
       "id": "G-023",
@@ -951,7 +951,7 @@
       "operativeCondition": "The agent is selecting content to retain.",
       "mechanism": "Keep task requirements, constraints, recent errors, unresolved decisions, active work, and files being edited.",
       "consequence": "The current task remains grounded after reduction.",
-      "evidence": "Stamp as soon as an item has served its purpose"
+      "evidence": "Stamp only when it costs nothing extra"
     },
     {
       "id": "G-024",
@@ -962,7 +962,7 @@
       "operativeCondition": "The agent can choose between broad and focused context operations.",
       "mechanism": "Prefer many small targeted operations and keep the working set tidy as routine maintenance.",
       "consequence": "Reduction avoids broad irreversible-looking guesses.",
-      "evidence": "Stamp as soon as an item has served its purpose"
+      "evidence": "Stamp only when it costs nothing extra"
     },
     {
       "id": "G-025",
