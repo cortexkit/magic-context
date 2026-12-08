@@ -56,7 +56,7 @@ pub(crate) fn result_bytes(value: Value) -> Vec<u8> {
 }
 
 pub(crate) fn memory_packs(context: Option<&crate::memory_profile::MemoryContext>) -> Value {
-    json!({"project":crate::memory_categories::pack_state(context)})
+    json!({"project":crate::memory_categories::app_pack_state(context)})
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

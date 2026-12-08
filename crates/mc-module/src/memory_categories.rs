@@ -283,6 +283,31 @@ pub(crate) struct PackState<'a> {
     pub publisher: Option<&'a Value>,
 }
 
+/// The apps show the stored choice, not whether this process has fetched it
+/// yet. Admission and nightly work still require a usable local chain.
+pub(crate) fn app_pack_state(context: Option<&MemoryContext>) -> PackState<'_> {
+    let Some(context) = context.filter(|context| {
+        crate::memory_profile::project::origin(context) == Some("catalog")
+            && context.profile.state == "resolved"
+            && !context.loading
+    }) else {
+        return pack_state(context);
+    };
+    PackState {
+        state: "chosen",
+        name: context.profile.name.as_deref(),
+        version: context.profile.version.as_deref(),
+        reason: None,
+        origin: Some("catalog"),
+        publisher: context
+            .profile
+            .pin
+            .as_ref()
+            .and_then(|pin| pin.get("publisher"))
+            .filter(|value| value.is_object()),
+    }
+}
+
 /// Describe the pack used for writes, not the pack used to render prompts.
 /// A refused choice must not report the coding pack that renders in its place.
 pub(crate) fn pack_state(context: Option<&MemoryContext>) -> PackState<'_> {

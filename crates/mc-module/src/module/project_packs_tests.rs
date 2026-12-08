@@ -10,6 +10,130 @@ use crate::memory_profile::pack_fixtures::{compiled, compiled_at, legal, Built};
 use super::memory_context_recording::{pack_identity, record, Client, Fixture, Reply, PROJECT};
 use super::*;
 
+/// R7: the app pack projection for each record shape, next to the v38 sample
+/// set's member names.
+#[tokio::test(start_paused = true)]
+async fn probe_app_pack_projection_per_record_shape() {
+    let samples = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/mc-app-read-samples-v38"
+    );
+    let sample = |name: &str| -> Value {
+        let value: Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{samples}/meta-memory-pack-{name}.json")).unwrap(),
+        )
+        .unwrap();
+        value["response"]["result"]["row"]["memory_packs"]["project"].clone()
+    };
+    let keys = |value: &Value| -> Vec<String> {
+        let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    let legal = legal_project(|_| {});
+    let newer = compiled_at(1, "90.0.0");
+    let cases: Vec<(&str, Value, Vec<Built>, Option<&str>)> = vec![
+        (
+            "built-in",
+            record(&compiled(1), true),
+            vec![],
+            Some("built-in"),
+        ),
+        (
+            "catalog-third-party",
+            record(&legal.pack, true),
+            vec![legal.clone()],
+            Some("catalog-third-party"),
+        ),
+        (
+            "catalog-certified",
+            record(&newer.pack, true),
+            vec![newer.clone()],
+            Some("catalog-certified"),
+        ),
+        (
+            "catalog-unavailable",
+            record(&legal.pack, false),
+            vec![],
+            Some("catalog-unavailable"),
+        ),
+        (
+            "blocked-catalog",
+            blocked_record(&legal.pack),
+            vec![],
+            Some("blocked-catalog"),
+        ),
+        (
+            "blocked-built-in",
+            blocked_record(&compiled(1)),
+            vec![],
+            Some("blocked-built-in"),
+        ),
+        (
+            "unavailable-built-in",
+            record(&compiled(1), false),
+            vec![],
+            Some("unavailable-built-in"),
+        ),
+        (
+            "unset",
+            crate::memory_context::project_pack_tests::project_pack_reply("unset")["result"]
+                ["project_pack"]
+                .clone(),
+            vec![],
+            Some("chosen"),
+        ),
+    ];
+    let mut mismatches = Vec::new();
+    for (name, value, served, sample_name) in cases {
+        let fixture = Fixture::new(Reply::NoPin);
+        fixture.record(value);
+        for built in served {
+            fixture.serve(built);
+        }
+        let module = fixture.start();
+        fixture.setup(&module).await;
+        let meta = module
+            .inner
+            .app_read
+            .read(
+                "session_data.read",
+                json!({"section":"meta","session":fixture.route.session}),
+            )
+            .await
+            .unwrap();
+        let stats = module
+            .inner
+            .app_read
+            .read("memories.stats", json!({"level":"project","owner":PROJECT}))
+            .await
+            .unwrap();
+        let emitted = meta["row"]["memory_packs"]["project"].clone();
+        println!("probe projection {name}: meta {emitted}");
+        println!(
+            "probe projection {name}: stats {}",
+            stats["memory_packs"]["project"]
+        );
+        if stats["memory_packs"]["project"] != emitted {
+            mismatches.push(format!("{name}: stats differs from meta"));
+        }
+        if let Some(sample_name) = sample_name {
+            let expected = sample(sample_name);
+            if keys(&expected) != keys(&emitted)
+                || expected["state"] != emitted["state"]
+                || expected.get("origin") != emitted.get("origin")
+                || expected.get("reason") != emitted.get("reason")
+            {
+                mismatches.push(format!("{name}: emitted {emitted} has another shape than sample {sample_name} {expected}"));
+            }
+        }
+    }
+    for mismatch in &mismatches {
+        println!("probe projection mismatch: {mismatch}");
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
 fn saved(module: &Module<Client>, key: &SessionRef) -> crate::memory_profile::MemoryContext {
     module
         .inner
@@ -42,6 +166,56 @@ fn blocked_record(pack: &crate::memory_profile::fetch::PackRef) -> Value {
     let mut value = record(pack, true);
     value["status"] = json!({"blocked":true,"state":"revoked"});
     value
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_app_reads_show_the_stored_catalog_choice_without_loading_it() {
+    for (pack, publisher) in [
+        (legal_project(|_| {}), "@acme"),
+        (compiled_at(1, "90.0.0"), "@cortexkit"),
+    ] {
+        let fixture = Fixture::new(Reply::NoPin);
+        let name = pack.id().name.clone();
+        let version = pack.id().version.clone();
+        fixture.record(record(&pack.pack, true));
+        fixture.serve(pack);
+        let module = fixture.start();
+        fixture.setup(&module).await;
+        drop(module);
+        let restarted = fixture.start();
+        let before = fixture.catalog_reads();
+        let meta = restarted
+            .app_read()
+            .read(
+                "session_data.read",
+                json!({"section":"meta","session":fixture.route.session}),
+            )
+            .await
+            .unwrap();
+        let stats = restarted
+            .app_read()
+            .read("memories.stats", json!({"level":"project","owner":PROJECT}))
+            .await
+            .unwrap();
+        let pack = &meta["row"]["memory_packs"]["project"];
+        assert_eq!(pack, &stats["memory_packs"]["project"]);
+        assert_eq!(pack["state"], "chosen");
+        assert_eq!(pack["origin"], "catalog");
+        assert_eq!(pack["name"], name);
+        assert_eq!(pack["version"], version);
+        assert_eq!(pack["publisher"]["scope"], publisher);
+        assert!(pack.get("reason").is_none());
+        assert_eq!(
+            fixture.catalog_reads(),
+            before,
+            "displaying a stored choice fetches nothing"
+        );
+        let stored = saved(&restarted, &fixture.route.session);
+        assert!(stored.loaded.is_none());
+        if publisher == "@acme" {
+            assert!(crate::memory_categories::refusal(&stored).is_some());
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
