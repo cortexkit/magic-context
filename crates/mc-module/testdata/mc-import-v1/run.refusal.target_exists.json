@@ -1,0 +1,4 @@
+{
+  "code": "target_exists",
+  "message": "The destination already has session data."
+}

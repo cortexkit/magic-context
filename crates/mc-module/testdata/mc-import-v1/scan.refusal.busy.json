@@ -1,0 +1,7 @@
+{
+  "code": "busy",
+  "message": "The import service is busy. Try again.",
+  "detail": {
+    "retry_after_ms": 2000
+  }
+}

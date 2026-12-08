@@ -1,0 +1,7 @@
+{
+  "code": "store_unavailable",
+  "message": "The private snapshot could not be upgraded.",
+  "detail": {
+    "cause": "migration_failed"
+  }
+}

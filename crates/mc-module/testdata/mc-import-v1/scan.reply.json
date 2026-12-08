@@ -1,0 +1,83 @@
+{
+  "result": {
+    "store": {
+      "state": "plugin",
+      "schema": 105
+    },
+    "listings": {
+      "thalamus": "ok",
+      "model_runner": "unavailable"
+    },
+    "opencode1_chats": 3,
+    "chats": [
+      {
+        "harness": "opencode2",
+        "session": "ses_legacy_example",
+        "title": "A chat with history",
+        "folder": "/projects/example",
+        "created_ms": 1700000000000,
+        "updated_ms": 1700000005000,
+        "messages": 9,
+        "subagent": "no",
+        "history": {
+          "summaries": 2,
+          "highest_tag": 33
+        },
+        "importable": true,
+        "reason": null,
+        "code": null,
+        "imported": null
+      },
+      {
+        "harness": "opencode2",
+        "session": "ses_unsupported",
+        "title": "An earlier OpenCode writer",
+        "folder": "/projects/example",
+        "created_ms": 1700000000000,
+        "updated_ms": 1700000004000,
+        "messages": 9,
+        "subagent": "no",
+        "history": null,
+        "importable": false,
+        "reason": "unsupported",
+        "code": "unproven_version",
+        "imported": null
+      },
+      {
+        "harness": "pi",
+        "session": "ses_imported",
+        "title": "An imported Pi chat",
+        "folder": "/projects/example",
+        "created_ms": 1700000000000,
+        "updated_ms": 1700000003000,
+        "messages": 9,
+        "subagent": "maybe",
+        "history": null,
+        "importable": false,
+        "reason": "imported",
+        "code": null,
+        "imported": {
+          "agent_id": "agent-existing",
+          "session_ref": "session:existing/pi",
+          "at_ms": 1700000006000
+        }
+      },
+      {
+        "harness": "pi",
+        "session": "ses_retired",
+        "title": "An import retired later",
+        "folder": "/projects/example",
+        "created_ms": 1700000000000,
+        "updated_ms": 1700000002000,
+        "messages": 9,
+        "subagent": "no",
+        "history": null,
+        "importable": false,
+        "reason": "retired",
+        "code": null,
+        "imported": null
+      }
+    ],
+    "next": "mci1.eyJ0aGFsYW11cyI6eyJzdGF0ZSI6ImV4aGF1c3RlZCJ9LCJtb2RlbF9ydW5uZXIiOnsic3RhdGUiOiJzdGFydCJ9fQ"
+  }
+}

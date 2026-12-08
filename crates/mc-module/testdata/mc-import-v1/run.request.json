@@ -1,0 +1,26 @@
+{
+  "method": "import.run",
+  "params": {
+    "import_id": "import-example",
+    "source": {
+      "harness": "opencode2",
+      "session": "ses_legacy_example"
+    },
+    "destination": {
+      "harness": "opencode2",
+      "session": "ses_installed_example",
+      "runner": "thalamus",
+      "session_ref": "session:example/opaque"
+    },
+    "project_id": "pj-example",
+    "agent_id": "agent-example",
+    "list": {
+      "served_by": "destination",
+      "id": "list-example",
+      "messages": 9,
+      "bytes": 1039,
+      "sha256": "8c5f59c268a6e9c03f6f748b0bc7ac9484925fe5d02e643f58f0f6947f06c719"
+    },
+    "floor": 33
+  }
+}

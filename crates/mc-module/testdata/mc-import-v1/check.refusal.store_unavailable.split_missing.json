@@ -1,0 +1,7 @@
+{
+  "code": "store_unavailable",
+  "message": "The module store is not separate from the old store.",
+  "detail": {
+    "cause": "split_missing"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "code": "already_imported",
+  "message": "This chat already has an import.",
+  "detail": {
+    "import_id": "import-existing",
+    "agent_id": "agent-existing",
+    "session_ref": "session:existing/pi"
+  }
+}

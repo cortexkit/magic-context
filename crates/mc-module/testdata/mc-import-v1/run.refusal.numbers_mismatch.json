@@ -1,0 +1,7 @@
+{
+  "code": "numbers_mismatch",
+  "message": "The installed tag numbers no longer match the floor.",
+  "detail": {
+    "floor": 35
+  }
+}

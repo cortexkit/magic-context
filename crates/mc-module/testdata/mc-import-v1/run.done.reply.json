@@ -1,0 +1,49 @@
+{
+  "result": {
+    "done": {
+      "view": {
+        "version": 1,
+        "checksum": "2ab9ccdb63f03de99bd98bbb53e31f3f7c3366abd10cb15eb5d90cddf0d08c43",
+        "edits": [
+          {
+            "since": 1,
+            "op": "insert",
+            "at": "start",
+            "message": {
+              "id": "magic-context:m0",
+              "role": "user",
+              "texts": [
+                "<session-history>\n## 1-6 · Summary\nContent\n</session-history>"
+              ]
+            }
+          },
+          {
+            "since": 1,
+            "op": "insert",
+            "at": "start",
+            "message": {
+              "id": "magic-context:m1",
+              "role": "user",
+              "texts": [
+                "<session-history-since>(no new content since last materialization)</session-history-since>"
+              ]
+            }
+          },
+          {
+            "since": 1,
+            "op": "cut",
+            "through": "cc-d"
+          }
+        ]
+      },
+      "tag_checkpoint": 42,
+      "summaries": 1,
+      "summaries_left_out": 1,
+      "tail_messages": 3,
+      "queued_drops_applied": 0,
+      "tags_left_out": 2,
+      "tags_unresolved": 1,
+      "alignment_warnings": 3
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "code": "list_mismatch",
+  "message": "The installed message list does not align with the old history.",
+  "detail": {
+    "cause": "omp_offset_conflict"
+  }
+}

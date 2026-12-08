@@ -1,0 +1,7 @@
+{
+  "code": "not_found",
+  "message": "The source harness is not supported.",
+  "detail": {
+    "harness": "example-unknown"
+  }
+}

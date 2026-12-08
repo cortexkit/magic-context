@@ -1,0 +1,7 @@
+{
+  "code": "invalid_params",
+  "message": "An import parameter is invalid.",
+  "detail": {
+    "field": "params"
+  }
+}

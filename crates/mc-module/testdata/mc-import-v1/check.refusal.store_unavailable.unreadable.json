@@ -1,0 +1,7 @@
+{
+  "code": "store_unavailable",
+  "message": "The old store could not be read.",
+  "detail": {
+    "cause": "unreadable"
+  }
+}

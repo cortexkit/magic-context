@@ -89,6 +89,7 @@ mod health;
 #[cfg(test)]
 #[path = "../../../packages/dashboard/src-tauri/src/historian_telemetry.rs"]
 mod historian_telemetry_reader;
+pub mod import;
 pub mod index;
 pub mod injection;
 pub mod js_text;

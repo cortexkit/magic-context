@@ -1,0 +1,18 @@
+{
+  "result": {
+    "done": {
+      "memories": 6,
+      "notes": 2,
+      "primers": 1,
+      "commits": 12,
+      "user_memories": 3,
+      "already_present": {
+        "memories": 4,
+        "notes": 0,
+        "primers": 1,
+        "commits": 2,
+        "user_memories": 1
+      }
+    }
+  }
+}

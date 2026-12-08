@@ -1,0 +1,8 @@
+{
+  "code": "folder_key_unavailable",
+  "message": "The legacy project key could not be resolved.",
+  "detail": {
+    "folder": "/projects/example",
+    "reason": "git timed out"
+  }
+}

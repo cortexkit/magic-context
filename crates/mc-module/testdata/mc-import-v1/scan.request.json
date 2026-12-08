@@ -1,0 +1,7 @@
+{
+  "method": "import.scan",
+  "params": {
+    "cursor": "mci1.eyJ0aGFsYW11cyI6eyJzdGF0ZSI6ImFmdGVyIiwiY3Vyc29yIjoidC1wYWdlLTIifSwibW9kZWxfcnVubmVyIjp7InN0YXRlIjoic3RhcnQifX0",
+    "limit": 4
+  }
+}
