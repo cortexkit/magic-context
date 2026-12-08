@@ -2,6 +2,7 @@
 
 pub mod list;
 pub mod old_store;
+pub mod service;
 pub mod snapshot;
 pub(crate) mod tables;
 pub mod wire;

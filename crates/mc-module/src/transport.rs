@@ -218,6 +218,12 @@ fn build_manifest(
             .map(str::to_owned)
             .collect(),
     });
+    provides.push(ProviderRole::InternalService {
+        service_id: crate::import::SERVICE_ID.into(),
+        transport: subc_protocol::manifest::InternalTransport::Bulk,
+        agent_facing: false,
+        operations: crate::import::OPS.into_iter().map(str::to_owned).collect(),
+    });
     // Entorhinal checks and prefetches every memory pack it installs through
     // this service, once the module claims the memory-pack consumer
     // capability below. Both go together: a claim without the service would
@@ -1969,6 +1975,8 @@ pub struct Handler {
     /// Every bound `mc-harness-switch/v1` route, by channel. Only
     /// prefrontal's module binds one ([`harness_switch_admission`]).
     switch_bound: Mutex<HashSet<u16>>,
+    import_bound: Mutex<HashMap<u16, crate::import::service::Caller>>,
+    import_service: crate::import::service::Service,
     /// Every `summarizer.watch` streaming on a harness switch route, by
     /// channel and chat, with the id of its registration and the sender
     /// that ends it (`summarizer.unwatch`, a newer watch of the chat there,
@@ -2344,6 +2352,39 @@ fn harness_switch_route(request: &RouteBindRequest) -> bool {
     matches!(&request.target, RouteTarget::InternalService { service_id, .. } if service_id == crate::harness_switch::SERVICE_ID)
 }
 
+fn import_route(request: &RouteBindRequest) -> bool {
+    matches!(&request.target, RouteTarget::InternalService { service_id, .. } if service_id == crate::import::SERVICE_ID)
+}
+
+fn import_admission(request: &RouteBindRequest) -> Result<crate::import::service::Caller, Refusal> {
+    use crate::import::service::Caller;
+    if matches!(&request.target, RouteTarget::InternalService { module_id, .. } if module_id == crate::MODULE_ID)
+        && !crate::docs_proposals::flow::flow_scoped(request.scope.as_ref())
+    {
+        match &request.principal {
+            Some(Principal::Reserved { module_id }) if module_id == "prefrontal" => {
+                return Ok(Caller::Prefrontal);
+            }
+            Some(Principal::Direct)
+                if request
+                    .peer
+                    .operator_app
+                    .as_ref()
+                    .map(|stamp| stamp.app.as_str())
+                    == Some("alfonso-desktop") =>
+            {
+                return Ok(Caller::Desktop);
+            }
+            _ => {}
+        }
+    }
+    Err(Refusal::new(
+        "caller_forbidden",
+        "Only Prefrontal or the local Alfonso Desktop may open a non-flow import route to ck-mc.",
+        None,
+    ))
+}
+
 fn catalog_consumer_route(request: &RouteBindRequest) -> bool {
     matches!(&request.target, RouteTarget::InternalService { service_id, .. } if service_id == crate::memory_profile::consumer::SERVICE_ID)
 }
@@ -2572,9 +2613,9 @@ impl Handler {
     }
 
     /// The answer of every route that needs no more of the request than its
-    /// channel and body, in the order `handle` asks them: the pack preview,
-    /// the catalog consumer, flows, the attribution read and commands. A
-    /// command that deletes data asks the computer's check through `check`.
+    /// channel and body: import, the pack preview, the catalog consumer,
+    /// flows, the attribution read and commands. `check` supplies the delete
+    /// approval for commands that remove data.
     /// `None` leaves the request to the session and tool routes, which need
     /// the request's context.
     async fn routed(
@@ -2583,6 +2624,9 @@ impl Handler {
         body: &[u8],
         check: crate::user_commands::delete_approval::Check<'_>,
     ) -> Option<HandlerOutcome> {
+        if let Some(answer) = self.import_request(channel, body).await {
+            return Some(answer);
+        }
         let answer = match self.pack_preview_dispatch(channel, body).await {
             Some(answer) => Some(answer),
             None => self.catalog_consumer_dispatch(channel, body).await,
@@ -2676,6 +2720,8 @@ impl Handler {
             context_bound: Mutex::default(),
             agent_data_bound: Mutex::default(),
             switch_bound: Mutex::default(),
+            import_bound: Mutex::default(),
+            import_service: crate::import::service::Service::default(),
             switch_watches: Mutex::default(),
             flow_bound: Mutex::default(),
             flow_logs: ReadLogWindows::default(),
@@ -2686,6 +2732,19 @@ impl Handler {
     pub fn with_bus(mut self, bus: Arc<crate::bus::Bus>) -> Self {
         self.bus = Some(bus);
         self
+    }
+
+    async fn import_request(&self, channel: u16, body: &[u8]) -> Option<HandlerOutcome> {
+        let caller = self
+            .import_bound
+            .lock()
+            .expect("import routes")
+            .get(&channel)
+            .copied()?;
+        Some(match self.import_service.handle(caller, body).await {
+            Ok(bytes) => HandlerOutcome::Response(bytes),
+            Err(error) => refusal_outcome(error),
+        })
     }
 
     /// A request on a flow-scoped route: the flow operation's answer, or the
@@ -3648,6 +3707,10 @@ impl ModuleHandler for Handler {
             .lock()
             .expect("harness switch routes")
             .remove(&request.handle.channel);
+        self.import_bound
+            .lock()
+            .expect("import routes")
+            .remove(&request.handle.channel);
         // Dropping a watch's sender ends its stream.
         self.switch_watches
             .lock()
@@ -3715,6 +3778,21 @@ impl ModuleHandler for Handler {
                     );
                     BindDecision::reject(refusal.code, refusal.message)
                 }
+            };
+        }
+        // Import checks the daemon's principal and its attestation of the
+        // local desktop app. The generic app path also admits relays, and the
+        // flow path serves different operations.
+        if import_route(request) {
+            return match import_admission(request) {
+                Ok(caller) => {
+                    self.import_bound
+                        .lock()
+                        .expect("import routes")
+                        .insert(request.handle.channel, caller);
+                    BindDecision::accept()
+                }
+                Err(refusal) => BindDecision::reject(refusal.code, refusal.message),
             };
         }
         // Then: a route bound under a flow's scope reaches the flow
