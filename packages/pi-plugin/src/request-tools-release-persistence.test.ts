@@ -12,7 +12,10 @@ import {
 	_resetHarnessForTesting,
 	setHarness,
 } from "@magic-context/core/shared/harness";
-import { resolveInputCapAdmission } from "@magic-context/core/shared/models-dev-cache";
+import {
+	resolveInputCapAdmission,
+	setInputCapConfig,
+} from "@magic-context/core/shared/models-dev-cache";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
 	clearContextHandlerSession,
@@ -53,7 +56,7 @@ afterEach(() => {
 		rmSync(root, { recursive: true, force: true });
 });
 
-function fixture(name: string, inputCap?: number) {
+function fixture(name: string) {
 	const parent = join(tmpdir(), "magic-context", "request-tools-persistence");
 	mkdirSync(parent, { recursive: true });
 	const root = createTestTempDirFromPath(join(parent, `pi-${name}-`));
@@ -93,7 +96,6 @@ function fixture(name: string, inputCap?: number) {
 		},
 		heuristics: { keepReasoningTokens: 2000 },
 		scheduler: { executeThresholdPercentage: 65 },
-		...(inputCap !== undefined ? { inputCap } : {}),
 	});
 	const anthropic = (content: unknown[]) => ({
 		provider: "anthropic",
@@ -207,8 +209,9 @@ it("control: Pi, claude-fable-5-2: with healthy writes the tool change strips th
 }, 60_000);
 
 it("Pi, claude-fable-5-2: a tool release makes the input cap cold", async () => {
-	const f = fixture("tool-release-cold-cap", 30_000);
+	const f = fixture("tool-release-cold-cap");
 	try {
+		setInputCapConfig(30_000);
 		await f.serve();
 		f.turn(
 			[
@@ -243,6 +246,7 @@ it("Pi, claude-fable-5-2: a tool release makes the input cap cold", async () => 
 			),
 		).toEqual({ cachedInputTokens: 0, cacheIsCold: true });
 	} finally {
+		setInputCapConfig(undefined);
 		f.close();
 	}
 }, 60_000);

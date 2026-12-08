@@ -6332,24 +6332,35 @@ describe("input_cap transform wiring", () => {
 
     it("resolves execute_threshold_tokens against the capped window", async () => {
         const schedulerContextLimits: number[] = [];
-        const calls = await runPass(
-            "ses-input-cap-token-threshold",
-            {
-                usage: { inputTokens: 250_000, percentage: 25 },
-                hasUsageTokens: true,
-                updatedAt: Date.now(),
-                lastResponseTime: Date.now(),
-                cacheReadTokens: 100_000,
-            },
-            350_000,
-            {
-                executeThresholdTokens: { default: 300_000 },
-                schedulerContextLimits,
-            },
-        );
-        expect(calls[0]?.usableSoft).toBe(450_000);
-        expect(schedulerContextLimits.length).toBeGreaterThan(0);
-        expect(schedulerContextLimits[0]).toBe(450_000);
+        const log = spyOn(loggerModule, "sessionLog");
+        try {
+            const calls = await runPass(
+                "ses-input-cap-token-threshold",
+                {
+                    usage: { inputTokens: 250_000, percentage: 25 },
+                    hasUsageTokens: true,
+                    updatedAt: Date.now(),
+                    lastResponseTime: Date.now(),
+                    cacheReadTokens: 100_000,
+                },
+                350_000,
+                {
+                    executeThresholdTokens: { default: 300_000 },
+                    schedulerContextLimits,
+                },
+            );
+            expect(calls[0]?.usableSoft).toBe(450_000);
+            expect(schedulerContextLimits.length).toBeGreaterThan(0);
+            expect(schedulerContextLimits[0]).toBe(450_000);
+            // 300k of the capped 450k window is 66.6%, not 50% of the 600k
+            // uncapped window. The threshold log proves the token setting was
+            // resolved, which the always-deferring fake scheduler cannot show.
+            expect(log.mock.calls.some((call) => String(call[1]).includes("threshold=66.6"))).toBe(
+                true,
+            );
+        } finally {
+            log.mockRestore();
+        }
     });
 
     it("counts the whole prompt once the cache is older than the TTL", async () => {

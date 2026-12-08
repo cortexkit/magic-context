@@ -272,7 +272,7 @@ describe("latest-turn thinking recovery state", () => {
     });
 
     test("the model a failure event names never unbinds a turn bound by the pass's own model", () => {
-        const { db, messages, prepare } = fixture("model-alias");
+        const { db, messages } = fixture("model-alias");
         const pass = (modelID: string, providerID: string) =>
             prepareLatestThinkingRecovery({
                 db,

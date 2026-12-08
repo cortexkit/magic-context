@@ -664,7 +664,8 @@ export class V2StoreReader {
             }
             return { id: raw.id, digest: hash.digest("hex"), bytes };
         }
-        const message = this.withParts([decode(raw)], append)[0]!;
+        const [message] = this.withParts([decode(raw)], append);
+        if (!message) throw new Error("store reader lost the hydrated message");
         return { id: raw.id, row: message, digest: hash.digest("hex"), bytes };
     }
 

@@ -10,6 +10,7 @@ import { dropSlot } from "../../hooks/magic-context/lkg-slot";
 import type { TransformDeps } from "../../hooks/magic-context/transform";
 import { piModelRefToCanonical } from "../../shared/harness-provider-map";
 import { sessionLog } from "../../shared/logger";
+import { inputCapPrefixIdentity } from "../../shared/models-dev-cache";
 import {
     isSuccessfulProviderCompletion,
     providerResponseFailed,
@@ -126,6 +127,10 @@ export function persistV2UsageReading(args: PersistV2UsageReadingArgs): void {
             usage: { inputTokens: reading.inputTokens, percentage },
             hasUsageTokens: true,
             cacheReadTokens: reading.cacheReadTokens,
+            prefixIdentity: inputCapPrefixIdentity(
+                currentMeta.systemPromptHash,
+                currentMeta.cachedM0ToolSetHash,
+            ),
             lastResponseTime: responseTime || undefined,
             // The reply can be loaded after a later history publication. Date
             // its usage by completion, not this pass's delayed read from the store.

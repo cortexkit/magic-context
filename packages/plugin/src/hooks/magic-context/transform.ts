@@ -598,6 +598,7 @@ export interface TransformDeps {
             updatedAt: number;
             lastResponseTime?: number;
             cacheReadTokens?: number;
+            prefixIdentity?: string;
             hasUsageTokens?: boolean;
         }
     >;
@@ -1990,6 +1991,28 @@ export function createTransform(deps: TransformDeps) {
         }
         // The served check reads the model this pass serves to after the pass.
         noteServedModel(sessionId, modelForBudget);
+        // A prefix-bound model binds every signed thinking block to the request's
+        // tools. When they changed since the session's last pass on this model,
+        // the kept thinking is invalid: the pass releases it (no hold, every
+        // signed block stripped in postprocess) and rides the cache loss the
+        // changed tools already cause. The input cap below reads the same fact:
+        // a pending tool change makes the request cold before the first fold or
+        // scheduler decision, not only once the host renders the new tools.
+        const requestToolsFingerprint =
+            modelForBudget &&
+            isPrefixBoundThinkingModel(modelForBudget.providerID, modelForBudget.modelID)
+                ? deps.getRequestToolsFingerprint?.(sessionId)
+                : undefined;
+        const requestToolsRelease: RequestToolsRelease | undefined =
+            modelForBudget && requestToolsFingerprint
+                ? evaluateRequestToolsRelease({
+                      db,
+                      sessionId,
+                      modelKey: `${modelForBudget.providerID}/${modelForBudget.modelID}`,
+                      fingerprint: requestToolsFingerprint,
+                  })
+                : undefined;
+        const requestToolsChanged = requestToolsRelease?.change != null;
         // Single pass-local provider resolution for every empty-sentinel producer.
         // A cold pass may recover the model from OpenCode's DB above; hot passes hit
         // the live map. Reusing this value keeps cold/hot output identical and keeps
@@ -2037,14 +2060,27 @@ export function createTransform(deps: TransformDeps) {
         // while the cap depends on this session's cache state and can change
         // from pass to pass.
         if (inputCap !== undefined && windowGeometry) {
+            // A pending rewrite (a tool release, a queued flush, or a changed
+            // system prompt) makes the provider cache cold before this pass
+            // renders it. Without this, the reading from the last warm request
+            // would still grant its cached-token allowance to a request the
+            // provider has to read in full.
+            const prefixRewritePending =
+                requestToolsChanged ||
+                deps.historyRefreshSessions.has(sessionId) ||
+                deps.pendingMaterializationSessions.has(sessionId) ||
+                (sessionMeta.cachedM0SystemHash !== null &&
+                    sessionMeta.systemPromptHash !== "" &&
+                    sessionMeta.cachedM0SystemHash !== sessionMeta.systemPromptHash);
             const admission = resolveInputCapAdmission(
                 deps.contextUsageMap.get(sessionId),
                 Date.now(),
                 undefined,
                 inputCapPrefixIdentity(
-                    sessionMeta.cachedM0SystemHash,
+                    sessionMeta.systemPromptHash,
                     sessionMeta.cachedM0ToolSetHash,
                 ),
+                prefixRewritePending,
             );
             const uncappedGeometry = windowGeometry;
             windowGeometry = capGeometryForInputCap(
@@ -2269,26 +2305,6 @@ export function createTransform(deps: TransformDeps) {
                   },
               })
             : null;
-        // A prefix-bound model binds every signed thinking block to the request's
-        // tools. When they changed since the session's last pass on this model,
-        // the kept thinking is invalid: the pass releases it (no hold, every
-        // signed block stripped in postprocess) and rides the cache loss the
-        // changed tools already cause.
-        const requestToolsFingerprint =
-            modelForBudget &&
-            isPrefixBoundThinkingModel(modelForBudget.providerID, modelForBudget.modelID)
-                ? deps.getRequestToolsFingerprint?.(sessionId)
-                : undefined;
-        const requestToolsRelease: RequestToolsRelease | undefined =
-            modelForBudget && requestToolsFingerprint
-                ? evaluateRequestToolsRelease({
-                      db,
-                      sessionId,
-                      modelKey: `${modelForBudget.providerID}/${modelForBudget.modelID}`,
-                      fingerprint: requestToolsFingerprint,
-                  })
-                : undefined;
-        const requestToolsChanged = requestToolsRelease?.change != null;
         // Compaction-off has no bust permission, so nothing could strip a turn
         // whose prefix changes (a memory fold still re-renders
         // m[0] there). It keeps the blanket hold for every open signed turn, as

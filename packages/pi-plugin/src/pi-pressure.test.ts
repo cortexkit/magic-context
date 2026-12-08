@@ -121,5 +121,9 @@ describe("Pi input cap cache state", () => {
 		expect(capPiColdBudgets(undefined, { usableSoft: 200_000 })).toEqual({
 			usableSoft: 200_000,
 		});
+		expect(capPiColdBudgets(30_000, { usableSoft: 200_000 })).toEqual({
+			usableSoft: 30_000,
+			historyBudgetTokens: 30_000,
+		});
 	});
 });

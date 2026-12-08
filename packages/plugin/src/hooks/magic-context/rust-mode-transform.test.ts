@@ -1624,22 +1624,24 @@ describe("Rust mode authority adapter", () => {
     });
 
     it("defers the host cut when the cold input cap rejects the warm-fitting tool floor", async () => {
-        modelsDevCache.setInputCapConfig(100_000);
-        expect(modelsDevCache.resolveInputCap("test-provider", "test-model")).toBe(100_000);
-        const fixture = markerFaultFixture(
-            "capture",
-            false,
-            undefined,
-            undefined,
-            "execute",
-            "idle",
-            "execute",
-        );
+        let fixture: ReturnType<typeof markerFaultFixture> | undefined;
         const log = spyOn(logger, "sessionLog").mockImplementation(() => {});
         try {
-            fixture.stopFault();
-            await fixture.serve();
-            updateSessionMeta(fixture.db, fixture.sid, { systemPromptTokens: 1_000 });
+            modelsDevCache.setInputCapConfig(100_000);
+            expect(modelsDevCache.resolveInputCap("test-provider", "test-model")).toBe(100_000);
+            const active = markerFaultFixture(
+                "capture",
+                false,
+                undefined,
+                undefined,
+                "execute",
+                "idle",
+                "execute",
+            );
+            fixture = active;
+            active.stopFault();
+            await active.serve();
+            updateSessionMeta(active.db, active.sid, { systemPromptTokens: 1_000 });
             recordToolDefinition(
                 "test-provider",
                 "test-model",
@@ -1648,9 +1650,9 @@ describe("Rust mode authority adapter", () => {
                 "schema ".repeat(100_000),
                 { type: "object" },
             );
-            const served = await fixture.serve();
+            const served = await active.serve();
             expect(served).toContain("new admitted prefix");
-            expect(fixture.markerOutcomes).toHaveLength(0);
+            expect(active.markerOutcomes).toHaveLength(0);
             const deferrals = log.mock.calls.filter((call) =>
                 String(call[1]).startsWith("rust compaction-marker admission deferred:"),
             );
@@ -1660,7 +1662,7 @@ describe("Rust mode authority adapter", () => {
         } finally {
             log.mockRestore();
             modelsDevCache.setInputCapConfig(undefined);
-            fixture.dispose();
+            fixture?.dispose();
         }
     }, 30_000);
 
@@ -10671,7 +10673,7 @@ it("Rust-mode final outgoing wire preserves successful no-op reclaim with no pro
     const messages = makeMessages(sid);
     messages[0].parts = [{ type: "text", text: "word ".repeat(12000) }];
     const moduleClient: RustModeModuleClient = {
-        call: async ({ method, body }) => {
+        call: async ({ method }) => {
             if (method === "transform") {
                 return {
                     decision: "SOFT+",
@@ -10705,7 +10707,7 @@ it("Rust-mode final outgoing wire admits an uncalibrated healthy request despite
     const messages = makeMessages(sid);
     messages[0].parts = [{ type: "text", text: "word ".repeat(8000) }];
     const moduleClient: RustModeModuleClient = {
-        call: async ({ method, body }) => {
+        call: async ({ method }) => {
             if (method === "transform") {
                 return {
                     decision: "SOFT+",

@@ -600,7 +600,7 @@ export function prepareLatestThinkingRecovery(
     let target: string | null;
     try {
         target = getThinkingBindingRecoveryTarget(args.db, args.sessionId);
-    } catch (error) {
+    } catch {
         if (knownRejectedSessions.has(args.sessionId))
             refuseUnsaved(args.sessionId, "the recovery state could not be read");
         // Let the host's existing unavailable-store/LKG policy handle an

@@ -33,8 +33,9 @@
   "overrides": {
     "adm-zip": "^0.6.1",
     "cross-spawn": "^7.1.2",
-    "seroval": "^1.6.8",
-    "toml": "^5.0.1",
+    "effect": {
+      "toml": "^5.0.1"
+    },
     "@opencode-ai/plugin": {
       "zod": "^4.6.7"
     }

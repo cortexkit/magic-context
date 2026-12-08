@@ -140,6 +140,11 @@ describe("input cap", () => {
                 system,
             ),
         ).toEqual({ cachedInputTokens: 0, cacheIsCold: true });
+        // A pending prefix rewrite forces cold even while the reading is warm.
+        expect(resolveInputCapAdmission(entry, now, 1_000, system, true)).toEqual({
+            cachedInputTokens: 0,
+            cacheIsCold: true,
+        });
     });
 
     test("logs resolved caps and warns on an unmatched key", async () => {

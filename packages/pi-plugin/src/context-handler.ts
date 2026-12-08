@@ -11082,20 +11082,24 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				"Cannot persist signed thinking omission before prefix rewrite",
 			);
 		for (const id of result?.entryIds ?? []) passStrippedEntryIds.add(id);
-		// The strip rewrites the request prefix, so the provider cache is cold.
-		// Clear the cached count and lower this pass's budgets to the new-token
-		// limit; the fold and system-change paths do the same when they rewrite.
-		clearPiCacheRead(args.sessionId);
-		const coldBudgets = capPiColdBudgets(args.inputCap, {
-			usableSoft: args.usableSoft,
-			reclaimUsableWindow: args.reclaimUsableWindow,
-			historyBudgetTokens: args.injection?.historyBudgetTokens,
-		});
-		args.usableSoft = coldBudgets.usableSoft;
-		if (coldBudgets.reclaimUsableWindow !== undefined)
-			args.reclaimUsableWindow = coldBudgets.reclaimUsableWindow;
-		if (coldBudgets.historyBudgetTokens !== undefined && args.injection)
-			args.injection.historyBudgetTokens = coldBudgets.historyBudgetTokens;
+		if (permitRewrite) {
+			// The strip rewrites the request prefix, so the provider cache is cold.
+			// Clear the cached count and lower this pass's budgets to the new-token
+			// limit; the fold and system-change paths do the same when they rewrite.
+			// A replay-only call (permitRewrite false) leaves a still-warm cache
+			// and its cached-token allowance alone.
+			clearPiCacheRead(args.sessionId);
+			const coldBudgets = capPiColdBudgets(args.inputCap, {
+				usableSoft: args.usableSoft,
+				reclaimUsableWindow: args.reclaimUsableWindow,
+				historyBudgetTokens: args.injection?.historyBudgetTokens,
+			});
+			args.usableSoft = coldBudgets.usableSoft;
+			if (coldBudgets.reclaimUsableWindow !== undefined)
+				args.reclaimUsableWindow = coldBudgets.reclaimUsableWindow;
+			if (coldBudgets.historyBudgetTokens !== undefined && args.injection)
+				args.injection.historyBudgetTokens = coldBudgets.historyBudgetTokens;
+		}
 		rewritingSignedPrefix = true;
 		activeThinkingTurn = false;
 		protectedSignedPrefix = false;

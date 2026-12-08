@@ -446,11 +446,13 @@ export function resolveInputCapAdmission(
     now = Date.now(),
     cacheTtlMs = inputCapCacheTtlMs,
     currentPrefixIdentity?: string,
+    forceCold = false,
 ): { cachedInputTokens: number; cacheIsCold: boolean } {
     const identityChanged =
         currentPrefixIdentity !== undefined &&
         lastUsageEntry?.prefixIdentity !== currentPrefixIdentity;
     const cacheIsCold =
+        forceCold ||
         !lastUsageEntry ||
         lastUsageEntry.lastResponseTime === undefined ||
         now - lastUsageEntry.lastResponseTime > cacheTtlMs ||

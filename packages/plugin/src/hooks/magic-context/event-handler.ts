@@ -1046,7 +1046,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
                             lastResponseTime: now,
                             hasUsageTokens: true,
                             prefixIdentity: inputCapPrefixIdentity(
-                                sessionMeta.cachedM0SystemHash,
+                                sessionMeta.systemPromptHash,
                                 sessionMeta.cachedM0ToolSetHash,
                             ),
                             ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),

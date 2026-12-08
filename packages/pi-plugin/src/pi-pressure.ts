@@ -103,9 +103,13 @@ export function capPiColdBudgets(
 		...(budgets.reclaimUsableWindow !== undefined
 			? { reclaimUsableWindow: Math.min(budgets.reclaimUsableWindow, inputCap) }
 			: {}),
-		...(budgets.historyBudgetTokens !== undefined
-			? { historyBudgetTokens: Math.min(budgets.historyBudgetTokens, inputCap) }
-			: {}),
+		// An unset budget falls back to Pi's default history size, which can be
+		// larger than the cold cap. Return the cap so the rendered history stays
+		// inside the request limit.
+		historyBudgetTokens:
+			budgets.historyBudgetTokens === undefined
+				? inputCap
+				: Math.min(budgets.historyBudgetTokens, inputCap),
 	};
 }
 
