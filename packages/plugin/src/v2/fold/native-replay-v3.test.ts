@@ -1664,3 +1664,38 @@ test("a protocol-2 restore for another file rebuilds from the store instead of t
     }
     expect(f.logs.filter((line) => line.includes("capture skipped"))).toHaveLength(1);
 });
+
+test("v3 capture resolves served baseline from a served checkpoint id when no tail exists yet", async () => {
+    const f = fixture(3, 0, undefined, true);
+    const cached = "<session-history>cached-summary</session-history>";
+    f.db.prepare(
+        "UPDATE session_meta SET cached_m0_bytes=?, cached_m0_last_baseline_end_message_id=?, cached_m0_max_mutation_id=-1 WHERE session_id='s'",
+    ).run(Buffer.from(cached, "utf8"), "u1");
+    f.begin();
+    const cut = f.finish("host summary");
+    expect(await f.replay.canFold("s", f.reader)).toBe(false);
+
+    const checkpointHead: V2Message = {
+        id: cut.id,
+        role: "user",
+        content: [
+            {
+                type: "text",
+                text: `<conversation-checkpoint>\n<summary>\n${cached}\n</summary>\n</conversation-checkpoint>`,
+            },
+        ],
+        metadata: {},
+    };
+    const raw = f.rows.slice(1, 3).map((row) => message(row.id, row.data.text as string));
+    await f.replay.capture(
+        context([checkpointHead, ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+        { id: "u1", summary: cached },
+        undefined,
+        cut.id,
+    );
+
+    expect(f.kv.has("native-fold-state/v3/s")).toBe(true);
+    expect(await f.replay.canFold("s", f.reader)).toBe(true);
+});

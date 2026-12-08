@@ -3977,6 +3977,7 @@ async function setupContext(
             // The head Magic Context recorded for a checkpoint that stores the note.
             let recordedHead: string | undefined;
             let upgradeCheckpointSequence: number | undefined;
+            let legacyFoldCheckpoint = false;
             let restoredFirstRow: string | undefined;
             // The identity of the host database file this pass's reader read
             // the draft from, kept as a string so it outlives the reader. The
@@ -4049,7 +4050,8 @@ async function setupContext(
                             cutSeq: carrier.row.seq,
                             summary: carrier.submitted,
                             rendered: carrier.rendered,
-                            onHard: () => {
+                            onHard: (reason) => {
+                                sessionLog(draft.sessionID, `HARD reason=${reason}`);
                                 historyRefreshSessions.add(draft.sessionID);
                                 requestPendingMaterialization(
                                     pendingMaterializationSessions,
@@ -4211,6 +4213,7 @@ async function setupContext(
                             // This owner record answered this very cut, so its head
                             // is the account the stored note stands for.
                             recordedHead = identity.head;
+                            legacyFoldCheckpoint = true;
                         } else
                             sessionLog(
                                 draft.sessionID,
@@ -4492,7 +4495,10 @@ async function setupContext(
             if (
                 nativeMessages &&
                 draftSourceIdentity !== undefined &&
-                (!checkpoint || upgradeCheckpointSequence !== undefined)
+                (!checkpoint ||
+                    upgradeCheckpointSequence !== undefined ||
+                    (legacyFoldCheckpoint &&
+                        Boolean(db && getOrCreateSessionMeta(db, draft.sessionID).cachedM0Bytes)))
             ) {
                 try {
                     const state = db && getOrCreateSessionMeta(db, draft.sessionID);
@@ -4509,6 +4515,7 @@ async function setupContext(
                             ? { id: boundary.id, summary: state.cachedM0Bytes.toString("utf8") }
                             : undefined,
                         restoredFirstRow,
+                        checkpoint?.id,
                     );
                 } catch (error) {
                     nativeFoldReplay?.invalidate(draft.sessionID, true);
