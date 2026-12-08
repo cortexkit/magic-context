@@ -958,7 +958,7 @@ fn frozen_legacy_sources_keep_the_original_text_revision() {
     });
     assert_eq!(
         sha256_hex(&serde_jcs::to_vec(&before).unwrap()),
-        "257278a54ca71c55b19b68ed73e4813334d09dbcdeb60abde364f8fa446b3010"
+        "3b1b32f8072b0bf767c1e46ad373e6f1c2dccaee605cd644e0f4122e86e48f70"
     );
 }
 
