@@ -2883,7 +2883,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     Ok(()) => job,
                 };
-                // A pack answer changes only memory authority and app state.
+                // A pack answer changes only which memory categories the chat may
+                // save and what apps show about its pack.
                 // Leave the runner's current request edits alone. Pending
                 // summaries still wait for an ordinary compaction pass.
                 if let Job::ProjectPack(read, outcome) = job {

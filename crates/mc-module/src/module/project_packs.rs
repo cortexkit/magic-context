@@ -24,9 +24,9 @@ pub(super) struct Follow {
     rounds: Mutex<Rounds>,
     seen: Seen,
     /// A tool call after a restart must check even a stored usable pack:
-    /// the record could have changed while the module was down. Retain the
-    /// receipt when a worker is freed so resuming the same chat cannot
-    /// repeat its first-tool read.
+    /// the record could have changed while the module was down. This set
+    /// names the chats already checked in this process, and it outlives a
+    /// freed worker so resuming the same chat does not read again.
     read_in_process: Mutex<HashSet<SessionRef>>,
 }
 
@@ -44,13 +44,16 @@ impl Follow {
     }
 }
 
-/// A read can be shared by all live workers of a stamped project. A folder
-/// without a project stamp still follows its workspace on its own route.
+/// A read can be shared by all live workers of the same project (the
+/// project the runner names for the chat). A folder with no project named
+/// still follows its workspace on its own route.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Scope {
     Project(String),
     Folder(String),
-    /// Only a new Setup can restore a stamp contradicted by the registry.
+    /// The runner said the chat belongs to a project, but Entorhinal no
+    /// longer lists the chat's folder under that project. Nothing is read
+    /// for it until the runner sets the chat up again.
     Detached,
 }
 
