@@ -523,12 +523,12 @@ function detectOverflowText(
         return unitlessLiteLLMOverflow(error, message) ?? { isOverflow: false };
     }
 
-    const reportedLimit = matchReportedLimit(message, matchedUserCold !== undefined);
-    const reportedInputTokens = parseReportedInputTokens(message);
     // A user limit pattern can match a cold-request sentence before the built-in
     // extractor. The cold classification must come from the wording itself, not
     // from whichever pattern happened to extract the number.
     const coldRequestCap = matchedUserCold !== undefined || COLD_REQUEST_LIMIT.test(message);
+    const reportedLimit = matchReportedLimit(message, coldRequestCap);
+    const reportedInputTokens = parseReportedInputTokens(message);
 
     return {
         isOverflow: true,

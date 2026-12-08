@@ -11440,7 +11440,13 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		}
 		if (args.injection) {
 			args.injection.historyBudgetTokens = Math.min(
-				args.injection.historyBudgetTokens,
+				args.injection.historyBudgetTokens ?? args.inputCap,
+				args.inputCap,
+			);
+		}
+		if (piM0State) {
+			piM0State.historyBudgetTokens = Math.min(
+				piM0State.historyBudgetTokens ?? args.inputCap,
 				args.inputCap,
 			);
 		}

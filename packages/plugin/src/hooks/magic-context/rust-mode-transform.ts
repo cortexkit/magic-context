@@ -3509,13 +3509,18 @@ export function createRustModeTransform(
             // configured new-token limit before the module renders it.
             const inputCap = model ? resolveInputCap(model.providerID, model.modelID) : undefined;
             const coldCapPass = protectionFloorCacheBustingPass && inputCap !== undefined;
-            const wireGeometry = coldCapPass
-                ? capGeometryForInputCap(transformGeometry, inputCap, 0, true)
-                : transformGeometry;
-            const wireContextLimit = coldCapPass ? Math.min(contextLimit, inputCap) : contextLimit;
-            const wireHistoryBudgetTokens = coldCapPass
-                ? Math.min(historyBudgetTokens, inputCap)
-                : historyBudgetTokens;
+            const coldCap = coldCapPass ? inputCap : undefined;
+            const cappedWindowGeometry =
+                coldCap !== undefined
+                    ? capGeometryForInputCap(resolvedWindowGeometry, coldCap, 0, true)
+                    : resolvedWindowGeometry;
+            const wireGeometry = transformGeometryForWire(cappedWindowGeometry);
+            const wireContextLimit =
+                coldCap !== undefined ? Math.min(contextLimit, coldCap) : contextLimit;
+            const wireHistoryBudgetTokens =
+                coldCap !== undefined && historyBudgetTokens !== undefined
+                    ? Math.min(historyBudgetTokens, coldCap)
+                    : historyBudgetTokens;
             const protectionFloorResolution = resolveEpochFloorForPass(deps.db, sessionId, {
                 configuredOverride: deps.protectedTokens,
                 tierOverrides: deps.protectedTokenTierOverrides,
@@ -4005,13 +4010,13 @@ export function createRustModeTransform(
                     : undefined,
                 passInputs,
                 usage: {
-                    ...passUsage(usage, contextLimit),
+                    ...passUsage(usage, wireContextLimit),
                     // The native refusal guard needs route-specific proof of non-fit,
                     // not an estimate used to decide whether to send.
                     final_wire_input_tokens: finalWireEstimate?.refusalTokens ?? 0,
                     final_wire_trusted: finalWireEstimate?.refusalGrade === true,
                 },
-                geometry: transformGeometry,
+                geometry: wireGeometry,
                 ...renderIdentityFields,
                 prevResponseCompletedAtMs:
                     sessionMeta.lastResponseTime > 0 ? sessionMeta.lastResponseTime : undefined,
@@ -4331,11 +4336,11 @@ export function createRustModeTransform(
                         fullArrayFingerprint: pendingWireCache.fingerprint,
                         passInputs,
                         usage: {
-                            ...passUsage(usage, contextLimit),
+                            ...passUsage(usage, wireContextLimit),
                             final_wire_input_tokens: finalWireEstimate?.refusalTokens ?? 0,
                             final_wire_trusted: finalWireEstimate?.refusalGrade === true,
                         },
-                        geometry: transformGeometry,
+                        geometry: wireGeometry,
                         ...renderIdentityFields,
                         prevResponseCompletedAtMs:
                             sessionMeta.lastResponseTime > 0

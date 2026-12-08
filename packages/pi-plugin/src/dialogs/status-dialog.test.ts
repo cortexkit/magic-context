@@ -344,6 +344,9 @@ Search indexing: Off
 Warning: The last context update did not finish. Send another message to retry. (MC-S02)
 Warning: History compression could not finish this turn. It will retry automatically. (MC-H01)
 Window source: catalog; denominator: 100000 tokens`);
+			expect(
+				formatPiStatusSummary({ ...statusFixture, inputCap: 350_000 }),
+			).toContain("input cap: 350000 new tokens/request");
 			for (const value of ["1.0%", "65.0%", "1h (your config)"]) {
 				expect(summary).toContain(value);
 			}

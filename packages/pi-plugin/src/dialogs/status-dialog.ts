@@ -466,7 +466,7 @@ export function formatPiStatusSummary(s: StatusDialogDetail): string {
 			dreamerSkipped: s.dreamer.skipped,
 		},
 		"plain",
-	)}\nWindow source: ${formatWindowSource(s.windowGeometry)}; denominator: ${Math.round(s.contextLimit)} tokens${s.reasoningBudgetLine ? `\n${s.reasoningBudgetLine}` : ""}`;
+	)}\nWindow source: ${formatWindowSource(s.windowGeometry)}; denominator: ${Math.round(s.contextLimit)} tokens${s.inputCap !== undefined ? `; input cap: ${Math.round(s.inputCap)} new tokens/request` : ""}${s.reasoningBudgetLine ? `\n${s.reasoningBudgetLine}` : ""}`;
 	return s.configGeneration === undefined
 		? summary
 		: `${summary}\nConfig generation: ${s.configGeneration} (adopted ${s.configAdoptedAt ? new Date(s.configAdoptedAt).toLocaleString() : "unknown"})${s.configReloadFailure ? `\nConfig reload failed ${s.configReloadFailure.path}: ${s.configReloadFailure.message}` : ""}`;

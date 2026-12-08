@@ -2438,7 +2438,7 @@ export function createTransform(deps: TransformDeps) {
                           (liveModelForSavedReading
                               ? `${liveModelForSavedReading.providerID}/${liveModelForSavedReading.modelID}`
                               : undefined),
-                      contextLimit: resolvedContextLimit,
+                      contextLimit: thresholdContextLimit,
                       lastResponseTime: sessionMeta.lastResponseTime,
                       executeThresholdPercentage: effectiveExecuteThresholdPercentage,
                       passPercentage: contextUsageEarly.percentage,
@@ -2459,7 +2459,7 @@ export function createTransform(deps: TransformDeps) {
                         undefined,
                         sessionId,
                         deps.getModelKey?.(sessionId),
-                        resolvedContextLimit,
+                        thresholdContextLimit,
                     ) === "defer";
             } catch {
                 clearedReadingDefers = false;
@@ -2480,7 +2480,7 @@ export function createTransform(deps: TransformDeps) {
                   schedulerReadsSavedReading ? savedReadingForExecute : schedulerUsage,
                   sessionId,
                   deps.getModelKey?.(sessionId),
-                  resolvedContextLimit,
+                  thresholdContextLimit,
               );
         const hardFitLimit = windowGeometry?.usableHard ?? resolvedContextLimit;
         // A new user paste may outrun the previous provider reading. The byte

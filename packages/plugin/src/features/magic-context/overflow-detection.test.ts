@@ -323,6 +323,7 @@ describe("overflow-detection / detectOverflow", () => {
             ).toMatchObject({
                 isOverflow: true,
                 reportedLimit: 350_000,
+                reportedLimitProvenance: "prompt_only",
                 coldRequestCap: true,
             });
         });
