@@ -372,6 +372,9 @@ pub struct Session {
     /// The session's memory context, fixed once it has a final choice, and
     /// what its writes record from it.
     memory_context: Option<crate::memory_profile::MemoryContext>,
+    /// Whose metadata the live memory context carries. Stored context rows
+    /// do not record which agent, if any, supplied that metadata.
+    memory_context_agent: Option<String>,
     last_memory_context_read: Option<tokio::time::Instant>,
     /// The small pack report published in the app snapshot, not a second
     /// copy of the session's memory context.

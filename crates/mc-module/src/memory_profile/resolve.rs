@@ -45,8 +45,8 @@ pub struct MemoryContext {
     /// resolved again from an answer that is not `gone`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent_gone: bool,
-    /// The project answered, but the agent's pins could not be read. Older
-    /// contexts treat their recorded choice as final unless its state says otherwise.
+    /// The agent's metadata could not be read. A stored row with no marker
+    /// counts as answered; the folder's pack still has its own read cadence.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) session_read_incomplete: bool,
     /// Checked catalog bytes stay with the chat or run that uses them. A

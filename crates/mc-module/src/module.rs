@@ -3382,12 +3382,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 Session::new(&route, &request, features, inner.db.clone());
                             // A tools-only chat still has live memory authority
                             // when it gets its first full Setup in the same project.
-                            if let Some(context) = session
+                            if let Some(old) = session
                                 .as_ref()
                                 .filter(|old| old.config_project_id() == fresh.config_project_id())
-                                .and_then(Session::current_memory_context)
                             {
-                                fresh.set_memory_context(context.clone());
+                                fresh.inherit_memory_context(old);
                             }
                             fresh.use_live_move_gate(Arc::clone(inner.journal.gate()));
                             fresh.set_store(inner.store.clone());

@@ -373,6 +373,9 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
             .and_then(|store| store.memory_context(&route.session))
         {
             project::attach_loaded(&mut context, &inner.packs);
+            // Legacy rows without an incomplete marker count as answered.
+            // Their stored shape does not say which agent the route named.
+            session.note_memory_context_agent(route.agent_id.as_deref());
             session.set_memory_context(context);
         }
     }
@@ -409,13 +412,15 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
             .insert(route.session.clone());
     }
     let read = inner.pack_follow.read();
+    let lookup_agent = route.agent_id.as_deref().filter(|agent| {
+        session.memory_context_agent() != Some(*agent)
+            || session
+                .current_memory_context()
+                .is_none_or(|context| context.session_read_incomplete)
+    });
     let (answer, agent) = tokio::join!(
         memory_context::read_project(inner.client.as_ref(), &route.session, folder),
-        memory_context::read_agent(
-            inner.client.as_ref(),
-            &route.session,
-            route.agent_id.as_deref()
-        ),
+        memory_context::read_agent(inner.client.as_ref(), &route.session, lookup_agent),
     );
     // A folder may have been reassigned before this route is stamped again.
     // Its new project's pack cannot authorize writes to the former project.
@@ -437,11 +442,20 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
         context.agent_gone = old.agent_gone;
         context.session_read_incomplete = old.session_read_incomplete;
     }
-    let project_answered = context.profile.state != "entorhinal_not_answering";
-    memory_context::apply_agent(&mut context, route.agent_id.is_some(), agent);
-    if !project_answered {
+    if lookup_agent.is_some() && lookup_agent != session.memory_context_agent() {
+        // A different agent's pin or retirement is not an answer for this one.
+        context.catalog_generations.clear();
+        context.ignored_project_pins.clear();
+        context.agent_gone = false;
         context.session_read_incomplete = false;
     }
+    memory_context::apply_agent(&mut context, lookup_agent.is_some(), agent);
+    let apply = |session: &mut Session, outcome| {
+        if lookup_agent.is_some() {
+            session.note_memory_context_agent(lookup_agent);
+        }
+        session.apply_project_context(read, outcome);
+    };
     if let Some(load) = load {
         match start_load(inner, load, &context).await {
             Ok(loaded) => context = loaded,
@@ -449,11 +463,11 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
                 if at_setup && first {
                     match tokio::time::timeout(SETUP_WAIT, &mut loading).await {
                         Ok(Ok(outcome)) => {
-                            session.apply_project_context(read, outcome);
+                            apply(session, outcome);
                             return;
                         }
                         Ok(Err(_)) => {
-                            session.apply_project_context(read, context);
+                            apply(session, context);
                             return;
                         }
                         Err(_) => {}
@@ -477,7 +491,7 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
             }
         }
     }
-    session.apply_project_context(read, context);
+    apply(session, context);
 }
 
 /// Nightly maintenance reads under the module's own identity, without

@@ -92,7 +92,7 @@ struct Wire {
     project_reply: Option<Value>,
     folder_replies: std::collections::BTreeMap<String, Option<Value>>,
     session_reply: Option<Value>,
-    sessions: usize,
+    agent_reads: Vec<String>,
     projects: usize,
     views: Vec<Value>,
     archives: Vec<Built>,
@@ -155,10 +155,16 @@ impl RunnerClient for Client {
                 }
             }
             "context.session" => {
-                wire.sessions += 1;
-                wire.session_reply
+                let agent = request["params"]["agent_id"].as_str().unwrap();
+                wire.agent_reads.push(agent.to_owned());
+                let mut reply = wire
+                    .session_reply
                     .clone()
-                    .unwrap_or_else(|| wire.reply.session())
+                    .unwrap_or_else(|| wire.reply.session());
+                if let Some(result) = reply.get_mut("result") {
+                    result["agent"]["agent_id"] = json!(agent);
+                }
+                reply
             }
             _ => return None,
         };
@@ -234,7 +240,7 @@ impl Fixture {
             folder_replies: Default::default(),
             session_reply: None,
             projects: 0,
-            sessions: 0,
+            agent_reads: Vec::new(),
             views: Vec::new(),
             archives: Vec::new(),
             catalog_reads: 0,
@@ -254,7 +260,11 @@ impl Fixture {
 
     pub(super) fn reads(&self) -> (usize, usize) {
         let wire = self.client.0.lock().unwrap();
-        (wire.projects, wire.sessions)
+        (wire.projects, wire.agent_reads.len())
+    }
+
+    pub(super) fn agent_reads(&self) -> Vec<String> {
+        self.client.0.lock().unwrap().agent_reads.clone()
     }
 
     pub(super) fn reply(&self, reply: Reply) {
@@ -272,6 +282,10 @@ impl Fixture {
             .unwrap()
             .folder_replies
             .insert(folder.into(), reply);
+    }
+
+    pub(super) fn clear_folder_reply(&self, folder: &str) {
+        self.client.0.lock().unwrap().folder_replies.remove(folder);
     }
 
     pub(super) fn agent_home_pack(&self, pack: Value) {

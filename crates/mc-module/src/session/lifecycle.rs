@@ -140,6 +140,7 @@ impl Session {
             reservation: None,
             image_outputs: std::collections::BTreeMap::new(),
             memory_context: None,
+            memory_context_agent: None,
             last_memory_context_read: None,
             app_memory_packs: None,
             setup_pack_state: None,
@@ -223,6 +224,21 @@ impl Session {
 
     pub(crate) fn current_memory_context(&self) -> Option<&crate::memory_profile::MemoryContext> {
         self.memory_context.as_ref()
+    }
+
+    pub(crate) fn memory_context_agent(&self) -> Option<&str> {
+        self.memory_context_agent.as_deref()
+    }
+
+    pub(crate) fn note_memory_context_agent(&mut self, agent: Option<&str>) {
+        self.memory_context_agent = agent.map(str::to_owned);
+    }
+
+    pub(crate) fn inherit_memory_context(&mut self, old: &Self) {
+        if let Some(context) = old.current_memory_context() {
+            self.note_memory_context_agent(old.memory_context_agent());
+            self.set_memory_context(context.clone());
+        }
     }
 
     pub(crate) fn app_pack_projection(&self) -> Option<&Value> {

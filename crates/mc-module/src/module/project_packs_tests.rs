@@ -322,11 +322,11 @@ async fn probe_tool_first_after_restart_reads_the_record_before_saving() {
         after.write(&restarted).await.is_err(),
         "a tool-first chat must not save under its stored pack once the folder record is blocked"
     );
-    assert_eq!(after.reads(), (1, 1));
+    assert_eq!(after.reads(), (1, 0));
     assert!(after.write(&restarted).await.is_err());
     assert_eq!(
         after.reads(),
-        (1, 1),
+        (1, 0),
         "the first-read rule is not a read on every call"
     );
     let count = restarted
