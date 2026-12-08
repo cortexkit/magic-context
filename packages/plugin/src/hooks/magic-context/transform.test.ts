@@ -18,6 +18,7 @@ import {
     __resetMessageIndexAsyncForTests,
     isSessionReconciled,
 } from "../../features/magic-context/message-index-async";
+import type { RequestToolsFingerprint } from "../../features/magic-context/request-tool-definitions";
 import {
     computeHardCacheExpired,
     createScheduler,
@@ -85,6 +86,7 @@ import { loadPersistedLkgSlot } from "./lkg-persist";
 import { captureSlot, getInMemorySlot, getSlot, resetLkgSlotsForTest } from "./lkg-slot";
 import { onNoteTrigger } from "./note-nudger";
 import { requestPendingMaterialization } from "./pending-materialization";
+import { evaluateRequestToolsRelease } from "./request-tools-release";
 import { __ignoredNotificationTest } from "./send-session-notification";
 import { clearMessageTokensCache, createTransform } from "./transform";
 
@@ -6247,8 +6249,8 @@ describe("input_cap transform wiring", () => {
         options?: {
             executeThresholdTokens?: { default?: number };
             schedulerContextLimits?: number[];
-            cachedM0ToolSetHash?: string;
-            toolSetHash?: string;
+            storedRequestToolsFingerprint?: RequestToolsFingerprint;
+            requestToolsFingerprint?: RequestToolsFingerprint;
         },
     ) {
         useTempDataHome("input-cap-");
@@ -6270,13 +6272,15 @@ describe("input_cap transform wiring", () => {
             },
         });
         modelsDevCache.setInputCapConfig(cap);
-        if (options?.cachedM0ToolSetHash !== undefined) {
-            getOrCreateSessionMeta(db, sessionId);
-            updateSessionMeta(db, sessionId, {
-                cachedM0ToolSetHash: options.cachedM0ToolSetHash,
-            });
+        if (options?.storedRequestToolsFingerprint) {
+            evaluateRequestToolsRelease({
+                db,
+                sessionId,
+                modelKey: `${model.providerID}/${model.modelID}`,
+                fingerprint: options.storedRequestToolsFingerprint,
+            }).commit();
         }
-        const toolSetHash = options?.toolSetHash;
+        const requestToolsFingerprint = options?.requestToolsFingerprint;
         const contextUsageMap = new Map<string, NonNullable<typeof entry>>();
         if (entry) contextUsageMap.set(sessionId, entry);
         const spy = spyOn(windowGeometry, "capGeometryForInputCap");
@@ -6290,7 +6294,9 @@ describe("input_cap transform wiring", () => {
                 },
             },
             executeThresholdTokens: options?.executeThresholdTokens,
-            getToolSetHash: toolSetHash ? () => toolSetHash : undefined,
+            getRequestToolsFingerprint: requestToolsFingerprint
+                ? () => requestToolsFingerprint
+                : undefined,
             contextUsageMap,
             liveModelBySession: new Map([[sessionId, model]]),
             getModelKey: () => `${model.providerID}/${model.modelID}`,
@@ -6373,9 +6379,9 @@ describe("input_cap transform wiring", () => {
         }
     });
 
-    it("forces a cold cap when the current tool set differs from the cached m0 tool set", async () => {
+    it("forces a cold cap when the request tools fingerprint changes", async () => {
         const calls = await runPass(
-            "ses-input-cap-tool-set",
+            "ses-input-cap-request-tools",
             {
                 usage: { inputTokens: 250_000, percentage: 25 },
                 hasUsageTokens: true,
@@ -6384,7 +6390,18 @@ describe("input_cap transform wiring", () => {
                 cacheReadTokens: 100_000,
             },
             350_000,
-            { cachedM0ToolSetHash: "tools-a", toolSetHash: "tools-b" },
+            {
+                storedRequestToolsFingerprint: {
+                    names: "a",
+                    descriptions: "a",
+                    schemas: "a",
+                },
+                requestToolsFingerprint: {
+                    names: "b",
+                    descriptions: "a",
+                    schemas: "a",
+                },
+            },
         );
         expect(calls[0]).toEqual({
             cachedInputTokens: 0,

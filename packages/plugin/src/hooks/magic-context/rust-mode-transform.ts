@@ -187,6 +187,7 @@ import { findLastAssistantModelFromOpenCodeDb } from "./read-session-db";
 import type { RawMessageOrdinalAnchor } from "./read-session-raw";
 import { resolveKeepReasoningTokens } from "./reasoning-budget";
 import { captureOpencodeReasoningBudgetStatus } from "./reasoning-budget-status";
+import { evaluateRequestToolsRelease, type RequestToolsRelease } from "./request-tools-release";
 import {
     nextRustPassStamp,
     type RustLkgReplayParticipant,
@@ -1296,28 +1297,23 @@ function applyConfiguredInputCap(
 
 /**
  * The cold-cap inputs for the Rust path: the same prefix identity and pending
- * rewrite facts the TypeScript transform uses. The Rust path has no signed
- * thinking release, so a changed tool set is visible only through the current
- * tool-set hash and must still force the cold cap.
+ * rewrite facts the TypeScript transform uses. The request-tools release is a
+ * request-specific identity; the shared tool-set hash is not, because another
+ * session can change it without changing this request.
  */
 function inputCapAdmissionForSession(
     deps: TransformDeps,
     sessionId: string,
     sessionMeta: ReturnType<typeof getOrCreateSessionMeta>,
+    requestToolsChanged: boolean,
 ): { currentPrefixIdentity: string | undefined; forceCold: boolean } {
-    const currentToolSetHash = deps.getToolSetHash?.(sessionId);
-    const toolSetChanged =
-        currentToolSetHash !== undefined &&
-        currentToolSetHash !== "" &&
-        sessionMeta.cachedM0ToolSetHash !== null &&
-        currentToolSetHash !== sessionMeta.cachedM0ToolSetHash;
     return {
         currentPrefixIdentity: inputCapPrefixIdentity(
             sessionMeta.systemPromptHash,
             sessionMeta.cachedM0ToolSetHash,
         ),
         forceCold:
-            toolSetChanged ||
+            requestToolsChanged ||
             deps.historyRefreshSessions.has(sessionId) ||
             deps.pendingMaterializationSessions.has(sessionId) ||
             (sessionMeta.cachedM0SystemHash !== null &&
@@ -2596,10 +2592,22 @@ export function createRustModeTransform(
                     ? canonicalModelIdentity(resolveModelKey(model.providerID, model.modelID) ?? "")
                     : null;
                 const limits = { db: deps.db, sessionID: sessionId };
+                const requestToolsFingerprint = deps.getRequestToolsFingerprint?.(sessionId);
+                const requestToolsRelease =
+                    model && requestToolsFingerprint
+                        ? evaluateRequestToolsRelease({
+                              db: deps.db,
+                              sessionId,
+                              modelKey: `${model.providerID}/${model.modelID}`,
+                              fingerprint: requestToolsFingerprint,
+                              logChange: false,
+                          })
+                        : undefined;
                 const inputCapAdmission = inputCapAdmissionForSession(
                     deps,
                     sessionId,
                     getOrCreateSessionMeta(deps.db, sessionId),
+                    requestToolsRelease?.change != null,
                 );
                 return rustEmergencyFailClosed({
                     sessionId,
@@ -2942,6 +2950,7 @@ export function createRustModeTransform(
         let resolvedContextLimit: number | undefined;
         let resolvedWindowGeometry: WindowGeometryResult | undefined;
         let inputCapOptions: ReturnType<typeof inputCapAdmissionForSession> | undefined;
+        let requestToolsRelease: RequestToolsRelease | undefined;
         if (model) {
             try {
                 resolvedContextLimit = resolveTrustedContextLimit(model.providerID, model.modelID, {
@@ -2953,7 +2962,28 @@ export function createRustModeTransform(
                     model.modelID,
                     { db: deps.db, sessionID: sessionId },
                 );
-                inputCapOptions = inputCapAdmissionForSession(deps, sessionId, sessionMeta);
+                const requestToolsFingerprint = deps.getRequestToolsFingerprint?.(sessionId);
+                requestToolsRelease =
+                    model && requestToolsFingerprint
+                        ? evaluateRequestToolsRelease({
+                              db: deps.db,
+                              sessionId,
+                              modelKey: `${model.providerID}/${model.modelID}`,
+                              fingerprint: requestToolsFingerprint,
+                              logChange: false,
+                          })
+                        : undefined;
+                // The cold admission only exists to shape an active input cap.
+                // Without one, leave the generic cache-busting path untouched.
+                inputCapOptions =
+                    resolveInputCap(model.providerID, model.modelID) !== undefined
+                        ? inputCapAdmissionForSession(
+                              deps,
+                              sessionId,
+                              sessionMeta,
+                              requestToolsRelease?.change != null,
+                          )
+                        : undefined;
                 resolvedWindowGeometry = applyConfiguredInputCap(
                     resolvedWindowGeometry,
                     model.providerID,
@@ -3167,6 +3197,7 @@ export function createRustModeTransform(
             throw new FrozenReplayOverProvenLimitRefusal(moduleFit, limit);
         };
         const finishPass = (applied: boolean, served = true): void => {
+            if (served) requestToolsRelease?.commit();
             // A pass that serves nothing leaves the provider's last-seen array unchanged,
             // so the proof that the slot holds that array must survive the refusal.
             if (!served) state.lkgLastServedCaptureSequence = lastServedCaptureSequence;

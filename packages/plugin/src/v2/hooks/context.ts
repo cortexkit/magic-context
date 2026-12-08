@@ -36,10 +36,7 @@ import {
     scheduleClearAndReindex,
 } from "../../features/magic-context/message-index-async";
 import { createMessageIndexReconciler } from "../../features/magic-context/message-index-reconcile-client";
-import {
-    isMeasuredRefusalStatusVeto,
-    isPrefixBoundThinkingModel,
-} from "../../features/magic-context/overflow-detection";
+import { isMeasuredRefusalStatusVeto } from "../../features/magic-context/overflow-detection";
 import {
     type RequestToolsFingerprint,
     v2RequestToolsFingerprint,
@@ -3828,13 +3825,11 @@ async function setupContext(
             if (admissionDb) hideSubagentTools(draft, admissionDb);
             recordV2ToolDefinitions(draft);
             toolDefinitionsHashes.set(draft.sessionID, v2ToolDefinitionsHash(draft.tools));
-            // Only a prefix-bound model's signed thinking is bound to the tools.
-            if (isPrefixBoundThinkingModel(draft.model.providerID, draft.model.id))
-                requestToolsFingerprints.set(
-                    draft.sessionID,
-                    v2DraftRequestToolsFingerprint(draft),
-                );
-            else requestToolsFingerprints.delete(draft.sessionID);
+            // Record the request-specific tool identity for every model. The
+            // release itself is used only for prefix-bound signed thinking, but
+            // the input cap must see a changed request tool set on every model
+            // without falling back to the shared, cross-session tool-set hash.
+            requestToolsFingerprints.set(draft.sessionID, v2DraftRequestToolsFingerprint(draft));
             // Only a failure to read or record usage refuses here. A high reading is
             // left to the transform below: its force band and emergency path are what
             // reduce an over-limit session, and refusing ahead of them would refuse
