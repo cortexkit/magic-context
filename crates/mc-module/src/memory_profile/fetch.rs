@@ -1160,7 +1160,9 @@ fn is_abstract_refusal(refusal: &super::Refusal) -> bool {
 /// would refuse is refused here, before anyone is asked to install it:
 /// every prompt document rendered once, every document each nightly task
 /// reads rendered as its run renders it, and the summarizer's prompt set
-/// with its calibration corpus parsed and its decisions frame found. The
+/// with its calibration corpus parsed and the end of its decisions frame
+/// found (`historian/turn-two.decisions`, after which the summarizer adds the
+/// workspace rule). The
 /// category list and each category's decay class are not built here: they
 /// can't fail for a profile that loads. The schema gives every category of
 /// every layer a string id, tag, stream and decay class, layers replace a

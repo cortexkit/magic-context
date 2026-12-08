@@ -70,7 +70,8 @@ impl ProjectHeads {
 }
 
 /// A fleet read concerns no session. Use the module's own unscoped identity,
-/// and read without a change token so the reply always includes the agents.
+/// and send no change token: with one, Entorhinal may answer "unchanged"
+/// without the agents, and this read needs the agent list every time.
 pub(crate) async fn lookup(client: &impl RunnerClient) -> Result<ProjectHeads, String> {
     let identity = SessionRef::new(crate::MODULE_ID, "magic-context", "docs-proposal");
     let answer = tokio::time::timeout(BUDGET, client.entorhinal_call(&identity, REQUEST.to_vec()))

@@ -42,8 +42,10 @@ fn scope<'a>(store: &str, table: &str, columns: &BTreeSet<&'a str>) -> Result<Sc
         ("context", "memory_fact_block_links") => Sql(
             "t.block_id IN (SELECT id FROM memory_fact_blocks WHERE source_session_id IN (?2,?4))
                OR t.fact_id IN (SELECT p.id FROM memory_pending_facts p JOIN memory_publications m USING(publication_id) WHERE m.source_session_id IN (?2,?4))"),
-        // A memory can cite the moved chat without belonging to one session.
-        // Provenance can be a JSON array or a string containing that array.
+        // A memory can cite the chat being moved without belonging to it:
+        // a global memory has no source session, but its provenance can name
+        // the chat's session. Provenance can be a JSON array or a string
+        // containing that array.
         ("context", "memories") => Sql(
             "t.source_session_id IN (?2,?4) OR EXISTS (
                 SELECT 1
