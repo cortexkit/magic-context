@@ -31,7 +31,13 @@
     "lint:ctx-search-benchmark": "bun run --cwd packages/plugin biome check --config-path ../../scripts/biome.ctx-search.json ../../scripts/ctx-search-benchmark.ts ../../scripts/ctx-search-rerank.ts ../../scripts/ctx-search-benchmark.test.ts ../../scripts/lib/ctx-search-rerank.ts ../../scripts/fixtures/ctx-search-known-answers.json"
   },
   "overrides": {
-    "adm-zip": "^0.6.1"
+    "adm-zip": "^0.6.1",
+    "cross-spawn": "^7.1.2",
+    "seroval": "^1.6.8",
+    "toml": "^5.0.1",
+    "@opencode-ai/plugin": {
+      "zod": "^4.6.7"
+    }
   },
   "trustedDependencies": [
     "@opencode/cli"
