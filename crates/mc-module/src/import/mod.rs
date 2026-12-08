@@ -2,6 +2,8 @@
 
 pub mod list;
 pub mod old_store;
+pub mod snapshot;
+pub(crate) mod tables;
 pub mod wire;
 
 pub const SERVICE_ID: &str = "mc-import/v1";

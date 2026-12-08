@@ -14,7 +14,7 @@ use crate::context_db::{
 };
 use crate::storage_paths::same_store_file;
 
-const OLDEST_PLUGIN_SCHEMA: i64 = 95;
+use crate::context_migrations::OLDEST_PLUGIN_SCHEMA;
 
 // Closing a file descriptor on POSIX releases every lock the process holds on
 // that inode. Do not probe a header while another no-WAL reader uses SQLite.
@@ -65,6 +65,28 @@ pub fn read<T>(
     module_store: &ContextDb,
     mut read: impl FnMut(&Connection) -> T,
 ) -> Result<OldStoreRead<T>, Busy> {
+    read_with(old_store_path, module_store, 2, |conn, _| read(conn))
+}
+
+/// A snapshot must not be copied twice just because a writer raced the
+/// immutable open. Discard its result and return `Busy` in that case.
+pub(super) fn read_once<T>(
+    old_store_path: &Path,
+    module_store: &ContextDb,
+    read: impl FnOnce(&Connection, &Path) -> T,
+) -> Result<OldStoreRead<T>, Busy> {
+    let mut read = Some(read);
+    read_with(old_store_path, module_store, 1, |conn, path| {
+        read.take().expect("only one read attempt")(conn, path)
+    })
+}
+
+fn read_with<T>(
+    old_store_path: &Path,
+    module_store: &ContextDb,
+    attempts: usize,
+    mut read: impl FnMut(&Connection, &Path) -> T,
+) -> Result<OldStoreRead<T>, Busy> {
     let module_path = match module_store.with_connection(|conn| module_path(conn)) {
         Ok(path) if !path.as_os_str().is_empty() => path,
         Ok(_) => return Ok(split_missing()),
@@ -90,7 +112,8 @@ pub fn read<T>(
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
     let wal = PathBuf::from(wal);
-    for _ in 0..2 {
+    let mut read = |conn: &Connection| read(conn, &module_path);
+    for _ in 0..attempts {
         match wal_exists(&wal) {
             Ok(true) => return read_locked(&path, &mut read),
             Ok(false) => (),

@@ -34,6 +34,10 @@ fn rollback_context_114_arguments_follow_the_command_table() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("context.db");
     drop(mc_module::context_db::ContextDb::create(&store).unwrap());
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute_batch(include_str!("fixtures/context-114-from-current.sql"))
+        .unwrap();
     let db = store.to_str().unwrap();
     let refused = |option: &str| format!("ck-mc rollback-context-114: {option}");
     // (arguments, exit code, whether the first line is on stdout, first line)

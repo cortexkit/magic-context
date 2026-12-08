@@ -13,6 +13,8 @@ use crate::storage_paths::{store_file_exists, PREVIOUS_CONTEXT_DB};
 
 /// Open or create the resolved module store. The caller holds its serving lock.
 pub fn open(path: &Path) -> Result<ContextDb, String> {
+    crate::import::snapshot::remove_leftovers(path)
+        .map_err(|error| format!("ck-mc: cannot remove leftover import snapshots: {error}"))?;
     open_with_boundary(path, |_| Ok(()))
 }
 

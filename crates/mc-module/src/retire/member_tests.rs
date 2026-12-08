@@ -299,8 +299,10 @@ fn the_record_is_local_to_this_computers_store() {
     )
     .unwrap();
     drop(conn);
-    crate::context_db::rollback_context_114(&dir.path().join("context.db")).unwrap();
-    let conn = rusqlite::Connection::open(dir.path().join("context.db")).unwrap();
+    let path = dir.path().join("context.db");
+    crate::context_migrations::tests_114::discard_empty_import_tables(&path);
+    crate::context_db::rollback_context_114(&path).unwrap();
+    let conn = rusqlite::Connection::open(path).unwrap();
     let keys: Vec<String> = conn
         .prepare("SELECT key FROM schema_migrations_meta WHERE key IN (?1, 'not_the_retires')")
         .unwrap()

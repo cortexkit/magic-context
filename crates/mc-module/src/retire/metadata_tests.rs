@@ -420,8 +420,8 @@ fn shared_context_openers_preserve_their_errors_before_installing_the_guard() {
         .unwrap();
     assert_eq!(open_errors(&old), [
         Some(format!("mc.db {}: schema version 1 is older than the base schema ({}) of mc.db", old.display(), crate::context_db::PLUGIN_SCHEMA_VERSION)),
-        Some(format!("mc.db {} is at schema version 1; this ck-mc reads version 114", old.display())),
-        Some(format!("move_store_version_mismatch: mc.db {} is at schema version 1; required 114; start the module once on this build before moving", old.display())),
+        Some(format!("mc.db {} is at schema version 1; this ck-mc reads version {}", old.display(), crate::context_db::SCHEMA_VERSION)),
+        Some(format!("move_store_version_mismatch: mc.db {} is at schema version 1; required {}; start the module once on this build before moving", old.display(), crate::context_db::SCHEMA_VERSION)),
         None, None, Some(format!("{} already exists", old.display())),
     ]);
 

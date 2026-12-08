@@ -9,3 +9,6 @@ current store.
   archived by ck-mc at `f179066f35` (store version 113), the bytes its
   release left on the session door. Recorded on the build server from that
   commit's own test fixtures.
+- `context-db-114.snapshot`: chat `s1` from the same receiver fixture,
+  recorded on the build server using ck-mc at `f45f7e50bd` (store version
+  114), before migration 115 added the local import tables.

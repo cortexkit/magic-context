@@ -63,7 +63,8 @@ subc-os = { workspace = true }
 regex = "1"
 mc-tokenizer = { workspace = true }
 cortexkit-tokens = { workspace = true }
-rusqlite = { workspace = true, features = ["functions", "hooks"] }
+rusqlite = { workspace = true, features = ["backup", "functions", "hooks"] }
+tempfile = "3"
 sha2 = { workspace = true }
 md5 = "0.7"
 base64 = "0.22"
@@ -130,7 +131,6 @@ tokio = { workspace = true, features = ["test-util"] }
 # The contract's published vectors, for the participant's own tests.
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 mc-mock-runner = { workspace = true }
-tempfile = "3"
 filetime = "0.2"
 tracing-subscriber = "0.3"
 # The vault's fleet epoch cipher, so the replica tests seal and open as the

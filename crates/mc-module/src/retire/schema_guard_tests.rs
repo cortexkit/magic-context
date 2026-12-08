@@ -213,6 +213,38 @@ fn stores(dir: &std::path::Path) -> (Connection, Connection) {
     (context, sessions)
 }
 
+#[test]
+fn unwired_import_tables_must_not_gain_writers_while_retained() {
+    let listed = inventory(INVENTORY);
+    let retained: Vec<_> = listed
+        .iter()
+        .filter(|((store, table), line)| {
+            store == "context"
+                && table.starts_with("mc_import_")
+                && line.disposition == "kept"
+                && line.reason.ends_with("not yet written")
+        })
+        .map(|((_, table), _)| table.as_str())
+        .collect();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    crate::embedded_text_tests::rust_sources(&root, &mut files);
+    for file in files {
+        let name = crate::embedded_text_tests::relative_name(&root, &file);
+        let text = crate::embedded_text_tests::source_text(&file);
+        for &table in &retained {
+            // Only the schema declaration may name these tables until they
+            // have retirement rules. This also catches query-builder names.
+            let count = text.matches(table).count();
+            assert_eq!(
+                count,
+                if name == "import/tables.rs" { 2 } else { 0 },
+                "classify {table} for retirement before using it in {name}"
+            );
+        }
+    }
+}
+
 /// Fails when a table or column of either store is not named in the
 /// inventory with what a retire does to it, or is named wrongly.
 #[test]

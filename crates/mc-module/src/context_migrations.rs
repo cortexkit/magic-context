@@ -18,7 +18,6 @@ use rusqlite::{
 use crate::context_db::{live_schema_version, CONTEXT_BUSY_TIMEOUT};
 use crate::memory_writes::normalized_hash;
 
-#[cfg(test)]
 #[path = "context_catch_up.rs"]
 mod catch_up;
 
@@ -28,12 +27,13 @@ pub(crate) mod catch_up_tests;
 
 /// The last schema version the plugin's migrations produced.
 pub const PLUGIN_SCHEMA_VERSION: u32 = crate::context_db::PLUGIN_SCHEMA_VERSION;
+pub(crate) use catch_up::RELEASED_PLUGIN_VERSION as OLDEST_PLUGIN_SCHEMA;
 
 /// First migration that distinguishes the old module store from a plugin store.
 pub(crate) const FIRST_MODULE_VERSION: u32 = 106;
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 114;
+pub const SCHEMA_VERSION: u32 = 115;
 
 const HISTORY_STRETCHES_VERSION: i64 = 113;
 const SESSION_AGENT_VERSION: i64 = 114;
@@ -103,6 +103,12 @@ const MIGRATIONS: &[Migration] = &[
         description: "which agent each session belongs to",
         rebuilds_referenced_table: false,
         up: session_agent_114,
+    },
+    Migration {
+        version: 115,
+        description: "local legacy import bookkeeping",
+        rebuilds_referenced_table: false,
+        up: crate::import::tables::create,
     },
 ];
 
@@ -312,6 +318,16 @@ fn check_rollback_113(conn: &Connection) -> Result<(), String> {
 /// above [`SCHEMA_VERSION`] is refused untouched.
 pub(crate) fn upgrade(connection: &mut Connection, found: i64) -> Result<i64, String> {
     upgrade_through(connection, found, SCHEMA_VERSION)
+}
+
+/// The legacy catch-up is allowed only on the import op's private backup.
+/// Normal module opens still go straight to `upgrade` and refuse these versions.
+pub(crate) fn upgrade_snapshot(connection: &mut Connection, found: i64) -> Result<i64, String> {
+    if (OLDEST_PLUGIN_SCHEMA..i64::from(PLUGIN_SCHEMA_VERSION)).contains(&found) {
+        catch_up::catch_up(connection, found, now_ms())?;
+        return upgrade(connection, i64::from(PLUGIN_SCHEMA_VERSION));
+    }
+    upgrade(connection, found)
 }
 
 /// [`upgrade`], stopping after migration `last`. A test brings a store to an
@@ -1241,6 +1257,10 @@ use retire_114::session_agent_114;
 pub(crate) mod tests_114;
 
 #[cfg(test)]
+#[path = "context_migrations_115_tests.rs"]
+pub(crate) mod tests_115;
+
+#[cfg(test)]
 mod tests_113 {
     use super::*;
     use crate::context_db::{live_schema_version, ContextDb, FRESH_SCHEMA};
@@ -1444,10 +1464,7 @@ mod tests_113 {
     fn rollback_113_failure_after_drop_leaves_a_usable_113_store() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mc.db");
-        let db = ContextDb::create(&path).unwrap();
-        drop(db);
-        // A current store goes back to 113 first; the 113 rollback runs there.
-        rollback_context_114(&path).unwrap();
+        drop(super::tests_114::store_at_113(&path));
         Connection::open(&path)
             .unwrap()
             .execute_batch(

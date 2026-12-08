@@ -2735,6 +2735,7 @@ fn make_rehearsal_fixture() {
     // chat of the same id would be.
     assert!(seed_session(&conn, "ses_shared", "opencode", 1).is_empty());
     drop(conn);
+    crate::context_migrations::tests_114::discard_empty_import_tables(&dir.join("context.db"));
     crate::context_db::rollback_context_114(&dir.join("context.db")).unwrap();
     let sessions = Store::open(&dir.join("sessions.db")).unwrap();
     for session in [

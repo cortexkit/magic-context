@@ -862,6 +862,12 @@ mod rollback_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mc.db");
         drop(ContextDb::create(&path).unwrap());
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(include_str!(
+                "../tests/fixtures/context-114-from-current.sql"
+            ))
+            .unwrap();
         let before = std::fs::read(&path).unwrap();
         let db = || ["--db".into(), path.clone().into_os_string()];
 

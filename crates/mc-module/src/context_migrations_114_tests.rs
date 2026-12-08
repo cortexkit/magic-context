@@ -28,6 +28,26 @@ pub(crate) fn store_at_113(path: &std::path::Path) -> Connection {
     conn
 }
 
+pub(crate) fn store_at_114(path: &Path) -> Connection {
+    let mut conn = store_at_113(path);
+    upgrade_113_to_114(&mut conn);
+    conn
+}
+
+fn upgrade_113_to_114(conn: &mut Connection) {
+    assert_eq!(upgrade_through(conn, 113, 114).unwrap(), 114);
+}
+
+/// Keep the seeded data while preparing a schema-114 rollback fixture.
+pub(crate) fn discard_empty_import_tables(path: &Path) {
+    Connection::open(path)
+        .unwrap()
+        .execute_batch(include_str!(
+            "../tests/fixtures/context-114-from-current.sql"
+        ))
+        .unwrap();
+}
+
 fn has_table(conn: &Connection) -> bool {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'session_agent')",
@@ -92,7 +112,7 @@ fn migration_114_adds_its_tables_and_their_indexes_and_no_fence() {
     let path = dir.path().join("context.db");
     let mut conn = store_at_113(&path);
     let before = schema(&conn);
-    assert_eq!(upgrade(&mut conn, 113).unwrap(), 114);
+    upgrade_113_to_114(&mut conn);
     let added: Vec<String> = schema(&conn)
         .into_iter()
         .filter(|name| !before.contains(name))
@@ -115,38 +135,32 @@ fn migration_114_adds_its_tables_and_their_indexes_and_no_fence() {
 fn migration_114_upgrades_a_populated_113_store_and_keeps_every_row() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
-    let conn = store_at_113(&path);
+    let mut conn = store_at_113(&path);
     conn.pragma_update(None, "journal_mode", "WAL").unwrap();
     populate(&conn, 50, 4_000);
     let before = rows(&conn);
-    drop(conn);
-
     let start = std::time::Instant::now();
-    let db = ContextDb::open(&path).unwrap();
+    upgrade_113_to_114(&mut conn);
     eprintln!(
-        "Migration 114 on 50 sessions, 20,000 summaries and 200,000 tags (ContextDb::open): {:?}",
+        "Migration 114 on 50 sessions, 20,000 summaries and 200,000 tags: {:?}",
         start.elapsed()
     );
-    db.with_connection(|conn| {
-        assert_eq!(live_schema_version(conn).unwrap(), 114);
-        assert!(has_table(conn));
-        // As sets: 220,000 rows compared pairwise in vectors took minutes on
-        // a slow machine.
-        let before: std::collections::BTreeSet<String> = before.iter().cloned().collect();
-        let after: std::collections::BTreeSet<String> = rows(conn).into_iter().collect();
-        // Every earlier row is unchanged; the history gains migration 114.
-        let added: Vec<&String> = after.difference(&before).collect();
-        assert_eq!(added.len(), 1, "{added:?}");
-        assert!(added[0].starts_with("[\"m\",114,"), "{added:?}");
-        assert!(before.is_subset(&after));
-    });
+    assert_eq!(live_schema_version(&conn).unwrap(), 114);
+    assert!(has_table(&conn));
+    // As sets: 220,000 rows compared pairwise in vectors took minutes on a slow machine.
+    let before: std::collections::BTreeSet<String> = before.into_iter().collect();
+    let after: std::collections::BTreeSet<String> = rows(&conn).into_iter().collect();
+    let added: Vec<&String> = after.difference(&before).collect();
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert!(added[0].starts_with("[\"m\",114,"), "{added:?}");
+    assert!(before.is_subset(&after));
 }
 
 #[test]
 fn migration_114_fresh_store_and_an_upgraded_113_store_have_the_same_retire_schema() {
     let dir = tempfile::tempdir().unwrap();
     let mut upgraded = store_at_113(&dir.path().join("upgraded.db"));
-    assert_eq!(upgrade(&mut upgraded, 113).unwrap(), 114);
+    upgrade_113_to_114(&mut upgraded);
     let fresh = ContextDb::create(&dir.path().join("fresh.db")).unwrap();
     let retire_schema = |conn: &Connection| -> Vec<(String, String, Option<String>)> {
         conn.prepare(
@@ -169,7 +183,7 @@ fn migration_114_fresh_store_has_the_session_agent_schema() {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create(&dir.path().join("context.db")).unwrap();
     db.with_connection(|conn| {
-        assert_eq!(live_schema_version(conn).unwrap(), 114);
+        assert_eq!(live_schema_version(conn).unwrap(), i64::from(SCHEMA_VERSION));
         let columns = conn
             .prepare(
                 "SELECT name, type, \"notnull\", COALESCE(dflt_value, ''), pk
@@ -284,7 +298,7 @@ fn rollback_114_removes_the_table_its_fences_and_every_retire_record_and_nothing
         .unwrap();
     let before = rows(&conn);
     let schema_before = schema(&conn);
-    assert_eq!(upgrade(&mut conn, 113).unwrap(), 114);
+    upgrade_113_to_114(&mut conn);
     conn.execute_batch(
         "INSERT INTO session_agent (runner, harness, session, agent_id, role, first_seen_at)
              VALUES ('thalamus', 'opencode', 'ses_1', 'agent_1', 'head', 5);
@@ -317,9 +331,7 @@ fn rollback_114_removes_the_table_its_fences_and_every_retire_record_and_nothing
 fn rollback_114_failure_after_drop_leaves_a_usable_114_store() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
-    drop(ContextDb::create(&path).unwrap());
-    Connection::open(&path)
-        .unwrap()
+    store_at_114(&path)
         .execute_batch(
             "CREATE TRIGGER refuse_114_delete BEFORE DELETE ON schema_migrations
              WHEN OLD.version = 114 AND NOT EXISTS (
@@ -330,11 +342,9 @@ fn rollback_114_failure_after_drop_leaves_a_usable_114_store() {
 
     let error = rollback_context_114(&path).unwrap_err();
     assert!(error.contains("injected after DROP"), "{error}");
-    let db = ContextDb::open_background(&path).unwrap();
-    db.with_connection(|conn| {
-        assert_eq!(live_schema_version(conn).unwrap(), 114);
-        assert!(has_table(conn));
-    });
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(live_schema_version(&conn).unwrap(), 114);
+    assert!(has_table(&conn));
 }
 
 #[test]
@@ -347,7 +357,7 @@ fn rollback_114_check_sees_a_migration_committed_only_to_wal_and_changes_nothing
     let main_file = std::fs::read(&path).unwrap();
 
     // Keep the writer open so closing its connection cannot checkpoint 114.
-    assert_eq!(upgrade(&mut writer, 113).unwrap(), 114);
+    upgrade_113_to_114(&mut writer);
     assert_eq!(std::fs::read(&path).unwrap(), main_file);
     check_rollback_context_114(&path).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), main_file);
@@ -362,7 +372,7 @@ fn rollback_114_refuses_the_wrong_version_or_a_missing_table() {
     assert!(error.contains("found 113"), "{error}");
     let error = check_rollback_context_114(&path).unwrap_err();
     assert!(error.contains("found 113"), "{error}");
-    assert_eq!(upgrade(&mut conn, 113).unwrap(), 114);
+    upgrade_113_to_114(&mut conn);
     conn.execute_batch("DROP TABLE session_agent").unwrap();
     let error = rollback_context_114(&path).unwrap_err();
     assert!(error.contains("session_agent is missing"), "{error}");
@@ -403,12 +413,11 @@ fn rollback_114_and_its_check_work_with_the_fence_present_and_absent() {
     for fenced in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("context.db");
-        let db = ContextDb::create(&path).unwrap();
+        let conn = store_at_114(&path);
         if fenced {
-            db.with_connection(|conn| retire_114::create_fence(conn))
-                .unwrap();
+            retire_114::create_fence(&conn).unwrap();
         }
-        drop(db);
+        drop(conn);
         check_rollback_context_114(&path).unwrap();
         rollback_context_114(&path).unwrap();
         let conn = Connection::open(&path).unwrap();

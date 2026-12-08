@@ -945,9 +945,8 @@ async fn review5_defect_7_failing_delete_without_restarts_or_with_varying_error_
 async fn review5_defect_8_real_earlier_shape_of_schema_114_is_refused_by_name() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("context.db");
-    // Build exact 113 store using rollback from a fresh 114 store, then apply 86fb8ffe00's 114 DDL.
-    drop(ContextDb::create(&db_path).unwrap());
-    crate::context_db::rollback_context_114(&db_path).unwrap();
+    // Build an exact 113 store, then apply the 114 DDL that creates `retire_agents`.
+    drop(crate::context_migrations::tests_114::store_at_113(&db_path));
     {
         let conn = Connection::open(&db_path).unwrap();
         assert_eq!(live_schema_version(&conn).unwrap(), 113);
@@ -1888,9 +1887,10 @@ async fn review5_control_q6_q7_migration_114_full_shape_rollback_and_three_earli
     let upg_path = dir.path().join("upgraded.db");
 
     drop(ContextDb::create(&fresh_path).unwrap());
-    // Build a 113 store and upgrade it to 114 via `ContextDb::open`.
-    drop(ContextDb::create(&upg_path).unwrap());
-    crate::context_db::rollback_context_114(&upg_path).unwrap();
+    // Build a 113 store and upgrade it via `ContextDb::open`.
+    drop(crate::context_migrations::tests_114::store_at_113(
+        &upg_path,
+    ));
     assert_eq!(
         live_schema_version(&Connection::open(&upg_path).unwrap()).unwrap(),
         113
@@ -1931,8 +1931,12 @@ async fn review5_control_q6_q7_migration_114_full_shape_rollback_and_three_earli
     assert_eq!(
         full_shape(&fresh_path),
         full_shape(&upg_path),
-        "fresh 114 store and store upgraded from 113 differ in schema shape"
+        "fresh store and store upgraded from 113 differ in schema shape"
     );
+
+    for path in [&fresh_path, &upg_path] {
+        crate::context_migrations::tests_114::discard_empty_import_tables(path);
+    }
 
     // Claim 7.1: Rollback refuses `deleting` unconditionally (even with `give_up_deleted = true`),
     // and refuses `deleted` and `parked` unless `give_up_deleted = true`.
