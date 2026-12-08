@@ -78,6 +78,8 @@ interface SupplyArgs {
     checkpointText?: string;
     previousCut?: StoreRow<"compaction">;
     manual?: { replay: ReplayStateV3; commit: () => void };
+    expectedRunningID?: string;
+    onRefusal?: (reason: string) => void;
 }
 const coordinates = new WeakMap<V2Message, string>();
 const sequences = new WeakMap<V2Message, number>();
@@ -899,7 +901,34 @@ export class NativeFoldReplay {
         }
         await forgotten;
     }
-    async canFold(sessionID: string, reader: V2StoreReader): Promise<boolean> {
+    async canBootstrapLegacy(sessionID: string): Promise<boolean> {
+        if (this.options.protocol !== 3 || !this.admissions) return false;
+        // Even an unreadable or stale receipt may stand for a native checkpoint.
+        // Do not bootstrap while any native capture or admission is present.
+        const receipts = await Promise.all(
+            [
+                admissionKey(sessionID),
+                this.admissionKey(sessionID),
+                capturedReplayKey(sessionID),
+            ].map((key) => this.admissions?.get(key)),
+        );
+        return (
+            receipts.every((receipt) => receipt == null) &&
+            !this.tail(sessionID)?.replay &&
+            !this.unprovenControls.has(sessionID)
+        );
+    }
+    async canFold(sessionID: string, reader: V2StoreReader): Promise<boolean>;
+    async canFold(
+        sessionID: string,
+        reader: V2StoreReader,
+        recoverLegacy: (() => Promise<boolean>) | undefined,
+    ): Promise<boolean | "recover-legacy">;
+    async canFold(
+        sessionID: string,
+        reader: V2StoreReader,
+        recoverLegacy?: () => Promise<boolean>,
+    ): Promise<boolean | "recover-legacy"> {
         if (this.options.protocol !== 3) {
             const future = await this.admissions?.get(
                 `native-fold/v3/${encodeURIComponent(sessionID)}`,
@@ -923,6 +952,7 @@ export class NativeFoldReplay {
         }
         const replay = await this.floorState(sessionID, reader, undefined, undefined, true);
         if (!replay || replay.blocked) {
+            if (!replay && recoverLegacy && (await recoverLegacy())) return "recover-legacy";
             this.report(
                 sessionID,
                 "refused: no usable host replay boundary; waiting for a permitted rebuild",
@@ -1968,20 +1998,34 @@ export class NativeFoldReplay {
         const source = reader.hostIdentity();
         await this.fenceMemory(draft.sessionID, source);
         if (this.options.protocol === 3) {
-            if (this.unprovenControls.has(draft.sessionID)) return false;
+            const refuseSupply = (reason: string, report = true): false => {
+                if (args.onRefusal) args.onRefusal(reason);
+                else if (report) this.report(draft.sessionID, reason);
+                return false;
+            };
+            if (this.unprovenControls.has(draft.sessionID))
+                return refuseSupply(
+                    "fold refused: capture controls have not been persisted",
+                    false,
+                );
             if (
                 (await this.admissions?.get(admissionKey(draft.sessionID))) &&
                 !(await this.readV3(draft.sessionID))
             )
-                return false;
+                return refuseSupply(
+                    "fold refused: V2 upgrade has not completed a rebuilding pass",
+                    false,
+                );
             const running = reader.latestRunningCompaction(draft.sessionID);
+            if (args.expectedRunningID !== undefined && running?.id !== args.expectedRunningID)
+                return refuseSupply(
+                    "fold refused: the queued checkpoint was replaced before admission",
+                );
             let replay =
                 args.manual?.replay ??
                 (await this.floorState(draft.sessionID, reader, undefined, undefined, true));
-            if (!running || !replay || replay.blocked) {
-                this.report(draft.sessionID, "fold refused: no usable host checkpoint boundary");
-                return false;
-            }
+            if (!running || !replay || replay.blocked)
+                return refuseSupply("fold refused: no usable host checkpoint boundary");
             if (this.options.deferCoveredInstructionRetirement?.() && replay.floor.after >= 0) {
                 // Keep the covered rows until the request can drop them and any
                 // provider-signed reasoning whose signature covers those bytes.
@@ -2037,11 +2081,9 @@ export class NativeFoldReplay {
                     reader,
                 )
             ) {
-                this.report(
-                    draft.sessionID,
+                return refuseSupply(
                     "fold refused: the instruction rows an older checkpoint record left out could not be recorded",
                 );
-                return false;
             }
             const model = `${draft.model.providerID}/${draft.model.id}`;
             if (!args.manual && this.tail(draft.sessionID)?.model !== model)

@@ -169,6 +169,42 @@ function fixture(count = 2, imported = 0, budget?: NativeFoldBudget, rendersHist
     return { db, rows, reader, loads, kv, storage, logs, cache, replay, make, begin, finish };
 }
 
+test("no usable replay boundary without a served legacy carrier keeps the original refusal", async () => {
+    const f = fixture();
+    expect(await f.replay.canFold("s", f.reader, async () => false)).toBe(false);
+    expect(f.logs).toEqual([
+        "v3 host fold: refused: no usable host replay boundary; waiting for a permitted rebuild",
+    ]);
+});
+
+test("an unreadable native receipt is not a missing receipt for legacy checkpoint recovery", async () => {
+    const f = fixture();
+    expect(await f.replay.canBootstrapLegacy("s")).toBe(true);
+    for (const key of ["native-fold/v2/s", "native-fold/v3/s", "native-fold-state/v3/s"]) {
+        f.kv.set(key, { payload: "broken", digest: "invalid" });
+        expect(await f.replay.canBootstrapLegacy("s")).toBe(false);
+        f.kv.delete(key);
+    }
+});
+
+test("the manual admission used by idle recovery cannot attach to a substituted checkpoint", async () => {
+    const f = fixture();
+    f.begin();
+    const reasons: string[] = [];
+    expect(
+        await f.replay.supply({
+            draft: context([]),
+            reader: f.reader,
+            summary: "new history",
+            expectedRunningID: "queued-for-the-legacy-cut",
+            onRefusal: (reason) => reasons.push(reason),
+        }),
+    ).toBe(false);
+    expect(reasons).toEqual(["fold refused: the queued checkpoint was replaced before admission"]);
+    expect(f.logs).toEqual([]);
+    expect(f.kv.size).toBe(0);
+});
+
 async function captureAfterSummary(native: "full" | "tail", toolBeforeFloor: boolean) {
     const f = fixture(6);
     f.rows[1] = { ...f.rows[1]!, type: "assistant" };

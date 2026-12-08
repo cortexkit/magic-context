@@ -283,6 +283,14 @@
             "hosts": ["opencode2"]
         },
         {
+            "path": "tests/opencode2/legacy-fold-idle-recovery.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "OpenCode 2.4.5 and 2.4.6 run the same stores across the release that wrote a fold/v1-only checkpoint, the release whose idle windows refuse it, and the plugin that recovers it after cache expiry without another manual compaction. PID lsof proves throwaway-store containment.",
+            "contract_refs": ["OC2-S1"],
+            "hosts": ["opencode2"]
+        },
+        {
             "path": "tests/processed-images.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },

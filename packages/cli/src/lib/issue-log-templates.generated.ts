@@ -1058,6 +1058,7 @@ const TEMPLATE_DATA = [
 "v2 refusal: interrupting the turn before the provider request arm=usage-unavailable",
 "WARN: [magic-context] persistent storage unavailable; disabling magic-context tools",
 "channel2 intent cleared pre-delivery (U \x01, T \x01 — trigger no longer holds; re-armable)",
+"v3 host fold: legacy checkpoint recovery failed: \x01; run a manual /compact to recover",
 "Pi held identity rebuild: prior prefix cannot fit (\x01); applying the declared rebuild",
 "historian two-pass: editor failed (subagent run failed (\x01): \x01), falling back to draft",
 "[magic-context] proactive memory embedding failed for project \x01 (\x01 missing at check):\x020p",

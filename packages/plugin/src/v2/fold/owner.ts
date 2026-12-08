@@ -197,7 +197,7 @@ export class FoldOwner {
     }
 }
 
-function ownsCheckpoint(state: FoldIdentity, id: string): boolean {
+export function ownsCheckpoint(state: FoldIdentity, id: string): boolean {
     // A record stores the history head rendered for one host checkpoint row.
     // Older builds added a second row's ID to the record when that row reused
     // the first one's sequence number (after a revert), and could then carry
