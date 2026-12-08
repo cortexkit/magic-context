@@ -6,6 +6,7 @@ pub mod list;
 pub mod old_store;
 pub(crate) mod origins;
 pub mod project;
+mod project_tables;
 pub mod scan;
 pub mod service;
 pub mod snapshot;

@@ -1,6 +1,7 @@
 use super::*;
 
-pub(crate) const TABLES: [&str; 3] = [
+pub(crate) const TABLES: [&str; 4] = [
+    "mc_import_decisions",
     "mc_import_origins",
     "mc_import_records",
     "mc_import_replies",
@@ -93,7 +94,9 @@ fn import_keys_are_unique_and_the_replica_does_not_capture_import_rows() {
     let mut conn = tests_114::store_at_114(&dir.path().join("mc.db"));
     upgrade(&mut conn, 114).unwrap();
     conn.execute_batch(
-        "INSERT INTO mc_import_origins VALUES ('project-a', 'memories', '1', '52', 'first');
+        "INSERT INTO mc_import_decisions VALUES ('project-a', 'project_key_files', 'first', 'copy');
+         INSERT INTO mc_import_decisions VALUES ('project-a', 'project_key_files', 'second', 'skip');
+         INSERT INTO mc_import_origins VALUES ('project-a', 'memories', '1', '52', 'first');
          INSERT INTO mc_import_origins VALUES ('project-b', 'memories', '1', '53', 'first');
          INSERT INTO mc_import_origins VALUES ('project-a', 'notes', '1', '12', 'first');
          INSERT INTO mc_import_records (source_harness, source_session, destination_harness,
@@ -111,6 +114,15 @@ fn import_keys_are_unique_and_the_replica_does_not_capture_import_rows() {
         duplicate.sqlite_error_code(),
         Some(rusqlite::ErrorCode::ConstraintViolation)
     );
+    for sql in [
+        "INSERT INTO mc_import_decisions VALUES ('project-a', 'project_key_files', 'first', 'skip')",
+        "INSERT INTO mc_import_decisions VALUES ('project-a', 'project_key_files', 'third', 'pending')",
+    ] {
+        assert_eq!(
+            conn.execute(sql, []).unwrap_err().sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+    }
     for table in TABLES {
         let count: i64 = conn
             .query_row(

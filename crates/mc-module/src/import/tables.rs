@@ -1,5 +1,8 @@
 //! Local import bookkeeping. These rows are not replicated.
 //!
+//! - `mc_import_decisions`: whether a project import can fill a bookkeeping
+//!   table. A decision is committed before the copy starts so a retry never
+//!   mistakes its own partial rows for pre-existing project state.
 //! - `mc_import_origins`: one mapping per (`namespace`, `source_table`,
 //!   `source_key`) from the old row to its `destination_key`. The namespace is
 //!   the destination project id or `user`; composite row keys are encoded as
@@ -26,7 +29,14 @@ pub(crate) fn create(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     // The writer sets completed_at_ms in the same statement that marks a
     // record done, so scan never has to guess when the import finished.
     tx.execute_batch(
-        "CREATE TABLE mc_import_origins (
+        "CREATE TABLE mc_import_decisions (
+            namespace TEXT NOT NULL,
+            table_name TEXT NOT NULL,
+            import_id TEXT NOT NULL,
+            decision TEXT NOT NULL CHECK (decision IN ('copy', 'skip')),
+            PRIMARY KEY (namespace, table_name, import_id)
+        );
+        CREATE TABLE mc_import_origins (
             namespace TEXT NOT NULL,
             source_table TEXT NOT NULL,
             source_key TEXT NOT NULL,

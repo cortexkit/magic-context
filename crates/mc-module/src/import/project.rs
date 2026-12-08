@@ -1,4 +1,4 @@
-//! Copy a project's memories and the shared user memories from a 0.49 store.
+//! Copy project knowledge and shared user memories from a 0.49 store.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -10,15 +10,15 @@ use rusqlite::{
 };
 use serde_json::json;
 
-use super::origins::SourceKey;
 use super::snapshot::{self, Snapshot};
 use super::wire::{ProjectCounts, ProjectDone, ProjectParams};
+use super::{origins::SourceKey, project_tables};
 use crate::context_db::ContextDb;
 use crate::legacy_projects::{key, memories, IMPORT_BATCH};
 
-const BATCH_LIMIT: i64 = IMPORT_BATCH as i64;
+pub(super) const BATCH_LIMIT: i64 = IMPORT_BATCH as i64;
 
-/// Copy the memory portion of `import.project`. Pass the operation's own
+/// Copy the knowledge for `import.project`. Pass the operation's own
 /// module store handle; its connection hosts the attached private snapshot.
 pub async fn project(
     params: ProjectParams,
@@ -59,7 +59,8 @@ fn project_blocking(
                 select_sources(conn, &params.project_id, &keys)?;
                 copy_memories(conn, params, &mut done)?;
                 remap_references(conn, &params.import_id)?;
-                copy_children(conn, &params.import_id)
+                copy_children(conn, &params.import_id)?;
+                project_tables::copy(conn, params, &keys, &mut done)
             })
         })
         .map_err(store_error)?;
@@ -281,7 +282,7 @@ fn own_before_copy(
     Ok(own)
 }
 
-fn batches(
+pub(super) fn batches(
     conn: &mut Connection,
     mut batch: impl FnMut(&Transaction<'_>, i64) -> rusqlite::Result<Option<i64>>,
 ) -> rusqlite::Result<()> {

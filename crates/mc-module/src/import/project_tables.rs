@@ -1,0 +1,288 @@
+//! Copy project-owned rows other than memories. The snapshot is attached as
+//! `import_source`; `main` receives ordinary inserts so local triggers run.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+
+use super::origins::SourceKey;
+use super::project::{batches, BATCH_LIMIT};
+use super::wire::{ProjectDone, ProjectParams};
+
+#[derive(Clone, Copy)]
+struct Table {
+    name: &'static str,
+    key: &'static str,
+    columns: &'static str,
+    rewritten: &'static [(&'static str, &'static str)],
+    source_filter: &'static str,
+    insert_filter: &'static str,
+}
+
+impl Table {
+    const fn new(name: &'static str, key: &'static str, columns: &'static str) -> Self {
+        Self {
+            name,
+            key,
+            columns,
+            rewritten: &[],
+            source_filter: "1",
+            insert_filter: "1",
+        }
+    }
+}
+
+const ID: &str = "CAST(id AS TEXT)";
+const NOTES: Table = Table {
+    source_filter: "type IS NOT 'session'",
+    ..Table::new(
+        "notes",
+        ID,
+        "type, status, content, surface_condition, created_at, updated_at, last_checked_at,
+         ready_at, ready_reason, compiled_provider, compiled_config, compiled_at, compile_status,
+         harness, compiled_check, manifest_json, check_hash, check_cron, check_version, check_status,
+         check_failure_count, check_network_failure_count, check_quarantined_until, check_next_due_at,
+         check_compiled_at, check_false_since_at, check_last_liveness_at, policy_version",
+    )
+};
+const PRIMERS: Table = Table {
+    insert_filter: "NOT EXISTS (SELECT 1 FROM main.primers AS p
+                       WHERE p.project_path = ?1 AND p.question = s.question)",
+    ..Table::new(
+        "primers",
+        ID,
+        "question, question_embedding, question_embedding_model_id, answer, status, total_support,
+         last_observed_at, answer_refreshed_at, source_candidate_ids, source_candidate_provenance,
+         created_at, updated_at",
+    )
+};
+const COMMITS: Table = Table::new(
+    "git_commits",
+    "json_array(project_path, sha)",
+    "sha, short_sha, message, author, committed_at, indexed_at",
+);
+const VECTORS: Table = Table {
+    // A prior origin prevents restoring a commit the user has since deleted.
+    insert_filter: "EXISTS (SELECT 1 FROM main.git_commits AS c
+                       WHERE c.project_path = ?1 AND c.sha = s.sha)",
+    ..Table::new(
+        "git_commit_embeddings",
+        "json_array(project_path, sha, model_id)",
+        "sha, embedding, model_id, created_at",
+    )
+};
+
+// Match the COPIED list in legacy_projects/pool.rs, except notes, primers
+// and commits, which are imported incrementally.
+const BOOKKEEPING: &[Table] = &[
+    Table::new(
+        "embedding_identity_active",
+        "json_array(project_path, scope, model_id)",
+        "scope, model_id, last_active_at",
+    ),
+    Table::new(
+        "embedding_registrations",
+        "project_path",
+        "provider_identity, model_id, chunk_model_id, fingerprint, table_epoch, dims,
+         provenance_json, generation, updated_at",
+    ),
+    Table {
+        // A mark from one legacy key covers only that key's memory pool.
+        rewritten: &[
+            (
+                "written_memory_id",
+                "COALESCE((SELECT max(d.id)
+               FROM temp.import_memory_sources AS m
+               JOIN main.mc_import_origins AS o USING (namespace, source_table, source_key)
+               JOIN main.memories AS d ON d.id = CAST(o.destination_key AS INTEGER)
+              WHERE m.source_owner = s.project_path AND m.namespace = ?1
+                AND m.source_table = 'memories' AND m.id <= s.written_memory_id), 0)",
+            ),
+            (
+                "embedded_memory_id",
+                "COALESCE((SELECT max(d.id)
+               FROM temp.import_memory_sources AS m
+               JOIN main.mc_import_origins AS o USING (namespace, source_table, source_key)
+               JOIN main.memories AS d ON d.id = CAST(o.destination_key AS INTEGER)
+              WHERE m.source_owner = s.project_path AND m.namespace = ?1
+                AND m.source_table = 'memories' AND m.id <= s.embedded_memory_id), 0)",
+            ),
+        ],
+        ..Table::new("memory_embedding_watermarks", "project_path", "updated_at")
+    },
+    Table {
+        rewritten: &[("decision_key", "s.decision_key || '@' || ?1")],
+        ..Table::new(
+            "memory_journal",
+            ID,
+            "operation, receipt_json, applied_at, before_json, after_json",
+        )
+    },
+    Table::new(
+        "project_key_files",
+        "json_array(project_path, path)",
+        "path, content, content_hash, local_token_estimate, generated_at, generated_by_model,
+         generation_config_hash, stale_reason",
+    ),
+    Table::new("project_key_files_version", "project_path", "version"),
+    Table::new(
+        "retrospective_processed_windows",
+        "json_array(project_path, window_key)",
+        "window_key, processed_at",
+    ),
+];
+
+#[derive(Debug, Default)]
+struct Counts {
+    copied: u64,
+    skipped: u64,
+}
+
+pub(super) fn copy(
+    conn: &mut Connection,
+    request: &ProjectParams,
+    keys: &BTreeSet<String>,
+    done: &mut ProjectDone,
+) -> rusqlite::Result<()> {
+    for (table, copied, skipped) in [
+        (NOTES, &mut done.notes, &mut done.already_present.notes),
+        (
+            PRIMERS,
+            &mut done.primers,
+            &mut done.already_present.primers,
+        ),
+        (
+            COMMITS,
+            &mut done.commits,
+            &mut done.already_present.commits,
+        ),
+    ] {
+        let counts = copy_table(conn, table, request, keys)?;
+        *copied = counts.copied;
+        *skipped = counts.skipped;
+    }
+    copy_table(conn, VECTORS, request, keys)?;
+
+    let mut bookkeeping = BTreeMap::new();
+    for &table in BOOKKEEPING {
+        let counts = if decide(conn, table, request)? {
+            copy_table(conn, table, request, keys)?
+        } else {
+            // A skipped table never enters a write batch; only count its rows
+            // in the read-only snapshot for the import diagnostic.
+            let mut query = conn.prepare_cached(&format!(
+                "SELECT count(*) FROM import_source.{} WHERE project_path = ?1",
+                table.name,
+            ))?;
+            let mut counts = Counts::default();
+            for key in keys {
+                counts.skipped += query.query_row([key], |r| r.get::<_, i64>(0))? as u64;
+            }
+            counts
+        };
+        bookkeeping.insert(table.name, (counts.copied, counts.skipped));
+    }
+    tracing::info!(project_id = %request.project_id, import_id = %request.import_id,
+        copied_and_skipped = ?bookkeeping, "imported project bookkeeping");
+    Ok(())
+}
+
+fn decide(conn: &mut Connection, table: Table, request: &ProjectParams) -> rusqlite::Result<bool> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let keys = params![request.project_id, table.name, request.import_id];
+    let decision = tx
+        .prepare_cached(
+            "SELECT decision = 'copy' FROM mc_import_decisions
+              WHERE namespace = ?1 AND table_name = ?2 AND import_id = ?3",
+        )?
+        .query_row(keys, |row| row.get::<_, bool>(0))
+        .optional()?;
+    let eligible = if let Some(decision) = decision {
+        decision
+    } else {
+        tx.prepare_cached(&format!(
+            "INSERT INTO mc_import_decisions (namespace, table_name, import_id, decision)
+             VALUES (?1, ?2, ?3, CASE WHEN EXISTS (
+                 SELECT 1 FROM main.{} WHERE project_path = ?1
+             ) THEN 'skip' ELSE 'copy' END)
+             RETURNING decision = 'copy'",
+            table.name,
+        ))?
+        .query_row(keys, |row| row.get(0))?
+    };
+    tx.commit()?;
+    Ok(eligible)
+}
+
+fn copy_table(
+    conn: &mut Connection,
+    table: Table,
+    request: &ProjectParams,
+    keys: &BTreeSet<String>,
+) -> rusqlite::Result<Counts> {
+    let Table {
+        name,
+        key,
+        columns,
+        rewritten,
+        source_filter,
+        insert_filter,
+    } = table;
+    let (mut into, mut from) = (format!("project_path, {columns}"), format!("?1, {columns}"));
+    for (column, value) in rewritten {
+        into.push_str(", ");
+        into.push_str(column);
+        from.push_str(", ");
+        from.push_str(value);
+    }
+    let select = format!(
+        "SELECT rowid, {key} FROM import_source.{name}
+          WHERE project_path = ?1 AND rowid >= ?2 AND ({source_filter})
+          ORDER BY rowid LIMIT ?3",
+    );
+    let insert = format!(
+        "INSERT INTO main.{name} ({into})
+         SELECT {from} FROM import_source.{name} AS s WHERE rowid = ?2 AND ({insert_filter})
+         ON CONFLICT DO NOTHING RETURNING {key}",
+    );
+    let mut counts = Counts::default();
+    // Visit each distinct legacy key in order. When several keys name the
+    // same destination key, the first insert wins without updating live rows.
+    for project_key in keys {
+        batches(conn, |tx, after| {
+            let rows: Vec<(i64, String)> = tx
+                .prepare_cached(&select)?
+                .query_map(params![project_key, after, BATCH_LIMIT], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut statement = tx.prepare_cached(&insert)?;
+            for (rowid, key) in &rows {
+                let origin = SourceKey {
+                    namespace: &request.project_id,
+                    table: name,
+                    key,
+                };
+                if let Some(old) = origin.find(tx)? {
+                    if old.import_id == request.import_id {
+                        counts.copied += 1;
+                    } else {
+                        counts.skipped += 1;
+                    }
+                } else if let Some(destination) = statement
+                    .query_row(params![request.project_id, rowid], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()?
+                {
+                    origin.record(tx, &destination, &request.import_id)?;
+                    counts.copied += 1;
+                } else {
+                    counts.skipped += 1;
+                }
+            }
+            Ok(rows.last().and_then(|(id, _)| id.checked_add(1)))
+        })?;
+    }
+    Ok(counts)
+}

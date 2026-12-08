@@ -42,6 +42,7 @@ context lkg_slot_chunks deleted body,chunk,hash,session_id a standalone plugin h
 context lkg_slots deleted capture_sequence,captured_at,input_content_digests,input_content_signatures,input_id_seq,input_move_digests,json_prefix_chars,json_prefix_chunks,json_prefix_hash,last_input_message_id,model_key,provider_key,row_version,served_capture_id,session_id a standalone plugin host's per-session transform state
 context m0_mutation_log deleted id,mutation_type,queued_at,session_id,target_id a standalone plugin host's per-session transform state
 # No import writer exists yet. The code that first writes each table must set its retirement disposition.
+context mc_import_decisions kept decision,import_id,namespace,table_name project import decisions are not owned by a chat
 context mc_import_origins kept destination_key,import_id,namespace,source_key,source_table project and user origins are not owned by a chat
 context mc_import_records kept agent_id,completed_at_ms,destination_harness,destination_session,durable,import_id,list_checksum,reply,request_digest,session_ref,source_harness,source_session,state local import bookkeeping, not yet written
 context mc_import_replies kept destination_session,import_id,key_scope,key_session,op,reply,request_digest local import bookkeeping, not yet written
