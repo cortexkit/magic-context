@@ -144,7 +144,7 @@ struct Inner<C> {
     dreamer: Option<Arc<crate::dreamer::engine::Engine>>,
     /// Once the dreamer has learned a project, its last chat can go quiet
     /// without taking the project out of maintenance.
-    dreamer_folders: Mutex<std::collections::BTreeMap<String, String>>,
+    dreamer_folders: Mutex<DreamerFolders>,
     labs: Arc<crate::dreamer::lab::Registry>,
     dreamer_enabled: AtomicBool,
     sharing: Arc<crate::replica::sharing::Sharing>,
@@ -182,6 +182,21 @@ struct Inner<C> {
     wrapup_retries_run: Mutex<Vec<SessionRef>>,
     #[cfg(test)]
     worker_stretches_quiet: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct DreamerFolders {
+    learned: std::collections::BTreeMap<String, DreamerFolder>,
+    /// Do not rediscover a rejected folder from the same old Setup entry.
+    /// A new Setup can make it eligible again.
+    forgotten: HashMap<String, String>,
+}
+
+struct DreamerFolder {
+    root: String,
+    tried: bool,
+    usable: bool,
+    mismatches: u8,
 }
 
 /// Why a session's worker is stopped and what the process holds for it is
@@ -1329,6 +1344,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         self.inner.client.runner_setup(&route.session.runner);
         if let Some(project) = &route.project {
             self.inner
+                .dreamer_folders
+                .lock()
+                .expect("dreamer folders")
+                .forgotten
+                .remove(&project.id);
+            self.inner
                 .session_projects
                 .lock()
                 .expect("session projects")
@@ -2069,10 +2090,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 let now = now_ms();
                 let recovered = engine.start(&db, now);
                 if let Some(settings) = settings.filter(|_| recovered) {
-                    module
+                    let checked = module
                         .learn_dreamer_projects(&db, &engine, &settings, now)
                         .await;
-                    engine.tick(&db, &module.inner.client, &settings, now);
+                    engine.tick_checked(&db, &module.inner.client, &settings, now, Some(&checked));
                 }
                 // Unsent proposal notices are retried every round, also
                 // after the person switched the dreamer off.
@@ -2097,45 +2118,100 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         engine: &crate::dreamer::engine::Engine,
         settings: &crate::dreamer::engine::Settings,
         now: i64,
-    ) {
+    ) -> std::collections::BTreeSet<String> {
         engine.retain_projects(settings);
+        let due = match engine.due_packs(db, settings, now) {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::warn!(%error, "ck-mc: dreamer: reading due tasks failed");
+                return Default::default();
+            }
+        };
         // Finding a project's checkout runs git, so keep it off the async threads.
         let module = self.clone();
         let projects = tokio::task::spawn_blocking(move || module.projects_with_a_session())
             .await
             .expect("finding the dreamer's project folders");
-        let projects = {
-            let mut learned = self.inner.dreamer_folders.lock().expect("dreamer folders");
-            learned.retain(|project, _| settings.runs_for(project));
-            let mut projects_now = learned.clone();
-            // Prefer a folder chosen from the current Setup map to a folder
-            // that a chat used earlier in the process.
-            projects_now.extend(projects);
-            projects_now
-        };
-        for (project, root) in projects {
-            if !settings.runs_for(&project) {
-                continue;
+        let projects: Vec<_> = {
+            let mut folders = self.inner.dreamer_folders.lock().expect("dreamer folders");
+            folders
+                .learned
+                .retain(|project, _| settings.runs_for(project));
+            for (project, root) in projects
+                .into_iter()
+                .filter(|(project, _)| settings.runs_for(project))
+            {
+                if folders.forgotten.get(&project) == Some(&root) {
+                    continue;
+                }
+                if folders
+                    .learned
+                    .get(&project)
+                    .is_none_or(|old| old.root != root)
+                {
+                    folders.learned.insert(
+                        project,
+                        DreamerFolder {
+                            root,
+                            tried: false,
+                            usable: false,
+                            mismatches: 0,
+                        },
+                    );
+                }
             }
-            match project_packs::nightly(&self.inner, &project, &root).await {
-                Some(context) => {
+            folders
+                .learned
+                .iter()
+                .filter(|(project, folder)| {
+                    !folder.tried
+                        || (!folder.usable && !due.scheduled.contains(*project))
+                        || due.projects.contains(*project)
+                })
+                .map(|(project, folder)| (project.clone(), folder.root.clone()))
+                .collect()
+        };
+        let mut checked = std::collections::BTreeSet::new();
+        for (project, root) in projects {
+            let answer = project_packs::nightly(&self.inner, &project, &root).await;
+            let wrong = matches!(&answer, project_packs::Nightly::WrongProject);
+            let usable = match answer {
+                project_packs::Nightly::Answer(context) => {
                     engine.see_project_context(db, &project, &root, Some(&context), settings, now);
                     engine.see_workspace(&project, context.workspace_id.as_deref());
-                    self.inner
-                        .dreamer_folders
-                        .lock()
-                        .expect("dreamer folders")
-                        .insert(project, root);
+                    checked.insert(project.clone());
+                    crate::memory_categories::pack_state(Some(&context))
+                        .reason
+                        .is_none()
                 }
-                None => {
+                project_packs::Nightly::WrongProject | project_packs::Nightly::Unanswered => {
                     engine.see_workspace(&project, None);
                     engine.see_refused_project(
                         &project,
                         "Entorhinal did not answer for the project's memory pack",
                     );
+                    false
                 }
+            };
+            let mut folders = self.inner.dreamer_folders.lock().expect("dreamer folders");
+            let Some(folder) = folders
+                .learned
+                .get_mut(&project)
+                .filter(|folder| folder.root == root)
+            else {
+                continue;
+            };
+            folder.tried = true;
+            folder.usable = usable;
+            folder.mismatches = if wrong { folder.mismatches + 1 } else { 0 };
+            if folder.mismatches == 3 {
+                folders.learned.remove(&project);
+                folders.forgotten.insert(project.clone(), root);
+                drop(folders);
+                engine.forget_pack_folder(&project);
             }
         }
+        checked
     }
 
     /// Each project with a session set up in this process, with the folder

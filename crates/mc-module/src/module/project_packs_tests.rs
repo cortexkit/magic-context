@@ -785,6 +785,87 @@ async fn nightly_reads_the_folder_record_with_no_live_chats_or_marker() {
     );
 }
 
+#[tokio::test]
+async fn nightly_checks_only_due_folders_and_forgets_three_consecutive_mismatches() {
+    let fixture = Fixture::new(Reply::NoPin);
+    fixture.record(record(&compiled(1), true));
+    let module = fixture.start();
+    module.inner.session_projects.lock().unwrap().insert(
+        fixture.route.session.clone(),
+        fixture.route.project.clone().unwrap(),
+    );
+    let db = module.context_store().unwrap();
+    let engine = crate::dreamer::engine::Engine::new("this", crate::dreamer::tasks());
+    let settings = crate::dreamer::engine::Settings::default();
+    let now = now_ms();
+    assert!(module
+        .learn_dreamer_projects(db, &engine, &settings, now)
+        .await
+        .contains(PROJECT));
+    assert_eq!(
+        fixture.reads().0,
+        1,
+        "discovery must learn even without a due row"
+    );
+    assert!(module
+        .learn_dreamer_projects(db, &engine, &settings, now)
+        .await
+        .is_empty());
+    assert_eq!(
+        fixture.reads().0,
+        1,
+        "future schedules don't reread the pack"
+    );
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE dream_schedules SET next_due_at=?1 WHERE level='project' AND owner_id=?2",
+            rusqlite::params![now, PROJECT],
+        )
+    })
+    .unwrap();
+
+    let rows: Vec<Value> = serde_json::from_str(include_str!(
+        "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
+    ))
+    .unwrap();
+    let wrong = rows[3]["reply"].clone();
+    let (_, root) = module.projects_with_a_session().pop().unwrap();
+    fixture.folder_reply(&root, Some(wrong.clone()));
+    assert!(module
+        .learn_dreamer_projects(db, &engine, &settings, now)
+        .await
+        .is_empty());
+    fixture.folder_reply(&root, None);
+    assert!(module
+        .learn_dreamer_projects(db, &engine, &settings, now)
+        .await
+        .is_empty());
+    fixture.folder_reply(&root, Some(wrong));
+    for read in 4..=6 {
+        assert!(module
+            .learn_dreamer_projects(db, &engine, &settings, now)
+            .await
+            .is_empty());
+        assert_eq!(fixture.reads().0, read);
+    }
+    assert!(module
+        .learn_dreamer_projects(db, &engine, &settings, now)
+        .await
+        .is_empty());
+    assert_eq!(
+        fixture.reads().0,
+        6,
+        "old Setup entries do not rediscover a rejected folder"
+    );
+    assert!(!module
+        .inner
+        .dreamer_folders
+        .lock()
+        .unwrap()
+        .learned
+        .contains_key(PROJECT));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_hundred_marker_moves_in_one_second_coalesce_into_one_round_per_project() {
     let fixture = Fixture::new(Reply::NoPin);

@@ -23,9 +23,10 @@ pub(super) struct Follow {
     read: AtomicU64,
     rounds: Mutex<Rounds>,
     seen: Seen,
-    /// The first tool call after a restart reads even a settled row. Keep
-    /// this across worker eviction so a later tool-only resume does not
-    /// repeat that read for an already checked chat.
+    /// A tool call after a restart must check even a stored usable pack:
+    /// the record could have changed while the module was down. Retain the
+    /// receipt when a worker is freed so resuming the same chat cannot
+    /// repeat its first-tool read.
     read_in_process: Mutex<HashSet<SessionRef>>,
 }
 
@@ -478,16 +479,23 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
 
 /// Nightly maintenance reads under the module's own identity, without
 /// attributing the result to one of the project's chats.
+pub(super) enum Nightly {
+    Answer(Box<MemoryContext>),
+    WrongProject,
+    Unanswered,
+}
+
 pub(super) async fn nightly<C: RunnerClient + Send + Sync + 'static>(
     inner: &Inner<C>,
     project_id: &str,
     folder: &str,
-) -> Option<MemoryContext> {
+) -> Nightly {
     let identity = SessionRef::new("magic-context", "magic-context", "dreamer-project-pack");
     let answer = memory_context::read_project(inner.client.as_ref(), &identity, folder).await;
-    if !matches!(&answer, ContextAnswer::Answer(reply) if reply.project_id.as_deref() == Some(project_id))
-    {
-        return None;
+    match &answer {
+        ContextAnswer::Answer(reply) if reply.project_id.as_deref() == Some(project_id) => {}
+        ContextAnswer::Answer(_) => return Nightly::WrongProject,
+        _ => return Nightly::Unanswered,
     }
     let (mut context, load) = project::prepare(answer, Some(project_id));
     if let Some(load) = load {
@@ -497,5 +505,5 @@ pub(super) async fn nightly<C: RunnerClient + Send + Sync + 'static>(
             Err(_loading) => context.loading = true,
         }
     }
-    Some(context)
+    Nightly::Answer(Box::new(context))
 }

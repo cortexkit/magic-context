@@ -43,6 +43,9 @@
 //! stops (`handed_back`). The watch closes when the run ends.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+
+#[path = "engine/pack_round.rs"]
+mod pack_round;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -1000,12 +1003,24 @@ impl Engine {
     /// declares their tasks has been seen. A due task of a project not seen
     /// since the process started stays due: it runs once one of its sessions
     /// is set up again.
+    #[cfg(test)]
     pub fn tick<C: RunnerClient + Router + Send + Sync + 'static>(
         self: &Arc<Self>,
         db: &Arc<ContextDb>,
         client: &Arc<C>,
         settings: &Settings,
         now: i64,
+    ) {
+        self.tick_checked(db, client, settings, now, None);
+    }
+
+    pub(crate) fn tick_checked<C: RunnerClient + Router + Send + Sync + 'static>(
+        self: &Arc<Self>,
+        db: &Arc<ContextDb>,
+        client: &Arc<C>,
+        settings: &Settings,
+        now: i64,
+        checked: Option<&BTreeSet<String>>,
     ) {
         if !self.start(db, now) {
             return;
@@ -1047,23 +1062,7 @@ impl Engine {
                     continue;
                 }
             }
-            let carrier = match due.owner.level.as_str() {
-                "project" => self
-                    .projects
-                    .lock()
-                    .expect("dreamer projects")
-                    .get(&due.owner.owner_id)
-                    .cloned()
-                    .map(|project| (due.owner.owner_id.clone(), project)),
-                "global" => self
-                    .global
-                    .lock()
-                    .expect("dreamer global owner")
-                    .as_ref()
-                    .cloned(),
-                "workspace" => self.workspace_carrier(&due.owner.owner_id, Some(&due.task)),
-                _ => None,
-            };
+            let carrier = self.carrier_for(&due);
             let Some((carrier, Project { root, profile, .. })) = carrier else {
                 // The person's tasks have no project to run with when every
                 // project seen has its pack refused, and a workspace's have
@@ -1088,6 +1087,11 @@ impl Engine {
                 }
                 continue;
             };
+            // Refusing a carrier can expose another one during the round.
+            // Work stays due until a round has read the new carrier's pack record.
+            if checked.is_some_and(|checked| !checked.contains(&carrier)) {
+                continue;
+            }
             if !self
                 .running
                 .lock()
@@ -1107,7 +1111,7 @@ impl Engine {
             });
         }
         self.skip_refused(db, skipped, now);
-        self.start_once(db, client, settings, now);
+        self.start_once(db, client, settings, now, checked);
         self.schedule_workspaces(db, client, settings, now);
     }
 
@@ -1266,21 +1270,14 @@ impl Engine {
         client: &Arc<C>,
         settings: &Settings,
         now: i64,
+        checked: Option<&BTreeSet<String>>,
     ) {
-        let candidates: Vec<(String, Project, String)> = {
-            let projects = self.projects.lock().expect("dreamer projects");
-            let workspaces = self.workspaces.lock().expect("dreamer workspaces");
-            projects
-                .iter()
-                .filter_map(|(id, project)| {
-                    Some((id.clone(), project.clone(), workspaces.get(id)?.clone()))
-                })
-                .collect()
-        };
-        for (project, seen, workspace) in candidates {
+        for (project, seen, workspace) in self.once_projects() {
             // A project whose folder is gone waits for a round that finds
             // one; nothing is recorded for it meanwhile.
-            if folder_missing(&seen.root).is_some() {
+            if checked.is_some_and(|checked| !checked.contains(&project))
+                || folder_missing(&seen.root).is_some()
+            {
                 continue;
             }
             let declarations: Vec<Value> = self
@@ -1291,42 +1288,8 @@ impl Engine {
                 .collect();
             let owner = OwnerKey::project(&project);
             for declaration in declarations {
-                let task = declaration["id"].as_str().unwrap_or_default().to_owned();
-                let record = db.with_connection(|conn| store::once_record(conn, &owner, &task));
-                let record = match record {
-                    Ok(record) => record,
-                    Err(error) => {
-                        tracing::warn!(
-                            %task,
-                            %project,
-                            %error,
-                            "ck-mc: dreamer: reading the task's record for the project failed"
-                        );
-                        continue;
-                    }
-                };
-                if once_retry_at(&record, &workspace).is_none_or(|at| at > now) {
+                if !self.once_ready(db, &owner, &workspace, &declaration, now) {
                     continue;
-                }
-                let kind = declaration["kind"].as_str().unwrap_or_default();
-                let after = self.task(kind).map_or(&[][..], |task| task.after());
-                let ready = db.with_connection(|conn| {
-                    after.iter().try_fold(true, |ready, kind| {
-                        Ok::<_, rusqlite::Error>(ready && store::has_run(conn, &owner, kind)?)
-                    })
-                });
-                match ready {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(error) => {
-                        tracing::warn!(
-                            %project,
-                            %task,
-                            %error,
-                            "ck-mc: dreamer: reading the project's earlier runs for the task failed"
-                        );
-                        continue;
-                    }
                 }
                 // The lift writes the project's memories and the
                 // workspace's, so no other run of either may be in progress.
