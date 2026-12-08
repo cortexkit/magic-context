@@ -45,6 +45,7 @@ pub(super) fn ends_by_itself(why: SwitchWrapupRefusal) -> bool {
         | Why::ShortOfNumbersFloor
         | Why::SummarizerDisabled
         | Why::NoSafeBoundary
+        | Why::MissingProjectFolder
         | Why::SaveFailed => false,
     }
 }

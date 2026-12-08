@@ -4,9 +4,15 @@
 //! names why it cannot start, and first brings a chat restored from its
 //! saved state up to date with reads only.
 
-use super::wrapup::{publish, ready, schedule};
+use super::wrapup::{publish, schedule};
 use super::*;
 use crate::session::wrapup_switch::{SwitchWrapup, SwitchWrapupRefusal};
+
+fn ready() -> (Session, Client, Settings) {
+    let (mut session, client, settings) = super::wrapup::ready();
+    session.workdir = Some("/project".into());
+    (session, client, settings)
+}
 
 fn saved(session: &Session) -> Value {
     serde_json::to_value(session.durable()).unwrap()

@@ -2987,6 +2987,31 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         continue;
                     }
                 }
+                // Restore before resolving settings: the first job without a
+                // route uses the saved folder and project just like later jobs.
+                let mut restored_from = None;
+                if session.is_none()
+                    && matches!(
+                        &job,
+                        Job::SwitchWrapup(_) | Job::Command { .. } | Job::Recent { .. }
+                    )
+                {
+                    if let Some(durable) =
+                        inner.store.as_ref().and_then(|store| store.load(&held_key))
+                    {
+                        inner.app_read.activate(&held_key).await;
+                        if matches!(&job, Job::Command { .. }) {
+                            restored_from = Some(durable.clone());
+                        }
+                        recent_restore_pending = matches!(&job, Job::Recent { .. });
+                        session = Some(Session::restore_cold(
+                            &held_key,
+                            durable,
+                            inner.db.clone(),
+                            inner.store.clone(),
+                        ));
+                    }
+                }
                 let settings: Settings = match (&job, &session) {
                     (
                         Job::Idle(_)
@@ -3125,25 +3150,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     Job::SwitchWrapup(reply) => {
                         use crate::session::wrapup_switch::{SwitchWrapup, SwitchWrapupAnswer};
-                        // As a command run does: a chat no worker held comes
-                        // back from its saved state.
-                        if session.is_none() {
-                            if let Some(durable) =
-                                inner.store.as_ref().and_then(|store| store.load(&held_key))
-                            {
-                                let route = Route {
-                                    session: held_key.clone(),
-                                    project: None,
-                                    workdir: None,
-                                    agent_id: None,
-                                };
-                                let mut restored = Session::tools_only(&route, inner.db.clone());
-                                restored.set_store(inner.store.clone());
-                                restored.load_summaries();
-                                restored.restore(durable);
-                                session = Some(restored);
-                            }
-                        }
                         let answer = match &mut session {
                             None => SwitchWrapupAnswer::Unknown,
                             Some(session) => {
@@ -3176,28 +3182,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         let _ = reply.send(answer);
                     }
                     Job::Command { request, reply } => {
-                        // The saved state a chat no worker held was restored
-                        // from in this job, for a `wrapup` run against a
-                        // preview made while it was not in memory.
-                        let mut restored_from = None;
-                        if session.is_none() {
-                            if let Some(durable) =
-                                inner.store.as_ref().and_then(|store| store.load(&held_key))
-                            {
-                                let route = Route {
-                                    session: held_key.clone(),
-                                    project: None,
-                                    workdir: None,
-                                    agent_id: None,
-                                };
-                                let mut restored = Session::tools_only(&route, inner.db.clone());
-                                restored.set_store(inner.store.clone());
-                                restored.load_summaries();
-                                restored_from = Some(durable.clone());
-                                restored.restore(durable);
-                                session = Some(restored);
-                            }
-                        }
                         let read_only =
                             matches!(&request, crate::user_commands::Request::Preview(_));
                         let starts_wrapup = match &request {
@@ -3629,29 +3613,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         }
                     }
                     Job::Recent { budget, reply } => {
-                        if session.is_none() {
-                            if let Some(durable) =
-                                inner.store.as_ref().and_then(|store| store.load(&held_key))
-                            {
-                                // Restored as for a tool call that arrives
-                                // before the runner's first notice: one read
-                                // of the transcript from the cut on (the first
-                                // message the runner still sends).
-                                inner.app_read.activate(&held_key).await;
-                                let route = Route {
-                                    session: held_key.clone(),
-                                    project: None,
-                                    workdir: None,
-                                    agent_id: None,
-                                };
-                                let mut restored = Session::tools_only(&route, inner.db.clone());
-                                restored.set_store(inner.store.clone());
-                                restored.load_summaries();
-                                restored.restore(durable);
-                                session = Some(restored);
-                                recent_restore_pending = true;
-                            }
-                        }
                         let answer = match &mut session {
                             Some(session) => {
                                 if recent_restore_pending {

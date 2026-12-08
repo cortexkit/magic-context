@@ -46,6 +46,14 @@ fn no_command_answers(answers: &Arc<Vec<CommandAnswer>>) -> bool {
 #[path = "store_live_reader_803f807b83.rs"]
 pub(crate) mod live_reader;
 
+/// The scope of the last runner Setup, not the scope of a tool call or move.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupScope {
+    pub workdir: Option<String>,
+    pub project: Option<crate::route::Project>,
+    pub agent_id: Option<String>,
+}
+
 /// What a session keeps across a restart.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Durable {
@@ -73,6 +81,8 @@ pub struct Durable {
     /// The preset used to select tools for a compacting session restored before Setup.
     #[serde(default)]
     pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_scope: Option<SetupScope>,
     #[serde(default)]
     pub pending_keep: Option<BTreeSet<(String, String)>>,
     #[serde(default)]

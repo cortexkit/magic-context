@@ -116,6 +116,11 @@ pub(crate) fn wrapup_refusal(why: SwitchWrapupRefusal) -> Refusal {
             false,
             Some("transcript_behind"),
         ),
+        Why::MissingProjectFolder => not_ready(
+            "This chat needs one turn before its history can be summarized.",
+            false,
+            Some("missing_project_folder"),
+        ),
     }
 }
 

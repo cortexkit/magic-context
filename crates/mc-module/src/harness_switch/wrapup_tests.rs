@@ -5,7 +5,7 @@ use super::*;
 
 /// Every reason maps to a design word; `not_ready` says whether a repeat
 /// can help (`retry: true` only for states that end by themselves), and its
-/// one `retry: false` form names its cause.
+/// `retry: false` forms name their cause.
 #[test]
 fn every_reason_has_its_wire_word() {
     use SwitchWrapupRefusal as Why;
@@ -18,6 +18,10 @@ fn every_reason_has_its_wire_word() {
             Why::TranscriptBehind => (
                 NOT_READY,
                 Some(json!({"retry": false, "cause": "transcript_behind"})),
+            ),
+            Why::MissingProjectFolder => (
+                NOT_READY,
+                Some(json!({"retry": false, "cause": "missing_project_folder"})),
             ),
             Why::IndexNotReady
             | Why::ViewUnknown

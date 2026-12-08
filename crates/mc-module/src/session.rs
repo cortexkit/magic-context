@@ -284,6 +284,8 @@ pub struct Session {
     /// The agent the session works for, from its route's scope
     /// ([`Route::agent_id`]): its summaries' attribution facts name it.
     agent_id: Option<String>,
+    /// Kept separately so a tool call's route never becomes the saved Setup scope.
+    setup_scope: Option<crate::store::SetupScope>,
     /// The baseline a view being published was built on; it replaces
     /// `baseline` once the runner takes the view.
     next_baseline: Option<Arc<Baseline>>,

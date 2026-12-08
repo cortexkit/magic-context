@@ -61,9 +61,19 @@ pub(super) fn transcript_named(messages: u64, prefix: &str) -> ReadPage {
 /// the worker offered.
 pub(super) async fn cold_chat_with(
     page: ReadPage,
+    setup: cortexkit_role_compaction::setup::SetupRequest,
+) -> Fixture {
+    let mut fixture = setup_chat_with(page, setup).await;
+    fixture.restart();
+    assert!(!fixture.module.has_worker("opencode2", "oc-synthetic"));
+    fixture
+}
+
+async fn setup_chat_with(
+    page: ReadPage,
     mut setup: cortexkit_role_compaction::setup::SetupRequest,
 ) -> Fixture {
-    let mut fixture = Fixture::with_summary(false);
+    let fixture = Fixture::with_summary(false);
     *fixture.lists.transcript.lock().unwrap() = Some(page);
     setup.statement_epoch = Some("epoch".into());
     setup.statement_seq = Some(1);
@@ -76,9 +86,11 @@ pub(super) async fn cold_chat_with(
     conditions.accepts_images = setup.accepts_images;
     conditions.signed_floor = setup.signed_floor.clone();
     conditions.statement_epoch = Some("epoch".into());
+    let mut route = route(source());
+    route.workdir = Some(fixture.dir.path().display().to_string());
     fixture
         .module
-        .setup(route(source()), setup)
+        .setup(route, setup)
         .unwrap_or_else(|error| panic!("the Setup was refused: {error:?}"));
     fixture.module.idle(&source()).await.unwrap();
     // The runner reports the view it was offered as applied, in a notice,
@@ -102,8 +114,6 @@ pub(super) async fn cold_chat_with(
             break;
         }
     }
-    fixture.restart();
-    assert!(!fixture.module.has_worker("opencode2", "oc-synthetic"));
     fixture
 }
 
@@ -122,6 +132,61 @@ pub(super) async fn settle_wrapup(fixture: &Fixture, switch_id: &str) -> Result<
 
 fn scheduled() -> Value {
     json!({"outcome": "scheduled", "total_messages": 24})
+}
+
+async fn assert_cold_child_scope(fixture: &Fixture) {
+    assert!(!fixture.module.has_worker("opencode2", "oc-synthetic"));
+    let (report, scope) = tokio::sync::oneshot::channel();
+    *fixture.lists.child_scope.lock().unwrap() = Some(report);
+    assert_eq!(settle_wrapup(fixture, "w1").await, Ok(scheduled()));
+    let folder = tokio::time::timeout(std::time::Duration::from_secs(5), scope)
+        .await
+        .expect("the summary never tried to send to its child")
+        .unwrap()
+        .expect("the summary child needs its own chat's folder");
+    assert_eq!(folder, fixture.dir.path().display().to_string());
+}
+
+#[tokio::test]
+async fn cold_wrapup_after_quiet_expiry_sends_the_child_its_setup_folder() {
+    use std::time::Duration;
+    let _serial = SERIAL.lock().await;
+    let fixture = setup_chat_with(transcript(24), setup_request()).await;
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(10 * 60 + 1)).await;
+    assert!(fixture.module.worker_is_quiet(&source()));
+    fixture.module.spawn_quiet_carry_sweep();
+    tokio::time::sleep(Duration::from_secs(2 * 60 * 60)).await;
+    tokio::time::resume();
+    assert_cold_child_scope(&fixture).await;
+}
+
+#[tokio::test]
+async fn cold_wrapup_after_restart_sends_the_child_its_setup_folder() {
+    let _serial = SERIAL.lock().await;
+    assert_cold_child_scope(&cold_chat().await).await;
+}
+
+#[tokio::test]
+async fn cold_wrapup_of_an_older_chat_without_a_saved_folder_needs_one_turn() {
+    let _serial = SERIAL.lock().await;
+    let fixture = cold_chat().await;
+    let store = crate::store::Store::open(&fixture.path("sessions.db")).unwrap();
+    let mut saved = store.load(&source()).unwrap();
+    saved.setup_scope = None;
+    store.save(&source(), &saved).unwrap();
+    let refusal = settle_wrapup(&fixture, "w1").await.unwrap_err();
+    assert_eq!(refusal.code, wrapup::NOT_READY);
+    assert_eq!(
+        refusal.message,
+        "This chat needs one turn before its history can be summarized."
+    );
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"retry": false, "cause": "missing_project_folder"}))
+    );
+    assert_eq!(fixture.lists.selects.load(Ordering::SeqCst), 0);
+    assert!(store.load(&source()).unwrap().wrapup_target.is_none());
 }
 
 fn runner_refusal(code: &str, message: &str, detail: Option<Value>) -> ClientError {

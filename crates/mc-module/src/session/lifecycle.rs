@@ -39,6 +39,7 @@ impl Session {
             project: route.project.clone(),
             workdir: folder_of(route),
             agent_id: route.agent_id.clone(),
+            setup_scope: None,
             key: route.session.clone(),
             features,
             preset: crate::catalog::Preset::parse(&request.preset)
@@ -428,6 +429,31 @@ impl Session {
         session
     }
 
+    /// Restore a chat for a job that has no runner route of its own.
+    pub(crate) fn restore_cold(
+        key: &SessionRef,
+        durable: crate::store::Durable,
+        db: Option<Arc<ContextDb>>,
+        store: Option<Arc<crate::store::Store>>,
+    ) -> Self {
+        let route = Route {
+            session: key.clone(),
+            project: None,
+            workdir: None,
+            agent_id: None,
+        };
+        let mut session = Self::tools_only(&route, db);
+        if let Some(scope) = &durable.setup_scope {
+            session.workdir.clone_from(&scope.workdir);
+            session.project.clone_from(&scope.project);
+            session.agent_id.clone_from(&scope.agent_id);
+        }
+        session.set_store(store);
+        session.load_summaries();
+        session.restore(durable);
+        session
+    }
+
     /// Whether Magic Context compacts this session, including state restored
     /// before this process receives Setup, rather than only serving its tools.
     pub fn compacting(&self) -> bool {
@@ -507,6 +533,7 @@ impl Session {
             app: self.app.clone(),
             compaction: (!self.tools_only).then(|| (self.features, self.conditions.clone())),
             preset: (!self.tools_only).then(|| self.preset.as_str().to_owned()),
+            setup_scope: self.setup_scope.clone(),
             pending_keep: self.pending_keep.clone(),
             head_stale: self.head_stale,
             marker_possible: self.marker_possible,
@@ -548,6 +575,10 @@ impl Session {
     pub fn restore(&mut self, mut durable: crate::store::Durable) {
         // The offline reply is not part of a serving session's state.
         durable.move_reply = None;
+        // A live command rollback must not undo a Setup received in this worker.
+        if self.setup_scope.is_none() {
+            self.setup_scope = durable.setup_scope;
+        }
         self.command_answers = durable.command_answers;
         self.wrapup_target = durable.wrapup_target;
         self.wrapup_retry = durable.wrapup_retry;
@@ -861,6 +892,11 @@ impl Session {
         self.project = route.project.clone();
         self.workdir = folder_of(route);
         self.agent_id = route.agent_id.clone();
+        self.setup_scope = Some(crate::store::SetupScope {
+            workdir: self.workdir.clone(),
+            project: self.project.clone(),
+            agent_id: self.agent_id.clone(),
+        });
         self.seq = 0;
         self.note_transcript_growth(request.newest.as_ref());
         if self.waiting_for_adoption() {
