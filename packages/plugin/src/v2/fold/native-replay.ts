@@ -664,6 +664,7 @@ export class NativeFoldReplay {
         boundary?: { id: string; summary: string },
         served?: SessionContext,
         preferCapture = false,
+        servedCheckpointID?: string,
     ): Promise<ReplayStateV3 | undefined> {
         const source = reader.hostIdentity();
         // Every caller passes the reader it will act on; memory read from
@@ -735,7 +736,7 @@ export class NativeFoldReplay {
                 if (row) floor = floorFor(row, "summary");
             }
         }
-        const baseline = served ? this.servedBaseline(served) : undefined;
+        const baseline = served ? this.servedBaseline(served, servedCheckpointID) : undefined;
         if (boundary && baseline === boundary.summary) {
             const seq = reader.sequenceForId(sessionID, boundary.id);
             if (seq !== undefined && (!floor || seq > floor.after)) {
@@ -824,7 +825,10 @@ export class NativeFoldReplay {
             throw error;
         }
     }
-    private servedBaseline(draft: SessionContext): string | undefined {
+    private servedBaseline(
+        draft: SessionContext,
+        servedCheckpointID?: string,
+    ): string | undefined {
         const identified = draft.messages
             .find((message) => message.id === HEAD_IDS[0])
             ?.content.find((part) => part.type === "text")?.text;
@@ -834,9 +838,10 @@ export class NativeFoldReplay {
             "utf8",
         );
         const checkpointID =
-            this.tail(draft.sessionID)?.replay?.floor.kind === "host-checkpoint"
+            servedCheckpointID ??
+            (this.tail(draft.sessionID)?.replay?.floor.kind === "host-checkpoint"
                 ? this.tail(draft.sessionID)?.replay?.floor.id
-                : undefined;
+                : undefined);
         return cached &&
             draft.messages.some((message) =>
                 message.content.some(
@@ -1720,6 +1725,7 @@ export class NativeFoldReplay {
         draftSourceIdentity: string,
         boundary?: { id: string; summary: string },
         restoredFirstRow?: string,
+        servedCheckpointID?: string,
     ): Promise<void> {
         // Capture is optional and runs after a servable transform. Cache trouble
         // cannot undo that transform or turn a usable request into an interruption.
@@ -1751,7 +1757,14 @@ export class NativeFoldReplay {
                 // and again after them in case a write evicted the session.
                 this.memorySources.set(draft.sessionID, capturedIdentity);
                 if (this.options.protocol === 3) {
-                    replay = await this.floorState(draft.sessionID, reader, boundary, draft);
+                    replay = await this.floorState(
+                        draft.sessionID,
+                        reader,
+                        boundary,
+                        draft,
+                        false,
+                        servedCheckpointID,
+                    );
                     if (!replay && restoredFirstRow) {
                         const first = reader.page(draft.sessionID, { limit: 1 }).rows[0];
                         // This pass already restored the session from its first
@@ -1770,7 +1783,7 @@ export class NativeFoldReplay {
                 let rows = replay
                     ? this.records(draft.sessionID, native, reader, {
                           floor: replay.floor,
-                          baseline: this.servedBaseline(draft),
+                          baseline: this.servedBaseline(draft, servedCheckpointID),
                       })
                     : this.records(draft.sessionID, native, reader);
                 if (replay) {
@@ -1798,7 +1811,7 @@ export class NativeFoldReplay {
                         ),
                     };
                 }
-                const baseline = this.servedBaseline(draft);
+                const baseline = this.servedBaseline(draft, servedCheckpointID);
                 const through = Math.max(-1, ...rows.map((row) => row.seq));
                 sourceSeq = through;
                 // The served history head already replaces these rows. Keep only
@@ -1877,7 +1890,8 @@ export class NativeFoldReplay {
                             this.historyCoverage(draft.sessionID, reader),
                             saved.replay,
                         )) &&
-                    ((boundary && this.servedBaseline(draft) === boundary.summary) ||
+                    ((boundary &&
+                        this.servedBaseline(draft, servedCheckpointID) === boundary.summary) ||
                         (replay.floor.kind === "start" && restoredFirstRow === replay.floor.id))
                 ) {
                     if (saved.proof.sourceDigest !== sourceDigest) {

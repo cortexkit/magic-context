@@ -5,6 +5,7 @@ import { join } from "node:path";
 import * as configLoader from "../../config";
 import { MagicContextConfigSchema } from "../../config/schema/magic-context";
 import { appendCompartments } from "../../features/magic-context/compartment-storage";
+import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import { closeDatabase, openDatabase } from "../../features/magic-context/storage-db";
 import { isRealUserRequest } from "../../hooks/magic-context/active-anthropic-turn";
 import { estimateFinalWireInputTokens } from "../../hooks/magic-context/final-wire-token-estimate";
@@ -682,6 +683,23 @@ test("generate refuses an unseeded checkpoint whose local count alone dwarfs the
         draft.messages[0]!.content[0]!.text = text;
         expect(estimateTokens(text)).toBeGreaterThan(2 * draft.model.limit!.context!);
         await expect(f.hooks.get("generate")!(draft)).rejects.toThrow("Context full");
+    } finally {
+        await f.close();
+    }
+});
+
+test("a checkpoint owned only by fold/v1 captures a v3 replay boundary on context pass", async () => {
+    const f = await fixture();
+    try {
+        getOrCreateSessionMeta(f.db, "s");
+        f.db
+            .prepare(
+                "UPDATE session_meta SET cached_m0_bytes=?, cached_m0_last_baseline_end_message_id=? WHERE session_id='s'",
+            )
+            .run(Buffer.from("<session-history>summary</session-history>", "utf8"), "u1");
+        expect(await f.storage.get("native-fold-state/v3/s")).toBeUndefined();
+        await f.hooks.get("context")!(f.draft());
+        expect(await f.storage.get("native-fold-state/v3/s")).toBeDefined();
     } finally {
         await f.close();
     }
