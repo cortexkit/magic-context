@@ -17,6 +17,7 @@ interface OpenCodeConfig {
     };
     // OpenCode allows plugins as plain strings or [name, options] tuples.
     plugin?: Array<string | [string, unknown]>;
+    plugins?: unknown[];
 }
 
 interface OmoConfig {
@@ -170,7 +171,7 @@ export function detectConflicts(
     }
 
     // --- Check for DCP plugin ---
-    const dcpFound = checkDcpPlugin(directory);
+    const dcpFound = checkDcpPlugin(directory, hostGeneration);
     if (dcpFound) {
         conflicts.dcpPlugin = true;
         reasons.push(
@@ -179,7 +180,7 @@ export function detectConflicts(
     }
 
     // --- Check OMO conflicting hooks ---
-    const omoResult = checkOmoHooks(directory);
+    const omoResult = checkOmoHooks(directory, hostGeneration);
     if (omoResult.preemptiveCompaction) {
         conflicts.omoPreemptiveCompaction = true;
         reasons.push(
@@ -555,8 +556,8 @@ function resolvedCompactionBlock(
  */
 export const DCP_PACKAGE_NAMES = new Set(["@tarquinen/opencode-dcp"]);
 
-function checkDcpPlugin(directory: string): boolean {
-    const plugins = collectPluginEntries(directory);
+function checkDcpPlugin(directory: string, hostGeneration: OpenCodeHostGeneration): boolean {
+    const plugins = collectPluginEntries(directory, hostGeneration);
     return plugins.some((p) => matchesPackageName(p, DCP_PACKAGE_NAMES));
 }
 
@@ -598,25 +599,42 @@ export function matchesPackageName(entry: string, canonicalNames: Set<string>): 
     return canonicalNames.has(nameOnly);
 }
 
-/** Extract the package-name string from a plugin entry.
- *  OpenCode supports two forms:
- *   - plain string:        "@scope/pkg@latest"
- *   - tuple [name, opts]:  ["@scope/pkg@latest", { ... }]
- *  Returns null for any other shape (numbers, objects, etc.). */
-export function extractPluginName(entry: unknown): string | null {
+/** Read strings and [name, options] tuples, plus { package } objects on OpenCode 2. */
+export function extractPluginName(
+    entry: unknown,
+    hostGeneration: OpenCodeHostGeneration = "v1",
+): string | null {
     if (typeof entry === "string") return entry;
     if (Array.isArray(entry) && typeof entry[0] === "string") return entry[0];
+    if (
+        hostGeneration === "v2" &&
+        entry &&
+        typeof entry === "object" &&
+        "package" in entry &&
+        typeof entry.package === "string"
+    ) {
+        return entry.package;
+    }
     return null;
 }
 
-function collectPluginEntries(directory: string): string[] {
+function collectPluginEntries(directory: string, hostGeneration: OpenCodeHostGeneration): string[] {
     const plugins: string[] = [];
 
-    const pushFrom = (entries: Array<string | [string, unknown]> | undefined) => {
+    const pushFrom = (entries: unknown[] | undefined) => {
         if (!entries) return;
         for (const entry of entries) {
-            const name = extractPluginName(entry);
+            const name = extractPluginName(entry, hostGeneration);
             if (name) plugins.push(name);
+        }
+    };
+
+    const readEntries = (configPath: string) => {
+        const config = readJsoncFile<OpenCodeConfig>(configPath);
+        pushFrom(config?.plugin);
+        // OpenCode 2 loads both keys, even when they are present in the same file.
+        if (hostGeneration === "v2" && Array.isArray(config?.plugins)) {
+            pushFrom(config.plugins);
         }
     };
 
@@ -627,8 +645,7 @@ function collectPluginEntries(directory: string): string[] {
         join(directory, "opencode.jsonc"),
         join(directory, "opencode.json"),
     ]) {
-        const config = readJsoncFile<OpenCodeConfig>(configPath);
-        pushFrom(config?.plugin);
+        readEntries(configPath);
     }
 
     // User-level config. Every directory OpenCode reads is searched, not just
@@ -643,8 +660,7 @@ function collectPluginEntries(directory: string): string[] {
                     ? ["config.json", "opencode.json", "opencode.jsonc"]
                     : ["opencode.json", "opencode.jsonc"];
             for (const name of names) {
-                const config = readJsoncFile<OpenCodeConfig>(join(dir, name));
-                pushFrom(config?.plugin);
+                readEntries(join(dir, name));
             }
         }
     } catch {
@@ -671,7 +687,10 @@ function collectPluginEntries(directory: string): string[] {
  */
 export const OMO_PACKAGE_NAMES = new Set(["oh-my-opencode", "oh-my-openagent"]);
 
-function checkOmoHooks(directory: string): {
+function checkOmoHooks(
+    directory: string,
+    hostGeneration: OpenCodeHostGeneration,
+): {
     preemptiveCompaction: boolean;
     contextWindowMonitor: boolean;
     anthropicRecovery: boolean;
@@ -683,7 +702,7 @@ function checkOmoHooks(directory: string): {
     };
 
     // First check if OMO is even installed
-    const plugins = collectPluginEntries(directory);
+    const plugins = collectPluginEntries(directory, hostGeneration);
     const hasOmo = plugins.some((p) => matchesPackageName(p, OMO_PACKAGE_NAMES));
     if (!hasOmo) return result;
 

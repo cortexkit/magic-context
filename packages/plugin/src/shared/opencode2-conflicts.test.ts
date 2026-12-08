@@ -28,6 +28,45 @@ describe("detectOpenCode2Conflicts", () => {
         expect(result.reasons).toEqual([DCP_REASON]);
     });
 
+    const dcpEntries = {
+        string: "@tarquinen/opencode-dcp@latest",
+        object: { package: "@tarquinen/opencode-dcp@latest" },
+    };
+    for (const [shape, entry] of Object.entries(dcpEntries)) {
+        test(`finds a DCP ${shape} under plugins only on OpenCode 2`, () => {
+            const directory = project({ plugin: ["unrelated-plugin"], plugins: [entry] });
+            expect(detectOpenCode2Conflicts(directory, {})).toMatchObject({
+                hasConflict: true,
+                reasons: [DCP_REASON],
+                conflicts: { dcpPlugin: true },
+            });
+            expect(detectConflicts(directory, { hostGeneration: "v1" })).toMatchObject({
+                hasConflict: false,
+                reasons: [],
+            });
+        });
+    }
+
+    test("matches an OMO tuple under plugins but not a DCP fork or file path", () => {
+        const nonConflicting = [
+            "@some-fork/opencode-dcp-fork",
+            { package: "file:///fixtures/@tarquinen/opencode-dcp" },
+        ];
+        expect(detectOpenCode2Conflicts(project({ plugins: nonConflicting }), {})).toMatchObject({
+            hasConflict: false,
+            reasons: [],
+        });
+        const directory = project({
+            plugins: [["oh-my-openagent@latest", { enabled: true }], ...nonConflicting],
+        });
+        expect(detectOpenCode2Conflicts(directory, {}).conflicts).toMatchObject({
+            dcpPlugin: false,
+            omoPreemptiveCompaction: true,
+            omoContextWindowMonitor: true,
+            omoAnthropicRecovery: true,
+        });
+    });
+
     test("applies the OpenCode 2 rules, under which host compaction is not a conflict", () => {
         const directory = project({ compaction: { auto: true, prune: true } });
         // Under the OpenCode 1 rules this same file disables Magic Context; the
