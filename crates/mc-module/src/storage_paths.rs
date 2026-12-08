@@ -1,5 +1,6 @@
 //! Standalone hosts and ck-mc share one data directory, including test isolation.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use cortexkit_paths::{EnvSource, SystemEnv};
@@ -22,6 +23,86 @@ pub fn context_db_path() -> Result<PathBuf, String> {
         ));
     }
     Ok(path)
+}
+
+/// Select the pre-split `context.db` path, never the module's store.
+pub fn old_context_db_path() -> Result<PathBuf, String> {
+    resolve_old_context_db_path(&SystemEnv)
+}
+
+fn resolve_old_context_db_path(env: &impl EnvSource) -> Result<PathBuf, String> {
+    let ContextPaths { module, plugin } = match context_paths_override(env) {
+        Some(paths) => paths,
+        None => default_context_paths(env).map_err(|error| {
+            format!("ck-mc: cannot resolve context.db ({error}); set MAGIC_CONTEXT_STORAGE_DIR to the store directory")
+        })?,
+    };
+    if plugin == module
+        || same_store_file(&plugin, &module).map_err(|error| {
+            format!("ck-mc: cannot verify the context.db and mc.db split: {error}")
+        })?
+    {
+        return Err(format!(
+            "ck-mc: context.db and mc.db resolve to the same file ({} and {}); select separate stores",
+            plugin.display(),
+            module.display()
+        ));
+    }
+    Ok(plugin)
+}
+
+/// Paths can alias even when only their parents canonicalize, or when their
+/// names differ but the filesystem resolves both to the same file.
+pub(crate) fn same_store_file(left: &Path, right: &Path) -> io::Result<bool> {
+    fn canonical_parent(path: &Path) -> io::Result<Option<PathBuf>> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("store path has no file name"))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        Ok(existing(parent.canonicalize())?.map(|parent| parent.join(name)))
+    }
+
+    let (Some(left), Some(right)) = (canonical_parent(left)?, canonical_parent(right)?) else {
+        return Ok(false);
+    };
+    if left == right {
+        return Ok(true);
+    }
+    match (file_identity(&left)?, file_identity(&right)?) {
+        (Some(left), Some(right)) => Ok(left == right),
+        _ => Ok(false),
+    }
+}
+
+fn existing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(existing(path.metadata())?.map(|meta| (meta.dev(), meta.ino())))
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> io::Result<Option<(u32, u64)>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+    let handle = existing(
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(path),
+    )?;
+    handle
+        .map(|file| crate::windows_file::information(&file).map(|info| info.identity))
+        .transpose()
 }
 
 pub fn store_path(context_db: &Path) -> Result<PathBuf, String> {
@@ -82,33 +163,60 @@ fn trimmed_var(env: &impl EnvSource, name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn resolve_context_db_path(
-    env: &impl EnvSource,
-    os_home: impl FnOnce() -> Option<PathBuf>,
-) -> Result<PathBuf, String> {
+struct ContextPaths {
+    module: PathBuf,
+    plugin: PathBuf,
+}
+
+impl ContextPaths {
+    fn in_dir(dir: &Path) -> Self {
+        Self {
+            module: dir.join(CONTEXT_DB),
+            plugin: dir.join(PREVIOUS_CONTEXT_DB),
+        }
+    }
+}
+
+fn context_paths_override(env: &impl EnvSource) -> Option<ContextPaths> {
     if let Some(explicit) = path_var(env, "MAGIC_CONTEXT_DB") {
         // Keep the override's directory without sending ck-mc to the plugin's file.
-        if explicit.file_name() == Some(PREVIOUS_CONTEXT_DB.as_ref()) {
-            return Ok(explicit.with_file_name(CONTEXT_DB));
-        }
-        return Ok(explicit);
+        let module = if explicit.file_name() == Some(PREVIOUS_CONTEXT_DB.as_ref()) {
+            explicit.with_file_name(CONTEXT_DB)
+        } else {
+            explicit.clone()
+        };
+        return Some(ContextPaths {
+            module,
+            plugin: explicit,
+        });
     }
     if let Some(test_data) = trimmed_var(env, "MAGIC_CONTEXT_TEST_DATA_DIR") {
         // A per-test XDG home wins over the shared test root, as it does in the host.
         let home = trimmed_var(env, "XDG_DATA_HOME").unwrap_or(test_data);
-        return Ok(Path::new(&home)
-            .join("cortexkit")
-            .join(MODULE_DIR)
-            .join(CONTEXT_DB));
+        return Some(ContextPaths::in_dir(
+            &Path::new(&home).join("cortexkit").join(MODULE_DIR),
+        ));
     }
-    if let Some(explicit) = trimmed_var(env, "MAGIC_CONTEXT_STORAGE_DIR") {
-        return Ok(Path::new(&explicit).join(CONTEXT_DB));
-    }
+    trimmed_var(env, "MAGIC_CONTEXT_STORAGE_DIR").map(|dir| ContextPaths::in_dir(Path::new(&dir)))
+}
 
+fn default_context_paths(env: &impl EnvSource) -> Result<ContextPaths, String> {
+    cortexkit_paths::with_env(env)
+        .cortexkit_data_dir()
+        .map(|root| ContextPaths::in_dir(&root.join(MODULE_DIR)))
+        .map_err(|error| error.to_string())
+}
+
+fn resolve_context_db_path(
+    env: &impl EnvSource,
+    os_home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if let Some(paths) = context_paths_override(env) {
+        return Ok(paths.module);
+    }
     let old = legacy_default_context_db_path(env, os_home);
-    match cortexkit_paths::with_env(env).cortexkit_data_dir() {
-        Ok(root) => {
-            let path = root.join(MODULE_DIR).join(CONTEXT_DB);
+    match default_context_paths(env) {
+        Ok(ContextPaths { module: path, .. }) => {
             if old != path && !env.path_exists(&path) && env.path_exists(&old) {
                 tracing::warn!(
                     previous_path = %old.display(),
@@ -300,6 +408,17 @@ mod tests {
             let actual = actual.unwrap();
             assert_eq!(actual.as_os_str(), db, "{vars:?}");
             assert!(log.is_empty(), "{vars:?}: {log}");
+            if db == " selected.db " {
+                assert!(resolve_old_context_db_path(&env)
+                    .unwrap_err()
+                    .contains("resolve to the same file"));
+            } else {
+                assert_eq!(
+                    resolve_old_context_db_path(&env).unwrap(),
+                    Path::new(db).with_file_name(PREVIOUS_CONTEXT_DB),
+                    "{vars:?}"
+                );
+            }
             assert_eq!(
                 cortexkit_paths::with_env(&env)
                     .cortexkit_data_dir()
@@ -405,6 +524,44 @@ mod tests {
         });
         assert_eq!(result.unwrap(), Path::new("override").join("mc.db"));
         assert!(log.is_empty());
+    }
+
+    #[test]
+    fn old_context_override_keeps_context_db_but_never_selects_mc_db() {
+        let dir = tempfile::tempdir().unwrap();
+        for basename in ["context.db", "mc.db", "custom.db"] {
+            let path = dir.path().join(basename);
+            let env = TestEnv {
+                vars: &[("MAGIC_CONTEXT_DB", path.to_str().unwrap())],
+                ..TestEnv::default()
+            };
+            let result = resolve_old_context_db_path(&env);
+            if basename == "context.db" {
+                assert_eq!(result.unwrap(), path);
+                assert_eq!(
+                    resolve_context_db_path(&env, || None).unwrap(),
+                    dir.path().join("mc.db")
+                );
+            } else {
+                assert!(result.unwrap_err().contains("resolve to the same file"));
+            }
+        }
+    }
+
+    #[test]
+    fn old_context_resolver_refuses_a_hard_link_to_module_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = TestEnv {
+            vars: &[("MAGIC_CONTEXT_STORAGE_DIR", dir.path().to_str().unwrap())],
+            ..TestEnv::default()
+        };
+        let module = dir.path().join("mc.db");
+        let old = dir.path().join("context.db");
+        std::fs::write(&module, []).unwrap();
+        std::fs::hard_link(&module, &old).unwrap();
+        assert!(resolve_old_context_db_path(&env)
+            .unwrap_err()
+            .contains("resolve to the same file"));
     }
 
     #[cfg(windows)]
