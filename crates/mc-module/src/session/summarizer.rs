@@ -577,6 +577,7 @@ impl Session {
             from,
             self.cut_ordinal(),
             prompts.categories.pack(),
+            Some(&self.live_pack_authority),
             stops,
         )? {
             crate::summary::follow::Inherited::Follow(follow) => *follow,

@@ -382,6 +382,7 @@ pub struct Session {
     project_context_write_pending: bool,
     last_project_read: u64,
     authority: Option<crate::memory_levels::Authority>,
+    live_pack_authority: crate::summary::two_pass::pack_authority::Live,
     /// The categories of the memory profile `memory_context` resolves,
     /// built once when the context is set and shared by every render of the
     /// head: the authority's own when there is one. `None` until the

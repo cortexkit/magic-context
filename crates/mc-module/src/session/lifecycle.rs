@@ -147,6 +147,7 @@ impl Session {
             project_context_write_pending: false,
             last_project_read: 0,
             authority: None,
+            live_pack_authority: Default::default(),
             memory_categories: None,
             head_classes: None,
             unconfirmed: Vec::new(),
@@ -277,6 +278,8 @@ impl Session {
             );
             context.workspace_id = workspace;
             self.authority = crate::memory_levels::Authority::from_context(context);
+            self.live_pack_authority
+                .update(context, self.authority.as_ref());
             self.workspace_write_pending = true;
         }
         // Memory authority takes effect now even if SQLite is busy. An
@@ -291,6 +294,8 @@ impl Session {
     /// Restore the stored outcome, without writing it again.
     pub fn set_memory_context(&mut self, context: crate::memory_profile::MemoryContext) {
         self.authority = crate::memory_levels::Authority::from_context(&context);
+        self.live_pack_authority
+            .update(&context, self.authority.as_ref());
         self.memory_categories = Some(match &self.authority {
             Some(authority) => authority.categories.clone(),
             None => crate::memory_categories::Categories::of_context(&context),
@@ -298,6 +303,10 @@ impl Session {
         self.app_memory_packs = Some(crate::app_read::memory_packs(Some(&context)));
         self.memory_context = Some(context);
         self.head_classes = None;
+    }
+
+    pub(crate) fn live_pack_authority(&self) -> crate::summary::two_pass::pack_authority::Live {
+        self.live_pack_authority.clone()
     }
 
     /// Change the data the next tool call or summary run sees. The head's

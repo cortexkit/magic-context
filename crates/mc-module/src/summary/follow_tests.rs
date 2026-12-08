@@ -671,6 +671,7 @@ fn follow_of(
         from,
         cut,
         pack,
+        None,
         &crate::stop_session::Sessions::default(),
     )? {
         Inherited::Follow(follow) => Some(*follow),
@@ -916,6 +917,7 @@ async fn a_record_of_another_memory_pack_is_left_as_it_is() {
         job.from,
         None,
         Some("another:pack"),
+        None,
         &crate::stop_session::Sessions::default(),
     )
     .is_none());
@@ -1139,6 +1141,7 @@ fn a_shape_reads_back_as_written() {
         system_tokens: 10,
         prompt_tokens: 20,
         memory_pack: Some("swe".into()),
+        memory_pack_digest: None,
         source_digest: "abc".into(),
         until: 12,
         wrapup: true,

@@ -1,5 +1,190 @@
 use super::*;
 
+fn coding_choice() -> crate::memory_profile::MemoryContext {
+    let reply = crate::memory_profile::desk_tests::project_reply("@cortexkit/domain-software");
+    crate::memory_profile::resolve(
+        &crate::memory_context::ContextAnswer::Answer(
+            serde_json::from_value(reply["result"].clone()).unwrap(),
+        ),
+        &crate::memory_context::ContextAnswer::NotAnswering,
+        &[],
+    )
+}
+
+fn other_choice_with_the_same_tags() -> crate::memory_profile::MemoryContext {
+    let mut profile = crate::memory_profile::bundled_swe().unwrap();
+    profile.name = "@test/memory-filing".into();
+    profile.digest = "901c".repeat(16);
+    profile.body["default_for"] = json!([]);
+    for category in profile.body["categories"].as_array_mut().unwrap() {
+        if category["tag"] == "CONSTRAINTS" {
+            category["id"] = json!("filing:constraints");
+        }
+    }
+    let mut context = coding_choice();
+    context.profile.name = Some(profile.name.clone());
+    context.profile.digest = Some(profile.digest.clone());
+    context
+        .category_ids
+        .as_mut()
+        .unwrap()
+        .insert("CONSTRAINTS".into(), "filing:constraints".into());
+    crate::memory_profile::install(profile);
+    context
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_turn_two_rechecks_the_pack_after_its_reply_and_counts_skips() {
+    use super::super::pack_authority::{CHANGED, REFUSED};
+    use crate::summary::run::never_ran_tests::{active, completed, Client};
+
+    for (state, reason, counter) in [
+        ("blocked", REFUSED, "facts_pack_refused"),
+        ("unavailable", REFUSED, "facts_pack_refused"),
+        ("changed", CHANGED, "facts_pack_changed"),
+    ] {
+        let (_dir, db, mut job) = store_with_candidates();
+        let db = Arc::new(db);
+        let text = json!({"result":{"step":"turn_two","decisions":[
+            {"fact_id":1,"action":"new","check":"new fact"},
+            {"fact_id":2,"action":"new","check":"new fact"}
+        ]}})
+        .to_string();
+        let mut client = Client::new(vec![active()], vec![completed(text)]);
+        client.hold_result = true;
+        let client = Arc::new(client);
+        let writer = crate::search::background::Background::new(
+            client.clone(),
+            db.path.clone(),
+            db.message_index.clone(),
+        );
+        let record = crate::summary::telemetry::Record::start(
+            writer.historian_writer(),
+            job.owner.clone(),
+            None,
+        );
+        record.published(
+            &Default::default(),
+            &[],
+            0,
+            Some(&job.continuation.publication_id),
+        );
+        job.continuation.telemetry = Some(record);
+        let live = Live::default();
+        let mut run = tokio::spawn({
+            let (client, db, live) = (client.clone(), db.clone(), live.clone());
+            async move { run_live(client.as_ref(), &db, &job, Arc::default(), live).await }
+        });
+        tokio::select! {
+            _ = client.read_started.notified() => {},
+            result = &mut run => panic!("the turn must be waiting for its reply: {result:?}"),
+        }
+        let context = if state == "changed" {
+            other_choice_with_the_same_tags()
+        } else {
+            let mut context = coding_choice();
+            context.profile.state = state.into();
+            context
+        };
+        live.update(
+            &context,
+            crate::memory_levels::Authority::from_context(&context).as_ref(),
+        );
+        client.result_release.notify_one();
+        assert_eq!(run.await.unwrap(), Outcome::Resolved);
+        writer.historian_idle().await.unwrap().unwrap();
+        db.with_connection(|conn| {
+            let memories: i64 = conn.query_row("SELECT count(*) FROM memories", [], |row| row.get(0)).unwrap();
+            assert_eq!(memories, 0, "{state}");
+            let pending: i64 = conn.query_row("SELECT count(*) FROM memory_pending_facts WHERE state='decided_pending' AND reason=?1", [reason], |row| row.get(0)).unwrap();
+            assert_eq!(pending, 2, "{state}");
+            let counted: i64 = conn.query_row("SELECT json_extract(facts_by_category_json, ?1) FROM historian_runs", [format!("$.{counter}")], |row| row.get(0)).unwrap();
+            assert_eq!(counted, 2, "{state}");
+        });
+    }
+}
+
+#[tokio::test]
+async fn a_new_second_turn_cannot_send_facts_from_the_previous_pack() {
+    let (_dir, db, job) = store_with_candidates();
+    let client = crate::summary::run::never_ran_tests::Client::new(
+        vec![crate::summary::run::never_ran_tests::active()],
+        vec![],
+    );
+    let live = Live::default();
+    let context = other_choice_with_the_same_tags();
+    live.update(
+        &context,
+        crate::memory_levels::Authority::from_context(&context).as_ref(),
+    );
+    assert_eq!(
+        run_live(&client, &db, &job, Arc::default(), live).await,
+        Outcome::Skipped("memory_pack_changed")
+    );
+    assert!(client.sends.lock().unwrap().is_empty());
+    let pending = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM memory_pending_facts WHERE state='retryable'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(pending, 2);
+}
+
+#[tokio::test]
+async fn backlog_uses_the_source_digest_and_leaves_other_packs_pending() {
+    let (_dir, db, job) = store_with_candidates();
+    let prompts = &job.continuation.prompts;
+    let rows = [
+        ("legacy-coding", json!({})),
+        ("exact", json!({"memoryPackDigest":prompts.digest})),
+        (
+            "other-version",
+            json!({"memoryPack":prompts.categories.pack(), "memoryPackDigest":"other-digest"}),
+        ),
+        (
+            "legacy-catalog",
+            json!({"memoryPack":"@someone/memory-elsewhere"}),
+        ),
+    ];
+    db.with_connection(|conn| -> rusqlite::Result<()> {
+        for (index, (id, request)) in rows.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO memory_publications(publication_id, project_path, source_session_id, commit_order, committed_at)
+                 VALUES(?1,'project','head',?2,0)", params![id, index as i64 + 2],
+            )?;
+            conn.execute(
+                "INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,
+                   session_id,harness,carrier,state,request_json,started_at)
+                 VALUES(?1,'project',?1,1,'turn_one','head','pi','ck-mc:runner','published',?2,0)",
+                params![id, request.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO memory_pending_facts(project_path,publication_id,fact_index,category,content)
+                 VALUES('project',?1,0,'CONSTRAINTS','The same tag can name different categories.')", [id],
+            )?;
+        }
+        Ok(())
+    }).unwrap();
+    let selected = LIVE_PACK
+        .scope(Live::default(), async { turn_facts(&db, &job).unwrap() })
+        .await;
+    let backlog: Vec<_> = selected
+        .iter()
+        .map(|fact| fact.publication.as_str())
+        .filter(|id| *id != job.continuation.publication_id)
+        .collect();
+    assert_eq!(backlog, ["legacy-coding", "exact"]);
+    let pending = db.with_connection(|conn| conn.query_row(
+        "SELECT count(*) FROM memory_pending_facts WHERE publication_id IN ('other-version','legacy-catalog') AND state='retryable'",
+        [], |row| row.get::<_, i64>(0),
+    )).unwrap();
+    assert_eq!(pending, 2);
+}
+
 fn job(child_harness: &str) -> Job {
     Job {
         owner: SessionRef::new("runner", "pi", "head"),
@@ -1491,6 +1676,7 @@ async fn never_ran_fact_check_forgets_its_unrun_ledger_entry() {
             memory_enabled: true,
             auto_promote: true,
             authority: None,
+            expected_pack: Expected::default(),
             line: None,
         };
         let check = Check {
@@ -1565,6 +1751,7 @@ async fn account_wait_fact_check_stops_the_stage_and_forgets_the_check() {
             memory_enabled: true,
             auto_promote: true,
             authority: None,
+            expected_pack: Expected::default(),
             line: None,
         };
         let check = Check {

@@ -33,12 +33,9 @@ pub(in crate::session) fn keep_dispatched_as(
     wrapup: bool,
     floor_lift: Option<turn_one::FloorLift>,
 ) {
-    let pack =
+    let prompts =
         crate::summary::prompts::SummaryPrompts::for_context(session.memory_context.as_ref())
-            .unwrap()
-            .categories
-            .pack()
-            .map(str::to_owned);
+            .unwrap();
     let shape = turn_one::Shape {
         chunk_tokens: 10_000,
         memory_enabled: true,
@@ -46,7 +43,8 @@ pub(in crate::session) fn keep_dispatched_as(
         child_harness: session.key.harness.clone(),
         context_window: 400_000,
         output_tokens: 32_000,
-        memory_pack: pack,
+        memory_pack: prompts.categories.pack().map(str::to_owned),
+        memory_pack_digest: Some(prompts.digest.clone()),
         source_digest: "digest".into(),
         wrapup,
         floor_lift,
@@ -103,6 +101,24 @@ fn visits(session: &Session) -> Option<i64> {
             )
         })
         .unwrap()
+}
+
+#[test]
+fn a_digestless_noncompiled_run_is_left_for_review_instead_of_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = session(dir.path());
+    keep_dispatched(&session);
+    session.db.as_ref().unwrap().with_connection(|conn| conn.execute(
+        "UPDATE memory_stage_attempts SET request_json=json_remove(request_json, '$.memoryPackDigest')", [],
+    )).unwrap();
+    assert!(session
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
+        .is_none());
+    assert_eq!(
+        visits(&session),
+        None,
+        "no attempt was spent under unverifiable prompts"
+    );
 }
 
 #[tokio::test]
@@ -737,7 +753,7 @@ fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
             runner_reads, agent_recorded, read_wait, witness, owed, refused_reads,
         ],
         by_handle: [live_move_gate, db, store],
-        not_compared: [view_validation, head_summaries, app_projection],
+        not_compared: [view_validation, head_summaries, app_projection, live_pack_authority],
     );
     changed
 }

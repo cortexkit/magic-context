@@ -2971,7 +2971,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             .await
                         {
                             if let Some(job) = session.turn_two_job(settings, continuation) {
-                                start_turn_two(&inner, own.clone(), job, &held_key);
+                                start_turn_two(&inner, own.clone(), job, session);
                             }
                         }
                         publication_settled = !session.has_pending_publication();
@@ -3254,7 +3254,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                             session.turn_two_job(settings, continuation)
                                         })
                                     {
-                                        start_turn_two(&inner, own.clone(), job, &held_key);
+                                        start_turn_two(&inner, own.clone(), job, session);
                                     }
                                 } else if let Some(request) =
                                     session.fire_wrapup_retry(settings, deadline, now)
@@ -3374,7 +3374,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             if let Some(job) = continuation.and_then(|continuation| {
                                 session.turn_two_job(settings, continuation)
                             }) {
-                                start_turn_two(&inner, own.clone(), job, &held_key);
+                                start_turn_two(&inner, own.clone(), job, session);
                             }
                             // A run that made progress is followed at once by
                             // the next one a numbers floor or a wrap-up still
@@ -4311,20 +4311,22 @@ fn start_turn_two<C: RunnerClient + Router + Send + Sync + 'static>(
     inner: &Arc<Inner<C>>,
     worker: mpsc::WeakUnboundedSender<Job>,
     job: crate::summary::two_pass::turn_two::Job,
-    session: &SessionRef,
+    session: &Session,
 ) {
     let Some(db) = inner.db.clone() else {
         return;
     };
     *inner.summaries_running.lock().expect("summary count") += 1;
-    let counted = inner.runs.start(session);
+    let counted = inner.runs.start(session.key());
+    let authority = session.live_pack_authority();
     let inner = Arc::clone(inner);
     tokio::spawn(async move {
-        let outcome = crate::summary::two_pass::turn_two::run_tracked(
+        let outcome = crate::summary::two_pass::turn_two::run_live(
             inner.client.as_ref(),
             &db,
             &job,
             inner.stop_sessions.clone(),
+            authority,
         )
         .await;
         // Turn two reserves and settles the project's candidate facts and
