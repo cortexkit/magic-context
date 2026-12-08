@@ -66,25 +66,31 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-// The rename must be on disk before the caller acts on the new file.
+// Every rename is on disk before the caller acts on the new file. Only a caller
+// that means to overwrite asks to replace an existing file.
+fn move_flags(replace: bool) -> u32 {
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    MOVEFILE_WRITE_THROUGH
+        | if replace {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        }
+}
+
+#[cfg(windows)]
 #[allow(unsafe_code)]
 pub(crate) fn rename_write_through(temporary: &Path, path: &Path, replace: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    };
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
     let temporary: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
     let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: both pointers come from NUL-terminated wide strings that live until
     // the Win32 call returns; MoveFileExW only reads these strings.
-    let flags = MOVEFILE_WRITE_THROUGH
-        | if replace {
-            MOVEFILE_REPLACE_EXISTING
-        } else {
-            0
-        };
-    if unsafe { MoveFileExW(temporary.as_ptr(), path.as_ptr(), flags) } == 0 {
+    if unsafe { MoveFileExW(temporary.as_ptr(), path.as_ptr(), move_flags(replace)) } == 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
@@ -163,13 +169,15 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn atomic_replace_flags_require_write_through_and_replace_existing() {
+    fn renames_write_through_and_replace_only_when_asked() {
         use windows_sys::Win32::Storage::FileSystem::{
             MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
         };
 
-        assert_ne!(ATOMIC_REPLACE_FLAGS & MOVEFILE_WRITE_THROUGH, 0);
-        assert_ne!(ATOMIC_REPLACE_FLAGS & MOVEFILE_REPLACE_EXISTING, 0);
+        assert_ne!(move_flags(true) & MOVEFILE_WRITE_THROUGH, 0);
+        assert_ne!(move_flags(true) & MOVEFILE_REPLACE_EXISTING, 0);
+        assert_ne!(move_flags(false) & MOVEFILE_WRITE_THROUGH, 0);
+        assert_eq!(move_flags(false) & MOVEFILE_REPLACE_EXISTING, 0);
     }
 
     #[cfg(unix)]
