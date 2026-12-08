@@ -235,7 +235,7 @@ fn unwired_import_tables_must_not_gain_writers_while_retained() {
         let text = crate::embedded_text_tests::source_text(&file);
         for &table in &retained {
             // Until the tables have retirement rules, only their declarations
-            // and scan's record lookup may name them.
+            // and the exact read-only record lookups may name them.
             let allowed = match (name.as_str(), table) {
                 ("import/tables.rs", _) => 2,
                 ("import/scan.rs", "mc_import_records") => {
@@ -247,20 +247,29 @@ fn unwired_import_tables_must_not_gain_writers_while_retained() {
                     assert!(text.contains(
                         "let closed = crate::retire::rows::closed_sql(\"destination_session\");"
                     ));
-                    for verb in write_verb.find_iter(&text) {
-                        // A Rust collection method, such as `.insert(...)`,
-                        // is not a SQL write verb.
-                        assert!(
-                            text[..verb.start()].ends_with('.')
-                                && text[verb.end()..].starts_with('('),
-                            "scan must not write import records: {}",
-                            verb.as_str()
-                        );
-                    }
+                    1
+                }
+                ("import/check.rs", "mc_import_records") => {
+                    assert!(text.contains(concat!(
+                        "\"SELECT state, import_id, agent_id, session_ref\n",
+                        "         FROM mc_import_records\n",
+                        "         WHERE source_harness = ?1 AND source_session = ?2\"",
+                    )));
                     1
                 }
                 _ => 0,
             };
+            if allowed == 1 {
+                for verb in write_verb.find_iter(&text) {
+                    // A Rust collection method, such as `.insert(...)`,
+                    // is not a SQL write verb.
+                    assert!(
+                        text[..verb.start()].ends_with('.') && text[verb.end()..].starts_with('('),
+                        "{name} must not write import records: {}",
+                        verb.as_str()
+                    );
+                }
+            }
             let count = text.matches(table).count();
             assert_eq!(
                 count, allowed,

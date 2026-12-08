@@ -1,5 +1,6 @@
 //! The `mc-import/v1` contract for importing a Magic Context 0.49 store.
 
+pub mod check;
 pub mod harness_map;
 pub mod list;
 pub mod old_store;
