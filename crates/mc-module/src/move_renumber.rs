@@ -924,14 +924,23 @@ impl Numbering {
             .map(|mid| (entry, mid.as_str()))
     }
 
-    pub(crate) fn hidden_cut(&self, cut: Option<(u64, &str)>, source_cut: Option<u64>) -> u64 {
-        let cut = cut.map_or(0, |(entry, _)| entry);
+    pub(crate) fn summary_cuts(
+        &self,
+        cut: Option<(u64, &str)>,
+        source_cut: Option<u64>,
+    ) -> SummaryCuts {
+        let destination = cut.map_or(0, |(entry, _)| entry);
         // Compare in destination coordinates, including added rows that belong
         // to the source cut's entry. A wrap-up may advance the destination cut,
         // but only its covered entries may disappear from the visible tail.
-        source_cut.map_or(cut, |source| {
-            cut.min(self.position(i64::try_from(source).unwrap_or(i64::MAX)) as u64)
-        })
+        let hidden = source_cut.map_or(destination, |source| {
+            destination.min(self.position(i64::try_from(source).unwrap_or(i64::MAX)) as u64)
+        });
+        SummaryCuts {
+            destination,
+            source: source_cut,
+            hidden,
+        }
     }
 
     fn destination_mid(&self, entry: i64) -> Option<&str> {
@@ -1292,7 +1301,7 @@ pub(crate) fn plan_renumber(
         numbering,
         plan,
         destination,
-        0,
+        SummaryCuts::default(),
         None,
     )
 }
@@ -1303,7 +1312,7 @@ pub(crate) fn plan_with_report(
     numbering: &Numbering,
     plan: &crate::move_batches::Plan,
     destination: Option<(&str, &str)>,
-    hidden_cut: u64,
+    cuts: SummaryCuts,
     obstacles: Option<&std::cell::RefCell<RunnerMoveObstacles>>,
 ) -> Result<Value, String> {
     let stats = std::cell::RefCell::new(serde_json::json!({"summary_endpoints": []}));
@@ -1316,7 +1325,7 @@ pub(crate) fn plan_with_report(
             session,
             numbering,
             destination,
-            hidden_cut,
+            cuts,
             obstacles,
         }
         .all()
@@ -1372,6 +1381,45 @@ impl From<rusqlite::Error> for Failure {
 
 type Step = Result<(), Failure>;
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SummaryCuts {
+    destination: u64,
+    source: Option<u64>,
+    hidden: u64,
+}
+
+#[derive(Default)]
+struct SummaryGaps {
+    hidden: Vec<(u64, u64)>,
+    hidden_count: u64,
+    visible_count: u64,
+    first_visible: Option<u64>,
+}
+
+impl SummaryGaps {
+    fn add(&mut self, first: u64, last: u64, visible: bool) {
+        if first > last {
+            return;
+        }
+        if visible {
+            self.first_visible.get_or_insert(first);
+            self.visible_count += last - first + 1;
+        } else {
+            self.hidden_count += last - first + 1;
+            if let Some((_, end)) = self.hidden.last_mut().filter(|(_, end)| *end + 1 == first) {
+                *end = last;
+            } else {
+                self.hidden.push((first, last));
+            }
+        }
+    }
+
+    fn ordinary(&mut self, first: u64, last: u64, cut: u64) {
+        self.add(first, last.min(cut), false);
+        self.add(first.max(cut + 1), last, true);
+    }
+}
+
 struct Rewrite<'a> {
     conn: &'a Connection,
     plan: &'a crate::move_batches::Plan,
@@ -1380,7 +1428,7 @@ struct Rewrite<'a> {
     session: &'a str,
     numbering: &'a Numbering,
     destination: Option<(&'a str, &'a str)>,
-    hidden_cut: u64,
+    cuts: SummaryCuts,
     obstacles: Option<&'a std::cell::RefCell<RunnerMoveObstacles>>,
 }
 
@@ -1501,10 +1549,10 @@ impl Rewrite<'_> {
         ))
     }
 
-    fn summary_gaps(&self, ranges: impl Iterator<Item = (i64, i64)>) -> Vec<(u64, u64)> {
-        let Some(newest) = self.numbering.translated_newest else {
-            return Vec::new();
-        };
+    fn ordinary_summary_gaps(
+        newest: u64,
+        ranges: impl Iterator<Item = (i64, i64)>,
+    ) -> Vec<(u64, u64)> {
         let mut coverage: Vec<_> = ranges
             .map(|(first, last)| (first as u64, last as u64))
             .collect();
@@ -1521,20 +1569,68 @@ impl Rewrite<'_> {
         gaps
     }
 
-    fn report_summary_gaps(&self, gaps: Vec<(u64, u64)>) -> Step {
-        let mut hidden = 0;
-        let mut uncovered = 0;
-        let mut first_uncovered = None;
-        for (first, last) in gaps {
-            // The converted transcript only loads its newest entry. A gap
-            // is safe to keep only in the prefix already hidden by the cut.
-            let visible = first.max(self.hidden_cut + 1);
-            hidden += visible.min(last + 1) - first;
-            if visible <= last {
-                uncovered += last + 1 - visible;
-                first_uncovered.get_or_insert(visible);
+    fn uncovered_merges(
+        &self,
+        ranges: impl Iterator<Item = (i64, i64)>,
+        newest: u64,
+    ) -> BTreeMap<u64, bool> {
+        let mut merged: Vec<_> = self.numbering.merged.iter().collect();
+        if merged.is_empty() {
+            return BTreeMap::new();
+        }
+        merged.sort_unstable();
+        let mut ranges: Vec<_> = ranges.collect();
+        ranges.sort_unstable();
+        let mut ranges = ranges.into_iter().peekable();
+        let mut covered_through = 0;
+        let mut targets = BTreeMap::new();
+        for (&source, &target) in merged {
+            while ranges.peek().is_some_and(|&(start, _)| start <= source) {
+                let (_, end) = ranges.next().unwrap();
+                covered_through = covered_through.max(end);
+            }
+            if source > covered_through && target < newest {
+                // A merge can carry text across the source cut. The target's
+                // position alone cannot tell whether that text was visible.
+                let visible = target > self.cuts.destination
+                    || self.cuts.source.is_some_and(|cut| source as u64 > cut);
+                *targets.entry(target).or_default() |= visible;
             }
         }
+        targets
+    }
+
+    fn classify_summary_gaps(
+        &self,
+        ordinary: Vec<(u64, u64)>,
+        merge_targets: BTreeMap<u64, bool>,
+    ) -> SummaryGaps {
+        let mut gaps = SummaryGaps::default();
+        let mut targets = merge_targets.into_iter().peekable();
+        for (first, last) in ordinary {
+            while targets.peek().is_some_and(|&(entry, _)| entry < first) {
+                let (entry, visible) = targets.next().unwrap();
+                gaps.add(entry, entry, visible);
+            }
+            let mut next = first;
+            while targets.peek().is_some_and(|&(entry, _)| entry <= last) {
+                let (entry, visible) = targets.next().unwrap();
+                gaps.ordinary(next, entry - 1, self.cuts.hidden);
+                // Count a target once even when both its own row and one or
+                // more merged rows lack a summary. Any visible row wins.
+                gaps.add(entry, entry, visible || entry > self.cuts.hidden);
+                next = entry + 1;
+            }
+            gaps.ordinary(next, last, self.cuts.hidden);
+        }
+        for (entry, visible) in targets {
+            gaps.add(entry, entry, visible);
+        }
+        gaps
+    }
+
+    fn report_summary_gaps(&self, gaps: SummaryGaps) -> Step {
+        let hidden = gaps.hidden_count;
         // A move with no hidden gaps keeps its existing durable record.
         if hidden != 0 {
             self.stats.borrow_mut()["hidden_unsummarized"] = hidden.into();
@@ -1542,10 +1638,10 @@ impl Rewrite<'_> {
         if let Some(report) = self.obstacles {
             report.borrow_mut().hidden_unsummarized = hidden;
         }
-        if let Some(first) = first_uncovered {
+        if let Some(first) = gaps.first_visible {
             self.obstacle(
                 "summaries_do_not_reach_newest",
-                uncovered,
+                gaps.visible_count,
                 Failure(format!(
                     "summaries_do_not_reach_newest: destination entry {first} is not summarized"
                 )),
@@ -1554,15 +1650,14 @@ impl Rewrite<'_> {
         Ok(())
     }
 
-    fn hidden_summary_gap(&self, gaps: &[(u64, u64)], last: i64, first: i64) -> bool {
+    fn hidden_summary_gap(gaps: &[(u64, u64)], last: i64, first: i64) -> bool {
         let from = last as u64 + 1;
         let through = first as u64 - 1;
         // A summary with another sequence can overlap the proposed gap.
         // Look for the full interval in the gaps of the union of all ranges.
         let at = gaps.partition_point(|&(_, end)| end < from);
-        gaps.get(at).is_some_and(|&(start, end)| {
-            from <= through && start <= from && through <= end.min(self.hidden_cut)
-        })
+        gaps.get(at)
+            .is_some_and(|&(start, end)| from <= through && start <= from && through <= end)
     }
 
     /// Validate summary endpoints against the transcript before mapping the ranges.
@@ -1589,7 +1684,14 @@ impl Rewrite<'_> {
             .iter()
             .map(|&(_, _, start, end, _, _)| self.numbering.range(start, end))
             .collect();
-        let gaps = self.summary_gaps(ranges.iter().copied().flatten());
+        let gaps = self.numbering.translated_newest.map(|newest| {
+            let ordinary = Self::ordinary_summary_gaps(newest, ranges.iter().copied().flatten());
+            let merge_targets = self.uncovered_merges(
+                rows.iter().map(|&(_, _, start, end, _, _)| (start, end)),
+                newest,
+            );
+            self.classify_summary_gaps(ordinary, merge_targets)
+        });
         let by_sequence: HashMap<_, _> = rows
             .iter()
             .zip(ranges.iter().copied())
@@ -1658,7 +1760,9 @@ impl Rewrite<'_> {
                                 || (next > end
                                     && range.zip(*next_range).is_some_and(
                                         |((_, last), (first, _))| {
-                                            self.hidden_summary_gap(&gaps, last, first)
+                                            gaps.as_ref().is_some_and(|gaps| {
+                                                Self::hidden_summary_gap(&gaps.hidden, last, first)
+                                            })
                                         },
                                     )))
                     })
@@ -1729,7 +1833,7 @@ impl Rewrite<'_> {
                 params![first, last, first_id, last_id, id, self.session, self.harness],
             )?;
         }
-        if self.numbering.translates_ids() {
+        if let Some(gaps) = gaps {
             self.report_summary_gaps(gaps)?;
         }
         Ok(())

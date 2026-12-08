@@ -414,13 +414,12 @@ impl<'a> RunnerMove<'a> {
             params![session_id, source], |row| row.get(0),
         ).optional().map_err(|e| e.to_string())?;
         let cut = last.and_then(|end| numbering.runner_cut(end));
-        let hidden_cut = if numbering.translates_ids() {
-            let source_cut = store
+        let source_cut = if numbering.translates_ids() {
+            store
                 .move_source_cut(*source_runner, source, session_id)
-                .map_err(|error| format!("state_read_failed: {error}"))?;
-            numbering.hidden_cut(cut, source_cut)
+                .map_err(|error| format!("state_read_failed: {error}"))?
         } else {
-            0
+            None
         };
         let mut record = crate::move_renumber::plan_with_report(
             conn,
@@ -428,7 +427,7 @@ impl<'a> RunnerMove<'a> {
             &numbering,
             &plan,
             Some((&target.harness, &target.session)),
-            hidden_cut,
+            numbering.summary_cuts(cut, source_cut),
             report,
         )?;
         record["cut"] = json!(cut);

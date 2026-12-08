@@ -387,6 +387,63 @@ fn leave_interior_gap(fixture: &Fixture) {
         .unwrap();
 }
 
+fn leave_source_five_unsummarized(fixture: &Fixture) {
+    fixture.context().execute_batch(
+        "UPDATE compartments SET end_message=4,end_message_id='oc-4' WHERE sequence=2;
+         INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at)
+         SELECT session_id,harness,3,6,6,'oc-6','oc-6',title,content,p1,created_at
+         FROM compartments WHERE sequence=2;",
+    ).unwrap();
+}
+
+#[test]
+fn runner_move_refuses_an_unsummarized_visible_merge_contributor() {
+    let fixture = Fixture::new();
+    leave_source_five_unsummarized(&fixture);
+    let req = request(FORWARD);
+    // At source cut 4 the merge target is already below the projected cut,
+    // but its unsummarized contributor remains visible in the source.
+    for cut in [3, 4] {
+        fixture.record_cut(cut);
+        fixture.refuses_unchanged(&req, "summaries_do_not_reach_newest: destination entry 5");
+        let report = fixture.inspect(&req);
+        assert_eq!(report.counts["summaries_do_not_reach_newest"], 1);
+        assert_eq!(report.hidden_unsummarized, 0);
+    }
+    fixture.record_cut(5);
+    let report = fixture.inspect(&req);
+    assert!(report.details.is_empty(), "{:?}", report.details);
+    assert_eq!(report.hidden_unsummarized, 1);
+    assert_eq!(through(&fixture.run(&req).unwrap()), Some("cc-d"));
+    assert_eq!(fixture.fence("opencode2", SOURCE)["hidden_unsummarized"], 1);
+}
+
+#[test]
+fn runner_move_refuses_the_same_visible_row_when_it_is_not_merged() {
+    let fixture = Fixture::new();
+    leave_source_five_unsummarized(&fixture);
+    fixture.record_cut(3);
+    let mut req = request(FORWARD);
+    let rows = req.messages.as_mut().unwrap();
+    let five = rows
+        .iter_mut()
+        .find(|r| r.source_entry == Some(Some(5)))
+        .unwrap();
+    five.merged_into = None;
+    five.entry = Some(6);
+    let six = rows
+        .iter_mut()
+        .find(|r| r.source_entry == Some(Some(6)))
+        .unwrap();
+    six.entry = Some(7);
+    req.newest.ordinal = 7;
+    fixture.refuses_unchanged(&req, "summaries_do_not_reach_newest: destination entry 6");
+    assert_eq!(
+        fixture.inspect(&req).counts["summaries_do_not_reach_newest"],
+        1
+    );
+}
+
 #[test]
 fn runner_move_keeps_hidden_gap_and_renders_the_same_head() {
     let fixture = Fixture::new();

@@ -439,7 +439,7 @@ fn assert_refused_summaries(store: &Store, numbering: &Numbering, expected: &[St
         numbering,
         &crate::move_batches::Plan::default(),
         None,
-        0,
+        SummaryCuts::default(),
         Some(&report),
     )
     .unwrap();
