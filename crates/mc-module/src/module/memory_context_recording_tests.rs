@@ -90,6 +90,7 @@ impl Reply {
 struct Wire {
     reply: Reply,
     project_reply: Option<Value>,
+    folder_replies: std::collections::BTreeMap<String, Option<Value>>,
     session_reply: Option<Value>,
     sessions: usize,
     projects: usize,
@@ -142,9 +143,16 @@ impl RunnerClient for Client {
         let reply = match request["method"].as_str().unwrap() {
             "context.project" => {
                 wire.projects += 1;
-                wire.project_reply
-                    .clone()
-                    .or_else(|| wire.reply.project())?
+                match request["params"]["folder"]
+                    .as_str()
+                    .and_then(|path| wire.folder_replies.get(path))
+                {
+                    Some(reply) => reply.clone()?,
+                    None => wire
+                        .project_reply
+                        .clone()
+                        .or_else(|| wire.reply.project())?,
+                }
             }
             "context.session" => {
                 wire.sessions += 1;
@@ -223,6 +231,7 @@ impl Fixture {
         let client = Client(Arc::new(Mutex::new(Wire {
             reply,
             project_reply: None,
+            folder_replies: Default::default(),
             session_reply: None,
             projects: 0,
             sessions: 0,
@@ -254,6 +263,15 @@ impl Fixture {
 
     pub(super) fn project_reply(&self, reply: Value) {
         self.client.0.lock().unwrap().project_reply = Some(reply);
+    }
+
+    pub(super) fn folder_reply(&self, folder: &str, reply: Option<Value>) {
+        self.client
+            .0
+            .lock()
+            .unwrap()
+            .folder_replies
+            .insert(folder.into(), reply);
     }
 
     pub(super) fn agent_home_pack(&self, pack: Value) {

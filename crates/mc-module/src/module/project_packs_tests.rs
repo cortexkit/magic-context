@@ -38,6 +38,123 @@ fn legal_project(edit: impl FnOnce(&mut Value)) -> Built {
     })
 }
 
+fn blocked_record(pack: &crate::memory_profile::fetch::PackRef) -> Value {
+    let mut value = record(pack, true);
+    value["status"] = json!({"blocked":true,"state":"revoked"});
+    value
+}
+
+#[tokio::test(start_paused = true)]
+async fn probe_one_stale_folder_does_not_stop_a_project_from_following() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let stale_folder = "/0-deleted-agent-worktree";
+    let rows: Vec<Value> = serde_json::from_str(include_str!(
+        "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
+    ))
+    .unwrap();
+    fixture.folder_reply(stale_folder, Some(rows[3]["reply"].clone()));
+    let mut stale = fixture.route.clone();
+    stale.session.session = "stale-worktree".into();
+    stale.project.as_mut().unwrap().root = stale_folder.into();
+    stale.workdir = Some(stale_folder.into());
+    fixture.setup_route(&module, &stale).await;
+    assert_eq!(
+        saved(&module, &fixture.route.session).profile.state,
+        "resolved"
+    );
+
+    fixture.record(blocked_record(&compiled(1)));
+    let before = fixture.reads().0;
+    refresh(&module, &[&fixture.route.session, &stale.session]).await;
+    assert_eq!(
+        saved(&module, &fixture.route.session).profile.state,
+        "blocked",
+        "the healthy chat must follow on the first round"
+    );
+    assert!(fixture.write(&module).await.is_err());
+    assert_eq!(fixture.reads().0 - before, 2);
+    // A folder that answered for no project no longer speaks for this one.
+    for _ in 0..3 {
+        refresh(&module, &[&fixture.route.session, &stale.session]).await;
+    }
+    assert_eq!(
+        saved(&module, &fixture.route.session).profile.state,
+        "blocked"
+    );
+    assert_eq!(fixture.reads().0 - before, 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_folder_still_follows_and_can_answer_next_round() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let module = fixture.start();
+    let mut other = fixture.route.clone();
+    other.session.session = "other-worktree".into();
+    let first = "/0-unanswered-worktree";
+    other.project.as_mut().unwrap().root = first.into();
+    other.workdir = Some(first.into());
+    for route in [&fixture.route, &other] {
+        fixture.setup_route(&module, route).await;
+    }
+    fixture.folder_reply(first, None);
+    fixture.record(blocked_record(&compiled(1)));
+    let before = fixture.reads().0;
+    refresh(&module, &[&fixture.route.session, &other.session]).await;
+    assert_eq!(fixture.reads().0 - before, 2);
+    assert_eq!(saved(&module, &other.session).profile.state, "blocked");
+
+    let healthy = fixture.route.workdir.as_deref().unwrap();
+    fixture.folder_reply(healthy, None);
+    refresh(&module, &[&fixture.route.session, &other.session]).await;
+    assert_eq!(
+        fixture.reads().0 - before,
+        4,
+        "no answer did not detach either chat"
+    );
+    assert_eq!(
+        saved(&module, &fixture.route.session).profile.state,
+        "blocked"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn probe_steady_hint_stream_rounds_and_writes() {
+    let fixture = Fixture::new(Reply::NoPin);
+    fixture.record(record(&compiled(1), true));
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let mut other = fixture.route.clone();
+    other.session.session = "other".into();
+    fixture.setup_route(&module, &other).await;
+    let count = writes(&module);
+    let reads_before = fixture.reads().0;
+    for n in 0..600u64 {
+        if n % 7 == 3 {
+            fixture.registry_generation(1000 + n);
+        }
+        module.registry_changed();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+    let rounds = fixture.reads().0 - reads_before;
+    assert!(
+        rounds >= 10,
+        "the stream is followed, not starved: {rounds}"
+    );
+    assert!(rounds <= 13, "at most one round per five seconds: {rounds}");
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        0,
+        "equal outcomes never write"
+    );
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::task::yield_now().await;
+    let settled = fixture.reads().0 - reads_before;
+    assert!(settled <= rounds + 1, "no rounds without hints");
+}
+
 async fn refresh(module: &Module<Client>, keys: &[&SessionRef]) {
     module.observe_workspace_reads();
     module.registry_changed();

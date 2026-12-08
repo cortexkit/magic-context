@@ -45,6 +45,8 @@ impl Follow {
 enum Scope {
     Project(String),
     Folder(String),
+    /// Only a new Setup can restore a stamp contradicted by the registry.
+    Detached,
 }
 
 #[derive(Clone)]
@@ -172,7 +174,7 @@ async fn refresh_live<C: RunnerClient + Router + Send + Sync + 'static>(module: 
         let workers = inner.workers.lock().expect("worker map");
         let mut scopes = BTreeMap::<Scope, BTreeMap<String, Vec<SessionRef>>>::new();
         for (session, folder) in folders {
-            if !workers.contains_key(&session) {
+            if folder.scope == Scope::Detached || !workers.contains_key(&session) {
                 continue;
             }
             scopes
@@ -193,30 +195,11 @@ async fn refresh_live<C: RunnerClient + Router + Send + Sync + 'static>(module: 
         .retain(|scope, _| scopes.contains_key(scope));
     stream::iter(scopes)
         .for_each_concurrent(8, |(scope, folders)| async move {
-            let read = inner.pack_follow.read();
-            let (folder, keys) = folders.first_key_value().expect("scope has a folder");
-            let from = keys.first().expect("a live session");
-            let ContextAnswer::Answer(reply) =
-                memory_context::read_project(inner.client.as_ref(), from, folder).await
-            else {
+            let Some((read, reply, sessions)) = read_scope(module, &scope, folders).await else {
                 return;
             };
-            let expected = match &scope {
-                Scope::Project(project) if reply.project_id.as_ref() == Some(project) => {
-                    project.as_str()
-                }
-                _ => {
-                    for key in folders.into_values().flatten() {
-                        let _ = module.send(
-                            &key,
-                            Job::Workspace {
-                                project: reply.project_id.clone(),
-                                workspace: reply.workspace_id.clone(),
-                            },
-                        );
-                    }
-                    return;
-                }
+            let Scope::Project(expected) = &scope else {
+                unreachable!("only a project has a pack")
             };
             let cached = inner.pack_follow.seen.cached(&scope, &reply, &inner.packs);
             let outcome = if let Some(cached) = cached {
@@ -242,12 +225,68 @@ async fn refresh_live<C: RunnerClient + Router + Send + Sync + 'static>(module: 
                 outcome
             };
             let outcome = Arc::new(outcome);
-            for key in folders.into_values().flatten() {
+            for key in sessions {
                 let _ = module.send(&key, Job::ProjectPack(read, outcome.clone()));
             }
         })
         .await;
     inner.packs.trim();
+}
+
+/// A lost or moved checkout must not speak for another checkout of the
+/// same project. An unanswered folder stays eligible for the matching
+/// answer and for the next round; an explicitly mismatched one does not.
+async fn read_scope<C: RunnerClient + Router + Send + Sync + 'static>(
+    module: &Module<C>,
+    scope: &Scope,
+    folders: BTreeMap<String, Vec<SessionRef>>,
+) -> Option<(u64, ProjectContext, Vec<SessionRef>)> {
+    let inner = &module.inner;
+    let mut matched = None;
+    let mut sessions = Vec::new();
+    for (folder, keys) in folders {
+        if matched.is_some() {
+            sessions.extend(keys);
+            continue;
+        }
+        let read = inner.pack_follow.read();
+        let from = keys.first().expect("a live session");
+        match memory_context::read_project(inner.client.as_ref(), from, &folder).await {
+            ContextAnswer::Answer(reply) if matches!(scope, Scope::Project(project) if reply.project_id.as_ref() == Some(project)) =>
+            {
+                matched = Some((read, reply));
+                sessions.extend(keys);
+            }
+            ContextAnswer::Answer(reply) => {
+                for key in keys {
+                    if matches!(scope, Scope::Project(_)) && !detach(inner, &key, scope, &folder) {
+                        continue;
+                    }
+                    let _ = module.send(
+                        &key,
+                        Job::Workspace {
+                            project: reply.project_id.clone(),
+                            workspace: reply.workspace_id.clone(),
+                        },
+                    );
+                }
+            }
+            _ => sessions.extend(keys),
+        }
+    }
+    matched.map(|(read, reply)| (read, reply, sessions))
+}
+
+fn detach<C>(inner: &Inner<C>, key: &SessionRef, scope: &Scope, path: &str) -> bool {
+    let mut folders = inner.session_folders.lock().expect("session folders");
+    let Some(folder) = folders
+        .get_mut(key)
+        .filter(|folder| folder.scope == *scope && folder.path == path)
+    else {
+        return false;
+    };
+    folder.scope = Scope::Detached;
+    true
 }
 
 impl Seen {
