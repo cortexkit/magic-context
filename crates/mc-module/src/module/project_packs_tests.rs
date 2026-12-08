@@ -45,6 +45,60 @@ fn blocked_record(pack: &crate::memory_profile::fetch::PackRef) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn live_setup_keeps_the_pack_and_row_until_the_new_load_finishes() {
+    for succeeds in [true, false] {
+        let fixture = Fixture::new(Reply::NoPin);
+        let module = fixture.start();
+        let count = writes(&module);
+        fixture.setup(&module).await;
+        let prior = fixture.row();
+        let pack = legal_project(|_| {});
+        fixture.record(record(&pack.pack, true));
+        if succeeds {
+            fixture.serve(pack);
+        }
+        let hold = fixture.hold_catalog();
+        fixture.setup(&module).await;
+        assert_eq!(
+            fixture.row(),
+            prior,
+            "no interim unavailable row on a live Setup"
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert!(
+            fixture.write(&module).await.is_ok(),
+            "the live pack can still save while the load is held"
+        );
+
+        hold.close();
+        for _ in 0..64 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            module
+                .idle_foreground(&fixture.route.session)
+                .await
+                .unwrap();
+            if fixture.row() != prior {
+                break;
+            }
+        }
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            2,
+            "one write for the final outcome only"
+        );
+        let outcome = saved(&module, &fixture.route.session);
+        assert_eq!(
+            outcome.profile.state,
+            if succeeds { "resolved" } else { "unavailable" }
+        );
+        assert!(
+            fixture.write(&module).await.is_err(),
+            "the old category no longer writes after the load finishes"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn probe_tool_first_after_restart_reads_the_record_before_saving() {
     let first = Fixture::new(Reply::NoPin);
     let module = first.start();

@@ -398,6 +398,7 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
         (session.memory_folder(), session.config_project_id())
     };
     let Some(folder) = folder else { return };
+    let keep_live_pack = at_setup && !first && session.config_project_id() == stamped;
     if first_read {
         inner
             .pack_follow
@@ -466,6 +467,12 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
                     }
                     loader.trim();
                 });
+                if keep_live_pack {
+                    // This Setup supersedes older answers, but the live
+                    // chat keeps its authority until this load has an outcome.
+                    session.note_project_read(read);
+                    return;
+                }
             }
         }
     }

@@ -311,7 +311,7 @@ impl Session {
         read: u64,
         context: crate::memory_profile::MemoryContext,
     ) -> bool {
-        self.last_project_read = read;
+        self.note_project_read(read);
         let same_outcome = self
             .memory_context
             .as_ref()
@@ -334,6 +334,10 @@ impl Session {
             self.set_memory_context(context);
         }
         new_view
+    }
+
+    pub(crate) fn note_project_read(&mut self, read: u64) {
+        self.last_project_read = read;
     }
 
     /// The folder read can finish after a later Setup or tool retry. Apply
