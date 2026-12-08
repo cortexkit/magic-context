@@ -3,7 +3,10 @@
 //! pages over `harness_move.list_page` on that chat's own route. The pages
 //! are put back together and checked against the length and SHA-256 the
 //! caller named before anything is parsed. The whole is the same
-//! `MoveRequest` JSON that `ck-mc move-in` reads on standard input.
+//! `MoveRequest` JSON that `ck-mc move-in` reads on standard input for a
+//! harness switch. Imports reuse the page protocol but decode their own lists.
+
+use std::future::Future;
 
 use base64::Engine;
 use cortexkit_role_compaction::read::SessionRef;
@@ -13,7 +16,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::{Chat, ListRef};
-use crate::client::RunnerClient;
+use crate::client::{ClientError, RunnerClient};
 use crate::move_in::MoveRequest;
 
 /// The runner method that serves one page of a sealed move list.
@@ -73,6 +76,22 @@ pub(crate) async fn read<C: RunnerClient>(
     chat: &SessionRef,
     list: &ListRef,
 ) -> Result<Vec<u8>, Refusal> {
+    read_with(chat, list, |request| {
+        client.harness_move_list_page(chat, request)
+    })
+    .await
+}
+
+/// Read and verify pages independently of the route that serves them.
+pub(crate) async fn read_with<F, Fut>(
+    chat: &SessionRef,
+    list: &ListRef,
+    call_page: F,
+) -> Result<Vec<u8>, Refusal>
+where
+    F: FnMut(serde_json::Value) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, ClientError>>,
+{
     if list.bytes > LIST_LIMIT {
         return Err(unreadable(
             format!(
@@ -82,7 +101,7 @@ pub(crate) async fn read<C: RunnerClient>(
             None,
         ));
     }
-    let bytes = tokio::time::timeout(READ_DEADLINE, read_pages(client, chat, list))
+    let bytes = tokio::time::timeout(READ_DEADLINE, read_pages(chat, list, call_page))
         .await
         .map_err(|_| {
             unreadable(
@@ -111,17 +130,20 @@ pub(crate) async fn read<C: RunnerClient>(
     Ok(bytes)
 }
 
-async fn read_pages<C: RunnerClient>(
-    client: &C,
+async fn read_pages<F, Fut>(
     chat: &SessionRef,
     list: &ListRef,
-) -> Result<Vec<u8>, Refusal> {
+    mut call_page: F,
+) -> Result<Vec<u8>, Refusal>
+where
+    F: FnMut(serde_json::Value) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, ClientError>>,
+{
     let mut bytes = Vec::new();
     let mut offset = 0u64;
     for _ in 0..PAGE_CEILING {
         let request = json!({"list_id": list.id, "offset": offset, "limit": PAGE_LIMIT});
-        let reply = client
-            .harness_move_list_page(chat, request)
+        let reply = call_page(request)
             .await
             .map_err(|error| runner_refusal(chat, list, offset, error.code.as_deref()))?;
         let page: Page = serde_json::from_slice(&reply).map_err(|error| {

@@ -360,6 +360,9 @@ fn lifecycle_move_converts_the_plugins_numbers_across_a_compaction() {
         finished_summary,
         added: false,
         pi: None,
+        numbers: Vec::new(),
+        parts: Vec::new(),
+        source_parts: None,
     };
     let messages = vec![
         row("m1", Some(1), false),

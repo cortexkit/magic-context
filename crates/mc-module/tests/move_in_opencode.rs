@@ -39,6 +39,9 @@ impl Fixture {
             finished_summary: false,
             added: false,
             pi: None,
+            numbers: Vec::new(),
+            parts: Vec::new(),
+            source_parts: None,
         };
         let messages = vec![
             row("u1", Some(1)),

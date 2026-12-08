@@ -116,12 +116,105 @@ pub struct HostMessage {
     /// it (see [`Numbering::pi`]); OpenCode rows leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi: Option<PiRow>,
+    /// Numbers the destination assigned, keyed by zero-based position in `parts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub numbers: Vec<PartNumber>,
+    /// All destination parts in order, including parts that take no number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<HostPart>,
+    /// The index in the whole source message for each destination part when
+    /// the converter left parts out.
+    #[serde(
+        default,
+        deserialize_with = "source_parts",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_parts: Option<Vec<usize>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct PartNumber {
+    pub part: usize,
+    pub number: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct HostPart {
+    /// The opaque key used in a view edit, not the numeric position in the row.
+    pub part: String,
+    /// Unknown kinds still occupy a position in the destination parts array.
+    pub kind: String,
+    #[serde(default)]
+    pub empty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub signed: bool,
+}
+
+impl HostMessage {
+    /// Pairs every destination part with its position in the source message.
+    /// An incomplete map cannot fall back to identity: a drop could hit a different part.
+    pub fn parts_with_source_positions(
+        &self,
+    ) -> Option<impl ExactSizeIterator<Item = (usize, &HostPart)>> {
+        let positions = self.source_parts.as_deref();
+        if positions.is_some_and(|indices| indices.len() != self.parts.len()) {
+            return None;
+        }
+        Some(
+            self.parts.iter().enumerate().map(move |(index, part)| {
+                (positions.map_or(index, |indices| indices[index]), part)
+            }),
+        )
+    }
+}
+
+fn source_parts<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<usize>>, D::Error> {
+    <Vec<usize> as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
 fn source_entry<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<u64>>, D::Error> {
     <Option<u64> as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
+// Match the original HostMessage JSON (including field order) for persisted
+// move receipts. Adding import part metadata must not look like a renumber.
+#[derive(serde::Serialize)]
+struct RunnerNumberingRow<'a> {
+    mid: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_mid: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merged_into: Option<u64>,
+    entry: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_entry: Option<Option<u64>>,
+    finished_summary: bool,
+    added: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pi: Option<&'a PiRow>,
+}
+
+struct RunnerNumberingRows<'a>(&'a [HostMessage]);
+
+impl serde::Serialize for RunnerNumberingRows<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|message| RunnerNumberingRow {
+            mid: &message.mid,
+            source_mid: message.source_mid.as_deref(),
+            merged_into: message.merged_into,
+            entry: message.entry,
+            source_entry: message.source_entry,
+            finished_summary: message.finished_summary,
+            added: message.added,
+            pi: message.pi.as_ref(),
+        }))
+    }
 }
 
 /// One message row of an OpenCode 1 session in the standalone plugin's
@@ -197,6 +290,9 @@ pub fn opencode1_to_2(
                     finished_summary: false,
                     added: true,
                     pi: None,
+                    numbers: Vec::new(),
+                    parts: Vec::new(),
+                    source_parts: None,
                 });
             }
         }
@@ -214,6 +310,9 @@ pub fn opencode1_to_2(
                 finished_summary: row.finished_summary,
                 added: false,
                 pi: None,
+                numbers: Vec::new(),
+                parts: Vec::new(),
+                source_parts: None,
             })
             .chain(extra)
         })
@@ -429,7 +528,9 @@ impl Numbering {
     pub(crate) fn runner_checksum(messages: &[HostMessage]) -> String {
         format!(
             "runner:{:x}",
-            Sha256::digest(serde_json::to_vec(messages).expect("message rows serialize"))
+            Sha256::digest(
+                serde_json::to_vec(&RunnerNumberingRows(messages)).expect("message rows serialize")
+            )
         )
     }
 
@@ -2663,3 +2764,37 @@ mod tests;
 
 #[cfg(test)]
 mod runner_tests;
+
+#[cfg(test)]
+mod checksum_tests {
+    use super::*;
+
+    #[test]
+    fn runner_numbering_checksum_keeps_the_recorded_move_valid_after_parts_arrive() {
+        let recorded: crate::move_in::MoveRequest = serde_json::from_slice(include_bytes!(
+            "../testdata/broca-harness-move-onto-1204/sealed-list.json"
+        ))
+        .unwrap();
+        let mut rows = recorded.messages.unwrap();
+        // The checksum of the recorded coordinates using the original row shape.
+        let expected = "runner:39a67e56993904f20d313799627f64776111376249faf9c9d1ed707d7ab7d9e1";
+        assert_eq!(Numbering::runner_checksum(&rows), expected);
+
+        rows[0].numbers.push(PartNumber {
+            part: 0,
+            number: 41,
+        });
+        rows[0].parts.push(HostPart {
+            part: "text-key".into(),
+            kind: "text".into(),
+            empty: false,
+            call_id: None,
+            signed: false,
+        });
+        rows[0].source_parts = Some(vec![1]);
+        assert_eq!(Numbering::runner_checksum(&rows), expected);
+
+        rows[0].entry = Some(2);
+        assert_ne!(Numbering::runner_checksum(&rows), expected);
+    }
+}

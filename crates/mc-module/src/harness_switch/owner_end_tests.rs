@@ -34,6 +34,9 @@ fn request(from: &SessionRef, to: &SessionRef, runner_source: bool) -> Value {
             added: !runner_source && !TEXT_ROWS.contains(&ordinal),
             finished_summary: false,
             pi: None,
+            numbers: Vec::new(),
+            parts: Vec::new(),
+            source_parts: None,
         })
         .collect::<Vec<_>>();
     json!({

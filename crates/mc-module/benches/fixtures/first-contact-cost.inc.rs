@@ -240,6 +240,9 @@ fn contact(size: usize) -> Value {
             finished_summary: false,
             added: false,
             pi: None,
+            numbers: Vec::new(),
+            parts: Vec::new(),
+            source_parts: None,
         },
         HostMessage {
             source_entry: None,
@@ -250,6 +253,9 @@ fn contact(size: usize) -> Value {
             finished_summary: true,
             added: false,
             pi: None,
+            numbers: Vec::new(),
+            parts: Vec::new(),
+            source_parts: None,
         },
     ];
     messages.extend(old.entries().iter().map(|entry| HostMessage {
@@ -261,6 +267,9 @@ fn contact(size: usize) -> Value {
         finished_summary: false,
         added: false,
         pi: None,
+        numbers: Vec::new(),
+        parts: Vec::new(),
+        source_parts: None,
     }));
     db.with_connection(|conn| {
         conn.pragma_update(None, "synchronous", "OFF").unwrap();

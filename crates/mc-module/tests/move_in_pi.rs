@@ -37,6 +37,9 @@ impl Fixture {
                 role: Some(role.into()),
                 has_tool_call_id: role == "toolResult",
             }),
+            numbers: Vec::new(),
+            parts: Vec::new(),
+            source_parts: None,
         };
         // The plugin saw an assistant at #4, between u3 and u5. The branch
         // no longer reaches it. The tool result becomes synth-user-t6 in the

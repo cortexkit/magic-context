@@ -235,6 +235,9 @@ impl SyntheticMove {
                 finished_summary: false,
                 added: false,
                 pi: None,
+                numbers: Vec::new(),
+                parts: Vec::new(),
+                source_parts: None,
             })
             .collect();
         if control == Control::OmittedMessage {

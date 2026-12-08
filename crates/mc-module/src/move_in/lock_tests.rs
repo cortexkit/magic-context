@@ -542,6 +542,9 @@ fn pi_resume_keeps_original_alignment_after_summaries_commit() {
                 role: Some(role.into()),
                 has_tool_call_id: role == "toolResult",
             }),
+            numbers: Vec::new(),
+            parts: Vec::new(),
+            source_parts: None,
         })
         .collect(),
     );

@@ -17,6 +17,9 @@ fn transcript() -> Vec<HostMessage> {
         finished_summary,
         added: false,
         pi: None,
+        numbers: Vec::new(),
+        parts: Vec::new(),
+        source_parts: None,
     };
     vec![
         row("u1", Some(1), false),
@@ -353,6 +356,9 @@ fn a_retried_move_does_not_shift_the_numbers_twice() {
             finished_summary: false,
             added: false,
             pi: None,
+            numbers: Vec::new(),
+            parts: Vec::new(),
+            source_parts: None,
         },
     );
     let refused = run(&store, &Numbering::opencode(&other, &newest()).unwrap()).unwrap_err();
@@ -398,6 +404,9 @@ fn runner_rows(newest: u64) -> Vec<HostMessage> {
             finished_summary: false,
             added: false,
             pi: None,
+            numbers: Vec::new(),
+            parts: Vec::new(),
+            source_parts: None,
         })
         .collect()
 }
@@ -498,6 +507,9 @@ fn dead_boundary_refuses_id_on_an_unnumbered_source_marker() {
             added: false,
             finished_summary: true,
             pi: None,
+            numbers: Vec::new(),
+            parts: Vec::new(),
+            source_parts: None,
         },
     );
     let numbering = Numbering::runner(&rows, &Cursor::new(5, "target-5", "digest")).unwrap();
@@ -569,6 +581,9 @@ fn probe_numbering(ids: impl IntoIterator<Item = u64>) -> Numbering {
             added: false,
             finished_summary: false,
             pi: None,
+            numbers: Vec::new(),
+            parts: Vec::new(),
+            source_parts: None,
         });
     }
     let last = rows.last().unwrap();
@@ -723,6 +738,9 @@ fn rows_the_runner_left_out_after_the_newest_entry_map_to_it() {
             finished_summary: false,
             added: false,
             pi: None,
+            numbers: Vec::new(),
+            parts: Vec::new(),
+            source_parts: None,
         });
     }
     let numbering = Numbering::opencode(&rows, &newest()).unwrap();
@@ -754,6 +772,9 @@ fn a_transcript_without_compactions_changes_no_number() {
             finished_summary: false,
             added: false,
             pi: None,
+            numbers: Vec::new(),
+            parts: Vec::new(),
+            source_parts: None,
         },
         HostMessage {
             mid: "a2".into(),
@@ -764,6 +785,9 @@ fn a_transcript_without_compactions_changes_no_number() {
             finished_summary: false,
             added: false,
             pi: None,
+            numbers: Vec::new(),
+            parts: Vec::new(),
+            source_parts: None,
         },
     ];
     let numbering = Numbering::opencode(&plain, &Cursor::new(2, "a2", "d")).unwrap();
@@ -792,6 +816,9 @@ fn converted() -> Vec<HostMessage> {
         finished_summary,
         added,
         pi: None,
+        numbers: Vec::new(),
+        parts: Vec::new(),
+        source_parts: None,
     };
     vec![
         row("u1", Some(1), false, false),
@@ -854,6 +881,9 @@ fn a_finished_summary_the_runner_kept_as_an_entry_counts_with_the_message_before
         finished_summary,
         added: false,
         pi: None,
+        numbers: Vec::new(),
+        parts: Vec::new(),
+        source_parts: None,
     };
     let rows = vec![
         row("u1", 1, false),
@@ -907,6 +937,9 @@ fn pi_branch() -> Vec<HostMessage> {
                 role: role.map(Into::into),
                 has_tool_call_id: call,
             }),
+            numbers: Vec::new(),
+            parts: Vec::new(),
+            source_parts: None,
         };
     let message =
         |mid: &str, entry: u64, role: &str| row(mid, Some(entry), "message", Some(role), false);
