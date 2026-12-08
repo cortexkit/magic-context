@@ -76,8 +76,8 @@
     },
     "toolDescriptions": {
       "ctx_reduce": {
-        "chars": 1286,
-        "tokens": 309
+        "chars": 1325,
+        "tokens": 322
       },
       "ctx_expand": {
         "chars": 1567,
@@ -119,9 +119,9 @@
       },
       "totalTokens": 867
     },
-    "builtInProviderVisibleTotal": 4097
+    "builtInProviderVisibleTotal": 4110
   },
-  "mutableProseBaseline": 3230,
+  "mutableProseBaseline": 3243,
   "integerLightCeiling": 1917,
   "includedSurfaces": [
     "The primary built-in full guidance section for the exact feature variant above.",
