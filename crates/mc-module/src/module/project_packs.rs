@@ -67,10 +67,7 @@ impl Folder {
 }
 
 fn folder_of(route: &Route) -> Option<&str> {
-    route
-        .workdir
-        .as_deref()
-        .or_else(|| route.project.as_ref().map(|project| project.root.as_str()))
+    crate::route::memory_folder(route.project.as_ref(), route.workdir.as_deref())
 }
 
 pub(super) fn remember_folder<C>(inner: &Inner<C>, route: &Route, setup: bool) {

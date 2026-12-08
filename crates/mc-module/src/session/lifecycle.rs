@@ -229,10 +229,7 @@ impl Session {
     }
 
     pub(crate) fn memory_folder(&self) -> Option<&str> {
-        self.project
-            .as_ref()
-            .map(|project| project.root.as_str())
-            .or(self.workdir.as_deref())
+        crate::route::memory_folder(self.project.as_ref(), self.workdir.as_deref())
     }
 
     /// Whether the session's memory context was resolved from Entorhinal

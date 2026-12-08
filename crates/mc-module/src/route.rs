@@ -34,3 +34,12 @@ pub struct Route {
     /// authority.
     pub agent_id: Option<String>,
 }
+
+/// Memory belongs to the stamped project; the workdir only supplies a
+/// folder when there is no project stamp.
+pub(crate) fn memory_folder<'a>(
+    project: Option<&'a Project>,
+    workdir: Option<&'a str>,
+) -> Option<&'a str> {
+    project.map(|project| project.root.as_str()).or(workdir)
+}

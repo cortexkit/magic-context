@@ -45,6 +45,30 @@ fn blocked_record(pack: &crate::memory_profile::fetch::PackRef) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn setup_and_tool_first_use_the_stamped_root_before_the_workdir() {
+    for setup in [true, false] {
+        let mut fixture = Fixture::new(Reply::NoPin);
+        let alternate = fixture.dir.path().join("workdir").display().to_string();
+        fixture.folder_reply(&alternate, None);
+        fixture.route.workdir = Some(alternate);
+        fixture.record(blocked_record(&compiled(1)));
+        let module = fixture.start();
+        if setup {
+            fixture.setup(&module).await;
+        }
+        assert!(
+            fixture.write(&module).await.is_err(),
+            "blocked record must win at Setup or tool-first entry"
+        );
+        assert_eq!(
+            saved(&module, &fixture.route.session).profile.state,
+            "blocked"
+        );
+        assert_eq!(fixture.reads(), (1, 1));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn live_setup_keeps_the_pack_and_row_until_the_new_load_finishes() {
     for succeeds in [true, false] {
         let fixture = Fixture::new(Reply::NoPin);
@@ -595,6 +619,7 @@ async fn a_hundred_marker_moves_in_one_second_coalesce_into_one_round_per_projec
     let mut other = fixture.route.clone();
     other.session.session = "other-worktree".into();
     other.workdir = Some(fixture.dir.path().join("worktree").display().to_string());
+    other.project.as_mut().unwrap().root = other.workdir.clone().unwrap();
     fixture.setup_route(&module, &other).await;
     module.observe_workspace_reads();
     for _ in 0..100 {
