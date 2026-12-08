@@ -1046,6 +1046,22 @@ fn compress_cues_only_sends_live_memories() {
 }
 
 #[test]
+fn compress_cues_leaves_memories_in_a_former_packs_category_alone() {
+    let store = store(&[row(1), row(2)]);
+    // Keep the written tag the same but give the first row another pack's
+    // category ID. A match on the shared tag would still maintain it.
+    store.execute("UPDATE memories SET category = 'former:project-rules' WHERE id = 1;");
+    assert_eq!(
+        store.batches().iter().flat_map(ids).collect::<Vec<_>>(),
+        [2]
+    );
+    assert!(
+        store.stored(1).0.is_none(),
+        "the former category's memory is untouched"
+    );
+}
+
+#[test]
 fn a_prohibition_cannot_lose_its_polarity_when_the_cue_is_refused() {
     let store = store(&[Row {
         content: "Never publish unfinished reviews.".into(),

@@ -814,8 +814,8 @@ impl Engine {
             .retain(|project, _| settings.runs_for(project));
     }
 
-    /// Learn `project` from the memory context of one of its sessions
-    /// (`None` when it has none stored): with the pack the context chose, or
+    /// Learn `project` from this round's folder context: with the pack the
+    /// record chose, or
     /// the bundled coding pack when it chose none, as its prompts render;
     /// or, when the context's pack choice was refused, as a project that
     /// runs no nightly task ([`Self::see_refused_project`]).
@@ -828,7 +828,7 @@ impl Engine {
         settings: &Settings,
         now: i64,
     ) {
-        if let Some(reason) = context.and_then(crate::memory_categories::refusal) {
+        if let Some(reason) = crate::memory_categories::pack_state(context).reason {
             self.see_refused_project(project, reason);
             return;
         }

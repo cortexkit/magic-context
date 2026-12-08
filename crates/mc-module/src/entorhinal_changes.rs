@@ -4,9 +4,8 @@
 //! project, workspace, root, binding, approval or placement changes.
 //!
 //! [`spawn_marker`] watches that key. Each new value makes ck-mc read again
-//! what it reads from Entorhinal: each live session's `context.project`, for the
-//! workspace its project is in now ([`crate::session::Session::follow_workspace`]),
-//! and a round of the move of 0.49 project rows ([`crate::legacy_projects`]).
+//! workspace membership and the pack of each project with a live chat, and
+//! wakes the migration of project rows left by the old plugin ([`crate::legacy_projects`]).
 //! A watch delivers the key's current value when it starts, so a value that
 //! changed while the watch was down is caught when it comes back.
 //!
@@ -128,7 +127,7 @@ impl WatchState {
         } else {
             match self.effect {
                 None => tracing::info!(
-                    "ck-mc: entorhinal changes: watching the registry marker; workspaces and legacy project rows are read again when it changes"
+                    "ck-mc: entorhinal changes: watching the registry marker; workspaces, project memory packs and legacy project rows are read again when it changes"
                 ),
                 Some(effect) => tracing::info!(%effect, "ck-mc: entorhinal changes: watching a marker"),
             }
@@ -154,7 +153,7 @@ impl WatchState {
                     step,
                     error_kind,
                     error_text = error_text.as_deref(),
-                    "ck-mc: entorhinal changes: no watch on the registry marker; workspaces are read at each Setup and legacy project rounds run hourly, and the watch is tried again"
+                    "ck-mc: entorhinal changes: no watch on the registry marker; workspaces and project memory packs are read at each Setup and legacy project rounds run hourly, and the watch is tried again"
                 ),
                 Some(effect) => tracing::warn!(
                     reason = %why.code,

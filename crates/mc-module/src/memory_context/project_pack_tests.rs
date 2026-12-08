@@ -83,7 +83,7 @@ fn round2_wrong_project_pack_shape_still_does_not_answer() {
 }
 
 #[test]
-fn round2_snapshot_digest_ignores_only_project_pack() {
+fn snapshot_digest_treats_an_unset_project_pack_as_absent_but_mixes_in_a_set_pack() {
     let mut reply = project_pack_reply("unset");
     reply["result"]
         .as_object_mut()
@@ -91,10 +91,12 @@ fn round2_snapshot_digest_ignores_only_project_pack() {
         .remove("project_pack");
     let absent = snapshot_digest(&accepted(&reply));
     // Keep all fields other than `project_pack` fixed across choices.
-    for case in ["unset", "set-certified", "set-third-party"] {
+    reply["result"]["project_pack"] = project_pack_reply("unset")["result"]["project_pack"].clone();
+    assert_eq!(snapshot_digest(&accepted(&reply)), absent);
+    for case in ["set-certified", "set-third-party"] {
         reply["result"]["project_pack"] =
             project_pack_reply(case)["result"]["project_pack"].clone();
-        assert_eq!(snapshot_digest(&accepted(&reply)), absent, "{case}");
+        assert_ne!(snapshot_digest(&accepted(&reply)), absent, "{case}");
     }
 }
 

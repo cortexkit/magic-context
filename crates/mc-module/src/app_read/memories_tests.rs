@@ -56,6 +56,7 @@ async fn memory_sharing_stats_uses_the_same_read_deadline_when_the_hub_is_unreac
         Some(fixture.dir.path().join("context.db")),
         None,
         sharing.clone(),
+        Arc::default(),
     );
     // Both calls use the same in-process projection with no hub or bus client
     // to consult. They must answer within the same read deadline.

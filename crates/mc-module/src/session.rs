@@ -379,6 +379,8 @@ pub struct Session {
     /// The state seen at the last Setup, to avoid repeating its pack log.
     setup_pack_state: Option<&'static str>,
     workspace_write_pending: bool,
+    project_context_write_pending: bool,
+    last_project_read: u64,
     authority: Option<crate::memory_levels::Authority>,
     /// The categories of the memory profile `memory_context` resolves,
     /// built once when the context is set and shared by every render of the
@@ -939,6 +941,18 @@ impl QuietCarry {
         workspace: Option<String>,
     ) -> bool {
         self.0.follow_workspace(project, workspace)
+    }
+
+    pub(crate) fn follow_project_pack(
+        &mut self,
+        read: u64,
+        outcome: &crate::memory_profile::MemoryContext,
+    ) -> bool {
+        self.0.follow_project_pack(read, outcome)
+    }
+
+    pub(crate) fn app_pack_projection(&self) -> Option<&Value> {
+        self.0.app_pack_projection()
     }
 }
 

@@ -127,6 +127,7 @@ struct Capture {
     project: String,
     root: Option<String>,
     config: Arc<crate::config::Config>,
+    packs: Arc<crate::memory_profile::Loader>,
     session: Option<SessionRef>,
     session_inputs: Option<SessionInputs>,
     project_sessions: Option<Arc<HashSet<SessionRef>>>,
@@ -200,6 +201,7 @@ impl Replica {
                 .config
                 .clone(),
             session,
+            packs: self.packs.clone(),
             session_inputs,
             project_sessions,
             budget,
@@ -212,7 +214,7 @@ impl Replica {
 impl Capture {
     fn context(&self, conn: &Connection) -> rusqlite::Result<Option<MemoryContext>> {
         if let Some(session) = &self.session {
-            return Ok(Store::memory_context_in(conn, session));
+            return Ok(self.with_loaded(Store::memory_context_in(conn, session)));
         }
         let Some(members) = self
             .project_sessions
@@ -236,10 +238,17 @@ impl Capture {
             );
             if members.contains(&key) {
                 let text: String = row.get(3)?;
-                return Ok(serde_json::from_str(&text).ok());
+                return Ok(self.with_loaded(serde_json::from_str(&text).ok()));
             }
         }
         Ok(None)
+    }
+
+    fn with_loaded(&self, mut context: Option<MemoryContext>) -> Option<MemoryContext> {
+        if let Some(context) = &mut context {
+            crate::memory_profile::project::attach_loaded(context, &self.packs);
+        }
+        context
     }
 
     fn request(

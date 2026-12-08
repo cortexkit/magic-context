@@ -49,6 +49,16 @@ pub struct MemoryContext {
     /// contexts treat their recorded choice as final unless its state says otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) session_read_incomplete: bool,
+    /// Checked catalog bytes stay with the chat or run that uses them. A
+    /// stored row can name them, but cannot supply them after a restart.
+    #[serde(skip)]
+    pub(crate) loaded: Option<super::project::Loaded>,
+    /// A loading indicator is local to this process. The stored outcome
+    /// remains unavailable until the complete pack is checked.
+    #[serde(skip)]
+    pub(crate) loading: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) ignored_project_pins: Vec<String>,
 }
 
 impl MemoryContext {
@@ -57,7 +67,24 @@ impl MemoryContext {
     }
 
     pub(crate) fn needs_resolve(&self) -> bool {
-        !self.reads_answered() || self.profile.state == "unavailable"
+        self.profile.state != "blocked"
+            && (!self.reads_answered()
+                || self.profile.state == "unavailable"
+                || chosen_pack_missing(self))
+    }
+
+    /// An unrelated registry commit changes the stamp and snapshot digest.
+    /// Neither changes the pack, its write authority, or where the chat files
+    /// memories, so neither should make the stored row more recent.
+    pub(crate) fn same_outcome(&self, other: &Self) -> bool {
+        self.profile == other.profile
+            && self.category_ids == other.category_ids
+            && self.project_id == other.project_id
+            && self.workspace_id == other.workspace_id
+            && self.domain == other.domain
+            && self.agent_gone == other.agent_gone
+            && self.session_read_incomplete == other.session_read_incomplete
+            && self.ignored_project_pins == other.ignored_project_pins
     }
 }
 
@@ -86,6 +113,9 @@ pub(crate) fn resolve(
         catalog_generations: vec![],
         agent_gone: false,
         session_read_incomplete: false,
+        loaded: None,
+        loading: false,
+        ignored_project_pins: Vec::new(),
     };
     let ContextAnswer::Answer(reply) = project else {
         select(
@@ -285,22 +315,21 @@ fn installed_pin<'a>(pin: &Value, installed: &'a [Profile]) -> Option<&'a Profil
 /// The profile a session's prompts render from: the one its memory context
 /// chose, or the bundled coding profile when it chose none (no context yet, or
 /// a pin that is in conflict, blocked, unavailable or unresolved) or chose
-/// a pack that is not bundled and that this computer doesn't have under the
-/// same name, version and digest, or names an installed pack whose role is
-/// `agent` or `base`. A chosen profile is a bundled package or one of the
-/// [`installed`] profiles. The choice never picks an installed
-/// profile under a bundled package's name, so a bundled name is looked up
-/// among the bundled packages only, and by name alone: a context stored
-/// before this build names a bundled pack at the version and digest of its
-/// time, and gets the version this build ships. That is the same pack from
-/// the same publisher, shipped inside the module, not another pack put in
-/// its place.
+/// a pack that is not bundled and for which the checked chain isn't loaded,
+/// or names a pack that can't be used for a project. A checked chain takes
+/// precedence over the compiled pack of the same name. When the exact
+/// chain isn't in memory, a stored bundled name still uses the version this
+/// build ships. This does not admit writes under a fresh refusal.
 ///
 /// [`installed`]: super::installed
 pub(crate) fn prompt_profile(context: Option<&MemoryContext>) -> super::Result<Profile> {
-    let Some(pin) = context.map(|context| &context.profile) else {
+    let Some(context) = context else {
         return bundled::swe();
     };
+    let pin = &context.profile;
+    if let Some(profile) = context.loaded.as_ref().and_then(|loaded| loaded.profile()) {
+        return Ok(profile.clone());
+    }
     if let Some(at) = pin.name.as_deref().and_then(bundled_position) {
         return bundled::kept_chain(&bundled::packages()[..=at]);
     }
@@ -376,7 +405,14 @@ pub(crate) fn chosen_pack_missing(context: &MemoryContext) -> bool {
     if bundled_position(name).is_some() {
         return false;
     }
-    let Some(profile) = installed_pack(pin) else {
+    let profile = context.loaded.as_ref().and_then(|loaded| loaded.profile());
+    let installed;
+    let profile = if let Some(profile) = profile {
+        profile
+    } else if let Some(profile) = installed_pack(pin) {
+        installed = profile;
+        &installed
+    } else {
         return true;
     };
     let Some(ids) = context.category_ids.as_ref() else {
@@ -389,7 +425,7 @@ pub(crate) fn chosen_pack_missing(context: &MemoryContext) -> bool {
     })
 }
 
-fn select(context: &mut MemoryContext, profile: &Profile, source: &str) {
+pub(super) fn select(context: &mut MemoryContext, profile: &Profile, source: &str) {
     context.profile.name = Some(profile.name.clone());
     context.profile.version = Some(profile.version.clone());
     context.profile.digest = Some(profile.digest.clone());

@@ -1,6 +1,6 @@
 use std::sync::atomic::AtomicUsize;
 
-use super::memory_context_recording::{Fixture, Reply, PROJECT};
+use super::memory_context_recording::{Fixture, Reply};
 use super::*;
 
 fn store<C>(module: &Module<C>) -> &Store {
@@ -88,11 +88,11 @@ async fn incomplete_retries_keep_each_provisional_row_and_its_behavior() {
         assert_eq!(context.profile.state, state, "{first:?}");
         assert_eq!(context.session_read_incomplete, marker, "{first:?}");
         assert!(context.needs_resolve(), "{first:?}");
-        for (reads, failed) in [(2, Reply::ProjectMissing), (3, Reply::SessionBusy)] {
-            fixture.reply(failed);
+        for reads in [2, 3] {
+            fixture.reply(Reply::ProjectMissing);
             fixture.setup(&module).await;
-            assert_eq!(fixture.reads(), (reads, reads), "{first:?} then {failed:?}");
-            assert_eq!(fixture.row(), row, "{first:?} then {failed:?}");
+            assert_eq!(fixture.reads(), (reads, reads), "{first:?}");
+            assert_eq!(fixture.row(), row, "{first:?}");
             assert_eq!(statements.load(Ordering::Relaxed), 1);
             assert_eq!(
                 fixture.write(&module).await.is_err(),
@@ -100,8 +100,7 @@ async fn incomplete_retries_keep_each_provisional_row_and_its_behavior() {
             );
         }
 
-        // A successful no-pin answer is complete; its default will not be
-        // displaced by a different answer on later calls.
+        // A successful folder read without a record restores the default.
         fixture.reply(Reply::NoPin);
         fixture.setup(&module).await;
         assert_eq!(fixture.reads(), (4, 4));
@@ -114,16 +113,15 @@ async fn incomplete_retries_keep_each_provisional_row_and_its_behavior() {
             .needs_resolve());
         fixture.reply(Reply::Unavailable);
         fixture.setup(&module).await;
-        tokio::time::advance(Duration::from_secs(60)).await;
-        assert!(fixture.write(&module).await.is_ok());
-        assert_eq!(fixture.reads().1, 4, "{first:?}");
-        assert_eq!(fixture.row(), final_row);
-        assert_eq!(statements.load(Ordering::Relaxed), 2);
+        assert!(fixture.write(&module).await.is_err());
+        assert_eq!(fixture.reads(), (5, 5), "{first:?}");
+        assert_ne!(fixture.row(), final_row);
+        assert_eq!(statements.load(Ordering::Relaxed), 3);
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stored_unavailable_row_is_retried_after_restart_but_a_final_row_is_not() {
+async fn both_unavailable_and_resolved_rows_read_the_project_after_restart() {
     let fixture = Fixture::new(Reply::Unavailable);
     let module = fixture.start();
     fixture.setup(&module).await;
@@ -149,22 +147,25 @@ async fn a_stored_unavailable_row_is_retried_after_restart_but_a_final_row_is_no
     let statements = meter(&module);
     fixture.setup(&module).await;
     fixture.setup(&module).await;
-    assert!(fixture.write(&module).await.is_ok());
-    assert_eq!(fixture.reads().1, 3);
-    assert_eq!(fixture.row(), final_row);
-    assert_eq!(statements.load(Ordering::Relaxed), 0);
+    assert!(fixture.write(&module).await.is_err());
+    assert_eq!(fixture.reads(), (5, 5));
+    assert_ne!(fixture.row(), final_row);
+    assert_eq!(statements.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test(start_paused = true)]
 async fn no_project_no_agent_and_the_gone_refusal_are_complete_answers() {
     for (reply, no_agent, expected) in [
-        (Reply::NoProject, false, 1),
-        (Reply::Gone, false, 1),
+        (Reply::NoProject, false, 2),
+        (Reply::Gone, false, 2),
         (Reply::SessionBusy, true, 0),
     ] {
         let mut fixture = Fixture::new(reply);
         if no_agent {
             fixture.route.agent_id = None;
+        }
+        if matches!(reply, Reply::NoProject) {
+            fixture.route.project = None;
         }
         let module = fixture.start();
         fixture.setup(&module).await;
@@ -179,7 +180,7 @@ async fn no_project_no_agent_and_the_gone_refusal_are_complete_answers() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_successful_no_pin_answer_does_not_read_the_session_again() {
+async fn a_successful_no_record_answer_does_not_read_again_at_a_tool_call() {
     let fixture = Fixture::new(Reply::NoPin);
     let module = fixture.start();
     fixture.setup(&module).await;
@@ -187,7 +188,7 @@ async fn a_successful_no_pin_answer_does_not_read_the_session_again() {
     fixture.setup(&module).await;
     tokio::time::advance(Duration::from_secs(60)).await;
     assert!(fixture.write(&module).await.is_ok());
-    assert_eq!(fixture.reads().1, 1);
+    assert_eq!(fixture.reads(), (2, 2));
 }
 
 #[tokio::test(start_paused = true)]
@@ -216,50 +217,18 @@ async fn an_answered_unavailable_pin_replaces_an_incomplete_fallback_after_resta
 }
 
 #[tokio::test(start_paused = true)]
-async fn replacing_a_provisional_context_makes_it_newest_and_nightly_work_resumes() {
+async fn replacing_a_provisional_context_makes_it_newest_for_project_app_reads() {
     let fixture = Fixture::new(Reply::Unavailable);
     let module = fixture.start();
     fixture.setup(&module).await;
     let store = store(&module);
-    let db = module.context_store().unwrap();
     let key = &fixture.route.session;
     let context = store.memory_context(key).unwrap();
     let other = SessionRef::new("runner", "mock", "newer-at-first");
     store.keep_memory_context(&other, context);
-    module
-        .inner
-        .session_projects
-        .lock()
-        .unwrap()
-        .insert(other.clone(), fixture.route.project.clone().unwrap());
-
-    let engine = crate::dreamer::engine::Engine::new("this", crate::dreamer::tasks());
-    let settings = crate::dreamer::engine::Settings::default();
-    let see_project = |expected: &SessionRef| {
-        let projects = module.projects_with_a_session();
-        let [(project, root, session)] = projects.as_slice() else {
-            panic!("{projects:?}")
-        };
-        assert_eq!(session, expected);
-        engine.see_project_context(
-            db,
-            project,
-            root,
-            store.memory_context(session).as_ref(),
-            &settings,
-            now_ms(),
-        );
-        db.with_connection(|conn| {
-            conn.query_row(
-                "SELECT count(*) FROM dream_schedules WHERE level = 'project' AND owner_id = ?1",
-                [PROJECT],
-                |row| row.get::<_, i64>(0),
-            )
-        })
-        .unwrap()
-    };
-    assert_eq!(see_project(&other), 0);
+    let keys = [key.clone(), other.clone()];
+    assert_eq!(store.latest_memory_context(&keys).as_ref(), Some(&other));
     fixture.reply(Reply::Compiled);
     fixture.setup(&module).await;
-    assert!(see_project(key) > 0);
+    assert_eq!(store.latest_memory_context(&keys).as_ref(), Some(key));
 }

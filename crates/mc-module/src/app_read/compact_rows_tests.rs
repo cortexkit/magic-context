@@ -117,7 +117,7 @@ fn version_seven_store(path: &std::path::Path) -> Vec<Saved> {
 /// saved as, and the session whose row is not JSON still fails to load.
 fn assert_rows_read_the_same(conn: &Connection, saved: &[Saved]) {
     for session in saved {
-        let loaded = load_session(conn, &session.key);
+        let loaded = load_session(conn, &session.key, None);
         if session.key.session == "broken" {
             assert!(loaded.is_err(), "a row that is not JSON loads");
             continue;

@@ -144,6 +144,8 @@ impl Session {
             app_memory_packs: None,
             setup_pack_state: None,
             workspace_write_pending: false,
+            project_context_write_pending: false,
+            last_project_read: 0,
             authority: None,
             memory_categories: None,
             head_classes: None,
@@ -205,12 +207,6 @@ impl Session {
             .is_none_or(crate::memory_profile::MemoryContext::needs_resolve)
     }
 
-    pub(crate) fn memory_context_needs_agent_read(&self) -> bool {
-        self.memory_context
-            .as_ref()
-            .is_some_and(|context| context.profile.pin.is_some() || context.session_read_incomplete)
-    }
-
     pub(crate) fn begin_memory_context_read(&mut self, at_setup: bool) -> bool {
         let now = tokio::time::Instant::now();
         if !at_setup
@@ -224,10 +220,19 @@ impl Session {
         true
     }
 
-    pub(crate) fn memory_pack_is_unavailable(&self) -> bool {
-        self.memory_context
+    pub(crate) fn current_memory_context(&self) -> Option<&crate::memory_profile::MemoryContext> {
+        self.memory_context.as_ref()
+    }
+
+    pub(crate) fn app_pack_projection(&self) -> Option<&Value> {
+        self.app_memory_packs.as_ref()
+    }
+
+    pub(crate) fn memory_folder(&self) -> Option<&str> {
+        self.project
             .as_ref()
-            .is_some_and(|context| context.profile.state == "unavailable")
+            .map(|project| project.root.as_str())
+            .or(self.workdir.as_deref())
     }
 
     /// Whether the session's memory context was resolved from Entorhinal
@@ -286,22 +291,73 @@ impl Session {
         changed
     }
 
-    /// Take the session's first or newly resolved memory context. Once a
-    /// choice is final, only its workspace can change ([`Self::follow_workspace`]).
+    /// Restore the stored outcome, without writing it again.
     pub fn set_memory_context(&mut self, context: crate::memory_profile::MemoryContext) {
-        if self.memory_context_needs_resolve() {
-            self.authority = crate::memory_levels::Authority::from_context(&context);
-            // The authority's categories when there is one, so the view is
-            // built once for the context either way.
-            self.memory_categories = Some(match &self.authority {
-                Some(authority) => authority.categories.clone(),
-                None => crate::memory_categories::Categories::of_context(&context),
+        self.authority = crate::memory_levels::Authority::from_context(&context);
+        self.memory_categories = Some(match &self.authority {
+            Some(authority) => authority.categories.clone(),
+            None => crate::memory_categories::Categories::of_context(&context),
+        });
+        self.app_memory_packs = Some(crate::app_read::memory_packs(Some(&context)));
+        self.memory_context = Some(context);
+        self.head_classes = None;
+    }
+
+    /// Change the data the next tool call or summary run sees. The head's
+    /// categories change too, but the runner keeps its current request edits
+    /// until a normal rebuild is due.
+    pub(crate) fn apply_project_context(
+        &mut self,
+        read: u64,
+        context: crate::memory_profile::MemoryContext,
+    ) -> bool {
+        self.last_project_read = read;
+        let same_outcome = self
+            .memory_context
+            .as_ref()
+            .is_some_and(|old| old.same_outcome(&context));
+        let new_view = !same_outcome
+            || self
+                .memory_context
+                .as_ref()
+                .is_some_and(|old| old.loading != context.loading || old.loaded != context.loaded);
+        if !same_outcome || self.project_context_write_pending {
+            self.project_context_write_pending = self.store.as_ref().is_some_and(|store| {
+                self.live_move_gate
+                    .as_ref()
+                    .is_some_and(|gate| !gate.save_allowed(&self.key))
+                    || !store.write_project_context(&self.key, &context)
             });
-            self.app_memory_packs = Some(crate::app_read::memory_packs(Some(&context)));
-            self.memory_context = Some(context);
-            self.head_classes = None;
             self.workspace_write_pending = false;
         }
+        if new_view {
+            self.set_memory_context(context);
+        }
+        new_view
+    }
+
+    /// The folder read can finish after a later Setup or tool retry. Apply
+    /// only an answer still meant for this session and its stamped project.
+    pub(crate) fn follow_project_pack(
+        &mut self,
+        read: u64,
+        outcome: &crate::memory_profile::MemoryContext,
+    ) -> bool {
+        if read < self.last_project_read
+            || self.config_project_id().is_none()
+            || self.config_project_id() != outcome.project_id.as_deref()
+        {
+            return false;
+        }
+        let Some(old) = &self.memory_context else {
+            return false;
+        };
+        let mut next = outcome.clone();
+        next.agent_gone = old.agent_gone;
+        next.session_read_incomplete = old.session_read_incomplete;
+        next.catalog_generations = old.catalog_generations.clone();
+        next.ignored_project_pins = old.ignored_project_pins.clone();
+        self.apply_project_context(read, next)
     }
 
     /// Whether the summarizer may read and admit memories: configured, and

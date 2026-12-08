@@ -81,12 +81,13 @@ impl Replica {
                     started.send(()).unwrap();
                     resume.recv().unwrap();
                 }
-                let snapshot = persistence::load_session(conn, key).map_err(|_| {
-                    error(
-                        "store_unavailable",
-                        "The session read projection is not ready.",
-                    )
-                })?;
+                let snapshot =
+                    persistence::load_session(conn, key, Some(&self.packs)).map_err(|_| {
+                        error(
+                            "store_unavailable",
+                            "The session read projection is not ready.",
+                        )
+                    })?;
                 #[cfg(test)]
                 {
                     self.cache.loads += 1;

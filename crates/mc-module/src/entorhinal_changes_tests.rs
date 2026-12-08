@@ -125,7 +125,7 @@ fn marker(generation: u64) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn a_registry_change_reads_each_folder_again_and_wakes_a_legacy_round() {
+async fn a_registry_change_reads_each_project_again_and_wakes_a_legacy_round() {
     let client = Client::default();
     let module = Module::new(client.clone(), Settings::default(), None, None);
     setup(&module, "s1", "pj-a", "/work/a");
@@ -152,7 +152,7 @@ async fn a_registry_change_reads_each_folder_again_and_wakes_a_legacy_round() {
     let _watch = module.spawn_entorhinal_follow(test_bus.bus());
     let processed =
         || tokio::time::timeout(Duration::from_secs(10), module.registry_marker_processed());
-    // One read per folder, not per session, and one legacy round.
+    // One read per project, not per session, and one legacy round.
     processed().await.unwrap();
     assert!(
         module.legacy_wake().woken(Duration::from_secs(1)).await,
@@ -173,6 +173,20 @@ async fn a_registry_change_reads_each_folder_again_and_wakes_a_legacy_round() {
     test_bus.kv.put(KEY, marker(8)).await.unwrap();
     processed().await.unwrap();
     assert_eq!(client.asked("context.project"), before + 4);
+    test_bus
+        .kv
+        .put(
+            KEY,
+            serde_json::to_vec(&serde_json::json!({"generation":1,"incarnation":"inc-2"})).unwrap(),
+        )
+        .await
+        .unwrap();
+    processed().await.unwrap();
+    assert_eq!(
+        client.asked("context.project"),
+        before + 6,
+        "a new incarnation can have a lower generation"
+    );
 }
 
 /// Count the changes the marker watch reports, with the watch's state.
