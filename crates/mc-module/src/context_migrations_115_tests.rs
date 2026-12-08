@@ -126,3 +126,39 @@ fn import_keys_are_unique_and_the_replica_does_not_capture_import_rows() {
         .unwrap();
     assert_eq!(queued, 0);
 }
+
+#[test]
+fn import_completion_time_is_set_with_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = tests_114::store_at_114(&dir.path().join("mc.db"));
+    upgrade(&mut conn, 114).unwrap();
+    let insert = "INSERT INTO mc_import_records (source_harness, source_session,
+        destination_harness, destination_session, state, completed_at_ms)
+        VALUES ('pi', 'old', 'pi', 'new', ?1, ?2)";
+    for (state, at) in [
+        ("done", None),
+        ("in_progress", Some(10)),
+        ("finishing", Some(10)),
+    ] {
+        let error = conn.execute(insert, params![state, at]).unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+    }
+    conn.execute(insert, params!["in_progress", Option::<i64>::None])
+        .unwrap();
+    conn.execute_batch(
+        "UPDATE mc_import_records SET state = 'finishing';
+         UPDATE mc_import_records SET state = 'done', completed_at_ms = 10;
+         UPDATE mc_import_records SET state = 'retired';",
+    )
+    .unwrap();
+    assert_eq!(
+        conn.query_row("SELECT completed_at_ms FROM mc_import_records", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        10
+    );
+}

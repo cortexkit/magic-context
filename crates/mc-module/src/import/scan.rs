@@ -1,0 +1,566 @@
+//! Fresh listings and local history facts for `import.scan`.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use cortexkit_role_compaction::wire::Refusal;
+use rusqlite::{Connection, ErrorCode, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use super::harness_map::stored_harnesses;
+use super::old_store::{self, OldStoreRead};
+use super::wire::{
+    History, Imported, ListingPosition, ListingStatus, Listings, ScanChat, ScanCursor, ScanParams,
+    ScanReason, ScanReply, StoreState, Subagent,
+};
+use crate::context_db::ContextDb;
+
+/// A feed on one of the two management surfaces. Thalamus lists OpenCode 2
+/// and Pi separately; those feeds succeed or fail together in the scan reply.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Feed {
+    Opencode2,
+    Pi,
+    OhMyPi,
+}
+
+impl Feed {
+    pub fn request_harness(self) -> &'static str {
+        match self {
+            Self::Opencode2 => "opencode2",
+            Self::Pi => "pi",
+            Self::OhMyPi => "omp",
+        }
+    }
+
+    fn scan_harness(self) -> &'static str {
+        match self {
+            Self::OhMyPi => "oh-my-pi",
+            other => other.request_harness(),
+        }
+    }
+}
+
+/// Fetch an `import.list_sources` page on the feed's management route.
+/// Implementations supply the bare reply result and bound the RPC wait.
+#[async_trait::async_trait]
+pub trait ListingPages: Sync {
+    async fn page(&self, feed: Feed, after: Option<&str>, limit: u16) -> Result<Value, Refusal>;
+}
+
+#[derive(Deserialize)]
+struct ThalamusPage {
+    source: ThalamusSource,
+    sessions: Vec<ListedChat>,
+    next: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ThalamusSource {
+    state: ThalamusState,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ThalamusState {
+    Ok,
+    None,
+    Unreadable,
+}
+
+#[derive(Deserialize)]
+struct ModelRunnerPage {
+    chats: Vec<ListedChat>,
+    next_after: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ListedChat {
+    // The pinned providers imply the harness by the requested feed. Keep an
+    // explicit harness if supplied so an unmapped one can be shown as such.
+    harness: Option<String>,
+    session: String,
+    title: Option<String>,
+    folder: String,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    message_count: u64,
+    subagent: ListedSubagent,
+    supported: bool,
+    unsupported: Option<Unsupported>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ListedSubagent {
+    No,
+    Maybe,
+    Yes,
+}
+
+#[derive(Deserialize)]
+struct Unsupported {
+    code: String,
+}
+
+struct Listed {
+    harness: String,
+    chat: ListedChat,
+}
+
+impl Listed {
+    fn key(&self) -> (Reverse<i64>, &str, &str) {
+        (
+            Reverse(self.chat.updated_at_ms),
+            &self.harness,
+            &self.chat.session,
+        )
+    }
+
+    fn identity(&self) -> (String, String) {
+        (self.harness.clone(), self.chat.session.clone())
+    }
+}
+
+async fn fetch(pages: &dyn ListingPages, feed: Feed) -> Option<Vec<Listed>> {
+    let mut result = Vec::new();
+    let mut continuations = HashSet::new();
+    let mut after = None;
+    loop {
+        let body = pages.page(feed, after.as_deref(), 500).await.ok()?;
+        let (chats, next) = if feed == Feed::OhMyPi {
+            let page: ModelRunnerPage = serde_json::from_value(body).ok()?;
+            (page.chats, page.next_after)
+        } else {
+            let page: ThalamusPage = serde_json::from_value(body).ok()?;
+            if matches!(page.source.state, ThalamusState::Unreadable) {
+                return None;
+            }
+            (page.sessions, page.next)
+        };
+        for mut chat in chats {
+            if !chat.supported && chat.unsupported.is_none() {
+                return None;
+            }
+            let harness = chat
+                .harness
+                .take()
+                .unwrap_or_else(|| feed.scan_harness().into());
+            result.push(Listed { harness, chat });
+        }
+        let Some(next) = next else {
+            return Some(result);
+        };
+        if next.is_empty() || !continuations.insert(next.clone()) {
+            return None;
+        }
+        after = Some(next);
+    }
+}
+
+// Model Runner pages in file-path order, not activity order. Fetch all pages
+// afresh, then continue in scan order rather than relaying a provider token.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Keyset {
+    last: (Reverse<i64>, String, String),
+    // A chat already returned can be edited so its new key is after `last`.
+    // Remember its identity as well so it cannot be returned again.
+    seen: BTreeSet<(String, String)>,
+}
+
+enum Position {
+    Start,
+    After(Keyset),
+    Exhausted,
+}
+
+impl Position {
+    fn decode(position: Option<ListingPosition>) -> Result<Self, Refusal> {
+        match position {
+            None | Some(ListingPosition::Start {}) => Ok(Self::Start),
+            Some(ListingPosition::Exhausted {}) => Ok(Self::Exhausted),
+            Some(ListingPosition::After { cursor }) => serde_json::from_str::<Keyset>(&cursor)
+                .ok()
+                .filter(|keyset| {
+                    keyset
+                        .seen
+                        .contains(&(keyset.last.1.clone(), keyset.last.2.clone()))
+                })
+                .map(Self::After)
+                .ok_or_else(|| Refusal::invalid_params("cursor", "malformed import scan position")),
+        }
+    }
+
+    fn encode(self) -> ListingPosition {
+        match self {
+            Self::Start => ListingPosition::Start {},
+            Self::Exhausted => ListingPosition::Exhausted {},
+            Self::After(keyset) => ListingPosition::After {
+                cursor: serde_json::to_string(&keyset).expect("scan position serializes"),
+            },
+        }
+    }
+
+    fn includes(&self, listed: &Listed) -> bool {
+        match self {
+            Self::Start => true,
+            Self::Exhausted => false,
+            Self::After(Keyset { last, seen }) => {
+                listed.key() > (last.0, &last.1, &last.2) && !seen.contains(&listed.identity())
+            }
+        }
+    }
+
+    fn advance(&mut self, listed: &Listed) {
+        let (harness, session) = listed.identity();
+        let last = (Reverse(listed.chat.updated_at_ms), harness, session);
+        match self {
+            Self::After(keyset) => {
+                keyset.last = last;
+                keyset.seen.insert(listed.identity());
+            }
+            _ => {
+                *self = Self::After(Keyset {
+                    last,
+                    seen: BTreeSet::from([listed.identity()]),
+                });
+            }
+        }
+    }
+}
+
+type Providers = [Option<Vec<Listed>>; 2];
+
+/// Merge freshly fetched listings with the two stores. A continuation is
+/// not a snapshot: an unreturned chat whose timestamp moves to the newer
+/// side of its provider's key can be missed until the next scan from Start.
+pub async fn scan(
+    params: ScanParams,
+    pages: &dyn ListingPages,
+    old_store_path: &Path,
+    module: Arc<ContextDb>,
+) -> Result<ScanReply, Refusal> {
+    let limit = usize::from(params.effective_limit());
+    let (thalamus, runner) = params.cursor.map_or((None, None), |cursor| {
+        (Some(cursor.thalamus), Some(cursor.model_runner))
+    });
+    let positions = [Position::decode(thalamus)?, Position::decode(runner)?];
+    let (oc, pi, runner) = tokio::join!(
+        fetch(pages, Feed::Opencode2),
+        fetch(pages, Feed::Pi),
+        fetch(pages, Feed::OhMyPi),
+    );
+    let thalamus = oc.zip(pi).map(|(mut oc, pi)| {
+        oc.extend(pi);
+        oc
+    });
+    let old_store_path = old_store_path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        merge(
+            [thalamus, runner],
+            positions,
+            limit,
+            &old_store_path,
+            &module,
+        )
+    })
+    .await
+    .map_err(internal)?
+}
+
+fn merge(
+    providers: Providers,
+    mut positions: [Position; 2],
+    limit: usize,
+    old_store_path: &Path,
+    module: &ContextDb,
+) -> Result<ScanReply, Refusal> {
+    let old = old_store::read(old_store_path, module, |conn| {
+        let subagents = proven_subagents(conn)?;
+        let page = select(&providers, &positions, limit, &subagents);
+        let history = page
+            .rows
+            .iter()
+            .map(|(_, row)| read_history(conn, row))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((page, history, opencode1_count(conn, &providers)?))
+    })
+    .map_err(|old_store::Busy| busy())?;
+    let mut store = old.status();
+    let (page, history, opencode1_chats) = match old {
+        OldStoreRead::Plugin {
+            value: Ok(result), ..
+        } => result,
+        OldStoreRead::Plugin {
+            value: Err(error), ..
+        } if is_busy(&error) => return Err(busy()),
+        other => {
+            if let OldStoreRead::Plugin {
+                value: Err(error), ..
+            } = other
+            {
+                tracing::warn!(%error, "could not read import history");
+                store.state = StoreState::Unreadable;
+            }
+            let page = select(&providers, &positions, limit, &HashSet::new());
+            let history = vec![None; page.rows.len()];
+            (page, history, 0)
+        }
+    };
+
+    let chats = module
+        .with_connection(|conn| {
+            let tx = conn.transaction()?;
+            let closed = crate::retire::rows::closed_sql("destination_session");
+            let mut records = tx.prepare(&format!(
+                "SELECT state, agent_id, session_ref, completed_at_ms, {closed}
+             FROM mc_import_records
+             WHERE source_harness = ?1 AND source_session = ?2"
+            ))?;
+            page.rows
+                .iter()
+                .zip(history)
+                .map(|((_, row), facts)| scan_chat(&mut records, row, facts))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| {
+            if is_busy(&error) {
+                busy()
+            } else {
+                internal(error)
+            }
+        })?;
+
+    for (provider, row) in page.rows {
+        positions[provider].advance(row);
+    }
+    for (position, remaining) in positions.iter_mut().zip(page.remaining) {
+        if remaining == Some(0) {
+            *position = Position::Exhausted;
+        }
+    }
+    let [thalamus, model_runner] = providers.each_ref().map(|rows| match rows {
+        Some(_) => ListingStatus::Ok,
+        None => ListingStatus::Unavailable,
+    });
+    let [thalamus_position, runner_position] = positions;
+    let next = (!page.remaining.iter().all(|count| *count == Some(0))).then(|| ScanCursor {
+        thalamus: thalamus_position.encode(),
+        model_runner: runner_position.encode(),
+    });
+    Ok(ScanReply {
+        store,
+        listings: Listings {
+            thalamus,
+            model_runner,
+        },
+        opencode1_chats,
+        chats,
+        next,
+    })
+}
+
+struct Page<'a> {
+    rows: Vec<(usize, &'a Listed)>,
+    // None means the provider didn't answer, not that it has no more chats.
+    remaining: [Option<usize>; 2],
+}
+
+fn select<'a>(
+    providers: &'a Providers,
+    positions: &[Position; 2],
+    limit: usize,
+    subagents: &HashSet<String>,
+) -> Page<'a> {
+    let mut rows = Vec::new();
+    for (provider, listing) in providers.iter().enumerate() {
+        for row in listing.iter().flatten() {
+            if row.chat.subagent != ListedSubagent::Yes
+                && !subagents.contains(&row.chat.session)
+                && positions[provider].includes(row)
+            {
+                rows.push((provider, row));
+            }
+        }
+    }
+    rows.sort_unstable_by(|(_, a), (_, b)| a.key().cmp(&b.key()));
+    let mut identities = HashSet::new();
+    rows.retain(|(_, row)| identities.insert((&row.harness, &row.chat.session)));
+    let mut remaining = providers
+        .each_ref()
+        .map(|listing| listing.as_ref().map(|_| 0));
+    for (provider, _) in rows.drain(limit.min(rows.len())..) {
+        *remaining[provider]
+            .as_mut()
+            .expect("listed provider is available") += 1;
+    }
+    Page { rows, remaining }
+}
+
+fn proven_subagents(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
+    let mut statement =
+        conn.prepare("SELECT session_id FROM session_meta WHERE is_subagent != 0")?;
+    let rows = statement.query_map([], |row| row.get(0))?;
+    rows.collect()
+}
+
+fn read_history(conn: &Connection, listed: &Listed) -> rusqlite::Result<Option<History>> {
+    let Some(mapped) = stored_harnesses(&listed.harness) else {
+        return Ok(None);
+    };
+    let session = &listed.chat.session;
+    let mut summaries = 0;
+    let mut compartments = conn.prepare_cached(
+        "SELECT harness, count(*) FROM compartments WHERE session_id = ?1 GROUP BY harness",
+    )?;
+    let mut rows = compartments.query([session])?;
+    while let Some(row) = rows.next()? {
+        if mapped.contains(&row.get::<_, String>(0)?.as_str()) {
+            summaries += row.get::<_, i64>(1)? as u64;
+        }
+    }
+    let mut mapped_tags = false;
+    let mut highest_tag = 0;
+    let mut tags = conn.prepare_cached(
+        "SELECT harness, coalesce(max(tag_number), 0) FROM tags WHERE session_id = ?1 GROUP BY harness"
+    )?;
+    let mut rows = tags.query([session])?;
+    while let Some(row) = rows.next()? {
+        mapped_tags |= mapped.contains(&row.get::<_, String>(0)?.as_str());
+        highest_tag = highest_tag.max(row.get::<_, i64>(1)?);
+    }
+    Ok((summaries != 0 || mapped_tags).then_some(History {
+        summaries,
+        highest_tag: highest_tag as u64,
+    }))
+}
+
+// Only session-owned rows with a harness can establish which host held the
+// chat. Use columns present in schema 95 so the oldest store needs no upgrade.
+fn opencode1_count(conn: &Connection, providers: &Providers) -> rusqlite::Result<u64> {
+    let named: HashSet<&str> = providers
+        .iter()
+        .flatten()
+        .flatten()
+        .map(|row| row.chat.session.as_str())
+        .collect();
+    let mut statement = conn.prepare(
+        "SELECT session_id FROM (
+            SELECT session_id, harness FROM pending_ops
+            UNION SELECT session_id, harness FROM source_contents
+            UNION SELECT session_id, harness FROM tags
+            UNION SELECT session_id, harness FROM session_meta
+            UNION SELECT session_id, harness FROM session_projects
+            UNION SELECT session_id, harness FROM compartment_chunk_embeddings
+            UNION SELECT session_id, harness FROM compartments
+            UNION SELECT session_id, harness FROM compression_depth
+            UNION SELECT session_id, harness FROM session_facts
+            UNION SELECT session_id, harness FROM notes WHERE type = 'session'
+            UNION SELECT session_id, harness FROM recomp_compartments
+            UNION SELECT session_id, harness FROM recomp_facts
+            UNION SELECT session_id, harness FROM primer_candidates
+            UNION SELECT session_id, harness FROM compartment_events
+            UNION SELECT session_id, harness FROM subagent_invocations
+            UNION SELECT session_id, harness FROM historian_runs
+            UNION SELECT session_id, harness FROM transform_decisions
+            UNION SELECT session_id, harness FROM pending_session_cleanup
+            UNION SELECT session_id, harness FROM message_history_source
+            UNION SELECT session_id, harness FROM message_history_index
+        ) WHERE session_id IS NOT NULL GROUP BY session_id
+          HAVING count(*) = 1 AND min(harness) = 'opencode'",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        let session: String = row.get(0)?;
+        count += u64::from(!named.contains(session.as_str()));
+    }
+    Ok(count)
+}
+
+fn scan_chat(
+    records: &mut rusqlite::Statement<'_>,
+    listed: &Listed,
+    history: Option<History>,
+) -> rusqlite::Result<ScanChat> {
+    let chat = &listed.chat;
+    let mut reason = None;
+    let mut code = None;
+    let mut imported = None;
+    if stored_harnesses(&listed.harness).is_none() {
+        reason = Some(ScanReason::Unsupported);
+        code = Some("harness_unknown".into());
+    } else {
+        let record = records
+            .query_row([&listed.harness, &chat.session], |row| {
+                let state: String = row.get(0)?;
+                if state == "retired" || row.get::<_, bool>(4)? {
+                    Ok((Some(ScanReason::Retired), None))
+                } else if state == "done" {
+                    Ok((
+                        Some(ScanReason::Imported),
+                        Some(Imported {
+                            agent_id: row.get(1)?,
+                            session_ref: row.get(2)?,
+                            at_ms: row.get(3)?,
+                        }),
+                    ))
+                } else {
+                    Ok((None, None))
+                }
+            })
+            .optional()?;
+        if let Some(record) = record {
+            (reason, imported) = record;
+        }
+        if reason.is_none() && !chat.supported {
+            reason = Some(ScanReason::Unsupported);
+            code = chat
+                .unsupported
+                .as_ref()
+                .map(|unsupported| unsupported.code.clone());
+        }
+    }
+    Ok(ScanChat {
+        harness: listed.harness.clone(),
+        session: chat.session.clone(),
+        title: chat.title.clone().unwrap_or_default(),
+        folder: chat.folder.clone(),
+        created_ms: chat.created_at_ms,
+        updated_ms: chat.updated_at_ms,
+        messages: chat.message_count,
+        subagent: if chat.subagent == ListedSubagent::Maybe {
+            Subagent::Maybe
+        } else {
+            Subagent::No
+        },
+        history,
+        importable: reason.is_none(),
+        reason,
+        code,
+        imported,
+    })
+}
+
+fn busy() -> Refusal {
+    Refusal::new(
+        "busy",
+        "The import store is busy.",
+        Some(json!({
+            "retry_after_ms": super::service::RETRY_AFTER_MS
+        })),
+    )
+}
+
+fn is_busy(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+}
+
+fn internal(error: impl std::fmt::Display) -> Refusal {
+    tracing::error!(%error, "could not read import status");
+    Refusal::new("internal", "Could not read import status.", None)
+}

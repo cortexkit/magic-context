@@ -1,0 +1,535 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use cortexkit_role_compaction::wire::Refusal;
+use mc_module::context_db::ContextDb;
+use mc_module::import::scan::{scan, Feed, ListingPages};
+use mc_module::import::wire::{
+    ListingPosition, ListingStatus, Request, ScanChat, ScanCursor, ScanParams, ScanReason,
+    ScanReply, StoreState, Subagent,
+};
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+const OC_PAGE: &str = r#"{
+  "source": {"state":"ok","location":"/listing/opencode.db","skipped":0},
+  "sessions": [
+    {"session":"oc-early","title":"Old writer","folder":"/work","created_at_ms":1,
+     "updated_at_ms":20,"message_count":3,"subagent":"no","writer_version":"2.3.8",
+     "supported":false,"unsupported":{"code":"unproven_version","entry":null},"installed":null},
+    {"session":"mixed","title":"Mixed history","folder":"/work","created_at_ms":2,
+     "updated_at_ms":80,"message_count":9,"subagent":"no","writer_version":"2.4.5",
+     "supported":true,"unsupported":null,"installed":null}
+  ], "next":"oc-tail"
+}"#;
+
+const OC_TAIL: &str = r#"{
+  "source": {"state":"ok","location":"/listing/opencode.db","skipped":0},
+  "sessions": [
+    {"session":"oc-new","title":"New writer","folder":"/work","created_at_ms":3,
+     "updated_at_ms":95,"message_count":12,"subagent":"no","writer_version":"2.4.5",
+     "supported":true,"unsupported":null,"installed":null}
+  ], "next":null
+}"#;
+
+const PI_PAGE: &str = r#"{
+  "source": {"state":"ok","location":"/listing/pi/sessions","skipped":1},
+  "sessions": [
+    {"session":"pi-z","title":"Pi with a parent","folder":"/pi","created_at_ms":7,
+     "updated_at_ms":80,"message_count":4,"subagent":"maybe","writer_version":null,
+     "supported":true,"unsupported":null,"installed":null},
+    {"session":"pi-a","title":"Pi with a tag","folder":"/pi","created_at_ms":8,
+     "updated_at_ms":80,"message_count":6,"subagent":"no","writer_version":null,
+     "supported":true,"unsupported":null,"installed":null},
+    {"session":"pi-child","title":"Pi child","folder":"/pi","created_at_ms":9,
+     "updated_at_ms":120,"message_count":1,"subagent":"maybe","writer_version":null,
+     "supported":true,"unsupported":null,"installed":null}
+  ], "next":null
+}"#;
+
+const OMP_PAGE: &str = r#"{
+  "chats": [
+    {"session":"omp-chat","path":"/listing/omp/a.jsonl","sha256":"f9","bytes":480,
+     "folder":"/omp","created_at_ms":3,"updated_at_ms":80,"message_count":8,
+     "subagent":"no","supported":true},
+    {"session":"omp-child","path":"/listing/omp/b.jsonl","sha256":"a2","bytes":409,
+     "folder":"/omp","created_at_ms":4,"updated_at_ms":101,"message_count":9,
+     "subagent":"yes","supported":true}
+  ], "next_after":"/listing/omp/b.jsonl"
+}"#;
+
+const OMP_TAIL: &str = r#"{
+  "chats": [
+    {"session":"omp-bad","path":"/listing/omp/c.jsonl","sha256":"a4","bytes":123,
+     "folder":"/omp","created_at_ms":5,"updated_at_ms":70,"message_count":3,
+     "subagent":"no","supported":false,"unsupported":{"code":"blob_missing","entry":"m1"}}
+  ]
+}"#;
+
+type RecordedPages = HashMap<(Feed, Option<String>), Value>;
+
+#[derive(Default)]
+struct Recorded {
+    pages: Mutex<RecordedPages>,
+}
+
+impl Recorded {
+    fn listings() -> Self {
+        let out = Self::default();
+        for (feed, after, page) in [
+            (Feed::Opencode2, None, OC_PAGE),
+            (Feed::Opencode2, Some("oc-tail"), OC_TAIL),
+            (Feed::Pi, None, PI_PAGE),
+            (Feed::OhMyPi, None, OMP_PAGE),
+            (Feed::OhMyPi, Some("/listing/omp/b.jsonl"), OMP_TAIL),
+        ] {
+            out.set(feed, after, serde_json::from_str(page).unwrap());
+        }
+        out
+    }
+
+    fn set(&self, feed: Feed, after: Option<&str>, body: Value) {
+        self.pages
+            .lock()
+            .unwrap()
+            .insert((feed, after.map(str::to_owned)), body);
+    }
+
+    fn remove(&self, feed: Feed, after: Option<&str>) -> Value {
+        self.pages
+            .lock()
+            .unwrap()
+            .remove(&(feed, after.map(str::to_owned)))
+            .unwrap()
+    }
+}
+
+#[async_trait::async_trait]
+impl ListingPages for Recorded {
+    async fn page(&self, feed: Feed, after: Option<&str>, limit: u16) -> Result<Value, Refusal> {
+        assert_eq!(limit, 500);
+        self.pages
+            .lock()
+            .unwrap()
+            .get(&(feed, after.map(str::to_owned)))
+            .cloned()
+            .ok_or_else(|| Refusal::new("unavailable", "Listing unavailable.", None))
+    }
+}
+
+struct Stores {
+    _root: tempfile::TempDir,
+    old: PathBuf,
+    module: Arc<ContextDb>,
+}
+
+impl Stores {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let module = ContextDb::create_for_tests(&root.path().join("mc.db")).unwrap();
+        Self {
+            old: root.path().join("context.db"),
+            _root: root,
+            module: Arc::new(module),
+        }
+    }
+
+    fn legacy(&self, schema: u32) -> Connection {
+        let conn = Connection::open(&self.old).unwrap();
+        let fixture = match schema {
+            95 => include_str!("../testdata/context-schema-95.sql"),
+            105 => include_str!("../testdata/context-schema.sql"),
+            _ => panic!("unsupported fixture"),
+        };
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+        conn.execute_batch(&fixture.replace(":applied_at", "0"))
+            .unwrap();
+        conn
+    }
+
+    async fn page(
+        &self,
+        listing: &Recorded,
+        cursor: Option<ScanCursor>,
+        limit: Option<u16>,
+    ) -> ScanReply {
+        // Exercise the real wire decoder between pages, not an in-memory cursor.
+        let req = serde_json::to_vec(&Request::Scan(ScanParams { cursor, limit })).unwrap();
+        let Request::Scan(params) = Request::decode(&req).unwrap() else {
+            unreachable!()
+        };
+        scan(params, listing, &self.old, self.module.clone())
+            .await
+            .unwrap()
+    }
+}
+
+fn sessions(reply: &ScanReply) -> Vec<&str> {
+    reply
+        .chats
+        .iter()
+        .map(|chat| chat.session.as_str())
+        .collect()
+}
+
+fn chat<'a>(reply: &'a ScanReply, session: &str) -> &'a ScanChat {
+    reply
+        .chats
+        .iter()
+        .find(|row| row.session == session)
+        .unwrap_or_else(|| panic!("missing {session}"))
+}
+
+fn populate_legacy(conn: &Connection) {
+    conn.execute_batch(
+        "INSERT INTO compartments (session_id, harness, sequence, start_message, end_message, title, content, created_at)
+             VALUES ('mixed', 'opencode', 1, 1, 3, 'one', 'one', 5),
+                    ('mixed', 'opencode2', 2, 4, 6, 'two', 'two', 5),
+                    ('omp-chat', 'omp', 1, 1, 3, 'omp', 'omp', 5);
+         INSERT INTO tags (session_id, harness, tag_number) VALUES
+            ('mixed', 'opencode', 11), ('mixed', 'opencode2', 32), ('mixed', 'pi', 50),
+            ('pi-a', 'pi', 10), ('pi-z', 'omp', 90), ('oc-early', 'opencode', 41),
+            ('legacy-tags', 'opencode', 1), ('mixed-not-listed', 'opencode', 2);
+         INSERT INTO session_projects (session_id, harness, project_path, updated_at) VALUES
+            ('legacy-project-only', 'opencode', 'dir:a', 3), ('mixed-not-listed', 'pi', 'dir:a', 3);
+         INSERT INTO session_meta (session_id, harness, is_subagent) VALUES ('pi-child', 'pi', 1);",
+    ).unwrap();
+}
+
+fn old_bytes(stores: &Stores) -> [Vec<u8>; 2] {
+    [&stores.old, &stores.old.with_file_name("context.db-wal")]
+        .map(|path| Sha256::digest(std::fs::read(path).unwrap()).to_vec())
+}
+
+#[tokio::test]
+async fn recorded_pages_merge_history_at_both_schemas_without_writes() {
+    for schema in [95, 105] {
+        let stores = Stores::new();
+        let conn = stores.legacy(schema);
+        populate_legacy(&conn);
+        conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO tags (session_id, harness, tag_number) VALUES ('mixed', 'opencode', 999);").unwrap();
+        let before = old_bytes(&stores);
+        let listing = Recorded::listings();
+        let first = stores.page(&listing, None, Some(2)).await;
+        assert_eq!(first.store.state, StoreState::Plugin);
+        assert_eq!(first.store.schema, Some(i64::from(schema)));
+        assert_eq!(first.listings.thalamus, ListingStatus::Ok);
+        assert_eq!(first.listings.model_runner, ListingStatus::Ok);
+        assert_eq!(first.opencode1_chats, 2);
+        assert_eq!(sessions(&first), ["oc-new", "omp-chat"]);
+        assert!(chat(&first, "oc-new").history.is_none());
+        let omp = chat(&first, "omp-chat");
+        assert_eq!(omp.harness, "oh-my-pi");
+        assert_eq!(
+            (
+                omp.folder.as_str(),
+                omp.created_ms,
+                omp.updated_ms,
+                omp.messages
+            ),
+            ("/omp", 3, 80, 8)
+        );
+        let history = omp.history.as_ref().unwrap();
+        assert_eq!((history.summaries, history.highest_tag), (1, 0));
+
+        let second = stores.page(&listing, first.next, Some(2)).await;
+        assert_eq!(sessions(&second), ["mixed", "pi-a"]);
+        let mixed = chat(&second, "mixed");
+        assert!(mixed.importable);
+        let history = mixed.history.as_ref().unwrap();
+        assert_eq!((history.summaries, history.highest_tag), (2, 50));
+        let history = chat(&second, "pi-a").history.as_ref().unwrap();
+        assert_eq!((history.summaries, history.highest_tag), (0, 10));
+
+        let last = stores.page(&listing, second.next, None).await;
+        assert_eq!(sessions(&last), ["pi-z", "omp-bad", "oc-early"]);
+        assert_eq!(last.opencode1_chats, 2);
+        assert!(last.next.is_none());
+        assert_eq!(chat(&last, "pi-z").subagent, Subagent::Maybe);
+        assert!(chat(&last, "pi-z").history.is_none());
+        for (session, refusal) in [
+            ("omp-bad", "blob_missing"),
+            ("oc-early", "unproven_version"),
+        ] {
+            let row = chat(&last, session);
+            assert!(!row.importable);
+            assert_eq!(row.reason, Some(ScanReason::Unsupported));
+            assert_eq!(row.code.as_deref(), Some(refusal));
+        }
+        assert_eq!(before, old_bytes(&stores));
+    }
+}
+
+#[tokio::test]
+async fn unavailable_listing_keeps_its_position_even_on_an_empty_page() {
+    let stores = Stores::new();
+    let conn = stores.legacy(95);
+    populate_legacy(&conn);
+    let listing = Recorded::listings();
+    let first = stores.page(&listing, None, Some(3)).await;
+    assert_eq!(sessions(&first), ["oc-new", "omp-chat", "mixed"]);
+    let first_cursor = first.next.unwrap();
+    assert!(matches!(
+        first_cursor.model_runner,
+        ListingPosition::After { .. }
+    ));
+
+    let omitted = listing.remove(Feed::OhMyPi, Some("/listing/omp/b.jsonl"));
+    let second = stores
+        .page(&listing, Some(first_cursor.clone()), None)
+        .await;
+    assert_eq!(second.listings.model_runner, ListingStatus::Unavailable);
+    assert_eq!(sessions(&second), ["pi-a", "pi-z", "oc-early"]);
+    let second_cursor = second.next.unwrap();
+    assert_eq!(first_cursor.model_runner, second_cursor.model_runner);
+    assert_eq!(second_cursor.thalamus, ListingPosition::Exhausted {});
+
+    let third = stores
+        .page(&listing, Some(second_cursor.clone()), None)
+        .await;
+    assert!(third.chats.is_empty());
+    assert_eq!(third.next.as_ref(), Some(&second_cursor));
+    listing.set(Feed::OhMyPi, Some("/listing/omp/b.jsonl"), omitted);
+
+    let last = stores.page(&listing, third.next, None).await;
+    assert_eq!(last.listings.model_runner, ListingStatus::Ok);
+    assert_eq!(sessions(&last), ["omp-bad"]);
+    assert!(last.next.is_none());
+}
+
+#[tokio::test]
+async fn unreadable_old_store_keeps_rows_and_unknown_harness_is_unsupported() {
+    let stores = Stores::new();
+    std::fs::write(&stores.old, b"not SQLite").unwrap();
+    let listing = Recorded::listings();
+    let mut pi: Value = serde_json::from_str(PI_PAGE).unwrap();
+    pi["sessions"].as_array_mut().unwrap().pop();
+    listing.set(Feed::Pi, None, pi);
+    let mut runner: Value = serde_json::from_str(OMP_TAIL).unwrap();
+    runner["chats"][0]["harness"] = json!("future-harness");
+    listing.set(Feed::OhMyPi, Some("/listing/omp/b.jsonl"), runner);
+
+    let reply = stores.page(&listing, None, None).await;
+    assert_eq!(reply.store.state, StoreState::Unreadable);
+    assert_eq!(reply.store.schema, None);
+    assert_eq!(reply.opencode1_chats, 0);
+    assert!(reply.chats.iter().all(|chat| chat.history.is_none()));
+    assert_eq!(
+        sessions(&reply),
+        ["oc-new", "omp-chat", "mixed", "pi-a", "pi-z", "omp-bad", "oc-early"]
+    );
+    let unknown = chat(&reply, "omp-bad");
+    assert!(!unknown.importable);
+    assert_eq!(unknown.reason, Some(ScanReason::Unsupported));
+    assert_eq!(unknown.code.as_deref(), Some("harness_unknown"));
+}
+
+#[tokio::test]
+async fn identical_requests_see_new_chats_and_finished_imports() {
+    let stores = Stores::new();
+    let listing = Recorded::listings();
+    let first = stores.page(&listing, None, None).await;
+    assert_eq!(first.store.state, StoreState::None);
+    assert!(chat(&first, "mixed").importable);
+
+    let mut new_page: Value = serde_json::from_str(OC_TAIL).unwrap();
+    let mut new_chat = new_page["sessions"][0].clone();
+    new_chat["session"] = json!("just-started");
+    new_chat["updated_at_ms"] = json!(124);
+    new_page["sessions"].as_array_mut().unwrap().push(new_chat);
+    listing.set(Feed::Opencode2, Some("oc-tail"), new_page);
+    let second = stores.page(&listing, None, None).await;
+    assert_eq!(sessions(&second)[0], "just-started");
+    assert_eq!(second.chats.len(), first.chats.len() + 1);
+
+    stores.module.with_connection(|conn| conn.execute_batch(
+        "INSERT INTO mc_import_records (source_harness, source_session, destination_harness,
+             destination_session, state, agent_id, session_ref) VALUES
+          ('opencode2', 'mixed', 'opencode2', 'target-session', 'in_progress', 'agent:1', 'opaque /#ref'),
+          ('pi', 'pi-z', 'pi', 'staged-pi', 'finishing', 'agent:2', 'unpublished');",
+    ).unwrap());
+    let in_flight = stores.page(&listing, None, None).await;
+    assert!(chat(&in_flight, "mixed").importable);
+    assert!(chat(&in_flight, "pi-z").importable);
+
+    stores.module.with_connection(|conn| conn.execute(
+        "UPDATE mc_import_records SET state = 'done', completed_at_ms = 166 WHERE source_session = 'mixed'", [],
+    ).unwrap());
+    let done = stores.page(&listing, None, None).await;
+    let row = chat(&done, "mixed");
+    assert!(!row.importable);
+    assert_eq!(row.reason, Some(ScanReason::Imported));
+    let receipt = row.imported.as_ref().unwrap();
+    assert_eq!(
+        (
+            receipt.agent_id.as_str(),
+            receipt.session_ref.as_str(),
+            receipt.at_ms
+        ),
+        ("agent:1", "opaque /#ref", 166)
+    );
+
+    for state in ["deleting", "deleted", "parked"] {
+        stores.module.with_connection(|conn| conn.execute(
+            "INSERT INTO retire_chats (session, agent_id, state, state_at) VALUES ('target-session', 'agent:1', ?1, 200)
+             ON CONFLICT(session) DO UPDATE SET state = excluded.state", [state],
+        ).unwrap());
+        let closed = stores.page(&listing, None, None).await;
+        let row = chat(&closed, "mixed");
+        assert!(!row.importable);
+        assert_eq!(row.reason, Some(ScanReason::Retired), "{state}");
+        assert!(row.imported.is_none());
+    }
+    stores.module.with_connection(|conn| {
+        conn.execute_batch(
+            "DELETE FROM retire_chats;
+         UPDATE mc_import_records SET state = 'retired', agent_id = NULL, session_ref = NULL
+             WHERE source_session = 'mixed';",
+        )
+        .unwrap()
+    });
+    let tombstoned = stores.page(&listing, None, None).await;
+    let row = chat(&tombstoned, "mixed");
+    assert!(!row.importable);
+    assert_eq!(row.reason, Some(ScanReason::Retired));
+    assert!(row.imported.is_none());
+    stores.module.with_connection(|conn| {
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM mc_import_replies", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    });
+}
+
+#[tokio::test]
+async fn active_chat_can_cross_a_page_boundary_but_already_seen_chat_never_repeats() {
+    let stores = Stores::new();
+    let listing = Recorded::listings();
+    listing.set(
+        Feed::Pi,
+        None,
+        json!({"source":{"state":"none"},"sessions":[],"next":null}),
+    );
+    listing.set(Feed::OhMyPi, None, json!({"chats":[]}));
+    let first = stores.page(&listing, None, Some(1)).await;
+    assert_eq!(sessions(&first), ["oc-new"]);
+
+    let mut oc: Value = serde_json::from_str(OC_PAGE).unwrap();
+    oc["sessions"][1]["updated_at_ms"] = json!(100);
+    listing.set(Feed::Opencode2, None, oc);
+    let mut oc_tail: Value = serde_json::from_str(OC_TAIL).unwrap();
+    oc_tail["sessions"][0]["updated_at_ms"] = json!(10);
+    listing.set(Feed::Opencode2, Some("oc-tail"), oc_tail);
+
+    let continued = stores.page(&listing, first.next, None).await;
+    assert_eq!(sessions(&continued), ["oc-early"]);
+    assert!(continued.next.is_none());
+    let fresh = stores.page(&listing, None, None).await;
+    assert_eq!(sessions(&fresh), ["mixed", "oc-early", "oc-new"]);
+}
+
+#[tokio::test]
+async fn unreadable_thalamus_feed_makes_the_provider_unavailable() {
+    let stores = Stores::new();
+    let listing = Recorded::listings();
+    listing.set(
+        Feed::Pi,
+        None,
+        json!({"source":{"state":"unreadable"},"sessions":[],"next":null}),
+    );
+    let outage = stores.page(&listing, None, None).await;
+    assert_eq!(outage.listings.thalamus, ListingStatus::Unavailable);
+    assert_eq!(sessions(&outage), ["omp-chat", "omp-bad"]);
+    assert_eq!(outage.next.unwrap().thalamus, ListingPosition::Start {});
+}
+
+#[tokio::test]
+async fn malformed_keyset_is_refused_before_any_listing_call() {
+    struct Uncalled;
+    #[async_trait::async_trait]
+    impl ListingPages for Uncalled {
+        async fn page(&self, _: Feed, _: Option<&str>, _: u16) -> Result<Value, Refusal> {
+            panic!("a malformed cursor must not call a listing");
+        }
+    }
+    let stores = Stores::new();
+    let cursor = ScanCursor {
+        thalamus: ListingPosition::After {
+            cursor: r#"{"last":[1,"pi","session"],"seen":[]}"#.into(),
+        },
+        model_runner: ListingPosition::Start {},
+    };
+    let refusal = scan(
+        ScanParams {
+            cursor: Some(cursor),
+            limit: None,
+        },
+        &Uncalled,
+        &stores.old,
+        stores.module.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal.code, "invalid_params");
+}
+
+#[tokio::test]
+async fn default_page_on_five_thousand_chats_per_provider() {
+    let stores = Stores::new();
+    let mut conn = stores.legacy(105);
+    let listing = Recorded::default();
+    let tx = conn.transaction().unwrap();
+    let mut insert = tx
+        .prepare("INSERT INTO tags (session_id, harness, tag_number) VALUES (?1, ?2, 1)")
+        .unwrap();
+    for (feed, harness, total) in [
+        (Feed::Opencode2, "opencode", 2_500),
+        (Feed::Pi, "pi", 2_500),
+        (Feed::OhMyPi, "omp", 5_000),
+    ] {
+        for offset in (0..total).step_by(500) {
+            let rows: Vec<_> = (offset..offset + 500).map(|id| {
+                let session = format!("{harness}-{id:05}");
+                insert.execute(params![session, harness]).unwrap();
+                json!({"session": session, "folder": "/projects/example", "title": "Recorded chat",
+                    "created_at_ms": 1, "updated_at_ms": id, "message_count": 30,
+                    "subagent": "no", "supported": true})
+            }).collect();
+            let next = (offset + 500 < total).then(|| (offset + 500).to_string());
+            let after = (offset != 0).then(|| offset.to_string());
+            let page = if feed == Feed::OhMyPi {
+                json!({"chats": rows, "next_after": next})
+            } else {
+                json!({"source":{"state":"ok"}, "sessions": rows, "next": next})
+            };
+            listing.set(feed, after.as_deref(), page);
+        }
+    }
+    drop(insert);
+    tx.commit().unwrap();
+
+    let started = Instant::now();
+    let page = stores.page(&listing, None, None).await;
+    eprintln!(
+        "10,000 listing rows, 10,000 legacy tags, default page: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(page.store.state, StoreState::Plugin);
+    assert_eq!(page.opencode1_chats, 0);
+    assert_eq!(page.chats.len(), 200);
+    assert_eq!(
+        (page.chats[0].updated_ms, page.chats[199].updated_ms),
+        (4_999, 4_800)
+    );
+    assert!(page
+        .chats
+        .iter()
+        .all(|chat| chat.history.as_ref().is_some_and(|h| h.highest_tag == 1)));
+    assert!(page.next.is_some());
+}

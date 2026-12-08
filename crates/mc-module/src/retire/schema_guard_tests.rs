@@ -229,16 +229,41 @@ fn unwired_import_tables_must_not_gain_writers_while_retained() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     crate::embedded_text_tests::rust_sources(&root, &mut files);
+    let write_verb = regex::Regex::new(r"(?i)\b(insert|update|delete|replace)\b").unwrap();
     for file in files {
         let name = crate::embedded_text_tests::relative_name(&root, &file);
         let text = crate::embedded_text_tests::source_text(&file);
         for &table in &retained {
-            // Only the schema declaration may name these tables until they
-            // have retirement rules. This also catches query-builder names.
+            // Until the tables have retirement rules, only their declarations
+            // and scan's record lookup may name them.
+            let allowed = match (name.as_str(), table) {
+                ("import/tables.rs", _) => 2,
+                ("import/scan.rs", "mc_import_records") => {
+                    assert!(text.contains(concat!(
+                        "\"SELECT state, agent_id, session_ref, completed_at_ms, {closed}\n",
+                        "             FROM mc_import_records\n",
+                        "             WHERE source_harness = ?1 AND source_session = ?2\"",
+                    )));
+                    assert!(text.contains(
+                        "let closed = crate::retire::rows::closed_sql(\"destination_session\");"
+                    ));
+                    for verb in write_verb.find_iter(&text) {
+                        // A Rust collection method, such as `.insert(...)`,
+                        // is not a SQL write verb.
+                        assert!(
+                            text[..verb.start()].ends_with('.')
+                                && text[verb.end()..].starts_with('('),
+                            "scan must not write import records: {}",
+                            verb.as_str()
+                        );
+                    }
+                    1
+                }
+                _ => 0,
+            };
             let count = text.matches(table).count();
             assert_eq!(
-                count,
-                if name == "import/tables.rs" { 2 } else { 0 },
+                count, allowed,
                 "classify {table} for retirement before using it in {name}"
             );
         }

@@ -11,8 +11,9 @@
 //!   `session_ref`, and `list_checksum`, but no request digest. `finishing`
 //!   adds the `request_digest`, serialized `durable` session state and exact
 //!   `reply` bytes needed to complete the import after a restart. `done`
-//!   no longer needs those three fields. `retired` keeps only the source and
-//!   destination identity and the state, so retirement leaves no payload.
+//!   no longer needs those three fields and sets `completed_at_ms` as part of
+//!   the same write. `retired` keeps the source and destination identity and
+//!   the state, and may keep the timestamp, but no payload.
 //! - `mc_import_replies`: a finished reply, with the `request_digest` and exact
 //!   `reply` bytes, per (`op`, `import_id`, `key_scope`, `key_session`). Project
 //!   uses (project id, empty string) as the last two components and leaves
@@ -22,6 +23,8 @@
 use rusqlite::Transaction;
 
 pub(crate) fn create(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    // The writer sets completed_at_ms in the same statement that marks a
+    // record done, so scan never has to guess when the import finished.
     tx.execute_batch(
         "CREATE TABLE mc_import_origins (
             namespace TEXT NOT NULL,
@@ -44,7 +47,9 @@ pub(crate) fn create(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             request_digest TEXT,
             durable BLOB,
             reply BLOB,
-            PRIMARY KEY (source_harness, source_session)
+            completed_at_ms INTEGER,
+            PRIMARY KEY (source_harness, source_session),
+            CHECK (state = 'retired' OR (state = 'done') = (completed_at_ms IS NOT NULL))
         );
         CREATE TABLE mc_import_replies (
             op TEXT NOT NULL CHECK (op IN ('import.project', 'import.run')),
