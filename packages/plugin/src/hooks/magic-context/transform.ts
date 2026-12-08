@@ -1011,7 +1011,11 @@ export function createTransform(deps: TransformDeps) {
 
     const transform = async (
         _input: Record<string, never>,
-        output: { messages: unknown[] },
+        output: {
+            messages: unknown[];
+            /** A host may provide a sizing-only view of its post-hook request for admission. */
+            messagesForFinalFit?: () => readonly MessageLike[] | undefined;
+        },
         warmFitRetry?: { tokens: number; limit: number },
     ): Promise<void> => {
         const startTime = performance.now();
@@ -4550,7 +4554,7 @@ export function createTransform(deps: TransformDeps) {
             // out: the wrapper replays the last good request or refuses.
             if (unmanagedOverWindowPass) {
                 const served = estimateFinalWireInputTokens({
-                    messages,
+                    messages: output.messagesForFinalFit?.() ?? messages,
                     systemPromptTokens: sessionMeta.systemPromptTokens,
                     providerID: modelForBudget?.providerID,
                     modelID: modelForBudget?.modelID,

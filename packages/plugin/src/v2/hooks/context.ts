@@ -296,6 +296,7 @@ import { generateReplayAnchor, V2GenerateReplay } from "./generate";
 import { HiddenChildHook, hiddenToolCallRefusal, registerHiddenChildAgents } from "./hidden-child";
 import { hiddenTerminalError } from "./hidden-terminal-error";
 import { readOpenCode2RefusalMessage, V2HttpRefusalCounts } from "./http-refusal-count";
+import { budgetImageSizingMessages, hasPostHookImageBudget } from "./image-budget";
 import { type V2LkgCheckpointHead, type V2LkgHostInput, V2LkgSystemReplay } from "./lkg-system";
 import {
     catalogProvidersPayload,
@@ -563,7 +564,18 @@ function latestDraftAssistantID(messages: readonly V2Message[]): string | undefi
     }
 }
 
-function checkpointRequestSizingInput(draft: SessionContext) {
+function adaptSizingMessages(draft: SessionContext, messages = draft.messages) {
+    return adaptPayload({
+        ...draft,
+        // The adapter excludes the synthetic heads by ID. Count them in the
+        // sizing copy, since OpenCode still sends their content.
+        messages: messages.map((message) =>
+            HEAD_IDS.some((id) => message.id === id) ? { ...message, id: undefined } : message,
+        ),
+    }).messages;
+}
+
+function checkpointRequestSizingInput(draft: SessionContext, applyImageBudget = false) {
     let toolDefinitionTokens = 0;
     for (const tool of Object.values(draft.tools)) {
         const schema = JSON.stringify(tool.input);
@@ -571,17 +583,11 @@ function checkpointRequestSizingInput(draft: SessionContext) {
             throw new Error("Checkpoint request has an unserializable tool schema");
         toolDefinitionTokens += estimateTokens(tool.description) + estimateTokens(schema);
     }
-    const estimateDraft = {
-        ...draft,
-        // HEAD_IDS identify the two synthetic context messages. adaptPayload
-        // excludes messages with those IDs, so clear them only in this estimation
-        // copy to count the synthetic content already in the request.
-        messages: draft.messages.map((message) =>
-            HEAD_IDS.some((id) => message.id === id) ? { ...message, id: undefined } : message,
-        ),
-    };
     return {
-        messages: adaptPayload(estimateDraft).messages,
+        messages: adaptSizingMessages(
+            draft,
+            applyImageBudget ? budgetImageSizingMessages(draft.messages) : draft.messages,
+        ),
         toolDefinitionTokens,
         systemPromptTokens: estimateTokens(JSON.stringify(draft.system)),
         providerID: draft.model.providerID,
@@ -591,8 +597,8 @@ function checkpointRequestSizingInput(draft: SessionContext) {
     };
 }
 
-function estimateCheckpointRequest(draft: SessionContext) {
-    return estimateFinalWireInputTokens(checkpointRequestSizingInput(draft));
+function estimateCheckpointRequest(draft: SessionContext, applyImageBudget = false) {
+    return estimateFinalWireInputTokens(checkpointRequestSizingInput(draft, applyImageBudget));
 }
 
 /**
@@ -1391,6 +1397,7 @@ async function setupContext(
     giveUpSignal: AbortSignal,
 ) {
     const directory = context.location.directory;
+    const applyImageBudget = hasPostHookImageBudget(context.app?.version);
     const liveConfigReader = pluginConfigReader(directory, config);
     const embeddings = createV2EmbeddingScope(
         resolveProjectIdentityForSession(directory, config.allow_home_project),
@@ -4291,7 +4298,19 @@ async function setupContext(
                 anchorTimesOnly,
                 instructionRows,
             );
-            bindSystemDateRequestIdentity(mapped, draft);
+            const transformInput = applyImageBudget
+                ? {
+                      ...mapped,
+                      messagesForFinalFit: () => {
+                          const rendered = mapped.render(false);
+                          const budgeted = budgetImageSizingMessages(rendered);
+                          return budgeted === rendered
+                              ? undefined
+                              : adaptSizingMessages(draft, budgeted);
+                      },
+                  }
+                : mapped;
+            bindSystemDateRequestIdentity(transformInput, draft);
             checkpointPassPermissions.delete(draft.sessionID);
             checkpointInputEstimates.delete(draft.sessionID);
             if (checkpoint && submitted !== undefined) {
@@ -4328,7 +4347,7 @@ async function setupContext(
                 rustReplayParticipant: () => transform?.getRustReplayParticipant() ?? null,
             })(
                 {},
-                mapped as unknown as Parameters<
+                transformInput as unknown as Parameters<
                     ReturnType<typeof createMessagesTransformHandler>
                 >[1],
             );
@@ -4681,7 +4700,7 @@ async function setupContext(
         if (!hasCheckpoint || !limit) return;
         let estimate: ReturnType<typeof estimateCheckpointRequest>;
         try {
-            estimate = estimateCheckpointRequest(draft);
+            estimate = estimateCheckpointRequest(draft, applyImageBudget);
         } catch (cause) {
             await refuseBeforeProvider(
                 context.session,

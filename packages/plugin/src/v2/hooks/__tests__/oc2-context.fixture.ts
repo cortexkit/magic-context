@@ -207,6 +207,7 @@ async function createOc2ContextFixture(
         instructions = true,
         temporal = true,
         host = "2.0.22" as HostVersion,
+        appVersion = undefined as string | undefined,
         protectedTokens = 4000,
         /** The model's limits as the host reports them (`limit.input` caps the prompt). */
         limit = { context: 1000000 } as { context: number; input?: number; output?: number },
@@ -283,6 +284,7 @@ async function createOc2ContextFixture(
     let hooks = new Map<string, (draft: SessionContext) => Promise<void>>();
     let duties: Awaited<ReturnType<typeof registerContext>> | undefined;
     const hostContext = {
+        app: { version: appVersion },
         location: { directory: root },
         agent: { transform: async () => {}, reload: async () => {} },
         model: {

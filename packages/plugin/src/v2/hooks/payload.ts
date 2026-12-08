@@ -59,7 +59,12 @@ export function unpassableAttachmentNote(name: string | undefined, mediaType: st
  * the host's codec, or the flat `{ mediaType, data }` shape an older build's restore
  * produced. Only when no asset can be built does it become a note. Logged once per part.
  */
-function repairMediaPart(message: MessageLike, partIndex: number, part: Part): Part {
+function repairMediaPart(
+    message: MessageLike,
+    partIndex: number,
+    part: Part,
+    logRepair: boolean,
+): Part {
     const media = isRecord(part.media) ? part.media : undefined;
     const source = isRecord(media?.source) ? media.source : undefined;
     const mediaType = [part.mediaType, media?.mediaType, source?.mediaType].find(
@@ -71,7 +76,7 @@ function repairMediaPart(message: MessageLike, partIndex: number, part: Part): P
         asset = hostMediaAsset(part.data, mediaType);
     const sessionID = typeof message.info.sessionID === "string" ? message.info.sessionID : "";
     const key = JSON.stringify([sessionID, message.info.id ?? null, partIndex]);
-    if (!mediaRepairLogged.has(key)) {
+    if (logRepair && !mediaRepairLogged.has(key)) {
         mediaRepairLogged.add(key);
         const where = `message=${String(message.info.id ?? "<head>")} part=${partIndex} mediaType=${mediaType ?? "unknown"} fields=${Object.keys(part).join(",")}`;
         const text =
@@ -533,9 +538,12 @@ export function adaptPayload(
         if (typeof message.id !== "string") bridgesByCarrier.set(mapped, byCallID);
         messages.push(mapped);
     }
-    return {
+    const projection = {
         messages,
-        commit() {
+        // Sizing needs the same ordering as commit, including tool results that
+        // are separated from their calls again here, but must not publish the
+        // rendered messages or change the original synthetic heads.
+        render(publish: boolean): V2Message[] {
             let head = 0;
             const rendered: V2Message[] = [];
             // Only Anthropic gets the general empty-text guard. Images whose
@@ -571,11 +579,12 @@ export function adaptPayload(
                                 !state ||
                                 typeof state !== "object"
                             ) {
-                                rejectContentPart(
-                                    message,
-                                    part,
-                                    "tool has no call ID, name, or state",
-                                );
+                                if (publish)
+                                    rejectContentPart(
+                                        message,
+                                        part,
+                                        "tool has no call ID, name, or state",
+                                    );
                                 continue;
                             }
                             content.push({
@@ -612,27 +621,30 @@ export function adaptPayload(
                                 typeof url !== "string" ||
                                 !url.startsWith(prefix)
                             ) {
-                                rejectContentPart(
-                                    message,
-                                    part,
-                                    "file is not an inline supported image",
-                                );
+                                if (publish)
+                                    rejectContentPart(
+                                        message,
+                                        part,
+                                        "file is not an inline supported image",
+                                    );
                                 continue;
                             }
                             const asset = hostMediaAsset(url.slice(prefix.length), mime);
                             if (typeof asset === "string") {
-                                rejectContentPart(
-                                    message,
-                                    part,
-                                    `host media unavailable: ${asset}`,
-                                );
+                                if (publish)
+                                    rejectContentPart(
+                                        message,
+                                        part,
+                                        `host media unavailable: ${asset}`,
+                                    );
                                 continue;
                             }
                             content.push({ type: "media", media: asset });
                             continue;
                         }
                         if (!HOST_CONTENT_TYPES.has(String(part.type))) {
-                            rejectContentPart(message, part, "unknown host content type");
+                            if (publish)
+                                rejectContentPart(message, part, "unknown host content type");
                             continue;
                         }
                         const { synthetic: _synthetic, ...clean } = part;
@@ -650,7 +662,7 @@ export function adaptPayload(
                         // build's restore produced) is rebuilt in the host's class, and only
                         // becomes a note when that is impossible.
                         if (projected.type === "media" && !isHostInstance(projected.media)) {
-                            content.push(repairMediaPart(message, partIndex, projected));
+                            content.push(repairMediaPart(message, partIndex, projected, publish));
                             continue;
                         }
                         if (imageOmissions.get(message.info.id ?? "")?.has(partIndex))
@@ -720,21 +732,31 @@ export function adaptPayload(
                         content,
                     };
                     const existing = id ? existingHeads.get(id) : undefined;
-                    rendered.push(existing ? Object.assign(existing, { content }) : value);
+                    rendered.push(
+                        existing && publish ? Object.assign(existing, { content }) : value,
+                    );
                 } else if (emptyTextGuard || guarded > 0) {
                     omitted += 1;
                 }
                 emptyTextParts += guarded;
                 rendered.push(...following);
             }
-            if (omitted + emptyTextParts > 0 && !emptyTextOmissionLogged.has(draft.sessionID)) {
+            if (
+                publish &&
+                omitted + emptyTextParts > 0 &&
+                !emptyTextOmissionLogged.has(draft.sessionID)
+            ) {
                 emptyTextOmissionLogged.add(draft.sessionID);
                 sessionLog(
                     draft.sessionID,
                     `v2 payload: left out ${omitted} emptied messages and ${emptyTextParts} empty text parts, ${emptyTextGuard ? "because Anthropic rejects an empty text block" : "to replay frozen image omissions"} (logged once per session)`,
                 );
             }
-            draft.messages.splice(0, draft.messages.length, ...rendered);
+            return rendered;
+        },
+        commit() {
+            draft.messages.splice(0, draft.messages.length, ...projection.render(true));
         },
     };
+    return projection;
 }
