@@ -1,0 +1,452 @@
+use std::{fs, path::Path};
+
+use mc_module::import::{
+    list::{ImportList, ListNewest},
+    positions::{build, Positions},
+    wire::{ListMismatchCause, Refusal, Source},
+};
+use mc_module::move_renumber::{HostMessage, PiRow};
+use rusqlite::{params, Connection};
+
+// Old Pi and OMP rows use the journal's UUID verbatim, not the destination
+// session name (for Pi, `ses_` followed by the UUID without dashes).
+const SESSION: &str = "106d6ead-37c4-4c7e-8325-9091d9028346";
+
+fn snapshot() -> Connection {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(&include_str!("../testdata/context-schema.sql").replace(":applied_at", "0"))
+        .unwrap();
+    db
+}
+
+fn summary(db: &Connection, harness: &str, sequence: i64, start: (i64, &str), end: (i64, &str)) {
+    db.execute(
+        "INSERT INTO compartments (session_id, harness, sequence, start_message, end_message,
+           start_message_id, end_message_id, title, content, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'title', 'text', 1)",
+        params![SESSION, harness, sequence, start.0, end.0, start.1, end.1],
+    )
+    .unwrap();
+}
+
+fn source_ordinal(db: &Connection, harness: &str, ordinal: i64, mid: &str) {
+    db.execute(
+        "INSERT INTO message_history_source
+           (session_id, harness, message_ordinal, message_id, source_version, normalized_content_hash, role, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 'v', 'hash', 'user', 1)",
+        params![SESSION, harness, ordinal, mid],
+    )
+    .unwrap();
+}
+
+fn row(mid: &str, entry: Option<u64>) -> HostMessage {
+    HostMessage {
+        mid: mid.into(),
+        source_mid: None,
+        merged_into: None,
+        entry,
+        source_entry: None,
+        finished_summary: false,
+        added: false,
+        pi: None,
+        numbers: Vec::new(),
+        parts: Vec::new(),
+        source_parts: None,
+    }
+}
+
+fn pi(
+    mid: &str,
+    entry: Option<u64>,
+    kind: &str,
+    role: Option<&str>,
+    has_call: bool,
+) -> HostMessage {
+    HostMessage {
+        pi: Some(PiRow {
+            kind: kind.into(),
+            role: role.map(str::to_owned),
+            has_tool_call_id: has_call,
+        }),
+        ..row(mid, entry)
+    }
+}
+
+fn message(mid: &str, entry: u64, role: &str) -> HostMessage {
+    pi(mid, Some(entry), "message", Some(role), false)
+}
+
+fn list(messages: Vec<HostMessage>) -> ImportList {
+    let newest = messages.iter().rev().find_map(|row| {
+        Some(ListNewest {
+            ordinal: row.entry?,
+            mid: row.mid.clone(),
+            digest: Some("sealed".into()),
+        })
+    });
+    ImportList {
+        messages,
+        tag_floor: None,
+        newest,
+    }
+}
+
+fn positions<'a>(
+    db: &mut Connection,
+    harness: &str,
+    list: &'a ImportList,
+    database: Option<&Path>,
+) -> Result<Positions<'a>, Refusal> {
+    build(
+        db,
+        &Source {
+            harness: harness.into(),
+            session: SESSION.into(),
+        },
+        list,
+        database,
+    )
+}
+
+fn assert_cause(result: Result<Positions<'_>, Refusal>, cause: ListMismatchCause) {
+    match result.unwrap_err() {
+        Refusal::ListMismatch { detail, .. } => assert_eq!(detail.cause, cause),
+        other => panic!("expected list_mismatch with {cause:?}, got {other:?}"),
+    }
+}
+
+fn bounds(positions: &Positions<'_>) -> Vec<(i64, i64, &'static str)> {
+    positions
+        .summaries
+        .iter()
+        .map(|s| (s.start_message, s.end_message, s.harness))
+        .collect()
+}
+
+#[test]
+fn omp_history_before_reset_keeps_absolute_ordinals_and_no_cut() {
+    let mut db = snapshot();
+    // No alignment input should reserve a slot for each pre-reset ordinal.
+    let end = 1_i64 << 40;
+    summary(&db, "omp", 1, (end - 2, "old-u"), (end, "old-a"));
+    let list = list(vec![message("u", 1, "user"), message("a", 2, "assistant")]);
+    let mapped = positions(&mut db, "oh-my-pi", &list, None).unwrap();
+    assert_eq!(mapped.omp_offset, Some(end));
+    assert_eq!(bounds(&mapped), [(end - 2, end, "omp")]);
+    assert_eq!(mapped.summaries[0].end_message_id, "old-a");
+    assert_eq!(mapped.summaries[0].covered_rows, None);
+    assert_eq!(mapped.cut(), None);
+    assert_eq!(mapped.summaries_left_out, 0);
+    assert_eq!(
+        (mapped.ordinal_at_row(0), mapped.ordinal_at_row(1)),
+        (Some(end + 1), Some(end + 2))
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM compartments", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn omp_keeps_both_sides_of_reset_and_separates_native_cut_from_history_ordinals() {
+    let mut db = snapshot();
+    summary(&db, "omp", 1, (1, "old-u"), (9, "old-a"));
+    summary(&db, "omp", 2, (11, "u"), (13, "synth-user-r1"));
+    summary(&db, "omp", 3, (87, "a2"), (90, "not-listed"));
+    source_ordinal(&db, "omp", 14, "a2");
+    let list = list(vec![
+        message("u", 1, "user"),
+        message("a", 2, "assistant"),
+        pi("r1", Some(3), "message", Some("toolResult"), true),
+        pi("custom", Some(4), "custom_message", None, false),
+        HostMessage {
+            source_mid: Some("r2".into()),
+            ..pi("native-r2", Some(5), "message", Some("toolResult"), true)
+        },
+        message("a2", 6, "assistant"),
+    ]);
+    let mapped = positions(&mut db, "oh-my-pi", &list, None).unwrap();
+    assert_eq!(mapped.omp_offset, Some(10));
+    assert_eq!(bounds(&mapped), [(1, 9, "omp"), (11, 13, "omp")]);
+    assert_eq!(mapped.range("omp", 11, 13), Some((11, 13)));
+    assert_eq!(mapped.summaries[1].covered_rows, Some(0..=4));
+    assert_eq!(mapped.row_for("synth-user-r1"), Some(2));
+    assert_eq!(mapped.row_for("custom"), Some(3));
+    assert_eq!(
+        (0..6)
+            .map(|row| mapped.ordinal_at_row(row))
+            .collect::<Vec<_>>(),
+        [Some(11), Some(12), Some(13), Some(12), Some(13), Some(14)]
+    );
+    assert_eq!(mapped.cut(), Some((5, "native-r2")));
+    assert_eq!(mapped.row_for("r2"), Some(4));
+    assert_eq!(mapped.summaries_left_out, 1);
+    assert_eq!(mapped.alignment_warnings, 0);
+    assert_eq!(
+        db.query_row("SELECT max(end_message) FROM compartments", [], |row| row
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        13
+    );
+}
+
+#[test]
+fn omp_uses_provenance_without_a_listed_summary_boundary() {
+    let mut db = snapshot();
+    summary(&db, "omp", 1, (1, "old-u"), (9, "old-a"));
+    source_ordinal(&db, "omp", 21, "u");
+    let list = list(vec![message("u", 1, "user"), message("a", 2, "assistant")]);
+    let mapped = positions(&mut db, "oh-my-pi", &list, None).unwrap();
+    assert_eq!(mapped.omp_offset, Some(20));
+    assert_eq!(mapped.cut(), None);
+    assert_eq!(mapped.ordinal_at_row(1), Some(22));
+}
+
+#[test]
+fn omp_summary_crossing_the_reset_keeps_its_stored_start_and_cuts_only_listed_rows() {
+    let mut db = snapshot();
+    summary(&db, "omp", 1, (8, "old-u"), (12, "a"));
+    let list = list(vec![
+        message("u", 1, "user"),
+        message("a", 2, "assistant"),
+        message("tail", 3, "user"),
+    ]);
+    let mapped = positions(&mut db, "oh-my-pi", &list, None).unwrap();
+    assert_eq!(mapped.omp_offset, Some(10));
+    assert_eq!(bounds(&mapped), [(8, 12, "omp")]);
+    assert_eq!(mapped.summaries[0].start_message_id, "old-u");
+    assert_eq!(mapped.summaries[0].covered_rows, Some(0..=1));
+    assert_eq!(mapped.cut(), Some((2, "a")));
+}
+
+#[test]
+fn omp_refuses_conflicting_offsets_from_boundaries_or_provenance() {
+    let list = list(vec![message("u", 1, "user"), message("a", 2, "assistant")]);
+    let mut db = snapshot();
+    summary(&db, "omp", 1, (11, "u"), (12, "a"));
+    source_ordinal(&db, "omp", 13, "a");
+    assert_cause(
+        positions(&mut db, "oh-my-pi", &list, None),
+        ListMismatchCause::OmpOffsetConflict,
+    );
+    let mut db = snapshot();
+    summary(&db, "omp", 1, (11, "u"), (13, "a"));
+    assert_cause(
+        positions(&mut db, "oh-my-pi", &list, None),
+        ListMismatchCause::OmpOffsetConflict,
+    );
+}
+
+#[test]
+fn pi_keeps_synthetic_end_and_skipped_entries_but_deletes_trailing_before_alignment() {
+    let mut db = snapshot();
+    summary(&db, "pi", 1, (1, "u"), (3, "synth-user-r"));
+    // This would make align_pi reject: its range starts at a listed id with
+    // an inconsistent ordinal and ends at an unplaceable id.
+    summary(&db, "pi", 2, (6, "a2"), (9, "unlisted"));
+    let list = list(vec![
+        message("u", 1, "user"),
+        pi("custom", Some(2), "custom_message", None, false),
+        message("a", 3, "assistant"),
+        pi("r", Some(4), "message", Some("toolResult"), true),
+        pi("r2", Some(5), "message", Some("toolResult"), true),
+        message("a2", 6, "assistant"),
+    ]);
+    let mapped = positions(&mut db, "pi", &list, None).unwrap();
+    assert_eq!(bounds(&mapped), [(1, 5, "pi")]);
+    assert_eq!(mapped.range("pi", 1, 1), Some((1, 2)));
+    assert_eq!(mapped.range("pi", 3, 3), Some((4, 5)));
+    assert_eq!(mapped.row_for("custom"), Some(1));
+    assert_eq!(mapped.row_for("synth-user-r"), Some(3));
+    assert_eq!(mapped.cut(), Some((5, "r2")));
+    assert_eq!(mapped.summaries_left_out, 1);
+    let stored: (i64, String, i64) = db
+        .query_row(
+            "SELECT end_message, end_message_id, count(*) FROM compartments",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        stored,
+        (3, "synth-user-r".into(), 1),
+        "snapshot coordinates must not be rewritten"
+    );
+}
+
+#[test]
+fn pi_refuses_fallback_but_accepts_an_exactly_located_missing_message() {
+    let mut db = snapshot();
+    summary(&db, "pi", 1, (1, "u"), (3, "a"));
+    let list = list(vec![message("u", 1, "user"), message("a", 2, "assistant")]);
+    assert_cause(
+        positions(&mut db, "pi", &list, None),
+        ListMismatchCause::PiAlignmentFallback,
+    );
+    source_ordinal(&db, "pi", 2, "");
+    assert_cause(
+        positions(&mut db, "pi", &list, None),
+        ListMismatchCause::PiAlignmentFallback,
+    );
+    source_ordinal(&db, "pi", 2, "lost");
+    let mapped = positions(&mut db, "pi", &list, None).unwrap();
+    assert_eq!(bounds(&mapped), [(1, 2, "pi")]);
+    assert_eq!(mapped.range("pi", 2, 2), None);
+    assert_eq!(mapped.alignment_warnings, 0);
+}
+
+#[test]
+fn pi_refuses_an_interior_marker_even_with_a_provenance_row_for_its_id() {
+    let mut db = snapshot();
+    summary(&db, "pi", 1, (1, "u"), (3, "a"));
+    source_ordinal(&db, "pi", 2, "marker");
+    let list = list(vec![
+        message("u", 1, "user"),
+        pi("marker", None, "message", Some("user"), false),
+        message("a", 2, "assistant"),
+    ]);
+    assert_cause(
+        positions(&mut db, "pi", &list, None),
+        ListMismatchCause::InteriorGap,
+    );
+}
+
+fn v1_table(path: &Path) {
+    let db = Connection::open(path).unwrap();
+    // Only the three allowable columns exist. Equal timestamps sort by id;
+    // insertion order and a second session must not influence the mapping.
+    db.execute_batch(
+        "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER);",
+    )
+    .unwrap();
+    for (id, session, time) in [
+        ("m2", SESSION, 10),
+        ("other", "other-session", 1),
+        ("m1", SESSION, 10),
+        ("m3", SESSION, 11),
+    ] {
+        db.execute(
+            "INSERT INTO message VALUES (?1, ?2, ?3)",
+            params![id, session, time],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn converted_opencode_reads_v1_order_and_merges_with_native_opencode2_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("opencode.db");
+    v1_table(&database);
+    let before = fs::read(&database).unwrap();
+    let list = list(vec![
+        row("m1", Some(1)),
+        row("added", Some(2)),
+        row("m2", Some(3)),
+        row("m3", Some(4)),
+        row("tail", Some(5)),
+    ]);
+    let mut db = snapshot();
+    // Deliberately put the OC2 sequence first: merge order is by translated
+    // ordinal, not by stored sequence or the order of the harness map.
+    summary(&db, "opencode2", 1, (3, "m2"), (4, "m3"));
+    summary(&db, "opencode", 2, (1, "m1"), (1, "m1"));
+    let mapped = positions(&mut db, "opencode2", &list, Some(&database)).unwrap();
+    assert_eq!(bounds(&mapped), [(1, 2, "opencode"), (3, 4, "opencode2")]);
+    assert_eq!(mapped.range("opencode", 1, 1), Some((1, 2)));
+    assert_eq!(mapped.range("opencode2", 3, 3), Some((3, 3)));
+    assert_eq!(mapped.summaries[0].end_message_id, "added");
+    assert_eq!(mapped.cut(), Some((4, "m3")));
+    assert_eq!(fs::read(&database).unwrap(), before);
+
+    let mut db = snapshot();
+    summary(&db, "opencode", 1, (1, "m1"), (1, "m1"));
+    summary(&db, "opencode2", 2, (2, "added"), (4, "m3"));
+    assert_cause(
+        positions(&mut db, "opencode2", &list, Some(&database)),
+        ListMismatchCause::MixedHistoryOverlap,
+    );
+}
+
+#[test]
+fn opencode1_requires_the_v1_table_and_a_convertible_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("opencode.db");
+    let conn = Connection::open(&database).unwrap();
+    conn.execute_batch("CREATE TABLE session_message (id TEXT);")
+        .unwrap();
+    drop(conn);
+    let mut db = snapshot();
+    summary(&db, "opencode", 1, (1, "m1"), (2, "m2"));
+    let normal = list(vec![row("m1", Some(1)), row("m2", Some(2))]);
+    assert_cause(
+        positions(&mut db, "opencode2", &normal, Some(&database)),
+        ListMismatchCause::Opencode1OrderUnavailable,
+    );
+    v1_table(&database);
+    let swapped = list(vec![row("m2", Some(1)), row("m1", Some(2))]);
+    assert_cause(
+        positions(&mut db, "opencode2", &swapped, Some(&database)),
+        ListMismatchCause::OrderDiffers,
+    );
+    let added_first = list(vec![
+        row("new", Some(1)),
+        row("m1", Some(2)),
+        row("m2", Some(3)),
+    ]);
+    assert_cause(
+        positions(&mut db, "opencode2", &added_first, Some(&database)),
+        ListMismatchCause::AddedRowFirst,
+    );
+    let omitted = list(vec![row("m1", Some(1)), row("m3", Some(2))]);
+    db.execute(
+        "UPDATE compartments SET end_message = 3, end_message_id = 'm3'",
+        [],
+    )
+    .unwrap();
+    assert_cause(
+        positions(&mut db, "opencode2", &omitted, Some(&database)),
+        ListMismatchCause::InteriorGap,
+    );
+}
+
+#[test]
+fn opencode2_does_not_collapse_native_finished_summary_rows() {
+    let mut db = snapshot();
+    summary(&db, "opencode2", 1, (2, "finished"), (3, "a"));
+    let rows = vec![
+        row("u", Some(1)),
+        HostMessage {
+            finished_summary: true,
+            ..row("finished", Some(2))
+        },
+        row("a", Some(3)),
+    ];
+    let list = list(rows);
+    let mapped = positions(&mut db, "opencode2", &list, None).unwrap();
+    assert_eq!(bounds(&mapped), [(2, 3, "opencode2")]);
+    assert_eq!(mapped.ordinal_at_row(1), Some(2));
+    assert_eq!(mapped.cut(), Some((3, "a")));
+}
+
+#[test]
+fn empty_list_or_empty_history_needs_no_numbering() {
+    let mut db = snapshot();
+    summary(&db, "opencode", 1, (1, "m1"), (1, "m1"));
+    let empty = list(Vec::new());
+    let mapped = positions(&mut db, "opencode2", &empty, None).unwrap();
+    assert_eq!(mapped.summaries_left_out, 1);
+    assert_eq!(mapped.cut(), None);
+
+    // A row without Pi metadata would not build valid Pi numbering.
+    let raw = list(vec![row("x", Some(1))]);
+    let mapped = positions(&mut db, "pi", &raw, None).unwrap();
+    assert!(mapped.summaries.is_empty());
+    assert_eq!(mapped.alignment_warnings, 0);
+    assert_eq!(mapped.cut(), None);
+    assert_eq!(mapped.rows[0].mid, "x");
+}

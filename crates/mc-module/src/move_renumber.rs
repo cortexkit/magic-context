@@ -400,6 +400,16 @@ pub struct Numbering {
     changes_ids: bool,
 }
 
+pub(crate) type PiSummaryRange = (i64, i64, i64, String, String);
+
+/// A slot in the standalone plugin's numbering, in plugin ordinal order.
+pub(crate) struct PluginSlot<'a> {
+    pub mid: &'a str,
+    pub entry: Option<u64>,
+    pub first: Option<u64>,
+    pub through: Option<u64>,
+}
+
 impl Numbering {
     /// Map a runner's ordinals through the message list. Added rows belong
     /// to the source row immediately before them, including its summary cut.
@@ -743,7 +753,7 @@ impl Numbering {
                 serde_json::from_value(record["alignment_warnings"].clone()).unwrap_or_default();
             return Ok(self);
         }
-        let rows: Vec<(i64, i64, i64, String, String)> = conn
+        let rows: Vec<PiSummaryRange> = conn
             .prepare(
                 "SELECT sequence, start_message, end_message, start_message_id, end_message_id
                  FROM compartments WHERE session_id = ?1 AND harness = ?2
@@ -763,6 +773,29 @@ impl Numbering {
                     .collect()
             })
             .map_err(|error| format!("ordinal_unanchored: summaries of {session}: {error}"))?;
+        self.align_pi_ranges(&rows, session, |after, before| {
+            conn.prepare(
+                "SELECT message_ordinal, message_id FROM message_history_source
+                 WHERE session_id = ?1 AND harness = ?2
+                   AND message_ordinal > ?3 AND message_ordinal < ?4
+                 ORDER BY message_ordinal",
+            )?
+            .query_map(params![session, harness, after, before], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect()
+        })
+    }
+
+    /// Align inputs expressed in the same coordinate system as the list.
+    /// Import can subtract an OMP reset offset without rewriting stored ranges
+    /// or allocating a slot for every message before the reset.
+    pub(crate) fn align_pi_ranges(
+        mut self,
+        rows: &[PiSummaryRange],
+        session: &str,
+        mut provenance_between: impl FnMut(i64, i64) -> rusqlite::Result<Vec<(i64, String)>>,
+    ) -> Result<Self, String> {
         let places: HashMap<&str, i64> = self
             .by_plugin
             .iter()
@@ -772,7 +805,7 @@ impl Numbering {
         let mut previous_end = 0;
         let mut anchors = Vec::new();
         let mut missing_endpoints = Vec::new();
-        for (sequence, start, end, start_id, end_id) in &rows {
+        for (sequence, start, end, start_id, end_id) in rows {
             if *start <= previous_end || end < start {
                 return Err(format!(
                     "ordinal_unanchored: summary {sequence} of {session}: stored ranges must rise without overlap"
@@ -835,37 +868,19 @@ impl Numbering {
                     previous = Some((sequence, stored, branch));
                     continue;
                 }
-                let mut missing: Vec<i64> = conn
-                    .prepare(
-                        "SELECT message_ordinal, message_id FROM message_history_source
-                         WHERE session_id = ?1 AND harness = ?2
-                           AND message_ordinal > ?3 AND message_ordinal < ?4
-                         ORDER BY message_ordinal",
-                    )
-                    .and_then(|mut statement| {
-                        statement
-                            .query_map(params![session, harness, last_stored, stored], |row| {
-                                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                            })?
-                            .filter_map(|row| match row {
-                                // A row with no message id (the plugin writes
-                                // one for a system part) names no message, so
-                                // it can't be the one the branch lost.
-                                Ok((ordinal, mid))
-                                    if !mid.is_empty()
-                                        && !self.by_mid.contains_key(&mid)
-                                        && rows.iter().any(|(_, start, end, _, _)| {
-                                            *start <= ordinal && ordinal <= *end
-                                        }) =>
-                                {
-                                    Some(Ok(ordinal))
-                                }
-                                Ok(_) => None,
-                                Err(error) => Some(Err(error)),
-                            })
-                            .collect()
+                let mut missing: Vec<i64> = provenance_between(last_stored, stored)
+                    .map_err(|error| invalid(&error.to_string()))?
+                    .into_iter()
+                    .filter_map(|(ordinal, mid)| {
+                        // A source row for a system part names no message.
+                        (!mid.is_empty()
+                            && !self.by_mid.contains_key(&mid)
+                            && rows
+                                .iter()
+                                .any(|(_, start, end, _, _)| *start <= ordinal && ordinal <= *end))
+                        .then_some(ordinal)
                     })
-                    .map_err(|error| invalid(&error.to_string()))?;
+                    .collect();
                 if missing.len() as i64 != step || missing.windows(2).any(|pair| pair[0] == pair[1])
                 {
                     if has_missing_endpoint {
@@ -914,6 +929,15 @@ impl Numbering {
     /// Summaries whose internal missing-message positions had to be estimated.
     pub fn alignment_warnings(&self) -> &[String] {
         &self.alignment_warnings
+    }
+
+    pub(crate) fn plugin_slots(&self) -> impl ExactSizeIterator<Item = PluginSlot<'_>> {
+        self.by_plugin.iter().map(|numbered| PluginSlot {
+            mid: &numbered.mid,
+            entry: numbered.entry,
+            first: numbered.first,
+            through: numbered.through,
+        })
     }
 
     pub(crate) fn checksum(&self) -> &str {
@@ -1123,7 +1147,7 @@ impl Numbering {
     /// The entries of the messages the plugin numbered `start..=end` and of
     /// the rows that belong to them, lowest to highest; none when the range
     /// is outside the transcript or covers no entry.
-    fn range(&self, start: i64, end: i64) -> Option<(i64, i64)> {
+    pub(crate) fn range(&self, start: i64, end: i64) -> Option<(i64, i64)> {
         if start < 1 || end < start || self.at(end).is_none() {
             return None;
         }

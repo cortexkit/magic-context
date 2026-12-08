@@ -1,0 +1,909 @@
+//! Map Magic Context 0.49 history onto the imported chat without renumbering
+//! the old context database or the installed runner transcript.
+
+use std::{collections::HashMap, ops::RangeInclusive, path::Path};
+
+use cortexkit_role_compaction::read::Cursor;
+use rusqlite::{params, Connection};
+
+use super::harness_map::stored_harnesses;
+use super::list::ImportList;
+use super::opencode1;
+use super::wire::{
+    Cause, ListMismatchCause, NotFoundDetail, Refusal, Source, StoreUnavailableCause,
+};
+use crate::move_renumber::{HostMessage, Numbering, PiSummaryRange, PluginSlot};
+
+/// A retained compartment, in destination history coordinates. For OMP those
+/// are 0.49 plugin ordinals, not the native entries used for view operations.
+#[derive(Debug)]
+pub struct SummaryPosition {
+    pub id: i64,
+    pub harness: &'static str,
+    pub sequence: i64,
+    pub start_message: i64,
+    pub end_message: i64,
+    pub start_message_id: String,
+    pub end_message_id: String,
+    /// First through last covered row indices, which may enclose unnumbered
+    /// markers. Absent for history before an OMP reset.
+    pub covered_rows: Option<RangeInclusive<usize>>,
+}
+
+/// Import has two coordinate systems. `rows` keep sealed runner entries and
+/// ids, used to address cuts and edits. For OMP, `ordinal_at_row` gives the
+/// 0.49 ordinal used to copy history; rows folded into or skipped by the plugin
+/// can share their owner's ordinal. Other harnesses use their native entries.
+#[derive(Debug)]
+pub struct Positions<'a> {
+    pub rows: &'a [HostMessage],
+    pub summaries: Vec<SummaryPosition>,
+    pub summaries_left_out: u64,
+    pub alignment_warnings: u64,
+    pub omp_offset: Option<i64>,
+    rows_by_id: HashMap<String, usize>,
+    rows_by_entry: HashMap<u64, usize>,
+    logical_ordinals: Vec<Option<i64>>,
+    mappings: HashMap<&'static str, Mapping>,
+}
+
+#[derive(Debug)]
+enum Mapping {
+    Native,
+    Plugin(Numbering),
+    Omp(Numbering, i64),
+}
+
+impl Positions<'_> {
+    /// Find a listed row by its source id, even if the plugin never numbered
+    /// it. A `synth-user-<id>` names the first tool result in a run the Pi
+    /// plugin grouped into a synthetic user message.
+    pub fn row_for(&self, source_mid: &str) -> Option<usize> {
+        self.rows_by_id.get(source_mid).copied()
+    }
+
+    pub fn ordinal_at_row(&self, index: usize) -> Option<i64> {
+        self.logical_ordinals.get(index).copied().flatten()
+    }
+
+    /// Translate a source range into the same coordinates as the copied summaries.
+    pub fn range(&self, harness: &str, start: i64, end: i64) -> Option<(i64, i64)> {
+        if start < 1 || start > end {
+            return None;
+        }
+        match self.mappings.get(harness)? {
+            Mapping::Native => {
+                self.native_rows(start, end)?;
+                Some((start, end))
+            }
+            Mapping::Plugin(numbering) => numbering.range(start, end),
+            Mapping::Omp(numbering, offset) => {
+                if end > *offset {
+                    numbering.range((start - offset).max(1), end - offset)?;
+                }
+                Some((start, end))
+            }
+        }
+    }
+
+    /// The cut is addressed in native runner entries, never in OMP history ordinals.
+    pub fn cut(&self) -> Option<(u64, &str)> {
+        let end = self
+            .summaries
+            .iter()
+            .rev()
+            .find_map(|summary| summary.covered_rows.as_ref().map(|range| *range.end()))?;
+        Some((self.rows[end].entry?, &self.rows[end].mid))
+    }
+
+    fn native_rows(&self, first: i64, last: i64) -> Option<RangeInclusive<usize>> {
+        let start = *self.rows_by_entry.get(&(first as u64))?;
+        let end = *self.rows_by_entry.get(&(last as u64))?;
+        Some(start..=end)
+    }
+
+    fn bind_id(&mut self, mid: &str, index: usize) -> Result<(), Refusal> {
+        if mid.is_empty()
+            || self
+                .rows_by_id
+                .get(mid)
+                .is_some_and(|&other| other != index)
+        {
+            return Err(mismatch(
+                ListMismatchCause::InvalidMessages,
+                "Message ids must identify a single list row.",
+            ));
+        }
+        if !self.rows_by_id.contains_key(mid) {
+            self.rows_by_id.insert(mid.to_owned(), index);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct StoredSummary {
+    id: i64,
+    // sequence, first and last plugin ordinal, first and last plugin id
+    range: PiSummaryRange,
+}
+
+/// Build positions from a private import snapshot. `opencode_db` must come
+/// from the listing source, not from an import request or a default path.
+/// Only trailing compartments are deleted, and only on successful mapping.
+pub fn build<'a>(
+    snapshot: &mut Connection,
+    source: &Source,
+    list: &'a ImportList,
+    opencode_db: Option<&Path>,
+) -> Result<Positions<'a>, Refusal> {
+    let harnesses = stored_harnesses(&source.harness).ok_or_else(|| Refusal::NotFound {
+        message: "The source harness is not supported for import.".into(),
+        detail: NotFoundDetail {
+            harness: source.harness.clone(),
+        },
+    })?;
+    let transaction = snapshot.transaction().map_err(snapshot_error)?;
+    let mut positions = Positions {
+        rows: &list.messages,
+        summaries: Vec::new(),
+        summaries_left_out: 0,
+        alignment_warnings: 0,
+        omp_offset: None,
+        rows_by_id: HashMap::new(),
+        rows_by_entry: HashMap::new(),
+        logical_ordinals: Vec::new(),
+        mappings: HashMap::new(),
+    };
+    for &harness in harnesses {
+        let summaries = load_summaries(&transaction, &source.session, harness)?;
+        if list.messages.is_empty() {
+            positions.summaries_left_out += delete_trailing(&transaction, &summaries)?;
+            continue;
+        }
+        if summaries.is_empty() && !has_tags(&transaction, &source.session, harness)? {
+            continue;
+        }
+        let newest = validate_list(list, &mut positions)?;
+        map_history(
+            &transaction,
+            &mut positions,
+            harness,
+            &source.session,
+            summaries,
+            &newest,
+            opencode_db,
+        )?;
+    }
+    positions
+        .summaries
+        .sort_by_key(|summary| summary.start_message);
+    for pair in positions.summaries.windows(2) {
+        if pair[0].end_message >= pair[1].start_message {
+            let cause = if pair[0].harness != pair[1].harness {
+                ListMismatchCause::MixedHistoryOverlap
+            } else {
+                ListMismatchCause::OrdinalUnanchored
+            };
+            return Err(mismatch(cause, "Retained summary ranges overlap."));
+        }
+    }
+    transaction.commit().map_err(snapshot_error)?;
+    Ok(positions)
+}
+
+fn validate_list(list: &ImportList, out: &mut Positions<'_>) -> Result<Cursor, Refusal> {
+    let newest = list.newest.as_ref().ok_or_else(|| {
+        mismatch(
+            ListMismatchCause::NotAtNewest,
+            "The list has no newest cursor.",
+        )
+    })?;
+    if out.rows_by_id.is_empty() {
+        let mut previous = 0;
+        for (index, row) in list.messages.iter().enumerate() {
+            let source_id = row.source_mid.as_deref().unwrap_or(&row.mid);
+            out.bind_id(&row.mid, index)?;
+            out.bind_id(source_id, index)?;
+            match row.entry {
+                Some(entry) if entry <= previous || entry > i64::MAX as u64 => {
+                    return Err(mismatch(
+                        ListMismatchCause::InvalidMessages,
+                        "Native list entries must be positive and rise in host order.",
+                    ));
+                }
+                Some(entry) => {
+                    previous = entry;
+                    out.rows_by_entry.insert(entry, index);
+                    out.logical_ordinals.push(Some(entry as i64));
+                }
+                None => out.logical_ordinals.push(None),
+            }
+        }
+        if !out.rows_by_entry.get(&previous).is_some_and(|&index| {
+            previous == newest.ordinal && list.messages[index].mid == newest.mid
+        }) {
+            return Err(mismatch(
+                ListMismatchCause::NotAtNewest,
+                "The list ends before its newest cursor.",
+            ));
+        }
+    }
+    Ok(Cursor::new(
+        newest.ordinal,
+        newest.mid.clone(),
+        newest.digest.clone().unwrap_or_default(),
+    ))
+}
+
+fn load_summaries(
+    snapshot: &Connection,
+    session: &str,
+    harness: &str,
+) -> Result<Vec<StoredSummary>, Refusal> {
+    let mut statement = snapshot
+        .prepare(
+            "SELECT id, sequence, start_message, end_message, start_message_id, end_message_id
+         FROM compartments WHERE session_id = ?1 AND harness = ?2 ORDER BY sequence",
+        )
+        .map_err(snapshot_error)?;
+    let rows = statement
+        .query_map(params![session, harness], |row| {
+            Ok(StoredSummary {
+                id: row.get(0)?,
+                range: (
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                ),
+            })
+        })
+        .map_err(snapshot_error)?;
+    rows.collect::<rusqlite::Result<_>>()
+        .map_err(snapshot_error)
+}
+
+fn has_tags(snapshot: &Connection, session: &str, harness: &str) -> Result<bool, Refusal> {
+    snapshot
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM tags WHERE session_id = ?1 AND harness = ?2)",
+            params![session, harness],
+            |row| row.get(0),
+        )
+        .map_err(snapshot_error)
+}
+
+fn delete_trailing(snapshot: &Connection, summaries: &[StoredSummary]) -> Result<u64, Refusal> {
+    if summaries.is_empty() {
+        return Ok(0);
+    }
+    let mut delete = snapshot
+        .prepare("DELETE FROM compartments WHERE id = ?1")
+        .map_err(snapshot_error)?;
+    for summary in summaries {
+        delete.execute([summary.id]).map_err(snapshot_error)?;
+    }
+    Ok(summaries.len() as u64)
+}
+
+fn pi_numbering(out: &mut Positions<'_>, newest: &Cursor) -> Result<Numbering, Refusal> {
+    let rows: Vec<_> = out
+        .rows
+        .iter()
+        .map(|row| HostMessage {
+            mid: row.source_mid.as_ref().unwrap_or(&row.mid).clone(),
+            source_mid: None,
+            entry: row.entry,
+            source_entry: row.source_entry,
+            merged_into: row.merged_into,
+            added: row.added,
+            finished_summary: row.finished_summary,
+            pi: row.pi.clone(),
+            parts: Vec::new(),
+            numbers: Vec::new(),
+            source_parts: None,
+        })
+        .collect();
+    let latest = out.rows_by_entry[&newest.ordinal];
+    let cursor = Cursor::new(
+        newest.ordinal,
+        rows[latest].mid.clone(),
+        newest.digest.clone(),
+    );
+    let numbering = Numbering::pi(&rows, &cursor).map_err(numbering_error)?;
+    for slot in numbering.plugin_slots() {
+        if let Some(first) = slot.mid.strip_prefix("synth-user-") {
+            if let Some(row) = out.row_for(first) {
+                out.bind_id(slot.mid, row)?;
+            }
+        }
+    }
+    Ok(numbering)
+}
+
+fn provenance(
+    snapshot: &Connection,
+    session: &str,
+    harness: &str,
+) -> Result<Vec<(i64, String)>, Refusal> {
+    let mut statement = snapshot
+        .prepare(
+            "SELECT message_ordinal, message_id FROM message_history_source
+         WHERE session_id = ?1 AND harness = ?2 ORDER BY message_ordinal",
+        )
+        .map_err(snapshot_error)?;
+    let rows = statement
+        .query_map(params![session, harness], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .map_err(snapshot_error)?;
+    rows.collect::<rusqlite::Result<_>>()
+        .map_err(snapshot_error)
+}
+
+fn map_history(
+    snapshot: &Connection,
+    out: &mut Positions<'_>,
+    harness: &'static str,
+    session: &str,
+    mut summaries: Vec<StoredSummary>,
+    newest: &Cursor,
+    opencode_db: Option<&Path>,
+) -> Result<(), Refusal> {
+    let pi = match harness {
+        "pi" | "omp" => Some(pi_numbering(out, newest)?),
+        _ => None,
+    };
+    let last_listed = summaries
+        .iter()
+        .rposition(|summary| out.row_for(&summary.range.4).is_some());
+    let provenance = if pi.is_some() {
+        provenance(snapshot, session, harness)?
+    } else {
+        Vec::new()
+    };
+    let offset = if harness == "omp" {
+        let numbering = pi.as_ref().expect("OMP uses Pi numbering");
+        out.logical_ordinals.fill(None);
+        bind_omp_rows(out, numbering, 0);
+        Some(omp_offset(out, &summaries, last_listed, &provenance)?)
+    } else {
+        None
+    };
+    let last_historical = offset.and_then(|offset| {
+        summaries.iter().rposition(|summary| {
+            summary.range.2 <= offset
+                && out.row_for(&summary.range.3).is_none()
+                && out.row_for(&summary.range.4).is_none()
+        })
+    });
+    let keep = last_listed
+        .max(last_historical)
+        .map_or(0, |index| index + 1);
+    out.summaries_left_out += delete_trailing(snapshot, &summaries[keep..])?;
+    summaries.truncate(keep);
+
+    let mapping = match (pi, offset) {
+        (Some(numbering), Some(offset)) => {
+            let numbering = align_omp(numbering, &summaries, &provenance, offset, session)?;
+            let last = (numbering.plugin_slots().len() as i64).checked_add(offset);
+            if last.is_none() {
+                return Err(mismatch(
+                    ListMismatchCause::OmpOffsetConflict,
+                    "OMP ordinals exceed the stored integer range.",
+                ));
+            }
+            out.logical_ordinals.fill(None);
+            bind_omp_rows(out, &numbering, offset);
+            out.omp_offset = Some(offset);
+            Mapping::Omp(numbering, offset)
+        }
+        (Some(numbering), None) => Mapping::Plugin(
+            numbering
+                .align_pi(snapshot, harness, session)
+                .map_err(numbering_error)?,
+        ),
+        (None, _) if harness == "opencode" => {
+            let converted = opencode1::converted_order(opencode_db, session, out.rows)?;
+            Mapping::Plugin(Numbering::opencode(&converted, newest).map_err(numbering_error)?)
+        }
+        (None, _) => Mapping::Native,
+    };
+    if let Mapping::Plugin(numbering) | Mapping::Omp(numbering, _) = &mapping {
+        for warning in numbering.alignment_warnings() {
+            if fallback_in_prefix(warning, &summaries) {
+                return Err(mismatch(ListMismatchCause::PiAlignmentFallback, warning));
+            }
+            out.alignment_warnings += 1;
+        }
+    }
+    let mapped = translate_summaries(out, harness, &mapping, summaries, &provenance)?;
+    out.summaries.extend(mapped);
+    out.mappings.insert(harness, mapping);
+    Ok(())
+}
+
+fn fallback_in_prefix(warning: &str, summaries: &[StoredSummary]) -> bool {
+    if !warning.starts_with("pi_alignment_fallback:") || summaries.is_empty() {
+        return false;
+    }
+    // A prior move record can contain warnings about a summary that is absent
+    // from the retained prefix. A warning without a recognizable sequence
+    // cannot establish that the retained summaries are safe.
+    let sequence = warning
+        .strip_prefix("pi_alignment_fallback: summary ")
+        .and_then(|description| description.split_once(' '))
+        .and_then(|(sequence, _)| sequence.parse::<i64>().ok());
+    sequence.is_none_or(|sequence| summaries.iter().any(|summary| summary.range.0 == sequence))
+}
+
+fn omp_offset(
+    out: &Positions<'_>,
+    summaries: &[StoredSummary],
+    last_listed: Option<usize>,
+    provenance: &[(i64, String)],
+) -> Result<i64, Refusal> {
+    let mut offset = None;
+    let mut observe = |stored: i64, mid: &str| {
+        let Some(relative) = out.row_for(mid).and_then(|row| out.ordinal_at_row(row)) else {
+            return Ok(());
+        };
+        let candidate = stored.checked_sub(relative).filter(|&value| value >= 0);
+        if candidate.is_none() || offset.is_some_and(|offset| candidate != Some(offset)) {
+            return Err(mismatch(
+                ListMismatchCause::OmpOffsetConflict,
+                format!("OMP offset evidence disagrees at {mid}."),
+            ));
+        }
+        offset = candidate;
+        Ok(())
+    };
+    if let Some(last) = last_listed {
+        for summary in &summaries[..=last] {
+            let (_, start, end, start_id, end_id) = &summary.range;
+            observe(*start, start_id)?;
+            observe(*end, end_id)?;
+        }
+    }
+    for (ordinal, mid) in provenance {
+        observe(*ordinal, mid)?;
+    }
+    Ok(offset.unwrap_or_else(|| {
+        // With no visible anchor, unlisted history precedes the reset. A
+        // summary that starts on the list but ends off it is not such history.
+        summaries
+            .iter()
+            .take_while(|summary| out.row_for(&summary.range.3).is_none())
+            .map(|summary| summary.range.2)
+            .max()
+            .unwrap_or(0)
+            .max(0)
+    }))
+}
+
+fn align_omp(
+    numbering: Numbering,
+    summaries: &[StoredSummary],
+    provenance: &[(i64, String)],
+    offset: i64,
+    session: &str,
+) -> Result<Numbering, Refusal> {
+    let first = numbering.plugin_slots().next().map_or("", |slot| slot.mid);
+    let ranges: Vec<_> = summaries
+        .iter()
+        .filter(|summary| summary.range.2 > offset)
+        .map(|summary| {
+            let (sequence, start, end, start_id, end_id) = &summary.range;
+            // A summary may start before the reset. Align only its surviving
+            // intersection with the list; its stored start remains unchanged.
+            let start_id = if *start <= offset {
+                first.to_owned()
+            } else {
+                start_id.clone()
+            };
+            (
+                *sequence,
+                start.saturating_sub(offset).max(1),
+                end - offset,
+                start_id,
+                end_id.clone(),
+            )
+        })
+        .collect();
+    numbering
+        .align_pi_ranges(&ranges, session, |after, before| {
+            let first = provenance.partition_point(|(ordinal, _)| *ordinal <= after + offset);
+            let end = provenance.partition_point(|(ordinal, _)| *ordinal < before + offset);
+            Ok(provenance[first..end]
+                .iter()
+                .map(|(ordinal, mid)| (ordinal - offset, mid.clone()))
+                .collect())
+        })
+        .map_err(numbering_error)
+}
+
+fn bind_omp_rows(out: &mut Positions<'_>, numbering: &Numbering, offset: i64) {
+    let mut exact = vec![false; out.rows.len()];
+    for (index, slot) in numbering.plugin_slots().enumerate() {
+        if let Some(&row) = slot
+            .entry
+            .as_ref()
+            .and_then(|entry| out.rows_by_entry.get(entry))
+        {
+            out.logical_ordinals[row] = Some(offset + index as i64 + 1);
+            exact[row] = true;
+        }
+    }
+    for (index, slot) in numbering.plugin_slots().enumerate() {
+        let (Some(first), Some(last)) = (slot.first, slot.through) else {
+            continue;
+        };
+        let start = out.rows_by_entry[&first];
+        let end = out.rows_by_entry[&last];
+        for ((row, exact), ordinal) in out.rows[start..=end]
+            .iter()
+            .zip(&exact[start..=end])
+            .zip(&mut out.logical_ordinals[start..=end])
+        {
+            if *exact || row.entry.is_none() {
+                continue;
+            }
+            let folded_result = row.pi.as_ref().is_some_and(|pi| {
+                pi.kind == "message"
+                    && pi.role.as_deref() == Some("toolResult")
+                    && pi.has_tool_call_id
+            });
+            // Give skipped rows the preceding plugin message's ordinal. Tool
+            // results with a call id instead belong to the plugin message that
+            // includes their content: the next user message or a synthetic one.
+            if folded_result || ordinal.is_none() {
+                *ordinal = Some(offset + index as i64 + 1);
+            }
+        }
+    }
+}
+
+fn translate_summaries(
+    out: &Positions<'_>,
+    harness: &'static str,
+    mapping: &Mapping,
+    summaries: Vec<StoredSummary>,
+    provenance: &[(i64, String)],
+) -> Result<Vec<SummaryPosition>, Refusal> {
+    let (slots, offset): (Vec<_>, _) = match mapping {
+        Mapping::Native => (Vec::new(), 0),
+        Mapping::Plugin(numbering) => (numbering.plugin_slots().collect(), 0),
+        Mapping::Omp(numbering, offset) => (numbering.plugin_slots().collect(), *offset),
+    };
+    let first_listed = slots.iter().position(|slot| slot.first.is_some());
+    let mut previous_end = 0;
+    summaries
+        .into_iter()
+        .map(|summary| {
+            let (sequence, start, end, start_id, end_id) = summary.range;
+            let unmapped = || {
+                mismatch(
+                    ListMismatchCause::OrdinalUnmapped,
+                    format!("Summary {sequence} has no mapped range."),
+                )
+            };
+            if start <= previous_end || end < start {
+                return Err(mismatch(
+                    ListMismatchCause::OrdinalUnanchored,
+                    format!("Summary {sequence} does not follow the preceding range."),
+                ));
+            }
+            previous_end = end;
+            let mut mapped = SummaryPosition {
+                id: summary.id,
+                harness,
+                sequence,
+                start_message: start,
+                end_message: end,
+                start_message_id: start_id,
+                end_message_id: end_id,
+                covered_rows: None,
+            };
+            if matches!(mapping, Mapping::Omp(_, _)) && end <= offset {
+                if out.row_for(&mapped.start_message_id).is_some()
+                    || out.row_for(&mapped.end_message_id).is_some()
+                {
+                    return Err(mismatch(
+                        ListMismatchCause::OmpOffsetConflict,
+                        format!(
+                            "Summary {sequence} lies before the OMP reset but names a listed row."
+                        ),
+                    ));
+                }
+                return Ok(mapped);
+            }
+
+            let entries = if matches!(mapping, Mapping::Native) {
+                let rows = out.native_rows(start, end).ok_or_else(|| gap(sequence))?;
+                let numbered = out.rows[rows]
+                    .iter()
+                    .filter(|row| row.entry.is_some())
+                    .count();
+                if numbered as i64 != end - start + 1 {
+                    return Err(gap(sequence));
+                }
+                let start_row = out.rows_by_entry[&(start as u64)];
+                let end_row = out.rows_by_entry[&(end as u64)];
+                if out.row_for(&mapped.start_message_id) != Some(start_row)
+                    || out.row_for(&mapped.end_message_id) != Some(end_row)
+                {
+                    return Err(unanchored(sequence));
+                }
+                (start, end)
+            } else {
+                let first = ((start - offset).max(1) - 1) as usize;
+                let end_exclusive = (end - offset) as usize;
+                let covered = slots
+                    .get(first..end_exclusive)
+                    .filter(|slots| !slots.is_empty())
+                    .ok_or_else(unmapped)?;
+                for (relative, slot) in (first..).zip(covered) {
+                    if slot.first.is_some() {
+                        continue;
+                    }
+                    let ordinal = offset + relative as i64 + 1;
+                    let exact = matches!(harness, "pi" | "omp")
+                        && slot.mid.is_empty()
+                        && has_exact_provenance(out, provenance, ordinal);
+                    let before_list = matches!(harness, "pi" | "omp")
+                        && slot.mid.is_empty()
+                        && first_listed.is_some_and(|first| relative < first);
+                    if !exact && !before_list {
+                        return Err(gap(sequence));
+                    }
+                }
+                if (start > offset && !matches_boundary(out, &covered[0], &mapped.start_message_id))
+                    || !matches_boundary(out, &covered[covered.len() - 1], &mapped.end_message_id)
+                {
+                    return Err(unanchored(sequence));
+                }
+                let first = covered
+                    .iter()
+                    .filter_map(|slot| slot.first)
+                    .min()
+                    .ok_or_else(unmapped)?;
+                let last = covered
+                    .iter()
+                    .filter_map(|slot| slot.through)
+                    .max()
+                    .ok_or_else(unmapped)?;
+                (first as i64, last as i64)
+            };
+            let rows = out.native_rows(entries.0, entries.1).ok_or_else(unmapped)?;
+            if !matches!(mapping, Mapping::Omp(_, _)) {
+                (mapped.start_message, mapped.end_message) = entries;
+            }
+            if start > offset {
+                mapped
+                    .start_message_id
+                    .clone_from(&out.rows[*rows.start()].mid);
+            }
+            mapped.end_message_id.clone_from(&out.rows[*rows.end()].mid);
+            mapped.covered_rows = Some(rows);
+            Ok(mapped)
+        })
+        .collect()
+}
+
+fn matches_boundary(out: &Positions<'_>, slot: &PluginSlot<'_>, stored: &str) -> bool {
+    slot.mid == stored
+        || match (out.row_for(slot.mid), out.row_for(stored)) {
+            (Some(expected), Some(actual)) => expected == actual,
+            (None, None) => slot.mid.is_empty(),
+            _ => false,
+        }
+}
+
+fn has_exact_provenance(out: &Positions<'_>, provenance: &[(i64, String)], ordinal: i64) -> bool {
+    let first = provenance.partition_point(|(stored, _)| *stored < ordinal);
+    provenance[first..]
+        .iter()
+        .take_while(|(stored, _)| *stored == ordinal)
+        .any(|(_, mid)| !mid.is_empty() && out.row_for(mid).is_none())
+}
+
+fn gap(sequence: i64) -> Refusal {
+    mismatch(
+        ListMismatchCause::InteriorGap,
+        format!("Summary {sequence} covers an ordinal with no listed row."),
+    )
+}
+
+fn unanchored(sequence: i64) -> Refusal {
+    mismatch(
+        ListMismatchCause::OrdinalUnanchored,
+        format!("Summary {sequence} boundary ids do not match its stored ordinals."),
+    )
+}
+
+pub(super) fn mismatch(cause: ListMismatchCause, message: impl Into<String>) -> Refusal {
+    Refusal::ListMismatch {
+        message: message.into(),
+        detail: Cause { cause },
+    }
+}
+
+pub(super) fn numbering_error(error: String) -> Refusal {
+    let cause = match error.split_once(':').map(|(code, _)| code) {
+        Some("ordinal_unanchored") => ListMismatchCause::OrdinalUnanchored,
+        Some("renumber_conflict") => ListMismatchCause::RenumberConflict,
+        Some("not_at_newest") => ListMismatchCause::NotAtNewest,
+        Some("invalid_messages")
+            if error.starts_with("invalid_messages: the list must end at the newest message") =>
+        {
+            ListMismatchCause::NotAtNewest
+        }
+        Some("invalid_messages") => ListMismatchCause::InvalidMessages,
+        Some("order_differs") => ListMismatchCause::OrderDiffers,
+        Some("added_row_first") => ListMismatchCause::AddedRowFirst,
+        Some("ordinal_unmapped") => ListMismatchCause::OrdinalUnmapped,
+        _ => ListMismatchCause::OrdinalUnanchored,
+    };
+    mismatch(cause, error)
+}
+
+fn snapshot_error(error: rusqlite::Error) -> Refusal {
+    Refusal::StoreUnavailable {
+        message: format!("Could not read the import snapshot's positions: {error}"),
+        detail: Cause {
+            cause: StoreUnavailableCause::SnapshotFailed,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn pi_list() -> ImportList {
+        ImportList {
+            messages: serde_json::from_value(json!([
+                {"mid": "u", "entry": 1, "pi": {"type": "message", "role": "user"}},
+                {"mid": "a", "entry": 2, "pi": {"type": "message", "role": "assistant"}}
+            ]))
+            .unwrap(),
+            tag_floor: None,
+            newest: Some(super::super::list::ListNewest {
+                ordinal: 2,
+                mid: "a".into(),
+                digest: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn pi_move_and_import_alignment_produce_the_same_mapping() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE schema_migrations_meta (key TEXT, value TEXT);
+            CREATE TABLE compartments (session_id TEXT, harness TEXT, sequence INTEGER,
+              start_message INTEGER, end_message INTEGER, start_message_id TEXT, end_message_id TEXT);
+            INSERT INTO compartments VALUES ('s', 'pi', 1, 1, 3, 'u', 'a');
+            CREATE TABLE message_history_source (session_id TEXT, harness TEXT, message_ordinal INTEGER, message_id TEXT);
+            INSERT INTO message_history_source VALUES ('s', 'pi', 2, 'missing');").unwrap();
+        let list = pi_list();
+        let cursor = Cursor::new(2, "a", "");
+        let numbering = || Numbering::pi(&list.messages, &cursor).unwrap();
+        let moved = numbering().align_pi(&db, "pi", "s").unwrap();
+        let imported = numbering()
+            .align_pi_ranges(
+                &[(1, 1, 3, "u".into(), "a".into())],
+                "s",
+                |after, before| {
+                    assert_eq!((after, before), (1, 3));
+                    Ok(vec![(2, "missing".into())])
+                },
+            )
+            .unwrap();
+        let slots = |numbering: &Numbering| {
+            numbering
+                .plugin_slots()
+                .map(|s| (s.mid.to_owned(), s.entry, s.first, s.through))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(slots(&imported), slots(&moved));
+        assert_eq!(slots(&moved)[1], (String::new(), None, None, None));
+        assert_eq!(imported.alignment_warnings(), moved.alignment_warnings());
+    }
+
+    #[test]
+    fn pi_import_counts_other_warnings_and_refuses_a_fallback_in_its_prefix() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE schema_migrations_meta (key TEXT, value TEXT);
+            CREATE TABLE compartments (id INTEGER, session_id TEXT, harness TEXT, sequence INTEGER,
+              start_message INTEGER, end_message INTEGER, start_message_id TEXT, end_message_id TEXT);
+            INSERT INTO compartments VALUES (1, 's', 'pi', 1, 1, 2, 'u', 'a');
+            CREATE TABLE message_history_source (session_id TEXT, harness TEXT, message_ordinal INTEGER, message_id TEXT);").unwrap();
+        let list = pi_list();
+        let source = Source {
+            harness: "pi".into(),
+            session: "s".into(),
+        };
+        let numbering = Numbering::pi(&list.messages, &Cursor::new(2, "a", "")).unwrap();
+        let record = |warnings: &[&str]| {
+            json!({
+                "state": "done", "checksum": numbering.checksum(), "alignment_warnings": warnings,
+            })
+            .to_string()
+        };
+        db.execute(
+            "INSERT INTO schema_migrations_meta VALUES (?1, ?2)",
+            params![
+                crate::move_renumber::record_key("pi", "s"),
+                record(&[
+                    "previous alignment diagnostic",
+                    "pi_alignment_fallback: summary 2 of s: old warning"
+                ]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            build(&mut db, &source, &list, None)
+                .unwrap()
+                .alignment_warnings,
+            2
+        );
+        db.execute(
+            "UPDATE schema_migrations_meta SET value = ?1",
+            [record(&[
+                "pi_alignment_fallback: summary 1 of s: retained warning",
+            ])],
+        )
+        .unwrap();
+        assert!(matches!(
+            build(&mut db, &source, &list, None),
+            Err(Refusal::ListMismatch {
+                detail: Cause {
+                    cause: ListMismatchCause::PiAlignmentFallback
+                },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn reused_numbering_errors_keep_their_wire_cause() {
+        for (error, expected) in [
+            (
+                "ordinal_unanchored: shifted",
+                ListMismatchCause::OrdinalUnanchored,
+            ),
+            (
+                "renumber_conflict: stored move",
+                ListMismatchCause::RenumberConflict,
+            ),
+            (
+                "invalid_messages: duplicate",
+                ListMismatchCause::InvalidMessages,
+            ),
+            (
+                "invalid_messages: the list must end at the newest message",
+                ListMismatchCause::NotAtNewest,
+            ),
+            (
+                "order_differs: converted order",
+                ListMismatchCause::OrderDiffers,
+            ),
+            (
+                "added_row_first: no owner",
+                ListMismatchCause::AddedRowFirst,
+            ),
+            (
+                "ordinal_unmapped: no row",
+                ListMismatchCause::OrdinalUnmapped,
+            ),
+        ] {
+            let Refusal::ListMismatch { detail, .. } = numbering_error(error.into()) else {
+                panic!("expected list_mismatch for {error}");
+            };
+            assert_eq!(detail.cause, expected, "{error}");
+        }
+    }
+}
