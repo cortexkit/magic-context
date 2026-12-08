@@ -240,6 +240,9 @@ mod entorhinal_sample_tests {
 }
 
 #[cfg(test)]
+mod install_set_reader_tests;
+
+#[cfg(test)]
 mod pack_reader_tests;
 
 #[cfg(test)]
