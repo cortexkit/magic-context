@@ -4290,9 +4290,6 @@ export function createTransform(deps: TransformDeps) {
         // Likewise for a request-tools release: its strip is persisted, so the
         // new tool list becomes the one later passes compare with.
         requestToolsRelease?.commit();
-        if (inputCap !== undefined && requestToolsModelKey && requestToolsFingerprint) {
-            recordInputCapRequestTools(sessionId, requestToolsModelKey, requestToolsFingerprint);
-        }
         if (recovery.prefix && recoveryReleased && !recoveryNormalized) {
             if (!recoveryBeforePostprocess)
                 throw new Error("Cannot release recovery without its pre-edit snapshot");
@@ -5154,6 +5151,14 @@ export function createTransform(deps: TransformDeps) {
                 sessionId,
                 `lkg_capture_declined degradations=${passOutcome.degradations.map((item) => item.site).join(",")}`,
             );
+        }
+
+        // Record every served request's tool identity, not only capped models:
+        // an uncapped model between two capped ones must still break the cap's
+        // model continuity. Recording here, after every refusal site and the
+        // LKG capture, keeps a refused pass from making the next one look warm.
+        if (requestToolsModelKey && requestToolsFingerprint) {
+            recordInputCapRequestTools(sessionId, requestToolsModelKey, requestToolsFingerprint);
         }
 
         // The request is decided and goes out carrying the saved-change counter

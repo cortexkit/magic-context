@@ -3178,7 +3178,10 @@ export function createRustModeTransform(
         };
         const finishPass = (applied: boolean, served = true): void => {
             if (served) {
-                if (inputCapOptions !== undefined && modelKey !== null && requestToolsFingerprint) {
+                // Record every served request, not only capped models: an
+                // uncapped model between two capped ones must break the cap's
+                // model continuity.
+                if (modelKey !== null && requestToolsFingerprint !== undefined) {
                     recordInputCapRequestTools(sessionId, modelKey, requestToolsFingerprint);
                 }
             }
