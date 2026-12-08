@@ -38,14 +38,15 @@
 #[cfg(test)]
 mod join_tests;
 pub(crate) mod joins;
-mod key;
-mod memories;
+pub(crate) mod key;
+pub(crate) mod memories;
 mod pace;
 mod pool;
 mod pre_read;
 mod store;
 #[cfg(test)]
 pub(crate) use key::tests::{golden_repository, GOLDEN_ROOT_COMMIT};
+pub(crate) use pool::BATCH as IMPORT_BATCH;
 pub(crate) use store::{keys_with_rows, PROJECT_COLUMNS};
 
 pub(crate) fn is_legacy_key(project: &str) -> bool {

@@ -45,7 +45,7 @@ pub(super) fn memories_table(conn: &Connection) -> rusqlite::Result<Table> {
 /// merge's review mark depends on: its memories that didn't come from
 /// `from`, whatever earlier batches of this pool moved or copied there.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Own {
+pub(crate) struct Own {
     categories: BTreeSet<String>,
     /// The normalized text of one own memory per category and stored hash.
     texts: BTreeMap<(String, String), String>,
@@ -81,12 +81,16 @@ impl Own {
             if arrived.contains(&id) {
                 continue;
             }
-            own.categories.insert(category.clone());
-            own.texts
-                .entry((category, hash))
-                .or_insert_with(|| normalized_hash(&content));
+            own.include(category, hash, &content);
         }
         Ok(own)
+    }
+
+    pub(crate) fn include(&mut self, category: String, hash: String, content: &str) {
+        self.categories.insert(category.clone());
+        self.texts
+            .entry((category, hash))
+            .or_insert_with(|| normalized_hash(content));
     }
 
     /// Whether the 0.49 plugin's project-id merge would mark `row` for
@@ -126,19 +130,29 @@ pub(super) fn live_duplicate(
     row: &Row,
     to: &str,
 ) -> rusqlite::Result<Option<Row>> {
+    find_live_duplicate(conn, table, row, to, row.int("id"))
+}
+
+fn find_live_duplicate(
+    conn: &Connection,
+    table: &Table,
+    row: &Row,
+    to: &str,
+    exclude: Option<i64>,
+) -> rusqlite::Result<Option<Row>> {
     let found = super::store::rows(
         conn,
         table,
         &format!(
             "level = ? AND owner_id = ? AND category = ? AND normalized_hash = ?
-               AND id <> ? AND {LIVE} ORDER BY id LIMIT 1"
+               AND id IS NOT ? AND {LIVE} ORDER BY id LIMIT 1"
         ),
         &[
             row.get("level").clone(),
             Value::Text(to.to_owned()),
             row.get("category").clone(),
             row.get("normalized_hash").clone(),
-            row.get("id").clone(),
+            exclude.map_or(Value::Null, Value::Integer),
         ],
     )?;
     Ok(found.into_iter().next())
@@ -169,7 +183,13 @@ fn inherit_safety(
 /// `merged_from` in the module's form, a JSON array of ids, with `id`
 /// added. A value the 0.49 plugin wrote (ids joined by commas) is read too.
 fn merged_from_with(current: Option<&str>, id: i64) -> String {
-    let mut ids: BTreeSet<i64> = BTreeSet::new();
+    let mut ids = merged_ids(current);
+    ids.insert(id);
+    serde_json::to_string(&ids).expect("ids serialize")
+}
+
+pub(crate) fn merged_ids(current: Option<&str>) -> BTreeSet<i64> {
+    let mut ids = BTreeSet::new();
     if let Some(current) = current.filter(|text| !text.trim().is_empty()) {
         match serde_json::from_str::<Vec<serde_json::Value>>(current) {
             Ok(values) => ids.extend(values.iter().filter_map(serde_json::Value::as_i64)),
@@ -180,19 +200,16 @@ fn merged_from_with(current: Option<&str>, id: i64) -> String {
             ),
         }
     }
-    ids.insert(id);
-    serde_json::to_string(&ids.into_iter().collect::<Vec<_>>()).expect("ids serialize")
+    ids
 }
 
 /// The survivor of a collision takes `source`'s history: the 0.49 merge's
-/// collision branch, minus archiving the source. `verifications_of` names
-/// the memory whose verification rows the survivor takes, and
-/// `absorbed` the id its `merged_from` records.
+/// collision branch, minus archiving the source. `absorbed` is the id its
+/// `merged_from` records. Verification rows are merged separately.
 fn absorb(
     conn: &Connection,
     survivor: &Row,
     source: &Row,
-    verifications_of: i64,
     absorbed: i64,
     now: i64,
 ) -> rusqlite::Result<()> {
@@ -261,21 +278,6 @@ fn absorb(
             ],
         )?;
     }
-    run(
-        conn,
-        "INSERT INTO memory_verifications (memory_id, file_path, verified_at, mapped_at, mapping_origin)
-         SELECT ?1, file_path, verified_at, mapped_at, mapping_origin
-           FROM memory_verifications WHERE memory_id = ?2
-         ON CONFLICT(memory_id, file_path) DO UPDATE SET
-             verified_at = MAX(memory_verifications.verified_at, excluded.verified_at),
-             mapped_at = MAX(memory_verifications.mapped_at, excluded.mapped_at),
-             mapping_origin = CASE
-                 WHEN excluded.mapped_at >= memory_verifications.mapped_at
-                     THEN excluded.mapping_origin
-                 ELSE memory_verifications.mapping_origin
-             END",
-        params![target, verifications_of],
-    )?;
     if merged_seen != target_seen || survivor.text("status").is_none() {
         // The seen count is bookkeeping. A survivor without a status becomes
         // active, which changes its meaning, so only then `updated_at` moves.
@@ -313,6 +315,41 @@ fn absorb(
         ],
     )?;
     Ok(())
+}
+
+const VERIFICATION_UPSERT: &str = "ON CONFLICT(memory_id, file_path) DO UPDATE SET
+    verified_at = MAX(memory_verifications.verified_at, excluded.verified_at),
+    mapped_at = MAX(memory_verifications.mapped_at, excluded.mapped_at),
+    mapping_origin = CASE WHEN excluded.mapped_at >= memory_verifications.mapped_at
+                          THEN excluded.mapping_origin ELSE memory_verifications.mapping_origin END";
+
+fn absorb_verifications(conn: &Connection, target: i64, source: i64) -> rusqlite::Result<()> {
+    run(
+        conn,
+        &format!(
+            "INSERT INTO memory_verifications
+                     (memory_id, file_path, verified_at, mapped_at, mapping_origin)
+                  SELECT ?1, file_path, verified_at, mapped_at, mapping_origin
+                    FROM memory_verifications WHERE memory_id = ?2 {VERIFICATION_UPSERT}"
+        ),
+        params![target, source],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn import_verification(
+    conn: &Connection,
+    target: i64,
+    rowid: i64,
+) -> rusqlite::Result<String> {
+    conn.prepare_cached(&format!(
+        "INSERT INTO memory_verifications
+            (memory_id, file_path, verified_at, mapped_at, mapping_origin)
+         SELECT ?1, file_path, verified_at, mapped_at, mapping_origin
+           FROM import_source.memory_verifications WHERE rowid = ?2 {VERIFICATION_UPSERT}
+         RETURNING json_array(memory_id, file_path)"
+    ))?
+    .query_row(params![target, rowid], |row| row.get(0))
 }
 
 /// The metadata the 0.49 merge left on a memory to look at: the key it
@@ -410,13 +447,14 @@ pub(super) fn move_some(
         };
         match duplicate {
             Some(survivor) if same_text(&survivor, source) => {
-                absorb(conn, &survivor, source, id, id, now)?;
+                absorb(conn, &survivor, source, id, now)?;
+                let survivor_id = survivor.int("id").expect("a memory has an id");
+                absorb_verifications(conn, survivor_id, id)?;
                 run(
                     conn,
                     "DELETE FROM memory_verifications WHERE memory_id = ?1",
                     [id],
                 )?;
-                let survivor_id = survivor.int("id").expect("a memory has an id");
                 // Archived and pointing at the survivor, the duplicate is no
                 // longer the live claim: that is an edit. It moves with the
                 // rest, so the project's history keeps it.
@@ -492,6 +530,151 @@ pub(super) struct Made {
 /// The columns by which one memory points at another.
 const POINTERS: [&str; 2] = ["superseded_by_memory_id", "overrides_memory_id"];
 
+struct CopyTarget<'a> {
+    from: &'a str,
+    to: &'a str,
+    own: &'a Own,
+    now: i64,
+    attached_source: bool,
+}
+
+fn copy_one(
+    conn: &Connection,
+    table: &Table,
+    source: &Row,
+    target: &CopyTarget<'_>,
+) -> rusqlite::Result<(i64, Option<i64>)> {
+    let id = source.int("id").expect("a memory has an id");
+    let CopyTarget {
+        from,
+        to,
+        own,
+        now,
+        attached_source,
+    } = *target;
+    let mut overrides = vec![
+        ("owner_id", Value::Text(to.to_owned())),
+        (
+            "source_project_id",
+            match source.text("source_project_id") {
+                Some(project) if project == from => Value::Text(to.to_owned()),
+                _ => source.get("source_project_id").clone(),
+            },
+        ),
+    ];
+    if attached_source {
+        // Snapshot ids are not local references, even if an equal integer
+        // happens to exist locally. The importer resolves them through origins.
+        overrides.extend(POINTERS.into_iter().map(|column| (column, Value::Null)));
+        overrides.extend([
+            ("merged_from", Value::Null),
+            ("overrides_revision", Value::Null),
+            ("global_id", Value::Null),
+        ]);
+    }
+    let mut flagged = own.needs_review(source);
+    let duplicate = if is_live(source) {
+        find_live_duplicate(conn, table, source, to, (!attached_source).then_some(id))?
+    } else {
+        None
+    };
+    let mut review_hash = None;
+    let survivor = match duplicate {
+        Some(survivor) if same_text(&survivor, source) => {
+            let survivor_id = survivor.int("id").expect("a memory has an id");
+            overrides.push(("status", Value::Text("archived".into())));
+            overrides.push(("superseded_by_memory_id", Value::Integer(survivor_id)));
+            overrides.push(("updated_at", Value::Integer(now)));
+            Some(survivor)
+        }
+        Some(_) => {
+            let mut hash = conflict_hash(source, id);
+            if attached_source {
+                // A previous local writer may already have used the suffix
+                // derived from this snapshot's id. Never try that live key.
+                let mut taken = conn.prepare_cached(&format!(
+                    "SELECT 1 FROM memories WHERE level = ?1 AND owner_id = ?2
+                       AND category = ?3 AND normalized_hash = ?4 AND {LIVE}"
+                ))?;
+                while taken.exists(params![
+                    source.get("level"),
+                    to,
+                    source.get("category"),
+                    hash
+                ])? {
+                    hash.push(':');
+                }
+            }
+            overrides.push(("normalized_hash", Value::Text(hash)));
+            review_hash = source.text("normalized_hash");
+            flagged = false;
+            None
+        }
+        None => None,
+    };
+    let copy: i64 = insert_copy(conn, table, source, &overrides)?
+        .parse()
+        .expect("a memory copy has an integer id");
+    let survivor = if let Some(survivor) = &survivor {
+        absorb(conn, survivor, source, copy, now)?;
+        let survivor_id = survivor.int("id").expect("a memory has an id");
+        if !attached_source {
+            absorb_verifications(conn, survivor_id, id)?;
+        }
+        Some(survivor_id)
+    } else {
+        None
+    };
+    if review_hash.is_some() || flagged {
+        mark_review(conn, copy, from, review_hash)?;
+    }
+    Ok((copy, survivor))
+}
+
+/// A copy reads its values from the private snapshot, but evaluates live
+/// collisions against the main store. Origins and children belong to the caller.
+pub(crate) struct ImportMemoryTable(Table);
+
+impl ImportMemoryTable {
+    pub(crate) fn load(conn: &Connection) -> rusqlite::Result<Self> {
+        memories_table(conn).map(Self)
+    }
+
+    pub(crate) fn copy(
+        &self,
+        conn: &Connection,
+        source_id: i64,
+        from: &str,
+        to: &str,
+        own: &Own,
+        now: i64,
+    ) -> rusqlite::Result<i64> {
+        let source = conn
+            .prepare_cached("SELECT * FROM import_source.memories WHERE id = ?1")?
+            .query_row([source_id], |row| {
+                self.0
+                    .columns
+                    .iter()
+                    .map(|name| Ok((name.clone(), row.get(name.as_str())?)))
+                    .collect::<rusqlite::Result<_>>()
+                    .map(Row)
+            })?;
+        let (copy, _) = copy_one(
+            conn,
+            &self.0,
+            &source,
+            &CopyTarget {
+                from,
+                to,
+                own,
+                now,
+                attached_source: true,
+            },
+        )?;
+        Ok(copy)
+    }
+}
+
 /// Copy `sources`, memories of `from`, to `to` as new rows, with the rows
 /// that hang off them. Every source gets a copy, so references between the
 /// sources can point at the copies ([`Copies::record`]): a copy that
@@ -521,48 +704,18 @@ pub(super) fn copy_some(
         .collect::<rusqlite::Result<_>>()?;
     for source in sources {
         let id = source.int("id").expect("a memory has an id");
-        let mut overrides = vec![
-            ("owner_id", Value::Text(to.to_owned())),
-            (
-                "source_project_id",
-                match source.text("source_project_id") {
-                    Some(project) if project == from => Value::Text(to.to_owned()),
-                    _ => source.get("source_project_id").clone(),
-                },
-            ),
-        ];
-        let mut flagged = own.needs_review(source);
-        let duplicate = if is_live(source) {
-            live_duplicate(conn, &table, source, to)?
-        } else {
-            None
-        };
-        let mut review_hash = None;
-        let survivor = match duplicate {
-            Some(survivor) if same_text(&survivor, source) => {
-                let survivor_id = survivor.int("id").expect("a memory has an id");
-                overrides.push(("status", Value::Text("archived".into())));
-                overrides.push(("superseded_by_memory_id", Value::Integer(survivor_id)));
-                overrides.push(("updated_at", Value::Integer(now)));
-                Some(survivor)
-            }
-            Some(_) => {
-                overrides.push(("normalized_hash", Value::Text(conflict_hash(source, id))));
-                review_hash = source.text("normalized_hash");
-                flagged = false;
-                None
-            }
-            None => None,
-        };
-        let copy: i64 = insert_copy(conn, &table, source, &overrides)?
-            .parse()
-            .expect("a memory copy has an integer id");
-        if let Some(survivor) = &survivor {
-            absorb(conn, survivor, source, id, copy, now)?;
-        }
-        if review_hash.is_some() || flagged {
-            mark_review(conn, copy, from, review_hash)?;
-        }
+        let (copy, survivor) = copy_one(
+            conn,
+            &table,
+            source,
+            &CopyTarget {
+                from,
+                to,
+                own,
+                now,
+                attached_source: false,
+            },
+        )?;
         log(
             conn,
             from,

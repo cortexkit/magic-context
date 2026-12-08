@@ -1,0 +1,721 @@
+//! Copy a project's memories and the shared user memories from a 0.49 store.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use cortexkit_role_compaction::wire::Refusal;
+use rusqlite::{
+    params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior,
+};
+use serde_json::json;
+
+use super::origins::SourceKey;
+use super::snapshot::{self, Snapshot};
+use super::wire::{ProjectCounts, ProjectDone, ProjectParams};
+use crate::context_db::ContextDb;
+use crate::legacy_projects::{key, memories, IMPORT_BATCH};
+
+const BATCH_LIMIT: i64 = IMPORT_BATCH as i64;
+
+/// Copy the memory portion of `import.project`. Pass the operation's own
+/// module store handle; its connection hosts the attached private snapshot.
+pub async fn project(
+    params: ProjectParams,
+    old_store_path: &Path,
+    module: Arc<ContextDb>,
+) -> Result<ProjectDone, Refusal> {
+    let old_store_path = old_store_path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        project_blocking(&params, &old_store_path, &module, |folder| {
+            key::with_git(folder, key::GIT_TIMEOUT)
+        })
+    })
+    .await
+    .map_err(internal)?
+}
+
+fn project_blocking(
+    params: &ProjectParams,
+    old_store_path: &Path,
+    module: &ContextDb,
+    git_key: impl Fn(&Path) -> Result<String, String>,
+) -> Result<ProjectDone, Refusal> {
+    let mut done = ProjectDone {
+        memories: 0,
+        notes: 0,
+        primers: 0,
+        commits: 0,
+        user_memories: 0,
+        already_present: ProjectCounts::default(),
+    };
+    let Some(snapshot) = snapshot::take(old_store_path, module).map_err(wire_refusal)? else {
+        return Ok(done);
+    };
+    let keys = resolve_keys(&params.folders, git_key)?;
+    module
+        .with_connection(|conn| {
+            with_snapshot(conn, &snapshot, |conn| {
+                select_sources(conn, &params.project_id, &keys)?;
+                copy_memories(conn, params, &mut done)?;
+                remap_references(conn, &params.import_id)?;
+                copy_children(conn, &params.import_id)
+            })
+        })
+        .map_err(store_error)?;
+    Ok(done)
+}
+
+fn resolve_keys(
+    folders: &[String],
+    git_key: impl Fn(&Path) -> Result<String, String>,
+) -> Result<BTreeSet<String>, Refusal> {
+    let mut keys = BTreeSet::new();
+    for folder in folders.iter().collect::<BTreeSet<_>>() {
+        let path = Path::new(folder);
+        let unavailable = |reason: String| {
+            Refusal::new(
+                "folder_key_unavailable",
+                "The folder has no legacy project key.",
+                Some(json!({ "folder": folder, "reason": reason })),
+            )
+        };
+        if !path.is_dir() {
+            return Err(unavailable(
+                "the path is not a folder on this machine".into(),
+            ));
+        }
+        keys.insert(match key::without_git(path) {
+            key::Probe::Known(key) => key,
+            key::Probe::NeedsGit => git_key(path).map_err(unavailable)?,
+        });
+    }
+    Ok(keys)
+}
+
+fn with_snapshot<T>(
+    conn: &mut Connection,
+    snapshot: &Snapshot,
+    apply: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    conn.execute(
+        "ATTACH DATABASE CAST(?1 AS TEXT) AS import_source",
+        [snapshot.path().as_os_str().as_encoded_bytes()],
+    )?;
+    let result = apply(conn);
+    let clean = conn.execute_batch("DROP TABLE IF EXISTS temp.import_memory_sources;");
+    let detach = conn.execute_batch("DETACH DATABASE import_source;");
+    let value = result?;
+    clean?;
+    detach?;
+    Ok(value)
+}
+
+fn wire_refusal(error: super::wire::Refusal) -> Refusal {
+    match error {
+        super::wire::Refusal::Busy { message, detail } => {
+            Refusal::new("busy", &message, Some(json!(detail)))
+        }
+        super::wire::Refusal::StoreUnavailable { message, detail } => {
+            Refusal::new("store_unavailable", &message, Some(json!(detail)))
+        }
+        other => internal(format_args!("unexpected snapshot refusal: {other:?}")),
+    }
+}
+
+fn store_error(error: rusqlite::Error) -> Refusal {
+    if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) {
+        Refusal::new(
+            "busy",
+            "The import store is busy.",
+            Some(json!({
+                "retry_after_ms": super::service::RETRY_AFTER_MS
+            })),
+        )
+    } else {
+        internal(error)
+    }
+}
+
+fn internal(error: impl std::fmt::Display) -> Refusal {
+    tracing::error!(%error, "could not import project memories");
+    Refusal::new("internal", "Could not import project memories.", None)
+}
+
+fn select_sources(
+    conn: &Connection,
+    project: &str,
+    keys: &BTreeSet<String>,
+) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE import_memory_sources (
+            id INTEGER PRIMARY KEY, source_owner TEXT NOT NULL, namespace TEXT NOT NULL,
+            source_table TEXT NOT NULL, source_key TEXT NOT NULL
+         );",
+    )?;
+    // Migration preserves project ids but allocates fresh snapshot ids for
+    // user memories. Only their original ids have meaning across snapshots.
+    conn.execute(
+        "INSERT INTO temp.import_memory_sources
+         SELECT id, owner_id, ?1, 'memories', CAST(id AS TEXT)
+           FROM import_source.memories
+          WHERE level = 'project' AND owner_id IN (SELECT value FROM json_each(?2))
+         UNION ALL
+         SELECT id, owner_id, 'user', 'user_memories', CAST(user_id AS TEXT)
+           FROM (SELECT id, owner_id, CASE WHEN json_valid(metadata_json)
+                          THEN json_extract(metadata_json, '$.user_memory_id') END AS user_id
+                   FROM import_source.memories WHERE level = 'global' AND owner_id = 'self')
+          WHERE typeof(user_id) = 'integer'",
+        params![project, json!(keys).to_string()],
+    )?;
+    Ok(())
+}
+
+struct MemorySource {
+    id: i64,
+    owner: String,
+    namespace: String,
+    table: String,
+    key: String,
+}
+
+impl MemorySource {
+    fn origin(&self) -> SourceKey<'_> {
+        SourceKey {
+            namespace: &self.namespace,
+            table: &self.table,
+            key: &self.key,
+        }
+    }
+}
+
+fn copy_memories(
+    conn: &mut Connection,
+    params: &ProjectParams,
+    done: &mut ProjectDone,
+) -> rusqlite::Result<()> {
+    let table = memories::ImportMemoryTable::load(conn)?;
+    let now = crate::memory_writes::now_ms();
+    let mut own = BTreeMap::new();
+    batches(conn, |tx, after| {
+        let rows: Vec<MemorySource> = tx
+            .prepare_cached(
+                "SELECT id, source_owner, namespace, source_table, source_key
+               FROM temp.import_memory_sources WHERE id > ?1 ORDER BY id LIMIT ?2",
+            )?
+            .query_map(params![after, BATCH_LIMIT], |row| {
+                Ok(MemorySource {
+                    id: row.get(0)?,
+                    owner: row.get(1)?,
+                    namespace: row.get(2)?,
+                    table: row.get(3)?,
+                    key: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        for row in &rows {
+            let (level, to, copied, skipped) = if row.table == "user_memories" {
+                (
+                    "global",
+                    "self",
+                    &mut done.user_memories,
+                    &mut done.already_present.user_memories,
+                )
+            } else {
+                (
+                    "project",
+                    params.project_id.as_str(),
+                    &mut done.memories,
+                    &mut done.already_present.memories,
+                )
+            };
+            match row.origin().find(tx)? {
+                Some(origin) if origin.import_id != params.import_id => *skipped += 1,
+                Some(_) => *copied += 1,
+                None => {
+                    let own = match own.entry((level, row.owner.clone())) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(own_before_copy(tx, row, level, to)?)
+                        }
+                    };
+                    let copy = table.copy(tx, row.id, &row.owner, to, own, now)?;
+                    row.origin()
+                        .record(tx, &copy.to_string(), &params.import_id)?;
+                    *copied += 1;
+                }
+            }
+        }
+        Ok(rows.last().map(|row| row.id))
+    })
+}
+
+fn own_before_copy(
+    tx: &Transaction<'_>,
+    source: &MemorySource,
+    level: &str,
+    to: &str,
+) -> rusqlite::Result<memories::Own> {
+    // Like the mover's Own, this includes archived destination rows for
+    // review, but excludes copies from this source pool regardless of when
+    // their origins were recorded. Only live rows can be duplicates.
+    let mut statement = tx.prepare_cached(
+        "SELECT category, normalized_hash, content FROM main.memories AS m
+         WHERE level = ?1 AND owner_id = ?2 AND id NOT IN (
+            SELECT CAST(o.destination_key AS INTEGER) FROM mc_import_origins AS o
+              JOIN temp.import_memory_sources AS s USING (namespace, source_table, source_key)
+             WHERE o.namespace = ?3 AND o.source_table = ?4 AND s.source_owner = ?5
+         ) ORDER BY id",
+    )?;
+    let mut rows = statement.query(params![
+        level,
+        to,
+        source.namespace,
+        source.table,
+        source.owner
+    ])?;
+    let mut own = memories::Own::default();
+    while let Some(row) = rows.next()? {
+        own.include(row.get(0)?, row.get(1)?, &row.get::<_, String>(2)?);
+    }
+    Ok(own)
+}
+
+fn batches(
+    conn: &mut Connection,
+    mut batch: impl FnMut(&Transaction<'_>, i64) -> rusqlite::Result<Option<i64>>,
+) -> rusqlite::Result<()> {
+    let mut after = i64::MIN;
+    loop {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let next = batch(&tx, after)?;
+        tx.commit()?;
+        match next {
+            Some(id) => after = id,
+            None => return Ok(()),
+        }
+    }
+}
+
+fn local_id(tx: &Transaction<'_>, source: i64) -> rusqlite::Result<Option<i64>> {
+    let key = tx.prepare_cached(
+        "SELECT namespace, source_table, source_key FROM temp.import_memory_sources WHERE id = ?1"
+    )?.query_row([source], |row| Ok((
+        row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+    ))).optional()?;
+    let Some((namespace, table, key)) = key else {
+        return Ok(None);
+    };
+    let origin = SourceKey {
+        namespace: &namespace,
+        table: &table,
+        key: &key,
+    }
+    .find(tx)?;
+    let Some(origin) = origin else {
+        return Ok(None);
+    };
+    tx.prepare_cached("SELECT id FROM main.memories WHERE id = CAST(?1 AS INTEGER)")?
+        .query_row([origin.destination_key], |row| row.get(0))
+        .optional()
+}
+
+struct References {
+    id: i64,
+    copy: i64,
+    superseded_by: Option<i64>,
+    overrides: Option<i64>,
+    overrides_revision: Option<i64>,
+    merged_from: Option<String>,
+    local_merged_from: Option<String>,
+}
+
+fn remap_references(conn: &mut Connection, import_id: &str) -> rusqlite::Result<()> {
+    // All copies now have origins, including later source ids. A retry of an
+    // interrupted request can finish the pointers without copying rows again.
+    batches(conn, |tx, after| {
+        let rows: Vec<References> = tx
+            .prepare_cached(
+                "SELECT s.id, d.id, old.superseded_by_memory_id, old.overrides_memory_id,
+                    old.overrides_revision, old.merged_from, d.merged_from
+               FROM temp.import_memory_sources AS s
+               JOIN mc_import_origins USING (namespace, source_table, source_key)
+               JOIN import_source.memories AS old ON old.id = s.id
+               JOIN main.memories AS d ON d.id = CAST(destination_key AS INTEGER)
+              WHERE s.id > ?1 AND import_id = ?2
+                AND (old.superseded_by_memory_id IS NOT NULL OR old.overrides_memory_id IS NOT NULL
+                     OR old.merged_from IS NOT NULL)
+              ORDER BY s.id LIMIT ?3",
+            )?
+            .query_map(params![after, import_id, BATCH_LIMIT], |row| {
+                Ok(References {
+                    id: row.get(0)?,
+                    copy: row.get(1)?,
+                    superseded_by: row.get(2)?,
+                    overrides: row.get(3)?,
+                    overrides_revision: row.get(4)?,
+                    merged_from: row.get(5)?,
+                    local_merged_from: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        for row in &rows {
+            let resolve = |id: Option<i64>| {
+                id.map(|id| local_id(tx, id))
+                    .transpose()
+                    .map(Option::flatten)
+            };
+            let superseded_by = resolve(row.superseded_by)?;
+            let overrides = resolve(row.overrides)?;
+            let mut merged = memories::merged_ids(row.local_merged_from.as_deref());
+            let before = merged.len();
+            for source in memories::merged_ids(row.merged_from.as_deref()) {
+                merged.extend(local_id(tx, source)?);
+            }
+            let merged_from = (merged.len() > before).then(|| json!(merged).to_string());
+            // A collision already points at the live survivor, and that
+            // pointer takes precedence over any relationship in the snapshot.
+            tx.prepare_cached(
+                "UPDATE memories SET
+                    superseded_by_memory_id = COALESCE(superseded_by_memory_id, ?1),
+                    overrides_revision = CASE WHEN overrides_memory_id IS NULL AND ?2 IS NOT NULL
+                                              THEN ?3 ELSE overrides_revision END,
+                    overrides_memory_id = COALESCE(overrides_memory_id, ?2),
+                    merged_from = COALESCE(?4, merged_from)
+                  WHERE id = ?5 AND ((superseded_by_memory_id IS NULL AND ?1 IS NOT NULL)
+                     OR (overrides_memory_id IS NULL AND ?2 IS NOT NULL) OR ?4 IS NOT NULL)",
+            )?
+            .execute(params![
+                superseded_by,
+                overrides,
+                row.overrides_revision,
+                merged_from,
+                row.copy
+            ])?;
+        }
+        Ok(rows.last().map(|row| row.id))
+    })
+}
+
+struct Child {
+    table: &'static str,
+    parent: &'static str,
+    other_parent: Option<&'static str>,
+    source_key: &'static str,
+    insert: &'static str,
+}
+
+const CHILDREN: &[Child] = &[
+    Child {
+        table: "memory_history", parent: "memory_id", other_parent: None,
+        source_key: "CAST(c.id AS TEXT)",
+        insert: "INSERT INTO memory_history
+                   (memory_id, revision, previous_text, applied_at, reason, evidence_json,
+                    source_ids_json, decision_key, after_text, before_json, after_json)
+                 SELECT ?1, revision, previous_text, applied_at, reason, evidence_json,
+                        source_ids_json, decision_key, after_text, before_json, after_json
+                   FROM import_source.memory_history WHERE rowid = ?3 RETURNING CAST(id AS TEXT)",
+    },
+    Child {
+        table: "memory_clause_evidence", parent: "memory_id", other_parent: None,
+        source_key: "json_array(c.memory_id, c.revision, c.clause_ordinal)",
+        insert: "INSERT INTO memory_clause_evidence
+                    (memory_id, revision, clause_ordinal, text_hash, evidence_json)
+                 SELECT ?1, revision, clause_ordinal, text_hash, evidence_json
+                   FROM import_source.memory_clause_evidence WHERE rowid = ?3
+                 RETURNING json_array(memory_id, revision, clause_ordinal)",
+    },
+    Child {
+        table: "memory_embeddings", parent: "memory_id", other_parent: None,
+        source_key: "json_array(c.memory_id, c.model_id)",
+        insert: "INSERT INTO memory_embeddings (memory_id, model_id, embedding)
+                 SELECT ?1, model_id, embedding FROM import_source.memory_embeddings WHERE rowid = ?3
+                 RETURNING json_array(memory_id, model_id)",
+    },
+    Child {
+        table: "memory_verifications", parent: "memory_id", other_parent: None,
+        source_key: "json_array(c.memory_id, c.file_path)", insert: "",
+    },
+    Child {
+        table: "memory_successor_links", parent: "source_id", other_parent: Some("successor_id"),
+        source_key: "json_array(c.source_id, c.successor_id)",
+        insert: "INSERT INTO memory_successor_links (source_id, successor_id, decision_key)
+                 SELECT ?1, ?2, decision_key FROM import_source.memory_successor_links WHERE rowid = ?3
+                 ON CONFLICT(source_id, successor_id) DO NOTHING RETURNING json_array(source_id, successor_id)",
+    },
+    Child {
+        table: "memory_conflict_links", parent: "left_id", other_parent: Some("right_id"),
+        source_key: "json_array(c.left_id, c.right_id)",
+        insert: "INSERT INTO memory_conflict_links (left_id, right_id, decision_key)
+                 SELECT min(?1, ?2), max(?1, ?2), decision_key
+                   FROM import_source.memory_conflict_links WHERE rowid = ?3
+                 ON CONFLICT(left_id, right_id) DO NOTHING RETURNING json_array(left_id, right_id)",
+    },
+];
+
+struct ChildSource {
+    rowid: i64,
+    namespace: String,
+    key: String,
+    parent: i64,
+    other_parent: Option<i64>,
+}
+
+fn copy_children(conn: &mut Connection, import_id: &str) -> rusqlite::Result<()> {
+    for child in CHILDREN {
+        let verification = child.table == "memory_verifications";
+        let (other, second_join) = child.other_parent.map_or_else(
+            || ("NULL", String::new()),
+            |other| {
+                (
+                    "r.target",
+                    format!(
+                        "JOIN copies AS r ON r.source = c.{other} AND r.namespace = l.namespace"
+                    ),
+                )
+            },
+        );
+        let parent = if verification {
+            "l.verification_target"
+        } else {
+            "l.target"
+        };
+        // Verifications of a live source archived on collision go to its
+        // survivor. The snapshot's archived rows keep their own verifications.
+        let query = format!(
+            "WITH copies AS NOT MATERIALIZED (
+                 SELECT s.id AS source, s.namespace, m.id AS target,
+                        CASE WHEN m.status = 'archived' AND
+                                  (old.status IS NULL OR old.status IN ('active', 'permanent'))
+                             THEN COALESCE(survivor.id, m.id) ELSE m.id END AS verification_target
+                   FROM temp.import_memory_sources AS s
+                   JOIN mc_import_origins USING (namespace, source_table, source_key)
+                   JOIN main.memories AS m ON m.id = CAST(destination_key AS INTEGER)
+                   JOIN import_source.memories AS old ON old.id = s.id
+                   LEFT JOIN main.memories AS survivor ON survivor.id = m.superseded_by_memory_id
+             )
+             SELECT c.rowid, l.namespace, {source_key}, {parent}, {other}
+               FROM import_source.{table} AS c
+               JOIN copies AS l ON l.source = c.{source_parent} {second_join}
+              WHERE c.rowid > ?1 ORDER BY c.rowid LIMIT ?2",
+            source_key = child.source_key,
+            table = child.table,
+            source_parent = child.parent,
+        );
+        batches(conn, |tx, after| {
+            let rows: Vec<ChildSource> = tx
+                .prepare_cached(&query)?
+                .query_map(params![after, BATCH_LIMIT], |row| {
+                    Ok(ChildSource {
+                        rowid: row.get(0)?,
+                        namespace: row.get(1)?,
+                        key: row.get(2)?,
+                        parent: row.get(3)?,
+                        other_parent: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for row in &rows {
+                let origin = SourceKey {
+                    table: child.table,
+                    key: &row.key,
+                    namespace: &row.namespace,
+                };
+                if origin.find(tx)?.is_some() {
+                    continue;
+                }
+                let destination = if verification {
+                    Some(memories::import_verification(tx, row.parent, row.rowid)?)
+                } else {
+                    tx.prepare_cached(child.insert)?
+                        .query_row(params![row.parent, row.other_parent, row.rowid], |row| {
+                            row.get::<_, String>(0)
+                        })
+                        .optional()?
+                };
+                if let Some(destination) = destination {
+                    origin.record(tx, &destination, import_id)?;
+                }
+            }
+            Ok(rows.last().map(|row| row.rowid))
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEGACY: &str = include_str!("../../testdata/context-schema.sql");
+
+    fn legacy(path: &Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(&LEGACY.replace(":applied_at", "0"))
+            .unwrap();
+        conn
+    }
+
+    fn request(folder: &Path) -> ProjectParams {
+        ProjectParams {
+            project_id: "pj-project".into(),
+            import_id: "first".into(),
+            folders: vec![folder.display().to_string()],
+        }
+    }
+
+    #[test]
+    fn git_timeout_refuses_all_rows_and_subfolders_share_the_checkout_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("checkout");
+        crate::legacy_projects::golden_repository(&repo);
+        let old_path = dir.path().join("context.db");
+        let old = legacy(&old_path);
+        old.execute(
+            "INSERT INTO memories (project_path, category, content, normalized_hash,
+                                   first_seen_at, created_at, updated_at, last_seen_at)
+             VALUES (?1, 'CONSTRAINTS', 'from git', 'hash', 1, 1, 1, 1)",
+            [format!(
+                "git:{}",
+                crate::legacy_projects::GOLDEN_ROOT_COMMIT
+            )],
+        )
+        .unwrap();
+        old.execute(
+            "INSERT INTO user_memories (content, promoted_at, created_at, updated_at)
+                       VALUES ('user entry', 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+        let db = ContextDb::create(&dir.path().join("mc.db")).unwrap();
+        let params = request(&repo);
+        // Inject a timeout at the git boundary so the test isn't at the mercy
+        // of a host command's speed or the process-wide PATH.
+        let failed = project_blocking(&params, &old_path, &db, |folder| {
+            assert_eq!(folder, repo);
+            Err("git did not finish within 5000 ms".into())
+        })
+        .unwrap_err();
+        assert_eq!(failed.code, "folder_key_unavailable");
+        assert_eq!(
+            db.with_connection(|conn| conn
+                .query_row("SELECT count(*) FROM memories", [], |row| row
+                    .get::<_, i64>(0)))
+                .unwrap(),
+            0
+        );
+        let params = ProjectParams {
+            folders: vec![
+                repo.display().to_string(),
+                repo.join("sub").display().to_string(),
+            ],
+            ..params
+        };
+        let done = project_blocking(&params, &old_path, &db, |folder| {
+            key::with_git(folder, key::GIT_TIMEOUT)
+        })
+        .unwrap();
+        assert_eq!((done.memories, done.user_memories), (1, 1));
+    }
+
+    #[test]
+    fn chat_retirement_keeps_project_and_user_origins() {
+        use crate::retire::delete::{delete_session, Target};
+
+        let dir = tempfile::tempdir().unwrap();
+        let old_path = dir.path().join("context.db");
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let old = legacy(&old_path);
+        old.execute(
+            "INSERT INTO memories (project_path, category, content, normalized_hash, source_session_id,
+                                   first_seen_at, created_at, updated_at, last_seen_at)
+             VALUES (?1, 'CONSTRAINTS', 'from chat', 'hash', 'chat-id', 1, 1, 1, 1)",
+            [key::directory_key(&folder)],
+        ).unwrap();
+        old.execute(
+            "INSERT INTO user_memories (content, promoted_at, created_at, updated_at)
+                       VALUES ('user entry', 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+        let db = ContextDb::create(&dir.path().join("mc.db")).unwrap();
+        let mut params = request(&folder);
+        project_blocking(&params, &old_path, &db, |_| unreachable!("outside git")).unwrap();
+        db.with_connection(|conn| {
+            delete_session(
+                conn,
+                Target {
+                    session: "chat-id",
+                    agent: "agent-id",
+                },
+            )
+        })
+        .unwrap();
+        params.import_id = "after-retirement".into();
+        let retired =
+            project_blocking(&params, &old_path, &db, |_| unreachable!("outside git")).unwrap();
+        assert_eq!(
+            (
+                retired.memories,
+                retired.user_memories,
+                retired.already_present.memories,
+                retired.already_present.user_memories
+            ),
+            (0, 0, 1, 1)
+        );
+
+        db.with_connection(|conn| conn.execute("DELETE FROM memories WHERE level = 'project'", []))
+            .unwrap();
+        params.import_id = "after-user-deletion".into();
+        let deleted =
+            project_blocking(&params, &old_path, &db, |_| unreachable!("outside git")).unwrap();
+        assert_eq!((deleted.memories, deleted.already_present.memories), (0, 1));
+    }
+
+    #[cfg(feature = "memory-replica")]
+    #[tokio::test]
+    async fn user_duplicate_of_replica_arrived_memory_archives_under_that_survivor() {
+        use crate::replica::{hub::InMemoryHub, test_support::Computer};
+
+        let hub = InMemoryHub::new();
+        let sender = Computer::new(&hub, 1);
+        let receiver = Computer::new(&hub, 2);
+        let content = "Use UTC in logs.";
+        sender.db.with_connection(|conn| conn.execute(
+            "INSERT INTO memories(level, owner_id, category, origin_category, content, normalized_hash,
+                                  first_seen_at, created_at, updated_at, last_seen_at, status)
+             VALUES ('global', 'self', 'mc:user-unsorted', 'USER_MEMORY', ?1, ?2, 1, 1, 1, 1, 'active')",
+            params![content, crate::memory_writes::normalized_hash(content)],
+        )).unwrap();
+        sender.sync().await;
+        receiver.sync().await;
+        assert_eq!(receiver.live(), [content]);
+        let survivor: i64 = receiver.value("SELECT id FROM memories WHERE global_id IS NOT NULL");
+
+        let dir = tempfile::tempdir().unwrap();
+        let old_path = dir.path().join("context.db");
+        let old = legacy(&old_path);
+        old.execute(
+            "INSERT INTO user_memories (content, promoted_at, created_at, updated_at) VALUES (?1, 1, 1, 1)",
+            [content],
+        ).unwrap();
+        let mut params = request(dir.path());
+        let first = project(params.clone(), &old_path, receiver.db.clone())
+            .await
+            .unwrap();
+        assert_eq!(first.user_memories, 1);
+        assert_eq!(receiver.live(), [content]);
+        assert_eq!(receiver.value::<i64>("SELECT superseded_by_memory_id FROM memories WHERE status = 'archived' AND global_id IS NULL"), survivor);
+        assert_eq!(receiver.value::<i64>("SELECT count(*) FROM replica_outbox AS o JOIN memories AS m ON m.id = o.local_id WHERE o.kind = 'memory' AND o.change = 'create' AND m.status = 'archived'"), 1);
+        params.import_id = "repeat".into();
+        let repeat = project(params, &old_path, receiver.db.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            (repeat.user_memories, repeat.already_present.user_memories),
+            (0, 1)
+        );
+        assert_eq!(receiver.value::<i64>("SELECT count(*) FROM memories"), 2);
+    }
+}
