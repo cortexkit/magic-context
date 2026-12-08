@@ -408,7 +408,7 @@ async fn identical_requests_see_new_chats_and_finished_imports() {
 }
 
 #[tokio::test]
-async fn active_chat_can_cross_a_page_boundary_but_already_seen_chat_never_repeats() {
+async fn newer_activity_can_skip_an_unseen_chat_but_does_not_repeat_a_returned_chat() {
     let stores = Stores::new();
     let listing = Recorded::listings();
     listing.set(
@@ -424,14 +424,14 @@ async fn active_chat_can_cross_a_page_boundary_but_already_seen_chat_never_repea
     oc["sessions"][1]["updated_at_ms"] = json!(100);
     listing.set(Feed::Opencode2, None, oc);
     let mut oc_tail: Value = serde_json::from_str(OC_TAIL).unwrap();
-    oc_tail["sessions"][0]["updated_at_ms"] = json!(10);
+    oc_tail["sessions"][0]["updated_at_ms"] = json!(105);
     listing.set(Feed::Opencode2, Some("oc-tail"), oc_tail);
 
     let continued = stores.page(&listing, first.next, None).await;
     assert_eq!(sessions(&continued), ["oc-early"]);
     assert!(continued.next.is_none());
     let fresh = stores.page(&listing, None, None).await;
-    assert_eq!(sessions(&fresh), ["mixed", "oc-early", "oc-new"]);
+    assert_eq!(sessions(&fresh), ["oc-new", "mixed", "oc-early"]);
 }
 
 #[tokio::test]
@@ -461,7 +461,7 @@ async fn malformed_keyset_is_refused_before_any_listing_call() {
     let stores = Stores::new();
     let cursor = ScanCursor {
         thalamus: ListingPosition::After {
-            cursor: r#"{"last":[1,"pi","session"],"seen":[]}"#.into(),
+            cursor: r#"{"last":[1,"pi"]}"#.into(),
         },
         model_runner: ListingPosition::Start {},
     };
@@ -477,6 +477,46 @@ async fn malformed_keyset_is_refused_before_any_listing_call() {
     .await
     .unwrap_err();
     assert_eq!(refusal.code, "invalid_params");
+}
+
+#[tokio::test]
+async fn encoded_cursor_stays_under_one_kib_after_fifty_pages() {
+    let stores = Stores::new();
+    let listing = Recorded::default();
+    listing.set(
+        Feed::Pi,
+        None,
+        json!({"source":{"state":"none"},"sessions":[]}),
+    );
+    let rows = |harness: &str| {
+        (0..300)
+            .map(|id| {
+                json!({"session": format!("{harness}-00000000-0000-4000-8000-{id:012}"),
+                    "folder": "/projects/example", "created_at_ms": 1, "updated_at_ms": id,
+                    "message_count": 30, "subagent": "no", "supported": true})
+            })
+            .collect::<Vec<_>>()
+    };
+    listing.set(
+        Feed::Opencode2,
+        None,
+        json!({"source":{"state":"ok"},"sessions":rows("opencode2")}),
+    );
+    listing.set(Feed::OhMyPi, None, json!({"chats":rows("oh-my-pi")}));
+
+    let mut cursor = None;
+    for _ in 0..50 {
+        let reply = stores.page(&listing, cursor, Some(10)).await;
+        assert_eq!(reply.chats.len(), 10);
+        cursor = reply.next;
+    }
+    let cursor = cursor.expect("both providers still have chats");
+    assert!(matches!(cursor.thalamus, ListingPosition::After { .. }));
+    assert!(matches!(cursor.model_runner, ListingPosition::After { .. }));
+    let encoded = serde_json::to_value(cursor).unwrap();
+    let bytes = encoded.as_str().unwrap().len();
+    eprintln!("cursor after 50 pages: {bytes} bytes");
+    assert!(bytes < 1024, "cursor reached {bytes} bytes after 50 pages");
 }
 
 #[tokio::test]

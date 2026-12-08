@@ -1,7 +1,7 @@
 //! Fresh listings and local history facts for `import.scan`.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -119,10 +119,6 @@ impl Listed {
             &self.chat.session,
         )
     }
-
-    fn identity(&self) -> (String, String) {
-        (self.harness.clone(), self.chat.session.clone())
-    }
 }
 
 async fn fetch(pages: &dyn ListingPages, feed: Feed) -> Option<Vec<Listed>> {
@@ -167,9 +163,6 @@ async fn fetch(pages: &dyn ListingPages, feed: Feed) -> Option<Vec<Listed>> {
 #[serde(deny_unknown_fields)]
 struct Keyset {
     last: (Reverse<i64>, String, String),
-    // A chat already returned can be edited so its new key is after `last`.
-    // Remember its identity as well so it cannot be returned again.
-    seen: BTreeSet<(String, String)>,
 }
 
 enum Position {
@@ -184,14 +177,8 @@ impl Position {
             None | Some(ListingPosition::Start {}) => Ok(Self::Start),
             Some(ListingPosition::Exhausted {}) => Ok(Self::Exhausted),
             Some(ListingPosition::After { cursor }) => serde_json::from_str::<Keyset>(&cursor)
-                .ok()
-                .filter(|keyset| {
-                    keyset
-                        .seen
-                        .contains(&(keyset.last.1.clone(), keyset.last.2.clone()))
-                })
                 .map(Self::After)
-                .ok_or_else(|| Refusal::invalid_params("cursor", "malformed import scan position")),
+                .map_err(|_| Refusal::invalid_params("cursor", "malformed import scan position")),
         }
     }
 
@@ -209,27 +196,15 @@ impl Position {
         match self {
             Self::Start => true,
             Self::Exhausted => false,
-            Self::After(Keyset { last, seen }) => {
-                listed.key() > (last.0, &last.1, &last.2) && !seen.contains(&listed.identity())
-            }
+            Self::After(Keyset { last }) => listed.key() > (last.0, &last.1, &last.2),
         }
     }
 
     fn advance(&mut self, listed: &Listed) {
-        let (harness, session) = listed.identity();
-        let last = (Reverse(listed.chat.updated_at_ms), harness, session);
-        match self {
-            Self::After(keyset) => {
-                keyset.last = last;
-                keyset.seen.insert(listed.identity());
-            }
-            _ => {
-                *self = Self::After(Keyset {
-                    last,
-                    seen: BTreeSet::from([listed.identity()]),
-                });
-            }
-        }
+        let (updated, harness, session) = listed.key();
+        *self = Self::After(Keyset {
+            last: (updated, harness.to_owned(), session.to_owned()),
+        });
     }
 }
 
@@ -238,6 +213,8 @@ type Providers = [Option<Vec<Listed>>; 2];
 /// Merge freshly fetched listings with the two stores. A continuation is
 /// not a snapshot: an unreturned chat whose timestamp moves to the newer
 /// side of its provider's key can be missed until the next scan from Start.
+/// If a provider moves a returned chat to the older side by lowering its
+/// timestamp, the chat can appear again on a later page.
 pub async fn scan(
     params: ScanParams,
     pages: &dyn ListingPages,
