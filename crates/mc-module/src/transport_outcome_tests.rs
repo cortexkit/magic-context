@@ -139,19 +139,37 @@ fn established_route_death_keeps_the_lease_refusal() {
 
 #[tokio::test]
 async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_retry() {
+    // The test freezes Tokio time during socket I/O. Use wall time to report
+    // a stuck exchange even if the virtual clock cannot reach a timeout.
+    let (done, completion) = std::sync::mpsc::channel::<()>();
+    let (expired, watchdog) = tokio::sync::oneshot::channel();
+    let thread = std::thread::spawn(move || {
+        if matches!(
+            completion.recv_timeout(OUTCOME_IO_WATCHDOG),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            let _ = expired.send(());
+        }
+    });
+    let phase = std::cell::Cell::new("bind loopback listener");
+    let stalled = tokio::select! {
+        () = check_route_open_outcomes(&phase) => false,
+        _ = watchdog => true,
+    };
+    drop(done);
+    thread.join().unwrap();
+    assert!(!stalled, "route-open watchdog expired: {}", phase.get());
+}
+
+const OUTCOME_IO_WATCHDOG: Duration = Duration::from_secs(120);
+
+async fn check_route_open_outcomes(phase: &std::cell::Cell<&str>) {
     use serde_json::json;
     use subc_protocol::{Flags, Frame, FrameType, Priority, PROTOCOL_VERSION};
     use subc_transport::{authenticate_server, read_frame, write_frame, ConnectionInfo, Endpoint};
     use tokio::net::TcpListener;
 
     const RETRY_DEADLINE: Duration = Duration::from_secs(2);
-    // This only guards the accepted loopback socket's authentication, which
-    // does real socket work and takes about 0.01 s on Linux. It is separate
-    // from the retry deadline, which runs on paused Tokio time. The limit is
-    // generous because it can only end a test that would hang, and the slowest
-    // CI machine (emulated Windows Arm) runs about 25 times slower than Linux.
-    const AUTH_WATCHDOG: Duration = Duration::from_secs(120);
-
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("connection.json");
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -168,6 +186,7 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
         daemon_ver: "0.54.0".into(),
     };
     subc_transport::connection_file::write_atomic(&path, &info).unwrap();
+    phase.set("connect and authenticate loopback socket");
     let (consumer, wire) = tokio::join!(
         SubcConsumer::connect(&path, ConsumerOptions::default()),
         async {
@@ -177,7 +196,7 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
                 &info.key,
                 &info.daemon_id,
                 &info.daemon_ver,
-                AUTH_WATCHDOG,
+                OUTCOME_IO_WATCHDOG,
             )
             .await
             .unwrap();
@@ -204,18 +223,14 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
             },
         );
         tokio::pin!(call);
-        let route_retry = CallOptions::default().route_retry;
         let result = loop {
-            // Hold automatic advancement throughout real socket work. A fresh
-            // waker observes each reply's arrival, after which the test alone
-            // advances the retry timer that the call has just registered.
+            // Freeze time before polling the call again: it may enqueue an
+            // open whose reply depends on the OS delivering socket bytes.
             let hold_clock = hold_outcome_clock();
+            phase.set("read daemon request or finish client call");
             let request = tokio::select! {
                 biased;
-                result = &mut call => {
-                    drop(hold_clock);
-                    break result;
-                }
+                result = &mut call => break result,
                 frame = read_frame(&mut wire) => frame.unwrap().unwrap(),
             };
             let body: Value = serde_json::from_slice(&request.body).unwrap();
@@ -252,14 +267,14 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
             let response_wake = Arc::new(OutcomeWake::default());
             if let std::task::Poll::Ready(result) = poll_outcome_call(call.as_mut(), &response_wake)
             {
-                drop(hold_clock);
                 break result;
             }
+            phase.set("write daemon reply");
             write_frame(&mut wire, &reply).await.unwrap();
+            phase.set("deliver daemon reply to client");
             response_wake.0.notified().await;
             if let std::task::Poll::Ready(result) = poll_outcome_call(call.as_mut(), &response_wake)
             {
-                drop(hold_clock);
                 break result;
             }
             assert!(
@@ -267,23 +282,14 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
                 "terminal route-open remained pending after its refusal"
             );
             if transient_open {
-                let advance = if opens == 1 {
-                    // Jitter keeps the first retry between half the base and
-                    // the base, so this reaches it without waiting on the OS.
-                    route_retry.base
-                } else {
-                    RETRY_DEADLINE.saturating_sub(start.elapsed())
-                };
-                tokio::time::advance(advance).await;
+                // The reply was consumed and the call is now sleeping. Let
+                // Tokio reach the registered retry tick, which can be later
+                // than the nominal deadline because timers round up. The next
+                // loop freezes time again before polling the call.
+                drop(hold_clock);
+                phase.set("wake client from route-open retry backoff");
                 response_wake.0.notified().await;
-                if let std::task::Poll::Ready(result) =
-                    poll_outcome_call(call.as_mut(), &response_wake)
-                {
-                    drop(hold_clock);
-                    break result;
-                }
             }
-            drop(hold_clock);
         };
         let error = result.unwrap_err();
         assert_eq!(
@@ -337,7 +343,11 @@ fn poll_outcome_call<F: std::future::Future>(
 ) -> std::task::Poll<F::Output> {
     let waker = std::task::Waker::from(wake.clone());
     let mut context = std::task::Context::from_waker(&waker);
-    call.poll(&mut context)
+    // A cooperative yield would notify the test's waker without delivering
+    // the reply. The test only polls here to observe reply and timer wakes.
+    let call = tokio::task::unconstrained(call);
+    tokio::pin!(call);
+    std::future::Future::poll(call.as_mut(), &mut context)
 }
 
 fn hold_outcome_clock() -> tokio::sync::oneshot::Sender<()> {
