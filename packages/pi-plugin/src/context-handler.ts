@@ -545,6 +545,7 @@ import {
 	resolvePiOverflowRecoveryUsage,
 } from "./pi-overflow-recovery";
 import {
+	capPiColdBudgets,
 	clearPiCacheRead,
 	clearPiLiveUsageClassification,
 	formatPiPressureForLog,
@@ -7419,7 +7420,6 @@ export function registerPiContextHandler(
 				try {
 					assertAccountingWork();
 					accountingStarted = true;
-					const sessionMetaForCh1 = sessionMeta;
 					// Both reminders read this baseline, so a session that cannot call
 					// ctx_reduce has none and is never reminded to.
 					if (ctxReduceCallable) {
@@ -11082,6 +11082,20 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				"Cannot persist signed thinking omission before prefix rewrite",
 			);
 		for (const id of result?.entryIds ?? []) passStrippedEntryIds.add(id);
+		// The strip rewrites the request prefix, so the provider cache is cold.
+		// Clear the cached count and lower this pass's budgets to the new-token
+		// limit; the fold and system-change paths do the same when they rewrite.
+		clearPiCacheRead(args.sessionId);
+		const coldBudgets = capPiColdBudgets(args.inputCap, {
+			usableSoft: args.usableSoft,
+			reclaimUsableWindow: args.reclaimUsableWindow,
+			historyBudgetTokens: args.injection?.historyBudgetTokens,
+		});
+		args.usableSoft = coldBudgets.usableSoft;
+		if (coldBudgets.reclaimUsableWindow !== undefined)
+			args.reclaimUsableWindow = coldBudgets.reclaimUsableWindow;
+		if (coldBudgets.historyBudgetTokens !== undefined && args.injection)
+			args.injection.historyBudgetTokens = coldBudgets.historyBudgetTokens;
 		rewritingSignedPrefix = true;
 		activeThinkingTurn = false;
 		protectedSignedPrefix = false;

@@ -81,6 +81,34 @@ export function clearPiCacheRead(sessionId: string): void {
 	lastCacheReadBySession.delete(sessionId);
 }
 
+/** The per-pass budgets a cold input cap must lower. */
+export interface PiColdBudgets {
+	usableSoft: number;
+	reclaimUsableWindow?: number;
+	historyBudgetTokens?: number;
+}
+
+/**
+ * Lower every pass budget to a cold request's new-token limit. A rewritten
+ * prefix invalidates the provider cache, so cached-token credit from the
+ * previous request must not survive into this pass.
+ */
+export function capPiColdBudgets(
+	inputCap: number | undefined,
+	budgets: PiColdBudgets,
+): PiColdBudgets {
+	if (inputCap === undefined) return budgets;
+	return {
+		usableSoft: Math.min(budgets.usableSoft, inputCap),
+		...(budgets.reclaimUsableWindow !== undefined
+			? { reclaimUsableWindow: Math.min(budgets.reclaimUsableWindow, inputCap) }
+			: {}),
+		...(budgets.historyBudgetTokens !== undefined
+			? { historyBudgetTokens: Math.min(budgets.historyBudgetTokens, inputCap) }
+			: {}),
+	};
+}
+
 export function piPressureEvidenceLimit(
 	geometry?: WindowGeometryResult,
 ): number {

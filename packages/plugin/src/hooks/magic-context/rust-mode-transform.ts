@@ -216,7 +216,7 @@ import { deferDeliveredSystemRefresh, recordHeldHeadForRequest } from "./system-
 import { computeSyntheticCallId, normalizeTodoStateJson } from "./todo-view";
 import type { TransformDeps } from "./transform";
 import { resolveHistoryBudgetTokens } from "./transform";
-import { loadContextUsage } from "./transform-context-state";
+import { loadContextUsage, resolveSchedulerDecision } from "./transform-context-state";
 import type { MessageLike } from "./transform-operations";
 import type { FrozenReleaseLastServed } from "./transform-postprocess-phase";
 import {
@@ -3476,8 +3476,16 @@ export function createRustModeTransform(
                 promptSurfaceGuidance ??
                 resolvePromptSurface(deps.promptSurface, modelKey ?? undefined);
             logStage(sessionId, "promptSurface", promptSurfaceStartedAt, timings);
+            const hostSchedulerDecision = resolveSchedulerDecision(
+                deps.scheduler,
+                sessionMeta,
+                usage,
+                sessionId,
+                modelKey ?? undefined,
+                contextLimit,
+            );
             const protectionFloorCacheBustingPass =
-                schedulerDecision === "execute" ||
+                hostSchedulerDecision === "execute" ||
                 deps.historyRefreshSessions.has(sessionId) ||
                 deps.pendingMaterializationSessions.has(sessionId) ||
                 deps.deferredHistoryRefreshSessions?.has(sessionId) === true ||
@@ -4893,16 +4901,20 @@ export function createRustModeTransform(
                 if (typeof boundaryId === "string" && boundaryId.length > 0) {
                     assertNativeBoundary(appliedMessages, sessionId, boundaryId);
                 }
-                if (
-                    (markerApplyAttempted || markerAdmissionRecovery) &&
-                    measureAgainstLimit(appliedMessages, wireContextLimit) !== "under"
-                ) {
+                if (markerApplyAttempted || markerAdmissionRecovery) {
                     // Host canonicalization can add reminders/summary bytes. A
                     // final fit failure after the cut is a refusal, never an
                     // excuse to serve the previous representation.
-                    throw new RustTransformProtocolError(
-                        "rust marker rebuilding request failed final output admission",
+                    const finalMeasure = measureOutputAgainstLimit(
+                        appliedMessages,
+                        wireContextLimit,
                     );
+                    if (finalMeasure.fit !== "under") {
+                        throw new RustTransformProtocolError(
+                            `rust marker rebuilding request failed final output admission: fit=${finalMeasure.fit} ` +
+                                `estimated=${finalMeasure.tokens ?? "unavailable"} trusted=${finalMeasure.trusted} limit=${wireContextLimit}`,
+                        );
+                    }
                 }
                 if (!sessionMeta.isSubagent) {
                     mirrorRustSyntheticTodoAnchor({

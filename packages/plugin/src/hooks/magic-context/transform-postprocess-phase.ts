@@ -146,11 +146,7 @@ import {
     snapshotEmergencyServedMass,
     tagsSinceReading,
 } from "./emergency-drop";
-import {
-    contextRefusalError,
-    EmergencyFailClosedError,
-    outgoingContextRefusal,
-} from "./emergency-fail-closed";
+import { EmergencyFailClosedError, outgoingContextRefusal } from "./emergency-fail-closed";
 import {
     clearExecuteReclaimState,
     estimateExecuteReclaimTokens,

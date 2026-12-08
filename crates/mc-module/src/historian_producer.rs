@@ -2165,6 +2165,13 @@ mod tests {
         mut lose_first_reply: bool,
     ) -> FakeServer {
         let temp = tempfile::tempdir().unwrap();
+        // The production write path refuses group- or world-writable parent
+        // directories. Keep this test directory private even under umask 002.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
         let key = generate_key().unwrap();

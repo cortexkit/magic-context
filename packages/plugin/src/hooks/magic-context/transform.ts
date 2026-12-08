@@ -82,6 +82,7 @@ import { sessionLog } from "../../shared/logger";
 import type { ModelInput } from "../../shared/model-resolution";
 import {
     getSdkContextLimit,
+    inputCapPrefixIdentity,
     logCatalogModelLimitIssues,
     resolveInputCap,
     resolveInputCapAdmission,
@@ -2036,7 +2037,15 @@ export function createTransform(deps: TransformDeps) {
         // while the cap depends on this session's cache state and can change
         // from pass to pass.
         if (inputCap !== undefined && windowGeometry) {
-            const admission = resolveInputCapAdmission(deps.contextUsageMap.get(sessionId));
+            const admission = resolveInputCapAdmission(
+                deps.contextUsageMap.get(sessionId),
+                Date.now(),
+                undefined,
+                inputCapPrefixIdentity(
+                    sessionMeta.cachedM0SystemHash,
+                    sessionMeta.cachedM0ToolSetHash,
+                ),
+            );
             const uncappedGeometry = windowGeometry;
             windowGeometry = capGeometryForInputCap(
                 windowGeometry,

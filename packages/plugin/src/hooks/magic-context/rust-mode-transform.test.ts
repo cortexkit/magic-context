@@ -292,7 +292,9 @@ function makeMessages(sessionId: string): MessageLike[] {
 function makeDeps(db: ContextDatabase, moduleClient: RustModeModuleClient): TransformDeps {
     return {
         tagger: {} as TransformDeps["tagger"],
-        scheduler: {} as TransformDeps["scheduler"],
+        scheduler: {
+            shouldExecute: () => "defer",
+        } as TransformDeps["scheduler"],
         contextUsageMap: new Map(),
         db,
         protectedTokens: 4,
@@ -640,6 +642,7 @@ describe("Rust mode authority adapter", () => {
         >[1]["rawFallbackEstimatorForTests"],
         schedulerDecision = "execute",
         historianState = "idle",
+        hostSchedulerDecision?: "execute" | "defer",
     ) {
         const sid = `marker-admission-${fault}-${Date.now()}`;
         sessions.push(sid);
@@ -765,6 +768,10 @@ describe("Rust mode authority adapter", () => {
             });
             const deps = makeDeps(db, moduleClient);
             deps.tagger = createTagger();
+            if (hostSchedulerDecision)
+                deps.scheduler = {
+                    shouldExecute: () => hostSchedulerDecision,
+                } as TransformDeps["scheduler"];
             deps.compactionMarkerStrategy = {
                 applyDeferred: (...args) => {
                     expect(isRustMarkerAdmissionFenced(db, sid)).toBe(true);
@@ -1152,6 +1159,7 @@ describe("Rust mode authority adapter", () => {
         throw new Error("the crash probe did not reach the committed host cut");
     });
 
+    // Five fault fixtures plus a SIGKILL child; the default 5s budget is too tight.
     it("defer HARD failed admission remains fenced across restart", async () => {
         for (const fault of [
             "after-marker",
@@ -1262,7 +1270,7 @@ describe("Rust mode authority adapter", () => {
         } finally {
             transform.dispose();
         }
-    });
+    }, 30_000);
 
     // Allow time for the separate process's seven-second SQLite write lock to release.
     it("a busy host cut followed by priced capture failure retains still-safe LKG across restart", async () => {
@@ -1614,6 +1622,48 @@ describe("Rust mode authority adapter", () => {
             fixture.dispose();
         }
     });
+
+    it("defers the host cut when the cold input cap rejects the warm-fitting tool floor", async () => {
+        modelsDevCache.setInputCapConfig(100_000);
+        expect(modelsDevCache.resolveInputCap("test-provider", "test-model")).toBe(100_000);
+        const fixture = markerFaultFixture(
+            "capture",
+            false,
+            undefined,
+            undefined,
+            "execute",
+            "idle",
+            "execute",
+        );
+        const log = spyOn(logger, "sessionLog").mockImplementation(() => {});
+        try {
+            fixture.stopFault();
+            await fixture.serve();
+            updateSessionMeta(fixture.db, fixture.sid, { systemPromptTokens: 1_000 });
+            recordToolDefinition(
+                "test-provider",
+                "test-model",
+                undefined,
+                "large-tool",
+                "schema ".repeat(100_000),
+                { type: "object" },
+            );
+            const served = await fixture.serve();
+            expect(served).toContain("new admitted prefix");
+            expect(fixture.markerOutcomes).toHaveLength(0);
+            const deferrals = log.mock.calls.filter((call) =>
+                String(call[1]).startsWith("rust compaction-marker admission deferred:"),
+            );
+            expect(deferrals).toHaveLength(1);
+            expect(deferrals[0]?.[1]).toContain("fit=over");
+            expect(deferrals[0]?.[1]).toContain("limit=100000");
+        } finally {
+            log.mockRestore();
+            modelsDevCache.setInputCapConfig(undefined);
+            fixture.dispose();
+        }
+    }, 30_000);
+
     for (const unavailable of ["untrusted", "throwing"] as const) {
         it(`serves fresh output and retains the pending cut with an ${unavailable} admission estimate`, async () => {
             const fixture = markerFaultFixture("capture", false, undefined, () => {

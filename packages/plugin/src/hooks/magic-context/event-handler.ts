@@ -51,6 +51,7 @@ import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { log, sessionLog } from "../../shared/logger";
 import {
     getSdkContextLimit,
+    inputCapPrefixIdentity,
     refreshModelLimitsAfterAuthOnce,
     refreshModelLimitsFromApi,
 } from "../../shared/models-dev-cache";
@@ -121,6 +122,7 @@ interface ContextUsageEntry {
     updatedAt: number;
     lastResponseTime?: number;
     cacheReadTokens?: number;
+    prefixIdentity?: string;
     hasUsageTokens?: boolean;
 }
 
@@ -1043,6 +1045,10 @@ export function createEventHandler(deps: EventHandlerDeps) {
                             updatedAt: now,
                             lastResponseTime: now,
                             hasUsageTokens: true,
+                            prefixIdentity: inputCapPrefixIdentity(
+                                sessionMeta.cachedM0SystemHash,
+                                sessionMeta.cachedM0ToolSetHash,
+                            ),
                             ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
                         };
                         deps.contextUsageMap.set(info.sessionID, entry);

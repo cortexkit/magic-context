@@ -560,15 +560,15 @@ fn served_tools(
         .iter()
         .filter(|tool| {
             let name = tool.name.as_str();
-            !(name == "ctx_reduce" && !config.compaction_enabled)
+            (name != "ctx_reduce" || config.compaction_enabled)
                 && preset.serves(name, compacting)
-                && !(name == "ctx_memory" && !config.memory_enabled)
+                && (name != "ctx_memory" || config.memory_enabled)
                 && !config
                     .disabled_tools
                     .iter()
                     .any(|disabled| disabled == name)
                 && !excluded.contains(name)
-                && !(read_only && !tool.read_scope)
+                && (!read_only || tool.read_scope)
         })
         .collect()
 }

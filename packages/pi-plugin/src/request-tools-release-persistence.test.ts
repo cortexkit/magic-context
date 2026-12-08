@@ -12,12 +12,14 @@ import {
 	_resetHarnessForTesting,
 	setHarness,
 } from "@magic-context/core/shared/harness";
+import { resolveInputCapAdmission } from "@magic-context/core/shared/models-dev-cache";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
 	clearContextHandlerSession,
 	registerPiContextHandler,
 	signalPiSystemHashChange,
 } from "./context-handler";
+import { piInputCapUsageEntry, recordPiCacheRead } from "./pi-pressure";
 import {
 	clearPiSystemPromptSession,
 	processSystemPromptForCache,
@@ -51,7 +53,7 @@ afterEach(() => {
 		rmSync(root, { recursive: true, force: true });
 });
 
-function fixture(name: string) {
+function fixture(name: string, inputCap?: number) {
 	const parent = join(tmpdir(), "magic-context", "request-tools-persistence");
 	mkdirSync(parent, { recursive: true });
 	const root = createTestTempDirFromPath(join(parent, `pi-${name}-`));
@@ -91,6 +93,7 @@ function fixture(name: string) {
 		},
 		heuristics: { keepReasoningTokens: 2000 },
 		scheduler: { executeThresholdPercentage: 65 },
+		...(inputCap !== undefined ? { inputCap } : {}),
 	});
 	const anthropic = (content: unknown[]) => ({
 		provider: "anthropic",
@@ -153,6 +156,7 @@ function fixture(name: string) {
 				: "DROP TRIGGER IF EXISTS fail_strip_ledger;",
 		);
 	return {
+		sessionId,
 		tools,
 		active,
 		turn,
@@ -197,6 +201,47 @@ it("control: Pi, claude-fable-5-2: with healthy writes the tool change strips th
 		expect(await f.serve()).not.toContain(THINKING);
 		f.turn([{ type: "text", text: "fourth done" }], "the next task");
 		expect(await f.serve()).not.toContain(THINKING);
+	} finally {
+		f.close();
+	}
+}, 60_000);
+
+it("Pi, claude-fable-5-2: a tool release makes the input cap cold", async () => {
+	const f = fixture("tool-release-cold-cap", 30_000);
+	try {
+		await f.serve();
+		f.turn(
+			[
+				{
+					type: "thinking",
+					thinking: THINKING,
+					thinkingSignature: "signed-block",
+				},
+				{ type: "text", text: "first done" },
+			],
+			"second task",
+		);
+		await f.serve();
+		recordPiCacheRead(f.sessionId, 120_000, Date.now());
+		expect(piInputCapUsageEntry(f.sessionId)).toBeDefined();
+		f.tools.push({
+			name: "mcp_search",
+			description: "Search the connected MCP server",
+			parameters: { type: "object", properties: { query: { type: "string" } } },
+		});
+		f.active.push("mcp_search");
+		f.turn(
+			[{ type: "text", text: "second done" }],
+			"a task after the tool change",
+		);
+		await f.serve();
+		expect(
+			resolveInputCapAdmission(
+				piInputCapUsageEntry(f.sessionId),
+				Date.now(),
+				14_400_000,
+			),
+		).toEqual({ cachedInputTokens: 0, cacheIsCold: true });
 	} finally {
 		f.close();
 	}

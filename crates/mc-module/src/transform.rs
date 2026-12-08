@@ -5871,7 +5871,7 @@ fn apply_once(
         // reconcile whose boundary is absent. The pass defers instead (`step_defer` with the
         // boundary absent), and reconcile_pending stays set until the turn ends.
         reconcile_pending: loaded.core.reconcile_pending
-            && !(signed_head_frozen && !boundary_present),
+            && (!signed_head_frozen || boundary_present),
         // While the signed head is frozen, m1 replays unchanged too, so neither a changed m1
         // digest nor a pending explicit refresh counts as an m1 change until the turn ends.
         // Pending todo injection still counts: the synthetic todo pair is placed after the
@@ -8477,13 +8477,13 @@ fn enforce_block_identity(
         }
         let declared_tail_rebuild = raw_replay_rebuild(req)
             .is_some_and(|recovery| recovery.message_ids.contains(mid))
-            && !req
+            && req
                 .messages
                 .iter()
                 .find(|message| message.mid == *mid)
-                .is_some_and(|message| !is_tail(message.ordinal, meta.coverage_ordinal))
+                .is_none_or(|message| is_tail(message.ordinal, meta.coverage_ordinal))
             && core.boundary_id != *mid
-            && !split_block_id(&core.boundary_id).is_some_and(|(anchor, _)| anchor == mid);
+            && split_block_id(&core.boundary_id).is_none_or(|(anchor, _)| anchor != mid);
         if identity_drift_requires_reject(meta, req, core, mid) && !declared_tail_rebuild {
             return Err(TransformError::IdentityDrift(mid.clone()));
         }
@@ -9921,7 +9921,7 @@ fn first_applied_pending_command_ids(
         .iter()
         .filter_map(|drop| {
             let command_id = drop.command_id.as_ref()?;
-            let applied = !drop.command_first_applied_at_ms.is_some()
+            let applied = drop.command_first_applied_at_ms.is_none()
                 && !frozen_before.contains(&drop.target_id)
                 && frozen_after.contains(&drop.target_id);
             applied.then(|| command_id.clone())
@@ -12304,13 +12304,15 @@ fn compute_active_overlay_decisions(
             // Timestamp-free harnesses pair the proxy's INGRESS observation with its completion
             // observation. Module-side now_ms includes queue and blocking-arm latency.
             let observed_now = u64::try_from(ctx.now_ms).unwrap_or(0);
-            req.request_observed_at_ms
-                .filter(|observed| *observed > 0 && *observed <= observed_now)
-                .and_then(|observed| {
-                    req.prev_response_completed_at_ms
-                        .filter(|completed| *completed > 0 && *completed < observed)
-                        .map(|completed| (observed, completed))
-                })
+            let observed = req
+                .request_observed_at_ms
+                .filter(|observed| *observed > 0 && *observed <= observed_now);
+            let completed = observed.and_then(|observed| {
+                req.prev_response_completed_at_ms
+                    .filter(|completed| *completed > 0 && *completed < observed)
+            });
+            observed
+                .zip(completed)
                 .and_then(|(observed, completed)| {
                     i64::try_from(observed - completed)
                         .ok()
@@ -17870,7 +17872,7 @@ fn clear_served_native_reasoning_from_iter<'a>(
                 continue;
             };
             if !matches!(part_type, "reasoning" | "thinking")
-                || (!part.get("thinking").is_some() && !part.get("text").is_some())
+                || (part.get("thinking").is_none() && part.get("text").is_none())
             {
                 continue;
             }

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolveInputCapAdmission } from "@magic-context/core/shared/models-dev-cache";
 import {
+	capPiColdBudgets,
 	clearPiCacheRead,
 	computePiPressure,
 	extractAssistantUsage,
@@ -103,5 +104,22 @@ describe("Pi input cap cache state", () => {
 		recordPiCacheRead("ses-clear", 50_000, 1_000);
 		clearPiCacheRead("ses-clear");
 		expect(piInputCapUsageEntry("ses-clear")).toBeUndefined();
+	});
+
+	test("caps every pass budget at the cold input cap", () => {
+		expect(
+			capPiColdBudgets(30_000, {
+				usableSoft: 200_000,
+				reclaimUsableWindow: 180_000,
+				historyBudgetTokens: 120_000,
+			}),
+		).toEqual({
+			usableSoft: 30_000,
+			reclaimUsableWindow: 30_000,
+			historyBudgetTokens: 30_000,
+		});
+		expect(capPiColdBudgets(undefined, { usableSoft: 200_000 })).toEqual({
+			usableSoft: 200_000,
+		});
 	});
 });

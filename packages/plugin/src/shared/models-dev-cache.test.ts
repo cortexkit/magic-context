@@ -24,6 +24,7 @@ import {
     getSdkContextLimit,
     getSdkInputLimit,
     getSdkWindowGeometry,
+    inputCapPrefixIdentity,
     refreshModelLimitsAfterAuthOnce,
     refreshModelLimitsFromApi,
     resetAuthRewarmLatchForTest,
@@ -92,6 +93,52 @@ describe("input cap", () => {
         ).toEqual({ cachedInputTokens: 0, cacheIsCold: true });
         expect(
             resolveInputCapAdmission({ updatedAt: now, cacheReadTokens: 50 }, now, 1_000),
+        ).toEqual({ cachedInputTokens: 0, cacheIsCold: true });
+    });
+
+    test("treats a changed system or tool identity as cold", () => {
+        const now = 1_000_000_000;
+        const system = inputCapPrefixIdentity("system-a", "tools-a");
+        const entry = {
+            updatedAt: now,
+            lastResponseTime: now - 500,
+            cacheReadTokens: 50,
+            prefixIdentity: system,
+        };
+        expect(resolveInputCapAdmission(entry, now, 1_000, system)).toEqual({
+            cachedInputTokens: 50,
+            cacheIsCold: false,
+        });
+        expect(
+            resolveInputCapAdmission(
+                entry,
+                now,
+                1_000,
+                inputCapPrefixIdentity("system-b", "tools-a"),
+            ),
+        ).toEqual({ cachedInputTokens: 0, cacheIsCold: true });
+        expect(
+            resolveInputCapAdmission(
+                entry,
+                now,
+                1_000,
+                inputCapPrefixIdentity("system-a", "tools-b"),
+            ),
+        ).toEqual({ cachedInputTokens: 0, cacheIsCold: true });
+        // Callers that cannot prove the identity (Pi clears on a rewrite) keep
+        // the time-based result instead of forcing every reading cold.
+        expect(resolveInputCapAdmission(entry, now, 1_000, undefined)).toEqual({
+            cachedInputTokens: 50,
+            cacheIsCold: false,
+        });
+        // A reading from before the identity existed cannot prove warmth.
+        expect(
+            resolveInputCapAdmission(
+                { updatedAt: now, lastResponseTime: now - 500, cacheReadTokens: 50 },
+                now,
+                1_000,
+                system,
+            ),
         ).toEqual({ cachedInputTokens: 0, cacheIsCold: true });
     });
 

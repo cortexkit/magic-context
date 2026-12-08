@@ -539,7 +539,7 @@ describe("migrateOpenCodeSessionToPi", () => {
 
     it("refuses module-managed source sessions before staging output", () => {
         const db = makeDb();
-        const { sessionId, cwd } = insertSyntheticSession(db);
+        const { sessionId } = insertSyntheticSession(db);
         const cortexkitDb = makeCortexkitDb();
         cortexkitDb
             .prepare(

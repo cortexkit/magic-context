@@ -418,30 +418,47 @@ export interface InputCapUsageEntry {
     lastResponseTime?: number;
     updatedAt: number;
     cacheReadTokens?: number;
+    /** The system/tool identity of the request that produced this reading. */
+    prefixIdentity?: string;
+}
+
+/**
+ * Join the request's system and tool identities into one comparison key. A
+ * missing pair means the caller cannot prove the prefix identity; it is not
+ * compared, matching callers that clear their cache on a rewrite instead.
+ */
+export function inputCapPrefixIdentity(
+    systemHash: string | null | undefined,
+    toolSetHash: string | null | undefined,
+): string | undefined {
+    if (!systemHash && !toolSetHash) return undefined;
+    return `${systemHash ?? ""}\u0000${toolSetHash ?? ""}`;
 }
 
 /**
  * Decide whether the provider cache is still warm and how many prompt tokens it
  * covers. A missing completion time cannot prove warmth, so it counts as cold.
+ * A changed system/tool identity also means the provider must read the whole
+ * prompt again, even when the completion time is still inside the TTL.
  */
 export function resolveInputCapAdmission(
     lastUsageEntry: InputCapUsageEntry | undefined,
     now = Date.now(),
     cacheTtlMs = inputCapCacheTtlMs,
+    currentPrefixIdentity?: string,
 ): { cachedInputTokens: number; cacheIsCold: boolean } {
+    const identityChanged =
+        currentPrefixIdentity !== undefined &&
+        lastUsageEntry?.prefixIdentity !== currentPrefixIdentity;
     const cacheIsCold =
         !lastUsageEntry ||
         lastUsageEntry.lastResponseTime === undefined ||
-        now - lastUsageEntry.lastResponseTime > cacheTtlMs;
+        now - lastUsageEntry.lastResponseTime > cacheTtlMs ||
+        identityChanged;
     return {
         cachedInputTokens: cacheIsCold ? 0 : Math.max(0, lastUsageEntry?.cacheReadTokens ?? 0),
         cacheIsCold,
     };
-}
-
-/** How long a provider cache stays warm for the input_cap delta calculation. */
-export function resolveInputCapCacheTtlMs(): number {
-    return inputCapCacheTtlMs;
 }
 
 /**

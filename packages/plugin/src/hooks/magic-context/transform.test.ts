@@ -6244,6 +6244,10 @@ describe("input_cap transform wiring", () => {
               }
             | undefined,
         cap = 350_000,
+        options?: {
+            executeThresholdTokens?: { default?: number };
+            schedulerContextLimits?: number[];
+        },
     ) {
         useTempDataHome("input-cap-");
         const db = openDatabase()!;
@@ -6270,7 +6274,13 @@ describe("input_cap transform wiring", () => {
         const transform = createTransform({
             db,
             tagger: createTagger(),
-            scheduler: { shouldExecute: () => "defer" },
+            scheduler: {
+                shouldExecute: (...args: unknown[]) => {
+                    options?.schedulerContextLimits?.push(args[5] as number);
+                    return "defer";
+                },
+            },
+            executeThresholdTokens: options?.executeThresholdTokens,
             contextUsageMap,
             liveModelBySession: new Map([[sessionId, model]]),
             getModelKey: () => `${model.providerID}/${model.modelID}`,
@@ -6318,6 +6328,28 @@ describe("input_cap transform wiring", () => {
             cacheIsCold: false,
             usableSoft: 450_000,
         });
+    });
+
+    it("resolves execute_threshold_tokens against the capped window", async () => {
+        const schedulerContextLimits: number[] = [];
+        const calls = await runPass(
+            "ses-input-cap-token-threshold",
+            {
+                usage: { inputTokens: 250_000, percentage: 25 },
+                hasUsageTokens: true,
+                updatedAt: Date.now(),
+                lastResponseTime: Date.now(),
+                cacheReadTokens: 100_000,
+            },
+            350_000,
+            {
+                executeThresholdTokens: { default: 300_000 },
+                schedulerContextLimits,
+            },
+        );
+        expect(calls[0]?.usableSoft).toBe(450_000);
+        expect(schedulerContextLimits.length).toBeGreaterThan(0);
+        expect(schedulerContextLimits[0]).toBe(450_000);
     });
 
     it("counts the whole prompt once the cache is older than the TTL", async () => {
