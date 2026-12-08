@@ -77,7 +77,7 @@ import type { PluginContext } from "../../plugin/types";
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { getErrorMessage } from "../../shared/error-message";
 import { getHarness } from "../../shared/harness";
-import { piModelRefToCanonical } from "../../shared/harness-provider-map";
+import { canonicalModelIdentity, piModelRefToCanonical } from "../../shared/harness-provider-map";
 import { sessionLog } from "../../shared/logger";
 import type { ModelInput } from "../../shared/model-resolution";
 import {
@@ -170,6 +170,7 @@ import {
     rawTailAfterNewestCompartment,
     selectHiddenMessagesAtCompactionSeam,
 } from "./inject-compartments";
+import { inputCapRequestToolsChanged, recordInputCapRequestTools } from "./input-cap-request-tools";
 import {
     hasActiveAnthropicThinkingTurn,
     latestAssistantTurnMessages,
@@ -1999,20 +2000,33 @@ export function createTransform(deps: TransformDeps) {
         // a pending tool change makes the request cold before the first fold or
         // scheduler decision, not only once the host renders the new tools.
         const requestToolsFingerprint = deps.getRequestToolsFingerprint?.(sessionId);
+        const requestToolsModelKey = modelForBudget
+            ? canonicalModelIdentity(`${modelForBudget.providerID}/${modelForBudget.modelID}`)
+            : undefined;
+        // The signed-thinking ledger stays prefix-bound: a non-prefix model
+        // must not consume one of its eight model slots. The input cap reads
+        // the separate session view instead and stays cold whenever the tool
+        // identity cannot be proved (for example on OpenCode 1).
         const requestToolsRelease: RequestToolsRelease | undefined =
-            modelForBudget && requestToolsFingerprint
+            requestToolsModelKey &&
+            requestToolsFingerprint &&
+            isPrefixBoundThinkingModel(modelForBudget?.providerID, modelForBudget?.modelID)
                 ? evaluateRequestToolsRelease({
                       db,
                       sessionId,
-                      modelKey: `${modelForBudget.providerID}/${modelForBudget.modelID}`,
+                      modelKey: requestToolsModelKey,
                       fingerprint: requestToolsFingerprint,
-                      logChange: isPrefixBoundThinkingModel(
-                          modelForBudget.providerID,
-                          modelForBudget.modelID,
-                      ),
                   })
                 : undefined;
         const requestToolsChanged = requestToolsRelease?.change != null;
+        const inputCapToolsChanged =
+            requestToolsModelKey && requestToolsFingerprint
+                ? inputCapRequestToolsChanged(
+                      sessionId,
+                      requestToolsModelKey,
+                      requestToolsFingerprint,
+                  )
+                : true;
         // Single pass-local provider resolution for every empty-sentinel producer.
         // A cold pass may recover the model from OpenCode's DB above; hot passes hit
         // the live map. Reusing this value keeps cold/hot output identical and keeps
@@ -2066,7 +2080,7 @@ export function createTransform(deps: TransformDeps) {
             // would still grant its cached-token allowance to a request the
             // provider has to read in full.
             const prefixRewritePending =
-                requestToolsChanged ||
+                inputCapToolsChanged ||
                 deps.historyRefreshSessions.has(sessionId) ||
                 deps.pendingMaterializationSessions.has(sessionId) ||
                 (sessionMeta.cachedM0SystemHash !== null &&
@@ -4276,6 +4290,9 @@ export function createTransform(deps: TransformDeps) {
         // Likewise for a request-tools release: its strip is persisted, so the
         // new tool list becomes the one later passes compare with.
         requestToolsRelease?.commit();
+        if (inputCap !== undefined && requestToolsModelKey && requestToolsFingerprint) {
+            recordInputCapRequestTools(sessionId, requestToolsModelKey, requestToolsFingerprint);
+        }
         if (recovery.prefix && recoveryReleased && !recoveryNormalized) {
             if (!recoveryBeforePostprocess)
                 throw new Error("Cannot release recovery without its pre-edit snapshot");

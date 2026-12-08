@@ -72,6 +72,7 @@ import {
 import type { ContextUsage } from "../../features/magic-context/types";
 import { buildSidebarSnapshot } from "../../plugin/rpc-handlers";
 import type { PluginContext } from "../../plugin/types";
+import { canonicalModelIdentity } from "../../shared/harness-provider-map";
 import * as loggerModule from "../../shared/logger";
 import * as modelsDevCache from "../../shared/models-dev-cache";
 import { clearModelsDevCache, refreshModelLimitsFromApi } from "../../shared/models-dev-cache";
@@ -82,11 +83,11 @@ import type { MarkerUpdateOutcome } from "./compaction-marker-manager";
 import { getActiveCompartmentRun, registerActiveCompartmentRun } from "./compartment-runner";
 import { createToolExecuteAfterHook } from "./hook-handlers";
 import { injectM0M1 } from "./inject-compartments";
+import { recordInputCapRequestTools } from "./input-cap-request-tools";
 import { loadPersistedLkgSlot } from "./lkg-persist";
 import { captureSlot, getInMemorySlot, getSlot, resetLkgSlotsForTest } from "./lkg-slot";
 import { onNoteTrigger } from "./note-nudger";
 import { requestPendingMaterialization } from "./pending-materialization";
-import { evaluateRequestToolsRelease } from "./request-tools-release";
 import { __ignoredNotificationTest } from "./send-session-notification";
 import { clearMessageTokensCache, createTransform } from "./transform";
 
@@ -6250,7 +6251,7 @@ describe("input_cap transform wiring", () => {
             executeThresholdTokens?: { default?: number };
             schedulerContextLimits?: number[];
             storedRequestToolsFingerprint?: RequestToolsFingerprint;
-            requestToolsFingerprint?: RequestToolsFingerprint;
+            requestToolsFingerprint?: RequestToolsFingerprint | null;
         },
     ) {
         useTempDataHome("input-cap-");
@@ -6272,15 +6273,19 @@ describe("input_cap transform wiring", () => {
             },
         });
         modelsDevCache.setInputCapConfig(cap);
-        if (options?.storedRequestToolsFingerprint) {
-            evaluateRequestToolsRelease({
-                db,
+        const providedFingerprint = options?.requestToolsFingerprint;
+        const requestToolsFingerprint = providedFingerprint ?? {
+            names: "test",
+            descriptions: "test",
+            schemas: "test",
+        };
+        if (providedFingerprint !== null) {
+            recordInputCapRequestTools(
                 sessionId,
-                modelKey: `${model.providerID}/${model.modelID}`,
-                fingerprint: options.storedRequestToolsFingerprint,
-            }).commit();
+                canonicalModelIdentity(`${model.providerID}/${model.modelID}`),
+                options?.storedRequestToolsFingerprint ?? requestToolsFingerprint,
+            );
         }
-        const requestToolsFingerprint = options?.requestToolsFingerprint;
         const contextUsageMap = new Map<string, NonNullable<typeof entry>>();
         if (entry) contextUsageMap.set(sessionId, entry);
         const spy = spyOn(windowGeometry, "capGeometryForInputCap");
@@ -6294,9 +6299,8 @@ describe("input_cap transform wiring", () => {
                 },
             },
             executeThresholdTokens: options?.executeThresholdTokens,
-            getRequestToolsFingerprint: requestToolsFingerprint
-                ? () => requestToolsFingerprint
-                : undefined,
+            getRequestToolsFingerprint:
+                providedFingerprint === null ? undefined : () => requestToolsFingerprint,
             contextUsageMap,
             liveModelBySession: new Map([[sessionId, model]]),
             getModelKey: () => `${model.providerID}/${model.modelID}`,
@@ -6402,6 +6406,26 @@ describe("input_cap transform wiring", () => {
                     schemas: "a",
                 },
             },
+        );
+        expect(calls[0]).toEqual({
+            cachedInputTokens: 0,
+            cacheIsCold: true,
+            usableSoft: 350_000,
+        });
+    });
+
+    it("treats an unprovable tool identity as cold", async () => {
+        const calls = await runPass(
+            "ses-input-cap-request-tools-unproved",
+            {
+                usage: { inputTokens: 250_000, percentage: 25 },
+                hasUsageTokens: true,
+                updatedAt: Date.now(),
+                lastResponseTime: Date.now(),
+                cacheReadTokens: 100_000,
+            },
+            350_000,
+            { requestToolsFingerprint: null },
         );
         expect(calls[0]).toEqual({
             cachedInputTokens: 0,

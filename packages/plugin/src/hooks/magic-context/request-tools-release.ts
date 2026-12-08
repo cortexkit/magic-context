@@ -121,8 +121,6 @@ export function evaluateRequestToolsRelease(args: {
     sessionId: string;
     modelKey: string;
     fingerprint: RequestToolsFingerprint;
-    /** Set false when the caller only needs the change for the input cap. */
-    logChange?: boolean;
 }): RequestToolsRelease {
     const current: StoredRequestTools = { modelKey: args.modelKey, ...args.fingerprint };
     let entries: StoredRequestTools[] = [];
@@ -135,7 +133,7 @@ export function evaluateRequestToolsRelease(args: {
     }
     const stored = entries.find((entry) => entry.modelKey === current.modelKey);
     const change = stored ? classifyRequestToolsChange(stored, current) : null;
-    if (change !== null && args.logChange !== false) {
+    if (change !== null) {
         sessionLog(
             args.sessionId,
             `request tools changed (kind=${change === "schemas" ? "schema-only" : change}, model=${current.modelKey}, schemas ${stored?.schemas.slice(0, 12)}→${current.schemas.slice(0, 12)}): releasing signed thinking`,
