@@ -1,0 +1,44 @@
+{
+  "name": "memories-page-search-global",
+  "request": {
+    "method": "memories.page",
+    "params": {
+      "level": "global",
+      "text": "ISTAN work"
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "level": "global",
+      "memories": [
+        {
+          "category": "base:preferences",
+          "content": "Works in Istanbul.",
+          "created_at": 1700000021000,
+          "first_seen_at": 1700000021000,
+          "id": 21,
+          "importance": 50,
+          "last_seen_at": 1700000021000,
+          "level": "global",
+          "owner": "self",
+          "retrieval_count": 0,
+          "revision": 1,
+          "seen_count": 1,
+          "sensitive": true,
+          "shareable": false,
+          "source": {
+            "session": "s",
+            "type": "user-review"
+          },
+          "status": "active",
+          "text_changed_at": null,
+          "updated_at": 1700000021000
+        }
+      ],
+      "op": "memories.page",
+      "owner": "self",
+      "schema": 1
+    }
+  }
+}
