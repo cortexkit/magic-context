@@ -39,7 +39,7 @@ jobs:
           set -euo pipefail
           REVIEW_BOTS='["cubic-dev-ai", "greptile-apps"]'
           [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo 'Supply a valid PR number.' >&2; exit 1; }
-          # Keep this query and the findings filter identical to merge-pr.sh.
+          # The fleet merge script (cortexkit/aft scripts/merge-pr.sh) refuses a merge while any review thread is open.
           # GraphQL variables must reach the API unchanged, not expand in the shell.
           # shellcheck disable=SC2016
           QUERY='query($owner:String!, $repo:String!, $number:Int!, $cursor:String) {
