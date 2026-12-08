@@ -3,6 +3,8 @@ use serde_json::{json, value::RawValue};
 
 use super::{decode_reply, ContextAnswer, ContextReply, ProjectContext, SessionContext};
 
+const SERVED: &str = include_str!("../../testdata/entorhinal-context-v1/served.json");
+
 #[derive(Deserialize)]
 struct Exchange<'a> {
     case: Option<&'a str>,
@@ -57,7 +59,7 @@ fn install_set_context_replies_round_trip() {
             recording!("ignored-agent-pins.json", 2),
             recording!("legacy-project-with-agent-pins.json", 2),
             recording!("pin-status-projection.json", 13),
-            recording!("served.json", 13),
+            ("served.json", SERVED, 13),
             recording!("third-party-legacy-pack.json", 1),
         ]
     };
@@ -99,4 +101,46 @@ fn install_set_context_replies_round_trip() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn assert_persona_selects_only_its_agent_pin(case: &str) {
+    let rows: Vec<Exchange<'_>> = serde_json::from_str(SERVED).unwrap();
+    let reply = |case, method| {
+        rows.iter()
+            .find(|row| row.case == Some(case) && row.method == Some(method))
+            .unwrap_or_else(|| panic!("missing {case} {method} recording"))
+            .reply
+            .unwrap()
+            .get()
+            .as_bytes()
+    };
+    let project = decode_reply::<ProjectContext>(reply("xurl-active", "context.project"));
+    assert!(matches!(project, ContextAnswer::Answer(_)));
+    let session = decode_reply::<SessionContext>(reply(case, "context.session"));
+    assert!(matches!(session, ContextAnswer::Answer(_)));
+
+    let context = crate::memory_profile::resolve(&project, &session, &[]);
+    assert_eq!(context.profile.state, "unavailable", "{case}");
+    assert!(context.profile.candidates.is_empty());
+    let pin = context.profile.pin.as_ref().unwrap();
+    assert_eq!(pin["name"], "@cortexkit/agent-pack");
+    assert_eq!(pin["role"], "agent");
+    assert!(context.needs_resolve());
+
+    let pack = crate::memory_categories::pack_state(Some(&context));
+    assert_eq!(pack.state, "unavailable");
+    assert_eq!(pack.name, Some("@cortexkit/agent-pack"));
+    assert!(pack.reason.is_some());
+    let prompts = crate::memory_profile::prompt_profile(Some(&context)).unwrap();
+    assert_eq!(prompts.name, "@cortexkit/memory-swe");
+}
+
+#[test]
+fn root_persona_does_not_count_its_base_pin() {
+    assert_persona_selects_only_its_agent_pin("root-persona");
+}
+
+#[test]
+fn non_root_persona_does_not_count_its_base_pin() {
+    assert_persona_selects_only_its_agent_pin("non-root-persona");
 }

@@ -112,7 +112,8 @@ pub(crate) fn resolve(
             .clone();
         for pin in &session.pins {
             let value = serde_json::to_value(pin).expect("pin JSON");
-            if value["kind"] != "memory-profile" {
+            // A base pack supplies shared content and cannot be selected on its own.
+            if value["kind"] != "memory-profile" || value["role"] == "base" {
                 continue;
             }
             if !pins.iter().any(|p: &Value| {
