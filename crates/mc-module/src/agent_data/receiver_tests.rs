@@ -62,6 +62,8 @@ struct Door {
 struct Shared {
     /// Entorhinal's binding per ref.
     bindings: Mutex<HashMap<String, Value>>,
+    /// Expected folder reads from the runner's Setup, not the move service.
+    setup_reads: Mutex<std::collections::HashSet<SessionRef>>,
     door: Mutex<Door>,
     ready_participants: Mutex<Vec<String>>,
     transcript: Mutex<Vec<cortexkit_role_compaction::read::Entry>>,
@@ -73,6 +75,7 @@ impl Shared {
     fn copy(&self) -> Self {
         Self {
             bindings: Mutex::new(self.bindings.lock().unwrap().clone()),
+            setup_reads: Mutex::default(),
             door: Mutex::new(self.door.lock().unwrap().clone()),
             ready_participants: Mutex::new(self.ready_participants.lock().unwrap().clone()),
             transcript: Mutex::new(self.transcript.lock().unwrap().clone()),
@@ -159,10 +162,18 @@ impl RunnerClient for Mover {
 
     async fn entorhinal_call(
         &self,
-        _: &SessionRef,
+        session: &SessionRef,
         body: Vec<u8>,
     ) -> Option<Result<Vec<u8>, EntorhinalRefusal>> {
         let request: Value = serde_json::from_slice(&body).unwrap();
+        if request["method"] == "context.project" {
+            assert!(
+                self.0.setup_reads.lock().unwrap().remove(session),
+                "folder read outside the scripted Setup: {session:?}"
+            );
+            assert_eq!(request["params"], json!({"folder": "/work/proj"}));
+            return None;
+        }
         if request["method"] == "enumerate" {
             return self
                 .0
@@ -172,6 +183,11 @@ impl RunnerClient for Mover {
                 .as_ref()
                 .map(|registry| Ok(serde_json::to_vec(registry).unwrap()));
         }
+        assert_eq!(request["method"], "agent.session_for_ref");
+        assert_eq!(
+            *session,
+            SessionRef::new(crate::MODULE_ID, "magic-context", "agent-data")
+        );
         let reference = request["params"]["ref"].as_str().unwrap();
         let found = self.0.bindings.lock().unwrap().get(reference).cloned();
         Some(match found {
@@ -588,10 +604,13 @@ impl Machine {
     }
 
     fn setup(&self, session: &str) -> Result<(), ModuleError> {
-        self.module
+        let key = key(session);
+        assert!(self.shared.setup_reads.lock().unwrap().insert(key.clone()));
+        let answer = self
+            .module
             .setup(
                 Route {
-                    session: key(session),
+                    session: key.clone(),
                     project: Some(crate::route::Project {
                         id: PROJECT.into(),
                         root: "/work/proj".into(),
@@ -609,7 +628,23 @@ impl Machine {
                     1,
                 ),
             )
-            .map(|_| ())
+            .map(|_| ());
+        if answer.is_err() {
+            assert!(
+                self.shared.setup_reads.lock().unwrap().remove(&key),
+                "a gated Setup must not read the folder"
+            );
+        }
+        answer
+    }
+
+    async fn assert_setup_read(&self, session: &str) {
+        let key = key(session);
+        self.module.idle(&key).await.unwrap();
+        assert!(
+            !self.shared.setup_reads.lock().unwrap().contains(&key),
+            "admitted Setup must read the stamped folder"
+        );
     }
 }
 
@@ -998,6 +1033,7 @@ async fn import_is_busy_for_a_session_that_runs_here() {
     );
     assert_eq!(b.status(CUT).await, "none");
     assert_eq!(b.moving("s1"), None);
+    b.assert_setup_read("s1").await;
 }
 
 /// A snapshot this store cannot hold as it is, a NOT NULL column without a

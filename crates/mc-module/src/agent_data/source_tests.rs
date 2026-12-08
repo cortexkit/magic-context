@@ -33,6 +33,7 @@ const OTHER_CUT: &str = "fedcba9876543210fedcba9876543210";
 const RUNNER: &str = "thalamus-harness";
 const HARNESS: &str = "pi";
 const PROJECT: &str = "git:proj";
+const PROJECT_ROOT: &str = "/work/proj";
 const MIB: usize = 1024 * 1024;
 /// The permanent box id of the computer a session is released to.
 const BOX: &str = "00112233445566778899aabbccddeeff";
@@ -84,6 +85,9 @@ impl Door {
 struct Mover {
     /// Entorhinal's binding per ref, as `agent.session_for_ref` answers it.
     bindings: Mutex<HashMap<String, Value>>,
+    /// One folder read for each ordinary Setup the fixture admits. This is
+    /// separate from Entorhinal's ref lookups during a move.
+    setup_reads: Mutex<std::collections::HashSet<SessionRef>>,
     door: Mutex<Door>,
     /// Run once, at the next door call.
     on_door: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -115,11 +119,23 @@ impl RunnerClient for Mover {
 
     async fn entorhinal_call(
         &self,
-        _: &SessionRef,
+        session: &SessionRef,
         body: Vec<u8>,
     ) -> Option<Result<Vec<u8>, EntorhinalRefusal>> {
         let request: Value = serde_json::from_slice(&body).unwrap();
+        if request["method"] == "context.project" {
+            assert!(
+                self.setup_reads.lock().unwrap().remove(session),
+                "folder read outside the scripted Setup: {session:?}"
+            );
+            assert_eq!(request["params"], json!({"folder": PROJECT_ROOT}));
+            return None;
+        }
         assert_eq!(request["method"], "agent.session_for_ref");
+        assert_eq!(
+            *session,
+            SessionRef::new(crate::MODULE_ID, "magic-context", "agent-data")
+        );
         let reference = request["params"]["ref"].as_str().unwrap();
         let found = self.bindings.lock().unwrap().get(reference).cloned();
         Some(match found {
@@ -314,7 +330,7 @@ fn route(session: &str) -> Route {
         session: key(session),
         project: Some(crate::route::Project {
             id: PROJECT.into(),
-            root: "/work/proj".into(),
+            root: PROJECT_ROOT.into(),
         }),
         workdir: None,
         agent_id: None,
@@ -468,6 +484,8 @@ impl Fixture {
     /// runner's next notice does, so nothing of it is busy.
     async fn settle(&self, session: &str) {
         let key = key(session);
+        let expected = &self.module.inner.client.setup_reads;
+        assert!(expected.lock().unwrap().insert(key.clone()));
         self.module
             .setup(
                 route(session),
@@ -483,6 +501,10 @@ impl Fixture {
             )
             .unwrap();
         self.module.idle(&key).await.unwrap();
+        assert!(
+            !expected.lock().unwrap().contains(&key),
+            "Setup must read the stamped folder"
+        );
         let offered = self
             .durable(session)
             .unconfirmed

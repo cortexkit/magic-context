@@ -85,16 +85,7 @@ const ITEM_SENDS: &str = "(SELECT COUNT(*) FROM memory_stage_attempts s,
     WHERE s.project_path = i.project_path AND s.stage = 'turn_two' AND j.value = i.enqueue_sequence)";
 
 /// `project`'s live memories, by id.
-#[cfg(test)]
 pub(crate) fn live_memories(conn: &Connection, project: &str) -> rusqlite::Result<Vec<Memory>> {
-    pack_memories(conn, project, None)
-}
-
-fn pack_memories(
-    conn: &Connection,
-    project: &str,
-    categories: Option<&str>,
-) -> rusqlite::Result<Vec<Memory>> {
     conn.prepare(&format!(
         "SELECT m.id, m.origin_category, m.content, m.importance, m.scope, m.shareable, m.revision,
                 m.classified_at IS NOT NULL,
@@ -103,10 +94,9 @@ fn pack_memories(
                           AND i.state = 'pending' AND {ITEM_SENDS} < ?2)
            FROM memories m
           WHERE m.level = 'project' AND m.owner_id = ?1 AND m.status IN ('active', 'permanent')
-            AND (?3 IS NULL OR m.category IN (SELECT value FROM json_each(?3)))
           ORDER BY m.id"
     ))?
-    .query_map(params![project, MAX_STAGE2_ATTEMPTS, categories], |row| {
+    .query_map(params![project, MAX_STAGE2_ATTEMPTS], |row| {
         Ok(Memory {
             id: row.get(0)?,
             category: row.get(1)?,
@@ -382,10 +372,11 @@ impl Classify {
         let Owner::Project { id: project, .. } = context.owner else {
             return Err(format!("{KIND} works on a project's memories only"));
         };
-        let categories = crate::memory_categories::Categories::fact_ids_json(context.profile);
+        // Scoring covers the whole project, including categories no longer
+        // declared by its memory pack. It doesn't rewrite memory content.
         let live = context
             .db
-            .with_connection(|conn| pack_memories(conn, project, Some(&categories)))
+            .with_connection(|conn| live_memories(conn, project))
             .map_err(|error| format!("reading the memories of {project}: {error}"))?;
         let plan = plan(&live);
         let by_id: HashMap<i64, &Memory> = live.iter().map(|memory| (memory.id, memory)).collect();
