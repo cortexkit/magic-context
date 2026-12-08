@@ -556,6 +556,122 @@ fn runner_move_refuses_gap_visible_above_recorded_cut() {
 }
 
 #[test]
+fn runner_move_splits_a_gap_at_the_recorded_cut() {
+    let fixture = Fixture::new();
+    fixture
+        .context()
+        .execute_batch(
+            "UPDATE compartments SET start_message=5,start_message_id='oc-5' WHERE sequence=2",
+        )
+        .unwrap();
+    let req = request(FORWARD);
+    fixture.record_cut(3);
+    let report = fixture.inspect(&req);
+    assert_eq!(report.hidden_unsummarized, 1);
+    assert_eq!(report.counts["summaries_do_not_reach_newest"], 1);
+    fixture.refuses_unchanged(&req, "summaries_do_not_reach_newest: destination entry 5");
+    fixture.record_cut(4);
+    let report = fixture.inspect(&req);
+    assert!(report.details.is_empty(), "{:?}", report.details);
+    assert_eq!(report.hidden_unsummarized, 2);
+    assert_eq!(through(&fixture.run(&req).unwrap()), Some("cc-d"));
+}
+
+#[test]
+fn runner_move_classifies_a_gap_before_the_first_summary() {
+    for cut in [Some(5), Some(0), None] {
+        let fixture = Fixture::new();
+        fixture
+            .context()
+            .execute_batch(
+                "UPDATE compartments SET start_message=2,start_message_id='oc-2' WHERE sequence=1",
+            )
+            .unwrap();
+        if let Some(cut) = cut {
+            fixture.record_cut(cut);
+        }
+        let req = request(FORWARD);
+        let report = fixture.inspect(&req);
+        if cut == Some(0) {
+            assert_eq!(report.hidden_unsummarized, 0);
+            assert_eq!(report.counts["summaries_do_not_reach_newest"], 1);
+            fixture.refuses_unchanged(&req, "summaries_do_not_reach_newest: destination entry 1");
+        } else {
+            assert!(report.details.is_empty(), "{:?}", report.details);
+            assert_eq!(report.hidden_unsummarized, 1);
+            assert_eq!(through(&fixture.run(&req).unwrap()), Some("cc-d"));
+            assert_eq!(fixture.fence("opencode2", SOURCE)["hidden_unsummarized"], 1);
+        }
+    }
+}
+
+#[test]
+fn runner_move_counts_a_hidden_gap_once_with_overlapping_summaries() {
+    let fixture = Fixture::new();
+    leave_interior_gap(&fixture);
+    fixture.context().execute_batch(
+        "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at)
+         SELECT session_id,harness,0,1,1,'oc-1','oc-1',title,content,p1,created_at
+         FROM compartments WHERE sequence=1;",
+    ).unwrap();
+    let req = request(FORWARD);
+    let report = fixture.inspect(&req);
+    assert!(report.details.is_empty(), "{:?}", report.details);
+    assert_eq!(report.hidden_unsummarized, 1);
+    assert_eq!(through(&fixture.run(&req).unwrap()), Some("cc-d"));
+    let mapped: String = fixture.context().query_row(
+        "SELECT group_concat(mapped_range, ';') FROM (
+           SELECT start_message || ':' || end_message || ':' || start_message_id || ':' || end_message_id AS mapped_range
+           FROM compartments WHERE session_id='cc-synthetic' ORDER BY sequence
+         )", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(mapped, "1:1:cc-a:cc-a;1:3:cc-a:cc-b-result;5:6:cc-d:cc-d.2");
+}
+
+#[test]
+fn runner_move_keeps_gaps_without_a_recorded_cut_in_both_entry_points() {
+    for source_runner in [Some(RUNNER), None] {
+        for missing_row in [false, true] {
+            let fixture = Fixture::new();
+            leave_interior_gap(&fixture);
+            let sessions = fixture.path("sessions.db");
+            if missing_row {
+                Connection::open(&sessions)
+                    .unwrap()
+                    .execute("DELETE FROM sessions", [])
+                    .unwrap();
+            }
+            let store = Store::open_for_move(&sessions).unwrap();
+            if source_runner.is_some() {
+                // A cut on a different runner must not supply a cut for this one.
+                store
+                    .save(
+                        &SessionRef::new("other-runner", "opencode2", SOURCE),
+                        &Durable {
+                            cut: Some(0),
+                            ..Durable::default()
+                        },
+                    )
+                    .unwrap();
+            }
+            let req = request(FORWARD);
+            let db = || ContextDb::open_for_move(&fixture.path("context.db")).unwrap();
+            let report = inspect_runner_list_at(&db(), &store, &req, source_runner).unwrap();
+            assert!(report.details.is_empty(), "{:?}", report.details);
+            assert_eq!(report.hidden_unsummarized, 1);
+            let config = crate::pass::Settings::default().into();
+            let moved = match source_runner {
+                Some(runner) => move_in_from_runner(db(), &store, &config, &req, runner),
+                None => move_in(db(), &store, &config, &req),
+            }
+            .unwrap();
+            assert_eq!(through(&moved), Some("cc-d"));
+            assert_eq!(fixture.fence("opencode2", SOURCE)["hidden_unsummarized"], 1);
+        }
+    }
+}
+
+#[test]
 fn runner_move_owner_end_accepts_a_hidden_gap_with_exact_next_start() {
     let fixture = Fixture::new();
     leave_interior_gap(&fixture);
