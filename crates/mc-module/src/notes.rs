@@ -2,7 +2,7 @@
 //! back to. The argument rules and reply bytes are the TypeScript tool's
 //! (`packages/plugin/src/tools/ctx-note`), so an agent reads the same in both.
 //!
-//! Notes live in `context.db`, keyed by the session's harness and host
+//! Notes live in `mc.db`, keyed by the session's harness and host
 //! session id, so a session moved in from a standalone host keeps its notes
 //! without any copy. Smart notes are not created here: their conditions are
 //! checked by the standalone dreamer, which module-only ck-mc replaces with

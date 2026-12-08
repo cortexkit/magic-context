@@ -125,7 +125,7 @@ Some features depend on the session, not the platform:
 
 | File | Holds |
 | --- | --- |
-| `context.db` | Memories and their history, summaries, notes, the search index of chat messages, git commit index, dreamer runs. |
+| `mc.db` | Memories and their history, summaries, notes, the search index of chat messages, git commit index, dreamer runs. |
 | `sessions.db` | The state of each session Magic Context manages: what was marked, dropped and counted, and what the next request will contain. |
 | `agent-data/` | A journal and temporary files while a chat moves between computers or is archived. |
 | `logs/magic-context.<date>.log` | The module's log. |
@@ -133,7 +133,9 @@ Some features depend on the session, not the platform:
 
 The stores are ordinary files, not encrypted on disk. The search index contains the text of your chats. On macOS and Linux, `ck doctor` reports files that others can read, and `ck doctor --fix` tightens them after asking.
 
-On macOS, Magic Context asks the drive to flush its cache when it checkpoints the write-ahead logs for `context.db` and `sessions.db` and when SQLite writes a new log header after a restart. This protects checkpoints and log restarts against power loss when the flush reaches the disk, but recent writes can still be lost: `context.db` normally does not sync every commit, and `sessions.db` syncs each commit without asking the drive to flush its cache.
+Magic Context creates `mc.db` at startup if needed. If only `context.db` exists, it checks that file's schema read-only. Schema 106 or later identifies an earlier module store: Magic Context checkpoints its write-ahead log, closes it, and renames the main file to `mc.db`. It removes the empty SQLite companions. Schema 105 or earlier identifies a standalone plugin store, which the module leaves in place and never migrates. When `mc.db` already exists, the module does not open `context.db`.
+
+On macOS, Magic Context asks the drive to flush its cache when it checkpoints the write-ahead logs for `mc.db` and `sessions.db` and when SQLite writes a new log header after a restart. This protects checkpoints and log restarts against power loss when the flush reaches the disk, but recent writes can still be lost: `mc.db` normally does not sync every commit, and `sessions.db` syncs each commit without asking the drive to flush its cache.
 
 **Secrets.** An API key is not a setting. The setting names a credential in the Credential Vault, and Magic Context asks the vault for the key when it needs it.
 

@@ -153,7 +153,7 @@ const HELD_FACT: &str =
      LIMIT 1";
 
 /// Read on a blocking thread over a connection of its own: the module's
-/// shared `context.db` connection serves every session, and no session
+/// shared `mc.db` connection serves every session, and no session
 /// should wait for a move's read.
 pub(crate) async fn facts_in_flight(
     db: Option<PathBuf>,

@@ -1,4 +1,4 @@
-//! Opt-in upper bounds on context.db write locks and connection-mutex holds.
+//! Opt-in upper bounds on mc.db write locks and connection-mutex holds.
 //!
 //! A connection operation must enter and leave in autocommit mode: no write
 //! transaction may outlive its measured guard. The guard's entire duration

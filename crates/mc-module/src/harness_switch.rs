@@ -701,7 +701,7 @@ async fn wait(mut outcome: watch::Receiver<Option<Outcome>>) -> Result<Value, Re
 fn store_unavailable() -> Refusal {
     Refusal::new(
         STORE_UNAVAILABLE,
-        "This module has no context.db or sessions.db to move a chat in.",
+        "This module has no mc.db or sessions.db to move a chat in.",
         None,
     )
 }
@@ -733,7 +733,7 @@ fn read_only(path: &std::path::Path) -> Result<rusqlite::Connection, Refusal> {
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|error| Refusal::new(STORE_UNAVAILABLE, format!("context.db: {error}"), None))
+    .map_err(|error| Refusal::new(STORE_UNAVAILABLE, format!("mc.db: {error}"), None))
 }
 
 /// The source chat's move record, when it names this move's destination:
@@ -759,7 +759,7 @@ fn move_record(
 }
 
 /// The start of the key of the service's own record of a move it started,
-/// in context.db's `schema_migrations_meta`, beside the mover's records.
+/// in mc.db's `schema_migrations_meta`, beside the mover's records.
 pub const RECORD_PREFIX: &str = "mc_harness_switch:";
 
 /// The key of the service's record for the old chat `harness`/`session`,

@@ -9,7 +9,7 @@
 //! snapshot from one machine to the other. For ck-mc a move covers, per runner
 //! session, its summaries, session notes, project link, and the facts its
 //! summarizer extracted that still wait for the summarizer's second turn to
-//! reconcile them with project memory, all in `context.db`.
+//! reconcile them with project memory, all in `mc.db`.
 //!
 //! While a session moves, nothing may change or read it half-way. The
 //! [`journal`] records every move durably, and its [`gate`] refuses the
@@ -117,7 +117,7 @@ pub fn switch_from_environment() -> bool {
 /// For the offline tools (`ck-mc move-in`, `ck-mc rekey-runner`): refuse
 /// when a move holds any of these sessions, named by harness and session
 /// id, or when a retire of its agent is deleting or deleted the chat id on
-/// this computer (read from `context.db` itself, so it holds with no module
+/// this computer (read from `mc.db` itself, so it holds with no module
 /// running). Both tools rewrite rows every runner of the session shares, so
 /// any entry with that harness and session id refuses. The error line
 /// starts with the code and names the cut, or the retire.
@@ -168,7 +168,7 @@ pub(crate) fn refuse_offline_move_journal<'a>(
     Ok(())
 }
 
-/// `context.db` opened read-only for the retire's record, or `None` when
+/// `mc.db` opened read-only for the retire's record, or `None` when
 /// the store does not exist yet. A store that exists but cannot be read
 /// refuses: it may record any chat as deleted.
 fn closed_chats(context_db: &Path) -> Result<Option<rusqlite::Connection>, String> {

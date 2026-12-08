@@ -1,4 +1,4 @@
-//! Agent memory writes on `context.db`: a save, and an update, archive or
+//! Agent memory writes on `mc.db`: a save, and an update, archive or
 //! merge. They began as the TypeScript applier's agent path
 //! (`features/magic-context/memory/lifecycle-applier.ts`): each write keeps
 //! the memory's revision, its undo history, the decision receipt and the

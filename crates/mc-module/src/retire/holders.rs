@@ -8,7 +8,7 @@
 //! then invisible to the list. So before a chat id is deleted, every holder
 //! of it found here must be covered by the list, in both reads:
 //!
-//! - a harness under which `context.db` or `sessions.db` holds rows of the id
+//! - a harness under which `mc.db` or `sessions.db` holds rows of the id
 //!   is covered by an opened entry naming that harness and the id, or by an
 //!   activated import of the id under that harness that is itself covered;
 //! - an activated import of the id in the move journal is covered by an
@@ -32,7 +32,7 @@ use crate::move_batches::quoted;
 /// Every holder of one chat id found on this computer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Holders {
-    /// Harness values of the id's rows in `context.db` tables that carry
+    /// Harness values of the id's rows in `mc.db` tables that carry
     /// one.
     pub context: BTreeSet<String>,
     /// `(runner, harness)` holders of the id in `sessions.db`.
@@ -55,7 +55,7 @@ impl Holders {
 /// How many rows one page of a scan reads.
 const PAGE: i64 = 512;
 
-/// The `context.db` tables a retire deletes from that carry a harness.
+/// The `mc.db` tables a retire deletes from that carry a harness.
 pub(crate) fn harness_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut tables = Vec::new();
     for table in DELETED {

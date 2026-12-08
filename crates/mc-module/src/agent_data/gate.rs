@@ -235,7 +235,7 @@ struct Index {
     unreadable: Option<String>,
     /// By session id; a session id is shared by few (runner, harness) pairs.
     holds: HashMap<String, Vec<Hold>>,
-    /// Keyed exactly as in context.db. Only outgoing records count as holds.
+    /// Keyed exactly as in mc.db. Only outgoing records count as holds.
     local: HashMap<String, LocalMove>,
     /// Chats a harness switch in this process holds while it checks or
     /// moves them, by harness and session id (the rows a move rewrites
@@ -498,7 +498,7 @@ impl Gate {
     }
 
     /// The same, for a read that names no runner or reads rows every runner
-    /// shares: `context.db` keys a session's rows by harness and session id
+    /// shares: `mc.db` keys a session's rows by harness and session id
     /// alone, so any entry with that harness and session id refuses it.
     pub fn check_any_runner(&self, harness: &str, session: &str) -> Result<(), Gated> {
         self.check_with(harness, session, None, true)

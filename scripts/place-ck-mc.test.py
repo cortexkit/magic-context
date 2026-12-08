@@ -211,6 +211,46 @@ printf '0000000100000000 T _main\\n'
                     conn.execute("INSERT INTO schema_migrations VALUES (?)", (version,))
             conn.close()
 
+    def test_module_store_adoption_is_previewed_alongside_session_store_rename(self):
+        self.versions(106, 49)
+        previous = self.legacy_store()
+        self.env["FAKE_STAGED_FENCES"] = "mc.db=114 sessions.db=50"
+        original = (self.store / "context.db").read_bytes()
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("dry-run: ck-mc would checkpoint", result.stdout)
+        self.assertIn("rename it to " + str(self.store / "mc.db"), result.stdout)
+        self.assertIn("rename " + str(previous), result.stdout)
+        self.assertEqual((self.store / "context.db").read_bytes(), original)
+        self.assertFalse((self.store / "mc.db").exists())
+
+    def test_mc_db_floor_refuses_a_build_that_only_knows_context_db(self):
+        self.versions(110, 49)
+        (self.store / "context.db").rename(self.store / "mc.db")
+        self.versions(110, 49)
+        self.env["FAKE_STAGED_FENCES"] = "context.db=110 sessions.db=50"
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("restore the context.db copy taken before adoption, then place the older build", result.stderr)
+
+    def test_new_build_ignores_legacy_file_when_mc_db_exists(self):
+        self.versions(114, 49)
+        (self.store / "context.db").rename(self.store / "mc.db")
+        (self.store / "context.db").write_bytes(b"not a sqlite file")
+        self.env["FAKE_STAGED_FENCES"] = "mc.db=114 sessions.db=50"
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("mc.db: live=114 staged=114", result.stdout)
+
+    def test_new_build_creates_its_own_store_next_to_a_plugin_store(self):
+        self.versions(105, 49)
+        self.env["FAKE_STAGED_FENCES"] = "mc.db=114 sessions.db=50"
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("schema 105 belongs to the standalone plugin", result.stdout)
+        self.assertIn("mc.db: ck-mc will create", result.stdout)
+        self.assertNotIn("would checkpoint", result.stdout)
+
     def seed_shared_declaration(self, path=None):
         self.shared_staging.mkdir(parents=True, exist_ok=True)
         declaration = path or self.shared_staging / "magic-context.current"

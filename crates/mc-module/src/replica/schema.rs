@@ -1,6 +1,6 @@
 //! What the replicated tables carry to the user's other computers, and the
 //! store objects that capture their changes ([`install`], run by
-//! `context.db` migration 112).
+//! `mc.db` migration 112).
 //!
 //! Every column of a replicated table is listed here as replicated or local
 //! (a schema test fails on a column in neither list, so a new column needs

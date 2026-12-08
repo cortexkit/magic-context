@@ -118,7 +118,7 @@ const fn excluded(entry_id: &'static str, path: &'static str, reason: &'static s
     }
 }
 
-/// The last-good request tables in `context.db`. They hold a copy of the last
+/// The last-good request tables in `mc.db`. They hold a copy of the last
 /// request each session sent, kept only as the fallback for a busy database, and
 /// they are rewritten on most turns, so they dominate the backup's churn. A
 /// restored database with both empty loses nothing lasting: the next healthy pass
@@ -137,7 +137,7 @@ const ENTRIES: &[Entry] = &[
         entry_id: "magic-context/context-db",
         class: Class::Portable,
         mechanism: Mechanism::PageDb,
-        path: "context.db",
+        path: crate::storage_paths::CONTEXT_DB,
         writer_interaction: Some(WriterInteraction::ReadTransactionLive),
         exclude_tables: Some(CONTEXT_DB_EXCLUDED_TABLES),
         reason: None,
@@ -390,8 +390,8 @@ mod tests {
         let entries = entries();
         let context_db = entries
             .iter()
-            .find(|entry| entry["path"] == "context.db")
-            .expect("context.db must be declared");
+            .find(|entry| entry["path"] == "mc.db")
+            .expect("mc.db must be declared");
         assert_eq!(context_db["entry_id"], "magic-context/context-db");
         assert_eq!(context_db["class"], "portable");
         assert_eq!(context_db["mechanism"], "page-db");

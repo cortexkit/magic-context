@@ -10,9 +10,9 @@ const LIST: &str = include_str!("../testdata/harness-change-move/refuse.json");
 
 fn fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    context_db::ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    context_db::ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
     store::Store::open(&dir.path().join("sessions.db")).unwrap();
-    Connection::open(dir.path().join("context.db")).unwrap().execute_batch(
+    Connection::open(dir.path().join("mc.db")).unwrap().execute_batch(
         "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,created_at)
          VALUES ('oc-synthetic','opencode2',1,1,6,'oc-1','oc-6','Summary','Content',1);",
     ).unwrap();
@@ -28,7 +28,7 @@ fn invoke_with_flags(dir: &Path, list: &str, flags: &[&str]) -> std::process::Ou
     let mut child = command
         .env("HOME", dir)
         .env("XDG_DATA_HOME", dir)
-        .env("MAGIC_CONTEXT_DB", dir.join("context.db"))
+        .env("MAGIC_CONTEXT_DB", dir.join("mc.db"))
         .env("MAGIC_CONTEXT_SESSIONS_STORE", dir.join("sessions.db"))
         .arg("move-in")
         .args(flags)
@@ -98,11 +98,11 @@ fn guarded_command_reports_committed_incomplete_move_in_json() {
 
 fn images(dir: &Path) -> Vec<Option<Vec<u8>>> {
     [
-        "context.db",
+        "mc.db",
         "sessions.db",
-        "context.db-wal",
+        "mc.db-wal",
         "sessions.db-wal",
-        "context.db-shm",
+        "mc.db-shm",
         "sessions.db-shm",
     ]
     .into_iter()
@@ -123,7 +123,7 @@ fn unchanged(dir: &Path, before: &[Option<Vec<u8>>]) {
 #[test]
 fn malformed_move_creates_no_files_and_leaves_the_context_store_unchanged() {
     let stores = tempfile::tempdir().unwrap();
-    context_db::ContextDb::create_for_tests(&stores.path().join("context.db")).unwrap();
+    context_db::ContextDb::create_for_tests(&stores.path().join("mc.db")).unwrap();
     let files = || -> std::collections::BTreeMap<_, _> {
         std::fs::read_dir(stores.path())
             .unwrap()
@@ -140,7 +140,7 @@ fn malformed_move_creates_no_files_and_leaves_the_context_store_unchanged() {
     };
     let before = files();
     assert_eq!(before.len(), 1);
-    assert!(before.contains_key(std::ffi::OsStr::new("context.db")));
+    assert!(before.contains_key(std::ffi::OsStr::new("mc.db")));
     let refused = invoke(stores.path(), "{\"session\":");
     assert!(!refused.status.success());
     assert!(refused.stdout.is_empty());
@@ -150,7 +150,7 @@ fn malformed_move_creates_no_files_and_leaves_the_context_store_unchanged() {
         after.keys().collect::<Vec<_>>(),
         before.keys().collect::<Vec<_>>()
     );
-    assert!(after == before, "the malformed request changed context.db");
+    assert!(after == before, "the malformed request changed mc.db");
 }
 
 #[test]
@@ -167,7 +167,7 @@ fn host_import_is_refused_by_the_serving_lock_without_store_or_wal_writes() {
     list["newest"]["ordinal"] = 6.into();
     list["before_newest"] = "oc-5".into();
     let lines = list.to_string();
-    let active = ["context.db", "sessions.db"].map(|name| {
+    let active = ["mc.db", "sessions.db"].map(|name| {
         let conn = Connection::open(dir.path().join(name)).unwrap();
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
@@ -176,7 +176,7 @@ fn host_import_is_refused_by_the_serving_lock_without_store_or_wal_writes() {
         conn.pragma_update(None, "user_version", version).unwrap();
         conn
     });
-    let serving = mc_module::serving_lock::try_acquire(&dir.path().join("context.db")).unwrap();
+    let serving = mc_module::serving_lock::try_acquire(&dir.path().join("mc.db")).unwrap();
     let before = images(dir.path());
     assert!(before[2].is_some() && before[3].is_some());
     let error = refuse(dir.path(), &lines);
@@ -247,7 +247,7 @@ fn translated_move_command_refuses_old_and_new_schemas_without_startup_writes() 
         let dir = fixture();
         let required = context_db::SCHEMA_VERSION;
         let found = if newer { required + 1 } else { required - 1 };
-        let conn = Connection::open(dir.path().join("context.db")).unwrap();
+        let conn = Connection::open(dir.path().join("mc.db")).unwrap();
         conn.execute(
             "UPDATE schema_migrations SET version=?1 WHERE version=?2",
             [found, required],
@@ -260,7 +260,7 @@ fn translated_move_command_refuses_old_and_new_schemas_without_startup_writes() 
         let before = images(dir.path());
         let refused = refuse(dir.path(), LIST);
         assert!(
-            refused.contains("context.db") && refused.contains(&format!("schema version {found}")),
+            refused.contains("mc.db") && refused.contains(&format!("schema version {found}")),
             "{refused}"
         );
         assert!(refused.contains(&required.to_string()), "{refused}");
@@ -298,7 +298,7 @@ fn name_change_cli_and_inspect_report_the_retire_before_the_journals_destination
     use mc_module::agent_data::journal::{self, Journal, Released, SessionEntry};
 
     let dir = fixture();
-    let path = dir.path().join("context.db");
+    let path = dir.path().join("mc.db");
     Journal::load(journal::path(&path))
         .change(|contents| {
             contents.sessions.push(SessionEntry {

@@ -78,7 +78,7 @@ fn windows_doctor_reads_the_context_ledger_without_offering_or_applying_a_fix() 
     let home = temp.path().join("data % # 雪");
     let data = home.join("cortexkit").join("magic-context");
     fs::create_dir_all(&data).unwrap();
-    let path = data.join("context.db");
+    let path = data.join("mc.db");
     drop(ContextDb::create_for_tests(&path).unwrap());
     let conn = Connection::open(&path).unwrap();
     conn.execute(

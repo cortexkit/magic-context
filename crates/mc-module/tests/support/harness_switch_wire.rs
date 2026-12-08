@@ -238,7 +238,7 @@ impl Machine {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
         // The old chat's memory, in the store ck-mc opens at start.
-        let context_db = dir.join("data/cortexkit/magic-context/context.db");
+        let context_db = dir.join("data/cortexkit/magic-context/mc.db");
         std::fs::create_dir_all(context_db.parent().unwrap()).unwrap();
         mc_module::context_db::ContextDb::create_for_tests(&context_db).unwrap();
         Connection::open(&context_db).unwrap().execute_batch(

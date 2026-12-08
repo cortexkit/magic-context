@@ -6,8 +6,9 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
+use super::{catch_up, SCHEMA_VERSION};
 use crate::context_db::{live_schema_version, ContextDb};
-use crate::context_migrations::{RELEASED_PLUGIN_VERSION, SCHEMA_VERSION};
+use catch_up::RELEASED_PLUGIN_VERSION;
 
 /// The fresh schema the 0.49 line's plugin migration chain produces.
 const PLUGIN_95_SCHEMA: &str = include_str!("../testdata/context-schema-95.sql");
@@ -21,6 +22,11 @@ fn store_at_95(path: &Path) {
         live_schema_version(&connection).unwrap(),
         RELEASED_PLUGIN_VERSION
     );
+}
+
+pub(crate) fn catch_up_fixture(path: &Path) {
+    let mut connection = Connection::open(path).unwrap();
+    catch_up::catch_up(&mut connection, RELEASED_PLUGIN_VERSION, 0).unwrap();
 }
 
 /// Every table's columns, and every index, trigger and view, with SQL
@@ -101,6 +107,7 @@ fn a_0_49_store_ends_with_the_schema_of_a_new_store() {
     let dir = tempfile::tempdir().unwrap();
     let old = dir.path().join("old.db");
     store_at_95(&old);
+    catch_up_fixture(&old);
     drop(ContextDb::open(&old).unwrap());
     let new = dir.path().join("new.db");
     drop(ContextDb::create(&new).unwrap());
@@ -136,6 +143,7 @@ fn a_0_49_store_keeps_its_memories_notes_summaries_and_sessions() {
         )
         .unwrap();
     drop(connection);
+    catch_up_fixture(&path);
     drop(ContextDb::open(&path).unwrap());
     let connection = Connection::open(&path).unwrap();
     assert_eq!(

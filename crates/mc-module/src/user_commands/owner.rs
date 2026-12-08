@@ -5,7 +5,7 @@
 //! memories a workspace's, project memories, notes and the dreamer a
 //! project's, and agent memories an agent's.
 //!
-//! Every preview is a bounded read of `context.db`. Its version is a hash of
+//! Every preview is a bounded read of `mc.db`. Its version is a hash of
 //! the command, its arguments and the current state of the rows it targets
 //! (their revisions, statuses and update times), so it moves only when one of
 //! those rows changes. A run plans again, refuses `preview_stale` when the
@@ -32,7 +32,7 @@ use tokio::sync::watch;
 
 /// What a command needs from the module.
 pub(crate) struct Context<'a, C> {
-    /// `None` without `context.db`: nothing can be read or changed.
+    /// `None` without `mc.db`: nothing can be read or changed.
     pub db: Option<&'a Arc<ContextDb>>,
     /// Where answers are kept. Without it a run is refused as `unavailable`,
     /// because its answer could not be replayed.
@@ -403,7 +403,7 @@ pub(super) fn not_here(field: &str, message: String, ids: &[i64]) -> ErrorBody {
         .with_detail(json!({"field": format!("args.{field}"), "ids": ids}))
 }
 
-/// Read `context.db` for a preview or a run's planning. A failed read is
+/// Read `mc.db` for a preview or a run's planning. A failed read is
 /// refused as `unavailable`: nothing ran.
 pub(super) fn read<T>(
     db: &ContextDb,

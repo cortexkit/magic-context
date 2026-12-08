@@ -34,7 +34,7 @@ impl Fixture {
         let store = root.join("store");
         fs::create_dir(&live).unwrap();
         fs::create_dir(&store).unwrap();
-        fs::write(live.join("context.db"), "stand-in live bytes").unwrap();
+        fs::write(live.join("mc.db"), "stand-in live bytes").unwrap();
         Self {
             _tmp: tmp,
             root,
@@ -111,7 +111,7 @@ fn summary(sequence: u64) -> ValidatedCompartment {
 }
 
 fn fixture_db(fixture: &Fixture) -> ContextDb {
-    let db = ContextDb::create(&fixture.store.join("context.db")).unwrap();
+    let db = ContextDb::create(&fixture.store.join("mc.db")).unwrap();
     let mut rows = (1..=5).map(summary).collect::<Vec<_>>();
     let mut empty = summary(6);
     empty.title.clear();
@@ -202,7 +202,7 @@ fn expected_counts(fold: &FoldedHistory, eligible: usize) -> String {
 fn offline_cut_export_import_and_calibrated_folds() {
     let fixture = Fixture::new();
     drop(pressured_fixture_db(&fixture));
-    let saved = fs::read(fixture.store.join("context.db")).unwrap();
+    let saved = fs::read(fixture.store.join("mc.db")).unwrap();
     let export = fixture.run("export", &["--export-inputs", "--budget", "600"]);
     let cuts = read_json(&export, "stretches.json");
     let cuts = cuts.as_array().unwrap();
@@ -274,7 +274,7 @@ fn offline_cut_export_import_and_calibrated_folds() {
     assert_eq!(counter.calibration().prose_ratio, 0.880137);
     let table = fs::read_to_string(out.join("table.md")).unwrap();
     assert!(table.contains(MODEL));
-    let db = ContextDb::open(&fixture.store.join("context.db")).unwrap();
+    let db = ContextDb::open(&fixture.store.join("mc.db")).unwrap();
     assert!(db.history_stretches(HARNESS, SESSION).unwrap().is_empty());
     let rows = db.compartments(HARNESS, SESSION).unwrap();
     let stretches: Vec<_> = (1..=4)
@@ -359,7 +359,7 @@ fn offline_cut_export_import_and_calibrated_folds() {
         }
     }
     drop(db);
-    assert_eq!(fs::read(fixture.store.join("context.db")).unwrap(), saved);
+    assert_eq!(fs::read(fixture.store.join("mc.db")).unwrap(), saved);
 }
 
 #[test]
@@ -383,7 +383,7 @@ fn texts_file_replaces_copied_texts_only_when_given() {
         .unwrap());
     }
     drop(db);
-    let saved = fs::read(fixture.store.join("context.db")).unwrap();
+    let saved = fs::read(fixture.store.join("mc.db")).unwrap();
     let output = fixture.run("as-copied", &["--budget", "600"]);
     let with = |dir: &Path| fs::read_to_string(dir.join("budget-600-with.txt")).unwrap();
     assert!(with(&output).contains("Copied original text"));
@@ -432,14 +432,14 @@ fn texts_file_replaces_copied_texts_only_when_given() {
     let replaced = with(&output);
     assert!(replaced.contains("Replacement text"), "{replaced}");
     assert!(!replaced.contains("Copied original text"), "{replaced}");
-    assert_eq!(fs::read(fixture.store.join("context.db")).unwrap(), saved);
+    assert_eq!(fs::read(fixture.store.join("mc.db")).unwrap(), saved);
 }
 
 #[test]
 fn replays_wal_dates_and_uses_saved_dates_only_for_the_requested_runner() {
     let fixture = Fixture::new();
     let db = fixture_db(&fixture);
-    let path = fixture.store.join("context.db");
+    let path = fixture.store.join("mc.db");
     db.with_connection(|conn| {
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .unwrap();
@@ -455,7 +455,7 @@ fn replays_wal_dates_and_uses_saved_dates_only_for_the_requested_runner() {
         .unwrap();
     });
     assert_eq!(fs::read(&path).unwrap(), before);
-    let wal = fs::read(path.with_file_name("context.db-wal")).unwrap();
+    let wal = fs::read(path.with_file_name("mc.db-wal")).unwrap();
     let sessions = fixture.store.join("sessions.db");
     drop(Store::open(&sessions).unwrap());
     let conn = rusqlite::Connection::open(&sessions).unwrap();
@@ -477,10 +477,7 @@ fn replays_wal_dates_and_uses_saved_dates_only_for_the_requested_runner() {
         assert!(block.contains(&format!("## 10-19 · {day}")), "{block}");
     }
     assert_eq!(fs::read(&path).unwrap(), before);
-    assert_eq!(
-        fs::read(path.with_file_name("context.db-wal")).unwrap(),
-        wal
-    );
+    assert_eq!(fs::read(path.with_file_name("mc.db-wal")).unwrap(), wal);
     drop(db);
 }
 
@@ -498,8 +495,8 @@ fn refuses_protected_links_and_existing_output_before_creating_any_output() {
     let linked_dir = fixture.root.join("linked-dir");
     symlink(&fixture.store, &linked_dir).unwrap();
     refuse(&linked_dir, &out, "symbolic link");
-    let db_file = fixture.store.join("context.db");
-    let live_db = fixture.live.join("context.db");
+    let db_file = fixture.store.join("mc.db");
+    let live_db = fixture.live.join("mc.db");
     symlink(&live_db, &db_file).unwrap();
     refuse(&fixture.store, &out, "symbolic link");
     fs::remove_file(&db_file).unwrap();
@@ -507,7 +504,7 @@ fn refuses_protected_links_and_existing_output_before_creating_any_output() {
     refuse(&fixture.store, &out, "hard link");
     fs::remove_file(&db_file).unwrap();
     drop(fixture_db(&fixture));
-    let sidecar = fixture.store.join("context.db-wal");
+    let sidecar = fixture.store.join("mc.db-wal");
     fs::hard_link(&live_db, &sidecar).unwrap();
     refuse(&fixture.store, &out, "hard link");
     fs::remove_file(&sidecar).unwrap();
@@ -540,7 +537,7 @@ fn refuses_protected_links_and_existing_output_before_creating_any_output() {
 #[test]
 fn corrupt_store_fails_after_output_creation_with_error_manifest() {
     let fixture = Fixture::new();
-    fs::write(fixture.store.join("context.db"), "not a database").unwrap();
+    fs::write(fixture.store.join("mc.db"), "not a database").unwrap();
     let out = fixture.root.join("failed");
     let (ok, stdout, stderr) = fixture.invoke(&fixture.store, &out, &[]);
     assert!(!ok);
@@ -548,7 +545,7 @@ fn corrupt_store_fails_after_output_creation_with_error_manifest() {
     let manifest = read_json(&out, "run.json");
     assert_eq!(manifest["status"], "error");
     let error = manifest["error"].as_str().unwrap();
-    assert!(error.contains("context.db"), "{manifest}");
+    assert!(error.contains("mc.db"), "{manifest}");
     assert!(stderr.contains(error), "{stderr}");
     assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
 }

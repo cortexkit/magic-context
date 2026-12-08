@@ -170,8 +170,7 @@ async fn headless_daemon_refuses_every_delete_without_removing_a_row() {
         },
     )
     .await;
-    let db =
-        Connection::open(stack.root().join("data/cortexkit/magic-context/context.db")).unwrap();
+    let db = Connection::open(stack.root().join("data/cortexkit/magic-context/mc.db")).unwrap();
     let consumer = SubcConsumer::connect(&stack.connection_file, ConsumerOptions::default())
         .await
         .unwrap();

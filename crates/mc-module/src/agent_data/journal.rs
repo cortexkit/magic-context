@@ -1,5 +1,5 @@
 //! The move journal: one private file, `agent-data/journal.json`, beside
-//! `context.db`.
+//! `mc.db`.
 //!
 //! It records every cut this machine has taken part in and, per session,
 //! whether a move holds it. It is the one durable source of the gate: the
@@ -30,12 +30,12 @@ use super::gate::Gate;
 /// a build must never act on a journal it does not understand.
 pub const FORMAT: &str = "mc-agent-data-journal/1";
 
-/// The journal's folder, beside `context.db`.
+/// The journal's folder, beside `mc.db`.
 pub fn folder(context_db: &Path) -> PathBuf {
     context_db.with_file_name("agent-data")
 }
 
-/// The journal file for the `context.db` at this path.
+/// The journal file for the `mc.db` at this path.
 pub fn path(context_db: &Path) -> PathBuf {
     folder(context_db).join("journal.json")
 }
@@ -473,7 +473,7 @@ impl Journal {
     /// What the journal file on disk holds now, which can be newer than the
     /// copy in memory: a failed journal write may already have renamed the new
     /// file into place before it reported a sync failure. A caller that
-    /// decides whether to keep a chat's outgoing hold record in `context.db`
+    /// decides whether to keep a chat's outgoing hold record in `mc.db`
     /// reads this, so a hold the file already records is not dropped.
     pub(super) fn durable_contents(&self) -> Option<Contents> {
         match &self.path {

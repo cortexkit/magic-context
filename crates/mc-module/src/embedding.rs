@@ -1,6 +1,6 @@
 //! Embeddings for `ctx_search`, the memory hint and upkeep, from a Synapse
 //! module ([`synapse`]) or an OpenAI-compatible endpoint, compared with the
-//! vectors stored in `context.db`.
+//! vectors stored in `mc.db`.
 //!
 //! A stored vector is usable only for the provider that made it, so every
 //! vector row carries a model id. For an endpoint, this module derives that

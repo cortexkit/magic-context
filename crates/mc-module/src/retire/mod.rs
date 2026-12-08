@@ -2,7 +2,7 @@
 //!
 //! When an agent is retired, Magic Context removes what it stores of that
 //! agent's chats on this computer, whole: every row the list in [`tables`]
-//! covers in `context.db`, and the chat's state in `sessions.db`. Project
+//! covers in `mc.db`, and the chat's state in `sessions.db`. Project
 //! memories, promoted primers and smart notes belong to the project and
 //! stay. A deleted chat id is closed on this computer for ever: Setup,
 //! moves in and moves out are refused.
@@ -55,9 +55,9 @@ use rows::{Role, Row};
 /// every agent-identity change, a retire or merge among them.
 pub(crate) const AGENTS_MARKER: &str = "agents";
 
-/// What a retire reaches outside `context.db` and Entorhinal.
+/// What a retire reaches outside `mc.db` and Entorhinal.
 pub(crate) trait Host: Send + Sync + 'static {
-    /// Queue `job` on the background writer's connection to `context.db`.
+    /// Queue `job` on the background writer's connection to `mc.db`.
     /// `false` when the writer has stopped.
     fn write(&self, job: crate::search::background::ContextJob) -> bool;
     /// Whether an unfinished move holds chat id `session` under any runner
@@ -137,7 +137,7 @@ pub(crate) async fn on_writer<H: Host, T: Send + 'static>(
     let queued = host.write(Box::new(move |conn| {
         let _ = sent.send(match conn {
             Some(conn) => job(conn),
-            None => Err("context.db could not be opened".into()),
+            None => Err("mc.db could not be opened".into()),
         });
     }));
     if !queued {
@@ -196,7 +196,7 @@ pub(crate) struct Retire<L, H> {
     store_warned: AtomicBool,
     /// The first round since start has begun reading the list.
     first_read: AtomicBool,
-    /// `context.db`'s schema version when its tables were last found fully
+    /// `mc.db`'s schema version when its tables were last found fully
     /// known: the check reads every table's columns, so it is made again
     /// only when the schema changed.
     known_schema: Mutex<Option<i64>>,
@@ -743,7 +743,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         Ok(done)
     }
 
-    /// Delete chat id `session`, already `deleting`, whole: its `context.db`
+    /// Delete chat id `session`, already `deleting`, whole: its `mc.db`
     /// rows, then its state in `sessions.db` under every runner and harness,
     /// then mark it `deleted`. Every step can run again.
     async fn finish(

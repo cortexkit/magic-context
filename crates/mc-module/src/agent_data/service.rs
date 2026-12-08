@@ -77,7 +77,7 @@ pub trait Host: Send + Sync {
     /// Ask the session's worker whether a view it offered the runner is
     /// still unconfirmed, waiting at most `budget` for its answer.
     fn probe(&self, session: &SessionRef, budget: Duration) -> impl Future<Output = Probe> + Send;
-    /// Where `context.db` is, when the module has one.
+    /// Where `mc.db` is, when the module has one.
     fn context_db(&self) -> Option<PathBuf>;
     /// The ids of the modules that would answer a route for `capability`
     /// now: listed in the daemon's catalog with the claim, ready, and
@@ -716,7 +716,7 @@ async fn describe<H: Host>(
             .await
             .map_err(|error| error.message)
         } else {
-            Err("context.db is not open".into())
+            Err("mc.db is not open".into())
         };
         let ready = match version {
             Ok(version) => {
@@ -725,7 +725,7 @@ async fn describe<H: Host>(
             }
             Err(reason) => {
                 if !unreadable.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(%reason, "ck-mc: agent-data describe declares no ref kinds because the context.db version could not be read");
+                    tracing::warn!(%reason, "ck-mc: agent-data describe declares no ref kinds because the mc.db version could not be read");
                 }
                 false
             }

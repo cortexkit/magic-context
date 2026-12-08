@@ -137,7 +137,7 @@ struct Inner<C> {
     /// time, keyed by project id. Upkeep runs for these.
     active_projects: Mutex<HashMap<String, (String, i64)>>,
     /// The dreamer, which runs scheduled memory tasks for the projects this
-    /// process has sessions of. `None` without `context.db`.
+    /// process has sessions of. `None` without `mc.db`.
     dreamer: Option<Arc<crate::dreamer::engine::Engine>>,
     labs: Arc<crate::dreamer::lab::Registry>,
     dreamer_enabled: AtomicBool,
@@ -402,7 +402,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         &self.inner.stop_sessions
     }
 
-    /// Drain opt-in context.db lock measurements for a scenario.
+    /// Drain opt-in mc.db lock measurements for a scenario.
     #[cfg(feature = "context-db-timing")]
     pub fn take_context_lock_samples(&self) -> Vec<crate::context_db::timing::Sample> {
         self.inner
@@ -678,7 +678,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         self.inner.agent_data.handle(self, caller, body).await
     }
 
-    /// The module's `context.db`, when it has one.
+    /// The module's `mc.db`, when it has one.
     pub(crate) fn store_db(&self) -> Option<&ContextDb> {
         self.inner.db.as_deref()
     }
@@ -688,7 +688,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         &self.inner.harness_switch
     }
 
-    /// Where `context.db` and `sessions.db` live, for work that opens its
+    /// Where `mc.db` and `sessions.db` live, for work that opens its
     /// own connections to them instead of using the ones that serve chats.
     pub(crate) fn store_paths(&self) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
         Some((
@@ -1702,7 +1702,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     }
 
     /// Run upkeep every [`crate::upkeep::INTERVAL`], the first time after a
-    /// short quiet period. Without `context.db` there is nothing to keep up.
+    /// short quiet period. Without `mc.db` there is nothing to keep up.
     pub fn spawn_upkeep(&self) {
         let Some(path) = self.inner.db.as_ref().map(|db| db.path.clone()) else {
             return;
@@ -1783,7 +1783,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// Publish the attribution facts' bus events through `events`: right
     /// after each commit that stores a fact, and every unsent one again in
     /// the dreamer's rounds ([`crate::attribution`]). Only the first call
-    /// takes effect. Without `context.db` there are no facts to publish.
+    /// takes effect. Without `mc.db` there are no facts to publish.
     pub fn publish_attribution_with(&self, events: crate::bus::AttributionEvents) {
         let events = Arc::new(events);
         if self
@@ -1804,7 +1804,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
 
     /// Wake other modules on `bus` after each committed change to memories a
     /// session's head can show ([`crate::memory_changed`]). Without
-    /// `context.db` nothing changes.
+    /// `mc.db` nothing changes.
     pub fn spawn_memory_wakes(&self, bus: Arc<crate::bus::Bus>) {
         let Some(db) = self.inner.db.clone() else {
             return;
@@ -1818,7 +1818,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// a build with the `memory-replica` feature ([`crate::replica::live`]):
     /// the hub connection comes from ck-bus over `consumer`, and the box id
     /// from `bus`. `None` in a build without the feature, or without
-    /// `context.db`; stop the task with the module.
+    /// `mc.db`; stop the task with the module.
     pub fn spawn_replica(
         &self,
         consumer: crate::transport::SharedConsumer,
@@ -1845,7 +1845,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
 
     /// Delete retired agents' chat data ([`crate::retire`]): a round at
     /// start and whenever Entorhinal's agent-identity marker on `bus`
-    /// changes. Without `context.db` nothing runs. Keep the returned handle
+    /// changes. Without `mc.db` nothing runs. Keep the returned handle
     /// until shutdown to keep following the marker.
     pub fn spawn_retire(&self, bus: Arc<crate::bus::Bus>) -> Option<MarkerTask> {
         let retire = self.retire()?;
@@ -2011,7 +2011,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         }
     }
 
-    /// The module's `context.db`, for tests that watch its writers.
+    /// The module's `mc.db`, for tests that watch its writers.
     #[cfg(test)]
     pub(crate) fn context_store(&self) -> Option<&Arc<ContextDb>> {
         self.inner.db.as_ref()
@@ -2330,9 +2330,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .db
             .as_ref()
             .map(|db| db.path.clone())
-            .ok_or_else(|| {
-                subc_protocol::ErrorBody::new("unavailable", "context.db is unavailable")
-            })?;
+            .ok_or_else(|| subc_protocol::ErrorBody::new("unavailable", "mc.db is unavailable"))?;
         let spec = tokio::task::spawn_blocking(move || run::lab::Spec::load(&path))
             .await
             .map_err(|error| subc_protocol::ErrorBody::new("unavailable", error.to_string()))?
@@ -2553,7 +2551,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     }
 
     /// A command on memories, observations, the dreamer or notes. It runs on
-    /// the calling task: each is a few short transactions on `context.db`,
+    /// the calling task: each is a few short transactions on `mc.db`,
     /// and its answer is kept in `sessions.db`, not in a session.
     async fn owner_command(
         &self,
@@ -3759,7 +3757,7 @@ fn stop_saved_wrapup(store: &Store, key: &SessionRef) {
 }
 
 /// The module as the `agent-data` service's host: its journal, its
-/// sessions' workers and summarizer work, its `context.db`, and the
+/// sessions' workers and summarizer work, its `mc.db`, and the
 /// daemon's catalog and Entorhinal through its client.
 impl<C: RunnerClient + Router + Send + Sync + 'static> crate::agent_data::Host for Module<C> {
     fn journal(&self) -> &crate::agent_data::Journal {

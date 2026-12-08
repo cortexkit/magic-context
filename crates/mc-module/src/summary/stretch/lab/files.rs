@@ -54,12 +54,7 @@ impl Paths {
         let store = Directory::open(store, &protected)?;
         let mut store_files = Vec::new();
         for names in [
-            [
-                CONTEXT_DB,
-                "context.db-wal",
-                "context.db-shm",
-                "context.db-journal",
-            ],
+            [CONTEXT_DB, "mc.db-wal", "mc.db-shm", "mc.db-journal"],
             [
                 SESSION_DB,
                 "sessions.db-wal",

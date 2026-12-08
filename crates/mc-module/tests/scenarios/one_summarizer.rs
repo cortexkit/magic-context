@@ -48,7 +48,7 @@ fn assert_summaries_shown(host: &Host) {
 #[tokio::test]
 async fn a_project_less_session_summarizes_on_the_two_turn_prompt_and_sends_no_turn_two() {
     let dir = scratch("one-summarizer-no-project");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     let config = config("head", Kind::OpenAi, free());
     assert!(config.project.is_none());
     let mut runner = start_full(config, Settings::default(), Some(dir.clone())).await;
@@ -83,7 +83,7 @@ async fn a_project_less_session_summarizes_on_the_two_turn_prompt_and_sends_no_t
     );
     assert_summaries_shown(runner.host());
     // Without a project nothing was recorded for a second turn.
-    let conn = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+    let conn = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
     let stages: i64 = conn
         .query_row("SELECT COUNT(*) FROM memory_stage_attempts", [], |row| {
             row.get(0)
@@ -96,7 +96,7 @@ async fn a_project_less_session_summarizes_on_the_two_turn_prompt_and_sends_no_t
 #[tokio::test]
 async fn an_invalid_first_turn_moves_to_the_next_model_on_the_two_turn_prompt() {
     let dir = scratch("one-summarizer-fallback");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     let mut config = config("head", Kind::OpenAi, free());
     config.project = Some(mc_mock_runner::runner::Project {
         id: "pj-test".into(),

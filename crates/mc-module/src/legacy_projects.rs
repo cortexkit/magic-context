@@ -21,7 +21,7 @@
 //!    was moved or copied gets nothing from it; that is accepted.
 //!
 //! A pool is settled in bounded batches ([`pool::BATCH`]), each in its own
-//! transaction, because a transaction holds the `context.db` connection
+//! transaction, because a transaction holds the `mc.db` connection
 //! every session shares.
 //!
 //! Rounds are few ([`run`]): one after start, retried with a growing pause

@@ -209,7 +209,7 @@ pub struct Session {
     latest_unknown: bool,
     /// Retry an unresolved view read without polling the runner every step.
     adoption_retry: Option<(tokio::time::Instant, u8)>,
-    /// Summaries a head render found missing from `context.db`; the next
+    /// Summaries a head render found missing from `mc.db`; the next
     /// build reads the session's summaries from there again
     /// ([`Session::reload_changed_summaries`]).
     summaries_missing: Option<Vec<i64>>,
@@ -237,7 +237,7 @@ pub struct Session {
     /// The session's summaries, oldest first.
     summaries: Summaries,
     /// Resuming a session freed while quiet could not read its summaries
-    /// from `context.db` again, so it holds only the newest. Nothing runs on
+    /// from `mc.db` again, so it holds only the newest. Nothing runs on
     /// it until a read succeeds ([`Session::summaries_ready`]).
     summaries_unread: bool,
     /// What newer summaries add to the history head, kept from the last view

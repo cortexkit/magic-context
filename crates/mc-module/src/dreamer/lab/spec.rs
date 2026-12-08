@@ -237,7 +237,7 @@ impl Spec {
             .canonicalize()
             .is_ok_and(|live| live.starts_with(&spec.root))
         {
-            return Err("root must not contain the live context.db".into());
+            return Err("root must not contain the live mc.db".into());
         }
         spec.store = existing(&spec.store, "store", false)?;
         reject_live(&spec.store, live)?;
@@ -484,10 +484,10 @@ pub(super) fn reject_live(path: &Path, live: &Path) -> Result<(), String> {
     let same = match live.canonicalize() {
         Ok(live) => path == live || same_file(path, &live)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(format!("checking the live context.db path: {e}")),
+        Err(e) => return Err(format!("checking the live mc.db path: {e}")),
     };
     if same {
-        return Err("the lab cannot read the live context.db; use a frozen copy".into());
+        return Err("the lab cannot read the live mc.db; use a frozen copy".into());
     }
     Ok(())
 }
@@ -500,7 +500,7 @@ fn same_file(path: &Path, live: &Path) -> Result<bool, String> {
         .map_err(|e| format!("checking {}: {e}", path.display()))?;
     let b = live
         .metadata()
-        .map_err(|e| format!("checking live context.db: {e}"))?;
+        .map_err(|e| format!("checking live mc.db: {e}"))?;
     Ok(a.dev() == b.dev() && a.ino() == b.ino())
 }
 
@@ -518,9 +518,9 @@ fn same_file(path: &Path, live: &Path) -> Result<bool, String> {
         .map_err(|e| format!("checking {}: {e}", path.display()))?;
     let b = options
         .open(live)
-        .map_err(|e| format!("checking live context.db: {e}"))?;
+        .map_err(|e| format!("checking live mc.db: {e}"))?;
     let left = information(&a).map_err(|e| format!("checking {}: {e}", path.display()))?;
-    let right = information(&b).map_err(|e| format!("checking live context.db: {e}"))?;
+    let right = information(&b).map_err(|e| format!("checking live mc.db: {e}"))?;
     Ok(left.identity == right.identity)
 }
 

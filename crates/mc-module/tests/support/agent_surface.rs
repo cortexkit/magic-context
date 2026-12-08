@@ -359,8 +359,8 @@ fn database() -> (std::path::PathBuf, Arc<ContextDb>) {
             .as_nanos()
     ));
     std::fs::create_dir_all(&path).unwrap();
-    ContextDb::create_for_tests(&path.join("context.db")).unwrap();
-    let db = Arc::new(ContextDb::open(&path.join("context.db")).unwrap());
+    ContextDb::create_for_tests(&path.join("mc.db")).unwrap();
+    let db = Arc::new(ContextDb::open(&path.join("mc.db")).unwrap());
     (path, db)
 }
 

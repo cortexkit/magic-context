@@ -251,7 +251,7 @@ async fn a_summary_run_cut_by_a_ck_mc_restart_is_followed_and_published_once() {
             timeout_ms,
         },
     ]);
-    let context_db = stack.root().join("data/cortexkit/magic-context/context.db");
+    let context_db = stack.root().join("data/cortexkit/magic-context/mc.db");
     let request = PlayRequest { config, steps };
     let (report, (dispatched, published)) = tokio::join!(
         play_as_written(&stack, &request),

@@ -162,20 +162,25 @@ fi
 fences=$("$staged" --print-fences) || die "staged binary does not report supported fences"
 previous_store_name=mode3.db
 current_store_name=sessions.db
-fence_pattern='^context\.db=([0-9]+)[[:space:]]([a-z0-9]+\.db)=([0-9]+)$'
+fence_pattern='^(context\.db|mc\.db)=([0-9]+)[[:space:]]([a-z0-9]+\.db)=([0-9]+)$'
 [[ "$fences" =~ $fence_pattern ]] || die "invalid --print-fences output: $fences"
-context_supported=${BASH_REMATCH[1]}
-store_name=${BASH_REMATCH[2]}
-store_supported=${BASH_REMATCH[3]}
+context_name=${BASH_REMATCH[1]}
+context_supported=${BASH_REMATCH[2]}
+store_name=${BASH_REMATCH[3]}
+store_supported=${BASH_REMATCH[4]}
 [[ "$store_name" == "$current_store_name" || "$store_name" == "$previous_store_name" ]] ||
     die "invalid --print-fences output: $fences"
-context_path=$(python3 - <<'PY'
+context_path=$(python3 - "$context_name" <<'PY'
 import os
+import sys
 from pathlib import Path
+name = sys.argv[1]
 def value(name):
     return os.environ.get(name, "").strip()
 if os.environ.get("MAGIC_CONTEXT_DB"):
     path = Path(os.environ["MAGIC_CONTEXT_DB"])
+    if name == "mc.db" and path.name == "context.db":
+        path = path.with_name(name)
 else:
     if value("MAGIC_CONTEXT_TEST_DATA_DIR"):
         directory = Path(value("XDG_DATA_HOME") or value("MAGIC_CONTEXT_TEST_DATA_DIR")) / "cortexkit/magic-context"
@@ -185,7 +190,7 @@ else:
         directory = Path(value("XDG_DATA_HOME")) / "cortexkit/magic-context"
     else:
         directory = Path.home() / ".local/share/cortexkit/magic-context"
-    path = directory / "context.db"
+    path = directory / name
 print(path)
 PY
 )
@@ -194,6 +199,9 @@ previous_store="$data_dir/$previous_store_name"
 current_default="$data_dir/$current_store_name"
 current_store=${MAGIC_CONTEXT_SESSIONS_STORE:-$current_default}
 present() { [[ -e "$1" || -L "$1" ]]; }
+if [[ "$context_name" != mc.db ]] && present "$data_dir/mc.db"; then
+    die 'rollback refused: this build predates mc.db; restore the context.db copy taken before adoption, then place the older build'
+fi
 if [[ "$current_store" != "$current_default" ]]; then
     override_previous="$(dirname "$current_store")/$previous_store_name"
     if present "$previous_store" || present "$override_previous" || [[ "$store_name" == "$previous_store_name" ]]; then
@@ -217,10 +225,10 @@ if present "$other_store"; then
     ((no_restart == 0)) || die "--no-restart cannot rename $rename_from to $target_store: the old process would keep running with the store open under the old name"
 fi
 read_version() (
-    local path=$1 sql=$2 value
+    local path=$1 sql=$2 force_copy=${3:-0} value
     local scratch="" finished=0
     [[ -f "$path" ]] || die "missing live store: $path"
-    if present "$path-wal" && { ((dry_run)) || [[ -n "$rename_from" ]] || ! present "$path-shm"; }; then
+    if present "$path-wal" && { ((force_copy || dry_run)) || [[ -n "$rename_from" ]] || ! present "$path-shm"; }; then
         # Even a read-only WAL connection can create shared memory. Inspect a
         # disposable copy instead; preflight must not create a sidecar.
         scratch=$(mktemp -d) || die "cannot make a temporary schema probe"
@@ -246,27 +254,44 @@ read_version() (
     printf '%s\n' "$value"
     finished=1
 )
-context_live=$(read_version "$context_path" 'SELECT COALESCE(MAX(version), 0) FROM schema_migrations;')
+context_version_sql='SELECT COALESCE(MAX(version), 0) FROM schema_migrations WHERE version < 10000;'
+last_plugin_version=105
+released_plugin_version=95
+context_live=0
+adopt_from=
+if [[ "$context_name" == context.db ]] || present "$context_path"; then
+    context_live=$(read_version "$context_path" "$context_version_sql")
+elif present "$data_dir/context.db"; then
+    previous_context="$data_dir/context.db"
+    previous_version=$(read_version "$previous_context" "$context_version_sql" 1)
+    if ((10#$previous_version > last_plugin_version)); then
+        adopt_from=$previous_context
+        context_live=$previous_version
+    else
+        echo "context.db: schema $previous_version belongs to the standalone plugin; ck-mc leaves it in place"
+    fi
+fi
 store_live=0
 if present "$store_path"; then
     store_live=$(read_version "$store_path" 'PRAGMA user_version;')
 fi
-echo "context.db: live=$context_live staged=$context_supported; $store_name: live=$store_live staged=$store_supported"
-((10#$context_supported >= 10#$context_live)) || die "rollback refused: context.db live=$context_live staged=$context_supported; $store_name live=$store_live staged=$store_supported"
-# Up to version 105 the standalone plugin migrated context.db, and ck-mc
-# opened it only at exactly the version it was built for: placing such a
-# build over an older database would leave it refusing to start. From 106 on
-# ck-mc migrates the store itself when it starts, from the released 0.49
-# plugin's version (95) up, so a newer build may be placed over an older store.
-last_plugin_version=105
-released_plugin_version=95
-if ((10#$context_supported <= last_plugin_version)); then
+echo "$context_name: live=$context_live staged=$context_supported; $store_name: live=$store_live staged=$store_supported"
+((10#$context_supported >= 10#$context_live && 10#$store_supported >= 10#$store_live)) || die "rollback refused: $context_name live=$context_live staged=$context_supported; $store_name live=$store_live staged=$store_supported"
+if [[ "$context_name" == mc.db ]]; then
+    if [[ -n "$adopt_from" ]]; then
+        ((no_restart == 0)) || die "--no-restart would leave adoption of $adopt_from pending; place and restart together"
+        echo "mc.db: ck-mc will checkpoint $adopt_from and adopt it as $context_path at startup"
+    elif ! present "$context_path"; then
+        echo "mc.db: ck-mc will create $context_path at startup"
+    else
+        ((10#$context_live >= last_plugin_version)) || die "mc.db is at $context_live; ck-mc upgrades only from its base schema $last_plugin_version or later"
+    fi
+elif ((10#$context_supported <= last_plugin_version)); then
     ((10#$context_live == 10#$context_supported)) || die "context.db is at $context_live but this ck-mc opens only $context_supported: start a host with the matching plugin release to migrate it first"
 else
     ((10#$context_live >= released_plugin_version)) || die "context.db is at $context_live; ck-mc migrates only from $released_plugin_version, the released 0.49 plugin's version: open it once with Magic Context 0.49 first"
     ((10#$context_live == 10#$context_supported)) || echo "context.db: ck-mc migrates it from $context_live to $context_supported when it starts"
 fi
-((10#$store_supported >= 10#$store_live)) || die "rollback refused: context.db live=$context_live staged=$context_supported; $store_name live=$store_live staged=$store_supported"
 
 bin_dir=$HOME/.local/share/cortexkit/bin
 deployed=$bin_dir/ck-mc
@@ -274,7 +299,8 @@ deployed=$bin_dir/ck-mc
 deployed_sha=$(sha_from "$deployed")
 deployed_fences=$("$deployed" --print-fences) || die "deployed binary does not report supported fences"
 [[ "$deployed_fences" =~ $fence_pattern ]] || die "invalid deployed --print-fences output: $deployed_fences"
-deployed_store_name=${BASH_REMATCH[2]}
+deployed_context_name=${BASH_REMATCH[1]}
+deployed_store_name=${BASH_REMATCH[3]}
 if [[ "$deployed_store_name" == store.db ]]; then
     echo "deployed build uses the old store.db; old store.db isn't checked for this placement (left untouched)"
 elif [[ "$deployed_store_name" != "$current_store_name" && "$deployed_store_name" != "$previous_store_name" ]]; then
@@ -398,8 +424,14 @@ if [[ -n "$rename_from" ]]; then
     # stop the module and switch the store name back with the binary.
     printf -v rollback_cmd 're-place the rollback binary %q using this script (reconcile the shared staging declaration first, if needed)' "$rollback"
 fi
+if [[ "$context_name" == mc.db && "$deployed_context_name" != mc.db ]]; then
+    rollback_cmd="do not roll back the binary alone after mc.db is created; restore the context.db copy taken before adoption, then place the older build"
+fi
 if ((dry_run)); then
     echo "dry-run: would preserve $deployed as $rollback (without overwriting)"
+    if [[ -n "$adopt_from" ]]; then
+        echo "dry-run: ck-mc would checkpoint $adopt_from, rename it to $context_path and remove any empty SQLite companions at startup"
+    fi
     if [[ -n "$rename_from" ]]; then
         echo "dry-run: would stop magic-context, wait for its PID to exit and store handles to close, rename $rename_from to $target_store (with any -wal and -shm files), atomically place $staged, start magic-context and verify inode/version/digest/health"
     elif ((no_restart)); then
@@ -461,7 +493,7 @@ else:
 stores_are_closed() {
     local path suffix output status=0
     local paths=()
-    for path in "$context_path" "$previous_store" "$current_store"; do
+    for path in "$context_path" "$previous_store" "$current_store" ${adopt_from:+"$adopt_from"}; do
         for suffix in '' -wal -shm .lock; do
             if present "$path$suffix"; then paths+=("$path$suffix"); fi
         done
@@ -651,5 +683,5 @@ done
 [[ $health_ok -eq 1 ]] || { echo "ck health is not ok after the restart" >&2; false; }
 trap - ERR
 publish_shared_stage
-echo "placed ck-mc $staged_sha; context.db $context_live/$context_supported $store_name $store_live/$store_supported; inode/version/digest/health ok"
+echo "placed ck-mc $staged_sha; $context_name $context_live/$context_supported $store_name $store_live/$store_supported; inode/version/digest/health ok"
 finished=1

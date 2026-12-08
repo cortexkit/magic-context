@@ -1329,10 +1329,7 @@ async fn replica_health_degrades_when_the_store_read_fails() {
     let report = health_report(health.clone());
     assert_eq!(report.status, HealthStatus::Degraded);
     let detail = report.detail.unwrap();
-    assert!(
-        detail.starts_with("context.db replica read failed:"),
-        "{detail}"
-    );
+    assert!(detail.starts_with("mc.db replica read failed:"), "{detail}");
     assert!(detail.contains("replica_outbox"), "{detail}");
     assert!(report.metrics.unwrap()["replica"]["unsent_count"].is_null());
     task.stop().await;

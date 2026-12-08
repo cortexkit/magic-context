@@ -1,4 +1,4 @@
-//! Project-keyed tables of `context.db`, read and changed row by row: which
+//! Project-keyed tables of `mc.db`, read and changed row by row: which
 //! tables there are, the key each row is logged under, and re-keying or
 //! copying one row with the 0.49 merge's collision rule.
 

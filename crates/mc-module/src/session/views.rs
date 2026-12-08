@@ -464,7 +464,7 @@ impl Session {
         }
         self.next_flush = flush;
         let _timing = crate::notice_cost_timing::span("build.total");
-        // Before anything is built on summaries context.db no longer has.
+        // Before anything is built on summaries mc.db no longer has.
         // When the cut moves back past what the index holds, the transcript
         // is read again first and this build waits for it.
         self.reload_changed_summaries();

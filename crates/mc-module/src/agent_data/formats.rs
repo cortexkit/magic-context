@@ -1,4 +1,4 @@
-//! Which session snapshots this build can install, across `context.db`
+//! Which session snapshots this build can install, across `mc.db`
 //! schema versions, and the `formats` member `describe` sends.
 //!
 //! A snapshot records the store version its rows were read at. Between two
@@ -44,7 +44,8 @@ pub const SHAPES: &[(i64, &str)] = &[
 ];
 
 /// The door item format of a snapshot read at store `version`, as `prepare`
-/// names it and `incompatible_version` reports it.
+/// names it and `incompatible_version` reports it. The published `context.db`
+/// suffix is a format identifier, independent of the store's filename.
 pub fn format(version: i64) -> String {
     format!("{}+context.db/{version}", snapshot::FORMAT)
 }

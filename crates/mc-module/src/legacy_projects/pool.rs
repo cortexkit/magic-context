@@ -169,7 +169,7 @@ fn after_rows(
 
 /// How many source rows one transaction handles at most: memories and rows
 /// of other tables alike, each with what hangs off it, for every target. A
-/// pool's transaction holds the shared `context.db` connection, which every
+/// pool's transaction holds the shared `mc.db` connection, which every
 /// live session's notices and views wait on, so a large pool is settled in
 /// batches of this size, each in its own transaction. On Linux a batch of
 /// copied memories holds the connection for tens of milliseconds, where a

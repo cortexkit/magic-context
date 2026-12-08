@@ -350,16 +350,16 @@ fn data_home(data: &Path, original_home: &Path) -> Result<PathBuf, String> {
     if !data.is_dir() {
         return Err("MC_REHEARSAL_DATA_HOME must be an existing folder".into());
     }
-    let db = data.join("cortexkit/magic-context/context.db");
+    let db = data.join("cortexkit/magic-context/mc.db");
     let db = db.canonicalize().map_err(|error| {
         format!(
-            "MC_REHEARSAL_DATA_HOME has no context.db at {}: {error}",
+            "MC_REHEARSAL_DATA_HOME has no mc.db at {}: {error}",
             db.display()
         )
     })?;
     refuse(&db)?;
     if !db.is_file() {
-        return Err("MC_REHEARSAL_DATA_HOME context.db is not a file".into());
+        return Err("MC_REHEARSAL_DATA_HOME mc.db is not a file".into());
     }
     Ok(data)
 }
@@ -384,8 +384,8 @@ fn rehearsal_data_home_requires_the_copied_context_db() {
     std::fs::create_dir_all(&copy).unwrap();
     assert!(data_home(&copy, &fake_home)
         .unwrap_err()
-        .contains("no context.db"));
-    let db = copy.join("cortexkit/magic-context/context.db");
+        .contains("no mc.db"));
+    let db = copy.join("cortexkit/magic-context/mc.db");
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
     std::fs::write(&db, []).unwrap();
     assert_eq!(

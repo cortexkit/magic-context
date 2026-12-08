@@ -79,7 +79,7 @@ pub struct Request {
     pub until: u64,
     /// The session's summaries so far, oldest first: every one's index
     /// entry, and the rows the session holds. The run reads the bodies of
-    /// the references it chooses from `context.db` when they aren't held.
+    /// the references it chooses from `mc.db` when they aren't held.
     pub summaries: crate::summary::index::Summaries,
     /// The session's project folder, where the runner creates the
     /// summarizer's child sessions.

@@ -826,7 +826,7 @@ impl Session {
     }
 
     /// The head as shown, when the summaries a render needs couldn't all be
-    /// read. Summaries missing from `context.db` are read from there again
+    /// read. Summaries missing from `mc.db` are read from there again
     /// before the next build ([`Session::reload_changed_summaries`]); a
     /// failed read is simply tried again.
     fn head_as_shown_for(&mut self, unread: UnreadSummaries) -> Vec<EditOp> {
@@ -835,7 +835,7 @@ impl Session {
                 self.head_as_shown(&format!("reading summaries: {error}"))
             }
             UnreadSummaries::Missing(missing) => {
-                let why = format!("summaries {missing:?} are not in context.db");
+                let why = format!("summaries {missing:?} are not in mc.db");
                 self.summaries_missing = Some(missing);
                 self.head_as_shown(&why)
             }

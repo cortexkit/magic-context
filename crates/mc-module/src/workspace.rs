@@ -1,5 +1,5 @@
 //! Local workspace membership and the shared memory policy from the plugin.
-//! Membership comes from context.db, not the memory profile and ownership
+//! Membership comes from mc.db, not the memory profile and ownership
 //! snapshot frozen for a session.
 //!
 //! This is the 0.49 dashboard's sharing, which let a project read its

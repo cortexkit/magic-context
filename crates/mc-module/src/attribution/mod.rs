@@ -6,7 +6,7 @@
 //! each dreamer task run make their model calls in child sessions of ck-mc's
 //! own ([`crate::summary::run`], [`crate::dreamer::run`]). Right before the
 //! send that creates such a child, [`Attribution::record`] stores one fact
-//! about it in `context.db`'s `attribution_facts` table (migration 111): the
+//! about it in `mc.db`'s `attribution_facts` table (migration 111): the
 //! child as ck-mc bound it, the workload and task it serves, the head session
 //! a summary serves with that session's agent, and the project. A later send
 //! to the same child (the second turn continues the first turn's child) adds

@@ -619,7 +619,8 @@ async fn fleet_join_write_between_settle_scan_and_marker_waits_for_the_next_roun
     let old = Computer::new(&old_hub, 1);
     old.sync().await;
     let dir = old.copy();
-    let writer = rusqlite::Connection::open(dir.path().join("context.db")).unwrap();
+    let writer =
+        rusqlite::Connection::open(dir.path().join(crate::storage_paths::CONTEXT_DB)).unwrap();
     let new_hub = InMemoryHub::named("new stream");
     let a = Computer::open(&new_hub, 1, dir);
     let gate = gate(&a);

@@ -546,9 +546,7 @@ fn only_live_memories_are_unique_for_their_owner_and_category() {
 #[test]
 fn a_store_outside_the_migrated_range_is_refused_untouched() {
     let mut connection = plugin_store();
-    // Stores from 95 up are brought forward (see `catch_up_tests`); only an
-    // older one is refused.
-    let below = crate::context_migrations::RELEASED_PLUGIN_VERSION - 1;
+    let below = i64::from(PLUGIN_SCHEMA_VERSION) - 1;
     assert!(upgrade(&mut connection, below).is_err());
     assert!(upgrade(&mut connection, i64::from(SCHEMA_VERSION) + 1).is_err());
     assert_eq!(version(&connection), i64::from(PLUGIN_SCHEMA_VERSION));
@@ -1025,6 +1023,7 @@ fn a_0_49_store_with_guarded_projects_takes_their_writes_after_the_upgrade() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     guarded_store(&path, PLUGIN_95_SCHEMA);
+    super::catch_up_tests::catch_up_fixture(&path);
     guards_are_gone_and_writes_succeed(&path);
 }
 

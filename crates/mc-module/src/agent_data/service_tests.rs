@@ -724,7 +724,7 @@ async fn describe_warns_once_per_unreadable_store_episode_with_a_reason() {
     let lines = capture.text();
     let warnings: Vec<_> = lines
         .lines()
-        .filter(|line| line.contains("the context.db version could not be read"))
+        .filter(|line| line.contains("the mc.db version could not be read"))
         .collect();
     assert_eq!(warnings.len(), 2, "{lines}");
     assert!(

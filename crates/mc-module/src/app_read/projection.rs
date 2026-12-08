@@ -991,7 +991,7 @@ mod tests {
         // checkpoint retries the complete delta, including intervening
         // updates. A summary change in between adds nothing to it: the
         // checkpoint holds no summaries, which the app reads take from
-        // `context.db`.
+        // `mc.db`.
         session
             .index
             .extend([Entry::new(202, "m202", Role::Assistant, 202, vec![])]);

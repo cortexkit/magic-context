@@ -22,7 +22,7 @@ pub(crate) const SCHEMA_INVENTORY: &str =
 #[cfg(test)]
 pub(crate) const HISTORIC_HEADER: &str = "# Historic leftovers";
 
-/// The `context.db` tables of the inventory's historic section: a store may
+/// The `mc.db` tables of the inventory's historic section: a store may
 /// hold any of them or none.
 #[cfg(test)]
 pub(crate) fn historic_tables() -> BTreeSet<&'static str> {
@@ -51,7 +51,7 @@ pub(crate) fn trigger_entry(entry: &str) -> Option<(&str, &str)> {
 }
 
 /// The triggers `store` (`context` or `sessions`) may hold, with their
-/// tables: the trigger inventory's, and for `context.db` the retire's own
+/// tables: the trigger inventory's, and for `mc.db` the retire's own
 /// fence triggers, which stand from a delete until the next start.
 pub(crate) fn known_triggers(store: &str) -> BTreeSet<(String, String)> {
     let mut known: BTreeSet<(String, String)> = TRIGGER_INVENTORY
@@ -222,7 +222,7 @@ fn log_extra_columns(store: &str, table: &str, extra: &[&str]) {
     }
 }
 
-/// [`unknown_tables_in`] for `context.db`.
+/// [`unknown_tables_in`] for `mc.db`.
 pub(crate) fn unknown_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     unknown_tables_in(conn, "context")
 }

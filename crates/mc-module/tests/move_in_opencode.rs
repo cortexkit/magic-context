@@ -28,8 +28,8 @@ impl Fixture {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
-        let conn = Connection::open(dir.join("context.db")).unwrap();
+        ContextDb::create_for_tests(&dir.join("mc.db")).unwrap();
+        let conn = Connection::open(dir.join("mc.db")).unwrap();
         let row = |mid: &str, entry: Option<u64>| HostMessage {
             source_entry: None,
             source_mid: None,
@@ -82,7 +82,7 @@ impl Fixture {
 
     fn run(&self) -> Result<Moved, String> {
         move_in(
-            ContextDb::open(&self.dir.join("context.db")).unwrap(),
+            ContextDb::open(&self.dir.join("mc.db")).unwrap(),
             &Store::open(&self.dir.join("sessions.db")).unwrap(),
             &Settings::default().into(),
             &self.request,

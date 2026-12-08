@@ -1,4 +1,4 @@
-//! Deleting one session's rows from `context.db` in bounded batches.
+//! Deleting one session's rows from `mc.db` in bounded batches.
 //!
 //! A long head has several hundred thousand rows, and other sessions write
 //! the same store meanwhile. So nothing is deleted in one transaction: each
@@ -50,7 +50,7 @@ impl SearchOwnerWarnings {
     }
 }
 
-/// What one session's deletion removed from `context.db`.
+/// What one session's deletion removed from `mc.db`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Removed {
     /// Rows deleted, across every table.

@@ -145,14 +145,14 @@ pub(crate) struct Computer {
 impl Computer {
     pub(crate) fn new(hub: &Arc<InMemoryHub>, n: u8) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        drop(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
+        drop(ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap());
         Self::open(hub, n, dir)
     }
 
     /// Computer `n` running on the store in `dir`, which holds a
-    /// `context.db` already: a store copied or restored there.
+    /// `mc.db` already: a store copied or restored there.
     pub(crate) fn open(hub: &Arc<InMemoryHub>, n: u8, dir: tempfile::TempDir) -> Self {
-        let db = Arc::new(ContextDb::open(&dir.path().join("context.db")).unwrap());
+        let db = Arc::new(ContextDb::open(&dir.path().join("mc.db")).unwrap());
         let replica = Replica::new(
             Arc::clone(&db),
             Arc::clone(hub) as Arc<dyn super::hub::Hub>,
@@ -170,7 +170,7 @@ impl Computer {
     /// backup takes it.
     pub(crate) fn copy(&self) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("context.db");
+        let target = dir.path().join("mc.db");
         self.db.with_connection(|conn| {
             conn.execute("VACUUM INTO ?1", [target.to_str().unwrap()])
                 .unwrap()

@@ -19,7 +19,7 @@ use crate::context_db::ContextDb;
 pub(crate) const METHOD: &str = "dreamer.docs_proposal";
 
 /// Answer `params` for a project the app reads know (`known`), with `db`
-/// the module's `context.db` (`None` without one).
+/// the module's `mc.db` (`None` without one).
 pub(crate) fn read(db: Option<&ContextDb>, known: bool, params: &Value) -> Result<Value, Refusal> {
     let p = object(params, &["project"])?;
     let project = string(p, "project")?;

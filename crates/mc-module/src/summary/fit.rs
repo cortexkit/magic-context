@@ -172,11 +172,11 @@ pub fn chosen_references(
 
 /// The references a run's prompt shows ([`chosen_references`]), oldest
 /// first, with their bodies: held rows from memory, the others read from
-/// the session's rows in `context.db` (`store`: the store, harness and
+/// the session's rows in `mc.db` (`store`: the store, harness and
 /// session) as they are now. No other summary's body is read.
 ///
 /// References are context for the summarizer, not part of a cached prompt,
-/// so one `context.db` no longer holds (another writer deleted it, or a
+/// so one `mc.db` no longer holds (another writer deleted it, or a
 /// revert did while the run was under way) is left out, and no other
 /// summary takes its place: the run goes on without it.
 pub fn references(
@@ -192,7 +192,7 @@ pub fn references(
         tracing::warn!(
             session = %session_id,
             missing_ids = ?read.missing,
-            "ck-mc: session: summaries chosen as references are no longer in context.db; the run leaves them out"
+            "ck-mc: session: summaries chosen as references are no longer in mc.db; the run leaves them out"
         );
     }
     Ok(read
@@ -563,7 +563,7 @@ mod tests {
         })
     }
 
-    /// A run reads the bodies of the references it shows from `context.db`
+    /// A run reads the bodies of the references it shows from `mc.db`
     /// and needs no other summary's: here the store holds the chosen ones
     /// alone, and no summary's body is held in memory. One that is deleted
     /// is left out.
@@ -611,7 +611,7 @@ mod tests {
             .collect();
         assert_eq!(read, expected);
 
-        // A chosen reference deleted from context.db is left out, and no
+        // A chosen reference deleted from mc.db is left out, and no
         // other summary takes its place.
         let deleted = rows[chosen[1]].sequence;
         db.with_connection(|conn| {
@@ -625,7 +625,7 @@ mod tests {
         assert_eq!(read, expected);
         assert!(
             log.contains(&format!(
-                "summaries chosen as references are no longer in context.db; the run leaves them out session=s1 missing_ids=[{deleted}]"
+                "summaries chosen as references are no longer in mc.db; the run leaves them out session=s1 missing_ids=[{deleted}]"
             )),
             "{log}"
         );

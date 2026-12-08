@@ -1,9 +1,9 @@
 //! A session's summaries, as the app reads need them.
 //!
 //! The replica holds only an index of a session's summaries: their ids and
-//! ordinals, read from `context.db`, and the times it found for their first
+//! ordinals, read from `mc.db`, and the times it found for their first
 //! and last message. A read that shows a summary's body reads that one row
-//! from `context.db` and renders its JSON on the spot. The bodies are most of
+//! from `mc.db` and renders its JSON on the spot. The bodies are most of
 //! a long session's memory, and no prompt is made from these reads.
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -15,7 +15,7 @@ use cortexkit_role_compaction::read::SessionRef;
 /// One summary of a session: what places it among the session's messages,
 /// and when its first and last message were written, as far as the replica
 /// knows. Those times are the `first_at_ms` and `last_at_ms` of the
-/// summary's JSON; the replica fills them in, `context.db` doesn't hold them.
+/// summary's JSON; the replica fills them in, `mc.db` doesn't hold them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Summary {
     pub sequence: i64,
@@ -72,7 +72,7 @@ pub(crate) fn read_index(conn: &Connection, key: &SessionRef) -> rusqlite::Resul
     .collect()
 }
 
-/// A summary's row as `context.db` stores it, read as the session reads its
+/// A summary's row as `mc.db` stores it, read as the session reads its
 /// summaries (`ContextDb::read_compartments`).
 pub(crate) struct Body {
     pub sequence: i64,
@@ -116,7 +116,7 @@ fn body(row: &rusqlite::Row<'_>) -> rusqlite::Result<Body> {
     })
 }
 
-/// The session's summary with this sequence number, if `context.db` holds
+/// The session's summary with this sequence number, if `mc.db` holds
 /// it.
 pub(crate) fn read_body(
     conn: &Connection,
@@ -140,7 +140,7 @@ pub(crate) fn render(c: &Body, at_ms: [Option<u64>; 2]) -> Value {
 /// The identity of a message search over the session: the version of
 /// `[key, query, newest, summaries]`, with each of the session's summaries
 /// as the JSON `context.compartment` reads. The summaries are read from
-/// `context.db` and hashed one at a time, so a long session's summaries are
+/// `mc.db` and hashed one at a time, so a long session's summaries are
 /// never all held at once.
 pub(crate) fn search_identity(
     conn: &Connection,

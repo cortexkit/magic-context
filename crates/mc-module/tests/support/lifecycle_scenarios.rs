@@ -237,7 +237,7 @@ fn move_request(dir: &std::path::Path) -> mc_module::move_in::MoveRequest {
 }
 
 fn fenced(dir: &std::path::Path) -> i64 {
-    rusqlite::Connection::open(dir.join("context.db"))
+    rusqlite::Connection::open(dir.join("mc.db"))
         .unwrap()
         .query_row(
             "SELECT COUNT(*) FROM schema_migrations_meta WHERE key = 'mode3_move:mock:s1'",
@@ -250,7 +250,7 @@ fn fenced(dir: &std::path::Path) -> i64 {
 #[test]
 fn lifecycle_move_never_fences_a_failed_state_save() {
     let dir = scratch("move-save-failed");
-    let db = ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    let db = ContextDb::create_for_tests(&dir.join("mc.db")).unwrap();
     insert_summary(&dir, "s1", 1, (1, "m1"), (2, "m2"), "History");
     let store = Store::open(&dir.join("sessions.db")).unwrap();
     rusqlite::Connection::open(dir.join("sessions.db"))
@@ -288,7 +288,7 @@ fn lifecycle_move_refuses_unrenderable_memories_and_profile_without_writes() {
     ] {
         let table = case;
         let dir = scratch(&format!("move-head-{case}"));
-        let db = ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+        let db = ContextDb::create_for_tests(&dir.join("mc.db")).unwrap();
         insert_summary(&dir, "s1", 1, (1, "m1"), (2, "m2"), "History");
         db.with_connection(|conn| conn.execute_batch(fault))
             .unwrap();
@@ -315,7 +315,7 @@ fn lifecycle_move_refuses_unrenderable_memories_and_profile_without_writes() {
 #[test]
 fn lifecycle_move_refuses_incompatible_message_ordinals() {
     let dir = scratch("move-ordinals");
-    let db = ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    let db = ContextDb::create_for_tests(&dir.join("mc.db")).unwrap();
     insert_summary(&dir, "s1", 1, (1, "m1"), (2, "m2"), "History");
     let store = Store::open(&dir.join("sessions.db")).unwrap();
     let mut request = move_request(&dir);
@@ -337,13 +337,13 @@ fn lifecycle_move_refuses_incompatible_message_ordinals() {
 fn lifecycle_move_converts_the_plugins_numbers_across_a_compaction() {
     use mc_module::move_renumber::HostMessage;
     let dir = scratch("move-renumber");
-    let db = ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    let db = ContextDb::create_for_tests(&dir.join("mc.db")).unwrap();
     // The OpenCode 1 plugin numbered the message opening a compaction (row 3)
     // and left out its finished summary (row 4). The runner leaves out both,
     // so the plugin's 4 and 5 are the runner's 3 and 4.
     insert_summary(&dir, "s1", 0, (1, "m1"), (3, "opener"), "Before");
     insert_summary(&dir, "s1", 1, (4, "m5"), (5, "m6"), "After");
-    rusqlite::Connection::open(dir.join("context.db"))
+    rusqlite::Connection::open(dir.join("mc.db"))
         .unwrap()
         .execute("UPDATE compartments SET harness = 'opencode'", [])
         .unwrap();
@@ -379,14 +379,14 @@ fn lifecycle_move_converts_the_plugins_numbers_across_a_compaction() {
     // Another host's standalone numbering isn't built.
     let mut other_host = move_request(&dir);
     other_host.messages = Some(messages.clone());
-    let db = ContextDb::open(&dir.join("context.db")).unwrap();
+    let db = ContextDb::open(&dir.join("mc.db")).unwrap();
     let refused = mc_module::move_in::move_in(db, &store, &config, &other_host).unwrap_err();
     assert!(refused.starts_with("renumbering_unsupported:"), "{refused}");
 
     request.messages = Some(messages);
-    let db = ContextDb::open(&dir.join("context.db")).unwrap();
+    let db = ContextDb::open(&dir.join("mc.db")).unwrap();
     mc_module::move_in::move_in(db, &store, &config, &request).unwrap();
-    let connection = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+    let connection = rusqlite::Connection::open(dir.join("mc.db")).unwrap();
     let ranges: Vec<String> = connection
         .prepare(
             "SELECT start_message || '-' || end_message FROM compartments

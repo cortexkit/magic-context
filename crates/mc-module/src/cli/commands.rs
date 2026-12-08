@@ -94,7 +94,7 @@ commands! {
         synopsis: "--store DIR --session ID --harness H --model PROVIDER/MODEL --budget N [--budget N ...] --out DIR [--texts FILE] [--export-inputs] [--runner R]",
         writes: "Creates the output directory and writes replay artifacts there, not to the source store.",
         options: &[
-            ("--store DIR", "Read a quiescent copy of context.db and, if present, sessions.db, with their SQLite sidecars."),
+            ("--store DIR", "Read a quiescent copy of mc.db and, if present, sessions.db, with their SQLite sidecars."),
             ("--session ID", "Select the saved session."),
             ("--harness H", "Select the session's harness."),
             ("--model PROVIDER/MODEL", "Use this provider and model to count tokens in the replay."),
@@ -109,16 +109,16 @@ commands! {
     },
     MoveIn => Spec {
         synopsis: "[--json]",
-        writes: "Writes session history and tags to context.db and installs the session head in sessions.db; stop ck-mc and the session's host first.",
+        writes: "Writes session history and tags to mc.db and installs the session head in sessions.db; stop ck-mc and the session's host first.",
         notes: "See the operator table in docs/architecture/rust-module.md#what-the-operator-does-on-each-outcome.",
         always_json: true,
         ..Spec::level("move-in", Command::Root, "Move a session to a runner. Reads its request as JSON from standard input.")
     },
     Rollback => Spec {
         synopsis: "--db PATH [--check]",
-        writes: "Downgrades context.db from schema 113 to 112, dropping stretch texts that a 113 build will write again. Stop every program using the store first.",
+        writes: "Downgrades mc.db from schema 113 to 112, dropping stretch texts that a 113 build will write again. Stop every program using the store first.",
         options: &[
-            ("--db PATH", "Select the context.db to downgrade."),
+            ("--db PATH", "Select the mc.db to downgrade."),
             ("--check", "Verify the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it."),
         ],
         notes: "An older build can still replay a history block containing super summaries until that session's next full rebuild; the apps cannot name those texts until then.",
@@ -127,9 +127,9 @@ commands! {
     },
     Rollback114 => Spec {
         synopsis: "--db PATH [--check] [--give-up-deleted-record]",
-        writes: "Downgrades context.db from schema 114 to 113, dropping the record of which agent each session belongs to; a 114 build records it again. It also clears the retire mark of the memory contexts stored in sessions.db beside it. Stop every program using the store first.",
+        writes: "Downgrades mc.db from schema 114 to 113, dropping the record of which agent each session belongs to; a 114 build records it again. It also clears the retire mark of the memory contexts stored in sessions.db beside it. Stop every program using the store first.",
         options: &[
-            ("--db PATH", "Select the context.db to downgrade."),
+            ("--db PATH", "Select the mc.db to downgrade."),
             ("--check", "Verify the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it."),
             ("--give-up-deleted-record", "Downgrade even when chats of retired agents were deleted here. The record of which chats were deleted goes, so a deleted chat id could then be started again here."),
         ],
@@ -144,7 +144,7 @@ commands! {
             ("--session <session id>", "Select the saved session."),
         ],
         always_json: true,
-        ..Spec::level("tag-floor", Command::Root, "Read a session's largest tag number and its tag count from context.db.")
+        ..Spec::level("tag-floor", Command::Root, "Read a session's largest tag number and its tag count from mc.db.")
     },
     Rekey => Spec {
         synopsis: "--from <module> --to <module> --harness <h> --session <id> [--session <id> ...] [--dry-run] [--ignore-pid <pid> ...] [--json]",
@@ -157,7 +157,7 @@ commands! {
             ("--dry-run", "Report the same row counts without writes."),
             ("--ignore-pid <pid>", "On Linux, waive the check for an unreadable unrelated process; repeat for more processes. Never ignore a possible store holder."),
         ],
-        notes: "Linux checks /proc for open files; macOS requires lsof. MAGIC_CONTEXT_SESSIONS_STORE overrides sessions.db. The read-only context.db check (MAGIC_CONTEXT_DB) refuses in-flight historian work and moves; agent-data/journal.json can also hold a move. Check an unreadable process's pid, comm and cmdline before ignoring it on each invocation: pids can be reused. A readable store holder always causes refusal.",
+        notes: "Linux checks /proc for open files; macOS requires lsof. MAGIC_CONTEXT_SESSIONS_STORE overrides sessions.db. The read-only mc.db check (MAGIC_CONTEXT_DB) refuses in-flight historian work and moves; agent-data/journal.json can also hold a move. Check an unreadable process's pid, comm and cmdline before ignoring it on each invocation: pids can be reused. A readable store holder always causes refusal.",
         usage_exit: 1,
         always_json: true,
         ..Spec::level("rekey-runner", Command::Root, "Change the runner name for selected saved sessions offline.")
@@ -198,13 +198,13 @@ commands! {
     Serve => Spec {
         kind: Kind::Serve,
         synopsis: "<connection-file>",
-        writes: "Writes to context.db, sessions.db and the module's data and log directories.",
+        writes: "Writes to mc.db, sessions.db and the module's data and log directories.",
         ..Spec::level("--subc", Command::Root, "Serve Magic Context; started by the daemon, not by a person.")
     },
     // Scan probes in this order even when their order on argv differs.
     PrintTemplates => Spec::probe(PRINT_TEMPLATES, "Print reminder template IDs and digests."),
     Version => Spec::probe("--version", "Print the binary version and build commit."),
-    PrintFences => Spec::probe("--print-fences", "Print the supported context.db and sessions.db schema versions."),
+    PrintFences => Spec::probe("--print-fences", "Print the supported mc.db and sessions.db schema versions."),
     PrintToolPins => Spec::probe("--print-tool-pins", "Print supported tool schema pins."),
     Manifest => Spec::probe("--manifest", "Print the daemon registration manifest as JSON, without the launch-bound nonce source."),
 }

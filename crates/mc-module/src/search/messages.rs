@@ -1,9 +1,8 @@
-//! The raw-message lane: ck-mc's share of the search index the standalone
-//! plugin keeps in `context.db`, and the search over it.
+//! The raw-message lane: the message index in `mc.db` and the search over it.
 //!
 //! Rows are keyed by host session id and message number (the runner's
-//! one-based ordinal), as the plugin keys them, so a moved session keeps
-//! searching the rows the plugin wrote before the move. Only user and
+//! one-based ordinal), as the plugin keys them, so an imported session can
+//! search any index rows carried over from the plugin. Only user and
 //! assistant text (including words sent through a tool) is indexed; tool
 //! output, reasoning, notices and agent relays are not.
 

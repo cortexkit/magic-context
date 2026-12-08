@@ -5,11 +5,23 @@ use std::path::{Path, PathBuf};
 use cortexkit_paths::{EnvSource, SystemEnv};
 
 pub(crate) const MODULE_DIR: &str = "magic-context";
-pub(crate) const CONTEXT_DB: &str = "context.db";
+pub const CONTEXT_DB: &str = "mc.db";
+pub(crate) const PREVIOUS_CONTEXT_DB: &str = "context.db";
 pub(crate) const SESSION_DB: &str = "sessions.db";
 
 pub fn context_db_path() -> Result<PathBuf, String> {
-    resolve_context_db_path(&SystemEnv, std::env::home_dir)
+    let path = resolve_context_db_path(&SystemEnv, std::env::home_dir)?;
+    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink())
+        && path
+            .canonicalize()
+            .is_ok_and(|real| real.file_name() == Some(PREVIOUS_CONTEXT_DB.as_ref()))
+    {
+        return Err(format!(
+            "ck-mc: {} points to context.db; select the module's mc.db instead",
+            path.display()
+        ));
+    }
+    Ok(path)
 }
 
 pub fn store_path(context_db: &Path) -> Result<PathBuf, String> {
@@ -44,7 +56,7 @@ fn refuse_previous_store(current: &Path) -> Result<(), String> {
 }
 
 // Count a dangling link as present; creating a new store must not hide it.
-fn store_file_exists(path: &Path) -> Result<bool, String> {
+pub(crate) fn store_file_exists(path: &Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -75,6 +87,10 @@ fn resolve_context_db_path(
     os_home: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<PathBuf, String> {
     if let Some(explicit) = path_var(env, "MAGIC_CONTEXT_DB") {
+        // Keep the override's directory without sending ck-mc to the plugin's file.
+        if explicit.file_name() == Some(PREVIOUS_CONTEXT_DB.as_ref()) {
+            return Ok(explicit.with_file_name(CONTEXT_DB));
+        }
         return Ok(explicit);
     }
     if let Some(test_data) = trimmed_var(env, "MAGIC_CONTEXT_TEST_DATA_DIR") {
@@ -97,14 +113,14 @@ fn resolve_context_db_path(
                 tracing::warn!(
                     previous_path = %old.display(),
                     path = %path.display(),
-                    "ck-mc: context.db exists at the previous path but not at the resolved path; move the store or set MAGIC_CONTEXT_STORAGE_DIR to its directory"
+                    "ck-mc: mc.db exists at the previous path but not at the resolved path; move the store or set MAGIC_CONTEXT_STORAGE_DIR to its directory"
                 );
             }
             Ok(path)
         }
         Err(error) => {
             let mut message = format!(
-                "ck-mc: cannot resolve context.db ({error}); set MAGIC_CONTEXT_STORAGE_DIR to the store directory"
+                "ck-mc: cannot resolve mc.db ({error}); set MAGIC_CONTEXT_STORAGE_DIR to the store directory"
             );
             if env.path_exists(&old) {
                 use std::fmt::Write as _;
@@ -112,7 +128,7 @@ fn resolve_context_db_path(
                 tracing::warn!(
                     %error,
                     previous_path = %old.display(),
-                    "ck-mc: cannot resolve context.db but the previous store exists; set MAGIC_CONTEXT_STORAGE_DIR to the store directory"
+                    "ck-mc: cannot resolve mc.db but the previous store exists; set MAGIC_CONTEXT_STORAGE_DIR to the store directory"
                 );
             }
             Err(message)
@@ -176,9 +192,9 @@ mod tests {
     fn normal_unix_storage_paths_match_the_previous_bytes() {
         const HOME: &str = "/home/fixture";
         const HOME_ROOT: &str = "/home/fixture/.local/share/cortexkit";
-        const HOME_DB: &str = "/home/fixture/.local/share/cortexkit/magic-context/context.db";
+        const HOME_DB: &str = "/home/fixture/.local/share/cortexkit/magic-context/mc.db";
         const XDG_ROOT: &str = "/xdg/cortexkit";
-        const XDG_DB: &str = "/xdg/cortexkit/magic-context/context.db";
+        const XDG_DB: &str = "/xdg/cortexkit/magic-context/mc.db";
         struct Case<'a> {
             vars: &'a [(&'a str, &'a str)],
             root: &'a str,
@@ -216,7 +232,7 @@ mod tests {
                     ("MAGIC_CONTEXT_STORAGE_DIR", " explicit "),
                 ],
                 root: XDG_ROOT,
-                db: "explicit/context.db",
+                db: "explicit/mc.db",
                 store_override: None,
             },
             Case {
@@ -225,7 +241,7 @@ mod tests {
                     ("MAGIC_CONTEXT_STORAGE_DIR", "explicit"),
                 ],
                 root: HOME_ROOT,
-                db: "test/cortexkit/magic-context/context.db",
+                db: "test/cortexkit/magic-context/mc.db",
                 store_override: None,
             },
             Case {
@@ -244,7 +260,7 @@ mod tests {
                     ("XDG_DATA_HOME", " relative "),
                 ],
                 root: HOME_ROOT,
-                db: "relative/cortexkit/magic-context/context.db",
+                db: "relative/cortexkit/magic-context/mc.db",
                 store_override: None,
             },
             Case {
@@ -257,6 +273,12 @@ mod tests {
                 root: HOME_ROOT,
                 db: " selected.db ",
                 store_override: Some(" selected-sessions.db "),
+            },
+            Case {
+                vars: &[("MAGIC_CONTEXT_DB", "custom/context.db")],
+                root: HOME_ROOT,
+                db: "custom/mc.db",
+                store_override: None,
             },
         ];
         for Case {
@@ -301,25 +323,25 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn context_path_warns_when_shared_resolution_leaves_an_old_store_behind() {
-        const HOME_DB: &str = "/home/fixture/.local/share/cortexkit/magic-context/context.db";
+        const HOME_DB: &str = "/home/fixture/.local/share/cortexkit/magic-context/mc.db";
         let cases = [
             (
                 "/home/fixture",
                 "relative",
-                "relative/cortexkit/magic-context/context.db",
+                "relative/cortexkit/magic-context/mc.db",
                 Some(HOME_DB),
             ),
             (
                 "/home/fixture",
                 " /xdg ",
-                "/xdg/cortexkit/magic-context/context.db",
+                "/xdg/cortexkit/magic-context/mc.db",
                 Some(HOME_DB),
             ),
             (
                 "/home/fixture",
                 "/xdg ",
-                "/xdg/cortexkit/magic-context/context.db",
-                Some("/xdg /cortexkit/magic-context/context.db"),
+                "/xdg/cortexkit/magic-context/mc.db",
+                Some("/xdg /cortexkit/magic-context/mc.db"),
             ),
             ("", "", HOME_DB, None),
         ];
@@ -381,7 +403,7 @@ mod tests {
                 panic!("explicit override must skip the legacy lookup")
             })
         });
-        assert_eq!(result.unwrap(), Path::new("override").join("context.db"));
+        assert_eq!(result.unwrap(), Path::new("override").join("mc.db"));
         assert!(log.is_empty());
     }
 
@@ -394,14 +416,14 @@ mod tests {
             ("APPDATA", r"C:\roaming"),
         ];
         for (existing, expected) in [
-            (&[][..], r"C:\local\cortexkit\magic-context\context.db"),
+            (&[][..], r"C:\local\cortexkit\magic-context\mc.db"),
             (
                 &[r"C:\roaming\cortexkit"][..],
-                r"C:\roaming\cortexkit\magic-context\context.db",
+                r"C:\roaming\cortexkit\magic-context\mc.db",
             ),
             (
                 &[r"C:\roaming\cortexkit", r"C:\local\cortexkit"][..],
-                r"C:\local\cortexkit\magic-context\context.db",
+                r"C:\local\cortexkit\magic-context\mc.db",
             ),
         ] {
             let env = TestEnv {

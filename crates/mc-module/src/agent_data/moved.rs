@@ -1,4 +1,4 @@
-//! What a move carries from `context.db`, table by table and column by
+//! What a move carries from `mc.db`, table by table and column by
 //! column, and what it leaves behind.
 //!
 //! [`MOVED`] is the one list the snapshot reader, the snapshot decoder and
@@ -9,7 +9,7 @@
 //! A test reads the schema ck-mc is built against and fails when either
 //! list no longer covers it.
 //!
-//! Row ids never travel. Every session on a machine shares `context.db`'s
+//! Row ids never travel. Every session on a machine shares `mc.db`'s
 //! ids, and other hosts write between install batches, so a carried id
 //! would name some other row on the receiver. A row that other rows refer
 //! to is named instead by its natural key within the session
@@ -568,7 +568,7 @@ pub enum Install {
     Untouched(&'static str),
     /// The install deletes the session's rows of the summaries it deletes.
     /// The install's connection leaves foreign keys off, as every
-    /// `context.db` connection does, so no cascade would.
+    /// `mc.db` connection does, so no cascade would.
     DeletedWithCompartments,
     /// The install deletes rows keyed directly by the moved session and harness.
     DeletedForSession,

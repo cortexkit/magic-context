@@ -1,3 +1,4 @@
+// This targets the shared-store era and does not work with ck-mc builds that use mc.db.
 import { spawnSync } from "node:child_process";
 import {
     copyFileSync,

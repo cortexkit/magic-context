@@ -23,7 +23,7 @@ fn command(root: &Path) -> Command {
 }
 
 fn fixture(root: &Path) -> PathBuf {
-    let path = root.join("data/cortexkit/magic-context/context.db");
+    let path = root.join("data/cortexkit/magic-context/mc.db");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let db = ContextDb::create_for_tests(&path).unwrap();
     db.with_connection(|conn| {
@@ -170,7 +170,7 @@ fn tag_floor_refuses_a_missing_database_without_creating_files() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Magic Context has no context.db."),
+        String::from_utf8_lossy(&output.stderr).contains("Magic Context has no mc.db."),
         "{:?}",
         output
     );

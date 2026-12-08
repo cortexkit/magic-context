@@ -1,4 +1,4 @@
-//! The key families in `context.db`'s shared metadata table. Unknown
+//! The key families in `mc.db`'s shared metadata table. Unknown
 //! families are diagnostic information only: a retire never deletes by
 //! inference from an unrecognized key.
 

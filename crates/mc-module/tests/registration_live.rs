@@ -348,7 +348,7 @@ fn fenced_module_env(scratch: &Path) -> BTreeMap<String, PathBuf> {
         .collect();
     let stores = scratch.join("magic-context");
     fs::create_dir_all(&stores).unwrap();
-    env.insert("MAGIC_CONTEXT_DB".into(), stores.join("context.db"));
+    env.insert("MAGIC_CONTEXT_DB".into(), stores.join("mc.db"));
     env.insert(
         "MAGIC_CONTEXT_SESSIONS_STORE".into(),
         stores.join("sessions.db"),

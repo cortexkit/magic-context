@@ -305,7 +305,7 @@ pub(crate) struct Update {
     pub reset_from: Option<u64>,
     pub prune_before: Option<u64>,
     /// The session's summaries changed: the replica reads their index from
-    /// `context.db` again.
+    /// `mc.db` again.
     pub summaries_changed: bool,
     pub decisions: Option<Arc<Vec<Value>>>,
     pub reverted: bool,
@@ -338,7 +338,7 @@ pub(crate) struct Snapshot {
     pub meta: Value,
     pub breakdown: Breakdown,
     /// The session's summaries by ids and ordinals, with their message
-    /// times. Their bodies stay in `context.db` ([`summaries`]).
+    /// times. Their bodies stay in `mc.db` ([`summaries`]).
     pub compartments: Vec<summaries::Summary>,
     /// Rows the session worker built, shared with it, by message id.
     pub messages: BTreeMap<String, Arc<Message>>,
@@ -524,7 +524,7 @@ struct Replica {
     cache: cache::Cache,
     snapshots: HashMap<SessionRef, Snapshot>,
     boundaries: HashMap<SessionRef, BoundaryIndex>,
-    /// Sessions whose summary index `context.db` refused to give at the last
+    /// Sessions whose summary index `mc.db` refused to give at the last
     /// try: their reads try again.
     summaries_unread: std::cell::RefCell<HashSet<SessionRef>>,
     known: HashSet<SessionRef>,
@@ -1054,12 +1054,12 @@ impl Replica {
         self.watches.changed(key);
     }
 
-    /// Read the session's summary index from `context.db`, and find when
+    /// Read the session's summary index from `mc.db`, and find when
     /// each summary's first and last message were written: from the rows
     /// the replica holds, then the saved message index, then the message
-    /// search index. If `context.db` refuses the read, the summaries the
+    /// search index. If `mc.db` refuses the read, the summaries the
     /// snapshot held stay, and the session's next read tries again. With no
-    /// `context.db` (a fixture), the snapshot's own list is kept.
+    /// `mc.db` (a fixture), the snapshot's own list is kept.
     fn enrich(&self, snapshot: &mut Snapshot) {
         if let Some(conn) = &self.context {
             match summaries::read_index(conn, &snapshot.key) {
@@ -1091,7 +1091,7 @@ impl Replica {
         }
     }
 
-    /// Read the session's summary index again if `context.db` refused it at
+    /// Read the session's summary index again if `mc.db` refused it at
     /// the last try.
     fn retry_summaries(&mut self, key: &SessionRef) {
         if !self.summaries_unread.borrow().contains(key) {
@@ -1437,7 +1437,7 @@ impl Replica {
                     .iter()
                     .find(|c| c.id() == id)
                     .ok_or_else(not_found)?;
-                // The body is read from `context.db` for this read only.
+                // The body is read from `mc.db` for this read only.
                 let body = self
                     .context
                     .as_ref()

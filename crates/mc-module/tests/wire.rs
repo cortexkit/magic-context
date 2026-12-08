@@ -233,7 +233,7 @@ fn start_stack_with_broker(
     // plugin creates it in production.
     let private_data = root.join("data");
     if data_home.is_none() {
-        let context_db = private_data.join("cortexkit/magic-context/context.db");
+        let context_db = private_data.join("cortexkit/magic-context/mc.db");
         fs::create_dir_all(context_db.parent().unwrap()).unwrap();
         mc_module::context_db::ContextDb::create_for_tests(&context_db).unwrap();
     }

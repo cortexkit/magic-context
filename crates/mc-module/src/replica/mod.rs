@@ -1,6 +1,6 @@
 //! Memories shared across the user's computers.
 //!
-//! Every computer the user pairs keeps its own `context.db`. The memories
+//! Every computer the user pairs keeps its own `mc.db`. The memories
 //! a person or an agent would miss on another computer (project, workspace
 //! and global memories, observations and primers) travel between them
 //! through one stream on the user's hub, `HUB_MEMORY` ([`hub`]):

@@ -273,7 +273,7 @@ impl Reader {
         )?;
         let harness = string(session, "harness")?;
         let session = string(session, "session")?;
-        // A context read names no runner, and context.db keys a session's
+        // A context read names no runner, and mc.db keys a session's
         // rows by harness and session id, so any move of that session
         // refuses it.
         // A chat being deleted is answered as one the store has no record of.

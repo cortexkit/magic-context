@@ -237,7 +237,7 @@ async fn health_hook_degrades_when_a_store_was_not_opened() {
     let report = Handler::new(module).health().await;
 
     assert_eq!(report.status, HealthStatus::Degraded);
-    assert_eq!(report.detail.as_deref(), Some("context.db was not opened"));
+    assert_eq!(report.detail.as_deref(), Some("mc.db was not opened"));
     let metrics = report.metrics.unwrap();
     assert_eq!(metrics["store"]["opened"], false);
     assert_eq!(metrics["store"]["context_db_schema_version"], Value::Null);

@@ -156,7 +156,7 @@ fn probes_need_no_connection_and_create_no_files() {
             assert_eq!(
                 line,
                 format!(
-                    "context.db={} sessions.db={}\n",
+                    "mc.db={} sessions.db={}\n",
                     mc_module::context_db::SCHEMA_VERSION,
                     mc_module::store::SCHEMA_VERSION
                 )
@@ -315,10 +315,14 @@ fn move_in_refuses_a_missing_context_db() {
     let root = tempfile::tempdir().unwrap();
     let output = command(root.path()).arg("move-in").output().unwrap();
     assert!(!output.status.success());
-    assert!(stderr(&output).contains("Magic Context has no context.db. Run `npx @cortexkit/magic-context doctor store init`, then restart ck-mc."), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("Magic Context has no mc.db. Start ck-mc once on this build"),
+        "{}",
+        stderr(&output)
+    );
     assert!(!root
         .path()
-        .join("data/cortexkit/magic-context/context.db")
+        .join("data/cortexkit/magic-context/mc.db")
         .exists());
 }
 
@@ -339,7 +343,7 @@ fn startup_creates_a_missing_context_db() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    let store = rusqlite::Connection::open(data.join("context.db")).unwrap();
+    let store = rusqlite::Connection::open(data.join("mc.db")).unwrap();
     let version: i64 = store
         .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
             row.get(0)
@@ -358,7 +362,7 @@ fn startup_opens_default_stores_writes_catalog_and_leaves_rollback_store_alone()
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data/cortexkit/magic-context");
     std::fs::create_dir_all(&data).unwrap();
-    drop(mc_module::context_db::ContextDb::create_for_tests(&data.join("context.db")).unwrap());
+    drop(mc_module::context_db::ContextDb::create_for_tests(&data.join("mc.db")).unwrap());
     std::fs::write(data.join("store.db"), b"rollback bytes").unwrap();
     // The missing connection ends startup after stores and the descriptor are ready.
     let output = command(root.path())
@@ -393,12 +397,149 @@ fn startup_opens_default_stores_writes_catalog_and_leaves_rollback_store_alone()
     );
 }
 
+fn start_through_store_open(root: &Path) {
+    let output = command(root)
+        .arg("--subc")
+        .arg(root.join("missing-connection.json"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("ConnectionFile"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn startup_leaves_plugin_main_and_wal_unchanged_under_a_writer() {
+    use rusqlite::Connection;
+    use sha2::{Digest, Sha256};
+
+    for version in [95, 105] {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data/cortexkit/magic-context");
+        std::fs::create_dir_all(&data).unwrap();
+        let old = data.join("context.db");
+        let wal = data.join("context.db-wal");
+        let conn = Connection::open(&old).unwrap();
+        // The committed version and row are in the WAL. Keep a second write
+        // uncommitted throughout startup, so a write-mode probe can't pass.
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+            CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY);
+            CREATE TABLE witness(value TEXT);
+            INSERT INTO witness VALUES ('plugin data');",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO schema_migrations VALUES (?1)", [version])
+            .unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO witness VALUES ('in flight');")
+            .unwrap();
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+        let hashes = || [&old, &wal].map(|path| Sha256::digest(std::fs::read(path).unwrap()));
+        let before = hashes();
+
+        start_through_store_open(root.path());
+
+        assert_eq!(hashes(), before, "plugin schema {version}");
+        assert!(
+            !conn.is_autocommit(),
+            "the plugin's write transaction is still open"
+        );
+        let mc = Connection::open(data.join("mc.db")).unwrap();
+        let found: u32 = mc
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(found, mc_module::context_db::SCHEMA_VERSION);
+        assert!(mc.prepare("SELECT value FROM witness").is_err());
+    }
+}
+
+#[test]
+fn startup_does_not_create_a_wal_for_a_closed_plugin_store() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data/cortexkit/magic-context");
+    std::fs::create_dir_all(&data).unwrap();
+    let old = data.join("context.db");
+    let conn = rusqlite::Connection::open(&old).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+        CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY);
+        INSERT INTO schema_migrations VALUES (95);",
+    )
+    .unwrap();
+    drop(conn);
+    let wal = data.join("context.db-wal");
+    assert!(!wal.exists());
+    let before = std::fs::read(&old).unwrap();
+    start_through_store_open(root.path());
+    assert_eq!(std::fs::read(&old).unwrap(), before);
+    assert!(!wal.exists());
+    assert!(data.join("mc.db").exists());
+}
+
+#[test]
+fn startup_with_mc_db_does_not_open_the_legacy_file() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data/cortexkit/magic-context");
+    std::fs::create_dir_all(&data).unwrap();
+    drop(mc_module::context_db::ContextDb::create_for_tests(&data.join("mc.db")).unwrap());
+    let old = data.join("context.db");
+    std::fs::write(&old, b"not sqlite").unwrap();
+    start_through_store_open(root.path());
+    assert_eq!(std::fs::read(&old).unwrap(), b"not sqlite");
+    assert!(!data.join("context.db-wal").exists());
+}
+
+#[test]
+fn startup_opens_restored_module_stores_under_either_generations_name() {
+    use mc_module::context_db::ContextDb;
+
+    for generation_name in ["context.db", "mc.db"] {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data/cortexkit/magic-context");
+        std::fs::create_dir_all(&data).unwrap();
+        let original = data.join(generation_name);
+        let restored = ContextDb::create_for_tests(&original).unwrap();
+        restored.with_connection(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE restored(value TEXT);
+                INSERT INTO restored VALUES ('backup generation');",
+            )
+            .unwrap();
+        });
+        drop(restored);
+
+        start_through_store_open(root.path());
+
+        let mc = ContextDb::open(&data.join("mc.db")).unwrap();
+        mc.with_connection(|conn| {
+            let value: String = conn
+                .query_row("SELECT value FROM restored", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(value, "backup generation", "{generation_name}");
+        });
+        assert!(!data.join("context.db").exists());
+        let log = startup_logs(root.path());
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.contains("adopted the previous module store as mc.db"))
+                .count(),
+            usize::from(generation_name == "context.db"),
+            "{log}"
+        );
+    }
+}
+
 #[test]
 fn startup_continues_to_registration_when_the_stretch_mark_rolls_back() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data/cortexkit/magic-context");
     std::fs::create_dir_all(&data).unwrap();
-    let path = data.join("context.db");
+    let path = data.join("mc.db");
     let store = mc_module::context_db::ContextDb::create_for_tests(&path).unwrap();
     store.with_connection(|conn| {
         conn.execute_batch(
@@ -482,7 +623,7 @@ fn startup_refuses_an_unrenamed_session_store() {
         .join("cortexkit")
         .join("magic-context");
     std::fs::create_dir_all(&data).unwrap();
-    drop(mc_module::context_db::ContextDb::create_for_tests(&data.join("context.db")).unwrap());
+    drop(mc_module::context_db::ContextDb::create_for_tests(&data.join("mc.db")).unwrap());
     let old = data.join("mode3.db");
     let new = data.join("sessions.db");
     drop(mc_module::store::Store::open(&old).unwrap());
@@ -538,7 +679,7 @@ fn explicit_paths_are_shared_by_startup_and_move_in() {
         );
         assert!(!root
             .path()
-            .join("data/cortexkit/magic-context/context.db")
+            .join("data/cortexkit/magic-context/mc.db")
             .exists());
         assert!(!root
             .path()
@@ -559,7 +700,7 @@ fn move_in_refuses_a_session_a_move_holds_with_its_code_and_cut() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data/cortexkit/magic-context");
     std::fs::create_dir_all(data.join("agent-data")).unwrap();
-    drop(mc_module::context_db::ContextDb::create_for_tests(&data.join("context.db")).unwrap());
+    drop(mc_module::context_db::ContextDb::create_for_tests(&data.join("mc.db")).unwrap());
     let target = SessionRef::new("mock-runner", "opencode2", "s1");
     let request = serde_json::json!({
         "session": target,

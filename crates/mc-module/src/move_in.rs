@@ -30,13 +30,13 @@
 //!    as the move's commit point. From then on that plugin stands down on
 //!    the session.
 //!
-//! Everything the session owns in `context.db` (summaries, notes, the search
+//! Everything the session owns in `mc.db` (summaries, notes, the search
 //! index) is keyed by harness and host session id, so the moved session
 //! finds it where it is: nothing is copied.
 //!
 //! The source host and indexers must be stopped, or the target session held:
 //! no writer may change that session until the fence is committed. Other
-//! sessions may keep writing to the shared context.db between move batches.
+//! sessions may keep writing to the shared mc.db between move batches.
 
 use cortexkit_role_compaction::read::{Cursor, SessionRef};
 use cortexkit_role_compaction::rules::ProviderRules;

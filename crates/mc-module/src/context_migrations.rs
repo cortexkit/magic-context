@@ -1,10 +1,9 @@
-//! The module's own migrations of `context.db`.
+//! The module's own migrations of `mc.db`.
 //!
 //! Up to version 105 the standalone plugin owned the schema (its
-//! `migrations.ts`). 0.49 is the last plugin line, so from 106 on the module
-//! migrates the store itself. A store the released 0.49 plugin left at 95 is
-//! first brought to 105 by [`catch_up`]; a store older than 95 is refused,
-//! because only the 0.49 plugin knows how to bring it to 95.
+//! `migrations.ts`). The module store builds on that schema and applies its
+//! own migrations starting at 106. Serving never runs the catch-up for old
+//! plugin data: that code is kept for import and exercised by its own tests.
 //!
 //! Each migration runs in its own `BEGIN IMMEDIATE` transaction and records
 //! itself in `schema_migrations`, the table the plugin's migrations use, so
@@ -19,16 +18,19 @@ use rusqlite::{
 use crate::context_db::{live_schema_version, CONTEXT_BUSY_TIMEOUT};
 use crate::memory_writes::normalized_hash;
 
+#[cfg(test)]
 #[path = "context_catch_up.rs"]
 mod catch_up;
-pub use catch_up::RELEASED_PLUGIN_VERSION;
 
 #[cfg(test)]
 #[path = "context_catch_up_tests.rs"]
-mod catch_up_tests;
+pub(crate) mod catch_up_tests;
 
 /// The last schema version the plugin's migrations produced.
 pub const PLUGIN_SCHEMA_VERSION: u32 = crate::context_db::PLUGIN_SCHEMA_VERSION;
+
+/// First migration that distinguishes the old module store from a plugin store.
+pub(crate) const FIRST_MODULE_VERSION: u32 = 106;
 
 /// The schema version this build reads and writes.
 pub const SCHEMA_VERSION: u32 = 114;
@@ -49,7 +51,7 @@ struct Migration {
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
-        version: 106,
+        version: FIRST_MODULE_VERSION,
         description: "memory levels, owners and profile categories",
         rebuilds_referenced_table: true,
         up: memory_levels_106,
@@ -265,6 +267,17 @@ fn open_rollback_store(path: &Path, mode: OpenFlags) -> Result<Connection, Strin
     if !path.is_file() {
         return Err("expected an existing database file".into());
     }
+    // An operator may pass the old filename to --db. Classify it before a
+    // writable open, since SQLite can checkpoint a WAL when that handle closes.
+    if mode.contains(OpenFlags::SQLITE_OPEN_READ_WRITE)
+        && path.file_name() == Some(crate::storage_paths::PREVIOUS_CONTEXT_DB.as_ref())
+        && crate::context_store_startup::read_version(&path).map_err(|error| error.to_string())?
+            < i64::from(FIRST_MODULE_VERSION)
+    {
+        return Err(
+            "context.db belongs to the standalone plugin; select the module's mc.db".into(),
+        );
+    }
     let conn = crate::sqlite_checkpoint::open_context(
         path.as_path(),
         mode | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -295,7 +308,7 @@ fn check_rollback_113(conn: &Connection) -> Result<(), String> {
 }
 
 /// Apply every pending migration to a store at `found`. Returns the version
-/// the store is at afterwards. A store below [`RELEASED_PLUGIN_VERSION`] or
+/// the store is at afterwards. A store below the fresh schema or
 /// above [`SCHEMA_VERSION`] is refused untouched.
 pub(crate) fn upgrade(connection: &mut Connection, found: i64) -> Result<i64, String> {
     upgrade_through(connection, found, SCHEMA_VERSION)
@@ -308,25 +321,15 @@ fn upgrade_through(connection: &mut Connection, found: i64, last: u32) -> Result
     if found == i64::from(SCHEMA_VERSION) {
         return Ok(found);
     }
-    if found < RELEASED_PLUGIN_VERSION {
+    if found < i64::from(PLUGIN_SCHEMA_VERSION) {
         return Err(format!(
-            "schema version {found} is older than the last Magic Context plugin's ({RELEASED_PLUGIN_VERSION}); open it once with Magic Context 0.49, then start ck-mc again"
+            "schema version {found} is older than the base schema ({PLUGIN_SCHEMA_VERSION}) of mc.db"
         ));
     }
     if found > i64::from(SCHEMA_VERSION) {
         return Err(format!(
             "schema version {found}; this ck-mc reads version {SCHEMA_VERSION}"
         ));
-    }
-    let mut found = found;
-    if found < i64::from(PLUGIN_SCHEMA_VERSION) {
-        catch_up::catch_up(connection, found, now_ms())?;
-        tracing::info!(
-            previous_version = %found,
-            version = %PLUGIN_SCHEMA_VERSION,
-            "ck-mc: context.db brought from the plugin's version to the current schema version"
-        );
-        found = i64::from(PLUGIN_SCHEMA_VERSION);
     }
     let mut at = found;
     for migration in MIGRATIONS
@@ -338,7 +341,7 @@ fn upgrade_through(connection: &mut Connection, found: i64, last: u32) -> Result
         tracing::info!(
             version = %migration.version,
             migration = %migration.description,
-            "ck-mc: context.db migrated to a new schema version"
+            "ck-mc: mc.db migrated to a new schema version"
         );
         at = i64::from(migration.version);
     }
@@ -558,7 +561,7 @@ fn drop_write_guards(tx: &Transaction) -> rusqlite::Result<()> {
     };
     tracing::info!(
         guarded_count = %guarded,
-        "ck-mc: context.db migration 106 removed the old Rust transform mode's write guards"
+        "ck-mc: mc.db migration 106 removed the old Rust transform mode's write guards"
     );
     tx.execute_batch(
         "DROP TRIGGER IF EXISTS memories_authority_guard_insert;
@@ -970,7 +973,7 @@ fn git_commits_per_project_108(tx: &Transaction) -> rusqlite::Result<()> {
     if orphaned > 0 {
         tracing::info!(
             orphaned_count = %orphaned,
-            "ck-mc: context.db migration 108 dropped orphaned commit vectors"
+            "ck-mc: mc.db migration 108 dropped orphaned commit vectors"
         );
     }
     tx.execute_batch(
@@ -1304,7 +1307,7 @@ mod tests_113 {
     #[test]
     fn migration_113_upgrades_a_populated_112_store() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("context.db");
+        let path = dir.path().join("mc.db");
         let conn = store_at_112(&path);
         assert!(!has_table(&conn));
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
@@ -1334,7 +1337,7 @@ mod tests_113 {
     #[test]
     fn migration_113_fresh_store_has_the_stretch_schema() {
         let dir = tempfile::tempdir().unwrap();
-        let db = ContextDb::create(&dir.path().join("context.db")).unwrap();
+        let db = ContextDb::create(&dir.path().join("mc.db")).unwrap();
         db.with_connection(|conn| {
             assert_eq!(
                 live_schema_version(conn).unwrap(),
@@ -1404,7 +1407,7 @@ mod tests_113 {
     #[test]
     fn rollback_113_preserves_the_112_store_and_ignores_a_fork_marker() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("context.db");
+        let path = dir.path().join("mc.db");
         let mut conn = store_at_112(&path);
         add_summaries(&conn, 2);
         conn.execute("INSERT INTO schema_migrations (version, applied_at, description) VALUES (10001, 17, 'fork')", [])
@@ -1440,7 +1443,7 @@ mod tests_113 {
     #[test]
     fn rollback_113_failure_after_drop_leaves_a_usable_113_store() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("context.db");
+        let path = dir.path().join("mc.db");
         let db = ContextDb::create(&path).unwrap();
         drop(db);
         // A current store goes back to 113 first; the 113 rollback runs there.
@@ -1466,7 +1469,7 @@ mod tests_113 {
     #[test]
     fn rollback_113_check_sees_a_migration_committed_only_to_wal() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("context.db");
+        let path = dir.path().join("mc.db");
         let mut writer = store_at_112(&path);
         writer.pragma_update(None, "journal_mode", "WAL").unwrap();
         writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
@@ -1482,7 +1485,7 @@ mod tests_113 {
     #[test]
     fn rollback_113_refuses_the_wrong_version_or_a_missing_table() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("context.db");
+        let path = dir.path().join("mc.db");
         let mut conn = store_at_112(&path);
         let error = rollback_context_113(&path).unwrap_err();
         assert!(error.contains("found 112"), "{error}");

@@ -2,7 +2,7 @@
 //! neither need cloning nor extend the store's write lock.
 //!
 //! A message row is saved in [`Row::encode`]'s compact form. A session's
-//! summaries are not saved here: the replica reads them from `context.db`.
+//! summaries are not saved here: the replica reads them from `mc.db`.
 use super::row::Row;
 use super::{Breakdown, Header, Message, SessionRef, Snapshot};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -95,7 +95,7 @@ impl Checkpoint {
 
 /// A session's projection as versions before 5 saved it, whole, in
 /// `app_read_snapshots`. Its summaries, which it also held, are not read:
-/// the replica reads them from `context.db`.
+/// the replica reads them from `mc.db`.
 #[derive(Deserialize)]
 struct LegacySnapshot {
     base: u64,
@@ -181,7 +181,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), String> {
 }
 
 /// Version 8: save every message row in its compact form, and drop the
-/// summary rows, which the replica now reads from `context.db`.
+/// summary rows, which the replica now reads from `mc.db`.
 ///
 /// The rows move into a new table declared with a `BLOB` row, which then
 /// takes the old table's name. A row that is already compact is copied as

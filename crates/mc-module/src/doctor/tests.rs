@@ -8,7 +8,6 @@ use rusqlite::Connection;
 
 use crate::agent_data::journal;
 use crate::context_db::{ContextDb, FRESH_SCHEMA, SCHEMA_VERSION};
-use crate::context_migrations::RELEASED_PLUGIN_VERSION;
 use crate::storage_paths::{CONTEXT_DB, MODULE_DIR, SESSION_DB};
 use crate::store::Store;
 
@@ -232,26 +231,18 @@ fn context_too_new_uses_the_ledger_not_the_header() {
 }
 
 #[test]
-fn context_too_old_uses_the_released_plugin_floor() {
+fn context_too_old_uses_the_base_schema_floor() {
     let f = Fixture::new();
+    let oldest = i64::from(crate::context_db::PLUGIN_SCHEMA_VERSION);
     f.context()
         .execute_batch("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY)")
         .unwrap();
     f.context()
-        .execute(
-            "INSERT INTO schema_migrations VALUES (?1)",
-            [RELEASED_PLUGIN_VERSION - 1],
-        )
+        .execute("INSERT INTO schema_migrations VALUES (?1)", [oldest - 1])
         .unwrap();
     let evidence = expect(&f.findings(), "store.context.too_old", Severity::Error);
-    assert_eq!(
-        evidence["found_version"],
-        (RELEASED_PLUGIN_VERSION - 1).to_string()
-    );
-    assert_eq!(
-        evidence["oldest_supported_version"],
-        RELEASED_PLUGIN_VERSION.to_string()
-    );
+    assert_eq!(evidence["found_version"], (oldest - 1).to_string());
+    assert_eq!(evidence["oldest_supported_version"], oldest.to_string());
 }
 
 #[test]

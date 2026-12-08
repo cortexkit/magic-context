@@ -11,12 +11,10 @@
 //!   project's HEAD into `git_commits` (the `ctx_search` commit source), then
 //!   their vectors.
 //!
-//! Both write `context.db`, which the standalone plugin writes too. Vectors are
-//! saved under the model id the plugin uses for memories and commits, so each
-//! side reads the other's. A git sweep takes the plugin's own per-project lease
-//! and cooldown (`git_sweep_coordinator`, `sweep-coordinator.ts`), so one
-//! process sweeps a project at a time, whichever it is. A memory batch needs no
-//! lease: a vector is saved only while the memory still has the text it was
+//! Both write `mc.db`. Vectors use the same model ids as the plugin, but the
+//! two stores are separate. A git sweep takes a per-project lease and cooldown
+//! (`git_sweep_coordinator`), so one process sweeps a project at a time. A
+//! memory batch needs no lease: a vector is saved only while the memory still has the text it was
 //! computed from, so a duplicate run costs one request and changes nothing.
 //!
 //! A bounded drain also fills history-chunk vectors using the plugin's canonical

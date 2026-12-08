@@ -82,11 +82,11 @@ impl Reason {
 impl fmt::Display for Reason {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ContextDb => out.write_str("context.db was not opened"),
+            Self::ContextDb => out.write_str("mc.db was not opened"),
             Self::SessionsDb => out.write_str("sessions.db was not opened"),
             Self::JoinHistory(seq) => write!(out, "fleet join history disagrees at sequence {seq}"),
             #[cfg(any(feature = "memory-replica", test))]
-            Self::ReplicaStore(error) => write!(out, "context.db replica read failed: {error}"),
+            Self::ReplicaStore(error) => write!(out, "mc.db replica read failed: {error}"),
             Self::BusUnreachable => out.write_str("bus_unreachable"),
             #[cfg(any(feature = "memory-replica", test))]
             Self::EpochHold(epoch) => {

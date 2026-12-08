@@ -273,8 +273,10 @@ fn doctor_recognizes_pi_settled_at_rows_and_leaves_them_stored() {
     use crate::retire::tests::fixture_tests::{pi_settled_at_rows, seed_pi_settled_at};
 
     let dir = tempfile::tempdir().unwrap();
-    drop(store(dir.path()));
-    let conn = Connection::open(dir.path().join("context.db")).unwrap();
+    let fixture = store(dir.path());
+    let path = fixture.path().unwrap().to_owned();
+    drop(fixture);
+    let conn = Connection::open(path).unwrap();
     let expected = seed_pi_settled_at(&conn, "private-pi-chat");
     let mut findings = Vec::new();
     super::retire_left_stored(&conn, &[], &mut findings).unwrap();

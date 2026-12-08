@@ -1,4 +1,4 @@
-//! The summaries a session holds: loading them from `context.db`, forgetting
+//! The summaries a session holds: loading them from `mc.db`, forgetting
 //! them after a revert, holding a session whose transcript is behind them, and
 //! the cut they allow.
 
@@ -6,7 +6,7 @@ use super::*;
 
 impl Session {
     /// Whether the session holds all its summaries: false while those of a
-    /// session resumed after a quiet free could not be read from `context.db`
+    /// session resumed after a quiet free could not be read from `mc.db`
     /// again, which leaves only the newest. Each call while they are unread
     /// tries the read again; once it succeeds the session is checked against
     /// them as after a restart. Nothing may run on the partial set.
@@ -26,7 +26,7 @@ impl Session {
     /// Drop the summaries of a session freed while quiet, all but the
     /// newest ([`QuietCarry::pre_user`] reads it). With
     /// [`Session::reload_quiet_summaries`], the only places freeing a session
-    /// touches its summaries. Without `context.db` (only tests run so) the
+    /// touches its summaries. Without `mc.db` (only tests run so) the
     /// summaries live only in memory, and are kept.
     pub(super) fn drop_quiet_summaries(&mut self) {
         if self.db.is_none() {
@@ -41,7 +41,7 @@ impl Session {
 
     /// Read the summaries of a session resumed after a quiet free again, as
     /// [`Session::load_summaries`] does; false, with the summaries left as
-    /// they were, when `context.db` can't be read.
+    /// they were, when `mc.db` can't be read.
     fn reload_quiet_summaries(&mut self) -> bool {
         let Some(db) = &self.db else {
             return true;
@@ -63,12 +63,12 @@ impl Session {
         }
     }
 
-    /// `sessions.db` and `context.db` are backed up separately, and a restore
-    /// can pair this store with an older `context.db` (a night whose
-    /// `context.db` capture failed keeps the previous one). Restored state
-    /// may then cut, or show in `m[0]`, summaries `context.db` no longer
+    /// `sessions.db` and `mc.db` are backed up separately, and a restore
+    /// can pair this store with an older `mc.db` (a night whose
+    /// `mc.db` capture failed keeps the previous one). Restored state
+    /// may then cut, or show in `m[0]`, summaries `mc.db` no longer
     /// has; those messages would be neither summarized nor shown. ck-mc
-    /// trusts `context.db`: reading starts where its summaries end, `m[0]` is
+    /// trusts `mc.db`: reading starts where its summaries end, `m[0]` is
     /// rendered again ([`Session::adopt_stored_summaries`]), views not yet
     /// confirmed are dropped, and the next view moves the cut back, so the
     /// summarizer covers those messages again.
@@ -81,7 +81,7 @@ impl Session {
             session = %self.key.session,
             ?cut,
             ?covered,
-            "ck-mc: session: saved state is ahead of context.db's summaries; rebuilding from context.db"
+            "ck-mc: session: saved state is ahead of mc.db's summaries; rebuilding from mc.db"
         );
         // Views saved before the restart may rest on those summaries too.
         // Setup reads back the one the runner applies before any is built.
@@ -89,13 +89,13 @@ impl Session {
         self.latest = None;
     }
 
-    /// Take the summaries `context.db` holds, which `load_summaries` has
+    /// Take the summaries `mc.db` holds, which `load_summaries` has
     /// just read, over state that rests on summaries it no longer has. The
     /// cut moves back to where the summaries end, and the transcript is read
     /// again from there when the index no longer holds it. A baseline that
     /// shows summaries past them is dropped, so the head folds. Then the text
     /// no baseline needs is let go. A restore comes here, and so does a
-    /// build after a head render found summaries missing from `context.db`
+    /// build after a head render found summaries missing from `mc.db`
     /// ([`Session::reload_changed_summaries`]). Returns whether the state was
     /// ahead of the summaries.
     fn adopt_stored_summaries(&mut self) -> bool {
@@ -104,7 +104,7 @@ impl Session {
             .cut
             .is_some_and(|cut| covered.is_none_or(|covered| cut > covered));
         // A baseline folded before any summary records -1, the same value
-        // as no summaries in context.db: that pair is consistent, not ahead.
+        // as no summaries in mc.db: that pair is consistent, not ahead.
         let last_sequence = self.summaries.last().map_or(-1, |summary| summary.sequence);
         let head_ahead = self
             .baseline
@@ -126,9 +126,9 @@ impl Session {
         cut_ahead || head_ahead
     }
 
-    /// A head render found summaries `context.db` no longer holds: another
+    /// A head render found summaries `mc.db` no longer holds: another
     /// writer deleted them after the session let their text go. ck-mc
-    /// trusts `context.db`, so the session reads its summaries from there
+    /// trusts `mc.db`, so the session reads its summaries from there
     /// again and takes them over the state that rested on the missing ones
     /// ([`Session::adopt_stored_summaries`]); the due fold then renders from
     /// what remains. Views the runner holds stay: the next one carries
@@ -140,13 +140,13 @@ impl Session {
         tracing::warn!(
             session = %self.key.session,
             missing_ids = ?missing,
-            "ck-mc: session: some summaries are no longer in context.db; the session reads its summaries from there again"
+            "ck-mc: session: some summaries are no longer in mc.db; the session reads its summaries from there again"
         );
         self.load_summaries();
         self.adopt_stored_summaries();
     }
 
-    /// Load the summaries `context.db` already holds for the session, such as
+    /// Load the summaries `mc.db` already holds for the session, such as
     /// those of a session moved in from a standalone host. Every row is held
     /// until the session knows which its history head still needs
     /// ([`Session::release_summary_bodies`]).
@@ -173,7 +173,7 @@ impl Session {
     }
 
     /// Every summary's full row, oldest first: held ones copied from memory,
-    /// the others read from `context.db`.
+    /// the others read from `mc.db`.
     pub(crate) fn summary_rows(&self) -> Result<Vec<StoredCompartment>, UnreadSummaries> {
         let rows = self
             .summaries
@@ -196,7 +196,7 @@ impl Session {
     /// still render `m[1]` against shows there: neither its own nor the one
     /// an unconfirmed view would restore. A baseline shows in `m[1]` only
     /// the summaries newer than it, and a state without one folds, which
-    /// reads every summary from `context.db`. With none at all, or without
+    /// reads every summary from `mc.db`. With none at all, or without
     /// a store to read them back from, every row stays.
     pub(super) fn release_summary_bodies(&mut self) {
         if self.db.is_none() {
@@ -611,7 +611,7 @@ impl Session {
             return;
         };
         // A cut ends where a summary ends. A runner's cut past the summaries
-        // `context.db` holds comes from state newer than it (see
+        // `mc.db` holds comes from state newer than it (see
         // `distrust_state_ahead_of_summaries`): the index keeps those
         // messages, and the next view moves the cut back.
         if self

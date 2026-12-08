@@ -388,7 +388,7 @@ fn shared_context_openers_preserve_their_errors_before_installing_the_guard() {
     // The raw fixture connection opens lazily. Its caller, not the guard,
     // gets SQLite's error when it first tries to read the database.
     let native = "file is not a database";
-    let corrupt_error = format!("context.db {}: {native}", corrupt.display());
+    let corrupt_error = format!("mc.db {}: {native}", corrupt.display());
     assert_eq!(
         open_errors(&corrupt),
         [
@@ -419,9 +419,9 @@ fn shared_context_openers_preserve_their_errors_before_installing_the_guard() {
         )
         .unwrap();
     assert_eq!(open_errors(&old), [
-        Some(format!("context.db {}: schema version 1 is older than the last Magic Context plugin's (95); open it once with Magic Context 0.49, then start ck-mc again", old.display())),
-        Some(format!("context.db {} is at schema version 1; this ck-mc reads version 114", old.display())),
-        Some(format!("move_store_version_mismatch: context.db {} is at schema version 1; required 114; start the module once on this build before moving", old.display())),
+        Some(format!("mc.db {}: schema version 1 is older than the base schema ({}) of mc.db", old.display(), crate::context_db::PLUGIN_SCHEMA_VERSION)),
+        Some(format!("mc.db {} is at schema version 1; this ck-mc reads version 114", old.display())),
+        Some(format!("move_store_version_mismatch: mc.db {} is at schema version 1; required 114; start the module once on this build before moving", old.display())),
         None, None, Some(format!("{} already exists", old.display())),
     ]);
 

@@ -353,7 +353,7 @@ fn clear_rows(connection: &mut Connection, key: &SessionRef) -> Result<u64, Stri
 /// keeps each view decision in its own `view_decisions` row, replacing the
 /// one list per session in `app_read_decisions`. Version 8 saves app message
 /// rows in a compact binary form and drops `app_read_summaries`: the app
-/// reads take a session's summaries from `context.db`.
+/// reads take a session's summaries from `mc.db`.
 pub const SCHEMA_VERSION: u32 = 8;
 
 /// How long the record of a view ck-mc built is kept: the apps explain a
@@ -1972,7 +1972,7 @@ mod tests {
     /// Rehearses the version-four app snapshot split on a copy of a real
     /// store: every saved snapshot must load back from the new rows exactly as
     /// it was stored whole, apart from its summaries, which the replica now
-    /// reads from `context.db`. Decisions are left out of the comparison: app
+    /// reads from `mc.db`. Decisions are left out of the comparison: app
     /// reads take them from their own rows (`view_decisions`), which may be
     /// newer than the copy inside the old snapshot.
     #[test]
@@ -2354,7 +2354,7 @@ mod tests {
 mod view_decisions_tests;
 
 /// Remove the retire feature's mark (`agent_gone`) from every stored memory
-/// context in the `sessions.db` at `path`, as part of rolling `context.db`
+/// context in the `sessions.db` at `path`, as part of rolling `mc.db`
 /// back from schema 114: a later 114 build then reads each context as
 /// resolved afresh. Returns how many contexts changed; a missing file
 /// changes nothing. Every program using the store must be stopped.

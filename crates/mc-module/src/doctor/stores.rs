@@ -1,19 +1,16 @@
 #[cfg(unix)]
 use std::ffi::OsStr;
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read};
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use cortexkit_doctor::{Evidence, EvidenceValue, Finding, Severity};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::agent_data::journal;
 use crate::context_db::{self, live_schema_version};
-use crate::context_migrations::RELEASED_PLUGIN_VERSION;
 use crate::replica::local_only_outbox_count;
+pub(super) use crate::sqlite_checkpoint::immutable;
 use crate::storage_paths::{CONTEXT_DB, SESSION_DB};
 
 #[cfg(unix)]
@@ -815,36 +812,12 @@ fn read_header(file: &mut File) -> io::Result<Option<u32>> {
     )))
 }
 
-pub(super) fn immutable(path: &Path) -> rusqlite::Result<Connection> {
-    let mut uri = String::from("file:");
-    #[cfg(unix)]
-    let path_bytes = path.as_os_str().as_bytes();
-    #[cfg(windows)]
-    let path_bytes = path
-        .to_str()
-        .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?
-        .as_bytes();
-    for byte in path_bytes {
-        if byte.is_ascii_alphanumeric() || b"/._-~".contains(byte) {
-            uri.push(char::from(*byte));
-        } else {
-            write!(uri, "%{byte:02X}").expect("writing a String cannot fail");
-        }
-    }
-    uri.push_str("?immutable=1");
-    Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-}
-
 fn context_version(found: i64) -> Option<Finding> {
     // This store tracks versions in the migration ledger, not user_version.
     // Use the same query as the serving opener, and the same oldest and
     // newest versions it accepts.
     let supported = i64::from(context_db::SCHEMA_VERSION);
+    let oldest = i64::from(context_db::PLUGIN_SCHEMA_VERSION);
     let (id, severity, summary, name, fence) = if found > supported {
         (
             "store.context.too_new",
@@ -853,13 +826,13 @@ fn context_version(found: i64) -> Option<Finding> {
             "supported_version",
             supported,
         )
-    } else if found < RELEASED_PLUGIN_VERSION {
+    } else if found < oldest {
         (
             "store.context.too_old",
             Severity::Error,
-            "The context store must be opened by Magic Context 0.49 before it can be upgraded.",
+            "mc.db is older than the schema that Magic Context can upgrade. A standalone plugin store belongs in context.db.",
             "oldest_supported_version",
-            RELEASED_PLUGIN_VERSION,
+            oldest,
         )
     } else if found < supported {
         (

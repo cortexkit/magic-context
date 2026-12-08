@@ -605,7 +605,7 @@ impl Session {
         }
         let summaries_changed = if p.summaries_dirty {
             // Only the summaries' ordinals are read here. The app reads take
-            // the summaries themselves from `context.db`.
+            // the summaries themselves from `mc.db`.
             p.ranges = summary_ranges(
                 self.summary_index()
                     .iter()
@@ -1136,7 +1136,7 @@ impl Session {
             ready: h.ready,
             meta: h.meta.clone(),
             breakdown: h.breakdown.clone(),
-            // The replica reads this index from `context.db`; a session
+            // The replica reads this index from `mc.db`; a session
             // without one still shows its summaries this way.
             compartments: self
                 .summaries

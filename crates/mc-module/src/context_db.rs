@@ -1,16 +1,13 @@
-//! `context.db`, the store ck-mc shares with every standalone Magic Context
-//! plugin: summaries, memories, notes and the search index live there.
+//! `mc.db` holds the module's summaries, memories, notes and search index.
 //!
-//! The TypeScript plugin owned the schema up to version 105, its last. From
-//! there the module migrates the store itself ([`crate::context_migrations`]):
-//! the foreground owner brings a store at the plugin's last version up to
-//! [`SCHEMA_VERSION`] when it opens it. A store at any other version is
-//! refused by name, so a newer or older build can never be misread.
+//! The module's migrations build on schema 105, the last schema defined by
+//! the TypeScript plugin. The foreground owner upgrades from that base or a
+//! later module version to [`SCHEMA_VERSION`]; stores outside that range are
+//! refused. The standalone plugin's `context.db` is a different file.
 //!
 //! A runner-hosted session's rows are keyed by its host (`harness`) and the host's own
 //! session id, the same key a standalone plugin uses for that session. Writes
-//! are short `BEGIN IMMEDIATE` transactions, since standalone hosts write the
-//! same file.
+//! are short `BEGIN IMMEDIATE` transactions so other writers aren't held up.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -48,8 +45,7 @@ const FORK_VERSION_FLOOR: u32 = declared_number(
 );
 
 /// The fresh schema at [`PLUGIN_SCHEMA_VERSION`], generated from the plugin's
-/// migration chain. A store ck-mc creates starts from it, and a store the
-/// 0.49 plugin left behind is brought to it; opening either applies the
+/// migration chain. A store ck-mc creates starts from it, then applies the
 /// module's own migrations on top.
 pub(crate) const FRESH_SCHEMA: &str = include_str!("../testdata/context-schema.sql");
 
@@ -132,7 +128,7 @@ pub struct StoredCompartment {
     pub start_message_id: String,
     pub end_message_id: String,
     /// The UTC days (`YYYY-MM-DD`) the first and last message were written.
-    /// `context.db` doesn't store them: the history head looks them up when
+    /// `mc.db` doesn't store them: the history head looks them up when
     /// it renders a heading anew (`Session::date_summaries`), and every
     /// other reader leaves them empty.
     pub start_date: Option<String>,
@@ -286,7 +282,7 @@ fn placeholders(count: usize) -> String {
     vec!["?"; count].join(", ")
 }
 
-/// How long a context.db statement waits for another process's write lock.
+/// How long a mc.db statement waits for another process's write lock.
 pub(crate) const CONTEXT_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub struct ContextDb {
@@ -379,8 +375,8 @@ pub(crate) fn live_schema_version(connection: &Connection) -> rusqlite::Result<i
 }
 
 impl ContextDb {
-    /// Open an existing store, bringing one at the plugin's last version up
-    /// to [`SCHEMA_VERSION`]. Refuses a missing file and any other version.
+    /// Open an existing module store, applying any pending module migrations.
+    /// Refuses a missing file or a schema outside the supported range.
     pub fn open(path: &Path) -> Result<Self, String> {
         Self::open_writable(path, true, false)
     }
@@ -402,13 +398,10 @@ impl ContextDb {
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(|error| format!("context.db {}: {error}", path.display()))?;
-        // context.db is shared with every host running the plugin, which
-        // takes short write locks on most passes. Wait briefly for one, as
-        // the plugin's own transform writes do, so an ordinary collision
-        // doesn't fail a summary or a memory save. The bound keeps a stuck
-        // writer from holding this executor thread, which other sessions
-        // share, for longer than that.
+        .map_err(|error| format!("mc.db {}: {error}", path.display()))?;
+        // Wait briefly for an ordinary write lock so a collision doesn't fail
+        // a summary or memory save, without holding the shared executor thread
+        // for longer than that if a writer is stuck.
         connection
             .busy_timeout(CONTEXT_BUSY_TIMEOUT)
             .map_err(|error| error.to_string())?;
@@ -419,26 +412,26 @@ impl ContextDb {
                 crate::harness_switch::rehearsal_tests::timing::attach_on_open(connection, path);
         }
         let mut found = live_schema_version(&connection)
-            .map_err(|error| format!("context.db {}: {error}", path.display()))?;
+            .map_err(|error| format!("mc.db {}: {error}", path.display()))?;
         // Only the foreground owner migrates; the background indexer waits
         // for it and retries.
         if establish_wal && found != i64::from(SCHEMA_VERSION) {
             found = crate::context_migrations::upgrade(&mut connection, found)
-                .map_err(|error| format!("context.db {}: {error}", path.display()))?;
+                .map_err(|error| format!("mc.db {}: {error}", path.display()))?;
         }
         if found != i64::from(SCHEMA_VERSION) {
             if offline_move && found < i64::from(SCHEMA_VERSION) {
-                return Err(format!("move_store_version_mismatch: context.db {} is at schema version {found}; required {SCHEMA_VERSION}; start the module once on this build before moving", path.display()));
+                return Err(format!("move_store_version_mismatch: mc.db {} is at schema version {found}; required {SCHEMA_VERSION}; start the module once on this build before moving", path.display()));
             }
             return Err(format!(
-                "context.db {} is at schema version {found}; this ck-mc reads version {SCHEMA_VERSION}",
+                "mc.db {} is at schema version {found}; this ck-mc reads version {SCHEMA_VERSION}",
                 path.display()
             ));
         }
         let current_mode =
             || connection.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0));
         let mut mode =
-            current_mode().map_err(|error| format!("context.db {}: {error}", path.display()))?;
+            current_mode().map_err(|error| format!("mc.db {}: {error}", path.display()))?;
         if establish_wal && !mode.eq_ignore_ascii_case("wal") {
             let switch = || {
                 connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))
@@ -469,7 +462,7 @@ impl ContextDb {
                         tracing::warn!(
                             path = %path.display(),
                             %mode,
-                            "ck-mc: context.db: WAL switch deferred; continuing in the current mode"
+                            "ck-mc: mc.db: WAL switch deferred; continuing in the current mode"
                         );
                     }
                 }
@@ -477,7 +470,7 @@ impl ContextDb {
                     path = %path.display(),
                     %mode,
                     %error,
-                    "ck-mc: context.db: WAL switch deferred; continuing in the current mode"
+                    "ck-mc: mc.db: WAL switch deferred; continuing in the current mode"
                 ),
             }
         }
@@ -557,7 +550,7 @@ impl ContextDb {
             .parent()
             .ok_or_else(|| format!("{} has no folder", path.display()))?;
         std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-        let temp = dir.join(format!("context.db.creating-{}", std::process::id()));
+        let temp = dir.join(format!("mc.db.creating-{}", std::process::id()));
         let _ = std::fs::remove_file(&temp);
         let written = (|| {
             let mut connection =
@@ -1307,7 +1300,7 @@ mod tests {
     #[test]
     fn revert_deletes_only_stretches_at_or_after_the_cut() {
         let dir = tempfile::tempdir().unwrap();
-        let db = ContextDb::create(&dir.path().join("context.db")).unwrap();
+        let db = ContextDb::create(&dir.path().join("mc.db")).unwrap();
         seed_revert(&db);
         db.delete_compartments_from("pi", "s1", 4).unwrap();
         let (summaries, stretches) = revert_rows(&db);
@@ -1318,7 +1311,7 @@ mod tests {
     #[test]
     fn revert_stretch_delete_failure_rolls_back_summary_and_event_deletes() {
         let dir = tempfile::tempdir().unwrap();
-        let db = ContextDb::create(&dir.path().join("context.db")).unwrap();
+        let db = ContextDb::create(&dir.path().join("mc.db")).unwrap();
         seed_revert(&db);
         let before = revert_rows(&db);
         db.with_connection(|conn| {
@@ -1387,7 +1380,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ck-mc-recall-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db = ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+        let db = ContextDb::create_for_tests(&dir.join("mc.db")).unwrap();
         let summary = |sequence: u64, start: u64, end: u64| ValidatedCompartment {
             sequence,
             start_message: start,
@@ -1511,7 +1504,7 @@ mod tests {
             std::env::temp_dir().join(format!("ck-mc-session-project-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db = ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+        let db = ContextDb::create_for_tests(&dir.join("mc.db")).unwrap();
         let summary = |sequence: u64| ValidatedCompartment {
             sequence,
             start_message: sequence * 10,
@@ -1570,7 +1563,7 @@ mod tests {
         use crate::summary::validate::ParsedEvent;
 
         let dir = tempfile::tempdir().unwrap();
-        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
         let publish = |harness: &str, sequence: u64, kind: &str, now: i64, unlinked: bool| {
             let summary = ValidatedCompartment {
                 sequence,
@@ -1639,7 +1632,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ck-mc-context-db-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db = ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+        let db = ContextDb::create_for_tests(&dir.join("mc.db")).unwrap();
         let compartment = ValidatedCompartment {
             sequence: 1,
             start_message: 1,
@@ -1675,7 +1668,7 @@ mod tests {
     #[test]
     fn content_equal_to_p1_is_held_once() {
         let dir = tempfile::tempdir().unwrap();
-        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
         let compartment = |sequence: u64, content: &str, p1: &str| ValidatedCompartment {
             sequence,
             start_message: sequence,

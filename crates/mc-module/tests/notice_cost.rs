@@ -378,7 +378,7 @@ impl Fixture {
                 }
             })
             .collect();
-        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
         db.with_connection(|conn| {
             // Fixture construction is outside every sample. Avoid thousands
             // of durability syncs while seeding disposable archive rows, then
@@ -436,7 +436,7 @@ impl Fixture {
                 .env("HOME", dir.path())
                 .env("XDG_CONFIG_HOME", dir.path())
                 .env("XDG_DATA_HOME", dir.path())
-                .env("MAGIC_CONTEXT_DB", dir.path().join("context.db"))
+                .env("MAGIC_CONTEXT_DB", dir.path().join("mc.db"))
                 .env(
                     "MAGIC_CONTEXT_SESSIONS_STORE",
                     dir.path().join("sessions.db"),
@@ -511,7 +511,7 @@ impl Fixture {
     }
 
     fn reset(&self) {
-        let db = ContextDb::open(&self.path("context.db")).unwrap();
+        let db = ContextDb::open(&self.path("mc.db")).unwrap();
         db.with_connection(|conn| {
             // Reset only the few trial rows by their indexed rowids, outside
             // every CPU sample. A full FTS-table scan here would make 500k
@@ -653,7 +653,7 @@ fn trial_recording(
         let module = Module::new(
             client.clone(),
             Settings::default(),
-            Some(ContextDb::open(&fixture.path("context.db")).unwrap()),
+            Some(ContextDb::open(&fixture.path("mc.db")).unwrap()),
             Some(Store::open(&fixture.path("sessions.db")).unwrap()),
         );
         module.setup(route.clone(), setup).unwrap();
@@ -1034,7 +1034,7 @@ fn notice_cost_index_tail() {
         for suppress_merges in [false, true] {
             for size in [1_000, 150_000] {
                 let fixture = Fixture::with_table(Shape::Pi, size, false, true);
-                let db = ContextDb::open(&fixture.path("context.db")).unwrap();
+                let db = ContextDb::open(&fixture.path("mc.db")).unwrap();
                 let mut rows = Vec::new();
                 db.with_connection(|conn| {
                 if legacy_delete { conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;").unwrap(); }
@@ -1075,7 +1075,7 @@ fn notice_cost_profile() {
     for shape in [Shape::Pi, Shape::OpenCode2] {
         for size in [1_000, 150_000] {
             let fixture = Fixture::create(shape, size, false);
-            let db = ContextDb::open(&fixture.path("context.db")).unwrap();
+            let db = ContextDb::open(&fixture.path("mc.db")).unwrap();
             let store = Store::open(&fixture.path("sessions.db")).unwrap();
             let mut pending = vec![fixture.entries.last().unwrap().clone()];
             pending.push(assistant(size as u64 + 1, 2_048));

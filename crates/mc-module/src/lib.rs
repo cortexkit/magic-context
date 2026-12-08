@@ -69,6 +69,7 @@ pub mod content_language;
 pub mod context_db;
 pub(crate) mod context_migrations;
 pub mod context_read;
+pub mod context_store_startup;
 pub mod count;
 pub(crate) mod docs_proposals;
 pub mod doctor;

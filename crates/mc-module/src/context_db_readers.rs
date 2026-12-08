@@ -122,7 +122,7 @@ impl Readers {
                             tracing::info!(
                                 path = %path.display(),
                                 %error,
-                                "ck-mc: context.db: searches read on the shared connection"
+                                "ck-mc: mc.db: searches read on the shared connection"
                             );
                         }
                         pool.retry_at = Some(Instant::now() + RETRY_AFTER);

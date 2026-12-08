@@ -55,7 +55,7 @@ pub struct Header {
     pub session: String,
     /// The project id of the session's project link, when it has one.
     pub project: Option<String>,
-    /// The `context.db` schema version the rows were read at.
+    /// The `mc.db` schema version the rows were read at.
     pub schema_version: i64,
     /// The number of rows the body holds, per moved table.
     pub rows: BTreeMap<String, u64>,

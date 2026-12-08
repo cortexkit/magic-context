@@ -30,7 +30,7 @@ async fn translated_move_cleans_late_search_rows_from_an_unfenced_writer() {
     seed_app_rows(&dir);
     let serving = source.provider().module();
     let req = app_request(&old_key, &target_config, app_rows(4, true, true), 5);
-    let conn = Connection::open(dir.join("context.db")).unwrap();
+    let conn = Connection::open(dir.join("mc.db")).unwrap();
     conn.execute_batch(
         "CREATE TRIGGER reject_test_final_fence BEFORE INSERT ON schema_migrations_meta
         WHEN CASE WHEN json_valid(NEW.value) THEN json_extract(NEW.value,'$.state')='moved' END
@@ -38,7 +38,7 @@ async fn translated_move_cleans_late_search_rows_from_an_unfenced_writer() {
     )
     .unwrap();
     let attempt = || {
-        let db = ContextDb::open_for_move(&dir.join("context.db")).unwrap();
+        let db = ContextDb::open_for_move(&dir.join("mc.db")).unwrap();
         let store = Store::open_for_move(&dir.join("sessions.db")).unwrap();
         move_in(db, &store, &Settings::default().into(), &req)
     };
@@ -97,7 +97,7 @@ async fn translated_move_stops_old_index_work_and_indexes_on_first_destination_s
     let target = app_config("app-target", "claude-code");
     let new = target.session.clone();
     let req = app_request(&old, &target, app_rows(4, true, true), 5);
-    let mut conn = Connection::open(dir.join("context.db")).unwrap();
+    let mut conn = Connection::open(dir.join("mc.db")).unwrap();
     let original = indexed_row(&conn, &old.session, 4).unwrap().unwrap();
     conn.execute_batch(
         "CREATE TRIGGER reject_test_batch BEFORE UPDATE OF start_message ON compartments
@@ -105,7 +105,7 @@ async fn translated_move_stops_old_index_work_and_indexes_on_first_destination_s
     )
     .unwrap();
     let first = move_in(
-        ContextDb::open_for_move(&dir.join("context.db")).unwrap(),
+        ContextDb::open_for_move(&dir.join("mc.db")).unwrap(),
         &Store::open_for_move(&dir.join("sessions.db")).unwrap(),
         &Settings::default().into(),
         &req,
@@ -165,7 +165,7 @@ async fn translated_move_repairs_a_tail_replaced_before_activation_on_first_setu
     let target = app_config("app-target", "claude-code");
     let new = target.session.clone();
     let req = app_request(&old, &target, app_rows(4, true, true), 5);
-    let path = dir.join("context.db");
+    let path = dir.join("mc.db");
     let conn = Connection::open(&path).unwrap();
     let original = indexed_row(&conn, &old.session, 4).unwrap().unwrap().0;
     // Keep a higher rowid occupied so replacing the tail cannot reuse its id.
@@ -335,14 +335,14 @@ async fn assert_first_destination_setup_indexes_tail(
     let new = target.session.clone();
     let runner = start_destination(source, target, moved, 5).await;
     runner.provider().module().idle(&new).await.unwrap();
-    let conn = Connection::open(source.stores.as_ref().unwrap().join("context.db")).unwrap();
+    let conn = Connection::open(source.stores.as_ref().unwrap().join("mc.db")).unwrap();
     assert_eq!(conn.query_row("SELECT count(*) FROM message_history_fts WHERE session_id=?1 AND message_id='msg00005' AND message_history_fts MATCH 'Imported'", [&new.session], |row| row.get::<_, i64>(0)).unwrap(), 1);
     let indexed = indexed_row(&conn, &new.session, 5).unwrap().unwrap();
     assert_eq!(indexed.1, "Imported app message 5.");
 }
 
 fn run(dir: &std::path::Path, request: &MoveRequest) -> Moved {
-    let db = ContextDb::open_for_move(&dir.join("context.db")).unwrap();
+    let db = ContextDb::open_for_move(&dir.join("mc.db")).unwrap();
     let store = Store::open_for_move(&dir.join("sessions.db")).unwrap();
     move_in(db, &store, &Settings::default().into(), request).unwrap()
 }
@@ -350,7 +350,7 @@ fn run(dir: &std::path::Path, request: &MoveRequest) -> Moved {
 #[tokio::test]
 async fn translated_move_setup_keeps_the_newest_and_accepts_the_added_results_endpoint() {
     let dir = scratch("translated-move-setup");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join("mc.db")).unwrap();
     Store::open(&dir.join("sessions.db")).unwrap();
     insert_summary(
         &dir,
@@ -420,7 +420,7 @@ async fn translated_move_setup_keeps_the_newest_and_accepts_the_added_results_en
     assert_eq!(target.host().applied_version(), Some(moved.view.version));
     target.play(&[answer()]).await;
     assert_clean(&target);
-    let conn = Connection::open(dir.join("context.db")).unwrap();
+    let conn = Connection::open(dir.join("mc.db")).unwrap();
     let endpoints = conn.prepare("SELECT end_message,end_message_id FROM compartments WHERE session_id='cc-synthetic' ORDER BY sequence").unwrap()
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(endpoints, [(3, "msg00003".into()), (6, "msg00006".into())]);
@@ -509,7 +509,7 @@ async fn app_surfaces(
 }
 
 fn seed_app_rows(dir: &std::path::Path) {
-    let conn = Connection::open(dir.join("context.db")).unwrap();
+    let conn = Connection::open(dir.join("mc.db")).unwrap();
     insert_summary(
         dir,
         "app-source",
@@ -921,7 +921,7 @@ async fn same_harness_and_session_runner_move_keeps_app_bytes() {
     serving.flush_app_snapshots().await;
     seed_app_rows(&dir);
     persist_app_project(&dir, &from);
-    Connection::open(dir.join("context.db")).unwrap().execute(
+    Connection::open(dir.join("mc.db")).unwrap().execute(
         "UPDATE compartments SET end_message=4,end_message_id='msg00004' WHERE session_id='app-source'",
         [],
     ).unwrap();

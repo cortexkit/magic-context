@@ -1,4 +1,4 @@
-//! Which `context.db` rows a retired agent's session takes with it, table by
+//! Which `mc.db` rows a retired agent's session takes with it, table by
 //! table, and which stay.
 //!
 //! The rule: text taken from the chat that has not become project property

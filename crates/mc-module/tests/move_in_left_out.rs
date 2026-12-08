@@ -32,8 +32,8 @@ struct Fixture {
 impl Fixture {
     fn new(rows: &[(&str, Option<u64>)], ranges: &[(i64, i64)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
-        let conn = Connection::open(dir.path().join("context.db")).unwrap();
+        ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
+        let conn = Connection::open(dir.path().join("mc.db")).unwrap();
         for (seq, &(start, end)) in ranges.iter().enumerate() {
             conn.execute(
                 "INSERT INTO compartments (session_id, sequence, start_message, end_message,
@@ -94,7 +94,7 @@ impl Fixture {
     }
 
     fn db(&self) -> ContextDb {
-        ContextDb::open(&self.dir.path().join("context.db")).unwrap()
+        ContextDb::open(&self.dir.path().join("mc.db")).unwrap()
     }
 
     fn run(&self) -> Result<Moved, String> {

@@ -42,7 +42,7 @@
 //! released; a crash between the two writes leaves the session frozen, and
 //! the repeated op or an `abort` finishes the work.
 //!
-//! The ops read and write `context.db` on a blocking thread over a
+//! The ops read and write `mc.db` on a blocking thread over a
 //! connection of their own: the module's own connection serves every
 //! session, and none of them should wait for a move.
 
@@ -69,7 +69,7 @@ use super::service::{canonical, journal_unreadable, After, Done, Host, Park, Par
 use super::{crash, door, moved, resolve, snapshot};
 use crate::context_db::SCHEMA_VERSION;
 
-/// How long a move waits for a `context.db` lock another host holds. The
+/// How long a move waits for a `mc.db` lock another host holds. The
 /// move runs on a thread of its own, so the wait holds up no session.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -144,7 +144,7 @@ async fn cut_each<H: Host>(
     for r in refs.iter() {
         sessions.push(resolve::session(host, r).await?);
     }
-    // context.db keys a session's rows by harness and session id alone, so
+    // mc.db keys a session's rows by harness and session id alone, so
     // two refs naming the same rows would cut them twice.
     for (index, session) in sessions.iter().enumerate() {
         if let Some(earlier) = sessions[..index]
@@ -192,7 +192,7 @@ fn snapshot_refusal(error: snapshot::ReadError) -> ErrorBody {
         error @ snapshot::ReadError::InexactInteger { .. } => {
             ErrorBody::new(RefusalCode::NotExportable, error.to_string())
         }
-        snapshot::ReadError::Store(error) => unavailable(format!("context.db: {error}")),
+        snapshot::ReadError::Store(error) => unavailable(format!("mc.db: {error}")),
     }
 }
 
@@ -232,7 +232,7 @@ async fn prepare_one<H: Host>(
     check_running(host, r, session, parked.as_ref())?;
     check_facts(db, r, session).await?;
     switch_refusal(host.journal().gate(), r, session)?;
-    // 2. First record this move's hold on the chat in `context.db`, so a
+    // 2. First record this move's hold on the chat in `mc.db`, so a
     // competing local move and this freeze are ordered by one SQLite write
     // lock. Reserve and read only after the freeze.
     #[cfg(test)]
@@ -302,9 +302,9 @@ async fn prepare_one<H: Host>(
     let version = encoded.header.schema_version;
     if version != i64::from(SCHEMA_VERSION) {
         // `prepare` may not answer incompatible_version; the move can go on
-        // once this machine runs a ck-mc built for its context.db.
+        // once this machine runs a ck-mc built for its mc.db.
         return Err(unavailable(format!(
-            "incompatible_version: context.db is at schema version {version} and this ck-mc reads version {SCHEMA_VERSION}; run the ck-mc built for this context.db, then prepare again"
+            "incompatible_version: mc.db is at schema version {version} and this ck-mc reads version {SCHEMA_VERSION}; run the ck-mc built for this mc.db, then prepare again"
         )));
     }
     let session_ref = session_ref(session);
@@ -1057,7 +1057,7 @@ fn release_reservation(conn: &mut Connection, key: &str) -> Result<usize, String
     .map_err(|error| error.to_string())
 }
 
-/// Run `work` on a blocking thread over a `context.db` connection of its
+/// Run `work` on a blocking thread over a `mc.db` connection of its
 /// own.
 pub(crate) async fn blocking<T: Send + 'static>(
     db: &Path,
@@ -1068,7 +1068,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
         work(&mut conn)
     })
     .await?
-    .map_err(|error| unavailable(format!("context.db: {error}")))
+    .map_err(|error| unavailable(format!("mc.db: {error}")))
 }
 
 /// Move store work off the executor, including work that needs its own
@@ -1092,7 +1092,7 @@ pub(crate) async fn blocking_store_task<T: Send + 'static>(
         work(db)
     })
     .await
-    .map_err(|error| unavailable(format!("a context.db task of the move stopped: {error}")))
+    .map_err(|error| unavailable(format!("a mc.db task of the move stopped: {error}")))
 }
 
 /// A connection opened as `ContextDb::open` opens one, foreign keys left
@@ -1131,7 +1131,7 @@ pub(crate) fn label(session: &SessionRef) -> String {
 }
 
 pub(crate) fn no_store() -> ErrorBody {
-    unavailable("ck-mc has no context.db here, so it holds no session rows to move.")
+    unavailable("ck-mc has no mc.db here, so it holds no session rows to move.")
 }
 
 pub(crate) fn unavailable(message: impl Into<String>) -> ErrorBody {

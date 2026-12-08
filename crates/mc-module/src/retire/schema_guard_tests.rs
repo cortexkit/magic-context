@@ -461,6 +461,7 @@ fn a_store_upgraded_from_the_released_plugin_schema_holds_only_tables_the_invent
             &include_str!("../../testdata/context-schema-95.sql").replace(":applied_at", "0"),
         )
         .unwrap();
+    crate::context_migrations::catch_up_tests::catch_up_fixture(&path);
     drop(crate::context_db::ContextDb::open(&path).unwrap());
     let upgraded = Connection::open(&path).unwrap();
     assert_eq!(

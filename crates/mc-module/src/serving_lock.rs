@@ -9,7 +9,7 @@
 //! system releases it when the process ends, however it ends, so no stale
 //! lock is left to clean up.
 //!
-//! The lock is a file of its own beside `context.db`; the shared and
+//! The lock is a file of its own beside `mc.db`; the shared and
 //! exclusive meanings of `sessions.db.lock` (offline tools such as
 //! `rekey-runner`) are unchanged. Only serving takes it: the offline
 //! commands, the lab, doctor and the print flags do not.
@@ -37,7 +37,7 @@ pub struct ServingLock {
     _file: File,
 }
 
-/// The serving lock's file for the store pair whose `context.db` is at
+/// The serving lock's file for the store pair whose `mc.db` is at
 /// `context_db`, beside the store's real file: a symbolic link to the store,
 /// or to a folder on its path, names the same lock as the real path does,
 /// so two processes that reach one store by different paths take one lock.

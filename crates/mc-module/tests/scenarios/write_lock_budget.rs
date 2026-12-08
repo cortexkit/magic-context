@@ -14,8 +14,8 @@ const SUMMARIES: usize = 93;
 const DIMENSIONS: usize = 1_024;
 
 fn seed(dir: &Path, model_id: &str) {
-    drop(ContextDb::create_for_tests(&dir.join("context.db")).unwrap());
-    let mut conn = Connection::open(dir.join("context.db")).unwrap();
+    drop(ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap());
+    let mut conn = Connection::open(dir.join(CONTEXT_DB)).unwrap();
     conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
     let tx = conn.transaction().unwrap();
     let vector: Vec<u8> = (0..DIMENSIONS)
@@ -235,7 +235,7 @@ async fn measure_werni_sized_writes(dir: std::path::PathBuf, exits: AppReaderExi
     let provider = embeddings().await;
     seed(&dir, &provider.model_id());
     {
-        let conn = Connection::open(dir.join("context.db")).unwrap();
+        let conn = Connection::open(dir.join(CONTEXT_DB)).unwrap();
         for (table, expected) in [
             ("memories", MEMORIES),
             ("memory_embeddings", MEMORIES),
@@ -289,7 +289,7 @@ async fn measure_werni_sized_writes(dir: std::path::PathBuf, exits: AppReaderExi
     let mut config = mural_config(&repo, Some(true));
     config.kind = Kind::OpenAi;
     let mut measurements = Measurements::default();
-    let db = ContextDb::open(&dir.join("context.db")).unwrap();
+    let db = ContextDb::open(&dir.join(CONTEXT_DB)).unwrap();
     let recorder = db.lock_recorder();
     let store = Store::open(&dir.join("sessions.db")).unwrap();
     let moved = move_in(
@@ -443,7 +443,7 @@ async fn measure_werni_sized_writes(dir: std::path::PathBuf, exits: AppReaderExi
     steps.push(answer());
     runner.play(&steps).await;
     assert_clean(&runner);
-    let conn = Connection::open(dir.join("context.db")).unwrap();
+    let conn = Connection::open(dir.join(CONTEXT_DB)).unwrap();
     let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
     assert!(count("SELECT COUNT(*) FROM memory_pending_facts WHERE state='applied'") > 0);
     assert!(

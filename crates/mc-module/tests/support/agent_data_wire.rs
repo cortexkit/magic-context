@@ -594,8 +594,7 @@ struct Machine {
     _processes: Vec<Process>,
 }
 
-/// Create a machine's folders and its empty `context.db`, which a standalone
-/// plugin creates in production. Rows a test seeds go in before the daemon
+/// Create a machine's folders and its empty `mc.db`. Rows a test seeds go in before the daemon
 /// starts.
 fn prepare_machine(world: &World, name: &str) -> PathBuf {
     let dir = world.root.0.join(name);
@@ -609,10 +608,10 @@ fn prepare_machine(world: &World, name: &str) -> PathBuf {
 }
 
 fn context_db_of(dir: &Path) -> PathBuf {
-    dir.join("data/cortexkit/magic-context/context.db")
+    dir.join("data/cortexkit/magic-context/mc.db")
 }
 
-/// A connection to a `context.db` as `ContextDb::open` leaves it, with
+/// A connection to a `mc.db` as `ContextDb::open` leaves it, with
 /// foreign keys off: the seeds name rows that no longer exist on purpose.
 fn open(path: &Path) -> Connection {
     let conn = Connection::open(path).unwrap();
@@ -1313,7 +1312,7 @@ const MOVED: &str = "wire-moved";
 fn app_session(session: &str) -> Value {
     json!({"harness": HARNESS, "runner": RUNNER, "session": session})
 }
-/// A session with no `context.db` rows at all.
+/// A session with no `mc.db` rows at all.
 const EMPTY: &str = "wire-empty";
 /// A session whose only snapshot is one no store can hold.
 const BROKEN: &str = "wire-crafted";

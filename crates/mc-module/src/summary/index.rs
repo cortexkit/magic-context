@@ -5,7 +5,7 @@
 //! of what it would otherwise hold. Between folds the history head needs the
 //! text of only the summaries newer than its baseline, which `m[1]` shows at
 //! full detail: those rows stay in memory, so a refresh renders exactly the
-//! bytes it showed before. Every other summary's text stays in `context.db`
+//! bytes it showed before. Every other summary's text stays in `mc.db`
 //! and is read when a fold renders `m[0]` again, when a summary run needs the
 //! bodies of the references it chose, or when a read asks for every row.
 
@@ -156,7 +156,7 @@ impl Summaries {
 
     /// Stop holding the text of summaries at or before `sequence`: no
     /// baseline the head may still render `m[1]` against shows them there,
-    /// and a fold reads them back from `context.db`. The index is unchanged,
+    /// and a fold reads them back from `mc.db`. The index is unchanged,
     /// so the revision is too.
     pub(crate) fn release_through(&mut self, sequence: i64) {
         self.held = self.held.split_off(&(sequence + 1));
@@ -170,7 +170,7 @@ impl Summaries {
 
     /// The full rows of the summaries at `positions` in the list, in that
     /// order: held rows as they are in memory, the others read from
-    /// `context.db` in one read. A summary `context.db` no longer holds is
+    /// `mc.db` in one read. A summary `mc.db` no longer holds is
     /// left out and named in [`Rows::missing`]. `Err` when the read fails.
     pub(crate) fn rows(
         &self,
@@ -227,7 +227,7 @@ impl Summaries {
 pub struct Rows {
     /// The rows found, in the order they were asked for.
     pub found: Vec<Arc<StoredCompartment>>,
-    /// The sequences of the summaries `context.db` no longer holds: another
+    /// The sequences of the summaries `mc.db` no longer holds: another
     /// writer deleted them after the session let their text go.
     pub missing: Vec<i64>,
 }
@@ -238,7 +238,7 @@ pub enum UnreadSummaries {
     /// The read failed, as on a busy or broken store; the next pass reads
     /// again.
     Failed(String),
-    /// `context.db` no longer holds these summaries.
+    /// `mc.db` no longer holds these summaries.
     Missing(Vec<i64>),
 }
 

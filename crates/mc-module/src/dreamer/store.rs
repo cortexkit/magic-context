@@ -1,4 +1,4 @@
-//! The dreamer's own rows in `context.db` (migration 107): each owner's
+//! The dreamer's own rows in `mc.db` (migration 107): each owner's
 //! task schedules, the lock an owner's writer holds, and one record per
 //! task run. Since migration 112 a run's record also names the role leases
 //! its latest batch was sent under, with their generations, which is the

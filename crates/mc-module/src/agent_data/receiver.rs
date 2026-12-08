@@ -1,7 +1,7 @@
 //! The receiver side of a move: `diverged`, `import`, `activate`, and
 //! `abort` before `activate`.
 //!
-//! A session's copy on this machine is the `context.db` rows the move
+//! A session's copy on this machine is the `mc.db` rows the move
 //! selects for it ([`snapshot`]), and its baseline is the digest of the
 //! snapshot body it last exported or installed here. The copy is at the cut
 //! when it holds no rows, or when its rows still encode to that baseline.
@@ -48,7 +48,7 @@
 //! written before step 7, so a repeat after a failure finishes the remaining
 //! work instead of answering with a success that never completed.
 //!
-//! Reads and writes of `context.db` run on a blocking thread over a
+//! Reads and writes of `mc.db` run on a blocking thread over a
 //! connection of their own, as on the source.
 
 use std::collections::BTreeMap;
@@ -634,7 +634,7 @@ async fn check_local(
                 // The wire contract does not allow incompatible_version here.
                 // A schema that accepted the rows at import but rejects them
                 // now needs an operator, not repeated automatic activation.
-                let reason = format!("context.db changed since import: {why}");
+                let reason = format!("mc.db changed since import: {why}");
                 return ErrorBody::with_participant_failed_detail(
                     ParticipantFailedDetail::new(&reason),
                     format!("Cannot install session {}: {reason}.", label(&session)),
@@ -643,7 +643,7 @@ async fn check_local(
             incompatible_version(
                 version,
                 format!(
-                    "the snapshot of session {} cannot be installed in this context.db: {why}",
+                    "the snapshot of session {} cannot be installed in this mc.db: {why}",
                     label(&session)
                 ),
             )
@@ -684,7 +684,7 @@ async fn lookup<H: Host>(host: &H, r: &Ref) -> Result<Option<SessionRef>, ErrorB
 /// build can install it: the snapshot decodes and checks against the moved
 /// list, names the ref's session, and was read at this build's schema
 /// version or at an older one whose carried tables have the same shape
-/// ([`formats::readable`]), while this machine's `context.db` is at this
+/// ([`formats::readable`]), while this machine's `mc.db` is at this
 /// build's version. `named` is the
 /// session Entorhinal's binding names; without one, the ref is the
 /// session's stream and the snapshot names the session ([`identify`]).
@@ -778,6 +778,7 @@ async fn read<H: Host>(
     } else {
         header.schema_version
     };
+    // The context.db label refers to the wire schema, not the current file path.
     for (version, whose) in [(build, "this ck-mc"), (live, "context.db here")] {
         if snapshot_version != version {
             return Err(ErrorBody::with_typed_detail(
@@ -1656,14 +1657,14 @@ fn closed_in_store(db: &Path, mut sessions: impl Iterator<Item = SessionRef>) ->
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
         Ok(conn) => conn,
-        Err(error) => return Some(unavailable(format!("context.db: {error}"))),
+        Err(error) => return Some(unavailable(format!("mc.db: {error}"))),
     };
     let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     sessions.find_map(
         |session| match crate::retire::rows::closed_chat(&conn, &session.session) {
             Ok(false) => None,
             Ok(true) => Some(closed_refusal(&session)),
-            Err(error) => Some(unavailable(format!("context.db: {error}"))),
+            Err(error) => Some(unavailable(format!("mc.db: {error}"))),
         },
     )
 }

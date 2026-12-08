@@ -246,7 +246,8 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
         }
         Command::Version => println!("{}", mc_module::version_line()),
         Command::PrintFences => println!(
-            "context.db={} sessions.db={}",
+            "{}={} sessions.db={}",
+            mc_module::storage_paths::CONTEXT_DB,
             mc_module::context_db::SCHEMA_VERSION,
             mc_module::store::SCHEMA_VERSION
         ),
@@ -556,7 +557,7 @@ async fn serve(
         mc_module::config::managed::rewrite_0_49(settings.user_path(), &data_dir);
         settings.managed(&data_dir)
     };
-    let db = open_context_db(&context_path).map_err(CliPathRefusal)?;
+    let db = mc_module::context_store_startup::open(&context_path).map_err(CliPathRefusal)?;
     let store = Store::open(&sessions_path).map_err(CliPathRefusal)?;
     // Moves are enforced in every build: the journal is read before any
     // session is served, so a session a move holds is refused from the
@@ -629,7 +630,7 @@ async fn serve(
     module.spawn_upkeep();
     module.spawn_quiet_carry_sweep();
     module.publish_docs_notices_with(mc_module::bus::DocsNotices::over(Arc::clone(&bus)));
-    // Each child session ck-mc starts is attributed in context.db, and the
+    // Each child session ck-mc starts is attributed in mc.db, and the
     // fact goes out on the bus for Astrocyte.
     module.publish_attribution_with(mc_module::bus::AttributionEvents::over(Arc::clone(&bus)));
     module.spawn_memory_wakes(Arc::clone(&bus));
@@ -706,7 +707,7 @@ fn move_in_request(
         let store = Store::open_for_move(&store_path(&context_path).map_err(CliPathRefusal)?)?;
         (db, store)
     } else {
-        let db = open_context_db(&context_path)?;
+        let db = ContextDb::open(&context_path)?;
         let store = Store::open(&store_path(&context_path).map_err(CliPathRefusal)?)?;
         (db, store)
     };
@@ -754,7 +755,7 @@ fn move_in_request(
     Ok(())
 }
 
-/// ck-mc's data folder, where `context.db` lives.
+/// ck-mc's data folder, where `mc.db` lives.
 #[cfg(feature = "managed-settings")]
 fn data_dir(context_path: &std::path::Path) -> PathBuf {
     context_path
@@ -807,7 +808,7 @@ fn tag_floor(harness: &str, session: &str) -> Result<(), Box<dyn Error + Send + 
     if !path.try_exists()? {
         return Err(MISSING_STORE.into());
     }
-    // ContextDb startup writes to the shared store. Move preparation needs
+    // ContextDb startup writes to the module store. Move preparation needs
     // this read without module startup or opening sessions.db.
     let conn =
         rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -821,17 +822,8 @@ fn tag_floor(harness: &str, session: &str) -> Result<(), Box<dyn Error + Send + 
 }
 
 /// The refusal of a command that needs an existing store.
-const MISSING_STORE: &str = "Magic Context has no context.db. Run `npx @cortexkit/magic-context doctor store init`, then restart ck-mc.";
-
-fn open_context_db(path: &std::path::Path) -> Result<ContextDb, String> {
-    // From 0.50 the module owns the store: a machine without one gets a new
-    // one, and a store the 0.49 plugin left behind is migrated on open.
-    if !path.exists() {
-        tracing::info!(path = %path.display(), "ck-mc: creating context.db");
-        return ContextDb::create(path);
-    }
-    ContextDb::open(path)
-}
+const MISSING_STORE: &str =
+    "Magic Context has no mc.db. Start ck-mc once on this build before running this command.";
 
 fn subc_arg() -> Option<PathBuf> {
     let mut args = std::env::args_os().skip(1);
@@ -868,7 +860,7 @@ mod rollback_tests {
     #[test]
     fn rollback_check_on_114_then_113_does_not_change_the_store() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("context.db");
+        let path = dir.path().join("mc.db");
         drop(ContextDb::create(&path).unwrap());
         let before = std::fs::read(&path).unwrap();
         let db = || ["--db".into(), path.clone().into_os_string()];
@@ -1039,7 +1031,7 @@ mod tests {
         let lock = serve
             .find("serving_lock::acquire")
             .expect("serve takes the lock");
-        for open in ["open_context_db(", "Store::open("] {
+        for open in ["context_store_startup::open(", "Store::open("] {
             assert!(
                 lock < serve.find(open).unwrap(),
                 "{open} before the serving lock"
@@ -1060,7 +1052,7 @@ mod tests {
     #[test]
     fn the_module_does_not_serve_when_the_retire_fence_cannot_be_settled() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("context.db");
+        let path = dir.path().join("mc.db");
         drop(ContextDb::create(&path).unwrap());
         let blocker = rusqlite::Connection::open(&path).unwrap();
         blocker

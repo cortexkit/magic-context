@@ -1,5 +1,5 @@
 //! The docs-upkeep task's proposals (`maintain-docs`): edits to a project's
-//! `ARCHITECTURE.md` and `STRUCTURE.md`, kept in `context.db`'s
+//! `ARCHITECTURE.md` and `STRUCTURE.md`, kept in `mc.db`'s
 //! `docs_proposals` table until someone applies them, sets them aside, or
 //! the documents move past them.
 //!

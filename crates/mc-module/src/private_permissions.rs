@@ -53,7 +53,7 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         #[cfg(not(windows))]
         let result = result.and_then(|()| fs::rename(&temporary, path));
         #[cfg(windows)]
-        let result = result.and_then(|()| rename_write_through(&temporary, path));
+        let result = result.and_then(|()| rename_write_through(&temporary, path, true));
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
         }
@@ -67,20 +67,24 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 #[cfg(windows)]
 // The rename must be on disk before the caller acts on the new file.
-const ATOMIC_REPLACE_FLAGS: u32 = windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING
-    | windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH;
-
-#[cfg(windows)]
 #[allow(unsafe_code)]
-fn rename_write_through(temporary: &Path, path: &Path) -> io::Result<()> {
+pub(crate) fn rename_write_through(temporary: &Path, path: &Path, replace: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
 
     let temporary: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
     let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: both pointers come from NUL-terminated wide strings that live until
     // the Win32 call returns; MoveFileExW only reads these strings.
-    if unsafe { MoveFileExW(temporary.as_ptr(), path.as_ptr(), ATOMIC_REPLACE_FLAGS) } == 0 {
+    let flags = MOVEFILE_WRITE_THROUGH
+        | if replace {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
+    if unsafe { MoveFileExW(temporary.as_ptr(), path.as_ptr(), flags) } == 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(())

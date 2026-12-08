@@ -148,10 +148,10 @@ enum Command {
 }
 
 /// A job [`ContextWriter`] runs on the background thread's own connection
-/// to `context.db`; `None` when the store can't be opened there.
+/// to `mc.db`; `None` when the store can't be opened there.
 pub(crate) type ContextJob = Box<dyn FnOnce(Option<&mut rusqlite::Connection>) + Send>;
 
-/// Hands writes to the background thread's connection to `context.db`.
+/// Hands writes to the background thread's connection to `mc.db`.
 #[derive(Clone, Debug)]
 pub(crate) struct ContextWriter(mpsc::Sender<Command>);
 
@@ -236,7 +236,7 @@ impl Background {
                                         true
                                     }
                                     Err(error) => {
-                                        tracing::warn!(%error, "ck-mc: a background write could not open context.db");
+                                        tracing::warn!(%error, "ck-mc: a background write could not open mc.db");
                                         false
                                     }
                                 }

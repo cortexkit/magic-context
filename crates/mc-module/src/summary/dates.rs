@@ -227,7 +227,7 @@ pub(crate) fn utc_day(ms: u64) -> Option<String> {
 }
 
 /// When each of `boundaries` (a message's number and id) was written,
-/// from the message search index in `context.db`, in one query: the time
+/// from the message search index in `mc.db`, in one query: the time
 /// stored with each message the index holds text for, by number. The
 /// standalone plugin writes the same rows, from the host's own message
 /// times, so a session moved from it finds its older messages' times here.

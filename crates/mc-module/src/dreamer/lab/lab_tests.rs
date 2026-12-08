@@ -60,7 +60,7 @@ impl Fixture {
         let checkout = root.join("0.50");
         let out = root.join("out");
         let spec = root.join("spec.json");
-        let live = temp.path().join("live-context.db");
+        let live = temp.path().join("live-mc.db");
         // Exercise URI escaping with characters the host filesystem permits.
         let frozen_name = if cfg!(windows) {
             "frozen #%.db"
@@ -1861,7 +1861,7 @@ async fn spec_refuses_live_path_hardlink_and_checkout_escape() {
         .await
         .err()
         .unwrap()
-        .contains("live context.db"));
+        .contains("live mc.db"));
     #[cfg(any(unix, windows))]
     {
         let link = fixture.root.join("hardlink.sqlite");
@@ -1872,7 +1872,7 @@ async fn spec_refuses_live_path_hardlink_and_checkout_escape() {
             .await
             .err()
             .unwrap()
-            .contains("live context.db"));
+            .contains("live mc.db"));
     }
     #[cfg(unix)]
     {

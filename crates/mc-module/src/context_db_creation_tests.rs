@@ -100,7 +100,7 @@ fn fresh_transaction_matches_the_statement_by_statement_store() {
 }
 
 fn draft_path(root: &Path) -> PathBuf {
-    root.join(format!("context.db.creating-{}", std::process::id()))
+    root.join(format!("mc.db.creating-{}", std::process::id()))
 }
 
 #[test]
@@ -110,8 +110,8 @@ fn interrupted_fresh_schema_leaves_no_partial_schema_and_creation_retries() {
     let normal_root = tempfile::tempdir().unwrap();
     let old_draft = draft_path(old_root.path());
     let new_draft = draft_path(new_root.path());
-    let old_path = old_root.path().join("context.db");
-    let new_path = new_root.path().join("context.db");
+    let old_path = old_root.path().join("mc.db");
+    let new_path = new_root.path().join("mc.db");
     let schema = FRESH_SCHEMA.replace(":applied_at", "123456");
     let middle = "CREATE TABLE compartment_history_versions (";
     assert_eq!(schema.matches(middle).count(), 1);
@@ -164,7 +164,7 @@ fn interrupted_fresh_schema_leaves_no_partial_schema_and_creation_retries() {
     );
 
     // At startup, an unpublished draft is discarded before fresh creation.
-    let expected = ready_store(&ContextDb::create(&normal_root.path().join("context.db")).unwrap());
+    let expected = ready_store(&ContextDb::create(&normal_root.path().join("mc.db")).unwrap());
     assert_eq!(
         ready_store(&ContextDb::create(&old_path).unwrap()),
         expected

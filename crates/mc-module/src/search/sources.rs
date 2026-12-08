@@ -1,4 +1,4 @@
-//! The memory, note, git-commit and primer lanes. Each reads `context.db`
+//! The memory, note, git-commit and primer lanes. Each reads `mc.db`
 //! the way the TypeScript plugin's lane does and scores the same way.
 //!
 //! Memories, commits and primers each have a full-text half and, when the

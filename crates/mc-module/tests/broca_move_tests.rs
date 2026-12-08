@@ -54,8 +54,8 @@ struct Fixture {
 impl Fixture {
     fn new(host: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
-        let conn = Connection::open(dir.path().join("context.db")).unwrap();
+        ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
+        let conn = Connection::open(dir.path().join("mc.db")).unwrap();
         let store = Store::open(&dir.path().join("sessions.db")).unwrap();
         let rows = messages(host);
         let last = rows.iter().rev().find(|r| r.entry.is_some()).unwrap();
@@ -174,7 +174,7 @@ impl Fixture {
 
     fn run(&self) -> Result<Moved, String> {
         move_in(
-            ContextDb::open(&self.dir.path().join("context.db")).unwrap(),
+            ContextDb::open(&self.dir.path().join("mc.db")).unwrap(),
             &self.store,
             &Settings::default().into(),
             &self.request,
@@ -195,7 +195,7 @@ impl Fixture {
     fn refuses_unchanged(&self, code: &str) {
         let before = self.dumps();
         if self.request.source_runner_entries {
-            let db = ContextDb::open_for_move(&self.dir.path().join("context.db")).unwrap();
+            let db = ContextDb::open_for_move(&self.dir.path().join("mc.db")).unwrap();
             let report =
                 mc_module::move_in::inspect_runner_list(&db, &self.store, &self.request).unwrap();
             assert!(
@@ -648,7 +648,7 @@ fn runner_move_refuses_to_keep_the_source_session_when_pi_positions_shift() {
     // worker could still write the positions the mover was changing.
     fixture.request.session.session = SOURCE.into();
     let bytes = || {
-        ["context.db", "sessions.db"].map(|name| {
+        ["mc.db", "sessions.db"].map(|name| {
             let path = fixture.dir.path().join(name);
             Connection::open(&path)
                 .unwrap()

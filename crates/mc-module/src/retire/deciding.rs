@@ -210,7 +210,7 @@ fn of_chat(imports: &[Import], session: &str) -> Vec<Import> {
 }
 
 impl<L: RetiredChats, H: Host> Retire<L, H> {
-    /// Every holder of chat id `session` found here. The `context.db` part
+    /// Every holder of chat id `session` found here. The `mc.db` part
     /// reads each table on its own writer job, a page at a time where the
     /// table has no index on the chat id, so other writes are not held up
     /// for the whole look.

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# This targets the shared-store era and does not back up ck-mc builds that use mc.db.
 # Snapshot the live Magic Context and OpenCode stores to an external drive
 # while sessions are still writing to them.
 #

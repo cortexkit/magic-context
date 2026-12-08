@@ -61,7 +61,7 @@ impl Homes {
     }
 
     fn context(&self) -> PathBuf {
-        self.data.join("context.db")
+        self.data.join("mc.db")
     }
 }
 
@@ -120,8 +120,8 @@ fn live_wal_and_shm_are_unchanged_and_an_exclusive_session_lock_does_not_block_c
             .unwrap(),
         8
     );
-    assert!(h.data.join("context.db-wal").is_file());
-    assert!(h.data.join("context.db-shm").is_file());
+    assert!(h.data.join("mc.db-wal").is_file());
+    assert!(h.data.join("mc.db-shm").is_file());
     let before = snapshot(h.root.path());
     let [findings, full_findings] = [Mode::Quick, Mode::Full].map(|mode| {
         runner::check(PROGRAM, mode, &h.options()).unwrap_or_else(|error| {
@@ -202,12 +202,12 @@ fn startup_schema_refusals_leave_no_sidecars_for_the_next_doctor_check() {
             stderr.contains(if too_new {
                 "this ck-mc reads version"
             } else {
-                "is older than the last Magic Context plugin"
+                "is older than the base schema"
             }),
             "{stderr}"
         );
-        assert!(!h.data.join("context.db-wal").exists());
-        assert!(!h.data.join("context.db-shm").exists());
+        assert!(!h.data.join("mc.db-wal").exists());
+        assert!(!h.data.join("mc.db-shm").exists());
         assert!(!h.data.join("sessions.db").exists());
         let findings = h.check();
         assert!(findings
@@ -285,7 +285,7 @@ fn doctor_requires_absolute_xdg_data_home_and_never_falls_back_to_home() {
     let home = h.root.path().join("home");
     let fallback = home.join(".local/share/cortexkit/magic-context");
     fs::create_dir_all(&fallback).unwrap();
-    fs::write(fallback.join("context.db"), b"outside XDG").unwrap();
+    fs::write(fallback.join("mc.db"), b"outside XDG").unwrap();
     let before = snapshot(h.root.path());
     for data_home in [None, Some(""), Some("relative-data")] {
         let mut command = h.command();

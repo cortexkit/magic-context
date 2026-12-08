@@ -29,6 +29,7 @@ use mc_module::module::{Module, ModuleError};
 use mc_module::pass::Settings;
 use mc_module::route::{Project as RouteProject, Route};
 use mc_module::routing::{RouteError, Router};
+use mc_module::storage_paths::CONTEXT_DB;
 use mc_module::store::Store;
 use serde_json::{json, Value};
 
@@ -544,7 +545,7 @@ impl InProcess {
     ) -> Module<HostClient> {
         let (db, store) = match stores {
             Some(dir) => {
-                let db_path = dir.join("context.db");
+                let db_path = dir.join(CONTEXT_DB);
                 let db = if db_path.exists() {
                     ContextDb::open(&db_path).unwrap()
                 } else {
@@ -2337,9 +2338,9 @@ async fn a_failed_describe_does_not_stop_the_summary_or_send_cache() {
 #[tokio::test]
 async fn the_two_pass_historian_reconciles_its_facts_with_memory_in_a_second_turn() {
     let dir = scratch("two-pass");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     insert_memory(&dir, 1, "Ask before pushing.");
-    let seen_before: i64 = rusqlite::Connection::open(dir.join("context.db"))
+    let seen_before: i64 = rusqlite::Connection::open(dir.join(CONTEXT_DB))
         .unwrap()
         .query_row("SELECT seen_count FROM memories WHERE id = 1", [], |row| {
             row.get(0)
@@ -2425,7 +2426,7 @@ async fn the_two_pass_historian_reconciles_its_facts_with_memory_in_a_second_tur
         }
     }
     assert!(second.request.cache.is_none());
-    let conn = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+    let conn = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
     let facts: Vec<(String, String, Option<String>)> = conn
         .prepare("SELECT content, state || ':' || COALESCE(reason, ''), mapping_json FROM memory_pending_facts ORDER BY id")
         .unwrap()
@@ -2485,7 +2486,7 @@ async fn the_two_pass_historian_reconciles_its_facts_with_memory_in_a_second_tur
 #[tokio::test]
 async fn turn_two_uses_the_child_harness_and_keeps_stage_ownership_on_pi() {
     let dir = scratch("two-pass-child-harness");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     let client = HostClient {
         required_child_harness: Some("opencode2".into()),
         ..HostClient::default()
@@ -2547,7 +2548,7 @@ async fn turn_two_uses_the_child_harness_and_keeps_stage_ownership_on_pi() {
     steps.push(answer());
     runner.play(&steps).await;
     assert_clean(&runner);
-    let conn = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+    let conn = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
     let stages: Vec<(String, String, String)> = conn
         .prepare("SELECT stage, harness, state FROM memory_stage_attempts ORDER BY rowid")
         .unwrap()
@@ -2993,11 +2994,11 @@ async fn a_crash_right_after_handing_over_a_view_keeps_its_cut_and_baseline() {
     )
     .unwrap();
     // A crash keeps the write-ahead log; a main-file copy would lose committed summaries.
-    rusqlite::Connection::open(dir.join("context.db"))
+    rusqlite::Connection::open(dir.join(CONTEXT_DB))
         .unwrap()
         .execute(
             "VACUUM INTO ?1",
-            [crashed.join("context.db").to_string_lossy()],
+            [crashed.join(CONTEXT_DB).to_string_lossy()],
         )
         .unwrap();
     runner.provider().client.reads.lock().unwrap().clear();
@@ -3112,7 +3113,7 @@ async fn a_restarted_ck_mc_keeps_the_history_baseline() {
 
 /// Store a project memory the way a standalone plugin would.
 fn insert_memory(dir: &std::path::Path, id: i64, content: &str) {
-    let connection = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+    let connection = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
     connection
         .execute(
             "INSERT INTO memories (id, level, owner_id, category, origin_category, content, normalized_hash, importance,
@@ -3133,8 +3134,8 @@ fn mural_project(name: &str) -> std::path::PathBuf {
 fn mural_project_cued(name: &str, cue: impl Fn(i64) -> String) -> std::path::PathBuf {
     use sha2::Digest as _;
     let dir = scratch(name);
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
-    let connection = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
+    let connection = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
     for id in 1..=20 {
         let content =
             format!("Rule {id}: always run the parser checks before merging change {id}.");
@@ -3208,7 +3209,7 @@ async fn m0_carries_the_memory_mural_on_a_model_that_reads_images() {
         first,
         "the mural changed without a fold"
     );
-    let stored: i64 = rusqlite::Connection::open(dir.join("context.db"))
+    let stored: i64 = rusqlite::Connection::open(dir.join(CONTEXT_DB))
         .unwrap()
         .query_row(
             "SELECT count(*) FROM mural_manifest WHERE project_path = 'pj-test'",
@@ -3260,7 +3261,7 @@ async fn m0_has_no_mural_when_the_font_draws_none_of_the_cues() {
 #[tokio::test]
 async fn switching_memory_off_folds_m0_at_once_without_memories() {
     let dir = scratch("memory-off");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     insert_memory(&dir, 1, "Ask before pushing.");
     let mut config = config("head", Kind::OpenAi, free());
     config.project = Some(mc_mock_runner::runner::Project {
@@ -3291,7 +3292,7 @@ async fn switching_memory_off_folds_m0_at_once_without_memories() {
 #[tokio::test]
 async fn a_head_shows_its_docs_and_memories_first_and_every_later_memory_change_in_m1() {
     let dir = scratch("head-memories");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     insert_memory(&dir, 1, "Ask before pushing.");
     std::fs::write(
         dir.join("ARCHITECTURE.md"),
@@ -3321,7 +3322,7 @@ async fn a_head_shows_its_docs_and_memories_first_and_every_later_memory_change_
     // next pass that builds a view states both in m[1], and m[0] stays as
     // it was.
     insert_memory(&dir, 2, "Never force-push.");
-    rusqlite::Connection::open(dir.join("context.db"))
+    rusqlite::Connection::open(dir.join(CONTEXT_DB))
         .unwrap()
         .execute(
             "UPDATE memories SET content = 'Ask before every push.' WHERE id = 1",
@@ -3459,10 +3460,10 @@ fn tool_outputs(host: &Host, name: &str) -> Vec<String> {
 #[tokio::test]
 async fn ctx_note_finds_the_notes_a_standalone_session_wrote_and_keeps_new_ones() {
     let dir = scratch("notes");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     // A note the session wrote before it moved, keyed by harness and host
     // session id.
-    rusqlite::Connection::open(dir.join("context.db"))
+    rusqlite::Connection::open(dir.join(CONTEXT_DB))
         .unwrap()
         .execute(
             "INSERT INTO notes (type, status, content, session_id, harness, created_at, updated_at)
@@ -3520,7 +3521,7 @@ async fn ctx_note_finds_the_notes_a_standalone_session_wrote_and_keeps_new_ones(
 #[tokio::test]
 async fn ctx_memory_saves_updates_and_archives_with_history_and_m1_shows_where_each_memory_ended() {
     let dir = scratch("memory-tool");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     insert_memory(&dir, 1, "Ask before pushing.");
     let mut config = config("head", Kind::OpenAi, free());
     config.project = Some(mc_mock_runner::runner::Project {
@@ -3591,7 +3592,7 @@ async fn ctx_memory_saves_updates_and_archives_with_history_and_m1_shows_where_e
     assert!(!m1.contains("<updated id=\"1\""), "{m1}");
 
     // The rows the standalone plugin reads are there.
-    let db = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+    let db = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
     let count = |sql: &str| -> i64 { db.query_row(sql, [], |row| row.get(0)).unwrap() };
     assert_eq!(count("SELECT revision FROM memories WHERE id = 1"), 3);
     assert_eq!(
@@ -3610,7 +3611,7 @@ async fn ctx_memory_saves_updates_and_archives_with_history_and_m1_shows_where_e
 #[tokio::test]
 async fn saved_memories_record_their_project_level_from_a_context_read_once() {
     let dir = scratch("memory-levels");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     let root = dir.to_string_lossy().into_owned();
     let mut config = config("head", Kind::OpenAi, free());
     config.project = Some(mc_mock_runner::runner::Project {
@@ -3679,7 +3680,7 @@ async fn saved_memories_record_their_project_level_from_a_context_read_once() {
             .all(|read| *read == ("context.project".to_owned(), root.clone())),
         "{reads:?}"
     );
-    let db = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+    let db = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
     let placements: Vec<(String, String, String, String, String)> = db
         .prepare(
             "SELECT content, level, owner_id, origin_profile, category
@@ -3723,7 +3724,7 @@ async fn saved_memories_record_their_project_level_from_a_context_read_once() {
 async fn ctx_search_finds_summarized_messages_notes_and_hidden_memories_but_not_what_the_model_sees(
 ) {
     let dir = scratch("search-tool");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     insert_memory(&dir, 1, "Crates use kebab-case naming.");
     let mut config = config("head", Kind::OpenAi, free());
     config.project = Some(mc_mock_runner::runner::Project {
@@ -3814,7 +3815,7 @@ async fn ctx_search_finds_summarized_messages_notes_and_hidden_memories_but_not_
     );
 
     // The summarized prompt is in the shared index under its message number.
-    let db = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+    let db = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
     let indexed: i64 = db
         .query_row(
             "SELECT COUNT(*) FROM message_history_fts WHERE session_id = 's1' AND message_ordinal = 1",
@@ -3891,7 +3892,7 @@ fn vector_blob(values: &[f32]) -> Vec<u8> {
 async fn ctx_search_finds_commits_and_memories_by_meaning_with_one_embedding_per_search() {
     let dir = scratch("search-meaning");
     std::fs::create_dir_all(dir.join(".git")).unwrap();
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     let (endpoint, calls) = embedding_endpoint().await;
     let provider = mc_module::embedding::Provider::from_tiers(
         &json!({"embedding": {
@@ -3908,7 +3909,7 @@ async fn ctx_search_finds_commits_and_memories_by_meaning_with_one_embedding_per
     // None of these shares a word with the query; only their vectors match it.
     insert_memory(&dir, 2, "Builds verify with the gate script.");
     {
-        let db = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+        let db = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
         db.execute(
             "INSERT INTO git_commits (sha, project_path, short_sha, message, author, committed_at, indexed_at)
              VALUES (?1, 'pj-test', 'aaaaaaa', 'Pin the lockfile before bisecting', 'a', 1, 1)",
@@ -4019,9 +4020,9 @@ fn user_texts(host: &Host) -> Vec<String> {
 #[tokio::test]
 async fn a_persons_message_after_a_gap_gets_a_hint_of_related_memory_and_no_time_marker() {
     let dir = scratch("pre-user");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     {
-        let db = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+        let db = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
         db.execute(
             "INSERT INTO git_commits (sha, project_path, short_sha, message, author, committed_at, indexed_at)
              VALUES (?1, 'pj-test', 'aaaaaaa', 'Fix zebra parser crash on empty input', 'a', 1, 1)",
@@ -4473,7 +4474,7 @@ fn insert_summary(
     (end, end_id): (i64, &str),
     title: &str,
 ) {
-    let connection = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+    let connection = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
     connection
         .execute(
             "INSERT INTO compartments (session_id, sequence, start_message, end_message,
@@ -4498,7 +4499,7 @@ fn insert_summary(
 async fn a_fully_summarized_standalone_session_moves_in_with_its_history_and_numbers() {
     use mc_module::move_in::{move_in, MoveRequest};
     let dir = scratch("move-in");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     insert_memory(&dir, 1, "Ask before pushing.");
     // The standalone plugin summarized all six messages, and its highest
     // tag number was 42.
@@ -4519,7 +4520,7 @@ async fn a_fully_summarized_standalone_session_moves_in_with_its_history_and_num
         "Fixed the crash",
     );
     {
-        let db = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+        let db = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
         db.execute(
             "INSERT INTO tags (session_id, message_id, type, tag_number, harness)
              VALUES ('s1', 'msg00006', 'message', 42, 'mock')",
@@ -4562,7 +4563,7 @@ async fn a_fully_summarized_standalone_session_moves_in_with_its_history_and_num
     let config_source = mc_module::config::Config::from(Settings::default());
     let open = || {
         (
-            ContextDb::open(&dir.join("context.db")).unwrap(),
+            ContextDb::open(&dir.join(CONTEXT_DB)).unwrap(),
             Store::open(&dir.join("sessions.db")).unwrap(),
         )
     };
@@ -4634,7 +4635,7 @@ async fn a_fully_summarized_standalone_session_moves_in_with_its_history_and_num
     );
     // Search covers the old messages as well as the new ones: the index
     // starts below the cut, so ck-mc reads the gap from the runner.
-    let db = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+    let db = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
     for text in ["Old message 3", "Where were we"] {
         let found: i64 = db
             .query_row(
@@ -4657,11 +4658,11 @@ fn a_session_that_changes_harness_moves_every_row_to_the_runners_harness() {
     // An OpenCode 1 session converted to OpenCode 2: the standalone plugin
     // kept its rows under `opencode`, and the runner runs it as `opencode2`.
     let dir = scratch("move-in-harness");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     insert_summary(&dir, "s1", 0, (1, "msg00001"), (2, "msg00002"), "Set up");
     insert_summary(&dir, "s2", 0, (1, "msg00001"), (2, "msg00002"), "Set up");
     {
-        let db = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+        let db = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
         db.execute_batch(
             "UPDATE compartments SET harness = 'opencode';
              INSERT INTO tags (session_id, message_id, type, tag_number, harness)
@@ -4691,14 +4692,14 @@ fn a_session_that_changes_harness_moves_every_row_to_the_runners_harness() {
     let config_source = mc_module::config::Config::from(Settings::default());
     let open = || {
         (
-            ContextDb::open(&dir.join("context.db")).unwrap(),
+            ContextDb::open(&dir.join(CONTEXT_DB)).unwrap(),
             Store::open(&dir.join("sessions.db")).unwrap(),
         )
     };
     let (db, store) = open();
     let moved = move_in(db, &store, &config_source, &request("s1")).unwrap();
     assert_eq!(moved.tag_checkpoint, 9);
-    let db = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+    let db = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
     let rows = |harness: &str, session: &str| -> i64 {
         db.query_row(
             "SELECT (SELECT count(*) FROM compartments WHERE session_id = ?1 AND harness = ?2)
@@ -4736,11 +4737,11 @@ async fn a_session_with_no_setup_gets_its_tools_but_none_that_act_on_a_transcrip
     // Magic Context compact. That session never has a Setup; its tools still
     // work, on the project the route names.
     let dir = scratch("tools-only");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     let module = Module::new(
         StuckClient::default(),
         Settings::default(),
-        Some(ContextDb::open(&dir.join("context.db")).unwrap()),
+        Some(ContextDb::open(&dir.join(CONTEXT_DB)).unwrap()),
         None,
     );
     let route = Route {
@@ -4836,7 +4837,7 @@ async fn a_sessions_project_gets_its_commits_indexed() {
         ),
         "{reports:?}"
     );
-    let conn = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+    let conn = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
     let indexed: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM git_commits WHERE project_path = 'pj-upkeep'",
@@ -4855,7 +4856,7 @@ async fn a_sessions_project_gets_its_commits_indexed() {
 #[tokio::test]
 async fn a_folder_without_a_project_id_still_summarizes_under_that_folder() {
     let dir = scratch("folder-only");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     insert_memory(&dir, 1, "Ask before pushing.");
     let mut config = config("head", Kind::OpenAi, free());
     config.project = Some(mc_mock_runner::runner::Project {
@@ -5003,7 +5004,7 @@ impl RunnerClient for SynapseClient {
 #[tokio::test]
 async fn a_prose_search_answers_in_the_rerankers_order() {
     let dir = scratch("rerank");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     insert_memory(
         &dir,
         1,
@@ -5029,7 +5030,7 @@ async fn a_prose_search_answers_in_the_rerankers_order() {
             rerank: mc_module::search::rerank::Reranker::Off,
             ..Settings::default()
         },
-        Some(ContextDb::open(&dir.join("context.db")).unwrap()),
+        Some(ContextDb::open(&dir.join(CONTEXT_DB)).unwrap()),
         None,
     );
     let ordinary = plain
@@ -5045,7 +5046,7 @@ async fn a_prose_search_answers_in_the_rerankers_order() {
     let module = Module::new(
         client.clone(),
         Settings::default(),
-        Some(ContextDb::open(&dir.join("context.db")).unwrap()),
+        Some(ContextDb::open(&dir.join(CONTEXT_DB)).unwrap()),
         None,
     );
     let reranked = module.tool(&route, "ctx_search", query).await.unwrap();
@@ -5074,12 +5075,12 @@ async fn a_prose_search_answers_in_the_rerankers_order() {
 #[tokio::test]
 async fn a_head_shows_its_workspaces_memories_and_follows_a_workspace_move() {
     let dir = scratch("workspace-memories");
-    ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     insert_memory(&dir, 1, "Own project rule.");
     insert_memory(&dir, 2, "Shared team constraint.");
     insert_memory(&dir, 3, "Another project's own rule.");
     insert_memory(&dir, 4, "Other team constraint.");
-    rusqlite::Connection::open(dir.join("context.db"))
+    rusqlite::Connection::open(dir.join(CONTEXT_DB))
         .unwrap()
         .execute_batch(
             "UPDATE memories SET level='workspace', owner_id='team', source_project_id='pj-other',

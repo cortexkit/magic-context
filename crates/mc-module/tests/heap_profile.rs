@@ -1,7 +1,7 @@
 //! What ck-mc holds in memory once its sessions are set up, by allocation
 //! site, measured on a copy of real stores.
 //!
-//! Opt-in, local and slow: it reads a read-only copy of `context.db` and
+//! Opt-in, local and slow: it reads a read-only copy of `mc.db` and
 //! `sessions.db`, copies the chosen sessions' summaries, project memories and
 //! message-index marks into a fresh store pair under the temp directory,
 //! seeds each session's saved state the way a session that was already
@@ -14,7 +14,7 @@
 //! the runner side holds almost nothing and the heap is ck-mc's own.
 //!
 //! ```text
-//! MC_HEAP_CORPUS=<dir with context.db and sessions.db> \
+//! MC_HEAP_CORPUS=<dir with mc.db and sessions.db> \
 //! MC_HEAP_OUT=<dir for dhat-heap.json and the report> \
 //! nice -n 19 cargo test -p mc-module --release --features heap-profile \
 //!     --test heap_profile -- --ignored --nocapture
@@ -347,7 +347,7 @@ fn choose_heads(corpus: &Path, tail: Option<u64>, clock: u64) -> Vec<Head0> {
     let context = Connection::open_with_flags(
         format!(
             "file:{}?mode=ro&immutable=1",
-            corpus.join("context.db").display()
+            corpus.join("mc.db").display()
         ),
         flags,
     )
@@ -495,12 +495,12 @@ fn fixture(corpus: &Path, heads: Vec<Head0>, root: &str) -> Fixture {
         .prefix("heap-")
         .tempdir_in(&base)
         .unwrap();
-    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
     db.with_connection(|conn| {
         conn.pragma_update(None, "synchronous", "OFF").unwrap();
         conn.execute(
             "ATTACH ?1 AS src",
-            [format!("file:{}?mode=ro&immutable=1", corpus.join("context.db").display())],
+            [format!("file:{}?mode=ro&immutable=1", corpus.join("mc.db").display())],
         )
         .unwrap();
         let mut projects = BTreeMap::new();
@@ -657,7 +657,7 @@ async fn drain(module: &Module<Runner>, key: &SessionRef) {
         .await;
 }
 
-/// How long loading a session's summaries from `context.db` takes, cold
+/// How long loading a session's summaries from `mc.db` takes, cold
 /// (first read of its pages in this connection) and then warm.
 fn time_loads(db: &ContextDb, key: &SessionRef) -> Value {
     let mut runs = Vec::new();
@@ -741,7 +741,7 @@ fn heap_profile() {
 
     // How long a summary load and a history head rendered from scratch take,
     // outside the profiler (dhat slows every allocation while it records).
-    let timing_db = ContextDb::open(&fixture.dir.path().join("context.db")).unwrap();
+    let timing_db = ContextDb::open(&fixture.dir.path().join("mc.db")).unwrap();
     for (_, key) in largest.iter().take(3) {
         println!("HEAP_LOAD_TIMING {}", time_loads(&timing_db, key));
     }
@@ -753,7 +753,7 @@ fn heap_profile() {
             .find(|(route, _)| &route.session == key)
             .unwrap();
         let head = fixture.runner.head(key);
-        let db = Arc::new(ContextDb::open(&fixture.dir.path().join("context.db")).unwrap());
+        let db = Arc::new(ContextDb::open(&fixture.dir.path().join("mc.db")).unwrap());
         let mut runs = Vec::new();
         for _ in 0..3 {
             let mut session = Session::new(
@@ -798,7 +798,7 @@ fn heap_profile() {
     let module = Module::new(
         fixture.runner.clone(),
         Settings::default(),
-        Some(ContextDb::open(&fixture.dir.path().join("context.db")).unwrap()),
+        Some(ContextDb::open(&fixture.dir.path().join("mc.db")).unwrap()),
         Some(Store::open(&fixture.dir.path().join("sessions.db")).unwrap()),
     );
     let mut last = step("module_new", &start, Value::Null);
@@ -871,7 +871,7 @@ fn heap_profile() {
         let (route, setup) = fixture.routes.iter().find(|(route, _)| &route.session == key).unwrap();
         let head = fixture.runner.head(key);
         let before = heap();
-        let db = Arc::new(ContextDb::open(&fixture.dir.path().join("context.db")).unwrap());
+        let db = Arc::new(ContextDb::open(&fixture.dir.path().join("mc.db")).unwrap());
         let mut session = Session::new(route, setup, mc_module::preset::features("head").unwrap(), Some(db));
         session.load_summaries();
         let loaded = step("render_loaded_summaries", &before, json!({"session": key.session}));

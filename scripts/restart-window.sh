@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# This targets the shared-store era and does not work with ck-mc builds that use mc.db.
 # Coordinated restart window for changes that move the context.db and/or store.db
 # fences. Run it by hand from a terminal after quitting every OpenCode (TUI and
 # `opencode serve`) and Pi process:
