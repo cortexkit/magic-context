@@ -137,6 +137,35 @@ describe("message-index-async", () => {
         __resetMessageIndexAsyncForTests();
     });
 
+    it("retries a legacy busy write through the scheduler outside the session lock", async () => {
+        const exec = db.exec.bind(db);
+        let starts = 0;
+        let retry: (() => void) | undefined;
+        let attemptedInsideLock = false;
+        const clock = holdTimeouts(1000, (fire) => {
+            attemptedInsideLock = getMessageIndexQueueHeapStats().activeSessionLocks > 0;
+            retry = fire;
+        });
+        try {
+            db.exec = ((sql) => {
+                if (sql === "BEGIN IMMEDIATE" && ++starts === 1)
+                    throw new Error("database is locked");
+                return exec(sql);
+            }) as typeof db.exec;
+            scheduleReconciliation(db, "legacy", () => [message("m-1", 1, "alpha")]);
+            await waitUntil(() => retry !== undefined || starts === 2);
+            expect(retry).toBeDefined();
+            expect(attemptedInsideLock).toBe(false);
+            retry?.();
+            await waitUntil(queueIsEmpty);
+            expect(starts).toBe(2);
+            expect(getLastIndexedOrdinal(db, "legacy")).toBe(1);
+        } finally {
+            clock.mockRestore();
+            db.exec = exec;
+        }
+    });
+
     it("dedupes concurrent reconciliation schedules for one session", async () => {
         const messages = [message("m-1", 1, "alpha")];
         let reads = 0;
@@ -620,6 +649,46 @@ describe("message-index-async", () => {
         await waitUntil(() => getMessageIndexQueueHeapStats().queueLength === 0);
         expect(getLastIndexedOrdinal(db, "cached-gap")).toBe(1);
         expect(pages).toBe(1);
+    });
+
+    it("limits distinct reconciliation stalls and clears the limit with session tracking", async () => {
+        const diagnostic = spyOn(logger, "sessionLog").mockImplementation(() => {});
+        const session = "moving-gap";
+        const stalls = () =>
+            diagnostic.mock.calls.filter(
+                ([id, line]) =>
+                    id === session && line.startsWith("message FTS reconciliation stalled:"),
+            );
+        let count = 1;
+        let pages = 0;
+        const reader = {
+            getRevision: () => count,
+            getCount: () => count,
+            readPage: (_sessionId: string, after: number) => {
+                pages++;
+                return Array.from({ length: count - 1 - after }, (_, index) =>
+                    message(`m-${after + index + 1}`, after + index + 1, "indexed text"),
+                );
+            },
+        };
+        const run = async () => {
+            const before = pages;
+            scheduleReconciliation(db, session, reader);
+            await waitUntil(() => pages > before && queueIsEmpty());
+        };
+        try {
+            await run();
+            await run();
+            expect(stalls()).toHaveLength(1);
+            for (count = 2; count <= 16; count++) await run();
+            expect(getLastIndexedOrdinal(db, session)).toBe(15);
+            expect(stalls()).toHaveLength(8);
+            clearSessionTracking(session);
+            await run();
+            expect(stalls()).toHaveLength(9);
+        } finally {
+            diagnostic.mockRestore();
+        }
     });
 
     it.each([

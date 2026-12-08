@@ -31,7 +31,11 @@ import {
     resolveProjectIdentityForSession,
     setHomeProjectPermission,
 } from "../../features/magic-context/memory/project-identity";
-import { scheduleClearAndReindex } from "../../features/magic-context/message-index-async";
+import {
+    forgetDeletedSessionIndex,
+    scheduleClearAndReindex,
+} from "../../features/magic-context/message-index-async";
+import { createMessageIndexReconciler } from "../../features/magic-context/message-index-reconcile-client";
 import {
     isMeasuredRefusalStatusVeto,
     isPrefixBoundThinkingModel,
@@ -1188,6 +1192,7 @@ const contextDisposalOrder = [
     "abortUsage",
     "hidden",
     "historianReader",
+    "indexReconciler",
     "joinUsage",
     "rpc",
     "transform",
@@ -1211,7 +1216,8 @@ type ContextCleanup = Partial<
             remainingMs: () => number,
         ) => void | Promise<void>
     >
->;
+> & { cancelIndexReconciliation?: () => void };
+
 export async function registerContext(context: V2Context) {
     const directory = context.location.directory;
     const config = loadPluginConfigDetailed(directory).config;
@@ -1298,6 +1304,7 @@ export async function registerContext(context: V2Context) {
         );
         disposed = true;
         shutdown.abort();
+        cleanup.cancelIndexReconciliation?.();
         try {
             for (const resource of contextDisposalOrder) {
                 const startedAfterDeadline = observeDeadline();
@@ -1983,10 +1990,21 @@ async function setupContext(
             log("[magic-context] v2 Channel 2 delivery deferred", error);
         }
     });
-    const pagedRead = createV2RawMessageReader(
-        openStoreReader,
-        gaDatabasePath(getDataDir(), process.env.OPENCODE_CHANNEL ?? "latest"),
-    );
+    let indexReconciler: ReturnType<typeof createMessageIndexReconciler> | undefined;
+    cleanup.cancelIndexReconciliation = () => indexReconciler?.cancelAll();
+    cleanup.indexReconciler = () => indexReconciler?.stop();
+    const pagedRead = {
+        ...createV2RawMessageReader(
+            openStoreReader,
+            gaDatabasePath(getDataDir(), process.env.OPENCODE_CHANNEL ?? "latest"),
+        ),
+        get reconciliationWorker() {
+            return (indexReconciler ??=
+                !isDisposed() && db && isDatabasePersisted(db)
+                    ? createMessageIndexReconciler(db, isDisposed, giveUpSignal)
+                    : undefined);
+        },
+    };
     // Commands can precede the first context pass after a restart. Their background
     // historian reads need the same durable v2 source as automatic historian work.
     const prepareHistorySession = (sessionID: string): void => {
@@ -2622,6 +2640,8 @@ async function setupContext(
                             continue;
                         }
                         if (event.type === "session.deleted") {
+                            indexReconciler?.forget(sessionID);
+                            forgetDeletedSessionIndex(sessionID);
                             recoveredInstructions.delete(sessionID);
                             overflowRecovery.forget(sessionID);
                             hostFoldIdle?.active(sessionID);
