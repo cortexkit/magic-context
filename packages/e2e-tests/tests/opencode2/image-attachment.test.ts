@@ -2,6 +2,11 @@ import { expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
+import {
+	hostMediaAsset,
+	rememberHostMedia,
+	resetHostMediaForTests,
+} from "../../../plugin/src/v2/fold/host-media";
 import { gaDatabasePath, V2StoreReader } from "../../../plugin/src/v2/store-reader";
 import {
 	isolation,
@@ -13,6 +18,27 @@ import {
 // `files` entry on the prompt, once inline (a pasted image) and once by file URI.
 const PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+const exactSchemaRoot = process.env.MC_E2E_OPENCODE2_AI_ROOT;
+test.skipIf(!exactSchemaRoot)("a text-only host draft can rebuild a byte-identical PNG media part", async () => {
+	// Use the selected CLI's matching schema, not the workspace's pinned older copy.
+	const dist = join(exactSchemaRoot!, "node_modules/@opencode/ai/dist");
+	const { Message } = await import(join(dist, "schema/messages.js"));
+	const { Media } = await import(join(dist, "media.js"));
+	resetHostMediaForTests();
+	try {
+		rememberHostMedia([
+			Message.make({ role: "user", content: [{ type: "text", text: "no image yet" }] }),
+		]);
+		const media = hostMediaAsset(PNG_BASE64, "image/png");
+		expect(media).toBeInstanceOf(Media.Asset);
+		expect(JSON.stringify({ type: "media", media })).toBe(
+			JSON.stringify({ type: "media", media: Media.base64(PNG_BASE64, "image/png") }),
+		);
+	} finally {
+		resetHostMediaForTests();
+	}
+});
 
 type Row = { type?: string; outcome?: string };
 

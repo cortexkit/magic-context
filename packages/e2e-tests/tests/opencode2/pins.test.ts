@@ -38,7 +38,8 @@ test("native session API release pins agree across CI, Docker and packages", () 
         expect(plugin[name], name).toBe("2.0.22");
     }
     for (const name of ["@opencode/ai", "@opencode/client"]) expect(e2e[name], name).toBe("2.0.22");
-    for (const version of ["2.4.4", "2.4.5"]) expect(versions.compatibility).toContain(version);
+    for (const version of ["2.4.4", "2.4.5", "2.4.6"])
+        expect(versions.compatibility).toContain(version);
     const ci = read(".github/workflows/ci.yml");
     expect(ci).toContain(`version: [${versions.compatibility.join(", ")}]`);
     expect(ci).toContain('bash scripts/ci/e2e-host-opencode2-install-the-selected-exact-host.sh "${{ matrix.version }}"');

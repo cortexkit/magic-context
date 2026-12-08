@@ -80,8 +80,9 @@ const toolImage = (body: Body) => {
 //   rebuilds it by restarting.
 // - empty-image, empty-text-file, empty-directory: an empty payload (inline `data: ""`
 //   on 2.0 and 2.1, a zero-byte blob on 2.3+) is a real attachment the host renders (an
-//   empty image as `data:image/png;base64,`, a folder as its "Attached directory" line),
-//   and the restore must send exactly that, not a note.
+//   empty image as `data:image/png;base64,` before 2.4.6 or the host's invalid-image
+//   notice since 2.4.6, a folder as its "Attached directory" line). Restore must
+//   reproduce the host's rendering, not substitute a Magic Context note.
 type Scenario =
 	| "attachment"
 	| "missing-blob"
@@ -291,14 +292,26 @@ for (const scenario of scenarios) {
 			// The host's own rendering of the row, before any checkpoint exists.
 			const hostRendered = element((await turn("PRESSURE-TURN")).at(-1)!);
 			evidence.hostRendered = hostRendered;
-			expect(hostRendered).toContain(
-				{
-					"missing-blob": "media unavailable",
-					"empty-image": '"image_url":"data:image/png;base64,"',
-					"empty-text-file": "Attached file: notes.txt",
-					"empty-directory": "Attached directory: ",
-				}[scenario as string] ?? PNG_BASE64,
-			);
+			if (scenario === "empty-image" && Bun.semver.satisfies(version, ">=2.4.6")) {
+				// OpenCode 2.4.6 validates empty image payloads before sending a provider request.
+				expect(hostRendered).toBe(
+					JSON.stringify([
+						{
+							type: "input_text",
+							text: 'ERROR: Cannot read "pixel.png" (the image data is empty or not valid base64). Inform the user.',
+						},
+					]),
+				);
+			} else {
+				expect(hostRendered).toContain(
+					{
+						"missing-blob": "media unavailable",
+						"empty-image": '"image_url":"data:image/png;base64,"',
+						"empty-text-file": "Attached file: notes.txt",
+						"empty-directory": "Attached directory: ",
+					}[scenario as string] ?? PNG_BASE64,
+				);
+			}
 			mock.setDefault({ text: "ok", usage: { input_tokens: 100, output_tokens: 20 } });
 			const after = [await turn("AFTER-FOLD-1")];
 			// The first restore above read the blob. Deleted now, it is still served in this

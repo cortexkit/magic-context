@@ -101,7 +101,7 @@ test("local full expands CI's matrices, including both slow modes and every Rust
     );
     expect(
         opencode2
-            .filter((lane) => lane.matrix.version === "2.4.5")
+            .filter((lane) => lane.matrix.version === "2.4.6")
             .map((lane) => lane.matrix.shard),
     ).toEqual([0, 1, 2]);
     expect(full.some((lane) => lane.id === "rust-raw-replay-review")).toBe(true);

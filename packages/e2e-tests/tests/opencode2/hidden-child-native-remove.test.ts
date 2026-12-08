@@ -334,7 +334,7 @@ test("hidden runs on OpenCode 2 are removed without touching the user or their h
         expect(pluginLog()).not.toContain("could not be removed");
         expect(pluginLog()).not.toContain("could not read back hidden child");
 
-        if (["2.3.0", "2.4.2", "2.4.3", "2.4.4", "2.4.5"].includes(cliVersion)) {
+        if (["2.3.0", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6"].includes(cliVersion)) {
             // Kill an in-flight historian, preserving isolated context.db, opencode2.db and the mock.
             host.mock.reset();
             const untilHostStops = new Promise<void>((resolve) => {
