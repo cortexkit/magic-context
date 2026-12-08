@@ -56,7 +56,7 @@ const richHost = existsSync(
 );
 const usage = { input_tokens: 100, output_tokens: 8 };
 const png =
-	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
 type Body = { input?: unknown[]; previous_response_id?: string | null };
 const userTexts = (body: Body) =>
@@ -87,7 +87,12 @@ async function withHost(
 			steering?: boolean;
 		}[][];
 	}) => Promise<void>,
-): Promise<{ received: Body[]; refusals: string[] }> {
+	stableImageTurn = false,
+): Promise<{
+	received: Body[];
+	refusals: string[];
+	proposedImageIds: string[];
+}> {
 	// Every stored rich message of these runs has content equal to its list's
 	// rendering, so the plugin may delete the field: no mismatch line is logged.
 	const base = join(
@@ -103,6 +108,7 @@ async function withHost(
 	const log = join(root, "magic-context.log");
 	process.env.MAGIC_CONTEXT_LOG_PATH = log;
 	const contextLog = join(root, "context.jsonl");
+	const imageChainLog = join(root, "image-chain.jsonl");
 	const hold = join(root, "hold");
 	const ready = join(root, "ready");
 	const release = join(root, "release");
@@ -113,6 +119,18 @@ async function withHost(
 		recorder,
 		`import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 export default function(pi) {
+  ${
+		stableImageTurn
+			? `
+  // The host normally updates the leading developer row across turns. Use
+  // one prompt so the image turn extends the previous request's prefix.
+  pi.on('before_agent_start', () => ({ systemPrompt: 'Reply with a short acknowledgement.' }));
+  pi.on('before_provider_request', ({ payload }) => {
+    if (payload?.previous_response_id && JSON.stringify(payload.input).includes('RT_IMAGE look'))
+      appendFileSync(${JSON.stringify(imageChainLog)}, JSON.stringify(payload.previous_response_id) + '\\n');
+  });`
+			: ""
+	}
   pi.on('context', (event) => { appendFileSync(${JSON.stringify(contextLog)}, JSON.stringify(event.messages) + '\\n'); });
   const wait = async (stage) => {
     if (!existsSync(${JSON.stringify(hold)}) || readFileSync(${JSON.stringify(hold)}, 'utf8') !== stage) return;
@@ -245,6 +263,12 @@ export default function(pi) {
 	const logs = existsSync(log) ? readFileSync(log, "utf8") : "";
 	return {
 		received: mock.requests().map((request) => request.body as Body),
+		proposedImageIds: existsSync(imageChainLog)
+			? readFileSync(imageChainLog, "utf8")
+					.trim()
+					.split("\n")
+					.map((line) => JSON.parse(line))
+			: [],
 		refusals: logs
 			.split("\n")
 			.filter(
@@ -543,7 +567,9 @@ for (const ws of websocketModes) {
 		);
 
 		test("an image prompt (no rich text over RPC) is sent tagged", async () => {
-			const { received, refusals } = await withHost(
+			const [major, minor] = hostVersion.split(".").map(Number);
+			const convert = ws && (major > 19 || (major === 19 && minor >= 2));
+			const { received, refusals, proposedImageIds } = await withHost(
 				`image-${ws}`,
 				ws,
 				async (host) => {
@@ -563,6 +589,7 @@ for (const ws of websocketModes) {
 					await end;
 					await host.turn("RT_AFTER_IMAGE");
 				},
+				convert,
 			);
 			expect(refusals).toEqual([]);
 			const rows = received
@@ -572,6 +599,29 @@ for (const ws of websocketModes) {
 			expect(rows.every((text) => /^§\d+§ RT_IMAGE look/.test(text))).toBe(
 				true,
 			);
+			if (convert) {
+				expect(proposedImageIds).toHaveLength(1);
+				const turns = received.filter((body) =>
+					userTexts(body).some((text) =>
+						/RT_FIRST|RT_IMAGE|RT_AFTER_IMAGE/.test(text),
+					),
+				);
+				expect(turns).toHaveLength(3);
+				const [first, image, after] = turns;
+				expect(image.previous_response_id).toBeUndefined();
+				expect(image.input?.[0]).toEqual(first.input?.[0]);
+				expect(userTexts(image).some((text) => text.includes("RT_FIRST"))).toBe(
+					true,
+				);
+				expect(
+					userTexts(image).find((text) => text.includes("RT_IMAGE look")),
+				).toContain('<image path="local://');
+				expect(after.previous_response_id).toBeTruthy();
+				expect(after.previous_response_id).not.toBe(proposedImageIds[0]);
+				expect(userTexts(after)).toEqual([
+					expect.stringMatching(/^§\d+§ RT_AFTER_IMAGE$/),
+				]);
+			}
 		}, 240_000);
 	});
 }

@@ -12,6 +12,7 @@ import {
 	piRichTextTailRefusal,
 } from "./pi-dispatch-rich-text-row";
 import { piDeduplicatedToolCallIds } from "./pi-dispatch-structure";
+import { ompVersionBefore } from "./pi-harness-kind";
 import { piProviderInput } from "./pi-provider-input";
 
 /**
@@ -46,6 +47,8 @@ export interface PiPreparedHistory {
 	};
 	/** Why the tail could not be encoded, when a rich-text user row is the cause. */
 	continuationRefusal?: string;
+	/** The host can describe a newly appended image after context preparation. */
+	sendImageTailFull?: true;
 }
 
 /** An admitted managed request: the full input it carried and the pass that prepared it. */
@@ -168,6 +171,22 @@ export function piPreparedHistory(
 		const voiced = piOmpVoiceRows(renamed, ompHostVersion);
 		const start = voiced === renamed ? index : voiced.indexOf(renamed[index]);
 		const tail = voiced.slice(start + 1);
+		if (
+			model.api === "openai-codex-responses" &&
+			ompHostVersion !== undefined &&
+			!ompVersionBefore(ompHostVersion, [19, 2, 0]) &&
+			!model.input?.includes("image") &&
+			tail.some((row) => {
+				const parts = object(row)?.content;
+				return (
+					Array.isArray(parts) &&
+					parts.some((part) => object(part)?.type === "image")
+				);
+			})
+		) {
+			prepared.sendImageTailFull = true;
+			return prepared;
+		}
 		const richRefusal = piRichTextTailRefusal(
 			tail,
 			object((model as { identity?: unknown }).identity)?.class === "gpt-oss",
@@ -203,6 +222,47 @@ export function piChainedRequest(
 	)
 		throw new Error("invalid chained continuation frame");
 	return { previousResponseId: id, delta: body.input };
+}
+
+/** Ask Codex WebSockets to resend the full input, then admit exactly what it restores. */
+export function piRestoreCodexFullInput(
+	payload: Record<string, unknown>,
+	admit: (body: Record<string, unknown>, error?: Error) => object | undefined,
+): object {
+	const { previous_response_id: _previous, ...frame } = payload;
+	let input = frame.input;
+	let admitted = false;
+	const check = (error?: Error) => {
+		const refusal = admit(body, error);
+		// The ordinary refusal payload throws on serialization, including enumeration.
+		if (refusal) Reflect.ownKeys(refusal);
+	};
+	const body = {
+		...frame,
+		get input() {
+			return input;
+		},
+		set input(value: unknown) {
+			// With the delta untouched, OMP assigns the original transformed input
+			// to this frame. Its prefix test ignores lifecycle fields, so reconstructing
+			// the input from our chain anchor would not prove the bytes it sends.
+			admitted = false;
+			input = value;
+			check(
+				Array.isArray(value)
+					? undefined
+					: new Error("Codex did not restore a full input array"),
+			);
+			admitted = true;
+		},
+	};
+	return new Proxy(body, {
+		ownKeys(target) {
+			if (!admitted)
+				check(new Error("Codex did not restore the full input before send"));
+			return Reflect.ownKeys(target);
+		},
+	});
 }
 
 /**

@@ -9,6 +9,7 @@ import {
 	piBlockedDispatches,
 	registerPiGuardedContext,
 } from "./__tests__/dispatch-probe";
+import { registerPiGuardedContext as registerRawFence } from "./pi-context-refusal";
 import { piCursorManagedRoots } from "./pi-dispatch-cursor";
 import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
 import { fakeContext, userMessage } from "./test-utils.test";
@@ -132,7 +133,11 @@ function onHost<T>(version: string, create: () => T): T {
 	}
 }
 
-function harness(api = model.api) {
+function harness(
+	api = model.api,
+	input?: ("text" | "image")[],
+	register = registerPiGuardedContext,
+) {
 	__setPiHarnessKindForTesting("omp");
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const refusals: string[] = [];
@@ -141,11 +146,11 @@ function harness(api = model.api) {
 	let started = false;
 	const ctx = {
 		...fakeContext(session),
-		model: { ...model, api },
+		model: { ...model, api, input },
 		abort: () => aborts++,
 		ui: { notify: () => {} },
 	};
-	registerPiGuardedContext(
+	register(
 		{
 			on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) =>
 				handlers.set(name, handler),
@@ -236,6 +241,137 @@ test("the host version reaches the chain tail: an 18.x host formats a steered me
 	);
 	expect(h.refusals).toEqual([]);
 	expect(h.stops).toBe(0);
+});
+
+const image = { type: "image", mimeType: "image/png", data: "cGl4ZWw=" };
+const describedImage = `<image path="local://image.png">\n[Image description unavailable: the vision model returned no usable text. The image was saved for further analysis.]\n</image>`;
+const imageRow = (text: string, ...blocks: Record<string, unknown>[]) => ({
+	role: "user",
+	content: [{ type: "input_text", text }, ...blocks],
+});
+
+async function imageContinuation(
+	version: string,
+	location: "tail" | "prefix" | "none",
+	vision = false,
+) {
+	const h = onHost(version, () =>
+		// OMP assigns the restored input before it serializes the replacement.
+		harness(model.api, vision ? ["text", "image"] : ["text"], registerRawFence),
+	);
+	const withImage = (text: string, timestamp: number) => ({
+		role: "user",
+		content: [{ type: "text", text }, image],
+		timestamp,
+	});
+	const early =
+		location === "prefix" ? withImage("first", 2) : userMessage("first", 2);
+	const late =
+		location === "tail" ? withImage("next", 4) : userMessage("next", 4);
+	const output = { ...items[1], status: "completed" };
+	const turn = assistant("checking");
+	const last = {
+		...turn,
+		stopReason: "stop",
+		content: [turn.content[1]],
+		providerPayload: { ...turn.providerPayload, items: [output] },
+	};
+	const prefix = [
+		userItem(HEAD),
+		location === "prefix"
+			? imageRow("first", { type: "input_text", text: describedImage })
+			: userItem("first"),
+	];
+	await h.pass([head, early]);
+	expect(h.send(request(prefix))).toBeUndefined();
+	h.respond(last);
+	await h.pass([head, early, last, late]);
+	return { h, prefix, output };
+}
+
+test("OMP 19.2 restores a full chained text-only image turn and records its full dispatch identity", async () => {
+	const { h, prefix, output } = await imageContinuation("19.2.0", "tail");
+	const delta = [
+		imageRow("next", { type: "input_text", text: describedImage }),
+	];
+	const frame = h.send(request(delta, "resp_1")) as ReturnType<typeof request>;
+	expect(frame.previous_response_id).toBeUndefined();
+	expect(frame.input).toEqual(delta);
+	// OMP ignores the output's lifecycle status when choosing whether to append.
+	// The completed item it carried need not be byte-identical to the replay.
+	const { status: _status, ...replayed } = output;
+	const full = [...prefix, replayed, ...delta];
+	frame.input = full;
+	expect(JSON.parse(JSON.stringify(frame))).toEqual(request(full));
+	expect(h.send(request(full))).toBeUndefined();
+	expect(h.refusals).toEqual([]);
+	expect(h.stops).toBe(0);
+	const changed = h.send(request([...prefix, output, ...delta]));
+	expect(() => JSON.stringify(changed)).toThrow(
+		"does not match this pass's managed dispatch",
+	);
+});
+
+test("the converted image frame refuses if OMP serializes it before restoring input", async () => {
+	const { h } = await imageContinuation("19.4.4", "tail");
+	const frame = h.send(request([userItem("next")], "resp_1"));
+	expect(h.refusals).toEqual([]);
+	expect(() => JSON.stringify(frame)).toThrow(
+		"Codex did not restore the full input",
+	);
+	expect(h.refusals).toHaveLength(1);
+});
+
+test("the converted image frame refuses a restored body that fails full structural acceptance", async () => {
+	const { h, prefix } = await imageContinuation("19.4.3", "tail");
+	const frame = h.send(request([userItem("next")], "resp_1")) as ReturnType<
+		typeof request
+	>;
+	expect(() => {
+		frame.input = prefix;
+	}).toThrow("prepared turn structure");
+	expect(() => JSON.stringify(frame)).toThrow("prepared turn structure");
+	expect(h.refusals).toHaveLength(1);
+});
+
+test.each([
+	[
+		"a vision-capable model",
+		"19.4.3",
+		"tail",
+		true,
+		{
+			type: "input_image",
+			detail: "auto",
+			image_url: "data:image/png;base64,cGl4ZWw=",
+		},
+	],
+	["an image only in the carried prefix", "19.4.3", "prefix", false, undefined],
+	[
+		"a host older than 19.2.0",
+		"19.1.1",
+		"tail",
+		false,
+		{
+			type: "input_text",
+			text: "[image omitted: model does not support vision]",
+		},
+	],
+	["no image", "19.4.3", "none", false, undefined],
+] as const)("keeps exact chained comparison for %s", async (_label, version, location, vision, block) => {
+	const { h } = await imageContinuation(version, location, vision);
+	const exact = block ? imageRow("next", block) : userItem("next");
+	expect(h.send(request([exact], "resp_1"))).toBeUndefined();
+	const changed = {
+		...exact,
+		content: [
+			{ type: "input_text", text: "changed" },
+			...exact.content.slice(1),
+		],
+	};
+	const refusal = h.send(request([changed], "resp_1"));
+	expect(() => JSON.stringify(refusal)).toThrow("chained continuation");
+	expect(h.refusals).toHaveLength(1);
 });
 
 test("the host version reaches the Cursor managed roots: an 18.x host formats a steered managed row", async () => {
