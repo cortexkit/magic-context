@@ -28,9 +28,7 @@ for (const harness of ["opencode", "opencode2"] as const) {
         let dir: string | undefined;
         let local: Database | undefined;
         let peer: Database | undefined;
-        let quiet:
-            | ReturnType<typeof spyOn<typeof bootQuiet, "scheduleAfterBootQuiet">>
-            | undefined;
+        let quiet: ReturnType<typeof spyOn<typeof bootQuiet, "scheduleAfterBootQuiet">> | undefined;
         let interval: ReturnType<typeof spyOn<typeof globalThis, "setInterval">> | undefined;
         let log: ReturnType<typeof spyOn<typeof logger, "log">> | undefined;
         let stop: (() => void) | undefined;
