@@ -11,6 +11,8 @@ use serde_json::json;
 
 use super::*;
 use crate::client::{Child, ClientError, EntorhinalRefusal};
+use crate::memory_profile::fetch::PackRef;
+use crate::memory_profile::pack_fixtures::Built;
 use crate::route::Project;
 
 pub(super) const PROJECT: &str = "pj-retry";
@@ -41,6 +43,14 @@ impl Reply {
         }
         let mut reply = rows[2]["reply"].clone();
         reply["result"]["project_id"] = json!(PROJECT);
+        if matches!(self, Self::Unavailable | Self::Compiled) {
+            let pack = if matches!(self, Self::Compiled) {
+                crate::memory_profile::pack_fixtures::compiled(1)
+            } else {
+                crate::memory_profile::pack_fixtures::legal(|_| {}).pack
+            };
+            reply["result"]["project_pack"] = record(&pack, matches!(self, Self::Compiled));
+        }
         Some(reply)
     }
 
@@ -80,9 +90,13 @@ impl Reply {
 struct Wire {
     reply: Reply,
     project_reply: Option<Value>,
+    session_reply: Option<Value>,
     sessions: usize,
     projects: usize,
     views: Vec<Value>,
+    archives: Vec<Built>,
+    catalog_reads: usize,
+    hold_catalog: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 #[derive(Clone)]
@@ -134,11 +148,47 @@ impl RunnerClient for Client {
             }
             "context.session" => {
                 wire.sessions += 1;
-                wire.reply.session()
+                wire.session_reply
+                    .clone()
+                    .unwrap_or_else(|| wire.reply.session())
             }
             _ => return None,
         };
         Some(Ok(serde_json::to_vec(&reply).unwrap()))
+    }
+
+    async fn catalog_call(&self, body: Vec<u8>) -> Option<Result<Vec<u8>, EntorhinalRefusal>> {
+        use base64::Engine as _;
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["method"], "catalog.read_member");
+        let (bytes, hold) = {
+            let mut wire = self.0.lock().unwrap();
+            wire.catalog_reads += 1;
+            let archive = request["params"]["archive_sha256"].as_str().unwrap();
+            let path = request["params"]["path"].as_str().unwrap();
+            let bytes = wire
+                .archives
+                .iter()
+                .find(|pack| pack.pack.archive_sha256 == archive)
+                .and_then(|pack| pack.files.get(path))
+                .cloned();
+            (bytes, wire.hold_catalog.clone())
+        };
+        if let Some(hold) = hold {
+            let _ = hold.acquire().await;
+        }
+        let Some(bytes) = bytes else {
+            return Some(Err(EntorhinalRefusal {
+                code: "member_not_found".into(),
+                message: "absent".into(),
+                detail: None,
+            }));
+        };
+        Some(Ok(serde_json::to_vec(&json!({"result": {
+            "bytes":base64::engine::general_purpose::STANDARD.encode(&bytes),
+            "offset":0,"total":bytes.len()
+        }}))
+        .unwrap()))
     }
 }
 
@@ -151,7 +201,7 @@ impl Router for Client {
 }
 
 pub(super) struct Fixture {
-    dir: tempfile::TempDir,
+    pub(super) dir: tempfile::TempDir,
     pub(super) route: Route,
     client: Client,
 }
@@ -173,9 +223,13 @@ impl Fixture {
         let client = Client(Arc::new(Mutex::new(Wire {
             reply,
             project_reply: None,
+            session_reply: None,
             projects: 0,
             sessions: 0,
             views: Vec::new(),
+            archives: Vec::new(),
+            catalog_reads: 0,
+            hold_catalog: None,
         })));
         Self { dir, route, client }
     }
@@ -198,7 +252,55 @@ impl Fixture {
         self.client.0.lock().unwrap().reply = reply;
     }
 
+    pub(super) fn project_reply(&self, reply: Value) {
+        self.client.0.lock().unwrap().project_reply = Some(reply);
+    }
+
+    pub(super) fn agent_home_pack(&self, pack: Value) {
+        let mut reply = Reply::NoPin.session();
+        reply["result"]["project_pack"] = pack;
+        self.client.0.lock().unwrap().session_reply = Some(reply);
+    }
+
+    pub(super) fn record(&self, value: Value) {
+        let mut reply = Reply::NoPin.project().unwrap();
+        reply["result"]["project_pack"] = value;
+        self.project_reply(reply);
+    }
+
+    pub(super) fn registry_generation(&self, generation: u64) {
+        self.client
+            .0
+            .lock()
+            .unwrap()
+            .project_reply
+            .as_mut()
+            .unwrap()["result"]["stamp"]["generation"] = json!(generation);
+    }
+
+    pub(super) fn serve(&self, built: Built) {
+        self.client.0.lock().unwrap().archives.push(built);
+    }
+
+    pub(super) fn hold_catalog(&self) -> Arc<tokio::sync::Semaphore> {
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        self.client.0.lock().unwrap().hold_catalog = Some(hold.clone());
+        hold
+    }
+
+    pub(super) fn catalog_reads(&self) -> usize {
+        self.client.0.lock().unwrap().catalog_reads
+    }
+
+    pub(super) fn views(&self) -> Vec<Value> {
+        self.client.0.lock().unwrap().views.clone()
+    }
+
     pub(super) async fn setup(&self, module: &Module<Client>) -> SetupAnswer {
+        self.setup_route(module, &self.route).await
+    }
+
+    pub(super) async fn setup_route(&self, module: &Module<Client>, route: &Route) -> SetupAnswer {
         let request = SetupRequest::new(
             "head",
             ModelRef::new("test", "model"),
@@ -208,8 +310,8 @@ impl Fixture {
             vec![],
             1,
         );
-        let setup = module.setup(self.route.clone(), request).unwrap();
-        module.idle_foreground(&self.route.session).await.unwrap();
+        let setup = module.setup(route.clone(), request).unwrap();
+        module.idle_foreground(&route.session).await.unwrap();
         setup
     }
 
@@ -233,6 +335,22 @@ impl Fixture {
             )
             .await
     }
+}
+
+pub(super) fn pack_identity(pack: &PackRef) -> Value {
+    let scope = pack.id.name.split('/').next().unwrap();
+    let publisher = if scope == "@cortexkit" {
+        json!({"scope":scope,"first_party":true})
+    } else {
+        json!({"scope":scope})
+    };
+    json!({"name":pack.id.name,"version":pack.id.version,"manifest_sha256":pack.id.manifest_sha256,
+        "archive_sha256":pack.archive_sha256,"publisher_fingerprint":"a".repeat(64),"publisher":publisher})
+}
+
+pub(super) fn record(pack: &PackRef, local: bool) -> Value {
+    json!({"state":"set","project_id":PROJECT,"pack":pack_identity(pack),"local":local,
+        "dependencies":[],"status":{"blocked":false,"state":"available"}})
 }
 
 /// Capture first-Setup output to compare the module before and after context
@@ -351,7 +469,15 @@ async fn assert_project_pack_ignored(case: &str) {
     let (old_row, old_output) = project_pack_setup(without).await;
     let (row, output) = project_pack_setup(reply).await;
     assert_eq!(row, old_row, "stored context for {case}");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(row.as_bytes())),
+        "85eee91895983a95264d0ae3101daa50e954c7197e0b6f64532c9d3bbc8b9f2e",
+        "stored context bytes from the build that did not use the project record"
+    );
     assert_eq!(output, old_output, "Setup and prompt bytes for {case}");
+    assert_eq!(format!("{:x}", Sha256::digest(&output)),
+        "1f187ef05b2281d07ff9c64f159bdc8631ee1cc42e34eafb6ec9c7d0c5126071",
+        "Setup, view, catalog and historian prompt bytes from the build that did not use the project record");
 
     if let Some(dir) = std::env::var_os("MC_ROUND2_STORE_ROWS") {
         let dir = std::path::PathBuf::from(dir);
@@ -368,14 +494,4 @@ async fn assert_project_pack_ignored(case: &str) {
 #[tokio::test(start_paused = true)]
 async fn round2_setup_unset() {
     assert_project_pack_ignored("unset").await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn round2_setup_certified() {
-    assert_project_pack_ignored("set-certified").await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn round2_setup_third_party() {
-    assert_project_pack_ignored("set-third-party").await;
 }

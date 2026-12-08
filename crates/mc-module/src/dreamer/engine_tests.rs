@@ -167,7 +167,7 @@ async fn compress_cues_sends_work_only_when_the_projects_mural_is_enabled() {
             conn.execute(
                 "INSERT INTO memories(id, level, owner_id, category, origin_category, content,
                                       normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
-                 VALUES (1, 'project', ?1, 'ARCHITECTURE', 'ARCHITECTURE', 'Gate deploys on a review.', 'test', 0, 0, 0, 0)",
+                 VALUES (1, 'project', ?1, 'swe:architecture', 'ARCHITECTURE', 'Gate deploys on a review.', 'test', 0, 0, 0, 0)",
                 [PROJECT],
             )
         }).unwrap();

@@ -267,27 +267,32 @@ impl Memory {
 
 /// `project`'s live memories at `now`, in the order 0.49 sent them: by tag,
 /// then most recently updated first, then by id.
-pub(crate) fn live_memories(
+fn pack_memories(
     conn: &Connection,
     project: &str,
     now: i64,
+    categories: &str,
 ) -> rusqlite::Result<Vec<Memory>> {
     conn.prepare(&format!(
         "SELECT id, origin_category, content, importance, mural_cue, mural_cue_hash
            FROM memories
            WHERE level = 'project' AND owner_id = :project AND {LIVE_MEMORY}
+             AND category IN (SELECT value FROM json_each(:categories))
           ORDER BY origin_category ASC, updated_at DESC, id ASC"
     ))?
-    .query_map(named_params! {":project": project, ":now": now}, |row| {
-        Ok(Memory {
-            id: row.get(0)?,
-            category: row.get(1)?,
-            content: row.get(2)?,
-            importance: row.get(3)?,
-            cue: row.get(4)?,
-            cue_hash: row.get(5)?,
-        })
-    })?
+    .query_map(
+        named_params! {":project": project, ":now": now, ":categories": categories},
+        |row| {
+            Ok(Memory {
+                id: row.get(0)?,
+                category: row.get(1)?,
+                content: row.get(2)?,
+                importance: row.get(3)?,
+                cue: row.get(4)?,
+                cue_hash: row.get(5)?,
+            })
+        },
+    )?
     .collect()
 }
 
@@ -393,9 +398,10 @@ impl CompressCues {
             return Err(format!("{KIND} works on a project's memories only"));
         };
         let budget = Budget::of(context.declaration)?;
+        let categories = crate::memory_categories::Categories::fact_ids_json(context.profile);
         let needing: Vec<Memory> = context
             .db
-            .with_connection(|conn| live_memories(conn, project, now_ms()))
+            .with_connection(|conn| pack_memories(conn, project, now_ms(), &categories))
             .map_err(|error| format!("reading the memories of {project}: {error}"))?
             .into_iter()
             .filter(Memory::needs_cue)

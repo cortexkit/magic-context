@@ -810,10 +810,16 @@ impl MapMemories {
         let Owner::Project { id: project, root } = context.owner else {
             return Err(format!("{KIND} works on a project's memories only"));
         };
-        let live = context
+        let mut live = context
             .db
             .with_connection(|conn| live_memories(conn, project))
             .map_err(|error| format!("reading the memories of {project}: {error}"))?;
+        let categories = crate::memory_categories::Categories::of_profile(context.profile);
+        live.retain(|memory| {
+            categories
+                .facts()
+                .any(|category| category.id == memory.category)
+        });
         let checkout = Checkout::open(&main_checkout(Path::new(root))?)?;
         let extensions = extensions(context.declaration);
         let seeds = seeds(context.declaration);

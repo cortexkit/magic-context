@@ -84,6 +84,7 @@ pub(super) fn replica(context: Option<Connection>) -> Replica {
         store: None,
         context,
         sharing: Arc::default(),
+        packs: Arc::default(),
         message_index: None,
         message_coverage: Default::default(),
         watches: watch::Hub::new(),

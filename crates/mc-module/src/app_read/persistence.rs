@@ -36,8 +36,26 @@ impl Checkpoint {
         removed: impl Iterator<Item = &'a str>,
         reset: bool,
     ) -> Self {
+        // A restart reads the stored pack decision again. A loading label
+        // describes an in-flight read, not a decision the next process owns.
+        let header = if header.meta["memory_packs"]["project"]["state"] == "loading" {
+            let mut meta = header.meta.clone();
+            meta.as_object_mut()
+                .expect("meta row")
+                .remove("memory_packs");
+            Header {
+                base: header.base,
+                newest: header.newest,
+                ready: header.ready,
+                meta,
+                breakdown: header.breakdown.clone(),
+            }
+            .json()
+        } else {
+            header.json()
+        };
         Self {
-            header: header.json(),
+            header,
             messages: messages
                 .map(|(mid, m)| (mid.to_owned(), m.ordinal, m.at_ms, m.row.encode()))
                 .collect(),
@@ -254,9 +272,10 @@ fn compact_row(mid: &str, stored: rusqlite::types::ValueRef<'_>) -> Vec<u8> {
 pub(crate) fn load_session(
     conn: &Connection,
     key: &SessionRef,
+    packs: Option<&crate::memory_profile::Loader>,
 ) -> rusqlite::Result<Option<Snapshot>> {
     let tx = conn.unchecked_transaction()?;
-    let snapshot = load_rows(&tx, key)?;
+    let snapshot = load_rows(&tx, key, packs)?;
     tx.commit()?;
     Ok(snapshot)
 }
@@ -274,7 +293,7 @@ pub(crate) fn load(conn: &Connection) -> rusqlite::Result<Vec<Snapshot>> {
     })?;
     let mut snapshots = Vec::new();
     for key in keys {
-        if let Some(snapshot) = load_rows(&tx, &key?)? {
+        if let Some(snapshot) = load_rows(&tx, &key?, None)? {
             snapshots.push(snapshot);
         }
     }
@@ -283,7 +302,11 @@ pub(crate) fn load(conn: &Connection) -> rusqlite::Result<Vec<Snapshot>> {
     Ok(snapshots)
 }
 
-fn load_rows(conn: &Connection, key: &SessionRef) -> rusqlite::Result<Option<Snapshot>> {
+fn load_rows(
+    conn: &Connection,
+    key: &SessionRef,
+    packs: Option<&crate::memory_profile::Loader>,
+) -> rusqlite::Result<Option<Snapshot>> {
     let row: Option<(String, Option<String>)> = conn
         .query_row(
             "SELECT h.header, m.context FROM app_read_headers h
@@ -300,7 +323,10 @@ fn load_rows(conn: &Connection, key: &SessionRef) -> rusqlite::Result<Option<Sna
     let result = (|| -> Result<Snapshot, String> {
         let mut h: Header = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         if let Some(meta) = h.meta.as_object_mut() {
-            let context = context.and_then(|text| serde_json::from_str(&text).ok());
+            let mut context = context.and_then(|text| serde_json::from_str(&text).ok());
+            if let (Some(context), Some(packs)) = (&mut context, packs) {
+                crate::memory_profile::project::attach_loaded(context, packs);
+            }
             meta.insert("memory_packs".into(), super::memory_packs(context.as_ref()));
         }
         let mut loaded = BTreeMap::new();

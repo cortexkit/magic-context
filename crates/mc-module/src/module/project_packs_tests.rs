@@ -1,0 +1,454 @@
+use std::sync::atomic::AtomicUsize;
+
+use cortexkit_role_compaction::notice::Conditions;
+use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
+use cortexkit_role_compaction::setup::ModelRef;
+use serde_json::json;
+
+use crate::memory_profile::pack_fixtures::{compiled, compiled_at, legal, Built};
+
+use super::memory_context_recording::{pack_identity, record, Client, Fixture, Reply, PROJECT};
+use super::*;
+
+fn saved(module: &Module<Client>, key: &SessionRef) -> crate::memory_profile::MemoryContext {
+    module
+        .inner
+        .store
+        .as_ref()
+        .unwrap()
+        .memory_context(key)
+        .unwrap()
+}
+
+fn writes(module: &Module<Client>) -> Arc<AtomicUsize> {
+    let writes = Arc::new(AtomicUsize::new(0));
+    module
+        .inner
+        .store
+        .as_ref()
+        .unwrap()
+        .count_memory_context_writes(writes.clone());
+    writes
+}
+
+fn legal_project(edit: impl FnOnce(&mut Value)) -> Built {
+    legal(|manifest| {
+        manifest["body"]["role"] = json!("project");
+        edit(manifest);
+    })
+}
+
+async fn refresh(module: &Module<Client>, keys: &[&SessionRef]) {
+    module.observe_workspace_reads();
+    module.registry_changed();
+    module.pack_follow_reads_finished().await;
+    for key in keys {
+        module.idle_foreground(key).await.unwrap();
+    }
+}
+
+async fn write(
+    module: &Module<Client>,
+    route: &Route,
+    tag: &str,
+    content: &str,
+) -> Result<String, ModuleError> {
+    module
+        .tool(
+            route,
+            "ctx_memory",
+            json!({"action":"write","category":tag,"content":content}),
+        )
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn folder_record_wins_for_both_chats_even_if_agent_has_another_home_pack() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let legal = legal_project(|_| {});
+    fixture.record(record(&legal.pack, true));
+    let mut other_record = record(&compiled(1), true);
+    other_record["project_id"] = json!("pj-agent-home");
+    fixture.agent_home_pack(other_record);
+    fixture.serve(legal.clone());
+    let module = fixture.start();
+    let mut no_agent = fixture.route.clone();
+    no_agent.agent_id = None;
+    no_agent.session.session = "other".into();
+    fixture.setup(&module).await;
+    fixture.setup_route(&module, &no_agent).await;
+    for route in [&fixture.route, &no_agent] {
+        let context = saved(&module, &route.session);
+        assert_eq!(
+            context.profile.name.as_deref(),
+            Some(legal.id().name.as_str())
+        );
+        assert_eq!(context.profile.state, "resolved");
+        assert_eq!(context.project_id.as_deref(), Some(PROJECT));
+        let fact = format!("Submit a matter log for chat {}.", route.session.session);
+        assert!(write(&module, route, "MATTER_RULES", &fact).await.is_ok());
+    }
+    assert_eq!(fixture.reads(), (2, 1));
+    assert_eq!(
+        fixture.catalog_reads(),
+        legal.files.len(),
+        "both chats share checked files"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn provisional_folder_outcomes_retry_and_blocked_does_not_retry_from_the_tool() {
+    for kind in ["lock-only", "no-dependencies", "read-failed", "blocked"] {
+        let fixture = Fixture::new(Reply::NoPin);
+        let pack = compiled_at(1, "90.0.0");
+        let ready = record(&pack.pack, true);
+        let mut pending = ready.clone();
+        match kind {
+            "lock-only" => pending["local"] = json!(false),
+            "no-dependencies" => {
+                pending.as_object_mut().unwrap().remove("dependencies");
+            }
+            "blocked" => pending["status"] = json!({"blocked":true,"state":"revoked"}),
+            _ => {}
+        }
+        fixture.record(pending);
+        let module = fixture.start();
+        fixture.setup(&module).await;
+        let first = saved(&module, &fixture.route.session);
+        assert_eq!(
+            first.profile.state,
+            if kind == "blocked" {
+                "blocked"
+            } else {
+                "unavailable"
+            },
+            "{kind}"
+        );
+        assert!(
+            fixture.write(&module).await.is_err(),
+            "fresh provisional outcomes cannot write under a built-in fallback: {kind}"
+        );
+        fixture.serve(pack);
+        fixture.record(ready);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        if kind == "blocked" {
+            assert!(fixture.write(&module).await.is_err());
+            assert_eq!(fixture.reads().0, 1);
+        }
+        refresh(&module, &[&fixture.route.session]).await;
+        let chosen = saved(&module, &fixture.route.session);
+        assert_eq!(chosen.profile.state, "resolved", "{kind}");
+        assert_eq!(
+            chosen.profile.version.as_deref(),
+            Some("90.0.0"),
+            "not the compiled copy"
+        );
+        assert!(fixture.write(&module).await.is_ok(), "{kind}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn changed_live_pack_switches_writes_without_pushing_a_view_or_rewriting_an_equal_row() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let module = fixture.start();
+    let count = writes(&module);
+    fixture.setup(&module).await;
+    fixture.write(&module).await.unwrap();
+    let sent = fixture.views();
+    assert!(!sent.is_empty());
+    let pack = legal_project(|_| {});
+    fixture.serve(pack.clone());
+    fixture.record(record(&pack.pack, true));
+    let hold = fixture.hold_catalog();
+    module.observe_workspace_reads();
+    module.registry_changed();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    let conditions = Conditions::new(
+        ModelRef::new("test", "model"),
+        100_000,
+        1_000,
+        ProviderRules::new(SignedParts::None, EditCost::Suffix),
+    );
+    let ride = RideRequest::new(Vec::new(), 1_000, conditions);
+    let begin = tokio::time::Instant::now();
+    assert!(matches!(
+        module.ride(&fixture.route.session, ride).await,
+        Ok(RideAnswer::Nothing)
+    ));
+    assert!(
+        begin.elapsed() < Duration::from_secs(1),
+        "the request didn't wait on the catalog or time out"
+    );
+    assert!(
+        fixture.write(&module).await.is_ok(),
+        "a live chat keeps its current pack while the next one loads"
+    );
+    hold.close();
+    module.pack_follow_reads_finished().await;
+    module
+        .idle_foreground(&fixture.route.session)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.views(),
+        sent,
+        "the pack change must not offer a view"
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    assert!(write(
+        &module,
+        &fixture.route,
+        "MATTER_RULES",
+        "Log releases to the client."
+    )
+    .await
+    .is_ok());
+    assert!(
+        fixture.write(&module).await.is_err(),
+        "the former category is not writable"
+    );
+    let got = module
+        .tool(
+            &fixture.route,
+            "ctx_memory",
+            json!({"action":"get","ids":[1]}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        got.contains("Use the test runner for checks."),
+        "the old memory stays stored"
+    );
+    let row = fixture.row();
+    fixture.registry_generation(99);
+    refresh(&module, &[&fixture.route.session]).await;
+    assert_eq!(fixture.row(), row);
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        2,
+        "equal marker outcomes never execute a store write"
+    );
+    assert_eq!(fixture.views(), sent);
+}
+
+#[tokio::test(start_paused = true)]
+async fn setup_waits_only_two_seconds_and_never_stores_loading() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let pack = legal_project(|_| {});
+    fixture.record(record(&pack.pack, true));
+    fixture.serve(pack);
+    let hold = fixture.hold_catalog();
+    let module = fixture.start();
+    let start = tokio::time::Instant::now();
+    let _ready = fixture.setup(&module).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(2));
+    let row = fixture.row().1;
+    assert!(!row.contains("loading"));
+    assert_eq!(
+        saved(&module, &fixture.route.session).profile.state,
+        "unavailable"
+    );
+    let reply = module
+        .inner
+        .app_read
+        .read(
+            "session_data.read",
+            json!({
+                "section":"meta","session":fixture.route.session,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["row"]["memory_packs"]["project"]["state"], "loading");
+    let ctx = tokio::time::Instant::now();
+    assert!(fixture.write(&module).await.is_err());
+    assert_eq!(
+        ctx.elapsed(),
+        Duration::ZERO,
+        "a tool does not wait on the catalog"
+    );
+    hold.add_permits(32);
+    refresh(&module, &[&fixture.route.session]).await;
+    assert_eq!(
+        saved(&module, &fixture.route.session).profile.state,
+        "resolved"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_reads_changed_record_without_a_marker_and_equal_outcomes_do_not_write() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let module = fixture.start();
+    let count = writes(&module);
+    fixture.setup(&module).await;
+    let baseline = fixture.row();
+    let pack = compiled(1);
+    let mut blocked = record(&pack, true);
+    blocked["status"] = json!({"blocked":true,"state":"revoked"});
+    fixture.record(blocked);
+    fixture.setup(&module).await;
+    assert_eq!(
+        saved(&module, &fixture.route.session).profile.state,
+        "blocked"
+    );
+    assert_ne!(fixture.row(), baseline);
+    fixture.record(record(&pack, true));
+    fixture.setup(&module).await;
+    assert_eq!(
+        saved(&module, &fixture.route.session).profile.state,
+        "resolved"
+    );
+    let row = fixture.row();
+    fixture.registry_generation(99);
+    fixture.setup(&module).await;
+    assert_eq!(fixture.reads().0, 4, "exactly one folder read per Setup");
+    assert_eq!(fixture.row(), row);
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        fixture.catalog_reads(),
+        0,
+        "an exact compiled pack needs no member reads"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn nightly_reads_the_folder_record_with_no_live_chats_or_marker() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let module = fixture.start();
+    let mut stale = crate::memory_categories::pack_state_tests::context("unavailable", PROJECT);
+    stale.project_id = Some(PROJECT.into());
+    module
+        .inner
+        .store
+        .as_ref()
+        .unwrap()
+        .keep_memory_context(&fixture.route.session, stale.clone());
+    module.inner.session_projects.lock().unwrap().insert(
+        fixture.route.session.clone(),
+        fixture.route.project.clone().unwrap(),
+    );
+    assert!(module.inner.workers.lock().unwrap().is_empty());
+
+    let pack = compiled(1);
+    let mut blocked = record(&pack, true);
+    blocked["status"] = json!({"blocked":true,"state":"revoked"});
+    fixture.record(blocked);
+    let settings = crate::dreamer::engine::Settings::default();
+    let engine = crate::dreamer::engine::Engine::new("this", crate::dreamer::tasks());
+    let db = module.context_store().unwrap();
+    let scheduled = || {
+        db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM dream_schedules WHERE level = 'project' AND owner_id = ?1",
+                [PROJECT],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .unwrap()
+    };
+    module
+        .learn_dreamer_projects(db, &engine, &settings, now_ms())
+        .await;
+    assert_eq!(scheduled(), 0);
+    // The last Setup aged out. The project already participates in nightly
+    // maintenance and must still follow its folder record.
+    module.inner.session_projects.lock().unwrap().clear();
+    fixture.record(record(&pack, true));
+    module
+        .learn_dreamer_projects(db, &engine, &settings, now_ms())
+        .await;
+    assert!(scheduled() > 0);
+    assert_eq!(
+        fixture.reads(),
+        (2, 0),
+        "two nightly rounds and no agent reads"
+    );
+    assert_eq!(
+        saved(&module, &fixture.route.session),
+        stale,
+        "nightly never writes a chat's row"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hundred_marker_moves_in_one_second_coalesce_into_one_round_per_project() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let mut other = fixture.route.clone();
+    other.session.session = "other-worktree".into();
+    other.workdir = Some(fixture.dir.path().join("worktree").display().to_string());
+    fixture.setup_route(&module, &other).await;
+    module.observe_workspace_reads();
+    for _ in 0..100 {
+        module.registry_changed();
+        tokio::time::advance(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        fixture.reads().0,
+        2,
+        "the five-second floor holds the burst"
+    );
+    module.pack_follow_reads_finished().await;
+    assert_eq!(
+        fixture.reads().0,
+        3,
+        "one round and one read despite two folders"
+    );
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(fixture.reads().0, 3, "no empty rounds");
+}
+
+#[tokio::test(start_paused = true)]
+async fn catalog_parent_comes_from_the_project_record_dependencies() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let parent = compiled_at(0, "90.0.0");
+    let pack = legal_project(|env| {
+        env["requires"]["packages"]["@cortexkit/memory-base"] = json!("=90.0.0")
+    });
+    let mut reply = record(&pack.pack, true);
+    let mut dependency = pack_identity(&parent.pack);
+    dependency["role"] = json!("base");
+    dependency["local"] = json!(true);
+    reply["dependencies"] = json!([dependency]);
+    fixture.record(reply);
+    fixture.serve(parent);
+    fixture.serve(pack);
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    assert_eq!(
+        saved(&module, &fixture.route.session).profile.state,
+        "resolved"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn resolved_catalog_rows_keep_only_the_decision_needed_by_a_rollback_reader() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let pack = legal_project(|_| {});
+    fixture.record(record(&pack.pack, true));
+    fixture.serve(pack);
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let row = fixture.row().1;
+    let cold = saved(&module, &fixture.route.session);
+    assert_eq!(cold.profile.state, "resolved");
+    assert!(cold.loaded.is_none());
+    assert!(crate::memory_categories::Categories::of_context(&cold)
+        .refused()
+        .is_some());
+    assert!(!row.contains("loading"));
+    if let Some(path) = std::env::var_os("MC_PROJECT_PACK_ROLLBACK_ROW") {
+        let path = std::path::PathBuf::from(path);
+        std::fs::write(&path, row).unwrap();
+        let pack = compiled_at(1, "90.0.0");
+        fixture.record(record(&pack.pack, true));
+        fixture.serve(pack);
+        fixture.setup(&module).await;
+        refresh(&module, &[&fixture.route.session]).await;
+        let context = saved(&module, &fixture.route.session);
+        assert_eq!(context.profile.version.as_deref(), Some("90.0.0"));
+        std::fs::write(path.with_file_name("newer-built-in.json"), fixture.row().1).unwrap();
+    }
+}

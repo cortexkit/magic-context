@@ -285,13 +285,23 @@ impl Replica {
             "total": total,
         });
         if level == "project" {
-            let context = self.store.as_ref().and_then(|conn| {
+            let packs = self.store.as_ref().and_then(|conn| {
                 let project = self.apps.projects.get(&owner)?;
                 let key =
                     crate::store::Store::latest_memory_context_in(conn, project.sessions.iter())?;
-                crate::store::Store::memory_context_in(conn, &key)
+                if let Some(packs) = self
+                    .snapshots
+                    .get(&key)
+                    .and_then(|snapshot| snapshot.meta.get("memory_packs"))
+                    .filter(|packs| packs["project"]["state"] == "loading")
+                {
+                    return Some(packs.clone());
+                }
+                let mut context = crate::store::Store::memory_context_in(conn, &key)?;
+                crate::memory_profile::project::attach_loaded(&mut context, &self.packs);
+                Some(super::memory_packs(Some(&context)))
             });
-            reply["memory_packs"] = super::memory_packs(context.as_ref());
+            reply["memory_packs"] = packs.unwrap_or_else(|| super::memory_packs(None));
         }
         if level == "global" {
             let pending: i64 = conn

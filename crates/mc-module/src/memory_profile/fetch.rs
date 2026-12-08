@@ -668,13 +668,22 @@ impl Loader {
     /// used if several are. Compiled packs are never held.
     #[cfg(test)]
     pub(crate) fn held(&self, id: &PackId) -> Option<Arc<Held>> {
+        self.held_matching(id, None)
+    }
+
+    pub(crate) fn held_matching(&self, id: &PackId, digest: Option<&str>) -> Option<Arc<Held>> {
         let state = self.lock();
         state
             .held
             .iter()
             .filter_map(|(key, (entry, used))| match (key, entry) {
                 (Key::Chain(chain), Entry::Chain(held))
-                    if chain.packs.last().is_some_and(|pin| pin.id == *id) =>
+                    if chain.packs.last().is_some_and(|pin| pin.id == *id)
+                        && digest.is_none_or(|digest| {
+                            held.profile
+                                .as_ref()
+                                .is_some_and(|profile| profile.digest == digest)
+                        }) =>
                 {
                     Some((held.clone(), *used))
                 }

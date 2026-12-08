@@ -1,9 +1,5 @@
-//! A session's memory context: its project, workspace and
-//! domain from Entorhinal, and the memory profile its agent pins. ck-mc reads
-//! it at the session's first Setup (or first `ctx_memory` call) and keeps a
-//! final choice for the session. An unread answer or unavailable pack is
-//! tried again. For a final choice, only the workspace is read again at Setup
-//! ([`read_workspace`]), because a project can move to another workspace.
+//! Entorhinal's context reads. The folder supplies the project, workspace,
+//! kind and project pack. The agent read supplies agent metadata only.
 //! Ported from the memory-levels card (`crates/mc-module/src/memory_context/`
 //! at `75adf757`).
 
@@ -19,7 +15,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::client::RunnerClient;
-use crate::memory_profile::{resolve, MemoryContext};
+#[cfg(test)]
+use crate::memory_profile::resolve;
+use crate::memory_profile::MemoryContext;
 
 pub(crate) type ProjectContext = cortexkit_agent_identity::ContextProjectReply;
 pub(crate) type SessionContext = cortexkit_agent_identity::ContextSessionReply;
@@ -47,35 +45,15 @@ pub(crate) fn snapshot_digest(project: &ProjectContext) -> String {
 /// A read that does not answer leaves a provisional choice: the bundled
 /// profile if the project didn't answer, or the project's default if the
 /// agent's pins couldn't be read.
+#[cfg(test)]
 pub(crate) async fn read<C: RunnerClient>(
     client: &C,
     session: &SessionRef,
     folder: &str,
     agent_id: Option<&str>,
 ) -> MemoryContext {
-    let project = read_one::<C, ProjectContext, _>(
-        client,
-        session,
-        Request::new(
-            "context.project",
-            ContextProjectParams::new(folder.to_owned()),
-        ),
-    )
-    .await;
-    let agent = match agent_id {
-        Some(agent) => {
-            read_one::<C, SessionContext, _>(
-                client,
-                session,
-                Request::new(
-                    "context.session",
-                    ContextSessionParams::new(agent.to_owned()),
-                ),
-            )
-            .await
-        }
-        None => ContextAnswer::NotAnswering,
-    };
+    let project = read_project(client, session, folder).await;
+    let agent = read_agent(client, session, agent_id).await;
     let mut context = resolve(&project, &agent, &crate::memory_profile::installed());
     // Entorhinal refuses `context.session` for a retired or merged agent
     // with `gone`; remember it so the session is not recorded for that
@@ -96,14 +74,12 @@ pub(crate) async fn read<C: RunnerClient>(
     context
 }
 
-/// The project and workspace Entorhinal places `folder` in now, or `None`
-/// when it doesn't answer or refuses (the session then keeps what it has).
-pub(crate) async fn read_workspace<C: RunnerClient>(
+pub(crate) async fn read_project<C: RunnerClient>(
     client: &C,
     session: &SessionRef,
     folder: &str,
-) -> Option<(Option<String>, Option<String>)> {
-    match read_one::<C, ProjectContext, _>(
+) -> ContextAnswer<ProjectContext> {
+    read_one(
         client,
         session,
         Request::new(
@@ -112,9 +88,71 @@ pub(crate) async fn read_workspace<C: RunnerClient>(
         ),
     )
     .await
-    {
-        ContextAnswer::Answer(project) => Some((project.project_id, project.workspace_id)),
-        _ => None,
+}
+
+pub(crate) async fn read_agent<C: RunnerClient>(
+    client: &C,
+    session: &SessionRef,
+    agent_id: Option<&str>,
+) -> ContextAnswer<SessionContext> {
+    let Some(agent) = agent_id else {
+        return ContextAnswer::NotAnswering;
+    };
+    read_one(
+        client,
+        session,
+        Request::new(
+            "context.session",
+            ContextSessionParams::new(agent.to_owned()),
+        ),
+    )
+    .await
+}
+
+pub(crate) fn apply_agent(
+    context: &mut MemoryContext,
+    asked: bool,
+    answer: ContextAnswer<SessionContext>,
+) {
+    if !asked {
+        return;
+    }
+    match answer {
+        ContextAnswer::Answer(reply) => {
+            context.agent_gone = false;
+            context.session_read_incomplete = false;
+            context.catalog_generations = serde_json::to_value(reply.catalog_generations)
+                .expect("catalog generations JSON")
+                .as_array()
+                .expect("catalog generations array")
+                .clone();
+            // Legacy project pins are diagnosable but never affect selection.
+            // The agent-role pack is applied separately from the project pack.
+            context.ignored_project_pins = reply
+                .pins
+                .iter()
+                .filter_map(|pin| {
+                    let pin = serde_json::to_value(pin).expect("pin JSON");
+                    (pin["kind"] == "memory-profile"
+                        && (pin["role"].is_null() || pin["role"] == "project"))
+                        .then(|| pin["name"].as_str().map(str::to_owned))
+                        .flatten()
+                })
+                .collect();
+            context.ignored_project_pins.sort_unstable();
+            context.ignored_project_pins.dedup();
+        }
+        ContextAnswer::Refused {
+            code: RefusalCode::Gone,
+            ..
+        } => {
+            context.agent_gone = true;
+            context.session_read_incomplete = false;
+            context.catalog_generations.clear();
+            context.ignored_project_pins.clear();
+        }
+        // A missing answer cannot undo a known retirement.
+        _ => context.session_read_incomplete = !context.agent_gone,
     }
 }
 

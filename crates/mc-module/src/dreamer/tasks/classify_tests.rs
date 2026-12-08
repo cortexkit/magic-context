@@ -1200,6 +1200,17 @@ fn applying_leaves_a_row_the_undo_history_cannot_record_unchanged() {
     // A tag no profile could declare: history snapshots check a tag's form.
     rows[0].tag = "dev-notes";
     let store = store(&rows);
+    // Keep the row eligible by category ID so this exercises the undo check,
+    // not the planner's exclusion of categories from a former pack.
+    store
+        .db
+        .with_connection(|conn| {
+            conn.execute(
+                "UPDATE memories SET category = 'swe:architecture' WHERE id = 1",
+                [],
+            )
+        })
+        .unwrap();
     let batch = &store.batches()[0];
     let mut entries = vec![(1, r#"importance="90""#)];
     entries.extend(confirmed(2));

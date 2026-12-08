@@ -198,6 +198,14 @@ impl Categories {
             .filter(|category| category.stream == Stream::Fact)
     }
 
+    /// Maintenance matches stored category IDs, not written tags, since
+    /// different packs can give the same tag to different categories.
+    pub(crate) fn fact_ids_json(profile: &Profile) -> String {
+        let categories = Self::of_profile(profile);
+        let ids: Vec<_> = categories.facts().map(|category| &category.id).collect();
+        serde_json::to_string(&ids).expect("category IDs are JSON")
+    }
+
     /// The older names the profile still knows, by name.
     pub fn older(&self) -> impl Iterator<Item = &str> {
         self.0.older.iter().map(String::as_str)
@@ -268,15 +276,62 @@ pub(crate) struct PackState<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<&'static str>,
+    pub reason: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<&'a Value>,
 }
 
 /// Describe the pack used for writes, not the pack used to render prompts.
 /// A refused choice must not report the coding pack that renders in its place.
 pub(crate) fn pack_state(context: Option<&MemoryContext>) -> PackState<'_> {
-    const NOT_HERE: &str = "This session's memory pack is not on this computer";
+    use crate::memory_profile::project::{self, LOADING_REASON};
+
     let pin = context.map(|context| &context.profile);
-    let (state, reason) = match pin.map(|pin| pin.state.as_str()) {
+    let (state, reason) = state(context);
+    let (state, reason) = if context.is_some_and(|context| context.loading) {
+        ("loading", Some(LOADING_REASON))
+    } else if state == "unavailable" {
+        (state, context.and_then(project::reason_at).or(reason))
+    } else {
+        (state, reason)
+    };
+    let mut origin = context.and_then(project::origin);
+    let raw = pin.and_then(|pin| pin.pin.as_ref());
+    let name = pin.and_then(|pin| pin.name.as_deref());
+    let version = pin.and_then(|pin| pin.version.as_deref());
+    let has_catalog = context.is_some_and(|context| context.loaded.is_some());
+    let (name, version) = if reason.is_some() {
+        (
+            name.or_else(|| raw.and_then(|raw| raw["name"].as_str())),
+            version.or_else(|| raw.and_then(|raw| raw["version"].as_str())),
+        )
+    } else if has_catalog {
+        (name, version)
+    } else if let Some((name, version)) = crate::memory_profile::bundled_identity(name) {
+        origin = origin.map(|_| "built_in");
+        (Some(name), Some(version))
+    } else {
+        (name, version)
+    };
+    let publisher = raw
+        .and_then(|raw| raw.get("publisher"))
+        .filter(|publisher| origin == Some("catalog") && publisher.is_object());
+    PackState {
+        state,
+        name,
+        version,
+        reason,
+        origin,
+        publisher,
+    }
+}
+
+fn state(context: Option<&MemoryContext>) -> (&'static str, Option<&'static str>) {
+    use crate::memory_profile::project::NOT_HERE;
+
+    match context.map(|context| context.profile.state.as_str()) {
         Some("unresolved") => (
             "unresolved",
             Some("This project's category has no memory pack on this computer"),
@@ -298,31 +353,12 @@ pub(crate) fn pack_state(context: Option<&MemoryContext>) -> PackState<'_> {
                 ("chosen", None)
             }
         }
-    };
-    let name = pin.and_then(|pin| pin.name.as_deref());
-    let version = pin.and_then(|pin| pin.version.as_deref());
-    let (name, version) = if reason.is_none() {
-        crate::memory_profile::bundled_identity(name).map_or((name, version), |(name, version)| {
-            (Some(name), Some(version))
-        })
-    } else {
-        let raw = pin.and_then(|pin| pin.pin.as_ref());
-        (
-            name.or_else(|| raw.and_then(|raw| raw["name"].as_str())),
-            version.or_else(|| raw.and_then(|raw| raw["version"].as_str())),
-        )
-    };
-    PackState {
-        state,
-        name,
-        version,
-        reason,
     }
 }
 
 /// The refusal reason, before the tool appends the outcome of the call.
 pub(crate) fn refusal(context: &MemoryContext) -> Option<&'static str> {
-    pack_state(Some(context)).reason
+    state(Some(context)).1
 }
 
 /// Ranked tags first, by rank, then the others by name.
