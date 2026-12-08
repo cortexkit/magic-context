@@ -1,0 +1,19 @@
+{
+  "name": "memories-fit-not-ready",
+  "request": {
+    "method": "memories.fit",
+    "params": {
+      "project": "pj-sample"
+    }
+  },
+  "response": {
+    "error": {
+      "code": "transient",
+      "detail": {
+        "class": "transient",
+        "retry_after_ms": 2000
+      },
+      "message": "The memory selection is not ready yet. Try again in a moment."
+    }
+  }
+}

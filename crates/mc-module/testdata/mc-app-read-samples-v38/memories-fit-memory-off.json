@@ -1,0 +1,64 @@
+{
+  "name": "memories-fit-memory-off",
+  "request": {
+    "method": "memories.fit",
+    "params": {
+      "project": "pj-sample",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "candidates": [],
+      "counts": {
+        "hidden": 0,
+        "left_out": 0,
+        "on_mural": 0,
+        "shown": 0
+      },
+      "current": {
+        "chosen_at_ms": 1699999999999
+      },
+      "limit": {
+        "source": "setting",
+        "tokens": 500
+      },
+      "memory": "off",
+      "mural": "off",
+      "next": null,
+      "op": "memories.fit",
+      "pool": {
+        "minimum_tokens": {
+          "global": 1406,
+          "project": 1687,
+          "workspace": 562
+        },
+        "profile_fixed_tokens": 4000,
+        "total_tokens": 4500,
+        "updates_allowance_tokens": 1125
+      },
+      "project": "pj-sample",
+      "schema": 1,
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      },
+      "tokenizer": {
+        "kind": "exact",
+        "model": "anthropic/claude-opus-5-5"
+      },
+      "used_tokens": {
+        "global": 0,
+        "project": 0,
+        "total": 0,
+        "workspace": 0
+      }
+    }
+  }
+}
