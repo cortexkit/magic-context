@@ -466,9 +466,14 @@ fn placeholder(
         params![chat.name.harness, chat.name.session],
         |row| crate::store::read_unsigned::<u64>(row, 0),
     )?.min(chat.messages.saturating_sub(1));
+    let runner = chat.runner.as_deref().map_err(|why| *why)?;
+    let recorded_cut = Store::open_for_move(&pair.sessions)?
+        .move_source_cut(Some(runner), &chat.name.harness, &chat.name.session)?
+        .unwrap_or(cut)
+        .min(cut);
     let mut statement = conn.prepare("SELECT sequence,start_message,end_message FROM compartments WHERE harness=?1 AND session_id=?2 ORDER BY start_message,end_message")?;
     let mut ranges = statement.query(params![chat.name.harness, chat.name.session])?;
-    let mut next = cut + 1;
+    let mut next = 1;
     let mut sequence = 0u64;
     let mut uncovered = Vec::new();
     while let Some(row) = ranges.next()? {
@@ -483,16 +488,25 @@ fn placeholder(
     if next < chat.messages {
         uncovered.push((next, chat.messages - 1));
     }
-    if uncovered
-        .iter()
-        .map(|(from, through)| through - from + 1)
-        .sum::<u64>()
-        != count
-    {
+    let mut interior_count = 0;
+    let mut tail_count = 0;
+    let mut tail = Vec::new();
+    for (from, through) in uncovered {
+        interior_count += (through.min(cut) + 1).saturating_sub(from.max(recorded_cut + 1));
+        if through > cut {
+            let from = from.max(cut + 1);
+            tail_count += through - from + 1;
+            tail.push((from, through));
+        }
+    }
+    if tail_count + interior_count != count {
+        return Err("saved summary gaps disagree with move.check".into());
+    }
+    if interior_count != 0 {
         // A visible interior gap is not something wrap-up can cover.
         return Ok(None);
     }
-    let [(from, through)] = uncovered.as_slice() else {
+    let [(from, through)] = tail.as_slice() else {
         return Ok(None);
     };
     let marker = "rehearsal placeholder";

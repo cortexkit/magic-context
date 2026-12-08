@@ -423,6 +423,30 @@ fn harness_switch_generate_measurement_copies() -> Result<()> {
 }
 
 #[test]
+fn harness_switch_rehearsal_explains_only_recorded_cut_disagreements() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pair = populate(dir.path())?;
+    let chat = Chat {
+        name: name(SEVERAL_GAPS),
+        messages: 9,
+        runner: Ok("thalamus-harness".into()),
+    };
+    let coordinates = selection::coordinates(&pair, &chat)?;
+    // The source cuts through 1, but the mover would cut through 7.
+    // Entry 4 in that interval accounts for the one extra obstacle.
+    assert!(placeholder(&pair, &chat, &coordinates, 2)?.is_none());
+    for wrong_count in [1, 3] {
+        assert_eq!(
+            placeholder(&pair, &chat, &coordinates, wrong_count)
+                .unwrap_err()
+                .to_string(),
+            "saved summary gaps disagree with move.check"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn harness_switch_rehearsal_generated_stores_and_red_controls() -> Result<()> {
     std::fs::create_dir_all(scratch_root())?;
     let scratch = scratch_root().canonicalize()?;
