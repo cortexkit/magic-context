@@ -493,7 +493,7 @@ async fn recorded_pages_reach_the_real_mover_through_the_service() {
     let check = replay_outcome(&module, MOVE_CHECK).await.unwrap();
     assert_eq!(
         check,
-        json!({"state": "done", "ok": true, "messages": 2, "summaries": 1})
+        json!({"state": "done", "ok": true, "messages": 2, "summaries": 1, "hidden_unsummarized": 0})
     );
     assert_eq!(snapshot(path), before);
     let run = replay_outcome(&module, MOVE_RUN).await.unwrap();

@@ -427,9 +427,10 @@ fn summarize_check(answer: &Outcome) -> Result<Value> {
             }
             Ok(json!({"code":code(&refusal.code)?, "cause":cause}))
         }
-        Ok(value) if value["state"] == "done" && value["ok"] == true => {
-            Ok(json!({"code":"ok", "summaries":value["summaries"], "messages":value["messages"]}))
-        }
+        Ok(value) if value["state"] == "done" && value["ok"] == true => Ok(
+            json!({"code":"ok", "summaries":value["summaries"], "messages":value["messages"],
+                "hidden_unsummarized":value["hidden_unsummarized"]}),
+        ),
         Ok(value) if value["state"] == "done" && value["ok"] == false => {
             let mut obstacles = BTreeMap::new();
             for obstacle in value["obstacles"]
@@ -444,7 +445,8 @@ fn summarize_check(answer: &Outcome) -> Result<Value> {
             if obstacles.is_empty() {
                 return Err("move.check refused without obstacles".into());
             }
-            Ok(json!({"code":"obstacles", "obstacles":obstacles}))
+            Ok(json!({"code":"obstacles", "obstacles":obstacles,
+                "hidden_unsummarized":value["hidden_unsummarized"]}))
         }
         Ok(_) => Err("unrecognized move.check answer".into()),
     }
@@ -457,9 +459,16 @@ fn placeholder(
     count: u64,
 ) -> Result<Option<ValidatedCompartment>> {
     let conn = read_db(&pair.context)?;
+    // The synthetic destination list preserves source ordinals. Wrap-up
+    // summarizes only its tail, not older gaps on either side of the saved cut.
+    let cut = conn.query_row(
+        "SELECT COALESCE((SELECT end_message FROM compartments WHERE harness=?1 AND session_id=?2 ORDER BY sequence DESC LIMIT 1),0)",
+        params![chat.name.harness, chat.name.session],
+        |row| crate::store::read_unsigned::<u64>(row, 0),
+    )?.min(chat.messages.saturating_sub(1));
     let mut statement = conn.prepare("SELECT sequence,start_message,end_message FROM compartments WHERE harness=?1 AND session_id=?2 ORDER BY start_message,end_message")?;
     let mut ranges = statement.query(params![chat.name.harness, chat.name.session])?;
-    let mut next = 1u64;
+    let mut next = cut + 1;
     let mut sequence = 0u64;
     let mut uncovered = Vec::new();
     while let Some(row) = ranges.next()? {
@@ -480,7 +489,8 @@ fn placeholder(
         .sum::<u64>()
         != count
     {
-        return Err("saved summary gaps disagree with move.check".into());
+        // A visible interior gap is not something wrap-up can cover.
+        return Ok(None);
     }
     let [(from, through)] = uncovered.as_slice() else {
         return Ok(None);

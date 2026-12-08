@@ -1021,6 +1021,39 @@ impl Store {
         })
     }
 
+    pub(crate) fn move_source_cut(
+        &self,
+        runner: Option<&str>,
+        harness: &str,
+        session: &str,
+    ) -> rusqlite::Result<Option<u64>> {
+        let connection = self.lock();
+        let read_cut = |row: &rusqlite::Row<'_>| {
+            row.get::<_, Option<i64>>(0)?
+                .map(|_| read_unsigned(row, 0))
+                .transpose()
+        };
+        if let Some(runner) = runner {
+            return connection
+                .query_row(
+                    "SELECT json_extract(state, '$.cut') FROM sessions
+                     WHERE runner=?1 AND harness=?2 AND session=?3",
+                    params![runner, harness, session],
+                    read_cut,
+                )
+                .optional()
+                .map(Option::flatten);
+        }
+        // The offline request has no source runner. If more than one has a
+        // recorded cut for the name, accept only gaps hidden under all of them.
+        connection.query_row(
+            "SELECT MIN(json_extract(state, '$.cut')) FROM sessions
+             WHERE harness=?1 AND session=?2",
+            params![harness, session],
+            read_cut,
+        )
+    }
+
     pub(crate) fn has_saved_wrapup_target(&self, key: &SessionRef) -> bool {
         self.lock()
             .query_row(

@@ -1593,8 +1593,11 @@ where
             }
             summaries
         };
-        let report = crate::move_in::inspect_runner_list(&db, &store, &request)
-            .map_err(|error| Refusal::new(list::LIST_UNREADABLE, error, None))?;
+        let report = crate::move_in::inspect_runner_list_at(
+            &db, &store, &request, Some(&params.source.runner),
+        )
+        .map_err(|error| Refusal::new(list::LIST_UNREADABLE, error, None))?;
+        let hidden = report.hidden_unsummarized;
         // The inspection names every kind of obstacle it looks for, with a
         // count; only those it found count.
         let obstacles: Vec<Value> = report
@@ -1611,9 +1614,9 @@ where
                 .iter()
                 .filter(|row| row.entry.is_some())
                 .count();
-            json!({"state": "done", "ok": true, "messages": messages, "summaries": summaries})
+            json!({"state": "done", "ok": true, "messages": messages, "summaries": summaries, "hidden_unsummarized": hidden})
         } else {
-            json!({"state": "done", "ok": false, "obstacles": obstacles})
+            json!({"state": "done", "ok": false, "obstacles": obstacles, "hidden_unsummarized": hidden})
         })
     })
     .await
@@ -1905,7 +1908,9 @@ where
         // The mover's own records change what the gate will answer for both
         // names once learned; its start and end wake whoever follows them.
         gate.wake(&names);
-        let moved = crate::move_in::move_in(db, &store, &config, &request).map_err(mover_refusal);
+        let moved =
+            crate::move_in::move_in_from_runner(db, &store, &config, &request, &work.source.runner)
+                .map_err(mover_refusal);
         gate.wake(&names);
         if moved.is_ok() {
             if let Some(put_back) = &mut put_back {

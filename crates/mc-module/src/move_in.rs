@@ -145,10 +145,19 @@ pub fn inspect_runner_list(
     store: &Store,
     request: &MoveRequest,
 ) -> Result<crate::move_renumber::RunnerMoveObstacles, String> {
+    inspect_runner_list_at(db, store, request, None)
+}
+
+pub(crate) fn inspect_runner_list_at(
+    db: &ContextDb,
+    store: &Store,
+    request: &MoveRequest,
+    source_runner: Option<&str>,
+) -> Result<crate::move_renumber::RunnerMoveObstacles, String> {
     if !request.source_runner_entries {
         return Err("invalid_request: runner inspection requires source_runner_entries".into());
     }
-    Ok(runner::inspect(db, store, request))
+    Ok(runner::inspect(db, store, request, source_runner))
 }
 
 /// What the runner's move tool installs. `ck-mc move-in` prints it as JSON.
@@ -277,7 +286,7 @@ pub fn move_in(
 ) -> Result<Moved, String> {
     request.check_runner_move_name()?;
     if request.source_runner_entries {
-        return runner::move_in(db, store, config, request);
+        return runner::move_in(db, store, config, request, None);
     }
     if request
         .source_session
@@ -464,6 +473,17 @@ pub fn move_in(
         late_source_rows: Default::default(),
         source_advanced: false,
     })
+}
+
+pub(crate) fn move_in_from_runner(
+    db: ContextDb,
+    store: &Store,
+    config: &Config,
+    request: &MoveRequest,
+    source_runner: &str,
+) -> Result<Moved, String> {
+    request.check_runner_move_name()?;
+    runner::move_in(db, store, config, request, Some(source_runner))
 }
 
 /// The refusal [`refuse_retired`] gives.

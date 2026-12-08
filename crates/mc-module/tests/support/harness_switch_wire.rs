@@ -434,7 +434,7 @@ async fn prefrontal_checks_and_moves_a_chat_over_the_real_wire_and_no_other_modu
     let checked: Value = serde_json::from_str(&checked).unwrap();
     assert_eq!(
         checked,
-        json!({"result": {"state": "done", "ok": true, "messages": 6, "summaries": 1}})
+        json!({"result": {"state": "done", "ok": true, "messages": 6, "summaries": 1, "hidden_unsummarized": 0}})
     );
 
     let moved = machine.settle(MOVE_RUN, &request).await;

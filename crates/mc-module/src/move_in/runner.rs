@@ -51,6 +51,7 @@ enum Prepared {
 
 struct RunnerMove<'a> {
     request: &'a MoveRequest,
+    source_runner: Option<&'a str>,
     source: &'a str,
     session_id: &'a str,
     progress_key: String,
@@ -59,12 +60,13 @@ struct RunnerMove<'a> {
 }
 
 impl<'a> RunnerMove<'a> {
-    fn new(request: &'a MoveRequest) -> Self {
+    fn new(request: &'a MoveRequest, source_runner: Option<&'a str>) -> Self {
         let target = &request.session;
         let source = request.source_harness.as_deref().unwrap_or(&target.harness);
         let session_id = request.source_session.as_deref().unwrap_or(&target.session);
         Self {
             request,
+            source_runner,
             source,
             session_id,
             progress_key: progress_key(source, session_id),
@@ -331,6 +333,7 @@ impl<'a> RunnerMove<'a> {
         }
         let Self {
             request,
+            source_runner,
             source,
             session_id,
             progress_key,
@@ -406,19 +409,29 @@ impl<'a> RunnerMove<'a> {
         }
         let plan = Plan::default();
         plan.guard(&[session_id, &target.session]);
+        let last: Option<i64> = conn.query_row(
+            "SELECT end_message FROM compartments WHERE session_id=?1 AND harness=?2 ORDER BY sequence DESC LIMIT 1",
+            params![session_id, source], |row| row.get(0),
+        ).optional().map_err(|e| e.to_string())?;
+        let cut = last.and_then(|end| numbering.runner_cut(end));
+        let hidden_cut = if numbering.translates_ids() {
+            let source_cut = store
+                .move_source_cut(*source_runner, source, session_id)
+                .map_err(|error| format!("state_read_failed: {error}"))?;
+            numbering.hidden_cut(cut, source_cut)
+        } else {
+            0
+        };
         let mut record = crate::move_renumber::plan_with_report(
             conn,
             (source, session_id),
             &numbering,
             &plan,
             Some((&target.harness, &target.session)),
+            hidden_cut,
             report,
         )?;
-        let last: Option<i64> = conn.query_row(
-            "SELECT end_message FROM compartments WHERE session_id=?1 AND harness=?2 ORDER BY sequence DESC LIMIT 1",
-            params![session_id, source], |row| row.get(0),
-        ).optional().map_err(|e| e.to_string())?;
-        record["cut"] = json!(last.and_then(|end| numbering.runner_cut(end)));
+        record["cut"] = json!(cut);
         record["target"] = json!(target);
         plan_rekey(
             conn,
@@ -449,9 +462,10 @@ pub(super) fn inspect(
     db: &ContextDb,
     store: &Store,
     request: &MoveRequest,
+    source_runner: Option<&str>,
 ) -> crate::move_renumber::RunnerMoveObstacles {
     let report = RefCell::new(crate::move_renumber::RunnerMoveObstacles::default());
-    let movement = RunnerMove::new(request);
+    let movement = RunnerMove::new(request, source_runner);
     let prepared = db.with_connection(|conn| {
         if request.changes_name() {
             movement.check_entry(conn, &db.path)?;
@@ -491,6 +505,7 @@ pub(super) fn inspect(
             }
         }
         Ok(Prepared::Resume { record, .. }) => {
+            report.hidden_unsummarized = record["hidden_unsummarized"].as_u64().unwrap_or(0);
             report.unmapped_search_rows = record["unmapped_search_rows"].as_u64().unwrap_or(0);
             report.fallback_ranges = record["fallback_ranges"].as_u64().unwrap_or(0);
             report.consolidated_blocks = record["consolidated_blocks"].as_u64().unwrap_or(0);
@@ -512,9 +527,10 @@ pub(super) fn move_in(
     store: &Store,
     config: &Config,
     request: &MoveRequest,
+    source_runner: Option<&str>,
 ) -> Result<Moved, String> {
     let db = Arc::new(db);
-    let movement = RunnerMove::new(request);
+    let movement = RunnerMove::new(request, source_runner);
     let result = run(&db, store, config, &movement);
     result.map_err(|error| {
         // The status in the database, not whether the caller got past a
@@ -749,6 +765,9 @@ fn run(
         "tag_checkpoint": reply.tag_checkpoint, "cut": cut_mid,
         "view_version": reply.view.version, "view_checksum": reply.view.checksum, "moved_at": moved_at,
     });
+    if let Some(hidden) = progress["hidden_unsummarized"].as_u64() {
+        fence["hidden_unsummarized"] = hidden.into();
+    }
     if let Some(previous_move) = previous_move {
         fence["previous_move"] = previous_move;
     }
@@ -860,6 +879,18 @@ fn run(
     } else {
         super::take_back_if_retired(store, target, fenced)?
     };
+    if finalized {
+        if let Some(hidden_unsummarized) =
+            progress["hidden_unsummarized"].as_u64().filter(|n| *n > 0)
+        {
+            tracing::info!(
+                harness = source,
+                session = session_id,
+                hidden_unsummarized,
+                "ck-mc move-in: kept entries already hidden without a summary"
+            );
+        }
+    }
     let removed_search_rows = late.removed_search_rows;
     let report_late = late.any() || removed_search_rows != 0;
     if late.any() {

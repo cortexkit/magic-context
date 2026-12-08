@@ -90,7 +90,7 @@ async fn round_trip(changes: &str, dead_endpoints: &[(usize, &str, bool)]) {
         let before = stores(path);
         assert_eq!(
             outcome_module(&service, MOVE_CHECK, &args).await.unwrap(),
-            json!({"state":"done", "ok":true, "messages":NEWEST, "summaries":RANGES.len()})
+            json!({"state":"done", "ok":true, "messages":NEWEST, "summaries":RANGES.len(), "hidden_unsummarized":0})
         );
         assert_eq!(stores(path), before, "move.check wrote to a store");
         let done = outcome_module(&service, MOVE_RUN, &args).await.unwrap();
@@ -184,7 +184,7 @@ async fn refuses(changes: &str, count: u64, first: (u64, &str, u64)) {
     let before = stores(path);
     assert_eq!(
         outcome_module(&service, MOVE_CHECK, &args).await.unwrap(),
-        json!({"state":"done", "ok":false, "obstacles":[{"code":"ordinal_mismatch", "count":count}]}),
+        json!({"state":"done", "ok":false, "obstacles":[{"code":"ordinal_mismatch", "count":count}], "hidden_unsummarized":0}),
         "move.check must count the unproven boundaries"
     );
     assert_eq!(

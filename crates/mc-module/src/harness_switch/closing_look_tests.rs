@@ -58,7 +58,9 @@ async fn closing_1206_a_chat_moved_into_can_be_moved_on() {
     forward_done(&fixture).await;
     assert_eq!(
         fixture.settle(MOVE_CHECK, &reverse("s2")).await,
-        Ok(json!({"state": "done", "ok": true, "messages": 5, "summaries": 1}))
+        Ok(
+            json!({"state": "done", "ok": true, "messages": 5, "summaries": 1, "hidden_unsummarized": 0})
+        )
     );
     let moved = fixture.settle(MOVE_RUN, &reverse("s2")).await.unwrap();
     assert_eq!(moved["state"], "done", "{moved}");
@@ -80,9 +82,11 @@ async fn closing_1206_a_chat_moved_into_that_ran_can_be_moved_on() {
     fixture.module.idle(&destination()).await.unwrap();
     assert_eq!(
         fixture.outcome(MOVE_CHECK, &reverse("s2")).await,
-        Ok(json!({"state": "done", "ok": false, "obstacles": [
-            {"code": "summaries_do_not_reach_newest", "count": 4},
-        ]}))
+        Ok(
+            json!({"state": "done", "ok": false, "hidden_unsummarized": 0, "obstacles": [
+                {"code": "summaries_do_not_reach_newest", "count": 4},
+            ]})
+        )
     );
 }
 
@@ -308,7 +312,9 @@ async fn closing_1206_what_a_check_answers_in_each_move_state() {
     let before = fixture.dump();
     assert_eq!(
         fixture.settle(MOVE_CHECK, &forward("s2")).await,
-        Ok(json!({"state": "done", "ok": true, "messages": 6, "summaries": 0}))
+        Ok(
+            json!({"state": "done", "ok": true, "messages": 6, "summaries": 0, "hidden_unsummarized": 0})
+        )
     );
     // The new chat ran: the old chat moved, and its move's reply is gone.
     fixture
@@ -333,7 +339,9 @@ async fn closing_1206_what_a_check_answers_in_each_move_state() {
     fixture.restart();
     assert_eq!(
         fixture.settle(MOVE_CHECK, &forward("s5")).await,
-        Ok(json!({"state": "done", "ok": true, "messages": 6, "summaries": 0}))
+        Ok(
+            json!({"state": "done", "ok": true, "messages": 6, "summaries": 0, "hidden_unsummarized": 0})
+        )
     );
 }
 

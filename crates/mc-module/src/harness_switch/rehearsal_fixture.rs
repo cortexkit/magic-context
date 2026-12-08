@@ -18,6 +18,7 @@ const NO_ROWS: (&str, &str) = ("pi", "fixture-no-rows");
 const GAP: (&str, &str) = ("pi", "fixture-coordinate-gap");
 const NO_TIP: (&str, &str) = ("pi", "fixture-tip-disagrees");
 const ADJACENT_END: (&str, &str) = ("pi", "fixture-adjacent-summary-end");
+const OWNER_END_GAP: (&str, &str) = ("runner", "fixture-owner-end-hidden-gap");
 const MISMATCHED_END: (&str, &str) = ("pi", "fixture-mismatched-summary-end");
 const DEAD_BOUNDARY: (&str, &str) = ("opencode2", "fixture-dead-boundary");
 const LIVE_BOUNDARY: (&str, &str) = ("opencode2", "fixture-live-boundary");
@@ -148,6 +149,7 @@ fn populate(dir: &Path) -> Result<Pair> {
         (GAP, 4, &[][..]),
         (NO_TIP, 4, &[][..]),
         (ADJACENT_END, 13, &[(1, 3), (4, 9), (10, 12)][..]),
+        (OWNER_END_GAP, 10, &[(1, 3), (5, 7)][..]),
         (MISMATCHED_END, 130, &[(1, 12)][..]),
         (DEAD_BOUNDARY, BOUNDARY_MESSAGES, &BOUNDARY_RANGES[..]),
         (LIVE_BOUNDARY, BOUNDARY_MESSAGES, &BOUNDARY_RANGES[..]),
@@ -162,12 +164,45 @@ fn populate(dir: &Path) -> Result<Pair> {
                 [id],
             )?;
         }
+        if chat == OWNER_END_GAP {
+            // The stored end names the assistant just before its generated
+            // result. The following user entry is outside both summaries.
+            tx.execute(
+                "UPDATE message_history_source SET role='assistant',
+                    message_id=CASE WHEN message_ordinal=3 THEN 'gfixture.3' ELSE message_id END
+                 WHERE session_id=?1 AND harness=?2 AND message_ordinal IN (2,3,5)",
+                params![id, harness],
+            )?;
+            tx.execute(
+                "UPDATE message_history_fts SET role='assistant',
+                    message_id=CASE WHEN message_ordinal=3 THEN 'gfixture.3' ELSE message_id END
+                 WHERE session_id=?1 AND message_ordinal IN (2,3,5)",
+                [id],
+            )?;
+        }
         tx.commit()?;
-        store.save(&key, &Durable::default())?;
+        let cut = match chat {
+            TAIL | OWNER_END_GAP => Some(7),
+            SEVERAL_GAPS => Some(1),
+            _ => None,
+        };
+        store.save(
+            &key,
+            &Durable {
+                cut,
+                version: u64::from(cut.is_some()),
+                newest_applied: u64::from(cut.is_some()),
+                ..Durable::default()
+            },
+        )?;
         let tip = if chat == NO_TIP { size - 1 } else { size };
         let index: Vec<_> = (1..=tip)
             .map(|ordinal| crate::app_read::IndexRow {
-                mid: format!("s{ordinal}"),
+                mid: if chat == OWNER_END_GAP && ordinal == 3 {
+                    "gfixture.3".into()
+                } else {
+                    format!("s{ordinal}")
+                },
                 ordinal: ordinal as u64,
                 at_ms: 1,
             })
@@ -185,6 +220,7 @@ fn populate(dir: &Path) -> Result<Pair> {
                     "s{}",
                     match chat {
                         ADJACENT_END if index == 1 => last - 1,
+                        OWNER_END_GAP if index == 0 => last - 1,
                         // Keep the start exact but put the end beyond the one-entry allowance.
                         MISMATCHED_END => last - 2,
                         _ => *last,
@@ -446,6 +482,7 @@ fn harness_switch_rehearsal_generated_stores_and_red_controls() -> Result<()> {
         GAP,
         NO_TIP,
         ADJACENT_END,
+        OWNER_END_GAP,
     ];
     let (chats, _) = selection::census(&pair)?;
     let pick = || {
@@ -487,7 +524,15 @@ fn harness_switch_rehearsal_generated_stores_and_red_controls() -> Result<()> {
     );
     assert!(startup.longest_hold_ms > 0.0);
     assert_eq!(report.census["pi"].adjacent_summary_end, 1);
-    for chat in [LARGE, TAIL, CLAUDE, BROCA, FIRST_WRAP, ADJACENT_END] {
+    for chat in [
+        LARGE,
+        TAIL,
+        CLAUDE,
+        BROCA,
+        FIRST_WRAP,
+        ADJACENT_END,
+        OWNER_END_GAP,
+    ] {
         assert!(rows_for(&report, chat).next().is_some());
         for row in rows_for(&report, chat) {
             assert_eq!(
@@ -507,6 +552,12 @@ fn harness_switch_rehearsal_generated_stores_and_red_controls() -> Result<()> {
     let tail = rows_for(&report, TAIL).next().unwrap();
     assert_eq!(tail.check["obstacles"][WRAPUP_REQUIRED], 16);
     assert_eq!(tail.wrap_up, "placeholder");
+    let owner_gap = rows_for(&report, OWNER_END_GAP).next().unwrap();
+    assert_eq!(owner_gap.check["obstacles"], json!({WRAPUP_REQUIRED: 2}));
+    assert_eq!(owner_gap.check["hidden_unsummarized"], 1);
+    assert_eq!(owner_gap.prepared_check["code"], "ok");
+    assert_eq!(owner_gap.prepared_check["hidden_unsummarized"], 1);
+    assert_eq!(owner_gap.wrap_up, "placeholder");
     let first_wrap = rows_for(&report, FIRST_WRAP).next().unwrap();
     assert_eq!(first_wrap.check["obstacles"][WRAPUP_REQUIRED], 7);
     assert_eq!(first_wrap.wrap_up, "placeholder");
@@ -745,7 +796,7 @@ fn harness_switch_rehearsal_heals_only_dead_summary_boundaries() -> Result<()> {
         .expect("the dead-boundary candidate must be tried");
     assert_eq!(
         healed.check,
-        json!({"code":"ok", "summaries":BOUNDARY_RANGES.len(), "messages":BOUNDARY_MESSAGES}),
+        json!({"code":"ok", "summaries":BOUNDARY_RANGES.len(), "messages":BOUNDARY_MESSAGES, "hidden_unsummarized":0}),
         "the dead-boundary candidate must pass move.check"
     );
     assert_eq!(healed.run["code"], "done");
@@ -758,7 +809,7 @@ fn harness_switch_rehearsal_heals_only_dead_summary_boundaries() -> Result<()> {
         .expect("the live-boundary candidate must be tried");
     assert_eq!(
         refused.check,
-        json!({"code":"obstacles", "obstacles":{"ordinal_mismatch":2}}),
+        json!({"code":"obstacles", "obstacles":{"ordinal_mismatch":2}, "hidden_unsummarized":0}),
         "the live-boundary candidate must refuse IDs present at other ordinals"
     );
     assert!(refused.prepared_check.is_null());

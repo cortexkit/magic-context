@@ -2081,6 +2081,7 @@ const TEMPLATE_DATA = [
 "channel2 intent cleared because the subagent run is terminal",
 "channel2 subagent run-state check failed; refusing delivery:",
 "channel2 terminal-run claim release failed; lease will heal:",
+"ck-mc move-in: kept entries already hidden without a summary",
 "ck-mc: attribution: a child runs without an attribution fact",
 "ck-mc: deleted the files of an agent-data cut that has ended",
 "ck-mc: dreamer: a run carried over tokens from account waits",

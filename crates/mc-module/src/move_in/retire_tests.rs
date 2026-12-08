@@ -15,6 +15,7 @@ fn run_legacy_runner_stage(fixture: &Fixture, request: &MoveRequest) -> Result<M
         &Store::open(&fixture.path("sessions.db"))?,
         &crate::pass::Settings::default().into(),
         request,
+        None,
     )
 }
 

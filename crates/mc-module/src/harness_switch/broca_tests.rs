@@ -541,7 +541,7 @@ async fn a_summary_only_of_the_dropped_row_blocks_the_check_without_writes() {
     let check = replay_outcome(&module, MOVE_CHECK).await.unwrap();
     assert_eq!(
         check,
-        json!({"state": "done", "ok": false, "obstacles": [{"code": obstacle, "count": 1}]})
+        json!({"state": "done", "ok": false, "obstacles": [{"code": obstacle, "count": 1}], "hidden_unsummarized": 0})
     );
     assert_eq!(fixture.dump(), before);
     assert!(replay.replies.lock().unwrap().is_empty());
@@ -559,7 +559,7 @@ async fn service_checks_and_moves_the_recorded_pages_like_the_direct_mover() {
     let check = replay_outcome(&module, MOVE_CHECK).await.unwrap();
     assert_eq!(
         check,
-        json!({"state": "done", "ok": true, "messages": 4, "summaries": 2})
+        json!({"state": "done", "ok": true, "messages": 4, "summaries": 2, "hidden_unsummarized": 0})
     );
     assert_eq!(fixture.dump(), before);
 

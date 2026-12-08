@@ -914,8 +914,7 @@ impl Numbering {
 
     pub(crate) fn runner_cut(&self, ordinal: i64) -> Option<(u64, &str)> {
         // A same-id move deliberately keeps its old cut, even through the
-        // newest entry. For a translated move the coverage check guarantees
-        // the predecessor is summarized; still never let the cut hide newest.
+        // newest entry. A translated move must leave the newest entry visible.
         let Some(newest) = self.translated_newest else {
             return self.cut(ordinal);
         };
@@ -923,6 +922,16 @@ impl Numbering {
         self.runner_mids
             .get(&entry)
             .map(|mid| (entry, mid.as_str()))
+    }
+
+    pub(crate) fn hidden_cut(&self, cut: Option<(u64, &str)>, source_cut: Option<u64>) -> u64 {
+        let cut = cut.map_or(0, |(entry, _)| entry);
+        // Compare in destination coordinates, including added rows that belong
+        // to the source cut's entry. A wrap-up may advance the destination cut,
+        // but only its covered entries may disappear from the visible tail.
+        source_cut.map_or(cut, |source| {
+            cut.min(self.position(i64::try_from(source).unwrap_or(i64::MAX)) as u64)
+        })
     }
 
     fn destination_mid(&self, entry: i64) -> Option<&str> {
@@ -1277,7 +1286,15 @@ pub(crate) fn plan_renumber(
     plan: &crate::move_batches::Plan,
     destination: Option<(&str, &str)>,
 ) -> Result<Value, String> {
-    plan_with_report(conn, (harness, session), numbering, plan, destination, None)
+    plan_with_report(
+        conn,
+        (harness, session),
+        numbering,
+        plan,
+        destination,
+        0,
+        None,
+    )
 }
 
 pub(crate) fn plan_with_report(
@@ -1286,6 +1303,7 @@ pub(crate) fn plan_with_report(
     numbering: &Numbering,
     plan: &crate::move_batches::Plan,
     destination: Option<(&str, &str)>,
+    hidden_cut: u64,
     obstacles: Option<&std::cell::RefCell<RunnerMoveObstacles>>,
 ) -> Result<Value, String> {
     let stats = std::cell::RefCell::new(serde_json::json!({"summary_endpoints": []}));
@@ -1298,6 +1316,7 @@ pub(crate) fn plan_with_report(
             session,
             numbering,
             destination,
+            hidden_cut,
             obstacles,
         }
         .all()
@@ -1315,6 +1334,7 @@ pub(crate) fn plan_with_report(
 pub struct RunnerMoveObstacles {
     pub counts: std::collections::BTreeMap<String, u64>,
     pub details: Vec<String>,
+    pub hidden_unsummarized: u64,
     pub unmapped_search_rows: u64,
     pub fallback_ranges: u64,
     pub consolidated_blocks: u64,
@@ -1334,6 +1354,7 @@ impl Default for RunnerMoveObstacles {
             .map(|name| (name.into(), 0))
             .collect(),
             details: Vec::new(),
+            hidden_unsummarized: 0,
             unmapped_search_rows: 0,
             fallback_ranges: 0,
             consolidated_blocks: 0,
@@ -1359,6 +1380,7 @@ struct Rewrite<'a> {
     session: &'a str,
     numbering: &'a Numbering,
     destination: Option<(&'a str, &'a str)>,
+    hidden_cut: u64,
     obstacles: Option<&'a std::cell::RefCell<RunnerMoveObstacles>>,
 }
 
@@ -1479,6 +1501,70 @@ impl Rewrite<'_> {
         ))
     }
 
+    fn summary_gaps(&self, ranges: impl Iterator<Item = (i64, i64)>) -> Vec<(u64, u64)> {
+        let Some(newest) = self.numbering.translated_newest else {
+            return Vec::new();
+        };
+        let mut coverage: Vec<_> = ranges
+            .map(|(first, last)| (first as u64, last as u64))
+            .collect();
+        coverage.sort_unstable();
+        let mut next = 1;
+        let mut gaps = Vec::new();
+        for (first, last) in coverage.into_iter().chain([(newest, newest)]) {
+            let first = first.min(newest);
+            if first > next {
+                gaps.push((next, first - 1));
+            }
+            next = next.max(last + 1);
+        }
+        gaps
+    }
+
+    fn report_summary_gaps(&self, gaps: Vec<(u64, u64)>) -> Step {
+        let mut hidden = 0;
+        let mut uncovered = 0;
+        let mut first_uncovered = None;
+        for (first, last) in gaps {
+            // The converted transcript only loads its newest entry. A gap
+            // is safe to keep only in the prefix already hidden by the cut.
+            let visible = first.max(self.hidden_cut + 1);
+            hidden += visible.min(last + 1) - first;
+            if visible <= last {
+                uncovered += last + 1 - visible;
+                first_uncovered.get_or_insert(visible);
+            }
+        }
+        // A move with no hidden gaps keeps its existing durable record.
+        if hidden != 0 {
+            self.stats.borrow_mut()["hidden_unsummarized"] = hidden.into();
+        }
+        if let Some(report) = self.obstacles {
+            report.borrow_mut().hidden_unsummarized = hidden;
+        }
+        if let Some(first) = first_uncovered {
+            self.obstacle(
+                "summaries_do_not_reach_newest",
+                uncovered,
+                Failure(format!(
+                    "summaries_do_not_reach_newest: destination entry {first} is not summarized"
+                )),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn hidden_summary_gap(&self, gaps: &[(u64, u64)], last: i64, first: i64) -> bool {
+        let from = last as u64 + 1;
+        let through = first as u64 - 1;
+        // A summary with another sequence can overlap the proposed gap.
+        // Look for the full interval in the gaps of the union of all ranges.
+        let at = gaps.partition_point(|&(_, end)| end < from);
+        gaps.get(at).is_some_and(|&(start, end)| {
+            from <= through && start <= from && through <= end.min(self.hidden_cut)
+        })
+    }
+
     /// Validate summary endpoints against the transcript before mapping the ranges.
     fn summaries(&self) -> Step {
         self.plan.phase("renumber/compartments");
@@ -1499,18 +1585,28 @@ impl Rewrite<'_> {
                 ))
             })?
             .collect::<Result<_, _>>()?;
+        let ranges: Vec<_> = rows
+            .iter()
+            .map(|&(_, _, start, end, _, _)| self.numbering.range(start, end))
+            .collect();
+        let gaps = self.summary_gaps(ranges.iter().copied().flatten());
         let by_sequence: HashMap<_, _> = rows
             .iter()
-            .map(|(_, sequence, start, end, start_id, end_id)| {
+            .zip(ranges.iter().copied())
+            .map(|((_, sequence, start, end, start_id, end_id), range)| {
                 (
                     *sequence,
-                    [(*start, start_id.as_str()), (*end, end_id.as_str())],
+                    (
+                        [(*start, start_id.as_str()), (*end, end_id.as_str())],
+                        range,
+                    ),
                 )
             })
             .collect();
         let newest_sequence = by_sequence.keys().max().copied();
-        let mut coverage = Vec::new();
-        for &(id, sequence, start, end, ref start_id, ref end_id) in &rows {
+        for (&(id, sequence, start, end, ref start_id, ref end_id), range) in
+            rows.iter().zip(ranges)
+        {
             if self.numbering.source_ordinals.is_some()
                 && (self.numbering.at(start).is_none() || self.numbering.at(end).is_none())
             {
@@ -1537,12 +1633,11 @@ impl Rewrite<'_> {
                 let direction = if side == 0 { -1 } else { 1 };
                 let neighbour = sequence
                     .checked_add(direction)
-                    .and_then(|key| by_sequence.get(&key))
-                    .map(|adjacent| adjacent[opposite]);
+                    .and_then(|key| by_sequence.get(&key));
                 healed[side] = self.numbering.summary_boundary_is_pinned(
                     (ordinal, stored),
                     boundaries[opposite],
-                    neighbour,
+                    neighbour.map(|(adjacent, _)| adjacent[opposite]),
                     direction,
                 );
                 if healed[side] {
@@ -1553,10 +1648,19 @@ impl Rewrite<'_> {
                     .numbering
                     .summary_end_matches_owner(boundaries[0], boundaries[1]);
                 // A deletion inside this range can also put the end id one row early.
-                // Only an exact start just after the range rules out that shift.
+                // An exact next start rules out that shift when it is adjacent
+                // or separated only by an already hidden, uncovered gap.
                 if owner_end
-                    && neighbour.is_some_and(|(next, id)| {
-                        end.checked_add(1) == Some(next) && self.numbering.mid(next) == Some(id)
+                    && neighbour.is_some_and(|(adjacent, next_range)| {
+                        let (next, id) = adjacent[opposite];
+                        self.numbering.mid(next) == Some(id)
+                            && (end.checked_add(1) == Some(next)
+                                || (next > end
+                                    && range.zip(*next_range).is_some_and(
+                                        |((_, last), (first, _))| {
+                                            self.hidden_summary_gap(&gaps, last, first)
+                                        },
+                                    )))
                     })
                 {
                     continue;
@@ -1579,7 +1683,7 @@ impl Rewrite<'_> {
                     actual.unwrap_or("no message")
                 )))?;
             }
-            let Some((first, last)) = self.numbering.range(start, end) else {
+            let Some((first, last)) = range else {
                 if start > 0
                     && end >= start
                     && end - start < self.numbering.by_plugin.len() as i64
@@ -1616,9 +1720,6 @@ impl Rewrite<'_> {
                 )?;
                 continue;
             };
-            if self.numbering.translates_ids() {
-                coverage.push((first as u64, last as u64));
-            }
             self.stats.borrow_mut()["summary_endpoints"]
                 .as_array_mut()
                 .expect("summary endpoints are an array")
@@ -1628,24 +1729,8 @@ impl Rewrite<'_> {
                 params![first, last, first_id, last_id, id, self.session, self.harness],
             )?;
         }
-        if let Some(newest) = self.numbering.translated_newest {
-            // The converted transcript only loads its newest entry. Every
-            // earlier entry must already be represented by a summary.
-            coverage.sort_unstable();
-            let mut next = 1;
-            let mut first_uncovered = None;
-            let mut uncovered = 0;
-            for (first, last) in coverage.into_iter().chain([(newest, newest)]) {
-                let first = first.min(newest);
-                if first > next {
-                    first_uncovered.get_or_insert(next);
-                    uncovered += first - next;
-                }
-                next = next.max(last + 1);
-            }
-            if let Some(first) = first_uncovered {
-                self.obstacle("summaries_do_not_reach_newest", uncovered, Failure(format!("summaries_do_not_reach_newest: destination entry {first} is not summarized")))?;
-            }
+        if self.numbering.translates_ids() {
+            self.report_summary_gaps(gaps)?;
         }
         Ok(())
     }

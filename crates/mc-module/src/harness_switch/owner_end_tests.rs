@@ -356,7 +356,7 @@ async fn legacy_owner_ends_survive_a_round_trip() {
     let service = Fixture::start(service_dir.path(), &lists);
     assert_eq!(
         settle_module(&service, MOVE_CHECK, &args).await.unwrap(),
-        json!({"state":"done", "ok":false, "obstacles":[{"code":"ordinal_mismatch", "count":1}]})
+        json!({"state":"done", "ok":false, "obstacles":[{"code":"ordinal_mismatch", "count":1}], "hidden_unsummarized":0})
     );
     assert_eq!(operator(service_dir.path(), &list).unwrap_err(), "ordinal_mismatch: summary 2 of original stores message original-5 at 6, but the transcript has original-6 there. The chat's newest summary was stored in an older form. The chat can move once it has a newer summary.");
     assert_eq!(stores(service_dir.path()), before);
@@ -391,7 +391,7 @@ async fn legacy_owner_ends_survive_a_round_trip() {
         let before = stores(service_dir.path());
         assert_eq!(
             settle_module(&service, MOVE_CHECK, &args).await.unwrap(),
-            json!({"state":"done", "ok":true, "messages":NEWEST, "summaries":3})
+            json!({"state":"done", "ok":true, "messages":NEWEST, "summaries":3, "hidden_unsummarized":0})
         );
         assert_eq!(
             stores(service_dir.path()),

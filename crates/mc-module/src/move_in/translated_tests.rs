@@ -145,6 +145,24 @@ impl Fixture {
         })
     }
 
+    fn record_cut(&self, cut: u64) {
+        let store = Store::open_for_move(&self.path("sessions.db")).unwrap();
+        let key = SessionRef::new(RUNNER, "opencode2", SOURCE);
+        let mut state = store.load(&key).unwrap();
+        state.cut = Some(cut);
+        state.newest_applied = state.version;
+        store.save(&key, &state).unwrap();
+    }
+
+    fn inspect(&self, request: &MoveRequest) -> crate::move_renumber::RunnerMoveObstacles {
+        crate::move_in::inspect_runner_list(
+            &ContextDb::open_for_move(&self.path("context.db")).unwrap(),
+            &Store::open_for_move(&self.path("sessions.db")).unwrap(),
+            request,
+        )
+        .unwrap()
+    }
+
     fn from_bytes(bytes: &[Vec<u8>; 2]) -> Self {
         let copied = Self(tempfile::tempdir().unwrap());
         for (file, bytes) in ["context.db", "sessions.db"].into_iter().zip(bytes) {
@@ -155,12 +173,7 @@ impl Fixture {
 
     fn refuses_unchanged(&self, request: &MoveRequest, message: &str) {
         let before = self.bytes();
-        let report = crate::move_in::inspect_runner_list(
-            &ContextDb::open_for_move(&self.path("context.db")).unwrap(),
-            &Store::open_for_move(&self.path("sessions.db")).unwrap(),
-            request,
-        )
-        .unwrap();
+        let report = self.inspect(request);
         assert!(
             report
                 .details
@@ -339,7 +352,7 @@ fn runner_only_request_with_translated_messages_is_refused_without_writes() {
 }
 
 #[test]
-fn runner_move_requires_coverage_of_every_hidden_destination_entry() {
+fn runner_move_requires_coverage_above_the_cut() {
     let fixture = Fixture::new();
     fixture
         .context()
@@ -355,18 +368,176 @@ fn runner_move_requires_coverage_of_every_hidden_destination_entry() {
         &same_id(),
         "summaries_do_not_reach_newest: destination entry 4",
     );
+    assert_eq!(
+        fixture.inspect(&request(FORWARD)).counts["summaries_do_not_reach_newest"],
+        1
+    );
+    assert_eq!(
+        fixture.inspect(&same_id()).counts["summaries_do_not_reach_newest"],
+        2
+    );
+}
 
-    let fixture = Fixture::new();
+fn leave_interior_gap(fixture: &Fixture) {
     fixture
         .context()
         .execute_batch(
             "UPDATE compartments SET start_message=4,start_message_id='oc-4' WHERE sequence=2",
         )
         .unwrap();
-    fixture.refuses_unchanged(
-        &request(FORWARD),
-        "summaries_do_not_reach_newest: destination entry 4",
+}
+
+#[test]
+fn runner_move_keeps_hidden_gap_and_renders_the_same_head() {
+    let fixture = Fixture::new();
+    leave_interior_gap(&fixture);
+    fixture.record_cut(5);
+    // Keep ordinals but translate every id. The rendered headings include
+    // ordinals, so they can be byte-identical only if the positions agree.
+    let mut req = request(FORWARD);
+    req.messages = Some(
+        (1..=6)
+            .map(|n| {
+                serde_json::from_value(json!({
+                    "source_mid": format!("oc-{n}"), "source_entry": n,
+                    "mid": format!("dst-{n}"), "entry": n,
+                }))
+                .unwrap()
+            })
+            .collect(),
     );
+    req.newest = Cursor::new(6, "dst-6", "synthetic");
+    let route = Route {
+        session: SessionRef::new(RUNNER, "opencode2", SOURCE),
+        project: req.project.clone(),
+        workdir: None,
+        agent_id: None,
+    };
+    let setup = SetupRequest::new(
+        req.preset.clone(),
+        req.model.clone(),
+        req.context_window,
+        req.output_reserve,
+        req.rules.clone(),
+        Vec::new(),
+        req.now,
+    )
+    .with_newest(Cursor::new(6, "oc-6", "synthetic"));
+    let db = ContextDb::open_for_move(&fixture.path("context.db")).unwrap();
+    let mut source = Session::new(
+        &route,
+        &setup,
+        preset::features("head").unwrap(),
+        Some(Arc::new(db)),
+    );
+    source.load_summaries();
+    let source_view = source
+        .first_view_after_move(&crate::pass::Settings::default(), Some((5, "oc-5")))
+        .unwrap();
+    let head_bytes = |view: &cortexkit_role_compaction::view::View| {
+        let head: Vec<_> = view
+            .edits
+            .iter()
+            .map(|edit| &edit.op)
+            .filter(|op| crate::summary::head::is_head(op))
+            .collect();
+        assert!(!head.is_empty());
+        serde_json::to_vec(&head).unwrap()
+    };
+    let report = fixture.inspect(&req);
+    let moved = fixture.run(&req).unwrap();
+    assert!(report.details.is_empty(), "{:?}", report.details);
+    assert_eq!(report.hidden_unsummarized, 1);
+    assert_eq!(head_bytes(&moved.view), head_bytes(&source_view));
+    assert_eq!(through(&moved), Some("dst-5"));
+    let store = Store::open_for_move(&fixture.path("sessions.db")).unwrap();
+    assert_eq!(store.load(&req.session).unwrap().cut, Some(5));
+    assert_eq!(fixture.fence("opencode2", SOURCE)["hidden_unsummarized"], 1);
+    let conn = fixture.context();
+    let mut sql = conn
+        .prepare(
+            "SELECT start_message, end_message, start_message_id, end_message_id
+        FROM compartments WHERE session_id=?1 AND harness=?2 ORDER BY sequence",
+        )
+        .unwrap();
+    let mapped: Vec<(_, _, String, String)> = sql
+        .query_map(params![req.session.session, req.session.harness], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get(2)?,
+                r.get(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        mapped,
+        [
+            (1, 2, "dst-1".into(), "dst-2".into()),
+            (4, 6, "dst-4".into(), "dst-6".into())
+        ]
+    );
+}
+
+#[test]
+fn runner_move_refuses_gap_visible_above_recorded_cut() {
+    let fixture = Fixture::new();
+    leave_interior_gap(&fixture);
+    fixture.record_cut(2);
+    let req = request(FORWARD);
+    fixture.refuses_unchanged(&req, "summaries_do_not_reach_newest: destination entry 4");
+    let report = fixture.inspect(&req);
+    assert_eq!(report.hidden_unsummarized, 0);
+    assert_eq!(report.counts["summaries_do_not_reach_newest"], 1);
+    // The added tool result shifts source 3 to destination 4. A cut at 3
+    // in the source hides the gap even though its destination ordinal is 4.
+    fixture.record_cut(3);
+    assert_eq!(fixture.inspect(&req).hidden_unsummarized, 1);
+    assert_eq!(through(&fixture.run(&req).unwrap()), Some("cc-d"));
+}
+
+#[test]
+fn runner_move_owner_end_accepts_a_hidden_gap_with_exact_next_start() {
+    let fixture = Fixture::new();
+    leave_interior_gap(&fixture);
+    fixture
+        .context()
+        .execute_batch("UPDATE compartments SET end_message_id='oc-1' WHERE sequence=1")
+        .unwrap();
+    fixture.record_cut(3);
+    let req = request(FORWARD);
+    let report = fixture.inspect(&req);
+    assert!(report.details.is_empty(), "{:?}", report.details);
+    assert_eq!(report.hidden_unsummarized, 1);
+    fixture.run(&req).unwrap();
+    let end: String = fixture
+        .context()
+        .query_row(
+            "SELECT end_message_id FROM compartments WHERE sequence=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(end, "cc-b-result");
+}
+
+#[test]
+fn runner_move_owner_end_refuses_a_gap_with_shifted_next_start() {
+    let fixture = Fixture::new();
+    leave_interior_gap(&fixture);
+    fixture
+        .context()
+        .execute_batch(
+            "UPDATE compartments SET end_message_id='oc-1' WHERE sequence=1;
+         UPDATE compartments SET start_message_id='oc-3' WHERE sequence=2",
+        )
+        .unwrap();
+    fixture.record_cut(3);
+    let req = request(FORWARD);
+    assert_eq!(fixture.inspect(&req).counts["ordinal_mismatch"], 2);
+    fixture.refuses_unchanged(&req, "ordinal_mismatch: summary 1");
 }
 
 #[test]
@@ -612,6 +783,7 @@ fn runner_move_carries_pending_rescore_global_provenance_and_classification_posi
 #[test]
 fn runner_move_rehearsal_counts_independent_obstacles_before_any_write() {
     let fixture = Fixture::new();
+    fixture.record_cut(2);
     fixture.carry_rows();
     let conn = fixture.context();
     conn.execute_batch(

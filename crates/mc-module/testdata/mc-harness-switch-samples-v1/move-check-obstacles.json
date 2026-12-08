@@ -1,6 +1,7 @@
 {
   "reply": {
     "result": {
+      "hidden_unsummarized": 0,
       "obstacles": [
         {
           "code": "ordinal_mismatch",

@@ -381,7 +381,7 @@ fn dump(path: &Path) -> Vec<String> {
 }
 
 fn ok_check() -> Value {
-    json!({"state": "done", "ok": true, "messages": 6, "summaries": 1})
+    json!({"state": "done", "ok": true, "messages": 6, "summaries": 1, "hidden_unsummarized": 0})
 }
 
 /// Stop the store work of the next check or move where it holds both
