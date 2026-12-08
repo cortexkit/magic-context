@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,10 @@ pub(super) struct Follow {
     read: AtomicU64,
     rounds: Mutex<Rounds>,
     seen: Seen,
+    /// The first tool call after a restart reads even a settled row. Keep
+    /// this across worker eviction so a later tool-only resume does not
+    /// repeat that read for an already checked chat.
+    read_in_process: Mutex<HashSet<SessionRef>>,
 }
 
 #[derive(Default)]
@@ -371,8 +375,15 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
             session.set_memory_context(context);
         }
     }
-    if (!at_setup && !session.memory_context_needs_resolve())
-        || !session.begin_memory_context_read(at_setup)
+    let first_read = first
+        && !inner
+            .pack_follow
+            .read_in_process
+            .lock()
+            .expect("context reads")
+            .contains(&route.session);
+    if (!at_setup && !first_read && !session.memory_context_needs_resolve())
+        || !session.begin_memory_context_read(at_setup || first_read)
     {
         return;
     }
@@ -387,6 +398,14 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
         (session.memory_folder(), session.config_project_id())
     };
     let Some(folder) = folder else { return };
+    if first_read {
+        inner
+            .pack_follow
+            .read_in_process
+            .lock()
+            .expect("context reads")
+            .insert(route.session.clone());
+    }
     let read = inner.pack_follow.read();
     let (answer, agent) = tokio::join!(
         memory_context::read_project(inner.client.as_ref(), &route.session, folder),

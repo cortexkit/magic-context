@@ -45,6 +45,51 @@ fn blocked_record(pack: &crate::memory_profile::fetch::PackRef) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn probe_tool_first_after_restart_reads_the_record_before_saving() {
+    let first = Fixture::new(Reply::NoPin);
+    let module = first.start();
+    first.setup(&module).await;
+    assert!(
+        first.write(&module).await.is_ok(),
+        "the unset record writes with the default pack"
+    );
+    let row = first.row().1;
+
+    let after = Fixture::new(Reply::NoPin);
+    after.record(blocked_record(&compiled(1)));
+    let restarted = after.start();
+    let key = &after.route.session;
+    rusqlite::Connection::open(after.dir.path().join("sessions.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO memory_contexts(runner, harness, session, context) VALUES(?1, ?2, ?3, ?4)",
+            rusqlite::params![key.runner, key.harness, key.session, row],
+        )
+        .unwrap();
+    assert!(
+        after.write(&restarted).await.is_err(),
+        "a tool-first chat must not save under its stored pack once the folder record is blocked"
+    );
+    assert_eq!(after.reads(), (1, 1));
+    assert!(after.write(&restarted).await.is_err());
+    assert_eq!(
+        after.reads(),
+        (1, 1),
+        "the first-read rule is not a read on every call"
+    );
+    let count = restarted
+        .context_store()
+        .unwrap()
+        .with_connection(|conn| {
+            conn.query_row("SELECT count(*) FROM memories", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn probe_one_stale_folder_does_not_stop_a_project_from_following() {
     let fixture = Fixture::new(Reply::NoPin);
     let module = fixture.start();
