@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { dirname, join } from "node:path";
 import { OPENCODE1_MESSAGE_PART_SCHEMA } from "../../features/magic-context/__tests__/opencode1-query-fixture";
 import { runMigrations } from "../../features/magic-context/migrations";
@@ -8,7 +8,10 @@ import {
     getOrCreateSessionMeta,
     updateSessionMeta,
 } from "../../features/magic-context/storage-meta-session";
-import { isTagOwnerSummaryReady } from "../../features/magic-context/storage-tags";
+import {
+    isTagOwnerSummaryReady,
+    scanTagOwnerSummary,
+} from "../../features/magic-context/storage-tags";
 import { createTagger } from "../../features/magic-context/tagger";
 import * as logger from "../../shared/logger";
 import { Database, withSqliteTransformPass } from "../../shared/sqlite";
@@ -92,17 +95,30 @@ function pressure(inputTokens: number) {
 test("historian trigger awaits cold owners before taking its usage snapshot", async () => {
     await fixture(async (db) => {
         const usage = new Map([[SESSION, pressure(1000)]]);
-        const originalWait = warmup.waitForTagOwners;
-        const wait = spyOn(warmup, "waitForTagOwners").mockImplementation(async (...args) => {
-            const ready = await originalWait(...args);
-            usage.set(SESSION, pressure(76000));
-            updateSessionMeta(db, SESSION, {
-                lastContextPercentage: 76,
-                lastInputTokens: 76000,
-                lastResponseTime: Date.now(),
-            });
-            return ready;
+        const ratio = sessionDecisionCalibration(db, SESSION).proseRatio;
+        const scanDb = new Database(":memory:");
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const worker = spyOn(rawWarmup, "runSessionWarmupWorker").mockImplementation(async () => {
+            started.resolve();
+            await release.promise;
+            return { summary: scanTagOwnerSummary(scanDb, SESSION, ratio) };
         });
+        const wait = spyOn(warmup, "waitForTagOwners").mockImplementation(
+            async (ownerDb, sessionId, ownerRatio) => {
+                // Test ordering on a successful warm-up, not whether a thread beats
+                // the production deadline. The deadline is exercised separately below.
+                const ready = await warmup.prewarmTagOwners(ownerDb, sessionId, ownerRatio);
+                expect(ready).toBe(true);
+                usage.set(SESSION, pressure(76000));
+                updateSessionMeta(db, SESSION, {
+                    lastContextPercentage: 76,
+                    lastInputTokens: 76000,
+                    lastResponseTime: Date.now(),
+                });
+                return ready;
+            },
+        );
         const decisions: number[] = [];
         const check = spyOn(trigger, "checkCompartmentTrigger").mockImplementation(
             (_db, _session, _meta, reading) => {
@@ -111,20 +127,29 @@ test("historian trigger awaits cold owners before taking its usage snapshot", as
             },
         );
         try {
-            expect(
-                isTagOwnerSummaryReady(
-                    db,
-                    SESSION,
-                    sessionDecisionCalibration(db, SESSION).proseRatio,
-                ),
-            ).toBe(false);
-            await withSqliteTransformPass(() =>
+            initializeDatabase(scanDb);
+            runMigrations(scanDb);
+            setSystemTime(new Date("2026-08-11T12:00:00Z"));
+            expect(isTagOwnerSummaryReady(db, SESSION, ratio)).toBe(false);
+            const pass = withSqliteTransformPass(() =>
                 makeTransform(db, usage)({}, { messages: source() }),
             );
+            try {
+                await Promise.race([started.promise, pass]);
+                expect(wait).toHaveBeenCalledTimes(1);
+                expect(isTagOwnerSummaryReady(db, SESSION, ratio)).toBe(false);
+                expect(check).not.toHaveBeenCalled();
+            } finally {
+                release.resolve();
+                await pass;
+            }
             expect(decisions).toEqual([76000]);
         } finally {
+            setSystemTime();
             check.mockRestore();
             wait.mockRestore();
+            worker.mockRestore();
+            scanDb.close();
         }
     });
 });
@@ -138,11 +163,11 @@ test("historian trigger keeps warm owners through unrelated peer commits", async
             shouldFire: false,
         });
         try {
-            await withSqliteTransformPass(() => transform({}, { messages: source() }));
-            expect(check).toHaveBeenCalledTimes(1);
             const ratio = sessionDecisionCalibration(db, SESSION).proseRatio;
             expect(await warmup.prewarmTagOwners(db, SESSION, ratio)).toBe(true);
             expect(isTagOwnerSummaryReady(db, SESSION, ratio)).toBe(true);
+            await withSqliteTransformPass(() => transform({}, { messages: source() }));
+            expect(check).toHaveBeenCalledTimes(1);
 
             // Index-worker activity commits do not change tag ownership.
             peer.prepare(
