@@ -42,9 +42,9 @@ SHA-256 before it parses anything.
 - `move-check-obstacles.json`: it cannot; every obstacle with its count.
   Only a check that passed is remembered: a repeat of it replays the pass,
   and a repeat of a check with obstacles checks again.
-  Both completed checks report `hidden_unsummarized`, the count of entries
-  that have no summary and are already hidden from the model. It is not an
-  obstacle.
+  Every completed check includes `hidden_unsummarized`, even when it is zero.
+  It counts entries that have no summary and are already hidden from the
+  model. It is not an obstacle.
 - `move-check-running.json`, `move-run-running.json`: the work took more
   than 5 seconds. Not a refusal: send the identical request again after
   `retry_after_ms`; it attaches to the same work.
