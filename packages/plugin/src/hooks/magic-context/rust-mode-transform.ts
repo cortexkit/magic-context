@@ -3521,6 +3521,7 @@ export function createRustModeTransform(
                 coldCap !== undefined && historyBudgetTokens !== undefined
                     ? Math.min(historyBudgetTokens, coldCap)
                     : historyBudgetTokens;
+            const finalWireLimit = wireGeometry?.usable_hard ?? wireContextLimit;
             const protectionFloorResolution = resolveEpochFloorForPass(deps.db, sessionId, {
                 configuredOverride: deps.protectedTokens,
                 tierOverrides: deps.protectedTokenTierOverrides,
@@ -4532,7 +4533,7 @@ export function createRustModeTransform(
                         ids.every((id) => typeof id === "string") &&
                         new Set(ids).size === ids.length &&
                         pendingWireCache.rawContentSnapshots.length === ids.length;
-                    const measure = measureOutputAgainstLimit(moduleMessages, contextLimit);
+                    const measure = measureOutputAgainstLimit(moduleMessages, wireContextLimit);
                     markerAdmissionProven = coherentInputs && measure.fit === "under";
                     if (!markerAdmissionProven) {
                         // A host cut is optional. Retain its pending target and serve the
@@ -4543,7 +4544,7 @@ export function createRustModeTransform(
                             `rust compaction-marker admission deferred: reason=${coherentInputs ? "output_fit" : "capture_inputs"} fit=${measure.fit} ` +
                                 `estimated=${measure.tokens ?? "unavailable"} trusted=${measure.trusted} ` +
                                 `proxy_tokens=${measure.proxy ? Math.ceil(measure.proxy.bytes / RAW_FALLBACK_BYTES_PER_CONTEXT_TOKEN) : "unavailable"} ` +
-                                `proxy_bytes=${measure.proxy?.bytes ?? "unavailable"} limit=${contextLimit}`,
+                                `proxy_bytes=${measure.proxy?.bytes ?? "unavailable"} limit=${wireContextLimit}`,
                         );
                     }
                 }
@@ -4894,7 +4895,7 @@ export function createRustModeTransform(
                 }
                 if (
                     (markerApplyAttempted || markerAdmissionRecovery) &&
-                    measureAgainstLimit(appliedMessages, contextLimit) !== "under"
+                    measureAgainstLimit(appliedMessages, wireContextLimit) !== "under"
                 ) {
                     // Host canonicalization can add reminders/summary bytes. A
                     // final fit failure after the cut is a refusal, never an
@@ -4927,12 +4928,12 @@ export function createRustModeTransform(
                             sessionId,
                             systemPromptHash: sessionMeta.systemPromptHash,
                         },
-                        resolvedWindowGeometry?.usableHard ?? resolvedContextLimit,
+                        finalWireLimit,
                     );
                     const refusal =
                         outgoingContextRefusal(
                             servedFinalWireEstimate,
-                            resolvedWindowGeometry?.usableHard ?? resolvedContextLimit,
+                            finalWireLimit,
                             protectedToolTokenCount(
                                 getActiveTagsBySession(deps.db, sessionId),
                                 deps.protectedTools,
@@ -4943,10 +4944,7 @@ export function createRustModeTransform(
                         // and everything the module could reclaim, so nothing more can be
                         // removed: a whole request still over the window is refused, not sent.
                         (signedThinkingReset
-                            ? signedTurnContextRefusal(
-                                  servedFinalWireEstimate,
-                                  resolvedWindowGeometry?.usableHard ?? resolvedContextLimit,
-                              )
+                            ? signedTurnContextRefusal(servedFinalWireEstimate, finalWireLimit)
                             : undefined);
                     if (refusal) {
                         // A priced module replacement invalidates its prior durable
