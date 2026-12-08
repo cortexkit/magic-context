@@ -54,6 +54,7 @@ import {
     getSdkOutputLimit,
     getSdkWindowGeometry,
     type InputCapUsageEntry,
+    inputCapPrefixIdentity,
     resolveInputCap,
     resolveInputCapAdmission,
 } from "../../shared/models-dev-cache";
@@ -1274,16 +1275,55 @@ function applyConfiguredInputCap(
     providerID: string,
     modelID: string,
     lastUsageEntry: InputCapUsageEntry | undefined,
+    options?: { currentPrefixIdentity?: string; forceCold?: boolean },
 ): WindowGeometryResult | undefined {
     const inputCap = resolveInputCap(providerID, modelID);
     if (inputCap === undefined || !geometry) return geometry;
-    const admission = resolveInputCapAdmission(lastUsageEntry);
+    const admission = resolveInputCapAdmission(
+        lastUsageEntry,
+        Date.now(),
+        undefined,
+        options?.currentPrefixIdentity,
+        options?.forceCold,
+    );
     return capGeometryForInputCap(
         geometry,
         inputCap,
         admission.cachedInputTokens,
         admission.cacheIsCold,
     );
+}
+
+/**
+ * The cold-cap inputs for the Rust path: the same prefix identity and pending
+ * rewrite facts the TypeScript transform uses. The Rust path has no signed
+ * thinking release, so a changed tool set is visible only through the current
+ * tool-set hash and must still force the cold cap.
+ */
+function inputCapAdmissionForSession(
+    deps: TransformDeps,
+    sessionId: string,
+    sessionMeta: ReturnType<typeof getOrCreateSessionMeta>,
+): { currentPrefixIdentity: string | undefined; forceCold: boolean } {
+    const currentToolSetHash = deps.getToolSetHash?.(sessionId);
+    const toolSetChanged =
+        currentToolSetHash !== undefined &&
+        currentToolSetHash !== "" &&
+        sessionMeta.cachedM0ToolSetHash !== null &&
+        currentToolSetHash !== sessionMeta.cachedM0ToolSetHash;
+    return {
+        currentPrefixIdentity: inputCapPrefixIdentity(
+            sessionMeta.systemPromptHash,
+            sessionMeta.cachedM0ToolSetHash,
+        ),
+        forceCold:
+            toolSetChanged ||
+            deps.historyRefreshSessions.has(sessionId) ||
+            deps.pendingMaterializationSessions.has(sessionId) ||
+            (sessionMeta.cachedM0SystemHash !== null &&
+                sessionMeta.systemPromptHash !== "" &&
+                sessionMeta.cachedM0SystemHash !== sessionMeta.systemPromptHash),
+    };
 }
 
 function passUsage(usage: ContextUsage, limit: number): Record<string, number> {
@@ -2556,6 +2596,11 @@ export function createRustModeTransform(
                     ? canonicalModelIdentity(resolveModelKey(model.providerID, model.modelID) ?? "")
                     : null;
                 const limits = { db: deps.db, sessionID: sessionId };
+                const inputCapAdmission = inputCapAdmissionForSession(
+                    deps,
+                    sessionId,
+                    getOrCreateSessionMeta(deps.db, sessionId),
+                );
                 return rustEmergencyFailClosed({
                     sessionId,
                     usage: loadContextUsage(deps.contextUsageMap, deps.db, sessionId),
@@ -2570,6 +2615,7 @@ export function createRustModeTransform(
                                   model.providerID,
                                   model.modelID,
                                   deps.contextUsageMap.get(sessionId),
+                                  inputCapAdmission,
                               )
                             : undefined,
                     ),
@@ -2895,6 +2941,7 @@ export function createRustModeTransform(
         }
         let resolvedContextLimit: number | undefined;
         let resolvedWindowGeometry: WindowGeometryResult | undefined;
+        let inputCapOptions: ReturnType<typeof inputCapAdmissionForSession> | undefined;
         if (model) {
             try {
                 resolvedContextLimit = resolveTrustedContextLimit(model.providerID, model.modelID, {
@@ -2906,11 +2953,13 @@ export function createRustModeTransform(
                     model.modelID,
                     { db: deps.db, sessionID: sessionId },
                 );
+                inputCapOptions = inputCapAdmissionForSession(deps, sessionId, sessionMeta);
                 resolvedWindowGeometry = applyConfiguredInputCap(
                     resolvedWindowGeometry,
                     model.providerID,
                     model.modelID,
                     deps.contextUsageMap.get(sessionId),
+                    inputCapOptions,
                 );
             } catch (error) {
                 preflightError ??= error;
@@ -3486,6 +3535,7 @@ export function createRustModeTransform(
             );
             const protectionFloorCacheBustingPass =
                 hostSchedulerDecision === "execute" ||
+                inputCapOptions?.forceCold === true ||
                 deps.historyRefreshSessions.has(sessionId) ||
                 deps.pendingMaterializationSessions.has(sessionId) ||
                 deps.deferredHistoryRefreshSessions?.has(sessionId) === true ||

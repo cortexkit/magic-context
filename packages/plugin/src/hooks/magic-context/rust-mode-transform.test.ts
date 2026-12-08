@@ -11326,4 +11326,46 @@ describe("Rust mode input_cap parity", () => {
             )?.usableSoft,
         ).toBe(350_000);
     });
+
+    it("forces the cold cap for a changed prefix or tool set", () => {
+        const geometry = deriveWindowGeometry("test-provider", "test-model", {
+            context: 1_000_000,
+        })!;
+        modelsDevCache.setInputCapConfig(350_000);
+        const now = Date.now();
+        const identity = "system-a\u0000tools-a";
+        const warm = {
+            updatedAt: now,
+            lastResponseTime: now,
+            cacheReadTokens: 100_000,
+            prefixIdentity: identity,
+        };
+        expect(
+            __rustModeTransformTest.applyConfiguredInputCap(
+                geometry,
+                "test-provider",
+                "test-model",
+                warm,
+                { currentPrefixIdentity: identity },
+            )?.usableSoft,
+        ).toBe(450_000);
+        expect(
+            __rustModeTransformTest.applyConfiguredInputCap(
+                geometry,
+                "test-provider",
+                "test-model",
+                warm,
+                { currentPrefixIdentity: "system-b\u0000tools-a" },
+            )?.usableSoft,
+        ).toBe(350_000);
+        expect(
+            __rustModeTransformTest.applyConfiguredInputCap(
+                geometry,
+                "test-provider",
+                "test-model",
+                warm,
+                { currentPrefixIdentity: identity, forceCold: true },
+            )?.usableSoft,
+        ).toBe(350_000);
+    });
 });

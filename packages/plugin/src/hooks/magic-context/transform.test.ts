@@ -6247,6 +6247,8 @@ describe("input_cap transform wiring", () => {
         options?: {
             executeThresholdTokens?: { default?: number };
             schedulerContextLimits?: number[];
+            cachedM0ToolSetHash?: string;
+            toolSetHash?: string;
         },
     ) {
         useTempDataHome("input-cap-");
@@ -6268,6 +6270,13 @@ describe("input_cap transform wiring", () => {
             },
         });
         modelsDevCache.setInputCapConfig(cap);
+        if (options?.cachedM0ToolSetHash !== undefined) {
+            getOrCreateSessionMeta(db, sessionId);
+            updateSessionMeta(db, sessionId, {
+                cachedM0ToolSetHash: options.cachedM0ToolSetHash,
+            });
+        }
+        const toolSetHash = options?.toolSetHash;
         const contextUsageMap = new Map<string, NonNullable<typeof entry>>();
         if (entry) contextUsageMap.set(sessionId, entry);
         const spy = spyOn(windowGeometry, "capGeometryForInputCap");
@@ -6281,6 +6290,7 @@ describe("input_cap transform wiring", () => {
                 },
             },
             executeThresholdTokens: options?.executeThresholdTokens,
+            getToolSetHash: toolSetHash ? () => toolSetHash : undefined,
             contextUsageMap,
             liveModelBySession: new Map([[sessionId, model]]),
             getModelKey: () => `${model.providerID}/${model.modelID}`,
@@ -6361,6 +6371,26 @@ describe("input_cap transform wiring", () => {
         } finally {
             log.mockRestore();
         }
+    });
+
+    it("forces a cold cap when the current tool set differs from the cached m0 tool set", async () => {
+        const calls = await runPass(
+            "ses-input-cap-tool-set",
+            {
+                usage: { inputTokens: 250_000, percentage: 25 },
+                hasUsageTokens: true,
+                updatedAt: Date.now(),
+                lastResponseTime: Date.now(),
+                cacheReadTokens: 100_000,
+            },
+            350_000,
+            { cachedM0ToolSetHash: "tools-a", toolSetHash: "tools-b" },
+        );
+        expect(calls[0]).toEqual({
+            cachedInputTokens: 0,
+            cacheIsCold: true,
+            usableSoft: 350_000,
+        });
     });
 
     it("counts the whole prompt once the cache is older than the TTL", async () => {

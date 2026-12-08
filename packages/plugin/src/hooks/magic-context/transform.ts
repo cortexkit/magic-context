@@ -2065,8 +2065,19 @@ export function createTransform(deps: TransformDeps) {
             // renders it. Without this, the reading from the last warm request
             // would still grant its cached-token allowance to a request the
             // provider has to read in full.
+            // The cached m0 tool set is what the last accepted request carried.
+            // A current tool set that differs means the next request rewrites
+            // the prefix, including on models that do not bind signed thinking
+            // to it; those models have no request-tools release to report it.
+            const currentToolSetHash = deps.getToolSetHash?.(sessionId);
+            const toolSetChanged =
+                currentToolSetHash !== undefined &&
+                currentToolSetHash !== "" &&
+                sessionMeta.cachedM0ToolSetHash !== null &&
+                currentToolSetHash !== sessionMeta.cachedM0ToolSetHash;
             const prefixRewritePending =
                 requestToolsChanged ||
+                toolSetChanged ||
                 deps.historyRefreshSessions.has(sessionId) ||
                 deps.pendingMaterializationSessions.has(sessionId) ||
                 (sessionMeta.cachedM0SystemHash !== null &&
