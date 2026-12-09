@@ -1,7 +1,6 @@
 use std::{collections::HashMap, path::Path};
 
-use rusqlite::{Connection, OpenFlags};
-
+use super::old_store;
 use super::positions::{mismatch, numbering_error};
 use super::wire::{ListMismatchCause, Refusal};
 use crate::move_renumber::{opencode1_to_2, HostMessage, OpenCode1Row, OpenCode2Row};
@@ -39,18 +38,25 @@ fn read_order(
     database: &Path,
     session: &str,
     summaries: &HashMap<&str, bool>,
-) -> rusqlite::Result<Vec<OpenCode1Row>> {
-    let db = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+) -> Result<Vec<OpenCode1Row>, old_store::ReadError> {
     // The list carries the host's finished-summary flag. The v1 table is
     // needed only for membership and order, not to read message content.
-    let mut statement =
-        db.prepare("SELECT id FROM message WHERE session_id = ?1 ORDER BY time_created, id")?;
-    let rows = statement.query_map([session], |row| {
-        let mid: String = row.get(0)?;
-        Ok(OpenCode1Row {
-            finished_summary: summaries.get(mid.as_str()).copied().unwrap_or(false),
-            mid,
-        })
-    })?;
-    rows.collect()
+    old_store::read_database(
+        database,
+        2,
+        |db| {
+            let mut statement = db.prepare(
+                "SELECT id FROM message WHERE session_id = ?1 ORDER BY time_created, id",
+            )?;
+            let rows = statement.query_map([session], |row| {
+                let mid: String = row.get(0)?;
+                Ok(OpenCode1Row {
+                    finished_summary: summaries.get(mid.as_str()).copied().unwrap_or(false),
+                    mid,
+                })
+            })?;
+            rows.collect()
+        },
+        |_| true,
+    )
 }

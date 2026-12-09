@@ -374,6 +374,36 @@ fn converted_opencode_reads_v1_order_and_merges_with_native_opencode2_ranges() {
 }
 
 #[test]
+fn reading_the_opencode_database_creates_no_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("opencode.db");
+    v1_table(&database);
+    let conn = Connection::open(&database).unwrap();
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    drop(conn);
+
+    let sidecars = ["opencode.db-wal", "opencode.db-shm"].map(|name| dir.path().join(name));
+    assert!(sidecars.iter().all(|path| !path.exists()));
+    let before = fs::read(&database).unwrap();
+    let mut db = snapshot();
+    summary(&db, "opencode", 1, (1, "m1"), (2, "m2"));
+    let list = list(vec![
+        row("m1", Some(1)),
+        row("m2", Some(2)),
+        row("m3", Some(3)),
+    ]);
+    let mapped = positions(&mut db, "opencode2", &list, Some(&database)).unwrap();
+    assert_eq!(bounds(&mapped), [(1, 2, "opencode")]);
+    assert_eq!(fs::read(&database).unwrap(), before);
+    for path in sidecars {
+        assert!(!path.exists(), "import created {}", path.display());
+    }
+}
+
+#[test]
 fn opencode1_requires_the_v1_table_and_a_convertible_order() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("opencode.db");

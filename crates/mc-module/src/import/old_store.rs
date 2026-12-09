@@ -1,5 +1,6 @@
-//! Read the plugin store without migrating it or writing its WAL.
+//! Read legacy SQLite stores without migrating them or writing their WALs.
 
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -98,90 +99,123 @@ fn read_with<T>(
         Err(_) => return Ok(unreadable(None)),
     }
 
+    match read_database(
+        old_store_path,
+        attempts,
+        |conn| read_plugin(conn, &mut |conn| read(conn, &module_path)),
+        |result| matches!(result, OldStoreRead::Plugin { .. }),
+    ) {
+        Ok(result) => Ok(result),
+        Err(ReadError::Missing) => Ok(OldStoreRead::None),
+        Err(ReadError::Sqlite(error)) => probe_error(error),
+        Err(ReadError::Unstable) => Err(Busy),
+        Err(_) => Ok(unreadable(None)),
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum ReadError {
+    File(io::Error),
+    Sqlite(rusqlite::Error),
+    Missing,
+    NotAFile,
+    Unstable,
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(error) => fmt::Display::fmt(error, f),
+            Self::Sqlite(error) => fmt::Display::fmt(error, f),
+            Self::Missing => f.write_str("the database file does not exist"),
+            Self::NotAFile => f.write_str("the database path is not a file"),
+            Self::Unstable => f.write_str("the database could not be read as a stable snapshot"),
+        }
+    }
+}
+
+/// Read a legacy SQLite file without creating sidecars for a clean WAL-mode
+/// database. The callback returns owned data and must be safe to repeat.
+pub(super) fn read_database<T>(
+    database: &Path,
+    attempts: usize,
+    mut read: impl FnMut(&Connection) -> rusqlite::Result<T>,
+    check_integrity: impl Fn(&T) -> bool,
+) -> Result<T, ReadError> {
     // SQLite uses the target of a file symlink for its sidecars, so check the
     // WAL beside that target rather than beside the caller's alias.
-    let path = match old_store_path.canonicalize() {
-        Ok(path) => path,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(OldStoreRead::None),
-        Err(_) => return Ok(unreadable(None)),
+    let path = match database.canonicalize() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(ReadError::Missing),
+        other => other.map_err(ReadError::File)?,
     };
     if !path.is_file() {
-        return Ok(unreadable(None));
+        return Err(ReadError::NotAFile);
     }
 
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
     let wal = PathBuf::from(wal);
-    let mut read = |conn: &Connection| read(conn, &module_path);
     for _ in 0..attempts {
-        match wal_exists(&wal) {
-            Ok(true) => return read_locked(&path, &mut read),
-            Ok(false) => (),
-            Err(_) => return Ok(unreadable(None)),
+        if wal_exists(&wal).map_err(ReadError::File)? {
+            return read_locked(&path, read).map_err(ReadError::Sqlite);
         }
         let guard = NO_WAL_READ
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        match wal_exists(&wal) {
-            Ok(true) => {
-                drop(guard);
-                return read_locked(&path, &mut read);
-            }
-            Ok(false) => (),
-            Err(_) => return Ok(unreadable(None)),
+        if wal_exists(&wal).map_err(ReadError::File)? {
+            drop(guard);
+            return read_locked(&path, read).map_err(ReadError::Sqlite);
         }
-        let before = match wal_main_fingerprint(&path) {
-            Ok(Some(fingerprint)) => fingerprint,
-            Ok(None) => return read_locked(&path, &mut read),
-            Err(_) => return Ok(unreadable(None)),
+        let Some(before) = wal_main_fingerprint(&path).map_err(ReadError::File)? else {
+            return read_locked(&path, read).map_err(ReadError::Sqlite);
         };
 
-        let result = read_immutable(&path, &mut read);
-        if result.is_ok()
-            && wal_exists(&wal).is_ok_and(|exists| !exists)
+        let result = read_immutable(&path, &mut read, &check_integrity);
+        match &result {
+            Err(ReadError::Unstable) => continue,
+            Err(ReadError::Sqlite(error))
+                if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) =>
+            {
+                continue;
+            }
+            _ => {}
+        }
+        if wal_exists(&wal).is_ok_and(|exists| !exists)
             && wal_main_fingerprint(&path).is_ok_and(|after| after == Some(before))
             && wal_exists(&wal).is_ok_and(|exists| !exists)
         {
             return result;
         }
     }
-    Err(Busy)
+    Err(ReadError::Unstable)
 }
 
 fn read_locked<T>(
     path: &Path,
-    read: &mut impl FnMut(&Connection) -> T,
-) -> Result<OldStoreRead<T>, Busy> {
+    read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .and_then(|conn| {
-        conn.busy_timeout(CONTEXT_BUSY_TIMEOUT)?;
-        conn.execute_batch("BEGIN DEFERRED")?;
-        Ok(conn)
-    });
-    match conn {
-        Ok(conn) => read_plugin(&conn, read),
-        Err(error) => probe_error(error),
-    }
+    )?;
+    conn.busy_timeout(CONTEXT_BUSY_TIMEOUT)?;
+    conn.execute_batch("BEGIN DEFERRED")?;
+    read(&conn)
 }
 
 fn read_immutable<T>(
     path: &Path,
-    read: &mut impl FnMut(&Connection) -> T,
-) -> Result<OldStoreRead<T>, Busy> {
-    let conn = match crate::sqlite_checkpoint::immutable(path) {
-        Ok(conn) => conn,
-        Err(error) => return probe_error(error),
-    };
-    let result = read_plugin(&conn, read)?;
-    if matches!(result, OldStoreRead::Plugin { .. })
+    read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    check_integrity: impl FnOnce(&T) -> bool,
+) -> Result<T, ReadError> {
+    let conn = crate::sqlite_checkpoint::immutable(path).map_err(ReadError::Sqlite)?;
+    let result = read(&conn).map_err(ReadError::Sqlite)?;
+    if check_integrity(&result)
         && !conn
             .query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
             .is_ok_and(|integrity| integrity == "ok")
     {
-        return Err(Busy);
+        return Err(ReadError::Unstable);
     }
     Ok(result)
 }
@@ -219,18 +253,15 @@ fn module_path(conn: &Connection) -> rusqlite::Result<PathBuf> {
 fn read_plugin<T>(
     conn: &Connection,
     read: &mut impl FnMut(&Connection) -> T,
-) -> Result<OldStoreRead<T>, Busy> {
-    match live_schema_version(conn) {
-        Ok(schema)
-            if (OLDEST_PLUGIN_SCHEMA..=i64::from(PLUGIN_SCHEMA_VERSION)).contains(&schema) =>
-        {
-            Ok(OldStoreRead::Plugin {
-                schema,
-                value: read(conn),
-            })
-        }
-        Ok(schema) => Ok(unreadable(Some(schema))),
-        Err(error) => probe_error(error),
+) -> rusqlite::Result<OldStoreRead<T>> {
+    let schema = live_schema_version(conn)?;
+    if (OLDEST_PLUGIN_SCHEMA..=i64::from(PLUGIN_SCHEMA_VERSION)).contains(&schema) {
+        Ok(OldStoreRead::Plugin {
+            schema,
+            value: read(conn),
+        })
+    } else {
+        Ok(unreadable(Some(schema)))
     }
 }
 
