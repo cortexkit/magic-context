@@ -12011,7 +12011,12 @@ function runSynchronousPipeline(
 		const served = args.readLastServedLeading?.(end);
 		// A failed preflight can render or commit a different head at final
 		// injection, after the earlier lanes decided which signatures to omit.
-		const lateHead = prefixPreflightContended || injected.contentionExhausted;
+		// A held cache hit also replays through the cached-prefix fallback, but
+		// it did not attempt a write. After restart the missing in-memory head
+		// is not evidence that replaying those cached bytes changed the prefix.
+		const lateHead =
+			prefixPreflightContended ||
+			(injected.contentionExhausted && injected.m0Reason !== "cache_hit");
 		if (!served && !lateHead) return;
 		const sent = headPairOf((args.messages as unknown[]).slice(end - 2, end));
 		if (
@@ -12025,14 +12030,9 @@ function runSynchronousPipeline(
 			})
 		)
 			return;
-		// A permitted pass that does not hold its signed thinking is checked only
-		// when the head this request sends is not the head the store holds after
-		// the pass's head step (the head write failed, or a fallback or a soft
-		// refresh was not saved). When the head change was saved, the pass's own
-		// lanes remove the thinking behind it, and this check has nothing to add.
-		// A pass without permission is always checked: it has no lane that removes
-		// the thinking, and the head it sends can be saved yet never served (another
-		// writer's head on a session whose saved-change counters cannot be read).
+		// An unheld rebuild's own lanes strip thinking behind the head it
+		// stored, unless the head arrived late. A replay has no such lane:
+		// even a stored head needs checking if it was never served.
 		if (!lateHead && isCacheBustingPass && !protectedSignedPrefix && sent) {
 			const stored = getOrCreateSessionMeta(args.db, args.sessionId);
 			if (
