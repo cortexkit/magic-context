@@ -121,9 +121,7 @@ pub(super) async fn cold_chat() -> Fixture {
     cold_chat_with(transcript(24), setup_request()).await
 }
 
-/// Ask until the bring-up's answer comes: `not_ready` with `retry: true`
-/// while the worker still reads (on a runner that answers at once it never
-/// lasts). Only for chats whose reads the test does not fail.
+/// Await this request's answer even if the service's reply window closes.
 pub(super) async fn settle_wrapup(fixture: &Fixture, switch_id: &str) -> Result<Value, Refusal> {
     fixture
         .settle(WRAPUP_START, &wrapup_params(switch_id))
@@ -310,10 +308,7 @@ async fn another_failed_read_answers_not_ready_and_the_next_call_reads_again() {
                 .push_back(Err(error.clone())),
             _ => *fixture.lists.applied_refusal.lock().unwrap() = Some(error.clone()),
         }
-        let answer = fixture
-            .outcome(WRAPUP_START, &wrapup_params("w1"))
-            .await
-            .unwrap_err();
+        let answer = settle_wrapup(&fixture, "w1").await.unwrap_err();
         assert_eq!(answer.code, wrapup::NOT_READY, "{read} {error:?}");
         assert_eq!(
             answer.detail,
