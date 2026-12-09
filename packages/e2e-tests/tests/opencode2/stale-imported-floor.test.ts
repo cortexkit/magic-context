@@ -15,6 +15,10 @@ import {
 } from "./stale-floor-fixture";
 
 const CONTEXT_LIMIT = 64_000;
+const PARTIAL_REBUILD_END = 20;
+// Let the historian see at least twenty rows alongside its fixed prompt.
+// The mock chooses the staged boundary, not the request's chunk budget.
+const PARTIAL_REBUILD_CONTEXT_LIMIT = 80_000;
 const OUTPUT_LIMIT = 1_024;
 const magicContextConfig = {
     execute_threshold_percentage: 40,
@@ -51,7 +55,7 @@ function historianRange(body: Record<string, unknown>): { start: number; end: nu
     if (ordinals.length) return { start: Math.min(...ordinals), end: Math.max(...ordinals) };
 }
 
-async function withConvertedSession(label: string, turns: number, scenario: (s: Session, seedPartial: () => Promise<void>) => Promise<void>): Promise<void> {
+async function withConvertedSession(label: string, turns: number, scenario: (s: Session, seedPartial: () => Promise<void>) => Promise<void>, convertedContextLimit = CONTEXT_LIMIT): Promise<void> {
     const fixture = conversionFixture(label);
     const mock = new MockProvider();
     const provider = await mock.start();
@@ -63,8 +67,11 @@ async function withConvertedSession(label: string, turns: number, scenario: (s: 
             return { text: `ASSISTANT-WIRE-${String(++reply).padStart(5, "0")}#`, usage: { input_tokens: usage, output_tokens: 20 } };
         const range = historianRange(body);
         if (!range) return { text: "<output><compartments></compartments><facts></facts><unprocessed_from>1</unprocessed_from></output>", usage: { input_tokens: 500, output_tokens: 50 } };
-        if (partial && range.start !== 1)
-            return { text: "No summary could be built.", usage: { input_tokens: 100, output_tokens: 10 } };
+        if (partial) {
+            if (range.start !== 1 || range.end < PARTIAL_REBUILD_END)
+                return { text: "No summary could be built.", usage: { input_tokens: 100, output_tokens: 10 } };
+            range.end = PARTIAL_REBUILD_END;
+        }
         return {
             text: buildMockHistorianPayload({ ...range, title: `History ${range.start}-${range.end}`, body: `Turns ${range.start} to ${range.end} recorded durable history.` }),
             usage: { input_tokens: 500, output_tokens: 200 },
@@ -108,7 +115,7 @@ async function withConvertedSession(label: string, turns: number, scenario: (s: 
         }
         const logPath = fixture.logPath("v2");
         fixture.env.MAGIC_CONTEXT_LOG_PATH = logPath;
-        const boot = () => spawnOpencode2({ existingIsolation: fixture, existingMock: { mock, baseURL: provider.baseURL }, magicContextConfig, modelContextLimit: CONTEXT_LIMIT, modelOutputLimit: OUTPUT_LIMIT, compactionAuto: false });
+        const boot = () => spawnOpencode2({ existingIsolation: fixture, existingMock: { mock, baseURL: provider.baseURL }, magicContextConfig, modelContextLimit: convertedContextLimit, modelOutputLimit: OUTPUT_LIMIT, compactionAuto: false });
         let host = await boot();
         try {
             const client = clientFor(host);
@@ -124,7 +131,7 @@ async function withConvertedSession(label: string, turns: number, scenario: (s: 
             await scenario(s, async () => {
                 partial = true;
                 try {
-                    await seedLegacyPartialRebuild(s, async () => { host = await boot(); return host; }, 20);
+                    await seedLegacyPartialRebuild(s, async () => { host = await boot(); return host; }, PARTIAL_REBUILD_END);
                 } finally { partial = false; }
             });
         } finally {
@@ -152,7 +159,7 @@ hostTest("a partial rebuild of converted history keeps rows below the imported c
         expectRestoredHistory(first);
         expectRestoredHistory(next);
         expectUnchangedPrefix(first, next);
-    });
+    }, PARTIAL_REBUILD_CONTEXT_LIMIT);
 }, 600_000);
 
 async function rebuildAndRevert(s: Session, label: string, keepsSummary: boolean): Promise<void> {
