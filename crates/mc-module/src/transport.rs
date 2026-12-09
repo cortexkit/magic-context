@@ -35,7 +35,7 @@ use subc_client_rs::{
 };
 use subc_protocol::manifest::{
     CapabilityDeclarations, Concurrency, ExecutionMode, IdentityScope, LaunchNonceSource,
-    ModuleManifest, ProviderRole, Tool,
+    ModuleManifest, OperationDelivery, ProviderRole, Tool,
 };
 use subc_protocol::provider_declarations::ProviderDeclarations;
 use subc_protocol::scope::ScopeSelector;
@@ -350,6 +350,12 @@ fn build_manifest(
         .registration_channel(true)
         .hosts_third_party_code(false)
         .provides(provides)
+        // Callosum uses this hint to keep the subscription open rather than
+        // treating it as a unary query.
+        .operation_delivery(std::collections::BTreeMap::from([(
+            "context.watch".to_owned(),
+            OperationDelivery::WATCH,
+        )]))
         .provider_declarations(Some(provider_declarations()))
         // Routing reads the consumers a module owns from its catalog entry,
         // so they stay known while the module is stopped.

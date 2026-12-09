@@ -300,6 +300,10 @@ async fn manifest_probe_matches_the_registration_hello() {
             "the wire's Callosum declaration matches the Connected Devices contract"
         );
         assert_eq!(
+            actual["operation_delivery"], phone_contract["operation_delivery"],
+            "the wire manifest declares delivery for the Connected Devices watch"
+        );
+        assert_eq!(
             actual["hosts_third_party_code"], phone_contract["hosts_third_party_code"],
             "the wire manifest explicitly declares that ck-mc does not host third-party code"
         );
