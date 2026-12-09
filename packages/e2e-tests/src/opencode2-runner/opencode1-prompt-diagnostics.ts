@@ -135,10 +135,11 @@ export async function withOpenCode1PromptDiagnostics<T>(
 			const cancelledSteps = requests.flatMap((request, index) =>
 				request.reply === "cancelled by the client" ? [index + 1] : [],
 			);
-			const [exit, connection] = await Promise.all([
-				observeExit(host.child),
-				probeFreshConnection(host.url).catch((cause) => `fresh connection probe failed (${cause})`),
-			]);
+			// The prompt socket can reset before shutdown closes the listener.
+			// Probe after exit or after the bounded wait if the host stays alive.
+			const exit = await observeExit(host.child);
+			const connection = await probeFreshConnection(host.url)
+				.catch((cause) => `fresh connection probe failed (${cause})`);
 			const processState = exit
 				? `host exited (${exit.signal ? `signal ${exit.signal}` : `code ${exit.code}`})`
 				: "host still running after 2 s";

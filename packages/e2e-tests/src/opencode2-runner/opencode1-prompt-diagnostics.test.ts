@@ -12,6 +12,10 @@ const server = createServer((socket) => {
 	socket.on("error", () => {});
 	socket.once("data", async (bytes) => {
 		if (bytes.toString().startsWith("GET /global/health ")) {
+			if (process.env.MODE === "reset-before-exit") {
+				console.log("health probe reached listener");
+				return;
+			}
 			if (process.env.MODE === "unanswered-health") return;
 			socket.end("HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n");
 			return;
@@ -26,6 +30,10 @@ const server = createServer((socket) => {
 			body: JSON.stringify({ stream: true, messages: [{ role: "user", content: "prompt" }] }),
 		});
 		if (!response.ok) throw new Error("stand-in model request failed");
+		if (process.env.MODE === "reset-before-exit") {
+			socket.destroy();
+			return;
+		}
 		if (process.env.MODE === "kill") {
 			console.log("prompt pending after model request");
 			return;
@@ -47,7 +55,7 @@ async function until<T>(read: () => T | undefined): Promise<T> {
 	throw new Error("stand-in host did not reach the expected state");
 }
 
-async function diagnose(mode: "kill" | "close" | "before-model" | "unanswered-health") {
+async function diagnose(mode: "kill" | "reset-before-exit" | "close" | "before-model" | "unanswered-health") {
 	const root = createE2ETempDir("prompt-diagnostics-");
 	const pluginLogPath = join(root, "plugin.log");
 	writeFileSync(pluginLogPath, `plugin log start\n${"old log line\n".repeat(2_000)}plugin log end\n`);
@@ -57,7 +65,7 @@ async function diagnose(mode: "kill" | "close" | "before-model" | "unanswered-he
 	mock.setDefault({
 		text: "mock answer",
 		usage: { input_tokens: 1, output_tokens: 1 },
-		...(mode === "kill" ? { streamHoldUntil: release.promise } : {}),
+		...(mode === "kill" || mode === "reset-before-exit" ? { streamHoldUntil: release.promise } : {}),
 	});
 	const child = spawn(process.execPath, ["-e", STAND_IN], {
 		cwd: root,
@@ -66,9 +74,17 @@ async function diagnose(mode: "kill" | "close" | "before-model" | "unanswered-he
 	});
 	const pid = child.pid;
 	const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+	const watchingExit = Promise.withResolvers<void>();
+	const probeReachedListener = Promise.withResolvers<void>();
+	child.on("newListener", (event) => {
+		if (event === "exit") watchingExit.resolve();
+	});
 	let stdout = "";
 	let stderr = "";
-	child.stdout.on("data", (bytes: Buffer) => { stdout += bytes.toString(); });
+	child.stdout.on("data", (bytes: Buffer) => {
+		stdout += bytes.toString();
+		if (stdout.includes("health probe reached listener")) probeReachedListener.resolve();
+	});
 	child.stderr.on("data", (bytes: Buffer) => { stderr += bytes.toString(); });
 	child.on("error", (error) => { stderr += String(error); });
 	const output = spyOn(console, "error").mockImplementation(() => {});
@@ -85,6 +101,8 @@ async function diagnose(mode: "kill" | "close" | "before-model" | "unanswered-he
 		const url = `http://127.0.0.1:${port}`;
 		let attempts = 0;
 		let original: unknown;
+		let earlyProbe = false;
+		let killRequested = false;
 		const pending = withOpenCode1PromptDiagnostics(async () => {
 			attempts++;
 			try {
@@ -93,11 +111,28 @@ async function diagnose(mode: "kill" | "close" | "before-model" | "unanswered-he
 				original = error;
 				throw error;
 			}
-		}, { child, url, pluginLogPath, stdout: () => stdout, stderr: () => stderr }, mock);
+		}, {
+			child,
+			get url() {
+				if (mode === "reset-before-exit" && !killRequested) earlyProbe = true;
+				return url;
+			},
+			pluginLogPath,
+			stdout: () => stdout,
+			stderr: () => stderr,
+		}, mock);
 		// Install the rejection handler before waiting for the child's marker.
 		const result = pending.then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }));
 		if (mode === "kill") {
 			await until(() => stdout.includes("prompt pending after model request") ? true : undefined);
+		} else if (mode === "reset-before-exit") {
+			// Close the prompt socket first, as process teardown can do. If the
+			// probe starts while the listener is still up, let it connect before killing the host.
+			await watchingExit.promise;
+			if (earlyProbe) await probeReachedListener.promise;
+		}
+		if (mode === "kill" || mode === "reset-before-exit") {
+			killRequested = true;
 			expect(child.pid).toBe(pid);
 			expect(child.kill("SIGKILL")).toBe(true);
 		}
@@ -139,6 +174,11 @@ test("reports a signal when the owned host dies with a blocking prompt pending",
 	const reply = (steps[0] as { reply: string }).reply;
 	expect(["reply not fully sent", "cancelled by the client"]).toContain(reply);
 	if (reply === "cancelled by the client") expect(summary).toContain("model step 1 cancelled by the client");
+}, 12_000);
+
+test("waits for exit before probing when the prompt socket resets first", async () => {
+	const { summary } = await diagnose("reset-before-exit");
+	expect(summary).toContain("host exited (signal SIGKILL); fresh connection refused; 1 model request reached the mock");
 }, 12_000);
 
 test("reports a live host and a fresh response when only the prompt socket closes", async () => {
