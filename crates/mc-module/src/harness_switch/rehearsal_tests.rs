@@ -61,6 +61,8 @@ mod selection;
 mod startup;
 #[path = "rehearsal_timing.rs"]
 pub(crate) mod timing;
+#[path = "rehearsal_migration_115.rs"]
+mod migration_115;
 
 use compare::{Audit, Compared, Snapshot};
 use fts::Level;
