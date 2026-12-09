@@ -72,7 +72,7 @@ test("Linux CI retains the exact Bun workspace cache key and only preflight opts
     const installs = Object.entries(ci.jobs).flatMap(([job, { steps = [] }]) => {
         expect(steps.some((step) => step.run?.startsWith("bash scripts/ci/install-workspace.sh"))).toBe(false);
         return steps
-            .filter((step) => step.uses === "./.github/actions/install-workspace")
+            .filter((step) => step.uses === "./.github/actions/install-workspace" && !step.with?.installer)
             .map((step) => ({ job, step }));
     });
     expect(installs).toHaveLength(16);
@@ -81,16 +81,16 @@ test("Linux CI retains the exact Bun workspace cache key and only preflight opts
     ]);
     expect(action.inputs["save-cache"]?.default).toBe("false");
     const [, bun, restore] = action.runs.steps;
-    expect(bun?.run).toContain("$(bun --version)");
+    expect(bun?.run).toContain("--cache-identity");
     expect(bun?.env?.LOCK_HASH).toBe("${{ hashFiles('bun.lock') }}");
     expect(bun?.run).toContain(
-        `printf 'key=bun-workspace-packages-%s-%s-%s-%s\\n' "$RUNNER_OS" "$RUNNER_ARCH" "$version" "$LOCK_HASH"`,
+        `printf 'key=%s-%s-%s-%s\\n' "$CACHE_NAME" "$RUNNER_OS" "$RUNNER_ARCH" "$identity"`,
     );
     expect(restore?.uses).toBe("actions/cache/restore@v4");
     expect(restore?.["continue-on-error"]).toBe(true);
     expect(restore?.env?.SEGMENT_DOWNLOAD_TIMEOUT_MINS).toBe("2");
     expect(restore?.with).toEqual({
-        path: "${{ runner.temp }}/bun-workspace-packages",
+        path: "${{ runner.temp }}/${{ inputs.cache-name }}",
         key: "${{ steps.bun.outputs.key }}",
     });
 });
@@ -168,6 +168,10 @@ async function withWorkspaceWrapper(
     try {
         await mkdir(join(cwd, "scripts/ci"), { recursive: true });
         await Bun.write(join(cwd, "scripts/ci/install-workspace.sh"), stubWrapper);
+        await Bun.write(
+            join(cwd, "scripts/ci/run-ci-install.sh"),
+            Bun.file(new URL("ci/run-ci-install.sh", import.meta.url)),
+        );
         const registryCache = join(cwd, "bun-workspace-packages-registry");
         const restoredCache = join(cwd, "bun-workspace-packages");
         const step = (id: string, mode: StubMode, env?: Record<string, string>): StepResult => {
@@ -182,7 +186,8 @@ async function withWorkspaceWrapper(
                     ...Object.fromEntries(
                         Object.entries(stepDef.env ?? {}).map(([key, value]) => [
                             key,
-                            value.replace("${{ runner.temp }}", cwd),
+                            value.replace("${{ runner.temp }}", cwd).replace(/\$\{\{ inputs\.([\w-]+) \}\}/g,
+                                (_, input) => action.inputs[input]?.default ?? ""),
                         ]),
                     ),
                     RUNNER_TEMP: cwd,
@@ -220,7 +225,7 @@ test("healthy Linux workspace installs never restore package data", async () => 
         const result = step("registry", "success");
         expect(result).toEqual({
             status: 0,
-            stdout: `attempt 1: ${registryCache} --frozen-lockfile\nBun workspace install: registry install succeeded on the first attempt.\n`,
+            stdout: `attempt 1: ${registryCache} --frozen-lockfile\nworkspace install: registry install succeeded on the first attempt.\n`,
             stderr: "",
             outputs: "installed=true\n",
         });
@@ -232,7 +237,7 @@ test("workspace cache fallback uses exactly the two remaining frozen attempts", 
         const first = step("registry", "lockfile");
         expect(first).toEqual({
             status: 0,
-            stdout: `attempt 1: ${registryCache} --frozen-lockfile\nBun workspace install: attempt 1/3 failed (exit code 17); restoring packages.\n`,
+            stdout: `attempt 1: ${registryCache} --frozen-lockfile\nworkspace install: attempt 1/3 failed (exit code 17); restoring packages.\n`,
             stderr: "error: frozen lockfile differs\n",
             outputs: "retry=true\n",
         });
@@ -241,7 +246,7 @@ test("workspace cache fallback uses exactly the two remaining frozen attempts", 
         const second = step("retry", "lockfile", { CACHE_HIT: "true", RESTORE_OUTCOME: "success" });
         expect(second.status).toBe(17);
         expect(second.stdout.trimEnd().split("\n")).toEqual([
-            "Bun package cache: exact hit; installing from restored packages.",
+            "Package cache: exact hit; installing from restored packages.",
             `attempt 2: ${restoredCache} --frozen-lockfile`,
             `attempt 3: ${restoredCache} --frozen-lockfile`,
         ]);
@@ -268,7 +273,7 @@ test.each([
         const second = step("retry", "success", { CACHE_HIT: hit, RESTORE_OUTCOME: outcome });
         expect(second.status).toBe(0);
         expect(second.stdout.trimEnd().split("\n")).toEqual([
-            `Bun package cache: ${message}; retrying the registry.`,
+            `Package cache: ${message}; retrying the registry.`,
             `attempt 2: ${registryCache} --frozen-lockfile`,
         ]);
     });

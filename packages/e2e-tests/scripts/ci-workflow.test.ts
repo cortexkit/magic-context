@@ -179,10 +179,10 @@ test("artifact consumers start setup immediately and gate tests on artifacts", (
     const omp = workflow.jobs["e2e-host-omp"]!;
     expect(omp.strategy).toEqual({ "fail-fast": false, matrix: { version: ["18.2.6", "19.4.3"] } });
     const selectedHost = omp.steps.findIndex((step) =>
-        step.run?.split("\n", 1)[0] === 'bash scripts/ci/e2e-host-omp-install-the-selected-exact-host.sh "$MC_E2E_OMP_VERSION"');
+        step.uses === "./.github/actions/install-workspace" && step.with?.installer === "omp");
     expect(selectedHost).toBeGreaterThan(0);
     expect(selectedHost).toBeLessThan(omp.steps.findIndex((step) => step.uses === "./.github/actions/restore-ci-dists"));
-    expect(omp.steps[selectedHost]!.run).toContain("scripts/ci/retry-install.py");
+    expect(omp.steps[selectedHost]!.with).toMatchObject({ version: "${{ matrix.version }}", "save-cache": "true" });
 });
 
 test("same-run artifact downloads retry transient failures and guard consumers", () => {
@@ -254,7 +254,7 @@ test("OpenCode 2.3.0 runs only the notification guard outside the compatibility 
     expect(job).toBeDefined();
     expect(job?.strategy).toBeUndefined();
     expect(job?.env?.MC_E2E_OPENCODE2_VERSION).toBe("2.3.0");
-    expect(job?.steps.some((step) => step.run?.startsWith('bash scripts/ci/e2e-host-opencode2-install-the-selected-exact-host.sh "$MC_E2E_OPENCODE2_VERSION"'))).toBe(true);
+    expect(job?.steps.find((step) => step.uses === "./.github/actions/install-workspace" && step.with?.installer === "oc2")?.with?.version).toBe("2.3.0");
     const tests = job?.steps.flatMap((step) => step.run?.match(/^bun test .*$/gm) ?? []);
     expect(tests).toEqual(["bun test tests/opencode2/hidden-run-notifications.test.ts"]);
     expect(openCode2Versions.compatibility).not.toContain("2.3.0");
