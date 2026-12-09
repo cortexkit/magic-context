@@ -16,7 +16,7 @@
         },
         "agent_data.prepare": {
           "request": "{\"cutId\":\"0123456789abcdef0123456789abcdef\",\"refs\":[{\"ref\":\"s1\",\"ref_kind\":\"pi-session\"}]}",
-          "reply": "{\"external\":[],\"items\":[{\"digest\":\"27528af377bb5ce3db84957a160babd9174ebc41f9f5946691d342e11464c5a4\",\"endOffset\":2872,\"format\":\"mc-agent-data-session/1+context.db/114\",\"frozen\":true,\"ref\":\"s1\",\"ref_kind\":\"pi-session\",\"sessionRef\":\"ea0ae29bb13b0fe0b53482b22a6fd57f\",\"stream\":\"reserved:magic-context\"}]}"
+          "reply": "{\"external\":[],\"items\":[{\"digest\":\"a8aea2b5cc4434dd5e8b7117bd552932f3fbb5a6cc2abd76a44ba6673d96242f\",\"endOffset\":2872,\"format\":\"mc-agent-data-session/1+context.db/115\",\"frozen\":true,\"ref\":\"s1\",\"ref_kind\":\"pi-session\",\"sessionRef\":\"ea0ae29bb13b0fe0b53482b22a6fd57f\",\"stream\":\"reserved:magic-context\"}]}"
         },
         "agent_data.release": {
           "request": "{\"cutId\":\"0123456789abcdef0123456789abcdef\",\"holder\":\"mac-b\",\"holderBox\":\"00112233445566778899aabbccddeeff\",\"refs\":[{\"ref\":\"s1\",\"ref_kind\":\"pi-session\"}]}",
@@ -36,7 +36,7 @@
           "session_ref": "ea0ae29bb13b0fe0b53482b22a6fd57f",
           "start": 0,
           "end": 2872,
-          "digest": "27528af377bb5ce3db84957a160babd9174ebc41f9f5946691d342e11464c5a4",
+          "digest": "a8aea2b5cc4434dd5e8b7117bd552932f3fbb5a6cc2abd76a44ba6673d96242f",
           "body": "d5ff09f58d2f1ca5ac9d14f7d2c11823aee0706dcbf856e5022ed4c71172f015"
         }
       ]
