@@ -1,0 +1,12 @@
+{
+  "method": "import.install",
+  "params": {
+    "import_id": "sample-pi",
+    "request_key": "sample-pi-install",
+    "source": {
+      "harness": "pi",
+      "session": "B41066F2-A457-4AF0-B448-84966AC0BAEB"
+    },
+    "tag_floor": 100
+  }
+}

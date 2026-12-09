@@ -1,0 +1,12 @@
+{
+  "method": "import.install",
+  "params": {
+    "import_id": "sample-opencode",
+    "request_key": "sample-opencode-install",
+    "source": {
+      "harness": "opencode2",
+      "session": "ses_00000000000000000000000000000001"
+    },
+    "tag_floor": 100
+  }
+}

@@ -1,0 +1,6 @@
+{"id":"sample-user","message":{"content":"Read the example.","role":"user"},"parentId":null,"timestamp":"2026-01-01T00:00:00Z","type":"message"}
+{"id":"sample-answer","message":{"content":[{"thinking":"Consider the example.","type":"thinking"},{"text":"The example starts with a heading.","type":"text"},{"text":"A paragraph follows.","type":"text"}],"role":"assistant"},"parentId":"sample-user","timestamp":"2026-01-01T00:00:00Z","type":"message"}
+{"id":"sample-image","message":{"content":[{"data":"YQ==","mimeType":"image/png","type":"image"},{"text":"Describe this example image.","type":"text"}],"role":"user"},"parentId":"sample-answer","timestamp":"2026-01-01T00:00:00Z","type":"message"}
+{"id":"sample-gap","message":{"content":[{"thinking":"Consider the image.","type":"thinking"},{"text":"An example caption.","type":"text"},{"text":"","type":"text"},{"text":"An example credit.","type":"text"}],"role":"assistant"},"parentId":"sample-image","timestamp":"2026-01-01T00:00:00Z","type":"message"}
+{"fromId":"sample-answer","id":"sample-summary","parentId":"sample-gap","summary":"Earlier example discussion.","timestamp":"2026-01-01T00:00:00Z","type":"branch_summary"}
+{"content":"Example custom message.","customType":"example","display":true,"id":"sample-custom","parentId":"sample-summary","timestamp":"2026-01-01T00:00:00Z","type":"custom_message"}

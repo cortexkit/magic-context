@@ -466,41 +466,6 @@ async fn derived_thalamus_list_builds_edits_and_preserves_unaddressable_drops_as
 }
 
 #[tokio::test]
-async fn derived_pi_view_drops_the_text_proven_by_ordinal() {
-    let f = Fixture::new("pi");
-    f.legacy(
-            "INSERT INTO tags(session_id, harness, tag_number, type, message_id, status, drop_mode) VALUES
-             ('old','pi',1,'message','user:p0','dropped','full'),
-             ('old','pi',2,'message','assistant:p1','dropped','full');"
-        );
-    let done = f
-            .run_with_list(
-                Settings::default().into(),
-                json!([
-                    {"mid":"user", "entry":1, "pi":{"type":"message","role":"user"},
-                     "parts":[{"part":"image","kind":"file","edit_id":"image"},
-                              {"part":"question","kind":"text","edit_id":"question","text_ordinal":0}],
-                     "source_parts":[0,1], "numbers":[{"part":1,"number":101}]},
-                    {"mid":"assistant", "entry":2, "pi":{"type":"message","role":"assistant"},
-                     "parts":[{"part":"thinking","kind":"reasoning","edit_id":"thinking"},
-                              {"part":"first","kind":"text","edit_id":"first","text_ordinal":0},
-                              {"part":"second","kind":"text","edit_id":"second","text_ordinal":1}],
-                     "source_parts":[0,1,2], "numbers":[{"part":1,"number":102},{"part":2,"number":103}]}
-                ]),
-                110_000,
-                |_| {},
-            )
-            .await
-            .unwrap();
-    assert_eq!(
-        tail(&done.view),
-        [drop("user", "question"), drop("assistant", "second")],
-        "Pi must not drop the earlier image or first text"
-    );
-    assert_eq!(done.tags_unresolved, 0);
-}
-
-#[tokio::test]
 async fn no_history_or_head_seals_a_raw_view_at_the_effective_floor() {
     let f = Fixture::new("opencode2");
     f.legacy(

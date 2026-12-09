@@ -33,6 +33,15 @@ macro_rules! thalamus {
     };
 }
 
+macro_rules! thalamus_v22_pi {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            "../testdata/thalamus-import-samples-v2.2/pi/",
+            $name
+        ))
+    };
+}
+
 macro_rules! broca {
     ($name:literal) => {
         include_bytes!(concat!("../testdata/move-row-numbers-v2/", $name))
@@ -570,6 +579,121 @@ async fn recorded_thalamus_v21_builds_native_drops_without_numbering_omitted_par
             EditOp::Drop {
                 mid: "msg_sample_stored".into(),
                 part: Some("0".into())
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn recorded_thalamus_v22_pi_binds_text_ordinals() {
+    let destination = destination("thalamus-harness", "pi");
+    let (reference, list) = verified_list(
+        &destination,
+        ListFormat::Thalamus,
+        thalamus_v22_pi!("install.reply.json"),
+        thalamus_v22_pi!("list.json"),
+        &[thalamus_v22_pi!("list-page.reply.json")],
+    )
+    .await;
+    assert_eq!(list.messages.len(), 6);
+    assert_eq!(list.tag_floor, Some(100));
+    let [user, answer, image, gap, summary, custom] = list.messages.as_slice() else {
+        panic!("expected the six recorded Pi rows");
+    };
+    assert_eq!((user.mid.as_str(), user.parts.len()), ("sample-user", 1));
+    assert_eq!(
+        (user.parts[0].kind.as_str(), user.parts[0].text_ordinal),
+        ("text", Some(0))
+    );
+    assert_eq!(user.numbers.len(), 1);
+    assert!(user.source_parts.is_none());
+    assert_eq!(
+        (answer.mid.as_str(), answer.parts.len()),
+        ("sample-answer", 3)
+    );
+    assert_eq!(answer.parts[0].kind.as_str(), "reasoning");
+    assert_eq!(answer.parts[0].text_ordinal, None);
+    assert_eq!(
+        (answer.parts[1].kind.as_str(), answer.parts[1].text_ordinal),
+        ("text", Some(0))
+    );
+    assert_eq!(
+        (answer.parts[2].kind.as_str(), answer.parts[2].text_ordinal),
+        ("text", Some(1))
+    );
+    assert!(answer.source_parts.is_none());
+    assert_eq!((image.mid.as_str(), image.parts.len()), ("sample-image", 2));
+    assert_eq!(image.parts[0].kind.as_str(), "file");
+    assert_eq!(image.parts[0].text_ordinal, None);
+    assert_eq!(
+        (image.parts[1].kind.as_str(), image.parts[1].text_ordinal),
+        ("text", Some(0))
+    );
+    assert!(image.source_parts.is_none());
+    assert_eq!((gap.mid.as_str(), gap.parts.len()), ("sample-gap", 3));
+    assert_eq!(gap.source_parts, Some(vec![Some(0), Some(1), Some(3)]));
+    assert_eq!(gap.parts[0].kind.as_str(), "reasoning");
+    assert_eq!(
+        (gap.parts[1].kind.as_str(), gap.parts[1].text_ordinal),
+        ("text", Some(0))
+    );
+    assert_eq!(
+        (gap.parts[2].kind.as_str(), gap.parts[2].text_ordinal),
+        ("text", Some(2))
+    );
+    // The branch summary and custom message carry text without an ordinal.
+    // Pi 0.49 did not tag opaque rows, so no legacy p-tag can address them.
+    assert_eq!(summary.pi.as_ref().unwrap().kind.as_str(), "branch_summary");
+    assert_eq!(summary.parts[0].kind.as_str(), "text");
+    assert_eq!(summary.parts[0].text_ordinal, None);
+    assert_eq!(custom.pi.as_ref().unwrap().kind.as_str(), "custom_message");
+    assert_eq!(custom.parts[0].kind.as_str(), "text");
+    assert_eq!(custom.parts[0].text_ordinal, None);
+
+    let done = first_view(
+        destination,
+        "pi",
+        100,
+        reference,
+        list,
+        "INSERT INTO tags(session_id,harness,tag_number,type,message_id,status,drop_mode) VALUES
+         ('old','pi',7,'message','sample-user:p0','dropped','full'),
+         ('old','pi',8,'message','sample-answer:p1','dropped','full'),
+         ('old','pi',9,'message','sample-image:p0','dropped','full'),
+         ('old','pi',10,'file','sample-image:file0','dropped','full'),
+         ('old','pi',11,'message','sample-gap:p1','dropped','full'),
+         ('old','pi',12,'message','sample-gap:p2','dropped','full'),
+         ('old','pi',13,'message','sample-summary:p0','dropped','full'),
+         ('old','pi',14,'message','sample-custom:p0','dropped','full');",
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.tag_checkpoint, 108);
+    // The gap p1 tag, the two opaque-row tags and the unnumbered image file
+    // have no numbered text to bind. The file still drops by native edit id.
+    assert_eq!(done.tags_unresolved, 4);
+    assert_eq!(
+        tail(done),
+        [
+            EditOp::Drop {
+                mid: "sample-user".into(),
+                part: Some("0".into())
+            },
+            EditOp::Drop {
+                mid: "sample-answer".into(),
+                part: Some("2".into())
+            },
+            EditOp::Drop {
+                mid: "sample-image".into(),
+                part: Some("0".into())
+            },
+            EditOp::Drop {
+                mid: "sample-image".into(),
+                part: Some("1".into())
+            },
+            EditOp::Drop {
+                mid: "sample-gap".into(),
+                part: Some("3".into())
             },
         ]
     );
