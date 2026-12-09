@@ -33,6 +33,7 @@ fn request(from: &SessionRef, to: &SessionRef, runner_source: bool) -> Value {
             merged_into: None,
             added: !runner_source && !TEXT_ROWS.contains(&ordinal),
             finished_summary: false,
+            numbers: Vec::new(),
             pi: None,
         })
         .collect::<Vec<_>>();

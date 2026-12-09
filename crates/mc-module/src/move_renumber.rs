@@ -116,6 +116,15 @@ pub struct HostMessage {
     /// it (see [`Numbering::pi`]); OpenCode rows leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi: Option<PiRow>,
+    /// Assigned destination tags. They do not change the message mapping or
+    /// the checksum used to match it to moves started by older builds.
+    #[serde(default, skip_serializing)]
+    pub numbers: Vec<MovePartNumber>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct MovePartNumber {
+    pub number: u64,
 }
 
 fn source_entry<'de, D: serde::Deserializer<'de>>(
@@ -196,6 +205,7 @@ pub fn opencode1_to_2(
                     merged_into: None,
                     finished_summary: false,
                     added: true,
+                    numbers: Vec::new(),
                     pi: None,
                 });
             }
@@ -213,6 +223,7 @@ pub fn opencode1_to_2(
                 merged_into: None,
                 finished_summary: row.finished_summary,
                 added: false,
+                numbers: Vec::new(),
                 pi: None,
             })
             .chain(extra)

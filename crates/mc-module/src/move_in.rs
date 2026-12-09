@@ -107,6 +107,25 @@ pub struct MoveRequest {
 }
 
 impl MoveRequest {
+    pub(crate) fn list_tag_floor(&self) -> u64 {
+        self.messages
+            .iter()
+            .flatten()
+            .flat_map(|message| &message.numbers)
+            .map(|part| part.number)
+            .max()
+            .unwrap_or(0)
+            .max(self.tag_floor.unwrap_or(0))
+    }
+
+    fn runner_tag_checkpoint(&self, conn: &Connection) -> Result<u64, String> {
+        Ok(
+            tag_floor(conn, &self.session.harness, &self.session.session)?
+                .0
+                .max(self.list_tag_floor()),
+        )
+    }
+
     /// Validate before opening stores: an offline store open may write.
     pub fn check_runner_move_name(&self) -> Result<(), String> {
         if self.source_runner_entries && !self.changes_name() {
@@ -165,10 +184,9 @@ pub(crate) fn inspect_runner_list_at(
 pub struct Moved {
     /// The first view, to store as the session's current view.
     pub view: View,
-    /// The maximum of the stored plugin tags and the exported runner tag
-    /// floor: the number above which the runner issues new tag numbers. It
-    /// includes the tags of messages the first view keeps, so it is not the
-    /// checkpoint of the view's cut.
+    /// The number above which the runner issues new tags: at least the
+    /// stored tag floor, the source's exported floor, and (for runner moves)
+    /// the largest tag the destination assigned in the move list.
     pub tag_checkpoint: u64,
     /// Pi summaries whose missing-message slots could not be located exactly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

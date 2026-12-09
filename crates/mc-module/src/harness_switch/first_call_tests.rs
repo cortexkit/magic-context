@@ -348,7 +348,7 @@ enum Way {
     Stored,
     /// A first call's question refused it, nothing read.
     Refused,
-    /// The store read did not match; the full path answered.
+    /// A page was read, either for a legacy receipt or on the full move path.
     FullPath,
 }
 

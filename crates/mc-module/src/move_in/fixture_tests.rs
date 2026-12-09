@@ -14,6 +14,7 @@ pub(super) fn messages(n: usize) -> Vec<HostMessage> {
             entry: None,
             finished_summary: false,
             added: false,
+            numbers: Vec::new(),
             pi: None,
         },
         HostMessage {
@@ -24,6 +25,7 @@ pub(super) fn messages(n: usize) -> Vec<HostMessage> {
             entry: None,
             finished_summary: true,
             added: false,
+            numbers: Vec::new(),
             pi: None,
         },
     ];
@@ -35,6 +37,7 @@ pub(super) fn messages(n: usize) -> Vec<HostMessage> {
         entry: Some(i as u64),
         finished_summary: false,
         added: false,
+        numbers: Vec::new(),
         pi: None,
     }));
     messages

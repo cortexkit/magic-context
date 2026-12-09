@@ -74,6 +74,7 @@ impl Fixture {
                         entry,
                         finished_summary: false,
                         added: false,
+                        numbers: Vec::new(),
                         pi: None,
                     })
                     .collect(),

@@ -298,6 +298,16 @@ fn same_id() -> MoveRequest {
 }
 
 #[test]
+fn runner_move_with_unchanged_message_ids_covers_list_tags() {
+    let fixture = Fixture::new();
+    let mut req = same_id();
+    req.tag_floor = Some(0);
+    req.messages.as_mut().unwrap()[4].numbers =
+        vec![crate::move_renumber::MovePartNumber { number: 8 }];
+    assert_eq!(fixture.run(&req).unwrap().tag_checkpoint, 8);
+}
+
+#[test]
 fn translated_runner_move_leaves_pi_settled_at_rows_at_the_source_id() {
     use crate::retire::tests::fixture_tests::{pi_settled_at_rows, seed_pi_settled_at};
 
