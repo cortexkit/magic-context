@@ -55,14 +55,14 @@ mod compare;
 mod fixture;
 #[path = "rehearsal_fts.rs"]
 mod fts;
+#[path = "rehearsal_migration_115.rs"]
+mod migration_115;
 #[path = "rehearsal_selection.rs"]
 mod selection;
 #[path = "rehearsal_startup.rs"]
 mod startup;
 #[path = "rehearsal_timing.rs"]
 pub(crate) mod timing;
-#[path = "rehearsal_migration_115.rs"]
-mod migration_115;
 
 use compare::{Audit, Compared, Snapshot};
 use fts::Level;

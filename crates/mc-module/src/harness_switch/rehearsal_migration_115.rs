@@ -87,18 +87,15 @@ fn snapshot(conn: &Connection) -> super::Result<Snapshot> {
         .collect::<rusqlite::Result<_>>()?;
     let mut counts = BTreeMap::new();
     for table in &tables {
-        let rows: i64 = conn.query_row(
-            &format!("SELECT count(*) FROM \"{table}\""),
-            [],
-            |row| row.get(0),
-        )?;
+        let rows: i64 =
+            conn.query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |row| {
+                row.get(0)
+            })?;
         counts.insert(table.clone(), rows);
     }
     let mut schema_text = String::new();
     let lines = conn
-        .prepare(
-            "SELECT type, tbl_name, name, COALESCE(sql, '') FROM sqlite_schema ORDER BY name",
-        )?
+        .prepare("SELECT type, tbl_name, name, COALESCE(sql, '') FROM sqlite_schema ORDER BY name")?
         .query_map([], |row| {
             Ok(format!(
                 "{}|{}|{}|{}",
@@ -145,9 +142,8 @@ fn generated_copy_114(dir: &Path) -> super::Result<PathBuf> {
 
 /// The guarded context copy, at schema 114 with no WAL beside it.
 fn guarded_context_copy(given: &str, scratch: &Path, home: &Path) -> super::Result<PathBuf> {
-    let real = guarded_copy(given, scratch, home).map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
-        error.into()
-    })?;
+    let real = guarded_copy(given, scratch, home)
+        .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?;
     if std::fs::symlink_metadata(sidecar_of(&real, "-wal")).is_ok() {
         return Err(format!(
             "refusing {}: a -wal is beside the copy; close the store first",
@@ -187,9 +183,7 @@ fn migration_115_rehearse_on_store_copy() -> super::Result<()> {
         }
         None => {
             if sessions_given.is_some() {
-                return Err(
-                    "MC_REHEARSE_SESSIONS_COPY needs MC_REHEARSE_CONTEXT_COPY".into(),
-                );
+                return Err("MC_REHEARSE_SESSIONS_COPY needs MC_REHEARSE_CONTEXT_COPY".into());
             }
             let dir = tempfile::tempdir()?;
             let context = generated_copy_114(dir.path())?;
@@ -206,11 +200,10 @@ fn migration_115_rehearse_on_store_copy() -> super::Result<()> {
         }
     };
     let sessions = sessions_given
-        .map(|given| {
+        .map(|given| -> super::Result<PathBuf> {
             let scratch = super::operator_scratch()?;
-            let real = guarded_copy(&given, &scratch, &home).map_err(
-                |error| -> Box<dyn std::error::Error + Send + Sync> { error.into() },
-            )?;
+            let real = guarded_copy(&given, &scratch, &home)
+                .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?;
             if real == context {
                 return Err("the sessions copy must be a different file".into());
             }
@@ -226,7 +219,7 @@ fn migration_115_rehearse_on_store_copy() -> super::Result<()> {
         .transpose()?;
     let sessions_before = sessions
         .as_ref()
-        .map(|path| snapshot(&open_read_only(path)?))
+        .map(|path| -> super::Result<Snapshot> { snapshot(&open_read_only(path)?) })
         .transpose()?;
     println!(
         "[rehearse-115] step=guard mode={mode} context={} version={BEFORE_VERSION} wal=absent sessions={} guard_ms={:.3}",
@@ -264,7 +257,10 @@ fn migration_115_rehearse_on_store_copy() -> super::Result<()> {
         Ok((version, after))
     });
     let (after_version, after) = result?;
-    assert_eq!(after_version, AFTER_VERSION, "the upgrade did not reach 115");
+    assert_eq!(
+        after_version, AFTER_VERSION,
+        "the upgrade did not reach 115"
+    );
     for (table, before_rows) in &before.counts {
         if table == "schema_migrations" {
             assert_eq!(
@@ -308,7 +304,10 @@ fn migration_115_rehearse_on_store_copy() -> super::Result<()> {
     let rollback_elapsed = step_started.elapsed();
     let restored = snapshot(&open_read_only(&context)?)?;
     let restored_version = live_schema_version(&open_read_only(&context)?)?;
-    assert_eq!(restored_version, BEFORE_VERSION, "rollback did not return to 114");
+    assert_eq!(
+        restored_version, BEFORE_VERSION,
+        "rollback did not return to 114"
+    );
     assert_eq!(
         restored.schema_text, before.schema_text,
         "schema text differs after the rollback"
@@ -320,7 +319,10 @@ fn migration_115_rehearse_on_store_copy() -> super::Result<()> {
     if let (Some(path), Some(expected)) = (sessions.as_ref(), sessions_before.as_ref()) {
         let now = snapshot(&open_read_only(path)?)?;
         assert_eq!(now.counts, expected.counts, "sessions copy changed");
-        assert_eq!(now.schema_text, expected.schema_text, "sessions schema changed");
+        assert_eq!(
+            now.schema_text, expected.schema_text,
+            "sessions schema changed"
+        );
     }
     println!(
         "[rehearse-115] step=rollback {AFTER_VERSION}->{BEFORE_VERSION} rollback_ms={:.3} schema=identical counts=identical sessions={}",
