@@ -1,0 +1,382 @@
+//! Check the sealed bytes recorded by the runners, then use them with a
+//! generated 0.49 store and the module's actual import view builder.
+
+use std::{future::ready, sync::Arc};
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cortexkit_role_compaction::{
+    read::SessionRef,
+    rules::{EditCost, ProviderRules, SignedParts},
+    setup::{ModelRef, SetupRequest},
+    view::EditOp,
+    wire::Refusal,
+};
+use mc_module::{
+    agent_data::Journal,
+    context_db::ContextDb,
+    import::{
+        list::{self, ImportList, ListFormat},
+        run::{RunEngine, RunList},
+        view,
+        wire::{Destination, ListRef, Reply, RunDone, RunParams, RunReply, WorkReply},
+    },
+    pass::Settings,
+    route::{Project, Route},
+    store::Store,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+macro_rules! thalamus {
+    ($name:literal) => {
+        include_bytes!(concat!("../testdata/thalamus-import-samples-v2.1/", $name))
+    };
+}
+
+macro_rules! broca {
+    ($name:literal) => {
+        include_bytes!(concat!("../testdata/move-row-numbers-v2/", $name))
+    };
+}
+
+macro_rules! broca_v1 {
+    ($name:literal) => {
+        include_str!(concat!(
+            "../testdata/broca-omp-import-samples-v2/move-row-numbers-v1/",
+            $name
+        ))
+    };
+}
+
+async fn verified_list(
+    destination: &Destination,
+    format: ListFormat,
+    install: &[u8],
+    sealed: &[u8],
+    pages: &[&[u8]],
+) -> (ListRef, ImportList) {
+    let reply: Value = serde_json::from_slice(install).unwrap();
+    let mut list = match format {
+        ListFormat::Thalamus => reply["result"]["installed"]["list"].clone(),
+        ListFormat::ModelRunner => reply["result"]["list"].clone(),
+    };
+    list["served_by"] = "destination".into();
+    let list: ListRef = serde_json::from_value(list).unwrap();
+    assert_eq!(list.bytes, sealed.len() as u64);
+    assert_eq!(list.sha256, format!("{:x}", Sha256::digest(sealed)));
+    let mut offset = 0;
+    let mut captured = Vec::new();
+    let mut pages = pages.iter();
+    let decoded = list::read(destination, &list, format, |params| {
+        assert_eq!(params["list_id"], list.id);
+        assert_eq!(params["offset"], offset);
+        let frame = pages.next().expect("only the recorded pages");
+        let page: Value = serde_json::from_slice(frame).unwrap();
+        offset = page["next_offset"].as_u64().unwrap_or(list.bytes);
+        captured.extend(
+            STANDARD
+                .decode(page["data_base64"].as_str().unwrap())
+                .unwrap(),
+        );
+        ready(Ok(frame.to_vec()))
+    })
+    .await
+    .unwrap();
+    assert!(pages.next().is_none());
+    assert_eq!(sealed, captured);
+    assert_eq!(decoded.messages.len() as u64, list.messages);
+    (list, decoded)
+}
+
+fn destination(runner: &str, harness: &str) -> Destination {
+    Destination {
+        runner: runner.into(),
+        harness: harness.into(),
+        session: "target".into(),
+        session_ref: "fixture:target".into(),
+    }
+}
+
+async fn first_view(
+    destination: Destination,
+    source: &str,
+    floor: u64,
+    reference: ListRef,
+    list: ImportList,
+    seed: &str,
+) -> Result<RunDone, Refusal> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap());
+    let old_store_path = dir.path().join("context.db");
+    let old = rusqlite::Connection::open(&old_store_path).unwrap();
+    old.execute_batch(&include_str!("../testdata/context-schema.sql").replace(":applied_at", "0"))
+        .unwrap();
+    old.execute_batch(seed).unwrap();
+    drop(old);
+    let session_store = dir.path().join("sessions.db");
+    drop(Store::open(&session_store).unwrap());
+    let engine = Arc::new(RunEngine {
+        old_store_path,
+        module: db.clone(),
+        session_store,
+        journal: Arc::new(Journal::in_memory()),
+    });
+    let route = Route {
+        session: SessionRef::new(
+            &destination.runner,
+            &destination.harness,
+            &destination.session,
+        ),
+        project: Some(Project {
+            id: "recorded-shape".into(),
+            root: String::new(),
+        }),
+        workdir: None,
+        agent_id: Some("fixture".into()),
+    };
+    let request: RunParams = serde_json::from_value(json!({
+        "import_id":"recorded-list", "source":{"harness":source,"session":"old"},
+        "destination":destination,"project_id":"recorded-shape","agent_id":"fixture","floor":floor,"list":reference
+    })).unwrap();
+    let setup = SetupRequest::new(
+        "head",
+        ModelRef::new("test", "fixture"),
+        64_000,
+        0,
+        ProviderRules::new(SignedParts::None, EditCost::Suffix),
+        vec![],
+        1,
+    );
+    let bytes = engine
+        .run(
+            request,
+            "recorded-list-digest".into(),
+            || async {
+                Ok(RunList {
+                    list,
+                    opencode_db: None,
+                })
+            },
+            move |input| view::build(db, &Settings::default().into(), &route, &setup, input),
+        )
+        .await?;
+    let Reply {
+        result: WorkReply::Done { done },
+    } = serde_json::from_slice::<Reply<RunReply>>(&bytes).unwrap()
+    else {
+        panic!("completed import reply")
+    };
+    Ok(done)
+}
+
+fn tail(done: RunDone) -> Vec<EditOp> {
+    done.view
+        .edits
+        .into_iter()
+        .map(|edit| edit.op)
+        .filter(|op| matches!(op, EditOp::Drop { .. } | EditOp::Replace { .. }))
+        .collect()
+}
+
+fn assert_v1_bytes(recorded: &[u8], earlier: &str) {
+    let edit_metadata = regex::Regex::new(r#","edit_id":"[^"]+","digest":"[^"]+""#).unwrap();
+    let stripped = edit_metadata.replace_all(std::str::from_utf8(recorded).unwrap(), "");
+    // Both Oh My Pi captures already include the journal entry kinds. Only
+    // native edit metadata is new; check equality without reserializing.
+    assert_eq!(stripped, earlier);
+}
+
+#[tokio::test]
+async fn recorded_model_runner_opencode_builds_native_drop() {
+    let sealed = broca!("after.sealed.json");
+    assert_v1_bytes(sealed, broca_v1!("after.sealed.json"));
+    let destination = destination("broca", "runner");
+    let (reference, list) = verified_list(
+        &destination,
+        ListFormat::ModelRunner,
+        broca!("after.import.reply.json"),
+        sealed,
+        &[
+            broca!("after.page-01.reply.json"),
+            broca!("after.page-02.reply.json"),
+            broca!("after.page-03.reply.json"),
+        ],
+    )
+    .await;
+    // The recorder converted a Claude Code chat to the OpenCode 2 export
+    // format. Use those source ids in a synthetic 0.49 OpenCode 2 store;
+    // Claude Code itself is not a legacy import source.
+    let done = first_view(
+        destination,
+        "opencode2",
+        40,
+        reference,
+        list,
+        "INSERT INTO tags(session_id,harness,tag_number,type,message_id,status,drop_mode)
+         VALUES ('old','opencode2',7,'message','old_u1:p0','dropped','full');",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tail(done),
+        [EditOp::Drop {
+            mid: "msg_u1".into(),
+            part: Some("0".into())
+        }]
+    );
+}
+
+#[tokio::test]
+async fn recorded_model_runner_omp_builds_native_drop() {
+    let sealed = broca!("omp.sealed.json");
+    assert_v1_bytes(sealed, broca_v1!("omp.sealed.json"));
+    let destination = destination("broca", "runner");
+    let (reference, list) = verified_list(
+        &destination,
+        ListFormat::ModelRunner,
+        broca!("omp.import.reply.json"),
+        sealed,
+        &[
+            broca!("omp.page-01.reply.json"),
+            broca!("omp.page-02.reply.json"),
+            broca!("omp.page-03.reply.json"),
+            broca!("omp.page-04.reply.json"),
+        ],
+    )
+    .await;
+    let done = first_view(
+        destination,
+        "oh-my-pi",
+        40,
+        reference,
+        list,
+        "INSERT INTO tags(session_id,harness,tag_number,type,message_id,status,drop_mode)
+         VALUES ('old','omp',7,'message','00000003:p0','dropped','full');",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tail(done),
+        [EditOp::Drop {
+            mid: "00000003".into(),
+            part: Some("0".into())
+        }]
+    );
+}
+
+#[tokio::test]
+async fn recorded_model_runner_omp_parts_builds_native_replacement() {
+    let sealed = broca!("omp-parts.sealed.json");
+    assert_v1_bytes(sealed, broca_v1!("omp-parts.sealed.json"));
+    let destination = destination("broca", "runner");
+    let (reference, list) = verified_list(
+        &destination,
+        ListFormat::ModelRunner,
+        broca!("omp-parts.import.reply.json"),
+        sealed,
+        &[
+            broca!("omp-parts.page-01.reply.json"),
+            broca!("omp-parts.page-02.reply.json"),
+            broca!("omp-parts.page-03.reply.json"),
+            broca!("omp-parts.page-04.reply.json"),
+        ],
+    )
+    .await;
+    for row in &list.messages[2..] {
+        assert_eq!(row.parts.len(), 1);
+        assert!(row.parts[0].edit_id.is_none());
+        assert!(row.parts[0].digest.is_none());
+    }
+    let done = first_view(
+        destination,
+        "oh-my-pi",
+        40,
+        reference,
+        list,
+        "INSERT INTO tags(session_id,harness,tag_number,type,message_id,status,drop_mode) VALUES
+         ('old','omp',7,'message','00000001:p0','dropped','full'),
+         ('old','omp',8,'tool','00000002'||char(0)||'answered','dropped','truncated'),
+         ('old','omp',9,'message','00000004:p0','dropped','full');",
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.tags_unresolved, 1);
+    assert_eq!(
+        tail(done),
+        [
+            EditOp::Drop {
+                mid: "00000001".into(),
+                part: Some("0".into())
+            },
+            EditOp::Replace {
+                mid: "00000002".into(),
+                part: "1".into(),
+                field: "output".into(),
+                value: json!(mc_module::lanes::placeholder(43)),
+                expect: "dad19849427ad11c32729eebf25d16f7a057c6438c4e87ea4945b9611c1a1dd6".into()
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn recorded_thalamus_v21_builds_native_drops_without_numbering_omitted_parts() {
+    let destination = destination("thalamus-harness", "opencode2");
+    let (reference, list) = verified_list(
+        &destination,
+        ListFormat::Thalamus,
+        thalamus!("install.reply.json"),
+        thalamus!("list.json"),
+        &[thalamus!("list-page.reply.json")],
+    )
+    .await;
+    let errored = &list.messages[1];
+    assert_eq!(errored.mid, "msg_sample_error");
+    assert_eq!(errored.source_parts, Some(vec![None, None]));
+    assert_eq!(errored.parts[1].part, "msg_sample_error:stored:1");
+    assert_eq!(errored.parts[1].edit_id.as_deref(), Some("1"));
+    assert!(errored.parts[1].digest.is_some());
+    assert!(errored.numbers.is_empty());
+    let stored = &list.messages[3];
+    assert_eq!(stored.mid, "msg_sample_stored");
+    assert_eq!(stored.source_parts, Some(vec![None, Some(0)]));
+    assert_eq!(stored.parts[0].part, "msg_sample_stored:stored:0");
+    assert_eq!(stored.parts[0].edit_id.as_deref(), Some("0"));
+    assert!(stored.parts[0].digest.is_some());
+    assert!(list.messages[0].source_parts.is_none());
+    assert!(list.messages[5].source_parts.is_none());
+
+    let done = first_view(
+        destination,
+        "opencode2",
+        100,
+        reference,
+        list,
+        "INSERT INTO tags(session_id,harness,tag_number,type,message_id,status,drop_mode) VALUES
+         ('old','opencode2',7,'message','msg_sample_user:p0','dropped','full'),
+         ('old','opencode2',8,'message','msg_sample_error:p1','dropped','full'),
+         ('old','opencode2',9,'message','msg_sample_stored:p0','dropped','full');",
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.tag_checkpoint, 105);
+    assert_eq!(done.tags_unresolved, 1);
+    assert_eq!(
+        tail(done),
+        [
+            EditOp::Drop {
+                mid: "msg_sample_user".into(),
+                part: Some("text".into())
+            },
+            EditOp::Drop {
+                mid: "msg_sample_stored".into(),
+                part: Some("1".into())
+            },
+            // Signed reasoning is stripped independently of legacy tags.
+            EditOp::Drop {
+                mid: "msg_sample_stored".into(),
+                part: Some("0".into())
+            },
+        ]
+    );
+}

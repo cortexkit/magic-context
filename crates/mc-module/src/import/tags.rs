@@ -15,10 +15,9 @@ use crate::move_renumber::HostMessage;
 type RowNumbers = Vec<Option<u64>>;
 
 /// A read-only plan shared by chat copy, first-view construction and run.
-/// Copy only `resolved` entries with a new number. View construction also
-/// uses unnumbered entries, including when applying queued drops. Omitted
-/// entries must not contribute rows or edits. Run uses the checkpoint and
-/// counts directly in its durable state and reply.
+/// Copy only `resolved` entries with a new number. A matched part without a
+/// number leaves its old tag unresolved, but can still be edited by native id.
+/// Run uses the checkpoint and counts directly in its durable state and reply.
 #[derive(Debug)]
 pub struct TagPlan {
     pub floor: u64,
@@ -40,10 +39,8 @@ impl TagPlan {
             let part = &positions.rows[tag.row].parts[tag.part];
             let omitted =
                 part.view_id().is_none() && (tag.drop.is_some() || queued.contains(&tag.id));
-            if omitted {
+            if omitted && tag.number.is_some() {
                 self.tags_unresolved += 1;
-                // Unnumbered matched tags were initially counted as left out.
-                self.tags_left_out -= u64::from(tag.number.is_none());
             }
             !omitted
         });
@@ -122,7 +119,6 @@ fn validate_numbers(
     positions: &Positions<'_>,
     floor: u64,
 ) -> Result<(Vec<RowNumbers>, u64), Refusal> {
-    let cut = positions.cut().map_or(0, |(through, _)| through);
     let mut seen = HashSet::new();
     let mut part_keys = HashSet::new();
     let mut edit_ids = HashSet::new();
@@ -179,30 +175,6 @@ fn validate_numbers(
             }
             highest = highest.max(assigned.number);
         }
-        if row.entry.is_some()
-            && row.source_parts.as_ref().is_some_and(|sources| {
-                sources
-                    .iter()
-                    .zip(&row_numbers)
-                    .any(|(source, number)| source.is_none() && number.is_none())
-            })
-        {
-            return Err(numbers_mismatch(
-                floor,
-                "A new part in the sealed list has no number.",
-            ));
-        }
-        if row.entry.is_some_and(|entry| entry > cut)
-            && row.parts.iter().zip(&row_numbers).any(|(part, number)| {
-                number.is_none()
-                    && (is_tool_call(&part.kind) || (part.kind == "text" && !part.empty))
-            })
-        {
-            return Err(numbers_mismatch(
-                floor,
-                "A tail text part or tool call has no number.",
-            ));
-        }
         numbers.push(row_numbers);
     }
     Ok((numbers, highest))
@@ -251,7 +223,7 @@ fn resolve(
                 continue;
             }
             if number.is_none() {
-                plan.tags_left_out += 1;
+                plan.tags_unresolved += 1;
             }
             let drop = if tag.get::<_, Option<String>>(4)?.as_deref() == Some("dropped") {
                 match tag.get::<_, Option<String>>(5)?.as_deref() {

@@ -119,7 +119,7 @@ fn tag_resolution_uses_owner_call_and_whole_part_positions() {
 
     let plan = build(&mut db, "opencode2", &list, 20, None).unwrap();
     assert_eq!((plan.floor, plan.tag_checkpoint), (20, 50));
-    assert_eq!((plan.tags_left_out, plan.tags_unresolved), (2, 2));
+    assert_eq!((plan.tags_left_out, plan.tags_unresolved), (1, 3));
     assert_eq!(
         resolved(&list, &plan),
         [
@@ -160,7 +160,7 @@ fn mixed_open_code_prefers_v2_payload_but_floor_spans_all_harnesses() {
     ]));
     let plan = build(&mut db, "opencode2", &list, 10, Some(&path)).unwrap();
     assert_eq!((plan.floor, plan.tag_checkpoint), (100, 102));
-    assert_eq!((plan.tags_left_out, plan.tags_unresolved), (3, 0));
+    assert_eq!((plan.tags_left_out, plan.tags_unresolved), (2, 1));
     assert_eq!(
         resolved(&list, &plan),
         [
@@ -191,7 +191,7 @@ fn refuses_number_at_effective_floor_and_reports_it() {
 }
 
 #[test]
-fn refuses_missing_or_ambiguous_numbers() {
+fn refuses_duplicate_or_ambiguous_numbers_and_part_addresses() {
     let mut db = snapshot();
     let valid = json!([
         {"mid":"a", "entry":1, "parts":[{"part":"text", "kind":"text"},
@@ -201,8 +201,6 @@ fn refuses_missing_or_ambiguous_numbers() {
          "numbers":[{"part":0,"number":43}]}
     ]);
     for (row, field, replacement) in [
-        (0, "numbers", json!([{"part":1,"number":42}])),
-        (0, "numbers", json!([{"part":0,"number":41}])),
         (
             0,
             "numbers",
@@ -235,7 +233,7 @@ fn refuses_missing_or_ambiguous_numbers() {
 }
 
 #[test]
-fn null_source_positions_take_new_numbers_without_claiming_old_tags() {
+fn null_source_positions_use_only_assigned_numbers_without_claiming_old_tags() {
     let mut db = snapshot();
     tag(&db, "opencode2", 7, "reasoning", "m:p0", None);
     let kept = tag(&db, "opencode2", 8, "message", "m:p2", None);
@@ -265,11 +263,12 @@ fn null_source_positions_take_new_numbers_without_claiming_old_tags() {
         50,
     );
     rows[0]["numbers"].as_array_mut().unwrap().remove(0);
-    assert_numbers_mismatch(build(&mut db, "opencode2", &list(rows), 50, None), 50);
+    let plan = build(&mut db, "opencode2", &list(rows), 50, None).unwrap();
+    assert_eq!((plan.tag_checkpoint, plan.tags_unresolved), (53, 2));
 }
 
 #[test]
-fn only_the_raw_tail_requires_numbers() {
+fn omitted_numbers_are_valid_in_history_and_raw_tail() {
     let mut db = snapshot();
     db.execute(
         "INSERT INTO compartments (session_id, harness, sequence, start_message, end_message,
@@ -280,8 +279,9 @@ fn only_the_raw_tail_requires_numbers() {
     .unwrap();
     let mut rows = json!([
         {"mid":"a", "entry":1, "parts":[{"part":"text", "kind":"text"}]},
-        {"mid":"b", "entry":2, "parts":[{"part":"text", "kind":"text", "empty":true},
-             {"part":"picture", "kind":"file"}, {"part":"thought", "kind":"reasoning", "signed":true}]}
+        {"mid":"b", "entry":2, "parts":[{"part":"text", "kind":"text"},
+             {"part":"picture", "kind":"file"}, {"part":"thought", "kind":"reasoning", "signed":true},
+             {"part":"call", "kind":"tool_call", "call_id":"omitted-call"}]}
     ]);
     let plan = build(&mut db, "opencode2", &list(rows.clone()), 40, None).unwrap();
     assert_eq!(plan.tag_checkpoint, 40);
@@ -421,7 +421,7 @@ async fn recorded_omp_list_resolves_an_unnumbered_file_after_compaction() {
     );
     let plan = build(&mut db, "oh-my-pi", &list, 40, None).unwrap();
     assert_eq!((plan.floor, plan.tag_checkpoint), (40, 44));
-    assert_eq!((plan.tags_left_out, plan.tags_unresolved), (1, 0));
+    assert_eq!((plan.tags_left_out, plan.tags_unresolved), (0, 1));
     assert_eq!(
         resolved(&list, &plan),
         [(file, "omp", "00000003", "1", None)]
@@ -455,7 +455,7 @@ async fn recorded_omp_parts_keep_source_positions_and_skip_removed_thinking() {
     );
     let plan = build(&mut db, "oh-my-pi", &list, 40, None).unwrap();
     assert_eq!((plan.floor, plan.tag_checkpoint), (40, 43));
-    assert_eq!((plan.tags_left_out, plan.tags_unresolved), (1, 1));
+    assert_eq!((plan.tags_left_out, plan.tags_unresolved), (0, 2));
     assert_eq!(
         resolved(&list, &plan),
         [

@@ -491,12 +491,18 @@ async fn import_list_pages_from_real_model_runner() {
     let catalog = catalog_dir.join("fusiform-lkg.json");
     let sample =
         std::env::var_os("MC_TEST_BROCA_CATALOG").expect("stage Model Runner's test catalog");
-    std::fs::copy(sample, &catalog).unwrap();
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&catalog, std::fs::Permissions::from_mode(0o600)).unwrap();
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    std::io::Write::write_all(
+        &mut options.open(&catalog).unwrap(),
+        &std::fs::read(sample).unwrap(),
+    )
+    .unwrap();
     std::fs::write(
         root.join("config/cortexkit/broca.jsonc"),
         r#"{"session_storage":{"encryption":"off"}}"#,

@@ -295,6 +295,10 @@ async fn applies_pending_queued_drops_even_for_unnumbered_parts() {
     assert_eq!(cut(&done.view), Some("a"));
     assert_eq!(done.queued_drops_applied, 2);
     assert_eq!(
+        done.tags_unresolved, 4,
+        "unnumbered parts can be dropped without inheriting their old numbers"
+    );
+    assert_eq!(
         tail(&done.view),
         [
             replaced("b", &edited, 105),

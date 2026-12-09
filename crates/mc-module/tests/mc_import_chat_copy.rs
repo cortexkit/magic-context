@@ -153,7 +153,7 @@ fn copies_omp_payload_using_destination_part_keys_and_fresh_ids() {
     let run = run("oh-my-pi", "oh-my-pi");
     let positions = positions::build(&mut snapshot, &run.source, &list, None).unwrap();
     let tags = tags::build(Some(&snapshot), &run.source, &positions, run.floor).unwrap();
-    assert_eq!(tags.tags_unresolved, 1);
+    assert_eq!(tags.tags_unresolved, 2);
     assert_eq!(
         chat_copy::queued_drops(Some(&snapshot), &run.source, &tags).unwrap(),
         HashSet::from([700, 703])
