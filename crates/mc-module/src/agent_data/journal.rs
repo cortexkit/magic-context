@@ -583,6 +583,44 @@ impl Journal {
         self.held_against_switch_except(names, None)
     }
 
+    /// Reserve a legacy import under the same lock used by a freeze, an
+    /// install and a harness switch. `read` makes only indexed record lookups;
+    /// list reads, snapshots, and all writes run after the lock is released.
+    pub(crate) fn admit_import<T>(
+        &self,
+        source: super::gate::import_holds::ChatName,
+        key: &str,
+        read: impl FnOnce() -> Result<
+            (T, Option<super::gate::import_holds::ImportClaim>),
+            cortexkit_role_compaction::wire::Refusal,
+        >,
+    ) -> Result<
+        (T, Option<super::gate::import_holds::ImportGuard>),
+        cortexkit_role_compaction::wire::Refusal,
+    > {
+        use super::gate::import_holds::chat_held;
+        let current = self.contents.lock().expect("agent-data journal");
+        let (decision, claim) = read()?;
+        let Some(claim) = claim else {
+            return Ok((decision, None));
+        };
+        let contents = current.as_ref().ok_or_else(chat_held)?;
+        if contents.sessions.iter().any(|entry| {
+            entry.moving.is_some()
+                && ((entry.harness == source.0 && entry.session == source.1)
+                    || claim.names_id(&entry.session))
+        }) {
+            return Err(chat_held());
+        }
+        let (guard, pending) = self
+            .gate
+            .hold_import(source, key, claim)
+            .ok_or_else(chat_held)?;
+        drop(current);
+        self.gate.tell(pending);
+        Ok((decision, Some(guard)))
+    }
+
     /// [`Self::held_against_switch`], leaving out the hold the harness
     /// switch's piece of work `own` took, if any: that work is the call's
     /// own, not another operation.

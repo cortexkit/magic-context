@@ -1085,6 +1085,19 @@ impl Store {
         self.save_state(key, state, Some(&receipt.checksum), false)
     }
 
+    pub(crate) fn has_move_receipt(
+        &self,
+        key: &SessionRef,
+        checksum: &str,
+    ) -> Result<bool, String> {
+        self.lock().query_row(
+            "SELECT CASE WHEN json_valid(state) THEN json_extract(state,'$.move_reply.checksum') IS ?4 ELSE 0 END
+             FROM sessions WHERE runner=?1 AND harness=?2 AND session=?3",
+            params![key.runner, key.harness, key.session, checksum],
+            |row| row.get::<_, bool>(0),
+        ).optional().map(|value| value.unwrap_or(false)).map_err(|error| error.to_string())
+    }
+
     fn save_state(
         &self,
         key: &SessionRef,

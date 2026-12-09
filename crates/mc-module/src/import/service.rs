@@ -1,8 +1,8 @@
 //! Admission, request dispatch and replay for the local legacy import service.
 
 use super::wire::{
-    CheckParams, CheckReply, ProjectDone, ProjectParams, Reply, Request, RunDone, RunParams,
-    RunningState, ScanParams, ScanReply, WorkReply,
+    CheckParams, CheckReply, ProjectDone, ProjectParams, Reply, Request, RunParams, RunningState,
+    ScanParams, ScanReply, WorkReply,
 };
 use super::{IMPORT_PROJECT, IMPORT_RUN};
 use cortexkit_role_compaction::wire::Refusal;
@@ -95,17 +95,13 @@ pub trait Backend: Send + Sync + 'static {
 
     async fn project(&self, params: &ProjectParams) -> Result<ProjectDone, Refusal>;
 
-    /// The digest is also needed by the run record while it is finishing.
-    async fn run(&self, params: &RunParams, digest: &str) -> Result<RunDone, Refusal>;
+    /// Run finalizes its own record and stores its exact frame in one
+    /// transaction. The service sends those bytes without re-encoding them.
+    async fn run(&self, params: &RunParams, digest: &str) -> Result<Vec<u8>, Refusal>;
 
-    /// Persist only a completed operation. A run's finishing record becomes
-    /// done in the same transaction that inserts its receipt.
-    async fn store_reply(
-        &self,
-        key: &ReplyKey,
-        destination_session: Option<&str>,
-        reply: &StoredReply,
-    ) -> Result<(), Refusal>;
+    /// Persist only a completed project operation.
+    async fn store_project_reply(&self, key: &ReplyKey, reply: &StoredReply)
+        -> Result<(), Refusal>;
 }
 
 type Outcome = Result<Vec<u8>, Refusal>;
@@ -175,6 +171,18 @@ impl Service {
         };
         let key = request.key();
         let digest = request.digest();
+        let deadline = tokio::time::Instant::now() + WAIT;
+        if matches!(request, WriteRequest::Run(_)) {
+            // Retirement outranks both a saved answer and an in-flight key
+            // conflict. The engine repeats this lookup before taking a hold.
+            if let Some(bytes) =
+                tokio::time::timeout_at(deadline, replay(backend.as_ref(), &request, &key, &digest))
+                    .await
+                    .map_err(|_| busy())??
+            {
+                return Ok(bytes);
+            }
+        }
         let mut answer = match self.admit(&key, &digest)? {
             Admission::Attach(answer) => answer,
             Admission::Start(worker, answer) => {
@@ -189,22 +197,25 @@ impl Service {
             }
             Admission::Busy => {
                 // A stored answer does not start work or need a slot.
-                if let Ok(replay) =
-                    tokio::time::timeout(WAIT, replay(backend.as_ref(), &request, &key, &digest))
+                let saved = match request {
+                    WriteRequest::Project(_) => {
+                        tokio::time::timeout_at(
+                            deadline,
+                            replay(backend.as_ref(), &request, &key, &digest),
+                        )
                         .await
-                {
-                    if let Some(bytes) = replay? {
+                    }
+                    WriteRequest::Run(_) => Ok(Ok(None)),
+                };
+                if let Ok(saved) = saved {
+                    if let Some(bytes) = saved? {
                         return Ok(bytes);
                     }
                 }
-                return Err(Refusal::new(
-                    "busy",
-                    "Two import operations are already running; retry shortly.",
-                    Some(json!({"retry_after_ms": RETRY_AFTER_MS})),
-                ));
+                return Err(busy());
             }
         };
-        let completed = tokio::time::timeout(WAIT, answer.wait_for(Option::is_some)).await;
+        let completed = tokio::time::timeout_at(deadline, answer.wait_for(Option::is_some)).await;
         match completed {
             Ok(Ok(outcome)) => outcome.clone().expect("waited for an outcome"),
             Ok(Err(_)) => Err(Refusal::new(
@@ -271,41 +282,40 @@ async fn replay(
 }
 
 async fn finish(backend: &dyn Backend, worker: &Worker, request: &WriteRequest) -> Outcome {
+    let params = match request {
+        WriteRequest::Project(params) => params,
+        WriteRequest::Run(params) => return backend.run(params, &worker.digest).await,
+    };
     if let Some(bytes) = replay(backend, request, &worker.key, &worker.digest).await? {
         return Ok(bytes);
     }
-    let (destination_session, bytes) = match request {
-        WriteRequest::Project(params) => (
-            None,
-            encode(WorkReply::Done {
-                done: backend.project(params).await?,
-            }),
-        ),
-        WriteRequest::Run(params) => (
-            Some(params.destination.session.as_str()),
-            encode(WorkReply::Done {
-                done: backend.run(params, &worker.digest).await?,
-            }),
-        ),
-    };
+    let bytes = encode(WorkReply::Done {
+        done: backend.project(params).await?,
+    });
     let reply = StoredReply {
         digest: worker.digest.clone(),
         bytes,
     };
-    backend
-        .store_reply(&worker.key, destination_session, &reply)
-        .await?;
+    backend.store_project_reply(&worker.key, &reply).await?;
     Ok(reply.bytes)
 }
 
-fn encode<T: Serialize>(result: T) -> Vec<u8> {
+pub(super) fn encode<T: Serialize>(result: T) -> Vec<u8> {
     serde_json::to_vec(&Reply { result }).expect("import replies serialize")
 }
 
-fn conflict() -> Refusal {
+pub(super) fn conflict() -> Refusal {
     Refusal::new(
         "request_conflict",
         "This import key already has a different request body.",
         None,
+    )
+}
+
+fn busy() -> Refusal {
+    Refusal::new(
+        "busy",
+        "Import is busy; retry shortly.",
+        Some(json!({"retry_after_ms": RETRY_AFTER_MS})),
     )
 }

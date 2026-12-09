@@ -10,6 +10,8 @@ pub(crate) mod origins;
 pub mod positions;
 pub mod project;
 mod project_tables;
+mod records;
+pub mod run;
 pub mod scan;
 pub mod service;
 pub mod snapshot;

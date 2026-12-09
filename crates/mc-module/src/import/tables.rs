@@ -11,7 +11,7 @@
 //! - `mc_import_records`: one chat import per (`source_harness`,
 //!   `source_session`). The destination harness and session identify the rows
 //!   this import owns. `in_progress` records the `import_id`, `agent_id`,
-//!   `session_ref`, and `list_checksum`, but no request digest. `finishing`
+//!   `session_ref`, `destination_runner`, and `list_checksum`, but no request digest. `finishing`
 //!   adds the `request_digest`, serialized `durable` session state and exact
 //!   `reply` bytes needed to complete the import after a restart. `done`
 //!   no longer needs those three fields and sets `completed_at_ms` as part of
@@ -49,6 +49,7 @@ pub(crate) fn create(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             source_session TEXT NOT NULL,
             destination_harness TEXT NOT NULL,
             destination_session TEXT NOT NULL,
+            destination_runner TEXT,
             state TEXT NOT NULL CHECK (state IN ('in_progress', 'finishing', 'done', 'retired')),
             import_id TEXT,
             agent_id TEXT,
@@ -61,6 +62,7 @@ pub(crate) fn create(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             PRIMARY KEY (source_harness, source_session),
             CHECK (state = 'retired' OR (state = 'done') = (completed_at_ms IS NOT NULL))
         );
+        CREATE INDEX mc_import_by_destination ON mc_import_records(destination_session);
         CREATE TABLE mc_import_replies (
             op TEXT NOT NULL CHECK (op IN ('import.project', 'import.run')),
             import_id TEXT NOT NULL,
@@ -72,6 +74,7 @@ pub(crate) fn create(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             PRIMARY KEY (op, import_id, key_scope, key_session),
             CHECK ((op = 'import.project' AND key_session = '' AND destination_session IS NULL)
                 OR (op = 'import.run' AND destination_session IS NOT NULL))
-        );",
+        );
+        CREATE INDEX mc_import_reply_destination ON mc_import_replies(destination_session);",
     )
 }

@@ -446,6 +446,18 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             if let Err(error) = db.with_connection(|conn| journal.gate().load_local_moves(conn)) {
                 tracing::warn!(%error, "ck-mc: could not read local move fences at startup");
             }
+            match db
+                .with_connection(|conn| crate::import::run::recover(conn, store.as_ref(), &journal))
+            {
+                Ok(failures) => {
+                    for failure in failures {
+                        tracing::warn!(reason = %failure.message, "ck-mc: legacy chat import remains unfinished at startup");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "ck-mc: could not recover legacy chat imports at startup")
+                }
+            }
             // Which chats an earlier module process left a first turn in
             // flight for, read once before any session is set up, so a
             // Setup only looks its own chat up.

@@ -53,6 +53,7 @@ use crate::session::Session;
 use crate::store::Store;
 
 mod runner;
+pub(crate) use runner::tables as session_row_tables;
 pub(crate) mod stalled;
 
 #[cfg(test)]

@@ -877,7 +877,7 @@ mod door_tests;
 /// right for a hold that lasts as long as one check or move.
 pub(crate) const CHAT_HELD: &str = "chat_held";
 
-/// Refuse `busy` (reason code [`CHAT_HELD`]) when a harness switch holds
+/// Refuse `busy` (reason code [`CHAT_HELD`]) when a local move holds
 /// the session's chat. Call it under the journal lock.
 pub(crate) fn switch_refusal(
     gate: &super::Gate,
@@ -888,7 +888,7 @@ pub(crate) fn switch_refusal(
         return Err(busy_refusal(
             r,
             CHAT_HELD,
-            "a harness switch on this computer is checking or moving the chat",
+            "a harness switch or legacy import on this computer holds the chat",
         ));
     }
     Ok(())

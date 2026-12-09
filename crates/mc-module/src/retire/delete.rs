@@ -196,6 +196,7 @@ fn delete_overwriting(
     }
     let steps = steps(conn)?;
     let mut removed = Removed::default();
+    scrub_import(conn, session, &mut removed)?;
     let staging = super::move_records::remove_staging(conn, session, harnesses)?;
     removed.rows += staging.rows;
     removed.orphan_move_batches = staging.orphan_batches;
@@ -809,6 +810,58 @@ fn batched(
     }
     writer.finish()?;
     Ok(total)
+}
+
+/// A retired destination can never be re-imported from its legacy source.
+/// Keep that identity, but erase the saved reply, view and request metadata.
+fn scrub_import(conn: &mut Connection, session: &str, removed: &mut Removed) -> Result<(), String> {
+    let rows = |conn: &Connection, sql: &str| -> Result<Vec<i64>, String> {
+        conn.prepare(sql)
+            .and_then(|mut stmt| {
+                stmt.query_map([session], |row| row.get::<_, i64>(0))?
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+    };
+    let replies = rows(
+        conn,
+        "SELECT rowid FROM mc_import_replies WHERE destination_session=?1",
+    )?;
+    removed.rows += batched(
+        conn,
+        "retire/import_replies",
+        &replies,
+        removed,
+        |tx, rowid| {
+            tx.execute(
+                "DELETE FROM mc_import_replies WHERE rowid=?1 AND destination_session=?2",
+                rusqlite::params![rowid, session],
+            )
+            .map(|n| n as u64)
+            .map_err(|error| error.to_string())
+        },
+    )?;
+    let records = rows(
+        conn,
+        "SELECT rowid FROM mc_import_records WHERE destination_session=?1 AND state<>'retired'",
+    )?;
+    removed.scrubbed += batched(
+        conn,
+        "retire/import_records",
+        &records,
+        removed,
+        |tx, rowid| {
+            tx.execute(
+                "UPDATE mc_import_records SET state='retired', import_id=NULL, agent_id=NULL,
+            session_ref=NULL, list_checksum=NULL, request_digest=NULL, durable=NULL, reply=NULL
+            WHERE rowid=?1 AND destination_session=?2",
+                rusqlite::params![rowid, session],
+            )
+            .map(|n| n as u64)
+            .map_err(|error| error.to_string())
+        },
+    )?;
+    Ok(())
 }
 
 /// Clear the chat excerpt of the session's classification rows, which stay

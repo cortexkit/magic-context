@@ -912,7 +912,7 @@ fn run(
 
 /// Include tables without a harness (such as the FTS rowid map) and cited
 /// fact/publication rows, which use source_session_id instead of session_id.
-pub(super) fn tables(conn: &Connection) -> Result<Vec<(String, String, bool)>, String> {
+pub(crate) fn tables(conn: &Connection) -> Result<Vec<(String, String, bool)>, String> {
     conn.prepare("SELECT m.name, p.name,
         EXISTS(SELECT 1 FROM pragma_table_info(m.name) WHERE name='harness')
         FROM sqlite_master m JOIN pragma_table_info(m.name) p

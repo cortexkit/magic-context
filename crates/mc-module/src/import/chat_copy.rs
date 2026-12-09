@@ -97,26 +97,7 @@ pub fn copy(
 /// Delete only this import's payload. The caller must still hold the session
 /// id across harnesses and prove that its unfinished record owns the rows.
 pub fn clear_partial(db: &mut Connection, target: &Destination) -> rusqlite::Result<()> {
-    // Foreign keys and delete triggers require children first, then the state
-    // that tags, compartments and collection chunks update on deletion.
-    for (table, key, filter) in [
-        ("compartment_score_selections", "rowid", ""),
-        ("compartment_score_revisions", "rowid", ""),
-        ("compartment_chunk_embeddings", "rowid", "AND harness=?2"),
-        ("compartment_events", "rowid", "AND harness=?2"),
-        ("compartments", "rowid", "AND harness=?2"),
-        ("compartment_history_versions", "rowid", ""),
-        ("tags", "rowid", "AND harness=?2"),
-        ("session_meta_chunks", "(column_name,chunk)", ""),
-        ("session_meta_collection_revisions", "rowid", ""),
-        ("session_meta", "rowid", "AND harness=?2"),
-        ("notes", "rowid", "AND harness=?2 AND type='session'"),
-        ("message_fts_rowid_map", "rowid", ""),
-        ("message_history_fts", "rowid", ""),
-        ("message_history_source", "rowid", "AND harness=?2"),
-        ("message_history_index", "rowid", "AND harness=?2"),
-        ("session_projects", "rowid", "AND harness=?2"),
-    ] {
+    for (table, key, filter) in PARTIAL_TABLES {
         let select = key.trim_start_matches('(').trim_end_matches(')');
         let sql = format!(
             "DELETE FROM {table} WHERE session_id=?1 {filter} AND {key} IN (
@@ -136,6 +117,27 @@ pub fn clear_partial(db: &mut Connection, target: &Destination) -> rusqlite::Res
     }
     Ok(())
 }
+
+// Foreign keys and delete triggers require children first, then the state
+// that tags, compartments and collection chunks update on deletion.
+pub(super) const PARTIAL_TABLES: &[(&str, &str, &str)] = &[
+    ("compartment_score_selections", "rowid", ""),
+    ("compartment_score_revisions", "rowid", ""),
+    ("compartment_chunk_embeddings", "rowid", "AND harness=?2"),
+    ("compartment_events", "rowid", "AND harness=?2"),
+    ("compartments", "rowid", "AND harness=?2"),
+    ("compartment_history_versions", "rowid", ""),
+    ("tags", "rowid", "AND harness=?2"),
+    ("session_meta_chunks", "(column_name,chunk)", ""),
+    ("session_meta_collection_revisions", "rowid", ""),
+    ("session_meta", "rowid", "AND harness=?2"),
+    ("notes", "rowid", "AND harness=?2 AND type='session'"),
+    ("message_fts_rowid_map", "rowid", ""),
+    ("message_history_fts", "rowid", ""),
+    ("message_history_source", "rowid", "AND harness=?2"),
+    ("message_history_index", "rowid", "AND harness=?2"),
+    ("session_projects", "rowid", "AND harness=?2"),
+];
 
 fn harnesses(source: &Source) -> rusqlite::Result<&'static [&'static str]> {
     stored_harnesses(&source.harness).ok_or(rusqlite::Error::InvalidQuery)

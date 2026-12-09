@@ -1,7 +1,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
         Arc,
     },
     time::Duration,
@@ -140,21 +140,23 @@ async fn import_bind_admits_only_prefrontal_and_stamped_desktop_outside_flows() 
 }
 
 #[tokio::test]
-async fn production_import_refuses_without_accessing_import_tables() {
+async fn unwired_production_requests_refuse_without_accessing_import_tables() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mc.db");
     let db = ContextDb::create(&path).unwrap();
     let accesses = Arc::new(AtomicU64::new(0));
+    let serving = Arc::new(AtomicBool::new(false));
     db.with_connection(|conn| {
         let accesses = Arc::clone(&accesses);
+        let serving = Arc::clone(&serving);
         conn.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
             AuthAction::Read { table_name, .. }
             | AuthAction::Insert { table_name }
             | AuthAction::Update { table_name, .. }
             | AuthAction::Delete { table_name }
-                if table_name.starts_with("mc_import_") =>
+                if serving.load(SeqCst) && table_name.starts_with("mc_import_") =>
             {
                 accesses.fetch_add(1, SeqCst);
                 Authorization::Deny
@@ -168,6 +170,8 @@ async fn production_import_refuses_without_accessing_import_tables() {
     let db = std::sync::Mutex::new(Some(db));
     let mut harness =
         ModuleHarness::start(move |_| transport_handler(db.lock().unwrap().take()), []).await;
+    // Startup can recover interrupted runs before any request is admitted.
+    serving.store(true, SeqCst);
     let route = harness
         .bind_route(bind(Some(reserved("prefrontal")), "prefrontal"))
         .await;
@@ -311,7 +315,7 @@ impl Backend for Fixture {
         Ok(done)
     }
 
-    async fn run(&self, params: &RunParams, _: &str) -> Result<RunDone, Refusal> {
+    async fn run(&self, params: &RunParams, digest: &str) -> Result<Vec<u8>, Refusal> {
         self.runs.fetch_add(1, SeqCst);
         self.pause().await;
         if params.floor == 0 {
@@ -321,25 +325,24 @@ impl Backend for Fixture {
                 Some(json!({"floor": 33})),
             ));
         }
-        let reply: Reply<RunReply> = parse(include_bytes!(
-            "../testdata/mc-import-v1/run.done.reply.json"
-        ));
-        let WorkReply::Done { done } = reply.result else {
-            panic!("expected a finished run")
-        };
-        Ok(done)
+        let bytes = include_bytes!("../testdata/mc-import-v1/run.done.reply.json").to_vec();
+        self.db().execute(
+            "INSERT INTO mc_import_replies (op, import_id, key_scope, key_session, destination_session, request_digest, reply)
+             VALUES ('import.run', ?1, ?2, ?3, ?4, ?5, ?6)",
+            params![params.import_id, params.source.harness, params.source.session, params.destination.session, digest, bytes],
+        ).unwrap();
+        Ok(bytes)
     }
 
-    async fn store_reply(
+    async fn store_project_reply(
         &self,
         key: &ReplyKey,
-        destination_session: Option<&str>,
         reply: &StoredReply,
     ) -> Result<(), Refusal> {
         self.db().execute(
             "INSERT INTO mc_import_replies (op, import_id, key_scope, key_session, destination_session, request_digest, reply)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![key.op, key.import_id, key.scope, key.session, destination_session, reply.digest, reply.bytes],
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)",
+            params![key.op, key.import_id, key.scope, key.session, reply.digest, reply.bytes],
         ).unwrap();
         Ok(())
     }

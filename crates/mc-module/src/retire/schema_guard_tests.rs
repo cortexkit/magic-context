@@ -214,18 +214,15 @@ fn stores(dir: &std::path::Path) -> (Connection, Connection) {
 }
 
 #[test]
-fn unwired_import_tables_must_not_gain_writers_while_retained() {
+fn chat_import_rows_are_written_only_by_the_engine_and_retirement() {
     let listed = inventory(INVENTORY);
-    let retained: Vec<_> = listed
-        .iter()
-        .filter(|((store, table), line)| {
-            store == "context"
-                && table.starts_with("mc_import_")
-                && line.disposition == "kept"
-                && line.reason.ends_with("not yet written")
-        })
-        .map(|((_, table), _)| table.as_str())
-        .collect();
+    let chat_tables = ["mc_import_records", "mc_import_replies"];
+    for table in chat_tables {
+        assert_eq!(
+            listed[&("context".into(), table.into())].disposition,
+            "cleared"
+        );
+    }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     crate::embedded_text_tests::rust_sources(&root, &mut files);
@@ -233,11 +230,17 @@ fn unwired_import_tables_must_not_gain_writers_while_retained() {
     for file in files {
         let name = crate::embedded_text_tests::relative_name(&root, &file);
         let text = crate::embedded_text_tests::source_text(&file);
-        for &table in &retained {
-            // Until the tables have retirement rules, only their declarations
-            // and the exact read-only record lookups may name them.
+        for table in chat_tables {
+            // A new writer has to share the same destination key and be
+            // covered by the retirement test before it can store chat text.
             let allowed = match (name.as_str(), table) {
-                ("import/tables.rs", _) => 2,
+                ("import/tables.rs", _) => 3,
+                ("import/records.rs", "mc_import_records") => 7,
+                ("import/records.rs", "mc_import_replies") => 2,
+                ("retire/delete.rs", _) => {
+                    assert!(text.contains("scrub_import(conn, session, &mut removed)?;"));
+                    2
+                }
                 ("import/scan.rs", "mc_import_records") => {
                     assert!(text.contains(concat!(
                         "\"SELECT state, agent_id, session_ref, completed_at_ms, {closed}\n",
@@ -277,6 +280,55 @@ fn unwired_import_tables_must_not_gain_writers_while_retained() {
             );
         }
     }
+}
+
+#[test]
+fn retire_scrubs_chat_import_replies_and_finishing_state_but_keeps_tombstones() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut context, _) = stores(dir.path());
+    context.execute_batch("INSERT INTO mc_import_records(source_harness,source_session,
+        destination_harness,destination_session,destination_runner,state,import_id,agent_id,session_ref,list_checksum,
+        request_digest,durable,reply,completed_at_ms) VALUES
+        ('opencode2','copied','pi','finished','runner','done','key','agent','opaque','sum',NULL,NULL,NULL,12),
+        ('pi','copying','pi','unfinished','runner','finishing','key','agent','opaque','sum','digest',x'AB',x'CD',NULL);
+      INSERT INTO mc_import_replies(op,import_id,key_scope,key_session,destination_session,request_digest,reply) VALUES
+        ('import.run','key','opencode2','copied','finished','digest',x'CD'),
+        ('import.project','key','project','',NULL,'digest',x'EF');").unwrap();
+    for session in ["finished", "unfinished"] {
+        crate::retire::delete::delete_session(
+            &mut context,
+            crate::retire::delete::Target {
+                session,
+                agent: "agent",
+            },
+        )
+        .unwrap();
+    }
+    let retained: Vec<(String, String, String, bool)> = context.prepare(
+        "SELECT source_session,destination_session,state,agent_id IS NULL AND session_ref IS NULL
+         AND import_id IS NULL AND request_digest IS NULL AND list_checksum IS NULL
+         AND durable IS NULL AND reply IS NULL FROM mc_import_records ORDER BY source_session",
+    ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+        .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!(
+        retained,
+        vec![
+            ("copied".into(), "finished".into(), "retired".into(), true),
+            (
+                "copying".into(),
+                "unfinished".into(),
+                "retired".into(),
+                true
+            ),
+        ]
+    );
+    assert_eq!(
+        context
+            .query_row("SELECT op FROM mc_import_replies", [], |row| row
+                .get::<_, String>(0))
+            .unwrap(),
+        "import.project"
+    );
 }
 
 /// Fails when a table or column of either store is not named in the

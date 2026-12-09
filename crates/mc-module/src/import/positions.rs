@@ -121,6 +121,22 @@ impl Positions<'_> {
     }
 }
 
+impl<'a> Positions<'a> {
+    fn empty(rows: &'a [HostMessage]) -> Self {
+        Self {
+            rows,
+            summaries: Vec::new(),
+            summaries_left_out: 0,
+            alignment_warnings: 0,
+            omp_offset: None,
+            rows_by_id: HashMap::new(),
+            rows_by_entry: HashMap::new(),
+            logical_ordinals: Vec::new(),
+            mappings: HashMap::new(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct StoredSummary {
     id: i64,
@@ -137,24 +153,27 @@ pub fn build<'a>(
     list: &'a ImportList,
     opencode_db: Option<&Path>,
 ) -> Result<Positions<'a>, Refusal> {
+    plan(Some(snapshot), source, list, opencode_db)
+}
+
+pub(super) fn plan<'a>(
+    snapshot: Option<&mut Connection>,
+    source: &Source,
+    list: &'a ImportList,
+    opencode_db: Option<&Path>,
+) -> Result<Positions<'a>, Refusal> {
     let harnesses = stored_harnesses(&source.harness).ok_or_else(|| Refusal::NotFound {
         message: "The source harness is not supported for import.".into(),
         detail: NotFoundDetail {
             harness: source.harness.clone(),
         },
     })?;
-    let transaction = snapshot.transaction().map_err(snapshot_error)?;
-    let mut positions = Positions {
-        rows: &list.messages,
-        summaries: Vec::new(),
-        summaries_left_out: 0,
-        alignment_warnings: 0,
-        omp_offset: None,
-        rows_by_id: HashMap::new(),
-        rows_by_entry: HashMap::new(),
-        logical_ordinals: Vec::new(),
-        mappings: HashMap::new(),
+    let mut positions = Positions::empty(&list.messages);
+    let Some(snapshot) = snapshot else {
+        validate_unmapped(list)?;
+        return Ok(positions);
     };
+    let transaction = snapshot.transaction().map_err(snapshot_error)?;
     for &harness in harnesses {
         let summaries = load_summaries(&transaction, &source.session, harness)?;
         if list.messages.is_empty() {
@@ -175,6 +194,9 @@ pub fn build<'a>(
             opencode_db,
         )?;
     }
+    if positions.rows_by_id.is_empty() {
+        validate_unmapped(list)?;
+    }
     positions
         .summaries
         .sort_by_key(|summary| summary.start_message);
@@ -190,6 +212,15 @@ pub fn build<'a>(
     }
     transaction.commit().map_err(snapshot_error)?;
     Ok(positions)
+}
+
+fn validate_unmapped(list: &ImportList) -> Result<(), Refusal> {
+    if list.newest.is_some() || list.messages.iter().any(|row| row.entry.is_some()) {
+        // A chat without compartments or tags still needs a valid runner
+        // list, but unproven legacy search rows must not gain a mapping.
+        validate_list(list, &mut Positions::empty(&list.messages))?;
+    }
+    Ok(())
 }
 
 fn validate_list(list: &ImportList, out: &mut Positions<'_>) -> Result<Cursor, Refusal> {

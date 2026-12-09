@@ -19,6 +19,10 @@ use serde_json::{json, Value};
 use super::journal::{self, Contents, MovingState};
 use crate::move_in::{fence_key, FENCE_PREFIX};
 
+#[path = "import_holds.rs"]
+pub(crate) mod import_holds;
+use import_holds::{ChatName, ImportHold};
+
 // The shared schema's primary key already supplies this index. Do not let
 // SQLite choose to scan unrelated metadata instead of seeking the range.
 const LOCAL_FENCE_RANGE: &str = "SELECT key, value FROM schema_migrations_meta
@@ -245,6 +249,7 @@ struct Index {
     /// in the mover's record key ([`fence_key`]). They live in memory
     /// only: after a restart the mover's own records are what holds.
     switch: HashMap<(String, String), SwitchHold>,
+    imports: HashMap<ChatName, ImportHold>,
 }
 
 impl Index {
@@ -253,6 +258,7 @@ impl Index {
         self.unreadable.is_some()
             || !self.holds.is_empty()
             || !self.switch.is_empty()
+            || !self.imports.is_empty()
             || self
                 .local
                 .values()
@@ -399,7 +405,9 @@ impl GateChange {
     /// chat with this harness and session id.
     pub(crate) fn concerns(&self, harness: &str, session: &str) -> bool {
         match self {
-            Self::Names(names) => names.iter().any(|(h, s)| h == harness && s == session),
+            Self::Names(names) => names
+                .iter()
+                .any(|(h, s)| (h.is_empty() || h == harness) && s == session),
             Self::ChatId(id) => id == session,
             // No live follower receives `All` today: it is sent when the
             // journal turns out unreadable while it loads, before anything
@@ -562,7 +570,8 @@ impl Gate {
                         .iter()
                         .filter(|(_, hold)| hold.kind == SwitchKind::Run)
                         .map(|(chat, _)| chat.clone()),
-                ),
+                )
+                .chain(index.import_names()),
         );
         Some(held)
     }
@@ -713,6 +722,9 @@ impl Gate {
             .expect("agent-data gate")
             .insert(session.to_owned(), state);
         self.any_retired.store(true, Ordering::Release);
+        if state == Retired::Deleted {
+            self.release_retired_imports(session);
+        }
         if before != Some(state) {
             self.changed(|| GateChange::ChatId(session.to_owned()));
         }
@@ -812,6 +824,15 @@ impl Gate {
         }) else {
             if !local {
                 return Ok(());
+            }
+            if index.import_held(harness, session) {
+                return Err(Gated {
+                    code: SESSION_MOVING,
+                    cut: None,
+                    retired: false,
+                    message: format!("Chat {harness}/{session} is held by a legacy import."),
+                    detail: None,
+                });
             }
             // A harness switch's move holds the chat the way the mover's own
             // `moving` record will once it is written: nothing serves it.
@@ -1040,11 +1061,9 @@ impl Gate {
         if !self.any.load(Ordering::Acquire) {
             return false;
         }
-        self.index
-            .read()
-            .expect("agent-data gate")
-            .switch
-            .contains_key(&switch_key(harness, session))
+        let index = self.index.read().expect("agent-data gate");
+        index.import_held(harness, session)
+            || index.switch.contains_key(&switch_key(harness, session))
     }
 
     /// Whether a harness switch hold other than one `own` took holds the
@@ -1058,12 +1077,12 @@ impl Gate {
         if !self.any.load(Ordering::Acquire) {
             return false;
         }
-        self.index
-            .read()
-            .expect("agent-data gate")
-            .switch
-            .get(&switch_key(harness, session))
-            .is_some_and(|hold| own.is_none() || hold.owner != own)
+        let index = self.index.read().expect("agent-data gate");
+        index.import_held(harness, session)
+            || index
+                .switch
+                .get(&switch_key(harness, session))
+                .is_some_and(|hold| own.is_none() || hold.owner != own)
     }
 
     /// Whether a harness switch in this process holds chat id `session`
@@ -1073,12 +1092,8 @@ impl Gate {
         if !self.any.load(Ordering::Acquire) {
             return false;
         }
-        self.index
-            .read()
-            .expect("agent-data gate")
-            .switch
-            .keys()
-            .any(|(_, id)| id == session)
+        let index = self.index.read().expect("agent-data gate");
+        index.switch.keys().any(|(_, id)| id == session) || index.active_import_holds_id(session)
     }
 
     /// Hold every name in `names` for one switch operation, or none of them
@@ -1111,10 +1126,10 @@ impl Gate {
             return None;
         }
         let mut index = self.index.write().expect("agent-data gate");
-        if names
-            .iter()
-            .any(|(harness, session)| index.switch.contains_key(&switch_key(harness, session)))
-        {
+        if names.iter().any(|(harness, session)| {
+            index.import_held(harness, session)
+                || index.switch.contains_key(&switch_key(harness, session))
+        }) {
             return None;
         }
         for (harness, session) in names {
@@ -1237,7 +1252,7 @@ impl Gate {
             index.local.get(&fence_key(&key.harness, &key.session)),
             Some(LocalMove::Moving { .. } | LocalMove::Away { .. })
         );
-        !switch && !local
+        !switch && !local && !index.import_held(&key.harness, &key.session)
     }
 
     /// Whether a harness switch's `move.run` holds this name (its run hold,
@@ -1247,10 +1262,11 @@ impl Gate {
             return false;
         }
         let index = self.index.read().expect("agent-data gate");
-        index
-            .switch
-            .get(&switch_key(harness, session))
-            .is_some_and(|hold| hold.kind == SwitchKind::Run)
+        index.import_held(harness, session)
+            || index
+                .switch
+                .get(&switch_key(harness, session))
+                .is_some_and(|hold| hold.kind == SwitchKind::Run)
     }
 
     /// Drop every hold of the switch operation `token`, except holds left

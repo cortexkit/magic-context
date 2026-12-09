@@ -3,6 +3,7 @@
 //! ends.
 
 use super::*;
+use crate::agent_data::gate::import_holds::ImportClaim;
 use crate::agent_data::gate::SwitchKind;
 
 #[test]
@@ -43,4 +44,41 @@ fn a_freeze_of_a_chat_a_harness_switch_holds_is_refused_busy() {
             &SessionRef::new("thalamus-harness", "claude-code", "cc-new"),
         )
         .is_none());
+}
+
+#[test]
+fn legacy_import_and_agent_data_freeze_cannot_both_claim_a_destination_id() {
+    let journal = Journal::in_memory();
+    let session = SessionRef::new("broca", "opencode2", "shared-target");
+    let r = Ref::new("broca-session", "target-ref");
+    let take_import = || {
+        journal.admit_import(("pi".into(), "legacy-source".into()), "run", || {
+            Ok((
+                (),
+                Some(ImportClaim {
+                    durable: None,
+                    requested: "shared-target".into(),
+                }),
+            ))
+        })
+    };
+    let (_, hold) = take_import().unwrap();
+    let err = freeze(&journal, "cut", &r, &session).unwrap_err();
+    assert_eq!(err.code.as_str(), "busy");
+    assert_eq!(
+        serde_json::to_value(err.detail).unwrap()["refs"][0]["reason_code"],
+        CHAT_HELD
+    );
+    assert!(journal
+        .hold_for_switch(
+            &[("omp".into(), "shared-target".into())],
+            SwitchKind::Check,
+            &session
+        )
+        .is_none());
+    drop(hold);
+
+    freeze(&journal, "cut", &r, &session).unwrap();
+    let refusal = take_import().err().expect("a frozen id cannot be imported");
+    assert_eq!(refusal.code, CHAT_HELD);
 }
