@@ -297,7 +297,7 @@ impl Preview {
         Ok(PreparedView {
             reply: Moved {
                 view,
-                tag_checkpoint: self.tag_checkpoint.max(request.tag_floor.unwrap_or(0)),
+                tag_checkpoint: self.tag_checkpoint.max(request.list_tag_floor()),
                 warnings: Vec::new(),
                 source_state_kept: Some(true),
                 fallback_ranges: progress["fallback_ranges"].as_u64().unwrap_or(0),

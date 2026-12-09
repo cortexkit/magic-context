@@ -359,6 +359,7 @@ fn lifecycle_move_converts_the_plugins_numbers_across_a_compaction() {
         entry,
         finished_summary,
         added: false,
+        numbers: Vec::new(),
         pi: None,
     };
     let messages = vec![

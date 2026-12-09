@@ -239,6 +239,7 @@ fn contact(size: usize) -> Value {
             entry: None,
             finished_summary: false,
             added: false,
+            numbers: Vec::new(),
             pi: None,
         },
         HostMessage {
@@ -249,6 +250,7 @@ fn contact(size: usize) -> Value {
             entry: None,
             finished_summary: true,
             added: false,
+            numbers: Vec::new(),
             pi: None,
         },
     ];
@@ -260,6 +262,7 @@ fn contact(size: usize) -> Value {
         entry: Some(entry.ordinal),
         finished_summary: false,
         added: false,
+        numbers: Vec::new(),
         pi: None,
     }));
     db.with_connection(|conn| {

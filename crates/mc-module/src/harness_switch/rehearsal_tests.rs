@@ -234,6 +234,7 @@ impl SyntheticMove {
                 merged_into: None,
                 finished_summary: false,
                 added: false,
+                numbers: Vec::new(),
                 pi: None,
             })
             .collect();

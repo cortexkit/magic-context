@@ -16,6 +16,7 @@ fn transcript() -> Vec<HostMessage> {
         entry,
         finished_summary,
         added: false,
+        numbers: Vec::new(),
         pi: None,
     };
     vec![
@@ -352,6 +353,7 @@ fn a_retried_move_does_not_shift_the_numbers_twice() {
             entry: None,
             finished_summary: false,
             added: false,
+            numbers: Vec::new(),
             pi: None,
         },
     );
@@ -397,6 +399,7 @@ fn runner_rows(newest: u64) -> Vec<HostMessage> {
             merged_into: None,
             finished_summary: false,
             added: false,
+            numbers: Vec::new(),
             pi: None,
         })
         .collect()
@@ -497,6 +500,7 @@ fn dead_boundary_refuses_id_on_an_unnumbered_source_marker() {
             merged_into: None,
             added: false,
             finished_summary: true,
+            numbers: Vec::new(),
             pi: None,
         },
     );
@@ -568,6 +572,7 @@ fn probe_numbering(ids: impl IntoIterator<Item = u64>) -> Numbering {
             merged_into: None,
             added: false,
             finished_summary: false,
+            numbers: Vec::new(),
             pi: None,
         });
     }
@@ -722,6 +727,7 @@ fn rows_the_runner_left_out_after_the_newest_entry_map_to_it() {
             entry: None,
             finished_summary: false,
             added: false,
+            numbers: Vec::new(),
             pi: None,
         });
     }
@@ -753,6 +759,7 @@ fn a_transcript_without_compactions_changes_no_number() {
             entry: Some(1),
             finished_summary: false,
             added: false,
+            numbers: Vec::new(),
             pi: None,
         },
         HostMessage {
@@ -763,6 +770,7 @@ fn a_transcript_without_compactions_changes_no_number() {
             entry: Some(2),
             finished_summary: false,
             added: false,
+            numbers: Vec::new(),
             pi: None,
         },
     ];
@@ -791,6 +799,7 @@ fn converted() -> Vec<HostMessage> {
         entry,
         finished_summary,
         added,
+        numbers: Vec::new(),
         pi: None,
     };
     vec![
@@ -853,6 +862,7 @@ fn a_finished_summary_the_runner_kept_as_an_entry_counts_with_the_message_before
         entry: Some(entry),
         finished_summary,
         added: false,
+        numbers: Vec::new(),
         pi: None,
     };
     let rows = vec![
@@ -902,6 +912,7 @@ fn pi_branch() -> Vec<HostMessage> {
             entry,
             finished_summary: false,
             added: false,
+            numbers: Vec::new(),
             pi: Some(PiRow {
                 kind: kind.into(),
                 role: role.map(Into::into),

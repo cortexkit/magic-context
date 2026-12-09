@@ -584,9 +584,8 @@ where
         Begin::Start => {
             let names = params.names();
             // A repeat of a move this service finished for this very list
-            // is answered from the store's saved reply, without the list,
-            // a hold or the chats' workers; anything else takes the full
-            // path below.
+            // is answered from the store's saved reply without a hold or
+            // the chats' workers. Older records may need the list again.
             if op == Op::Run {
                 if let Some(answer) = stored_answer(module, &params).await? {
                     // The store read awaited: the gate is looked at again.
@@ -616,13 +615,7 @@ where
                     ));
                 }
             }
-            let Ok(permit) = std::sync::Arc::clone(&switch.reading).try_acquire_owned() else {
-                return Err(Refusal::new(
-                    BUSY,
-                    format!("{MAX_READING} harness switch operations are already running here; retry shortly."),
-                    Some(json!({"retry_after_ms": RETRY_AFTER_MS})),
-                ));
-            };
+            let permit = try_read(switch)?;
             match switch.start(op, &params.switch_id, &params.list.sha256, digest)? {
                 (Some((id, sender)), Begin::Attach(outcome)) => {
                     let module = module.clone();
@@ -786,11 +779,14 @@ struct ServiceRecord {
     /// (`Numbering::runner_checksum`), so a repeat of the finished move can
     /// be answered from the store without the list ([`stored_reply`]): the
     /// mover's progress record holds the same checksum only when it moved
-    /// this list's messages. Absent in records of earlier builds, whose
-    /// repeats take the full path. Optional, and ignored by builds that do
-    /// not know it, so the record's version stays 1.
+    /// this list's messages. If absent, replay verifies the checksum against
+    /// the sealed list. Older builds ignore this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     messages_checksum: Option<String>,
+    /// The greater of the request floor and the highest destination tag in
+    /// the verified list. Older records need the list to recover this value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    list_tag_floor: Option<u64>,
 }
 
 /// How the store stands on a move of the request's chats.
@@ -882,6 +878,19 @@ where
     tokio::task::spawn_blocking(move || Standing::read(&read_only(&context_db)?, &params))
         .await
         .map_err(stopped)?
+}
+
+/// Share the list reader limit between new work and finished-move replays.
+fn try_read(switch: &Switch) -> Result<tokio::sync::OwnedSemaphorePermit, Refusal> {
+    std::sync::Arc::clone(&switch.reading)
+        .try_acquire_owned()
+        .map_err(|_| {
+            Refusal::new(
+                BUSY,
+                format!("{MAX_READING} harness switch operations are already running here; retry shortly."),
+                Some(json!({"retry_after_ms": RETRY_AFTER_MS})),
+            )
+        })
 }
 
 /// Read the list by reference, check it and parse it.
@@ -1134,15 +1143,9 @@ fn saved_move_reply(
     }))
 }
 
-/// A repeat of a move this service finished, answered from the store as
-/// the mover answers it (its saved reply), without reading the list again,
-/// taking a hold or touching either chat's worker, on read-only
-/// connections of its own. It follows the mover's own test of a finished
-/// move, except that the list is not read: the service's record ties the
-/// move to the whole list's SHA-256 and holds the checksum of the list's
-/// messages that the mover compares with its progress record and the saved
-/// reply. `None` on any mismatch, and for a record written before it held
-/// that checksum; the full path then answers as it does today.
+/// Replay a finished move without taking a hold or touching either chat's
+/// worker. Reread the sealed list only when the stored move predates the
+/// fields needed to verify the reply and recover its checkpoint.
 async fn stored_answer<C>(module: &Module<C>, params: &MoveParams) -> Result<Option<Value>, Refusal>
 where
     C: RunnerClient + Router + Send + Sync + 'static,
@@ -1150,15 +1153,35 @@ where
     let Some((context_db, sessions_db)) = module.store_paths() else {
         return Ok(None);
     };
-    let params = params.clone();
-    tokio::task::spawn_blocking(move || {
-        #[cfg(test)]
-        run_hook(&DURING_STORED_READ);
-        stored_reply(&context_db, &sessions_db, &params)
+    let read = |list: Option<MoveRequest>| {
+        let context_db = context_db.clone();
+        let sessions_db = sessions_db.clone();
+        let params = params.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            run_hook(&DURING_STORED_READ);
+            stored_reply(&context_db, &sessions_db, &params, list.as_ref())
+        })
+    };
+    let reply = match read(None).await.map_err(stopped)?? {
+        Some(StoredMoveReply::NeedsList) => {
+            let _permit = try_read(module.harness_switch())?;
+            let list = read_list(module, params).await?;
+            // Revalidate the receipt: the destination may have advanced
+            // while the list was being fetched.
+            read(Some(list)).await.map_err(stopped)??
+        }
+        reply => reply,
+    };
+    Ok(match reply {
+        Some(StoredMoveReply::Ready(reply)) => Some(run_answer(&reply)),
+        _ => None,
     })
-    .await
-    .map_err(stopped)?
-    .map(|moved| moved.as_ref().map(run_answer))
+}
+
+enum StoredMoveReply {
+    Ready(Box<crate::move_in::Moved>),
+    NeedsList,
 }
 
 /// [`stored_answer`]'s read: the mover's reply as it would answer it.
@@ -1166,7 +1189,8 @@ fn stored_reply(
     context_db: &std::path::Path,
     sessions_db: &std::path::Path,
     params: &MoveParams,
-) -> Result<Option<crate::move_in::Moved>, Refusal> {
+    list: Option<&MoveRequest>,
+) -> Result<Option<StoredMoveReply>, Refusal> {
     #[cfg(test)]
     if NO_STORED_ANSWER.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(None);
@@ -1179,14 +1203,13 @@ fn stored_reply(
     let (source, target) = (&params.source, &params.destination);
     // This service's record of this move, for this very list, with the
     // checksum of the messages it gave the mover.
-    let Some(messages_checksum) = record(&record_key(&source.harness, &source.session))?
+    let Some(service) = record(&record_key(&source.harness, &source.session))?
         .and_then(|value| serde_json::from_value::<ServiceRecord>(value).ok())
         .filter(|ours| {
             ours.version == RECORD_VERSION
                 && ours.to == *target
                 && ours.list_sha256 == params.list.sha256
         })
-        .and_then(|ours| ours.messages_checksum)
     else {
         return Ok(None);
     };
@@ -1226,9 +1249,14 @@ fn stored_reply(
     let Some(receipt) = saved_move_reply(sessions_db, target)? else {
         return Ok(None);
     };
-    // The mover compares the list's messages with its progress record and
-    // the saved reply; the service record stands in for the list here.
-    if progress["checksum"] != messages_checksum.as_str() || receipt.checksum != messages_checksum {
+    // The service binds the reply to the sealed list. Its message checksum
+    // also has to agree with the mover's progress record and receipt.
+    if progress["checksum"] != receipt.checksum
+        || service
+            .messages_checksum
+            .as_ref()
+            .is_some_and(|checksum| *checksum != receipt.checksum)
+    {
         return Ok(None);
     }
     let Ok(mut reply) = serde_json::from_str::<crate::move_in::Moved>(&receipt.reply) else {
@@ -1246,7 +1274,27 @@ fn stored_reply(
         reply.late_source_rows = late.rows;
         reply.source_advanced = late.advanced;
     }
-    Ok(Some(reply))
+    let list_tag_floor = match list {
+        Some(list) => {
+            if list
+                .messages
+                .as_deref()
+                .map(crate::move_renumber::Numbering::runner_checksum)
+                != Some(receipt.checksum)
+            {
+                return Ok(None);
+            }
+            list.list_tag_floor()
+        }
+        None => match (service.messages_checksum, service.list_tag_floor) {
+            (Some(_), Some(floor)) => floor,
+            _ => return Ok(Some(StoredMoveReply::NeedsList)),
+        },
+    };
+    let (stored_floor, _) = crate::move_in::tag_floor(&conn, &target.harness, &target.session)
+        .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error, None))?;
+    reply.tag_checkpoint = reply.tag_checkpoint.max(stored_floor).max(list_tag_floor);
+    Ok(Some(StoredMoveReply::Ready(Box::new(reply))))
 }
 
 /// The mover's record of rows the old chat got while it moved, as the
@@ -1878,6 +1926,7 @@ where
                     .messages
                     .as_deref()
                     .map(crate::move_renumber::Numbering::runner_checksum),
+                list_tag_floor: Some(request.list_tag_floor()),
             };
             conn.execute(
                 "INSERT OR REPLACE INTO schema_migrations_meta (key, value) VALUES (?1, ?2)",

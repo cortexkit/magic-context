@@ -784,6 +784,7 @@ fn review5_defect_6_concurrent_runner_move_in_changing_session_id_takes_back_con
                 source_entry: Some(Some(1)),
                 finished_summary: false,
                 added: false,
+                numbers: Vec::new(),
                 pi: None,
             },
             crate::move_renumber::HostMessage {
@@ -794,6 +795,7 @@ fn review5_defect_6_concurrent_runner_move_in_changing_session_id_takes_back_con
                 source_entry: Some(Some(2)),
                 finished_summary: false,
                 added: false,
+                numbers: Vec::new(),
                 pi: None,
             },
             crate::move_renumber::HostMessage {
@@ -804,6 +806,7 @@ fn review5_defect_6_concurrent_runner_move_in_changing_session_id_takes_back_con
                 source_entry: Some(Some(3)),
                 finished_summary: false,
                 added: false,
+                numbers: Vec::new(),
                 pi: None,
             },
         ]),
