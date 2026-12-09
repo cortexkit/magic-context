@@ -232,12 +232,20 @@ async fn read_list(client: &SubcRunnerClient, request: &RunParams) -> Result<Run
 }
 
 fn list_format(request: &RunParams) -> Result<ListFormat, Refusal> {
-    match (request.list.served_by, request.destination.runner.as_str()) {
-        (super::wire::ServedBy::Destination, THALAMUS) => Ok(ListFormat::Thalamus),
-        (super::wire::ServedBy::Destination, MODEL_RUNNER) => Ok(ListFormat::ModelRunner),
+    match (
+        request.list.served_by,
+        request.source.harness.as_str(),
+        request.destination.runner.as_str(),
+    ) {
+        (super::wire::ServedBy::Destination, "opencode2" | "pi", THALAMUS) => {
+            Ok(ListFormat::Thalamus)
+        }
+        (super::wire::ServedBy::Destination, "oh-my-pi", MODEL_RUNNER) => {
+            Ok(ListFormat::ModelRunner)
+        }
         _ => Err(Refusal::new(
             "list_unreadable",
-            "The destination runner does not serve legacy import lists.",
+            "The destination runner does not support imports from this source harness.",
             None,
         )),
     }
@@ -285,6 +293,33 @@ fn import_setup(usage: &super::run::LegacyUsage) -> SetupRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_list_routing_refuses_mismatched_harness_runner_pairs() {
+        let body = include_bytes!("../../testdata/mc-import-v1/run.request.json");
+        let super::super::wire::Request::Run(mut request) =
+            super::super::wire::Request::decode(body).unwrap()
+        else {
+            panic!("expected import.run fixture");
+        };
+        for harness in ["opencode2", "pi", "oh-my-pi"] {
+            request.source.harness = harness.into();
+            for runner in [THALAMUS, MODEL_RUNNER, "other"] {
+                request.destination.runner = runner.into();
+                match (harness, runner, list_format(&request)) {
+                    ("opencode2" | "pi", THALAMUS, Ok(ListFormat::Thalamus))
+                    | ("oh-my-pi", MODEL_RUNNER, Ok(ListFormat::ModelRunner)) => (),
+                    ("opencode2" | "pi", THALAMUS, result) | ("oh-my-pi", MODEL_RUNNER, result) => {
+                        panic!("{harness} to {runner} should be allowed: {result:?}");
+                    }
+                    (_, _, Err(refusal)) => assert_eq!(refusal.code, "list_unreadable"),
+                    (_, _, Ok(format)) => {
+                        panic!("{harness} to {runner} must not fetch a {format:?} list");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn import_render_hints_use_the_matching_legacy_usage_or_the_default() {
