@@ -48,6 +48,12 @@ macro_rules! broca_v1 {
     };
 }
 
+macro_rules! broca_v3 {
+    ($name:literal) => {
+        include_bytes!(concat!("../testdata/move-row-numbers-v3/", $name))
+    };
+}
+
 async fn verified_list(
     destination: &Destination,
     format: ListFormat,
@@ -304,6 +310,117 @@ async fn recorded_model_runner_omp_parts_builds_native_replacement() {
             field: "output".into(),
             value: json!(mc_module::lanes::placeholder(43)),
             expect: "dad19849427ad11c32729eebf25d16f7a057c6438c4e87ea4945b9611c1a1dd6".into()
+        }]
+    );
+}
+
+#[tokio::test]
+async fn recorded_model_runner_v3_binds_omp_text_ordinals() {
+    let text_ordinal = regex::bytes::Regex::new(r#","text_ordinal":[0-9]+"#).unwrap();
+    for (v2, v3) in [
+        (
+            broca!("after.sealed.json").as_slice(),
+            broca_v3!("after.sealed.json").as_slice(),
+        ),
+        (
+            broca!("omp.sealed.json").as_slice(),
+            broca_v3!("omp.sealed.json").as_slice(),
+        ),
+        (
+            broca!("omp-parts.sealed.json").as_slice(),
+            broca_v3!("omp-parts.sealed.json").as_slice(),
+        ),
+    ] {
+        assert_eq!(text_ordinal.replace_all(v3, &b""[..]), v2);
+    }
+
+    let destination = destination("broca", "runner");
+    let (reference, list) = verified_list(
+        &destination,
+        ListFormat::ModelRunner,
+        broca_v3!("omp-parts.import.reply.json"),
+        broca_v3!("omp-parts.sealed.json"),
+        &[
+            broca_v3!("omp-parts.page-01.reply.json"),
+            broca_v3!("omp-parts.page-02.reply.json"),
+            broca_v3!("omp-parts.page-03.reply.json"),
+            broca_v3!("omp-parts.page-04.reply.json"),
+        ],
+    )
+    .await;
+    let assistant = &list.messages[1];
+    assert_eq!(
+        assistant.source_parts.as_deref(),
+        Some(&[Some(1), Some(2)][..])
+    );
+    assert_eq!(assistant.parts[0].text_ordinal, Some(0));
+    assert_eq!(assistant.parts[1].text_ordinal, None);
+    assert_eq!(list.messages[2].parts[0].text_ordinal, None);
+    assert!(list.messages[3].parts[0].empty);
+    assert_eq!(list.messages[3].parts[0].text_ordinal, Some(0));
+    let done = first_view(
+        destination.clone(),
+        "oh-my-pi",
+        40,
+        reference,
+        list,
+        "INSERT INTO tags(session_id,harness,tag_number,type,message_id,status,drop_mode) VALUES
+         ('old','omp',7,'message','00000002:p0','dropped','full'),
+         ('old','omp',8,'message','00000002:p1','dropped','full'),
+         ('old','omp',9,'message','00000004:p0','dropped','full');",
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.tags_unresolved, 2);
+    assert_eq!(
+        tail(done),
+        [EditOp::Drop {
+            mid: "00000002".into(),
+            part: Some("0".into())
+        }]
+    );
+
+    let (reference, list) = verified_list(
+        &destination,
+        ListFormat::ModelRunner,
+        broca_v3!("omp.import.reply.json"),
+        broca_v3!("omp.sealed.json"),
+        &[
+            broca_v3!("omp.page-01.reply.json"),
+            broca_v3!("omp.page-02.reply.json"),
+            broca_v3!("omp.page-03.reply.json"),
+            broca_v3!("omp.page-04.reply.json"),
+        ],
+    )
+    .await;
+    let user = &list.messages[1];
+    assert_eq!(
+        (user.parts[0].kind.as_str(), user.parts[0].text_ordinal),
+        ("text", Some(0))
+    );
+    assert_eq!(
+        (user.parts[1].kind.as_str(), user.parts[1].text_ordinal),
+        ("file", None)
+    );
+    assert_eq!(list.messages[0].parts[0].text_ordinal, None);
+    let done = first_view(
+        destination,
+        "oh-my-pi",
+        40,
+        reference,
+        list,
+        "INSERT INTO tags(session_id,harness,tag_number,type,message_id,status,drop_mode) VALUES
+         ('old','omp',7,'message','00000003:p0','dropped','full'),
+         ('old','omp',8,'message','00000005:p0','dropped','full');",
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.tags_unresolved, 1);
+    assert_eq!(
+        tail(done),
+        [EditOp::Drop {
+            mid: "00000003".into(),
+            part: Some("0".into())
         }]
     );
 }
