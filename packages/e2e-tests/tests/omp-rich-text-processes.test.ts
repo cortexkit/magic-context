@@ -33,9 +33,9 @@ import {
  *   `continuationOf`). Magic Context then sees two sessions, and a drop made
  *   in one does not apply in the other. On 18.2.6 both processes share the
  *   session, and the other process sends the drop's placeholder.
- * - A host restart. The first request after it keeps the kept reasoning when
- *   every byte in front of it is the saved request's, and removes it from the
- *   first message whose bytes differ.
+ * - A host restart. The first request after it replays the conversation. When
+ *   OMP stores rich-text rows, Magic Context 0.50 strips kept reasoning rather
+ *   than accepting a partial match to the saved request.
  *
  * Everything runs under a throwaway root; `lsof -p` checks that every store
  * the host holds open is inside it.
@@ -332,8 +332,10 @@ describe(`OMP ${hostVersion}: rich-text rows across processes`, () => {
 	// does not run; the changed-byte case is a rich-host case.
 	for (const changed of richHost ? [false, true] : [false])
 		test(changed
-			? "after a restart, kept reasoning goes from the first message whose bytes differ from the saved request"
-			: "after a restart, kept reasoning in front of bytes identical to the saved request is kept", async () => {
+			? "after a restart, edited rich-row history is sent without any kept reasoning"
+			: richHost
+				? "after a restart, unchanged rich-row history is sent without any kept reasoning"
+				: "after a restart, kept reasoning in front of bytes identical to the saved request is kept", async () => {
 			await withSession(changed ? "restart-changed" : "restart", async (s) => {
 				const rpc = await s.start();
 				const before: Body[] = [];
@@ -342,7 +344,7 @@ describe(`OMP ${hostVersion}: rich-text rows across processes`, () => {
 				const last = before.at(-1);
 				const keptBefore = keptSignatures(last);
 				expect(keptBefore.length).toBeGreaterThan(1);
-				const { sessionFile } = await s.state(rpc);
+				const { sessionFile, sessionId } = await s.state(rpc);
 				await rpc.shutdown();
 				if (changed) {
 					// One byte of a typed message that kept reasoning stands
@@ -353,7 +355,10 @@ describe(`OMP ${hostVersion}: rich-text rows across processes`, () => {
 				}
 				const again = await s.start({ hostArgs: ["--session", sessionFile] });
 				const after = await s.turn(again, "RT_AFTER_RESTART");
+				expect(after).toHaveLength(1);
+				expect((await s.state(again)).sessionId).toBe(sessionId);
 				const firstAfter = after[0];
+				expect(userTexts(firstAfter).at(-1)).toContain("RT_AFTER_RESTART");
 				const keptAfter = keptSignatures(firstAfter);
 				const log = s.logText();
 				console.info(
@@ -365,14 +370,25 @@ describe(`OMP ${hostVersion}: rich-text rows across processes`, () => {
 					)}`,
 				);
 				if (!changed) {
-					// Every block kept before the restart is kept, and so is the
-					// one in the reply to the last request before it.
-					expect(keptAfter.slice(0, keptBefore.length)).toEqual(keptBefore);
-					expect(keptAfter.length).toBe(keptBefore.length + 1);
+					if (richHost) {
+						// The legacy Magic Context policy on master keeps reasoning
+						// up to the first changed message. Magic Context 0.50 strips
+						// it all here: unchanged user text does not prove the full
+						// prefix required by the strict served-prefix policy.
+						expect(
+							userTexts(firstAfter).some((text) => text.includes("RT_SECOND")),
+						).toBe(true);
+						expect(keptAfter).toEqual([]);
+					} else {
+						expect(keptAfter.slice(0, keptBefore.length)).toEqual(keptBefore);
+						expect(keptAfter.length).toBe(keptBefore.length + 1);
+					}
 					return;
 				}
-				// Reasoning made in front of the changed message stays; from
-				// it on, every kept block goes.
+				// The legacy Magic Context policy on master keeps reasoning
+				// up to the first changed message. Magic Context 0.50 strips
+				// it all when the resumed history cannot prove the complete
+				// prefix required by the strict served-prefix policy.
 				const messages = firstAfter?.messages ?? [];
 				const changedAt = messages.findIndex(
 					(message) =>
@@ -380,12 +396,7 @@ describe(`OMP ${hostVersion}: rich-text rows across processes`, () => {
 						textOf(message.content).includes("RT_SECONd"),
 				);
 				expect(changedAt).toBeGreaterThan(0);
-				expect(keptSignatures({ messages: messages.slice(changedAt) })).toEqual(
-					[],
-				);
-				const kept = keptSignatures({ messages: messages.slice(0, changedAt) });
-				expect(kept.length).toBeGreaterThan(0);
-				expect(keptBefore.slice(0, kept.length)).toEqual(kept);
+				expect(keptAfter).toEqual([]);
 			});
 		}, 900_000);
 });
