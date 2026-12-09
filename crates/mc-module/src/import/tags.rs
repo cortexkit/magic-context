@@ -30,7 +30,7 @@ pub struct TagPlan {
 
 #[derive(Debug)]
 pub struct ResolvedTag {
-    /// The original `tags.id`, also the key used by `pending_ops.tag_id`.
+    /// The original SQLite `tags.id`, not the tag number in `pending_ops.tag_id`.
     pub id: i64,
     pub harness: &'static str,
     /// Index into `Positions::rows`, not a runner or plugin ordinal.
