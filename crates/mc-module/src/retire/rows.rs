@@ -7,6 +7,49 @@ use std::collections::BTreeSet;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use super::tables::{ImportAction, ImportScrub};
+
+impl ImportScrub {
+    /// Find what a retire still needs to erase, including any payload on an
+    /// existing tombstone. A retry leaves already clean tombstones alone.
+    pub(super) fn pending_rows(
+        &self,
+        conn: &Connection,
+        session: &str,
+    ) -> rusqlite::Result<Vec<i64>> {
+        let mut sql = format!(
+            "SELECT rowid FROM {} WHERE destination_session = ?1",
+            self.table
+        );
+        if let ImportAction::Tombstone { payload } = self.action {
+            sql.push_str(" AND (state <> 'retired'");
+            for column in payload {
+                sql.push_str(&format!(" OR {column} IS NOT NULL"));
+            }
+            sql.push(')');
+        }
+        conn.prepare(&sql)?
+            .query_map([session], |row| row.get(0))?
+            .collect()
+    }
+
+    /// Recheck the destination in the write transaction, not just at discovery.
+    pub(super) fn erase_row_sql(&self) -> String {
+        let table = self.table;
+        let filter = "WHERE rowid = ?1 AND destination_session = ?2";
+        match self.action {
+            ImportAction::Delete => format!("DELETE FROM {table} {filter}"),
+            ImportAction::Tombstone { payload } => {
+                let mut sql = format!("UPDATE {table} SET state = 'retired'");
+                for column in payload {
+                    sql.push_str(&format!(", {column} = NULL"));
+                }
+                format!("{sql} {filter}")
+            }
+        }
+    }
+}
+
 /// The states in which a chat id is closed on this computer: a retire is
 /// deleting it, deleted it, or parked its delete. This is the one place the
 /// list is written: every query that must leave closed chats out builds its

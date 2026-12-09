@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::Connection;
 
 use super::fixture_tests::store;
-use crate::retire::tables::{DELETED, KEPT};
+use crate::retire::tables::{ImportAction, DELETED, IMPORT_SCRUB, KEPT};
 
 const INVENTORY: &str = include_str!("../../testdata/retire-schema-inventory.txt");
 
@@ -168,6 +168,8 @@ fn check(stores: &[(&str, &Connection)], text: &str) -> Vec<String> {
             if *name == "context" {
                 let expected = if DELETED.iter().any(|t| t.name == table) {
                     Some("deleted")
+                } else if IMPORT_SCRUB.iter().any(|t| t.table == table) {
+                    Some("cleared")
                 } else if KEPT.iter().any(|t| t.name == table) {
                     Some("kept")
                 } else {
@@ -218,10 +220,28 @@ fn chat_import_rows_are_written_only_by_the_engine_and_retirement() {
     let listed = inventory(INVENTORY);
     let chat_tables = ["mc_import_records", "mc_import_replies"];
     for table in chat_tables {
-        assert_eq!(
-            listed[&("context".into(), table.into())].disposition,
-            "cleared"
-        );
+        let line = &listed[&("context".into(), table.into())];
+        assert_eq!(line.disposition, "cleared");
+        let scrub = IMPORT_SCRUB
+            .iter()
+            .find(|step| step.table == table)
+            .unwrap();
+        if let ImportAction::Tombstone { payload } = scrub.action {
+            let retained = [
+                "source_harness",
+                "source_session",
+                "destination_runner",
+                "destination_harness",
+                "destination_session",
+                "state",
+            ];
+            let mut covered: Vec<&str> = retained
+                .into_iter()
+                .chain(payload.iter().copied())
+                .collect();
+            covered.sort_unstable();
+            assert_eq!(covered, line.columns);
+        }
     }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
@@ -237,9 +257,11 @@ fn chat_import_rows_are_written_only_by_the_engine_and_retirement() {
                 ("import/tables.rs", _) => 3,
                 ("import/records.rs", "mc_import_records") => 7,
                 ("import/records.rs", "mc_import_replies") => 2,
+                ("retire/tables.rs", _) => 1,
                 ("retire/delete.rs", _) => {
                     assert!(text.contains("scrub_import(conn, session, &mut removed)?;"));
-                    2
+                    assert!(text.contains("for step in IMPORT_SCRUB"));
+                    0
                 }
                 ("import/scan.rs", "mc_import_records") => {
                     assert!(text.contains(concat!(
@@ -262,7 +284,7 @@ fn chat_import_rows_are_written_only_by_the_engine_and_retirement() {
                 }
                 _ => 0,
             };
-            if allowed == 1 {
+            if matches!(name.as_str(), "import/scan.rs" | "import/check.rs") && allowed == 1 {
                 for verb in write_verb.find_iter(&text) {
                     // A Rust collection method, such as `.insert(...)`,
                     // is not a SQL write verb.
@@ -289,45 +311,60 @@ fn retire_scrubs_chat_import_replies_and_finishing_state_but_keeps_tombstones() 
     context.execute_batch("INSERT INTO mc_import_records(source_harness,source_session,
         destination_harness,destination_session,destination_runner,state,import_id,agent_id,session_ref,list_checksum,
         request_digest,durable,reply,completed_at_ms) VALUES
-        ('opencode2','copied','pi','finished','runner','done','key','agent','opaque','sum',NULL,NULL,NULL,12),
-        ('pi','copying','pi','unfinished','runner','finishing','key','agent','opaque','sum','digest',x'AB',x'CD',NULL);
-      INSERT INTO mc_import_replies(op,import_id,key_scope,key_session,destination_session,request_digest,reply) VALUES
-        ('import.run','key','opencode2','copied','finished','digest',x'CD'),
-        ('import.project','key','project','',NULL,'digest',x'EF');").unwrap();
-    for session in ["finished", "unfinished"] {
-        crate::retire::delete::delete_session(
-            &mut context,
-            crate::retire::delete::Target {
-                session,
-                agent: "agent",
-            },
-        )
-        .unwrap();
-    }
-    let retained: Vec<(String, String, String, bool)> = context.prepare(
-        "SELECT source_session,destination_session,state,agent_id IS NULL AND session_ref IS NULL
+         ('opencode2','copied','pi','destination','runner','done','key','agent','opaque','sum',NULL,NULL,NULL,12),
+         ('pi','copying','pi','destination','runner','finishing','key','agent','opaque','sum','digest',x'AB',x'CD',NULL),
+         ('pi','pending','pi','destination','runner','in_progress','key','agent','opaque','sum',NULL,NULL,NULL,NULL),
+         ('pi','tombstoned','pi','destination','runner','retired','key','agent','opaque','sum','digest',x'AB',x'CD',13),
+         ('pi','destination','pi','another','runner','done','key','other-agent','other-ref','sum',NULL,NULL,NULL,14);
+       INSERT INTO mc_import_replies(op,import_id,key_scope,key_session,destination_session,request_digest,reply) VALUES
+         ('import.run','key','opencode2','copied','destination','digest',x'CD'),
+         ('import.run','key','pi','destination','another','digest',x'AB'),
+         ('import.project','key','project','',NULL,'digest',x'EF');").unwrap();
+    crate::retire::delete::delete_session(
+        &mut context,
+        crate::retire::delete::Target {
+            session: "destination",
+            agent: "agent",
+        },
+    )
+    .unwrap();
+    let retained: Vec<(String, String, bool)> = context
+        .prepare(
+            "SELECT source_session, state, agent_id IS NULL AND session_ref IS NULL
          AND import_id IS NULL AND request_digest IS NULL AND list_checksum IS NULL
-         AND durable IS NULL AND reply IS NULL FROM mc_import_records ORDER BY source_session",
-    ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
-        .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+         AND durable IS NULL AND reply IS NULL AND completed_at_ms IS NULL
+         FROM mc_import_records ORDER BY source_session",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
     assert_eq!(
         retained,
         vec![
-            ("copied".into(), "finished".into(), "retired".into(), true),
-            (
-                "copying".into(),
-                "unfinished".into(),
-                "retired".into(),
-                true
-            ),
+            ("copied".into(), "retired".into(), true),
+            ("copying".into(), "retired".into(), true),
+            ("destination".into(), "done".into(), false),
+            ("pending".into(), "retired".into(), true),
+            ("tombstoned".into(), "retired".into(), true),
         ]
     );
     assert_eq!(
         context
-            .query_row("SELECT op FROM mc_import_replies", [], |row| row
-                .get::<_, String>(0))
+            .prepare("SELECT op, hex(reply) FROM mc_import_replies ORDER BY op")
+            .unwrap()
+            .query_map([], |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?
+            )))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap(),
-        "import.project"
+        [
+            ("import.project".into(), "EF".into()),
+            ("import.run".into(), "AB".into())
+        ]
     );
 }
 

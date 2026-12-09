@@ -27,7 +27,7 @@ use rusqlite::{Connection, OptionalExtension};
 use super::{
     metadata,
     move_records::MoveRecords,
-    tables::{Scope, DELETED},
+    tables::{ImportAction, Scope, DELETED, IMPORT_SCRUB},
 };
 use crate::move_batches::{
     harness_rows, message_rowids_for_retire, quoted, write_window_open, Writer,
@@ -812,55 +812,24 @@ fn batched(
     Ok(total)
 }
 
-/// A retired destination can never be re-imported from its legacy source.
-/// Keep that identity, but erase the saved reply, view and request metadata.
 fn scrub_import(conn: &mut Connection, session: &str, removed: &mut Removed) -> Result<(), String> {
-    let rows = |conn: &Connection, sql: &str| -> Result<Vec<i64>, String> {
-        conn.prepare(sql)
-            .and_then(|mut stmt| {
-                stmt.query_map([session], |row| row.get::<_, i64>(0))?
-                    .collect()
-            })
-            .map_err(|error| error.to_string())
-    };
-    let replies = rows(
-        conn,
-        "SELECT rowid FROM mc_import_replies WHERE destination_session=?1",
-    )?;
-    removed.rows += batched(
-        conn,
-        "retire/import_replies",
-        &replies,
-        removed,
-        |tx, rowid| {
-            tx.execute(
-                "DELETE FROM mc_import_replies WHERE rowid=?1 AND destination_session=?2",
-                rusqlite::params![rowid, session],
-            )
-            .map(|n| n as u64)
-            .map_err(|error| error.to_string())
-        },
-    )?;
-    let records = rows(
-        conn,
-        "SELECT rowid FROM mc_import_records WHERE destination_session=?1 AND state<>'retired'",
-    )?;
-    removed.scrubbed += batched(
-        conn,
-        "retire/import_records",
-        &records,
-        removed,
-        |tx, rowid| {
-            tx.execute(
-                "UPDATE mc_import_records SET state='retired', import_id=NULL, agent_id=NULL,
-            session_ref=NULL, list_checksum=NULL, request_digest=NULL, durable=NULL, reply=NULL
-            WHERE rowid=?1 AND destination_session=?2",
-                rusqlite::params![rowid, session],
-            )
-            .map(|n| n as u64)
-            .map_err(|error| error.to_string())
-        },
-    )?;
+    for step in IMPORT_SCRUB {
+        let pending = step
+            .pending_rows(conn, session)
+            .map_err(|e| e.to_string())?;
+        let sql = step.erase_row_sql();
+        let phase = format!("retire/{}", step.table);
+        let changed = batched(conn, &phase, &pending, removed, |tx, rowid| {
+            tx.prepare_cached(&sql)
+                .and_then(|mut stmt| stmt.execute(rusqlite::params![rowid, session]))
+                .map(|n| n as u64)
+                .map_err(|e| e.to_string())
+        })?;
+        match step.action {
+            ImportAction::Delete => removed.rows += changed,
+            ImportAction::Tombstone { .. } => removed.scrubbed += changed,
+        }
+    }
     Ok(())
 }
 

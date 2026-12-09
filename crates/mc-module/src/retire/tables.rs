@@ -17,7 +17,10 @@
 //! after the table whose trigger writes it. Publications come after the rows
 //! that hang off them, since those are found through them.
 //!
-//! The delete touches these tables and no others. A table in a store that
+//! [`IMPORT_SCRUB`] lists the import tables, which are keyed for retirement
+//! by the destination chat rather than the legacy source in their primary key.
+//!
+//! The delete touches only inventoried tables. A table in a store that
 //! this build does not create, whatever its columns, stops a retire: the
 //! chat is left stored ([`super::decide::unknown_tables_in`], by exact name
 //! against the schema inventory). A table this build creates with a column
@@ -227,6 +230,41 @@ pub(crate) const DELETED: &[Deleted] = &[
     deleted("subagent_invocations", H, ALL, RUNS),
     deleted("transform_decisions", H, ALL, RUNS),
     deleted("pending_session_cleanup", H, ALL, "a queued cleanup of the session, which this deletion does"),
+];
+
+pub(crate) struct ImportScrub {
+    pub table: &'static str,
+    pub action: ImportAction,
+}
+
+pub(crate) enum ImportAction {
+    Delete,
+    Tombstone { payload: &'static [&'static str] },
+}
+
+/// Scrub by `destination_session`. Project replies have no destination and
+/// stay; chat records keep their source and destination identities so the
+/// same legacy chat cannot be imported again.
+pub(crate) const IMPORT_SCRUB: &[ImportScrub] = &[
+    ImportScrub {
+        table: "mc_import_replies",
+        action: ImportAction::Delete,
+    },
+    ImportScrub {
+        table: "mc_import_records",
+        action: ImportAction::Tombstone {
+            payload: &[
+                "import_id",
+                "agent_id",
+                "session_ref",
+                "list_checksum",
+                "request_digest",
+                "durable",
+                "reply",
+                "completed_at_ms",
+            ],
+        },
+    },
 ];
 
 /// Tables that refer to a session or to a deleted row and keep their rows.
