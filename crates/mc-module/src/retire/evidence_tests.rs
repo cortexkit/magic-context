@@ -2,7 +2,7 @@
 //! retire leaves of the memories around them.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::{params, Connection};
@@ -181,6 +181,58 @@ async fn a_retire_leaves_the_nightly_reflections_notes_about_the_person() {
     assert_eq!(notes(&conn), before);
 }
 
+fn clause_evidence_writes<'a>(
+    name: &'a str,
+    text: &'a str,
+) -> impl Iterator<Item = (bool, &'a str)> {
+    use regex::Regex;
+
+    static INSERT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)INSERT\s+(?:OR\s+\w+\s+)?INTO\s+(?:\w+\s*\.\s*)?memory_clause_evidence\b")
+            .unwrap()
+    });
+    static FROM_CLAUSE_ROWS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)\b(FROM|JOIN)\s+memory_clause_evidence\b").unwrap());
+    // The import reads an attached snapshot. It remaps only the memory ID;
+    // the evidence columns must come straight from the matching source row.
+    static IMPORT_COPY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?ix)\A INSERT\s+INTO\s+memory_clause_evidence\s*
+                \(\s*memory_id,\s*revision,\s*clause_ordinal,\s*text_hash,\s*evidence_json\s*\)\s+
+                SELECT\s+\?1,\s*revision,\s*clause_ordinal,\s*text_hash,\s*evidence_json\s+
+                FROM\s+import_source\.memory_clause_evidence\b",
+        )
+        .unwrap()
+    });
+
+    INSERT.find_iter(text).map(move |hit| {
+        // The statement runs to the end of its string literal.
+        let statement = &text[hit.start()..];
+        let statement = &statement[..statement.find('"').unwrap_or(statement.len())];
+        let copied = FROM_CLAUSE_ROWS.is_match(statement)
+            || (name == "import/project.rs" && IMPORT_COPY.is_match(statement))
+            // The summarizer's revision writes the evidence it read from
+            // the revised memories' own clause rows.
+            || (name == "summary/two_pass/applier.rs"
+                && text.contains(
+                    "SELECT text_hash, evidence_json FROM memory_clause_evidence WHERE memory_id = ?1 AND revision = ?2",
+                )
+                && statement.contains("VALUES (?1, ?2, ?3, ?4, ?5)"));
+        (copied, statement)
+    })
+}
+
+#[test]
+fn a_schema_qualified_insert_of_new_clause_evidence_is_not_a_copy() {
+    let statement = "INSERT INTO main.memory_clause_evidence
+        (memory_id, revision, clause_ordinal, text_hash, evidence_json)
+        VALUES (?1, ?2, ?3, ?4, (SELECT ?5 FROM import_source.memory_clause_evidence LIMIT 1))";
+    assert_eq!(
+        clause_evidence_writes("import/project.rs", statement).collect::<Vec<_>>(),
+        [(false, statement)]
+    );
+}
+
 /// No writer of the module creates a `memory_clause_evidence` row except by
 /// copying clause rows that already exist: so a store holds none made from
 /// a chat's text, and a retire has none to remove. A writer that creates
@@ -192,27 +244,12 @@ fn no_writer_creates_clause_evidence_except_by_copying_it() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     crate::embedded_text_tests::rust_sources(&root, &mut files);
-    let insert =
-        regex::Regex::new(r"(?is)INSERT\s+(OR\s+\w+\s+)?INTO\s+memory_clause_evidence\b").unwrap();
-    let from_clause_rows =
-        regex::Regex::new(r"(?is)\b(FROM|JOIN)\s+memory_clause_evidence\b").unwrap();
     let mut found = Vec::new();
     let mut copies = 0;
     for file in files {
         let text = crate::embedded_text_tests::source_text(&file);
         let name = crate::embedded_text_tests::relative_name(&root, &file);
-        for hit in insert.find_iter(&text) {
-            // The statement runs to the end of its string literal.
-            let statement = &text[hit.start()..];
-            let statement = &statement[..statement.find('"').unwrap_or(statement.len())];
-            let copied = from_clause_rows.is_match(statement)
-                // The summarizer's revision writes the evidence it read from
-                // the revised memories' own clause rows.
-                || (name == "summary/two_pass/applier.rs"
-                    && text.contains(
-                        "SELECT text_hash, evidence_json FROM memory_clause_evidence WHERE memory_id = ?1 AND revision = ?2",
-                    )
-                    && statement.contains("VALUES (?1, ?2, ?3, ?4, ?5)"));
+        for (copied, statement) in clause_evidence_writes(&name, &text) {
             if copied {
                 copies += 1;
             } else {
