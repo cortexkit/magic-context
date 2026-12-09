@@ -3,7 +3,7 @@
 JSON bodies ck-mc's `agent-data/v1` participant accepts or produces when an
 agent is archived to a file and restored from it, using
 `cortexkit-role-agent-data` 0.4.2, from a ck-mc whose `context.db` is at
-schema version 114. They are recorded from the real handlers in process,
+schema version 115. They are recorded from the real handlers in process,
 with disposable stores and stand-ins for Entorhinal and Engram's session
 door, and a test checks every file against those handlers on each run.
 
@@ -22,22 +22,22 @@ plain move's (`mc-agent-data-samples-v4`).
 ## Changes from the published set
 
 This set follows `mc-agent-data-archive-v1` (published as v1.1), recorded
-from the same handlers after the store moved to version 114. Four bodies
+from the same handlers after the store moved to version 115. Four bodies
 differ; every other body is byte-identical:
 
 - `service-describe-formats-reply.json` and
   `service-describe-formats-broca-only-reply.json`: `formats.writes` names
-  `context.db/114`, and `formats.reads` lists `context.db/113` and
-  `context.db/114`.
+  `context.db/115`, and `formats.reads` lists `context.db/113`,
+  `context.db/114` and `context.db/115`.
 - `restore-import-incompatible-version-refusal.json`: `required` names
-  `context.db/114`, and the message says this ck-mc is at version 114.
+  `context.db/115`, and the message says this ck-mc is at version 115.
 - `restore-import-reply.json`: the snapshot's `digest`, since the snapshot
-  now records store version 114.
+  now records store version 115.
 
 ## One setup
 
 Every file describes the same computer: a ck-mc whose `context.db` is at
-store version 114, on which both session runners, `broca` and
+store version 115, on which both session runners, `broca` and
 `thalamus-harness`, are ready, verified `agent-data/v1` participants. The
 main describe sample therefore declares all four ref kinds, and every ref
 kind a request of this set names (`pi-session`) appears in that reply's
@@ -51,10 +51,10 @@ The one file recorded under another setup is
   declares `broca-session`, `opencode2-session`, `pi-session` and
   `claude-code-session`. `formats.writes` names, for every declared ref
   kind, the snapshot format this build writes,
-  `mc-agent-data-session/1+context.db/114`. `formats.reads` lists every
-  store version from the oldest this build can install to its own: 113
-  and 114, since migration 114 changed no table a move carries. A
-  `describe` that declares no ref kind sends no `formats`.
+  `mc-agent-data-session/1+context.db/115`. `formats.reads` lists every
+  store version from the oldest this build can install to its own: 113,
+  114 and 115, since neither migration 114 nor 115 changed a table a move
+  carries. A `describe` that declares no ref kind sends no `formats`.
 - `service-describe-formats-broca-only`: the same `describe` when only
   `broca` is ready, as on a Mac that runs no THALAMUS harness. It declares
   only `broca-session`, with one `formats.writes` entry. ck-mc declares a

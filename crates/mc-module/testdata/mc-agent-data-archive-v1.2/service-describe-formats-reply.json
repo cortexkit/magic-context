@@ -4,13 +4,14 @@
   "formats": {
     "reads": [
       "mc-agent-data-session/1+context.db/113",
-      "mc-agent-data-session/1+context.db/114"
+      "mc-agent-data-session/1+context.db/114",
+      "mc-agent-data-session/1+context.db/115"
     ],
     "writes": {
-      "broca-session": "mc-agent-data-session/1+context.db/114",
-      "claude-code-session": "mc-agent-data-session/1+context.db/114",
-      "opencode2-session": "mc-agent-data-session/1+context.db/114",
-      "pi-session": "mc-agent-data-session/1+context.db/114"
+      "broca-session": "mc-agent-data-session/1+context.db/115",
+      "claude-code-session": "mc-agent-data-session/1+context.db/115",
+      "opencode2-session": "mc-agent-data-session/1+context.db/115",
+      "pi-session": "mc-agent-data-session/1+context.db/115"
     }
   },
   "ref_kinds": [
