@@ -466,15 +466,14 @@ async fn derived_thalamus_list_builds_edits_and_preserves_unaddressable_drops_as
 }
 
 #[tokio::test]
-async fn derived_pi_and_omp_views_drop_the_text_proven_by_ordinal() {
-    for (harness, stored) in [("pi", "pi"), ("oh-my-pi", "omp")] {
-        let f = Fixture::new(harness);
-        f.legacy(&format!(
+async fn derived_pi_view_drops_the_text_proven_by_ordinal() {
+    let f = Fixture::new("pi");
+    f.legacy(
             "INSERT INTO tags(session_id, harness, tag_number, type, message_id, status, drop_mode) VALUES
-             ('old','{stored}',1,'message','user:p0','dropped','full'),
-             ('old','{stored}',2,'message','assistant:p1','dropped','full');"
-        ));
-        let done = f
+             ('old','pi',1,'message','user:p0','dropped','full'),
+             ('old','pi',2,'message','assistant:p1','dropped','full');"
+        );
+    let done = f
             .run_with_list(
                 Settings::default().into(),
                 json!([
@@ -493,13 +492,12 @@ async fn derived_pi_and_omp_views_drop_the_text_proven_by_ordinal() {
             )
             .await
             .unwrap();
-        assert_eq!(
-            tail(&done.view),
-            [drop("user", "question"), drop("assistant", "second")],
-            "{harness} must not drop the earlier image or first text"
-        );
-        assert_eq!(done.tags_unresolved, 0, "{harness}");
-    }
+    assert_eq!(
+        tail(&done.view),
+        [drop("user", "question"), drop("assistant", "second")],
+        "Pi must not drop the earlier image or first text"
+    );
+    assert_eq!(done.tags_unresolved, 0);
 }
 
 #[tokio::test]

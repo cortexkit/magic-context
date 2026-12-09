@@ -1,0 +1,4 @@
+{"type":"session","version":3,"id":"00000000-0000-4000-8000-000000000311","timestamp":"2025-01-01T00:00:00.000Z","cwd":"/synthetic/omp-fixture"}
+{"type":"message","id":"plain","parentId":null,"timestamp":"2025-01-01T00:00:01.000Z","message":{"role":"user","content":"Open a file."}}
+{"type":"message","id":"thinking","parentId":"plain","timestamp":"2025-01-01T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Check the file."},{"type":"text","text":"First."},{"type":"text","text":""},{"type":"text","text":"Last."}]}}
+{"type":"message","id":"image","parentId":"thinking","timestamp":"2025-01-01T00:00:03.000Z","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"blob:sha256:5e3d382db4dd83d59aa5742793ad6b7903409e865c83bcbc54835049f043bc15"},{"type":"text","text":"What about this?"}]}}

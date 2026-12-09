@@ -426,6 +426,94 @@ async fn recorded_model_runner_v3_binds_omp_text_ordinals() {
 }
 
 #[tokio::test]
+async fn recorded_model_runner_v31_drops_only_the_addressed_omp_parts() {
+    macro_rules! recording {
+        ($name:literal) => {
+            include_bytes!(concat!("../testdata/move-row-numbers-v3.1/", $name))
+        };
+    }
+    let destination = destination("broca", "runner");
+    let (reference, list) = verified_list(
+        &destination,
+        ListFormat::ModelRunner,
+        recording!("omp-text-ordinals.import.reply.json"),
+        recording!("omp-text-ordinals.sealed.json"),
+        &[
+            recording!("omp-text-ordinals.page-01.reply.json"),
+            recording!("omp-text-ordinals.page-02.reply.json"),
+            recording!("omp-text-ordinals.page-03.reply.json"),
+            recording!("omp-text-ordinals.page-04.reply.json"),
+        ],
+    )
+    .await;
+    let raw = std::str::from_utf8(recording!("source.jsonl")).unwrap();
+    let plain: Value = serde_json::from_str(raw.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(plain["message"]["content"], "Open a file.");
+
+    let [plain, assistant, image] = list.messages.as_slice() else {
+        panic!("expected one row for each of the three source messages");
+    };
+    fn parts(row: &mc_module::move_renumber::HostMessage) -> Vec<(&str, Option<usize>)> {
+        row.parts
+            .iter()
+            .map(|part| (part.kind.as_str(), part.text_ordinal))
+            .collect()
+    }
+    assert_eq!(parts(plain), [("text", Some(0))]);
+    assert_eq!(
+        parts(assistant),
+        [
+            ("reasoning", None),
+            ("text", Some(0)),
+            ("text", Some(1)),
+            ("text", Some(2)),
+        ]
+    );
+    assert!(assistant.parts[2].empty);
+    assert_eq!(
+        (
+            assistant.parts[2].edit_id.as_ref(),
+            assistant.parts[2].digest.as_ref()
+        ),
+        (None, None)
+    );
+    assert_eq!(parts(image), [("file", None), ("text", Some(0))]);
+
+    let done = first_view(
+        destination,
+        "oh-my-pi",
+        40,
+        reference,
+        list,
+        "INSERT INTO tags(session_id,harness,tag_number,type,message_id,status,drop_mode) VALUES
+         ('old','omp',7,'message','plain:p0','dropped','full'),
+         ('old','omp',8,'message','thinking:p1','dropped','full'),
+         ('old','omp',9,'message','thinking:p2','dropped','full'),
+         ('old','omp',10,'message','image:p0','dropped','full'),
+         ('old','omp',11,'file','image:file0','dropped','full');",
+    )
+    .await
+    .unwrap();
+    // Neither the empty assistant text nor the user image has a destination
+    // tag number. The image has an edit id and can still be dropped; the
+    // empty text has no edit id and cannot be dropped.
+    assert_eq!(done.tags_unresolved, 2);
+    let drop = |mid: &str, part: &str| EditOp::Drop {
+        mid: mid.into(),
+        part: Some(part.into()),
+    };
+    assert_eq!(
+        tail(done),
+        [
+            drop("plain", "0"),
+            drop("thinking", "3"),
+            drop("image", "0"),
+            drop("image", "1")
+        ]
+    );
+}
+
+#[tokio::test]
 async fn recorded_thalamus_v21_builds_native_drops_without_numbering_omitted_parts() {
     let destination = destination("thalamus-harness", "opencode2");
     let (reference, list) = verified_list(
