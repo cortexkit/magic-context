@@ -11,6 +11,12 @@ The chat is the synthetic one of `../harness-change-move/forward.json`:
 `opencode2/oc-synthetic` with one summary, moving to
 `claude-code/cc-synthetic` on runner `thalamus-harness`.
 
+## Changes from the previous recording
+
+- `agent-data-busy-chat-held.json`: the reason and message now name both
+  harness switches and legacy imports as operations that can hold the chat.
+  The refusal code, reason code and ref are unchanged.
+
 ## The route
 
 An internal service of the module, id `mc-harness-switch/v1`. Only the

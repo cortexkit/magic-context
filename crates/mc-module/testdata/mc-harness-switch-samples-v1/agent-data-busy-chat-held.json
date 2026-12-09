@@ -5,13 +5,13 @@
     "detail": {
       "refs": [
         {
-          "reason": "a harness switch on this computer is checking or moving the chat",
+          "reason": "a harness switch or legacy import on this computer holds the chat",
           "reason_code": "chat_held",
           "ref": "brs_example",
           "ref_kind": "broca-session"
         }
       ]
     },
-    "message": "broca-session/brs_example cannot be cut now: a harness switch on this computer is checking or moving the chat"
+    "message": "broca-session/brs_example cannot be cut now: a harness switch or legacy import on this computer holds the chat"
   }
 }
