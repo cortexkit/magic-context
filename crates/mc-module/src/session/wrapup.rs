@@ -458,8 +458,12 @@ impl Session {
     }
 
     pub(crate) fn summarizer_projection(&self) -> Projection {
+        let saved = self.summarizer_status.clone().unwrap_or_default();
+        let failure_at_ms = (saved.paused && self.drain.in_failure_backoff(self.clock()))
+            .then_some(self.drain.failure_at);
         Projection {
-            saved: self.summarizer_status.clone().unwrap_or_default(),
+            saved,
+            failure_at_ms,
             // A failed refresh doesn't erase the last successful checkpoint,
             // but its counts no longer describe the live transcript.
             hide_counts: !self.index_ready,

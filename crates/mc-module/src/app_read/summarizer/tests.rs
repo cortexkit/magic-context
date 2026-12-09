@@ -372,6 +372,189 @@ async fn summarizer_released_and_restarted_reads_keep_exact_progress() {
     assert_eq!(cache_stats(&restarted).await, (0, 0));
 }
 
+#[tokio::test]
+async fn summarizer_reads_idle_after_a_quota_limited_chat_is_freed() {
+    use crate::summary::drain::{Drain, Usage};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("sessions.db");
+    let store = crate::store::Store::open(&path).unwrap();
+    let key = super::super::tests::key();
+    let mut drain = Drain::default();
+    let mut usage = Usage {
+        now: NOW,
+        percentage: 70.0,
+        threshold: 65.0,
+        force: false,
+        usable: 654_000,
+        per_run_cap: 65_400,
+    };
+    assert!(drain.reserve(&usage, 65_400).is_some());
+    usage.now += 34_000;
+    assert!(drain.reserve(&usage, 65_400).is_some());
+    usage.now = NOW + 169_000;
+    assert_eq!(drain.spent, 130_800);
+    assert!(drain.exhausted(&usage));
+    assert!(!drain.in_failure_backoff(usage.now));
+
+    let saved = Saved {
+        unsummarized_messages: Some(148),
+        unsummarized_tokens: Some(150_997),
+        ..Default::default()
+    };
+    // The last pass ignored a stale prompt reading but saved its summarizer
+    // counts. Neither quota exhaustion nor a stale reading starts a backoff.
+    store
+        .save(
+            &key,
+            &crate::store::Durable {
+                drain,
+                reading_stale: true,
+                summarizer_status: Some(saved.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut replica = super::super::tests::replica(None);
+    replica.store = Some(Connection::open(path).unwrap());
+    let idle = json!({
+        "state":"idle", "unsummarized_messages":148, "unsummarized_tokens":150_997
+    });
+    TEST_NOW_MS
+        .scope(NOW + 203_000, async {
+            replica.update_summarizer(
+                &key,
+                Projection {
+                    saved,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(status(&mut replica, &key), idle);
+        })
+        .await;
+    TEST_NOW_MS
+        .scope(NOW + 3_104_000, async {
+            replica.release(&key);
+            assert!(!replica.summarizers.entries.contains_key(&key));
+            assert!(!replica.summarizers.cold.entries.contains_key(&key));
+        })
+        .await;
+    TEST_NOW_MS
+        .scope(NOW + 3_537_000, async {
+            assert_eq!(status(&mut replica, &key), idle);
+            assert!(replica.summarizers.cold.entries.contains_key(&key));
+            assert_eq!(status(&mut replica, &key), idle);
+        })
+        .await;
+}
+
+#[test]
+fn paused_summarizer_reads_log_the_projection_source_and_cause() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("sessions.db");
+    let store = crate::store::Store::open(&path).unwrap();
+    let mut replica = super::super::tests::replica(None);
+    let key = |mid| SessionRef::new("runner", "fixture", mid);
+    let saved = key("saved");
+    let legacy = key("legacy");
+    let failure = key("failure");
+    let retrying = key("retrying");
+    let saved_pause = Saved {
+        paused: true,
+        ..Default::default()
+    };
+    store
+        .save(
+            &saved,
+            &crate::store::Durable {
+                summarizer_status: Some(saved_pause.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    replica.store = Some(Connection::open(path).unwrap());
+    replica.summarizers.cold.insert(
+        legacy.clone(),
+        Projection {
+            saved: Saved {
+                legacy_pause: Some(NOW - 1),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    replica.update_summarizer(
+        &failure,
+        Projection {
+            saved: saved_pause,
+            failure_at_ms: Some(NOW - 20_000),
+            ..Default::default()
+        },
+    );
+    let mut retry = Retry::default();
+    retry.arm_fixture(NOW);
+    replica.update_summarizer(
+        &retrying,
+        Projection {
+            retry: Some(retry),
+            ..Default::default()
+        },
+    );
+
+    let (_, log) = crate::test_log::logged(|| {
+        for key in [&saved, &saved, &legacy, &failure, &retrying] {
+            let reply = replica.read_summarizer(key, &Map::new(), NOW).unwrap();
+            assert_eq!(reply["row"]["summarizer"], json!({"state":"paused"}));
+        }
+    });
+    let lines: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("ck-mc: app read: summarizer answered paused"))
+        .collect();
+    assert_eq!(lines.len(), 4, "{log}");
+    for (line, fields) in lines.into_iter().zip([
+        &[
+            "runner=runner harness=fixture session=saved projection_source=store",
+            "cause=saved_pause saved_pause=true",
+        ][..],
+        &[
+            "session=legacy projection_source=cold_cache cause=legacy_pause",
+            "legacy_pause_ms=1799999999999",
+        ],
+        &[
+            "session=failure projection_source=tracked cause=failure_backoff",
+            "failure_at_ms=1799999980000",
+        ],
+        &[
+            "session=retrying projection_source=tracked cause=wrapup_retry",
+            "retry_tries=0",
+            "retry_next_ms=Some(1800000060000)",
+            "retry_stopped=false",
+            "retry_expires_ms=Some(1800086400000)",
+            "retry_timer_live=false",
+        ],
+    ]) {
+        for field in fields {
+            assert!(line.contains(field), "missing {field:?} from {line:?}");
+        }
+    }
+}
+
+#[test]
+fn paused_summarizer_log_limit_resets_per_session_after_one_minute() {
+    let now = Instant::now();
+    let first = SessionRef::new("runner", "fixture", "first");
+    let second = SessionRef::new("runner", "fixture", "second");
+    let mut limit = PauseLogs::default();
+    assert!(limit.permit(&first, now));
+    assert!(limit.permit(&second, now + Duration::from_secs(30)));
+    assert!(!limit.permit(&first, now + Duration::from_secs(59)));
+    assert!(limit.permit(&first, now + Duration::from_secs(60)));
+    assert!(!limit.permit(&second, now + Duration::from_secs(60)));
+    assert!(limit.permit(&first, now + Duration::from_secs(120)));
+    assert!(!limit.last.contains_key(&second));
+}
+
 #[tokio::test(start_paused = true)]
 async fn summarizer_pre_user_before_setup_does_not_retire_a_finished_wrapup() {
     let temp = tempfile::tempdir().unwrap();
