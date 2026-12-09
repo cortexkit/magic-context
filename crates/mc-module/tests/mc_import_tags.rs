@@ -276,7 +276,7 @@ fn empty_list_uses_floor_and_leaves_tags_out() {
 macro_rules! recording {
     ($name:literal) => {
         include_bytes!(concat!(
-            "../testdata/broca-omp-import-samples-v1/move-row-numbers-v1/",
+            "../testdata/broca-omp-import-samples-v2/move-row-numbers-v1/",
             $name
         ))
     };
@@ -346,24 +346,28 @@ async fn recorded_lists_before_and_after_the_number_writer() {
     );
 }
 
-fn supply_fixture_pi_rows(list: &mut list::ImportList, kinds: &[(&str, Option<&str>, bool)]) {
-    // The recorded pages predate Pi numbering descriptors. Supply just the
-    // journal metadata for alignment, without changing any recorded part data.
-    assert_eq!(list.messages.len(), kinds.len());
-    for (row, &(kind, role, has_tool_call_id)) in list.messages.iter_mut().zip(kinds) {
-        row.pi.get_or_insert_with(|| PiRow {
-            kind: kind.into(),
-            role: role.map(str::to_owned),
-            has_tool_call_id,
-        });
-    }
+fn assert_recorded_pi_rows(list: &list::ImportList, kinds: &[(&str, Option<&str>, bool)]) {
+    // Model Runner writes each Oh My Pi row's journal entry kind, which Pi
+    // numbering needs to align the list with the plugin's message numbers.
+    let expected: Vec<_> = kinds
+        .iter()
+        .map(|&(kind, role, has_tool_call_id)| {
+            Some(PiRow {
+                kind: kind.into(),
+                role: role.map(str::to_owned),
+                has_tool_call_id,
+            })
+        })
+        .collect();
+    let recorded: Vec<_> = list.messages.iter().map(|row| row.pi.clone()).collect();
+    assert_eq!(recorded, expected);
 }
 
 #[tokio::test]
 async fn recorded_omp_list_resolves_an_unnumbered_file_after_compaction() {
     let mut db = snapshot();
     let file = tag(&db, "omp", 13, "file", "00000003:file1", None);
-    let mut list = decode_recording(
+    let list = decode_recording(
         recording!("omp.import.reply.json"),
         &[
             recording!("omp.page-01.reply.json"),
@@ -372,8 +376,8 @@ async fn recorded_omp_list_resolves_an_unnumbered_file_after_compaction() {
         ],
     )
     .await;
-    supply_fixture_pi_rows(
-        &mut list,
+    assert_recorded_pi_rows(
+        &list,
         &[
             ("compaction", None, false),
             ("message", Some("user"), false),
@@ -397,7 +401,7 @@ async fn recorded_omp_parts_keep_source_positions_and_skip_removed_thinking() {
     let text = tag(&db, "omp", 8, "message", "00000002:p1", None);
     let tool = tag(&db, "omp", 9, "tool", "answered", Some("00000002"));
     let empty_text = tag(&db, "omp", 10, "message", "00000004:p0", None);
-    let mut list = decode_recording(
+    let list = decode_recording(
         recording!("omp-parts.import.reply.json"),
         &[
             recording!("omp-parts.page-01.reply.json"),
@@ -406,8 +410,8 @@ async fn recorded_omp_parts_keep_source_positions_and_skip_removed_thinking() {
         ],
     )
     .await;
-    supply_fixture_pi_rows(
-        &mut list,
+    assert_recorded_pi_rows(
+        &list,
         &[
             ("message", Some("user"), false),
             ("message", Some("assistant"), false),
