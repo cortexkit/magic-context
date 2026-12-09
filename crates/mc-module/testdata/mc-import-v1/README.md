@@ -103,15 +103,21 @@ origins are not the replay mechanism for a chat: the run's source record
 owns the destination's partial rows until completion. In the table below,
 translate each `session_id`, `harness` and `project_path` to the destination
 wherever the column exists, except as noted for the shared `notes` table.
-For `omp` summaries wholly before the resumed list, retain their original
-ordinal ranges as history. Only a listed destination message can be the last
-raw message replaced by the history head.
+
+Write transcript positions in the destination runner's numbering. On `omp`,
+use the old plugin offset to locate the source spans, not as the stored
+coordinate. A summary that covers listed messages starts at the first native
+entry of its surviving span and ends at the last. A summary wholly before the
+reset is **detached**: store `start_message = end_message = 0` with both endpoint
+ids empty. Keep its text and relative sequence before the mapped summaries.
+It renders in the head, does not create a cut or stretch, and moves unchanged.
+Its source messages aren't in the destination chat and cannot be expanded.
 
 | Source table | Source key | Column rules |
 |---|---|---|
 | `compartments` | `id` (`session_id, sequence` is also unique) | Allocate `id`; translate `sequence` into the merged summary order, `start_message`, `end_message` through numbering, `start_message_id`, `end_message_id` through the row map, and `start_block_index`, `end_block_index` through the source part position map (otherwise `NULL`). Copy `title`, `content`, `p1`, `p2`, `p3`, `p4`, `importance`, `episode_type`, `p1_embedding`, `p1_embedding_model_id`, `legacy`, `created_at`; reset `rebase_status` to the destination default after translation. |
 | `compartment_events` | `id` | Allocate `id`; translate `compartment_id` through the summary map. An event attached to an omitted summary is not imported; a previously unanchored event may retain a null reference. `at_compartment` is an index in the historian publication, not a transcript ordinal; copy it with `kind`, `created_at` and the event text in `fields_json`. Translate or remove any structured message/range anchors in `fields_json`; the table has no dedicated range columns. |
-| `compartment_chunk_embeddings` | `id` (`compartment_id, model_id, window_index` is also unique) | Allocate `id`; translate `compartment_id`, `start_ordinal`, `end_ordinal` with the parent summary's numbering. Copy `window_index`, `chunk_hash`, `model_id`, `dims`, `vector`, `created_at` for a mapped window. `chunk_hash` identifies the bytes the vector embeds, not an id or ordinal. |
+| `compartment_chunk_embeddings` | `id` (`compartment_id, model_id, window_index` is also unique) | Allocate `id`; translate `compartment_id`, `start_ordinal`, `end_ordinal` with the parent summary's numbering. Keep a detached summary's search embeddings with both ordinals `0`; they identify summary text, not a raw range. Copy `window_index`, `chunk_hash`, `model_id`, `dims`, `vector`, `created_at` for a kept window. `chunk_hash` identifies the bytes the vector embeds, not an id or ordinal. |
 | `compartment_history_versions` | `session_id` | Reset `generation` to a new incarnation; carry `version`, `rewrite_version`, `seeded` without counting the copy's insert triggers as source history. The `compartments` insert trigger also creates/increments this row. |
 | `compartment_score_revisions` | `id` | Allocate `id`; translate `compartment_id` and rederive `source_identity`, whose hash includes the old compartment id, session, sequence, and boundaries. Copy `old_importance`, `new_importance`, `rubric_version`, `prompt_hash`, `model`, `seed_ids`, `job_id`, `batch_id`, `attempt_id`, `completed_at`, `reason` as score provenance. The jobs and seeds are not imported as active work. |
 | `compartment_score_selections` | `(session_id, sequence)` | Copy `sequence`, `origin`, `job_id`, `batch_id`, `attempt_id`; translate `compartment_id`, `revision_id`. Preserve the null revision of an undo; do not insert a publication without its mapped revision. Insert the mapped revision first: the append-only selection references `(revision_id, session_id, compartment_id)`. |
@@ -121,7 +127,7 @@ raw message replaced by the history head.
 | `message_history_fts` | FTS `rowid` | Allocate FTS `rowid`; translate `message_ordinal` and `message_id` to the destination row; copy `role` and `content` for its searchable text. |
 | `message_fts_rowid_map` | `(session_id, message_ordinal)` | Translate `message_ordinal` and `fts_rowid` through the corresponding FTS insert; copy `message_time_ms`. Do not create a map row for omitted text. |
 | `message_history_source` | `(session_id, message_id)` | Translate `message_id`, `message_ordinal`; copy `normalized_content_hash`, `role`, `updated_at` for unchanged searchable text. Copy `source_version` only when it still describes that text; reset it to an empty version for merged or reshaped text so reconciliation checks it again (as in `move_renumber/search_move.rs`). Recompute the hash and role if the text is combined. |
-| `message_history_index` | `session_id` | Translate `last_indexed_ordinal`, `dirty_floor_ordinal` only to progress covered by the copied search rows; reset unmappable progress to `0`, so the indexer doesn't skip unindexed messages. Copy `updated_at`. |
+| `message_history_index` | `session_id` | Translate `last_indexed_ordinal`, `dirty_floor_ordinal` to native entries. On `omp`, derive the watermark from the contiguous copied prefix and recheck from the beginning if an existing dirty floor cannot be placed. Don't let a plugin watermark certify rows absent from the copied search index. Copy `updated_at`. |
 | `session_meta` | `session_id` | Translate `session_id` and `harness`; see every other column below. |
 
 The chunked collection layouts are listed in
