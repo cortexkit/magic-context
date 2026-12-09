@@ -138,7 +138,18 @@ export function shouldRunStep(
 }
 
 export function localRunCommand(step: Step): string | undefined {
-    return step.uses === installWorkspace ? frozenWorkspaceInstall : step.run;
+    if (step.uses !== installWorkspace) return step.run;
+    const installer = step.with?.installer ?? "workspace";
+    if (installer === "workspace") return frozenWorkspaceInstall;
+    const version = step.with?.version ?? "";
+    if (installer === "oc2-default" && version === "")
+        return 'bash scripts/ci/run-ci-install.sh oc2-default ""';
+    if (
+        ["oc1", "oc2", "omp"].includes(installer) &&
+        /^(?:\d+\.\d+\.\d+|\$\{\{ matrix\.version \}\})$/.test(version)
+    )
+        return `bash scripts/ci/run-ci-install.sh ${installer} "${version}"`;
+    throw new Error(`Unsupported local CI installer: ${installer} ${version}`);
 }
 
 export function dependencies(id: string): string[] {

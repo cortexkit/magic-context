@@ -1,9 +1,18 @@
-name: Install workspace dependencies
-description: Run the bounded frozen install, restoring exact-lockfile Bun packages only after a failure
+name: Install CI dependencies
+description: Try the bounded install first, restoring an exact package cache only after a failure
 inputs:
   save-cache:
-    description: Save a first-attempt success when the exact key is absent; only preflight does this
+    description: Save a first-attempt success when the exact key is absent
     default: "false"
+  installer:
+    description: Which workspace or pinned host installer to run
+    default: workspace
+  version:
+    description: Exact version for a matrix or pinned host
+    default: ""
+  cache-name:
+    description: Cache directory name, shared by installers of the same host package
+    default: bun-workspace-packages
 runs:
   using: composite
   steps:
@@ -11,34 +20,41 @@ runs:
       id: registry
       shell: bash
       env:
-        BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-workspace-packages-registry
+        BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/${{ inputs.cache-name }}-registry
+        INSTALLER: ${{ inputs.installer }}
+        INSTALL_VERSION: ${{ inputs.version }}
       run: |
         reason_file=$(mktemp)
         trap 'rm -f -- "$reason_file"' EXIT
-        if bash scripts/ci/install-workspace.sh --pause-after-first "$reason_file" --frozen-lockfile; then
-          echo 'Bun workspace install: registry install succeeded on the first attempt.'
-          echo 'installed=true' >> "$GITHUB_OUTPUT"
+        if bash scripts/ci/run-ci-install.sh "$INSTALLER" "$INSTALL_VERSION" --pause-after-first "$reason_file"; then
+          if [[ -d "$BUN_INSTALL_CACHE_DIR" ]]; then
+            echo "$INSTALLER install: registry install succeeded on the first attempt."
+            echo 'installed=true' >> "$GITHUB_OUTPUT"
+          fi
         else
           status=$?
           # Only the wrapper can authorize retries. Cancellation does not write a reason.
           if ! IFS= read -r reason < "$reason_file"; then
             exit "$status"
           fi
-          printf 'Bun workspace install: attempt 1/3 failed (%s); restoring packages.\n' "$reason"
+          printf '%s install: attempt 1/3 failed (%s); restoring packages.\n' "$INSTALLER" "$reason"
           echo 'retry=true' >> "$GITHUB_OUTPUT"
         fi
-    - name: Identify the Bun package cache key
+    - name: Identify the exact package cache key
       id: bun
       if: ${{ steps.registry.outputs.retry == 'true' || (inputs.save-cache == 'true' && steps.registry.outputs.installed == 'true') }}
       shell: bash
       continue-on-error: true
       env:
         LOCK_HASH: ${{ hashFiles('bun.lock') }}
+        INSTALLER: ${{ inputs.installer }}
+        INSTALL_VERSION: ${{ inputs.version }}
+        CACHE_NAME: ${{ inputs.cache-name }}
       run: |
-        version=$(bun --version)
-        [[ -n "$version" && -n "$LOCK_HASH" ]]
-        printf 'key=bun-workspace-packages-%s-%s-%s-%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$version" "$LOCK_HASH" >> "$GITHUB_OUTPUT"
-    - name: Restore Bun workspace packages
+        identity=$(bash scripts/ci/run-ci-install.sh "$INSTALLER" "$INSTALL_VERSION" --cache-identity)
+        [[ -n "$identity" ]]
+        printf 'key=%s-%s-%s-%s\n' "$CACHE_NAME" "$RUNNER_OS" "$RUNNER_ARCH" "$identity" >> "$GITHUB_OUTPUT"
+    - name: Restore exact packages
       id: restore
       if: ${{ steps.registry.outputs.retry == 'true' && steps.bun.outcome == 'success' }}
       uses: actions/cache/restore@v4
@@ -47,38 +63,41 @@ runs:
         # A stalled cache segment should not consume the install's retry budget.
         SEGMENT_DOWNLOAD_TIMEOUT_MINS: "2"
       with:
-        path: ${{ runner.temp }}/bun-workspace-packages
+        path: ${{ runner.temp }}/${{ inputs.cache-name }}
         key: ${{ steps.bun.outputs.key }}
-    - name: Retry the frozen install
+    - name: Retry the install
       id: retry
       if: ${{ steps.registry.outputs.retry == 'true' }}
       shell: bash
       env:
-        BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-workspace-packages-registry
-        RESTORED_CACHE: ${{ runner.temp }}/bun-workspace-packages
+        BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/${{ inputs.cache-name }}-registry
+        RESTORED_CACHE: ${{ runner.temp }}/${{ inputs.cache-name }}
+        INSTALLER: ${{ inputs.installer }}
+        INSTALL_VERSION: ${{ inputs.version }}
         CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
         RESTORE_OUTCOME: ${{ steps.restore.outcome }}
       run: |
         if [[ "$RESTORE_OUTCOME" == success && "$CACHE_HIT" == true && -d "$RESTORED_CACHE" ]]; then
           export BUN_INSTALL_CACHE_DIR="$RESTORED_CACHE"
-          echo 'Bun package cache: exact hit; installing from restored packages.'
+          export CI_INSTALL_EXACT_CACHE_HIT=true
+          echo 'Package cache: exact hit; installing from restored packages.'
         elif [[ -e "$RESTORED_CACHE" || -L "$RESTORED_CACHE" ]]; then
-          echo 'Bun package cache: restore left files without a usable exact hit; retrying the registry.'
+          echo 'Package cache: restore left files without a usable exact hit; retrying the registry.'
         elif [[ "$RESTORE_OUTCOME" == failure ]]; then
-          echo 'Bun package cache: restore failed; retrying the registry.'
+          echo 'Package cache: restore failed; retrying the registry.'
         elif [[ "$RESTORE_OUTCOME" == skipped ]]; then
-          echo 'Bun package cache: cache key unavailable; retrying the registry.'
+          echo 'Package cache: cache key unavailable; retrying the registry.'
         else
-          echo 'Bun package cache: no entry; retrying the registry.'
+          echo 'Package cache: no entry; retrying the registry.'
         fi
-        bash scripts/ci/install-workspace.sh --resume-after-first --frozen-lockfile
-    - name: Check whether preflight needs to seed the cache
+        bash scripts/ci/run-ci-install.sh "$INSTALLER" "$INSTALL_VERSION" --resume-after-first
+    - name: Check whether the exact key already exists
       id: lookup
       if: ${{ inputs.save-cache == 'true' && steps.registry.outputs.installed == 'true' && steps.bun.outcome == 'success' }}
       uses: actions/cache/restore@v4
       continue-on-error: true
       with:
-        path: ${{ runner.temp }}/bun-workspace-packages
+        path: ${{ runner.temp }}/${{ inputs.cache-name }}
         key: ${{ steps.bun.outputs.key }}
         lookup-only: "true"
     - name: Prepare the registry cache for saving
@@ -86,13 +105,15 @@ runs:
       if: ${{ steps.lookup.outcome == 'success' && steps.lookup.outputs.cache-hit != 'true' }}
       shell: bash
       continue-on-error: true
+      env:
+        CACHE_NAME: ${{ inputs.cache-name }}
       run: |
         # Both paths are in the same runner temp directory, so no cache data is copied.
-        mv -T -- "$RUNNER_TEMP/bun-workspace-packages-registry" "$RUNNER_TEMP/bun-workspace-packages"
-    - name: Save Bun workspace packages
+        mv -T -- "$RUNNER_TEMP/$CACHE_NAME-registry" "$RUNNER_TEMP/$CACHE_NAME"
+    - name: Save exact packages
       if: ${{ steps.promote.outcome == 'success' }}
       uses: actions/cache/save@v4
       continue-on-error: true
       with:
-        path: ${{ runner.temp }}/bun-workspace-packages
+        path: ${{ runner.temp }}/${{ inputs.cache-name }}
         key: ${{ steps.bun.outputs.key }}

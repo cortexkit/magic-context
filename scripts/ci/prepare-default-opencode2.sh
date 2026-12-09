@@ -2,6 +2,10 @@
 # Cached dependency trees can retain the publisher's unrun-postinstall command instead of the native host.
 set -euo pipefail
 version="$(bun -e 'const { pinnedOpenCode2Version } = await import("./packages/e2e-tests/src/opencode2-runner/cli-resolution.ts"); console.log(pinnedOpenCode2Version());')"
+if [[ "${1:-}" == --version ]]; then
+  printf '%s\n' "$version"
+  exit 0
+fi
 candidate="$(bun -e 'const { CLI } = await import("./packages/e2e-tests/src/opencode2-runner/spawn.ts"); console.log(CLI);')"
 probe="$RUNNER_TEMP/default-opencode2-probe.log"
 verify="$GITHUB_WORKSPACE/scripts/ci/e2e-host-opencode2-verify-the-ga-host-binary.sh"
@@ -26,11 +30,4 @@ then
   exit 1
 fi
 printf 'OpenCode 2 cached host is an unrun-postinstall command; installing the real pinned host %s\n' "$version"
-bash "$GITHUB_WORKSPACE/scripts/ci/e2e-host-opencode2-install-the-selected-exact-host.sh" "$version"
-selected=""
-while IFS= read -r line; do
-  case "$line" in MC_E2E_OPENCODE2_CLI=*) selected="${line#MC_E2E_OPENCODE2_CLI=}" ;; esac
-done < "$GITHUB_ENV"
-test -n "$selected"
-MC_E2E_OPENCODE2_CLI="$selected" MC_E2E_OPENCODE2_VERSION="$version" bash "$verify"
-printf 'OpenCode 2 default host: %s (verified job-local install, version %s)\n' "$selected" "$version"
+bash "$GITHUB_WORKSPACE/scripts/ci/e2e-host-opencode2-install-the-selected-exact-host.sh" "$version" "$@"
