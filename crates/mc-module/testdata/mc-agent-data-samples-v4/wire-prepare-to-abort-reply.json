@@ -2,9 +2,9 @@
   "external": [],
   "items": [
     {
-      "digest": "21260e1205f4ee04935969a3825da0fc579d3663fddba14f5ea10042be36aa75",
+      "digest": "a266072c8ee38ef489b2bf20752b55c7387a2efeb8e09b41d768bc3df0cf6ce4",
       "endOffset": 2412292,
-      "format": "mc-agent-data-session/1+context.db/114",
+      "format": "mc-agent-data-session/1+context.db/115",
       "frozen": true,
       "ref": "wire-moved",
       "ref_kind": "broca-session",
@@ -12,9 +12,9 @@
       "stream": "reserved:magic-context"
     },
     {
-      "digest": "294d8f18328d336b991dd82998df8280495059511e68d5fe6bd13751d30440da",
+      "digest": "6adf01df9ca755d04ee3d7a2b57a47c219b2d8215d1858c9856a80d6c33d13a4",
       "endOffset": 1028,
-      "format": "mc-agent-data-session/1+context.db/114",
+      "format": "mc-agent-data-session/1+context.db/115",
       "frozen": true,
       "ref": "wire-empty",
       "ref_kind": "broca-session",
