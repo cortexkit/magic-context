@@ -406,8 +406,10 @@ fn runner_reply(answer: &Value) -> Value {
 async fn import_list_pages_from_real_thalamus() {
     let list_version =
         std::env::var("MC_TEST_THALAMUS_LIST_VERSION").unwrap_or_else(|_| "v1".into());
+    // Accept the selector spelled as `2.1` as well as the `v`-prefixed form,
+    // so either invokes the v2.1 path.
     assert!(
-        matches!(list_version.as_str(), "v1" | "v2.1"),
+        matches!(list_version.as_str(), "v1" | "v2.1" | "2.1"),
         "unknown Thalamus list version: {list_version}"
     );
     let stores = ImportStores::new();
