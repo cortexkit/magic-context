@@ -430,14 +430,15 @@ async fn derived_thalamus_list_builds_edits_and_preserves_unaddressable_drops_as
     ))
     .unwrap();
     let part = tool("102", "demo-call", 102);
-    // The recorded v2 list predates native edit metadata. Derive a list with
-    // a nameable tool call and unaddressable text and reasoning parts.
+    // Give the tool an edit id and the user text a source ordinal, but no
+    // edit id. The unresolved text drop must not be copied as applied.
     let done = f
         .run_with_list(
             Settings::default().into(),
             recorded["messages"].clone(),
             110_000,
             |messages| {
+                messages[0].parts[0].text_ordinal = Some(0);
                 messages[1].parts[1].edit_id = Some(part.id.clone());
                 messages[1].parts[1].digest = Some(part.digest.clone());
             },
@@ -462,6 +463,43 @@ async fn derived_thalamus_list_builds_edits_and_preserves_unaddressable_drops_as
         copied, 1,
         "unaddressable drops must not be copied as applied"
     );
+}
+
+#[tokio::test]
+async fn derived_pi_and_omp_views_drop_the_text_proven_by_ordinal() {
+    for (harness, stored) in [("pi", "pi"), ("oh-my-pi", "omp")] {
+        let f = Fixture::new(harness);
+        f.legacy(&format!(
+            "INSERT INTO tags(session_id, harness, tag_number, type, message_id, status, drop_mode) VALUES
+             ('old','{stored}',1,'message','user:p0','dropped','full'),
+             ('old','{stored}',2,'message','assistant:p1','dropped','full');"
+        ));
+        let done = f
+            .run_with_list(
+                Settings::default().into(),
+                json!([
+                    {"mid":"user", "entry":1, "pi":{"type":"message","role":"user"},
+                     "parts":[{"part":"image","kind":"file","edit_id":"image"},
+                              {"part":"question","kind":"text","edit_id":"question","text_ordinal":0}],
+                     "source_parts":[0,1], "numbers":[{"part":1,"number":101}]},
+                    {"mid":"assistant", "entry":2, "pi":{"type":"message","role":"assistant"},
+                     "parts":[{"part":"thinking","kind":"reasoning","edit_id":"thinking"},
+                              {"part":"first","kind":"text","edit_id":"first","text_ordinal":0},
+                              {"part":"second","kind":"text","edit_id":"second","text_ordinal":1}],
+                     "source_parts":[0,1,2], "numbers":[{"part":1,"number":102},{"part":2,"number":103}]}
+                ]),
+                110_000,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tail(&done.view),
+            [drop("user", "question"), drop("assistant", "second")],
+            "{harness} must not drop the earlier image or first text"
+        );
+        assert_eq!(done.tags_unresolved, 0, "{harness}");
+    }
 }
 
 #[tokio::test]

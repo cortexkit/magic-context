@@ -432,9 +432,9 @@ async fn recorded_omp_list_resolves_an_unnumbered_file_after_compaction() {
 async fn recorded_omp_parts_keep_source_positions_and_skip_removed_thinking() {
     let mut db = snapshot();
     tag(&db, "omp", 7, "message", "00000002:p0", None);
-    let text = tag(&db, "omp", 8, "message", "00000002:p1", None);
+    tag(&db, "omp", 8, "message", "00000002:p1", None);
     let tool = tag(&db, "omp", 9, "tool", "answered", Some("00000002"));
-    let empty_text = tag(&db, "omp", 10, "message", "00000004:p0", None);
+    tag(&db, "omp", 10, "message", "00000004:p0", None);
     let list = decode_recording(
         recording!("omp-parts.import.reply.json"),
         &[
@@ -455,13 +455,30 @@ async fn recorded_omp_parts_keep_source_positions_and_skip_removed_thinking() {
     );
     let plan = build(&mut db, "oh-my-pi", &list, 40, None).unwrap();
     assert_eq!((plan.floor, plan.tag_checkpoint), (40, 43));
-    assert_eq!((plan.tags_left_out, plan.tags_unresolved), (0, 2));
+    assert_eq!((plan.tags_left_out, plan.tags_unresolved), (0, 3));
     assert_eq!(
         resolved(&list, &plan),
-        [
-            (text, "omp", "00000002", "0", Some(42)),
-            (tool, "omp", "00000002", "1", Some(43)),
-            (empty_text, "omp", "00000004", "0", None),
-        ]
+        [(tool, "omp", "00000002", "1", Some(43))]
+    );
+}
+
+#[test]
+fn derived_pi_parts_keep_text_ordinal_gaps_and_ignore_opaque_text() {
+    let mut db = snapshot();
+    tag(&db, "pi", 1, "message", "a:p0", None);
+    let text = tag(&db, "pi", 2, "message", "a:p1", None);
+    tag(&db, "pi", 3, "message", "b:p0", None);
+    let list = list(json!([
+        {"mid":"a", "entry":1, "pi":{"type":"message","role":"assistant"},
+         "parts":[{"part":"text", "kind":"text", "text_ordinal":1}],
+         "source_parts":[2], "numbers":[{"part":0,"number":41}]},
+        {"mid":"b", "entry":2, "pi":{"type":"message","role":"bashExecution"},
+         "parts":[{"part":"execution", "kind":"text"}]}
+    ]));
+    let plan = build(&mut db, "pi", &list, 40, None).unwrap();
+    assert_eq!(plan.tags_unresolved, 2);
+    assert_eq!(
+        resolved(&list, &plan),
+        [(text, "pi", "a", "text", Some(41))]
     );
 }

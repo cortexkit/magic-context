@@ -158,6 +158,10 @@ pub struct HostPart {
     pub digest: Option<cortexkit_role_compaction::Digest>,
     /// Unknown kinds still occupy a position in the destination parts array.
     pub kind: String,
+    /// Zero-based ordinal among source text blocks (including empty ones),
+    /// supplied for Pi and Oh My Pi imports independently of the content index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_ordinal: Option<usize>,
     #[serde(default)]
     pub empty: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2882,6 +2886,7 @@ mod checksum_tests {
             edit_id: Some("41".into()),
             digest: Some("native-digest".into()),
             kind: "text".into(),
+            text_ordinal: Some(0),
             empty: false,
             call_id: None,
             signed: false,

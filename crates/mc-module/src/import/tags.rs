@@ -93,15 +93,7 @@ pub fn build(
         resolved: Vec::new(),
     };
     if let Some(db) = snapshot {
-        resolve(
-            db,
-            &source.session,
-            harnesses,
-            positions,
-            &numbers,
-            &mut plan,
-        )
-        .map_err(snapshot_error)?;
+        resolve(db, source, harnesses, positions, &numbers, &mut plan).map_err(snapshot_error)?;
     }
     Ok(plan)
 }
@@ -189,7 +181,7 @@ fn numbers_mismatch(floor: u64, message: &str) -> Refusal {
 
 fn resolve(
     db: &Connection,
-    session: &str,
+    source: &Source,
     harnesses: &[&'static str],
     positions: &Positions<'_>,
     numbers: &[RowNumbers],
@@ -200,15 +192,21 @@ fn resolve(
          WHERE session_id = ?1 AND harness = ?2 ORDER BY id",
     )?;
     let mut claimed = HashSet::new();
+    let text_ordinals = matches!(source.harness.as_str(), "pi" | "oh-my-pi");
     // The harness map lists the winners first. Claim even unnumbered parts so
     // a losing legacy tag cannot override the winning row's drop state.
     for &harness in harnesses {
-        let mut tags = stmt.query(params![session, harness])?;
+        let mut tags = stmt.query(params![source.session, harness])?;
         while let Some(tag) = tags.next()? {
             let kind: Option<String> = tag.get(1)?;
             let key: Option<String> = tag.get(2)?;
             let tool_owner: Option<String> = tag.get(3)?;
-            let (owner, address) = address(kind.as_deref(), key.as_deref(), tool_owner.as_deref());
+            let (owner, address) = address(
+                kind.as_deref(),
+                key.as_deref(),
+                tool_owner.as_deref(),
+                text_ordinals,
+            );
             let Some(row) = owner.and_then(|owner| positions.row_for(owner)) else {
                 plan.tags_left_out += 1;
                 continue;
@@ -251,12 +249,14 @@ fn resolve(
 enum PartAddress<'a> {
     Call(&'a str),
     Position(usize),
+    TextOrdinal(usize),
 }
 
 fn address<'a>(
     kind: Option<&str>,
     key: Option<&'a str>,
     tool_owner: Option<&'a str>,
+    text_ordinals: bool,
 ) -> (Option<&'a str>, Option<PartAddress<'a>>) {
     if kind == Some("tool") {
         let composite = key.and_then(|key| key.split_once('\0'));
@@ -267,12 +267,26 @@ fn address<'a>(
         let Some((owner, suffix)) = key.and_then(|key| key.rsplit_once(':')) else {
             return (key, None);
         };
-        let position = suffix
-            .strip_prefix("file")
-            .or_else(|| suffix.strip_prefix('p'))
-            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
-            .and_then(|digits| digits.parse().ok());
-        (Some(owner), position.map(PartAddress::Position))
+        let index = |digits: &str| {
+            digits
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then(|| digits.parse().ok())
+                .flatten()
+        };
+        let address = if let Some(digits) = suffix.strip_prefix('p') {
+            index(digits).map(if text_ordinals {
+                PartAddress::TextOrdinal
+            } else {
+                PartAddress::Position
+            })
+        } else {
+            suffix
+                .strip_prefix("file")
+                .and_then(index)
+                .map(PartAddress::Position)
+        };
+        (Some(owner), address)
     }
 }
 
@@ -287,6 +301,22 @@ fn find_part(row: &HostMessage, address: Option<PartAddress<'_>>) -> Option<usiz
         PartAddress::Position(position) => row
             .parts_with_source_positions()?
             .position(|(source_position, _)| source_position == Some(position)),
+        PartAddress::TextOrdinal(ordinal) => {
+            // Pi only tagged text in user and assistant messages. Empty or
+            // omitted text blocks can shift the ordinal of every later part.
+            if !row.pi.as_ref().is_some_and(|pi| {
+                pi.kind == "message" && matches!(pi.role.as_deref(), Some("user" | "assistant"))
+            }) {
+                return None;
+            }
+            let mut matches = row
+                .parts
+                .iter()
+                .enumerate()
+                .filter(|(_, part)| part.kind == "text" && part.text_ordinal == Some(ordinal));
+            let (index, _) = matches.next()?;
+            matches.next().is_none().then_some(index)
+        }
     }
 }
 

@@ -227,7 +227,7 @@ async fn recorded_model_runner_opencode_builds_native_drop() {
 }
 
 #[tokio::test]
-async fn recorded_model_runner_omp_builds_native_drop() {
+async fn recorded_model_runner_omp_does_not_drop_text_without_an_ordinal() {
     let sealed = broca!("omp.sealed.json");
     assert_v1_bytes(sealed, broca_v1!("omp.sealed.json"));
     let destination = destination("broca", "runner");
@@ -255,13 +255,8 @@ async fn recorded_model_runner_omp_builds_native_drop() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        tail(done),
-        [EditOp::Drop {
-            mid: "00000003".into(),
-            part: Some("0".into())
-        }]
-    );
+    assert_eq!(done.tags_unresolved, 1);
+    assert!(tail(done).is_empty());
 }
 
 #[tokio::test]
@@ -300,22 +295,16 @@ async fn recorded_model_runner_omp_parts_builds_native_replacement() {
     )
     .await
     .unwrap();
-    assert_eq!(done.tags_unresolved, 1);
+    assert_eq!(done.tags_unresolved, 2);
     assert_eq!(
         tail(done),
-        [
-            EditOp::Drop {
-                mid: "00000001".into(),
-                part: Some("0".into())
-            },
-            EditOp::Replace {
-                mid: "00000002".into(),
-                part: "1".into(),
-                field: "output".into(),
-                value: json!(mc_module::lanes::placeholder(43)),
-                expect: "dad19849427ad11c32729eebf25d16f7a057c6438c4e87ea4945b9611c1a1dd6".into()
-            },
-        ]
+        [EditOp::Replace {
+            mid: "00000002".into(),
+            part: "1".into(),
+            field: "output".into(),
+            value: json!(mc_module::lanes::placeholder(43)),
+            expect: "dad19849427ad11c32729eebf25d16f7a057c6438c4e87ea4945b9611c1a1dd6".into()
+        }]
     );
 }
 

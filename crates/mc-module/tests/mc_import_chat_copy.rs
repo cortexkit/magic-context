@@ -146,7 +146,8 @@ fn copies_omp_payload_using_destination_part_keys_and_fresh_ids() {
         {"mid":"a", "source_mid":"old-a", "entry":4,"pi":{"type":"message","role":"user"},
          "parts":[{"part":"body-a","kind":"text"}],"source_parts":[2]},
         {"mid":"b", "source_mid":"old-b", "entry":5,"pi":{"type":"message","role":"assistant"},
-         "parts":[{"part":"other-b","kind":"text"},{"part":"body-b","kind":"text"},
+         "parts":[{"part":"other-b","kind":"text","text_ordinal":0},
+                  {"part":"body-b","kind":"text","text_ordinal":2},
                   {"part":"tool-b","kind":"tool_call","call_id":"invoke"},{"part":"file-b","kind":"file"}],
          "source_parts":[0,2,3,4], "numbers":[{"part":0,"number":115},{"part":1,"number":111},{"part":2,"number":112}]}
     ]));
