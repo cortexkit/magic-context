@@ -140,6 +140,23 @@ async fn import_bind_admits_only_prefrontal_and_stamped_desktop_outside_flows() 
 }
 
 #[tokio::test]
+async fn import_bind_refuses_desktop_with_a_non_flow_scope() {
+    let handler = transport_handler(None);
+    let mut request = desktop();
+    request.scope = Some(ScopeStamp::new(
+        reserved("basal"),
+        "import-test",
+        1,
+        ScopeKind::Worker,
+    ));
+    let refusal = handler.on_bind(&request).await;
+    assert!(
+        format!("{refusal:?}").contains("caller_forbidden"),
+        "{refusal:?}"
+    );
+}
+
+#[tokio::test]
 async fn production_requests_fail_closed_without_an_open_module_store() {
     let mut harness = ModuleHarness::start(|_| transport_handler(None), []).await;
     let route = harness

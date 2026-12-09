@@ -2397,12 +2397,13 @@ fn import_admission(request: &RouteBindRequest) -> Result<crate::import::service
                 return Ok(Caller::Prefrontal);
             }
             Some(Principal::Direct)
-                if request
-                    .peer
-                    .operator_app
-                    .as_ref()
-                    .map(|stamp| stamp.app.as_str())
-                    == Some("alfonso-desktop") =>
+                if request.scope.is_none()
+                    && request
+                        .peer
+                        .operator_app
+                        .as_ref()
+                        .map(|stamp| stamp.app.as_str())
+                        == Some("alfonso-desktop") =>
             {
                 return Ok(Caller::Desktop);
             }
@@ -2411,7 +2412,7 @@ fn import_admission(request: &RouteBindRequest) -> Result<crate::import::service
     }
     Err(Refusal::new(
         "caller_forbidden",
-        "Only Prefrontal or the local Alfonso Desktop may open a non-flow import route to ck-mc.",
+        "Only Prefrontal outside flows or the local Alfonso Desktop without a scope may open an import route to ck-mc.",
         None,
     ))
 }
