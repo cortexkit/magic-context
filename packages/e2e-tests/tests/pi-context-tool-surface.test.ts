@@ -33,6 +33,7 @@ const TOOL_BYTES_SHA256 = {
 	pi: new Map([
 		["0.87.1", "c906d88b8b3876c4b50614e3681cd3d1970a21b40e967dc332e13d15f407b4dc"],
 		["1.8.0", "a64dc29712974c5ce96bc7b0e6c55ab70799aaf73178d0475ec24b4613137cae"],
+		["1.9.0", "a64dc29712974c5ce96bc7b0e6c55ab70799aaf73178d0475ec24b4613137cae"],
 	]),
 } as const;
 

@@ -11,9 +11,9 @@ import {
 import type { SessionContext, V2Message } from "./types";
 
 test("every pinned OpenCode version using the post-hook image budget has been checked upstream", () => {
-    // 2.5.0: packages/core/src/session/model-request.ts differs from 2.4.6 only in
-    // an import and the base URL lookup; the image budget code is identical.
-    const checkedVersions = ["2.4.6", "2.5.0"];
+    // 2.5.0 and 2.5.1: packages/core/src/session/model-request.ts keeps 2.4.6's
+    // post-hook byte counts, oldest-first eviction and 25/15 MiB thresholds.
+    const checkedVersions = ["2.4.6", "2.5.0", "2.5.1"];
     expect(versions.compatibility.filter(hasPostHookImageBudget)).toEqual(checkedVersions);
     expect(hasPostHookImageBudget("2.4.5")).toBe(false);
     expect(hasPostHookImageBudget("2.4.6-rc.1")).toBe(false);

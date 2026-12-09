@@ -46,7 +46,7 @@ test.skipIf(!exactSchemaRoot)("a text-only host draft can rebuild a byte-identic
 type Row = { type?: string; outcome?: string };
 
 const version = process.env.MC_E2E_OPENCODE2_VERSION;
-test.skipIf(version !== "2.4.5" && version !== "2.4.6" && version !== "2.5.0")(
+test.skipIf(!["2.4.5", "2.4.6", "2.5.0", "2.5.1"].some((checked) => checked === version))(
 	"the exact host image budget can make a five-image turn fit after Magic Context's hook",
 	async () => {
 		const fixture = isolation();
