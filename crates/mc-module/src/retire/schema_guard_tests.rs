@@ -282,6 +282,32 @@ fn chat_import_rows_are_written_only_by_the_engine_and_retirement() {
                     )));
                     1
                 }
+                ("context_migrations.rs", "mc_import_records") => {
+                    // Offline schema-115 rollback: with the module stopped it
+                    // reads the four import tables to decide whether rollback
+                    // may run, then drops them.
+                    assert!(text.contains("const IMPORT_TABLES_115"));
+                    assert!(text.contains("\"mc_import_decisions\""));
+                    assert!(text.contains("\"mc_import_origins\""));
+                    assert!(text.contains("DROP TABLE {table}"));
+                    assert!(text.contains(
+                        "SELECT source_harness, source_session, state FROM mc_import_records"
+                    ));
+                    assert!(text.contains("SELECT EXISTS(SELECT 1 FROM {table})"));
+                    assert!(text.contains("crate::serving_lock::try_acquire"));
+                    2
+                }
+                ("context_migrations.rs", "mc_import_replies") => {
+                    // Same offline rollback: the replies table is read only
+                    // through the shared four-table list, then dropped with it.
+                    assert!(text.contains("const IMPORT_TABLES_115"));
+                    assert!(text.contains("\"mc_import_decisions\""));
+                    assert!(text.contains("\"mc_import_origins\""));
+                    assert!(text.contains("DROP TABLE {table}"));
+                    assert!(text.contains("SELECT EXISTS(SELECT 1 FROM {table})"));
+                    assert!(text.contains("crate::serving_lock::try_acquire"));
+                    1
+                }
                 _ => 0,
             };
             if matches!(name.as_str(), "import/scan.rs" | "import/check.rs") && allowed == 1 {
