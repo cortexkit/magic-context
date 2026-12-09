@@ -202,7 +202,7 @@ fn migration_115_rehearse_on_store_copy() -> super::Result<()> {
                 std::fs::symlink_metadata(sidecar_of(&context, "-wal")).is_err(),
                 "generated store has a -wal"
             );
-            (context, "generated");
+            (context, "generated")
         }
     };
     let sessions = sessions_given
@@ -258,11 +258,12 @@ fn migration_115_rehearse_on_store_copy() -> super::Result<()> {
     let open_elapsed = step_started.elapsed();
     let (upgrade_writes, upgrade_hold) = meter.result();
     drop(meter);
-    let (after_version, after) = db.with_connection(|conn| {
+    let result: super::Result<_> = db.with_connection(|conn| {
         let version = live_schema_version(conn)?;
         let after = snapshot(conn)?;
-        Ok::<_, rusqlite::Error>((version, after))
-    })?;
+        Ok((version, after))
+    });
+    let (after_version, after) = result?;
     assert_eq!(after_version, AFTER_VERSION, "the upgrade did not reach 115");
     for (table, before_rows) in &before.counts {
         if table == "schema_migrations" {
