@@ -37,6 +37,13 @@ pub const SCHEMA_VERSION: u32 = 115;
 
 const HISTORY_STRETCHES_VERSION: i64 = 113;
 const SESSION_AGENT_VERSION: i64 = 114;
+const IMPORT_BOOKKEEPING_VERSION: i64 = 115;
+const IMPORT_TABLES_115: [&str; 4] = [
+    "mc_import_decisions",
+    "mc_import_origins",
+    "mc_import_records",
+    "mc_import_replies",
+];
 
 struct Migration {
     version: u32,
@@ -105,12 +112,122 @@ const MIGRATIONS: &[Migration] = &[
         up: session_agent_114,
     },
     Migration {
-        version: 115,
+        version: IMPORT_BOOKKEEPING_VERSION as u32,
         description: "local legacy import bookkeeping",
         rebuilds_referenced_table: false,
         up: crate::import::tables::create,
     },
 ];
+
+/// Check whether the offline rollback from schema 115 to 114 can run.
+pub fn check_rollback_context_115(path: &Path) -> Result<(), String> {
+    check_rollback_context_115_with(path, false)
+}
+
+/// [`check_rollback_context_115`]; `give_up_imports` accepts losing import receipts.
+pub fn check_rollback_context_115_with(path: &Path, give_up_imports: bool) -> Result<(), String> {
+    let mut conn = open_rollback_store(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    check_rollback_115(&tx, give_up_imports)
+}
+
+/// Downgrade an existing store from schema 115 to 114. Stop every program using
+/// the store first. Imported chats, memories and summaries stay in the store.
+pub fn rollback_context_115(path: &Path) -> Result<(), String> {
+    rollback_context_115_with(path, false)
+}
+
+/// [`rollback_context_115`]; `give_up_imports` accepts losing the receipts that
+/// let a later build rerun an import without duplicating work and replay its reply.
+/// A record not marked `done` blocks the rollback even with this option.
+pub fn rollback_context_115_with(path: &Path, give_up_imports: bool) -> Result<(), String> {
+    let _serving = crate::serving_lock::try_acquire(path)?;
+    let mut conn = open_rollback_store(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    check_rollback_115(&tx, give_up_imports)?;
+    // SQLite drops a table's indexes with it.
+    for table in IMPORT_TABLES_115 {
+        tx.execute_batch(&format!("DROP TABLE {table}"))
+            .map_err(|error| error.to_string())?;
+    }
+    let removed = tx
+        .execute(
+            "DELETE FROM schema_migrations WHERE version = ?1",
+            [IMPORT_BOOKKEEPING_VERSION],
+        )
+        .map_err(|error| error.to_string())?;
+    if removed != 1 {
+        return Err("could not remove schema migration 115".into());
+    }
+    tx.commit().map_err(|error| error.to_string())
+}
+
+fn check_rollback_115(conn: &Connection, give_up_imports: bool) -> Result<(), String> {
+    let found = live_schema_version(conn).map_err(|error| error.to_string())?;
+    if found != IMPORT_BOOKKEEPING_VERSION {
+        return Err(format!("expected schema version 115, found {found}"));
+    }
+    let has_predecessor: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+            [SESSION_AGENT_VERSION],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !has_predecessor {
+        return Err("schema migration 114 is missing".into());
+    }
+    for table in IMPORT_TABLES_115 {
+        let has_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?1)",
+                [table],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if !has_table {
+            return Err(format!("{table} is missing"));
+        }
+    }
+    let unfinished = conn
+        .prepare(
+            "SELECT source_harness, source_session, state FROM mc_import_records
+             WHERE state <> 'done' ORDER BY source_harness, source_session",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| {
+                let harness: String = row.get(0)?;
+                let session: String = row.get(1)?;
+                let state: String = row.get(2)?;
+                Ok(format!("{harness:?}/{session:?} ({state})"))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| error.to_string())?;
+    if !unfinished.is_empty() {
+        return Err(format!(
+            "unfinished imports: {}; finish them or clear them through their own retry before rolling back",
+            unfinished.join(", ")
+        ));
+    }
+    if !give_up_imports {
+        for table in IMPORT_TABLES_115 {
+            let has_rows: bool = conn
+                .query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if has_rows {
+                return Err("rolling back loses the receipts that make import reruns idempotent and replay their replies. Imported chats, memories and summaries stay. Pass --give-up-imports to roll back anyway".into());
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Check whether the offline rollback from schema 114 to 113 can run.
 pub fn check_rollback_context_114(path: &Path) -> Result<(), String> {

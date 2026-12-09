@@ -179,16 +179,33 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
             }
         }
         Command::Rollback114 => {
-            let (path, check, give_up_deleted) = match rollback_114_args(args.iter().cloned()) {
-                Ok(parsed) => parsed,
-                Err(error) => return Ok(usage_error(command, error)),
-            };
+            let (path, check, give_up_deleted) =
+                match rollback_with_args(args.iter().cloned(), "--give-up-deleted-record") {
+                    Ok(parsed) => parsed,
+                    Err(error) => return Ok(usage_error(command, error)),
+                };
             match rollback_context_114(path, check, give_up_deleted) {
                 Ok(message) => {
                     println!("{message}");
                 }
                 Err(message) => {
                     eprintln!("ck-mc rollback-context-114: {message}");
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+        }
+        Command::Rollback115 => {
+            let (path, check, give_up_imports) =
+                match rollback_with_args(args.iter().cloned(), "--give-up-imports") {
+                    Ok(parsed) => parsed,
+                    Err(error) => return Ok(usage_error(command, error)),
+                };
+            match rollback_context_115(path, check, give_up_imports) {
+                Ok(message) => {
+                    println!("{message}");
+                }
+                Err(message) => {
+                    eprintln!("ck-mc rollback-context-115: {message}");
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -352,26 +369,26 @@ fn rollback_context_113(path: PathBuf, check: bool) -> Result<String, String> {
     }
 }
 
-/// `rollback-context-114` takes the options of `rollback-context-113`
-/// (`--db PATH`, `--check`) and one more:
-/// `--give-up-deleted-record`, at most once, anywhere among them.
-fn rollback_114_args(
+/// A rollback with an explicit data-loss flag accepts it at most once,
+/// anywhere among the shared `--db PATH` and `--check` options.
+fn rollback_with_args(
     args: impl IntoIterator<Item = OsString>,
+    loss_flag: &str,
 ) -> Result<(PathBuf, bool, bool), String> {
-    let mut give_up_deleted = false;
+    let mut give_up_data = false;
     let mut rest = Vec::new();
     for arg in args {
-        if arg == "--give-up-deleted-record" {
-            if give_up_deleted {
-                return Err(format!("repeated {}", arg.to_string_lossy()));
+        if arg == loss_flag {
+            if give_up_data {
+                return Err(format!("repeated {loss_flag}"));
             }
-            give_up_deleted = true;
+            give_up_data = true;
         } else {
             rest.push(arg);
         }
     }
     let (path, check) = rollback_args(rest)?;
-    Ok((path, check, give_up_deleted))
+    Ok((path, check, give_up_data))
 }
 
 fn rollback_context_114(
@@ -397,6 +414,30 @@ fn rollback_context_114(
             .map_err(|error| format!("{}: {error}", sessions.display()))?;
         Ok(format!(
             "{}: downgraded schema 114 to 113; dropped {dropped} session_agent rows; cleared the retire mark of {unmarked} stored memory contexts",
+            path.display()
+        ))
+    }
+}
+
+fn rollback_context_115(
+    path: PathBuf,
+    check: bool,
+    give_up_imports: bool,
+) -> Result<String, String> {
+    use mc_module::context_db;
+
+    if check {
+        context_db::check_rollback_context_115_with(&path, give_up_imports)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(format!(
+            "{}: would downgrade schema 115 to 114 and drop import bookkeeping",
+            path.display()
+        ))
+    } else {
+        context_db::rollback_context_115_with(&path, give_up_imports)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(format!(
+            "{}: downgraded schema 115 to 114; dropped import bookkeeping",
             path.display()
         ))
     }
@@ -845,7 +886,7 @@ mod rollback_tests {
     }
 
     fn rollback_114(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
-        let (path, check, give_up_deleted) = rollback_114_args(args)?;
+        let (path, check, give_up_deleted) = rollback_with_args(args, "--give-up-deleted-record")?;
         rollback_context_114(path, check, give_up_deleted)
     }
 
@@ -975,6 +1016,7 @@ mod tests {
             "run",
             "summary",
             "history",
+            "rollback-context-115",
             "rollback-context-114",
             "rollback-context-113",
             "doctor",

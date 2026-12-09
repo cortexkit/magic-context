@@ -137,6 +137,18 @@ commands! {
         usage_exit: 1,
         ..Spec::level("rollback-context-114", Command::Root, "Prepare a context store for a build from before chat deletion on retire.")
     },
+    Rollback115 => Spec {
+        synopsis: "--db PATH [--check] [--give-up-imports]",
+        writes: "Downgrades mc.db from schema 115 to 114, dropping only import bookkeeping. Imported chats, memories and summaries stay. Stop every program using the store first.",
+        options: &[
+            ("--db PATH", "Select the mc.db to downgrade."),
+            ("--check", "Verify the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it."),
+            ("--give-up-imports", "Accept losing the receipts that make import reruns idempotent and replay their replies."),
+        ],
+        notes: "Run it before rollback-context-114 when going back further. A record not marked done blocks rollback even with --give-up-imports; finish or clear the import through its own retry first.",
+        usage_exit: 1,
+        ..Spec::level("rollback-context-115", Command::Root, "Prepare a context store for a build from before legacy import.")
+    },
     TagFloor => Spec {
         synopsis: "--harness <harness> --session <session id> [--json]",
         options: &[

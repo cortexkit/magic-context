@@ -1,0 +1,77 @@
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ck-mc"))
+        .arg("rollback-context-115")
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn rollback_context_115_arguments_follow_the_command_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let help = run(dir.path(), &["--unknown-option", "--help"]);
+    assert!(help.status.success(), "{help:?}");
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert_eq!(
+        help.lines().next(),
+        Some("Usage: ck-mc rollback-context-115 --db PATH [--check] [--give-up-imports]")
+    );
+    assert!(help.contains("before rollback-context-114"), "{help}");
+    for (args, code, message) in [
+        (&[][..], 1, "missing --db"),
+        (&["--db"][..], 1, "--db needs a path"),
+        (&["--unknown-option"][..], 1, "unknown argument"),
+        (&["--json"][..], 2, "--json is not supported"),
+        (
+            &["--give-up-imports", "--give-up-imports"][..],
+            1,
+            "repeated --give-up-imports",
+        ),
+    ] {
+        let output = run(dir.path(), args);
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{args:?}: {output:?}"
+        );
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+    }
+}
+
+#[test]
+fn rollback_context_115_cli_requires_consent_to_discard_project_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mc.db");
+    drop(mc_module::context_db::ContextDb::create(&path).unwrap());
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO mc_import_replies VALUES ('import.project', 'import', 'project', '',
+                 NULL, 'hash', X'7B7D');",
+        )
+        .unwrap();
+    let db = path.to_str().unwrap();
+    for args in [&["--db", db][..], &["--db", db, "--check"][..]] {
+        let output = run(dir.path(), args);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("Pass --give-up-imports"), "{error}");
+    }
+
+    let before = std::fs::read(&path).unwrap();
+    let check = run(dir.path(), &["--give-up-imports", "--db", db, "--check"]);
+    assert!(check.status.success(), "{check:?}");
+    assert!(String::from_utf8_lossy(&check.stdout).contains("would downgrade schema 115 to 114"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    let done = run(dir.path(), &["--db", db, "--give-up-imports"]);
+    assert!(done.status.success(), "{done:?}");
+    assert!(String::from_utf8_lossy(&done.stdout).contains("downgraded schema 115 to 114"));
+    mc_module::context_db::check_rollback_context_114(&path).unwrap();
+}
