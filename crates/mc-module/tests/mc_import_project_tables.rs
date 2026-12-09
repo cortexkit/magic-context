@@ -286,7 +286,7 @@ async fn bookkeeping_uses_one_decision_per_table_and_preserves_the_first_singlet
         ),
         "local"
     );
-    assert_eq!(f.value::<i64>("SELECT count(*) FROM mc_import_decisions WHERE namespace = 'pj-a' AND import_id = 'one' AND decision = 'copy'"), 6);
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM mc_import_decisions WHERE namespace = 'pj-a' AND import_id = 'one' AND decision = 'copy'"), 4);
     assert_eq!(f.value::<i64>("SELECT count(*) FROM mc_import_origins WHERE source_table IN ('embedding_registrations', 'project_key_files_version', 'memory_embedding_watermarks')"), 3);
     assert_eq!(f.value::<i64>(&format!("SELECT count(*) FROM mc_import_origins WHERE source_table IN ('embedding_registrations', 'project_key_files_version', 'memory_embedding_watermarks') AND source_key = '{first}'")), 3);
 
@@ -297,7 +297,58 @@ async fn bookkeeping_uses_one_decision_per_table_and_preserves_the_first_singlet
         f.value::<i64>("SELECT count(*) FROM project_key_files WHERE project_path = 'pj-a'"),
         1
     );
-    assert_eq!(f.value::<i64>("SELECT count(*) FROM mc_import_decisions WHERE import_id = 'two' AND decision = 'skip'"), 7);
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM mc_import_decisions WHERE import_id = 'two' AND decision = 'skip'"), 5);
+}
+
+#[tokio::test]
+async fn later_import_appends_bookkeeping_history_by_natural_key() {
+    let f = Fixture::new(SCHEMA_105);
+    let (folder, key) = f.folder("project");
+    let journal = |id, decision, at| {
+        f.old.execute(
+            "INSERT INTO memory_journal (id, project_path, decision_key, operation, receipt_json, applied_at)
+             VALUES (?1, ?2, ?3, 'review', '{}', ?4)",
+            params![id, key, decision, at],
+        ).unwrap();
+    };
+    let window = |name, at| {
+        f.old
+            .execute(
+                "INSERT INTO retrospective_processed_windows VALUES (?1, ?2, ?3)",
+                params![key, name, at],
+            )
+            .unwrap();
+    };
+    journal(1, "old", 10);
+    window("old", 10);
+    f.import("one", "pj-a", &[&folder]).await;
+
+    f.sql(
+        "INSERT INTO memory_journal (project_path, decision_key, operation, receipt_json, applied_at)
+         VALUES ('pj-a', 'local@pj-a', 'review', '{}', 20);
+         INSERT INTO retrospective_processed_windows VALUES ('pj-a', 'local', 20);",
+    );
+    journal(2, "local", 90);
+    window("local", 90);
+    journal(3, "new", 30);
+    window("new", 30);
+    f.import("two", "pj-a", &[&folder]).await;
+    f.import("three", "pj-a", &[&folder]).await;
+
+    assert_eq!(
+        f.value::<String>(
+            "SELECT group_concat(decision_key || ':' || applied_at, ',' ORDER BY applied_at)
+                          FROM memory_journal WHERE project_path = 'pj-a'"
+        ),
+        "old@pj-a:10,local@pj-a:20,new@pj-a:30"
+    );
+    assert_eq!(
+        f.value::<String>(
+            "SELECT group_concat(window_key || ':' || processed_at, ',' ORDER BY processed_at)
+                          FROM retrospective_processed_windows WHERE project_path = 'pj-a'"
+        ),
+        "old:10,local:20,new:30"
+    );
 }
 
 #[cfg(unix)]

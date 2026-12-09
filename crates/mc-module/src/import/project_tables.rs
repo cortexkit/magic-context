@@ -72,9 +72,9 @@ const VECTORS: Table = Table {
     )
 };
 
-// Match the COPIED list in legacy_projects/pool.rs, except notes, primers
-// and commits, which are imported incrementally.
-const BOOKKEEPING: &[Table] = &[
+// Match the bookkeeping entries of the COPIED list in legacy_projects/pool.rs.
+// Keep existing derived rows because they describe the destination's current state.
+const DERIVED_STATE: &[Table] = &[
     Table::new(
         "embedding_identity_active",
         "json_array(project_path, scope, model_id)",
@@ -110,14 +110,6 @@ const BOOKKEEPING: &[Table] = &[
         ],
         ..Table::new("memory_embedding_watermarks", "project_path", "updated_at")
     },
-    Table {
-        rewritten: &[("decision_key", "s.decision_key || '@' || ?1")],
-        ..Table::new(
-            "memory_journal",
-            ID,
-            "operation, receipt_json, applied_at, before_json, after_json",
-        )
-    },
     Table::new(
         "project_key_files",
         "json_array(project_path, path)",
@@ -125,6 +117,17 @@ const BOOKKEEPING: &[Table] = &[
          generation_config_hash, stale_reason",
     ),
     Table::new("project_key_files_version", "project_path", "version"),
+];
+
+const BOOKKEEPING_HISTORY: &[Table] = &[
+    Table {
+        rewritten: &[("decision_key", "s.decision_key || '@' || ?1")],
+        ..Table::new(
+            "memory_journal",
+            "decision_key",
+            "operation, receipt_json, applied_at, before_json, after_json",
+        )
+    },
     Table::new(
         "retrospective_processed_windows",
         "json_array(project_path, window_key)",
@@ -164,7 +167,11 @@ pub(super) fn copy(
     copy_table(conn, VECTORS, request, keys)?;
 
     let mut bookkeeping = BTreeMap::new();
-    for &table in BOOKKEEPING {
+    for &table in BOOKKEEPING_HISTORY {
+        let counts = copy_table(conn, table, request, keys)?;
+        bookkeeping.insert(table.name, (counts.copied, counts.skipped));
+    }
+    for &table in DERIVED_STATE {
         let counts = if decide(conn, table, request)? {
             copy_table(conn, table, request, keys)?
         } else {
