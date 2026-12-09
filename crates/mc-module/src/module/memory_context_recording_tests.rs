@@ -503,13 +503,13 @@ async fn assert_project_pack_ignored(case: &str) {
     assert_eq!(row, old_row, "stored context for {case}");
     assert_eq!(
         format!("{:x}", Sha256::digest(row.as_bytes())),
-        "85eee91895983a95264d0ae3101daa50e954c7197e0b6f64532c9d3bbc8b9f2e",
-        "stored context bytes from the build that did not use the project record"
+        "0bdedb6b57403c5b8f43012130a1ff43fa63b75b48c31539d3ef7b2665121395",
+        "stored context bytes for bundled SWE 1.2.1 when there is no project pack"
     );
     assert_eq!(output, old_output, "Setup and prompt bytes for {case}");
     assert_eq!(format!("{:x}", Sha256::digest(&output)),
-        "1f187ef05b2281d07ff9c64f159bdc8631ee1cc42e34eafb6ec9c7d0c5126071",
-        "Setup, view, catalog and historian prompt bytes from the build that did not use the project record");
+        "16d4bf74c50cf9c3c565f93409c6a544bf247af36667cd275e971245c262d362",
+        "Setup, view, catalog and historian prompt bytes for bundled SWE 1.2.1 when there is no project pack");
 
     if let Some(dir) = std::env::var_os("MC_ROUND2_STORE_ROWS") {
         let dir = std::path::PathBuf::from(dir);

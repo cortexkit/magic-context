@@ -7,9 +7,9 @@ use super::*;
 use crate::memory_context::{ContextAnswer, ProjectContext, SessionContext};
 
 const BASE_MANIFEST_SHA256: &str =
-    "bd0bb5b72b4e6107eafb28e6372f2bb6ef9542f526e0ad28aec20a03cfeab619";
+    "c784c03b93c9bb5d2f77fbe5867e3e325e4affb507c14a78e9508d26ab9fc7b8";
 const SWE_MANIFEST_SHA256: &str =
-    "d64f8c40b094a3f5fcf2b6414e58a0e9af622a8cbf0855d2c03d1915c4d2beac";
+    "80d1bb2daf8727a1405aa4c497a4997ec8dc96aabfd8856603f60841e1dc6f2e";
 
 fn legal_package() -> Package {
     let root =
@@ -28,6 +28,49 @@ fn legal_package() -> Package {
 
 fn legal() -> Profile {
     load_chain(&[bundled::packages()[0].clone(), legal_package()]).unwrap()
+}
+
+#[test]
+fn historian_system_has_one_own_messages_rule_after_boundary_rules() {
+    use crate::summary::prompts::SummaryPrompts;
+
+    let general = r#"Each compartment describes only what happens in its own messages, from its first message to its last. The chunk often shows what happens next: a decision, a result, an approval, a delivery, a reply. That belongs to the compartment whose messages contain it, never to an earlier one, even when both serve the same objective.
+
+Check every outcome before you write it. Find the message that shows it happened (the result itself, the user's confirmation) and note its number. If that number is after the compartment's last message, do one of two things: move the compartment's end to include that message, when the work continues to it without a change of objective; or leave the outcome out of this compartment and write it in the compartment that contains its message. The earlier compartment then ends where its messages end: "the draft was reviewed and accepted; sending it came next", not "sent the final draft". The same holds for any detail you first read after the compartment's last message: a number, a name, a result, a user's confirmation."#;
+    let software = r#"Each compartment describes only what happens in its own messages, from its first message to its last. The chunk often shows what happens next: a commit, a deployment, a rebuild, a test result, an approval, a reply. That belongs to the compartment whose messages contain it, never to an earlier one, even when both serve the same objective.
+
+Check every outcome before you write it. Find the message that shows it happened (the commit's hash, the green run, the user's confirmation) and note its number. If that number is after the compartment's last message, do one of two things: move the compartment's end to include that message, when the work continues to it without a change of objective; or leave the outcome out of this compartment and write it in the compartment that contains its message. The earlier compartment then ends where its messages end: "the fix was reviewed and accepted; committing it came next", not "committed the fix as 402da53644". The same holds for any detail you first read after the compartment's last message: a number, a name, a result, a user's confirmation."#;
+    let heading = "### A compartment holds only its own messages";
+    let general_boundary = "leave the unfinished portion out and report its first message index in `<unprocessed_from>`.";
+    let software_boundary = "Never write `0` or the last covered index in that case.";
+
+    // The base is abstract; a project profile that inherits its boundary section renders it.
+    let inherited = SummaryPrompts::from_profile(&legal()).unwrap();
+    let swe = SummaryPrompts::bundled();
+    for (pack, system, boundary, rule, other_rule) in [
+        (
+            "memory-base",
+            &inherited.system,
+            general_boundary,
+            general,
+            software,
+        ),
+        (
+            "memory-swe",
+            &swe.system,
+            software_boundary,
+            software,
+            general,
+        ),
+    ] {
+        assert_eq!(system.matches(heading).count(), 1, "{pack}");
+        assert_eq!(system.matches(rule).count(), 1, "{pack}");
+        assert!(!system.contains(other_rule), "{pack}");
+        assert!(
+            system.contains(&format!("{boundary}\n\n{heading}\n\n{rule}\n\n---")),
+            "{pack}: the rule should follow the last boundary rule"
+        );
+    }
 }
 
 #[test]
@@ -134,7 +177,7 @@ fn bundled_folders_are_the_exact_publish_packages() {
         );
         assert_eq!(
             reported, manifest_sha256,
-            "{folder} 1.2.0 must not change after publication"
+            "{folder} 1.2.1 must not change after publication"
         );
     }
 }
@@ -191,7 +234,7 @@ fn bundled_packages_load_and_base_cannot_be_an_agent() {
     let profile = load_chain(packages).unwrap();
     assert_eq!(
         profile.digest,
-        "c5dcc0c61d1cb20a57a69432d210b7b0e26d41ff2c71da73fb6ca02a682acf85"
+        "f501aad74e1e8ae437fafc895abcfbc0f6c2e2c189ed4d4dc780ab4819b07b56"
     );
     assert_eq!(list(&profile.body, "categories").len(), 12);
     let mut facts: Vec<_> = list(&profile.body, "categories")
@@ -476,7 +519,7 @@ fn session(pins: Vec<Value>) -> ContextAnswer<SessionContext> {
 }
 
 fn swe_pin() -> Value {
-    json!({"kind":"memory-profile","name":"@cortexkit/memory-swe","version":"1.2.0","manifest_sha256":SWE_MANIFEST_SHA256,"archive_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","publisher_fingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","status":null})
+    json!({"kind":"memory-profile","name":"@cortexkit/memory-swe","version":"1.2.1","manifest_sha256":SWE_MANIFEST_SHA256,"archive_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","publisher_fingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","status":null})
 }
 
 fn outcome(domain: Option<&str>, pins: Vec<Value>, installed: &[Profile]) -> MemoryContext {
@@ -540,7 +583,7 @@ fn matching_raw_ck_manifest_pin_resolves() {
     pin["role"] = json!("project");
     let context = outcome(Some("@cortexkit/domain-software"), vec![pin.clone()], &[]);
     resolved(&context, "agent_pin");
-    assert_eq!(context.profile.version.as_deref(), Some("1.2.0"));
+    assert_eq!(context.profile.version.as_deref(), Some("1.2.1"));
     assert_eq!(context.profile.pin, Some(pin));
 }
 #[test]
@@ -570,11 +613,11 @@ fn stored_swe_1_1_pin_stays_usable_but_a_fresh_old_pin_does_not_match() {
     saved.profile.pin = Some(pin);
     let saved: MemoryContext =
         serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
-    assert_eq!(prompt_profile(Some(&saved)).unwrap().version, "1.2.0");
+    assert_eq!(prompt_profile(Some(&saved)).unwrap().version, "1.2.1");
     let pack = crate::memory_categories::pack_state(Some(&saved));
     assert_eq!(
         (pack.state, pack.version, pack.reason),
-        ("chosen", Some("1.2.0"), None)
+        ("chosen", Some("1.2.1"), None)
     );
     let authority = crate::memory_levels::Authority::from_context(&saved).unwrap();
     assert_eq!(authority.categories.refused(), None);
@@ -611,7 +654,7 @@ fn both_bundled_packages_load_at_their_declared_roles() {
         panic!("expected a base and project pack");
     };
     for (package, role) in [(base, "base"), (swe, "project")] {
-        assert_eq!(package.env["version"], "1.2.0");
+        assert_eq!(package.env["version"], "1.2.1");
         assert_eq!(package.env["body"]["role"], role);
     }
     assert!(base.env["body"].get("default_for").is_none());

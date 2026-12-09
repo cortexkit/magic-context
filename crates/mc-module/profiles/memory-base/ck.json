@@ -1,7 +1,7 @@
 {
   "schema": "ck-package/v1",
   "name": "@cortexkit/memory-base",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "kind": "memory-profile",
   "summary": "Base memory profile: the global user categories, the one user-memory review, and the domain-neutral historian sections every CortexKit memory profile builds on.",
   "license": "MIT",
@@ -63,8 +63,8 @@
     },
     {
       "path": "prompts/historian/system/boundary-other-rules.md",
-      "sha256": "ad9b0340c4c6d27ef14fd139eadb21c708349972a072b753cf9c3a93145286c6",
-      "bytes": 752
+      "sha256": "bc5f553566f27bc18ef8b943afaa5ffb5a52d184f86415349c4bb420106b9c28",
+      "bytes": 1848
     },
     {
       "path": "prompts/historian/system/categories-intro.md",
