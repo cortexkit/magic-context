@@ -474,12 +474,23 @@ jobs:
           MC_E2E_MODE: ts
           MC_E2E_HOST: opencode
         run: bash scripts/ci/e2e-host-opencode-cache-analysis-oracle.sh
+      - name: Install OpenCode 1 for the degraded-pass regressions
+        if: ${{ !cancelled() && matrix.shard == 0 && steps.dists.outcome == 'success' }}
+        uses: ./.github/actions/install-workspace
+        env:
+          CI_OPENCODE1_HOST_HOME: ${{ runner.temp }}/oc1-degraded-prep
+        with:
+          installer: oc1
+          version: "1.18.30"
+          cache-name: oc1-binary
+          save-cache: "true"
       - name: Run pinned source-only degraded-pass regressions
         if: ${{ !cancelled() && matrix.shard == 0 && steps.dists.outcome == 'success' }}
         env:
           NODE_ENV: ""
           MC_E2E_MODE: ts
           MC_E2E_HOST: opencode
+          MC_E2E_DEGRADED_OPENCODE1: ${{ runner.temp }}/oc1-degraded-prep/.opencode/bin/opencode
         run: bash scripts/ci/e2e-host-opencode-run-pinned-degraded-pass.sh
 
   e2e-host-pi:
@@ -559,11 +570,19 @@ jobs:
       # and can exit 0 without installing; the repo's installer pins, retries and
       # asserts the binary runs.
       - name: Install OpenCode 1 for conversion coverage
-        run: bash scripts/ci/e2e-host-opencode2-install-opencode-1-for-conversion-coverage.sh
+        uses: ./.github/actions/install-workspace
+        with:
+          installer: oc1
+          version: "1.18.31"
+          cache-name: oc1-binary
+          save-cache: "true"
       - name: Install the selected exact host
-        run: bash scripts/ci/e2e-host-opencode2-install-the-selected-exact-host.sh "${{ matrix.version }}"
-      - name: Verify the GA host binary
-        run: bash scripts/ci/e2e-host-opencode2-verify-the-ga-host-binary.sh
+        uses: ./.github/actions/install-workspace
+        with:
+          installer: oc2
+          version: ${{ matrix.version }}
+          cache-name: bun-oc2-packages
+          save-cache: "true"
 
       - uses: ./.github/actions/restore-ci-dists
         id: dists
@@ -595,7 +614,12 @@ jobs:
       - name: Install workspace deps
         uses: ./.github/actions/install-workspace
       - name: Install the selected exact host
-        run: bash scripts/ci/e2e-host-opencode2-install-the-selected-exact-host.sh "$MC_E2E_OPENCODE2_VERSION"
+        uses: ./.github/actions/install-workspace
+        with:
+          installer: oc2
+          version: "2.3.0"
+          cache-name: bun-oc2-packages
+          save-cache: "true"
       - name: Guard the root completion exception
         env:
           NODE_ENV: ""
@@ -621,7 +645,12 @@ jobs:
         uses: ./.github/actions/install-workspace
 
       - name: Install the selected exact Oh My Pi host
-        run: bash scripts/ci/e2e-host-omp-install-the-selected-exact-host.sh "$MC_E2E_OMP_VERSION"
+        uses: ./.github/actions/install-workspace
+        with:
+          installer: omp
+          version: ${{ matrix.version }}
+          cache-name: bun-omp-packages
+          save-cache: "true"
       - name: Install opencode
         run: bash scripts/ci/e2e-host-omp-install-opencode.sh
       - uses: ./.github/actions/restore-ci-dists
@@ -970,9 +999,18 @@ jobs:
         # The Rust manifest also includes OC2 cases, which need a real OpenCode 2 host
         # at the default general-availability release.
         # Verify cached lifecycle output or install the same exact host as the matrix lane.
-        run: bash scripts/ci/prepare-default-opencode2.sh
+        uses: ./.github/actions/install-workspace
+        with:
+          installer: oc2-default
+          cache-name: bun-oc2-packages
+          save-cache: "true"
       - name: Install pinned OpenCode
-        run: bash scripts/ci/e2e-rust-hermetic-install-pinned-opencode.sh
+        uses: ./.github/actions/install-workspace
+        with:
+          installer: oc1
+          version: "1.18.32"
+          cache-name: oc1-binary
+          save-cache: "true"
       - uses: ./.github/actions/restore-ci-dists
       - uses: ./.github/actions/wait-ci-artifact
         id: binaries

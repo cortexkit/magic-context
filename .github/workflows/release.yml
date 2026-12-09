@@ -451,9 +451,12 @@ jobs:
           fi
           chmod +x packages/e2e-tests/.cache/prebuilt/ckdev-mc-e2e packages/e2e-tests/.cache/prebuilt/ckdev-mc-e2e-drive-fault packages/e2e-tests/.cache/prebuilt/ckdev-subc
       - name: Install pinned OpenCode
-        run: |
-          bash scripts/ci/install-opencode1.sh 1.18.32
-          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+        uses: ./.github/actions/install-workspace
+        with:
+          installer: oc1
+          version: "1.18.32"
+          cache-name: oc1-binary
+          save-cache: "true"
       - name: Build host plugins
         run: |
           bun run --cwd packages/plugin build

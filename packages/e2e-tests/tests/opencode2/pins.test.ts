@@ -42,8 +42,12 @@ test("native session API release pins agree across CI, Docker and packages", () 
         expect(versions.compatibility).toContain(version);
     const ci = read(".github/workflows/ci.yml");
     expect(ci).toContain(`version: [${versions.compatibility.join(", ")}]`);
-    expect(ci).toContain('bash scripts/ci/e2e-host-opencode2-install-the-selected-exact-host.sh "${{ matrix.version }}"');
-    expect(ci).toContain("bash scripts/ci/e2e-host-opencode2-verify-the-ga-host-binary.sh");
+    expect(ci).toContain("installer: oc2\n          version: ${{ matrix.version }}");
+    const install = read("scripts/ci/e2e-host-opencode2-install-the-selected-exact-host.sh");
+    expect(install).toContain("bash scripts/ci/e2e-host-opencode2-verify-the-ga-host-binary.sh");
+    for (const version of [...versions.compatibility, "2.3.0"]) {
+        expect(read(`scripts/ci/host-locks/oc2-${version}.lock`)).toContain(`"@opencode/cli": "${version}"`);
+    }
     expect(read("scripts/ci/e2e-host-opencode2-verify-the-ga-host-binary.sh")).toContain("if (version !== 'opencode v' + process.env.MC_E2E_OPENCODE2_VERSION)");
     expect(ci).toContain('bash scripts/ci/e2e-host-opencode2-run-host-e2e-suite-opencode-2-tests-from-mode-manifest.sh "${{ matrix.shard }}"');
     const hostRunner = read("scripts/ci/e2e-host-opencode2-run-host-e2e-suite-opencode-2-tests-from-mode-manifest.sh");
