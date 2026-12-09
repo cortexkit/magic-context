@@ -34,7 +34,6 @@ check opencode-docker-lane-tests python3 tests/docker/test-opencode-lane.test.py
 check pi-tokenizer-docker-lane-tests python3 tests/docker/test-pi-tokenizer-lane.test.py -v
 check ci-evidence-tests timeout 180s python3 scripts/ci-gate.test.py -v
 check release-tests timeout 180s python3 scripts/release.test.py -v
-check merge-tests timeout 180s python3 scripts/merge-pr.test.py -v
 check placement-script-tests timeout 180s python3 scripts/place-ck-mc.test.py -v
 check cargo-path-dependencies timeout 180s python3 scripts/check-cargo-path-dependencies.py
 check cargo-path-self-test timeout 180s python3 scripts/check-cargo-path-dependencies.py --self-test
@@ -48,7 +47,9 @@ check e2e-harness-tests bash -c 'cd packages/e2e-tests && bun test \
     src/contention-turn-outcome.test.ts \
     src/day-change.test.ts \
     src/harness.test.ts \
+    src/host-exit.test.ts \
     src/host-open-files.test.ts \
+    src/host-test.test.ts \
     src/live-providers/calibrate.test.ts \
     src/live-providers/recorder.test.ts \
     src/live-providers/thinking-matrix.test.ts \

@@ -3,6 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
+import { HostExitedError, observeHostExit } from "./host-exit";
 import { MockProvider } from "./mock-provider/server";
 import { configureOfflineOpenCode1Boot } from "./opencode-runner/spawn";
 import { awaitPluginActivation, type PluginEntry } from "./opencode2-runner/plugin-activation";
@@ -142,12 +143,8 @@ export async function capturePrimaryRequests(
             stdio: ["ignore", "pipe", "pipe"],
         },
     );
-    const exited = new Promise<void>((resolve) => child.once("close", () => resolve()));
-    let stdout = "",
-        stderr = "";
-    child.stderr.on("data", (chunk) => {
-        stderr += chunk.toString();
-    });
+    const exit = observeHostExit(child, `OpenCode ${generation}`, version.replace(/^opencode v/, ""));
+    let stdout = "";
     const databases: string[][] = [];
     const inventory = () => {
         const result = spawnSync(
@@ -164,7 +161,7 @@ export async function capturePrimaryRequests(
     try {
         const ready = await new Promise<{ url: string; password?: string }>((resolve, reject) => {
             const timer = setTimeout(
-                () => reject(new Error(`Primary host startup timed out: ${stderr}`)),
+                () => reject(new Error(`Primary host startup timed out: ${exit.stderr()}`)),
                 60000,
             );
             child.stdout.on("data", (chunk) => {
@@ -180,15 +177,15 @@ export async function capturePrimaryRequests(
                 clearTimeout(timer);
                 reject(error);
             });
-            child.once("close", () => {
+            void exit.closed.then((facts) => {
                 clearTimeout(timer);
-                reject(new Error(`Primary host exited before capture: ${stderr}`));
+                reject(new HostExitedError(facts));
             });
         });
         const headers: Record<string, string> = { "content-type": "application/json" };
         if (ready.password) headers.authorization = `Basic ${btoa(`opencode:${ready.password}`)}`;
         const api = async (path: string, body?: unknown): Promise<unknown> => {
-            const response = await fetch(
+            const response = await exit.fetch(
                 `${ready.url}${path}?directory=${encodeURIComponent(cwd)}`,
                 {
                     method: body ? "POST" : "GET",
@@ -284,8 +281,9 @@ export async function capturePrimaryRequests(
         writeFileSync(join(root, `${label}.json`), JSON.stringify(capture, null, 2));
         return capture;
     } finally {
-        writeFileSync(join(root, `${label}.host.log`), `${stdout}\n${stderr}`);
         if (child.exitCode === null && child.signalCode === null) {
+            exit.beginTeardown();
+            exit.markSignalled();
             const signalGroup = (signal: NodeJS.Signals) => {
                 try {
                     if (child.pid !== undefined) process.kill(-child.pid, signal);
@@ -296,9 +294,10 @@ export async function capturePrimaryRequests(
             };
             signalGroup("SIGTERM");
             const timer = setTimeout(() => signalGroup("SIGKILL"), 5000);
-            await exited;
+            await exit.closed;
             clearTimeout(timer);
-        } else await exited;
+        } else await exit.closed;
+        writeFileSync(join(root, `${label}.host.log`), `${stdout}\n${exit.stderr()}`);
         await mock.stop();
     }
 }

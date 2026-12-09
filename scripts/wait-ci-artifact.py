@@ -28,6 +28,8 @@ TRANSIENT_RETRY_DELAYS = (1, 2, 4, 8, 16, 30)
 # minute before trusting an earlier attempt without job evidence.
 JOB_LIST_OUTAGE_SECONDS = 120
 RETRY_LOG_INTERVAL_SECONDS = 60
+# GitHub can return HTTP 502 for larger job pages on reruns, including attempt-specific listings.
+JOBS_PAGE_SIZE = 50
 
 
 class JobListUnavailable(Exception):
@@ -553,11 +555,11 @@ class ArtifactSelectionTests(unittest.TestCase):
                 raise self.failures[route].pop(0)
             if self.fake_api is not None:
                 items = self.fake_api(route)
-            elif route == "/attempts/4/jobs?per_page=100&page=1":
+            elif route == "/attempts/4/jobs?per_page=50&page=1":
                 items = {"jobs": [self.current], "total_count": 1}
-            elif route == "/jobs?filter=all&per_page=100&page=1":
-                items = {"jobs": self.history, "total_count": 101 if self.history_broken else len(self.history)}
-            elif route == "/jobs?filter=all&per_page=100&page=2" and self.history_broken:
+            elif route == "/jobs?filter=all&per_page=50&page=1":
+                items = {"jobs": self.history, "total_count": 51 if self.history_broken else len(self.history)}
+            elif route == "/jobs?filter=all&per_page=50&page=2" and self.history_broken:
                 raise HTTPError(request.full_url, 502, "Bad Gateway; secret-response-header", Message(), None)
             elif route == "/artifacts?per_page=100&page=1":
                 if self.artifact_errors_remaining:
@@ -674,16 +676,16 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.add_artifact(1, "2026-11-27T08:09:30Z")
 
         def fake_api(route):
-            if route == "/attempts/2/jobs?per_page=100&page=1":
+            if route == "/attempts/2/jobs?per_page=50&page=1":
                 return {"jobs": [], "total_count": 0}
-            if route == "/jobs?filter=all&per_page=100&page=1":
+            if route == "/jobs?filter=all&per_page=50&page=1":
                 return {"jobs": [previous], "total_count": 1}
             return {"artifacts": self.artifacts, "total_count": len(self.artifacts)}
 
         self.fake_api = fake_api
         self.run_main()
         self.assertIn("artifact 101 ready", self.output.getvalue())
-        self.assertIn("/jobs?filter=all&per_page=100&page=1", self.routes)
+        self.assertIn("/jobs?filter=all&per_page=50&page=1", self.routes)
         self.assertEqual(self.now, 0)
         self.assertNotIn("could not read the job list", self.output.getvalue())
 
@@ -713,7 +715,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.assertNotIn("could not read the job list", self.output.getvalue())
 
     def test_one_failed_job_listing_does_not_skip_earlier_artifact_validation(self):
-        route = "/attempts/4/jobs?per_page=100&page=1"
+        route = "/attempts/4/jobs?per_page=50&page=1"
         self.failures[route] = [HTTPError(route, 502, "Bad Gateway", Message(), None)]
         self.current.update(conclusion="failure")
         self.add_artifact(1, "2026-11-27T08:09:30Z")
@@ -739,7 +741,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.add_artifact(1, "2026-11-27T08:10:45Z")
         self.run_main()
         self.assertIn("artifact 101 ready", self.output.getvalue())
-        self.assertEqual(self.routes.count("/jobs?filter=all&per_page=100&page=2"), 2)
+        self.assertEqual(self.routes.count("/jobs?filter=all&per_page=50&page=2"), 2)
         self.assertEqual(self.now, 1)
 
     def test_rerun_producer_selects_the_newer_artifact(self):
@@ -755,8 +757,8 @@ class ArtifactSelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "producer succeeded without artifact dist"):
             self.run_main()
         self.assertGreater(self.routes.count("/artifacts?per_page=100&page=1"), 1)
-        self.assertEqual(self.routes.count("/jobs?filter=all&per_page=100&page=1"), 1)
-        self.assertEqual(self.routes.count("/jobs?filter=all&per_page=100&page=2"), 2)
+        self.assertEqual(self.routes.count("/jobs?filter=all&per_page=50&page=1"), 1)
+        self.assertEqual(self.routes.count("/jobs?filter=all&per_page=50&page=2"), 2)
         self.assertEqual(self.output.getvalue().count("history unavailable"), 1)
 
     def test_history_and_interval_disagreement_names_both_attempts(self):
@@ -784,7 +786,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.assertEqual(retry_lines, [
             "producer: retrying artifact API query /artifacts?per_page=100&page=1 (HTTP 503)",
             "producer: retrying artifact API query /artifacts?per_page=100&page=1 (HTTP 503)",
-            "producer: retrying artifact API query /jobs?filter=all&per_page=100&page=2 (HTTP 502)",
+            "producer: retrying artifact API query /jobs?filter=all&per_page=50&page=2 (HTTP 502)",
         ])
         self.assertNotIn("test-token", self.output.getvalue())
         self.assertNotIn("secret-response-header", self.output.getvalue())
@@ -803,7 +805,7 @@ class ArtifactSelectionTests(unittest.TestCase):
             self.assertNotIn(secret, self.output.getvalue())
 
     def test_primary_403_waits_until_reset_with_jitter_and_logs_once(self):
-        route = "/attempts/4/jobs?per_page=100&page=1"
+        route = "/attempts/4/jobs?per_page=50&page=1"
         response = self.api_limit(route, 403, [("X-RateLimit-Remaining", 0), ("X-RateLimit-Reset", int(self.wall_start) + 90)])
         self.add_copied_producers_artifact()
         self.run_main()
@@ -815,7 +817,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.assert_private_response_omitted()
 
     def test_secondary_retry_after_applies_to_optional_history_and_artifact_pages(self):
-        history = "/jobs?filter=all&per_page=100&page=2"
+        history = "/jobs?filter=all&per_page=50&page=2"
         artifacts = "/artifacts?per_page=100&page=1"
         self.api_limit(history, 403, [("Retry-After", 30)])
         self.api_limit(artifacts, 429, [("Retry-After", 30)])
@@ -829,7 +831,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.assert_private_response_omitted()
 
     def test_headerless_limit_uses_only_the_documented_message_and_backs_off(self):
-        route = "/attempts/4/jobs?per_page=100&page=1"
+        route = "/attempts/4/jobs?per_page=50&page=1"
         self.api_limit(route, 403, message="API rate limit exceeded for installation. secret-response-body")
         self.add_copied_producers_artifact()
         self.run_main()
@@ -838,7 +840,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.assert_private_response_omitted()
 
     def test_repeated_headerless_secondary_limits_back_off_exponentially(self):
-        route = "/attempts/4/jobs?per_page=100&page=1"
+        route = "/attempts/4/jobs?per_page=50&page=1"
         self.upload_step = "Publish CI artifact"
         for _ in range(2):
             self.api_limit(route, 429, message="You have exceeded a secondary rate limit. secret-response-body")
@@ -848,7 +850,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.assert_private_response_omitted()
 
     def test_rate_limit_beyond_cap_fails_at_once_even_for_optional_history(self):
-        route = "/jobs?filter=all&per_page=100&page=1"
+        route = "/jobs?filter=all&per_page=50&page=1"
         self.api_limit(route, 403, [("x-ratelimit-remaining", 0), ("x-ratelimit-reset", int(self.wall_start) + 600)])
         with self.assertRaisesRegex(RateLimitBeyondCap, "primary rate limit resets in 10 minutes, beyond this job's wait cap"):
             self.run_main()
@@ -857,7 +859,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.assert_private_response_omitted()
 
     def test_jitter_cannot_use_up_the_remaining_cap(self):
-        route = "/attempts/4/jobs?per_page=100&page=1"
+        route = "/attempts/4/jobs?per_page=50&page=1"
         self.api_limit(route, 403, [("Retry-After", 119)])
         self.add_copied_producers_artifact()
         self.run_main()
@@ -865,7 +867,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.assertIn("artifact 101 ready", self.output.getvalue())
 
     def test_permission_403_is_fatal_without_retry_or_response_text(self):
-        route = "/attempts/4/jobs?per_page=100&page=1"
+        route = "/attempts/4/jobs?per_page=50&page=1"
         response = self.api_limit(route, 403, message="Resource not accessible by integration: secret-response-body")
         with self.assertRaisesRegex(ApiQueryError, r"artifact API query failed .* \(HTTP 403\)$") as caught:
             self.run_main()
@@ -879,17 +881,17 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.attempt = 1
         self.upload_step = "Publish CI artifact"
         self.uniform = lambda low, high: (low + high) / 2
-        jobs = "/attempts/1/jobs?per_page=100&page="
+        jobs = "/attempts/1/jobs?per_page=50&page="
         artifacts = "/artifacts?per_page=100&page="
 
         def fake_api(route):
             if route == jobs + "1":
                 # Put the producer on page two: both pages must retain independent validators.
-                return {"jobs": [{"name": f"consumer {n}"} for n in range(100)], "total_count": 101}
+                return {"jobs": [{"name": f"consumer {n}"} for n in range(50)], "total_count": 51}
             if route == jobs + "2":
                 step = dict(name=self.upload_step, status="queued" if self.now < 210 else "in_progress")
                 job = dict(self.current, status="in_progress", completed_at=None, run_attempt=1, steps=[step])
-                return {"jobs": [job], "total_count": 101}
+                return {"jobs": [job], "total_count": 51}
             if route == artifacts + "1":
                 if self.now >= 240 and not self.artifacts:
                     self.add_artifact(1, "2026-11-27T08:04:00Z")
@@ -923,7 +925,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.fake_api = fake_api
         self.run_main()
         self.assertEqual(self.now, 25)
-        self.assertEqual(self.routes, ["/artifacts?per_page=100&page=1", "/attempts/4/jobs?per_page=100&page=1",
+        self.assertEqual(self.routes, ["/artifacts?per_page=100&page=1", "/attempts/4/jobs?per_page=50&page=1",
                                        "/artifacts?per_page=100&page=1"])
 
     def test_late_waiter_uses_one_request_when_upload_is_already_complete(self):
@@ -1087,10 +1089,12 @@ def main():
             raise ApiQueryError(f"{args.producer}: artifact API query failed for {route} ({_api_error_kind(error)})") from None
 
     def inventory(route, kind, max_retries=None, *, defer_transient=False):
-        first = request_page(route + "per_page=100&page=1", max_retries, defer_transient)
+        page_size = JOBS_PAGE_SIZE if kind == "jobs" else 100
+        query = route + f"per_page={page_size}&page="
+        first = request_page(query + "1", max_retries, defer_transient)
         items = first[kind].copy()
-        for page in range(2, (first["total_count"] + 99) // 100 + 1):
-            items.extend(request_page(route + f"per_page=100&page={page}", max_retries, defer_transient)[kind])
+        for page in range(2, (first["total_count"] + page_size - 1) // page_size + 1):
+            items.extend(request_page(query + str(page), max_retries, defer_transient)[kind])
         return items
 
     def job_history():

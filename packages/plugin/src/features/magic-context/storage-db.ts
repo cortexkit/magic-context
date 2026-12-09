@@ -315,6 +315,8 @@ export interface OpenDatabaseOptions {
     busyTimeoutMs?: number;
     /** Pi's serving handle opts in before initialization creates cached statements. */
     nativeTurnDeadlines?: boolean;
+    /** Test/diagnostic override for the macOS checkpoint pragma; production uses the host platform. */
+    platform?: NodeJS.Platform;
     /** Boot-only timing sink; omitted by ordinary storage callers. */
     onBootTimings?: (timings: DatabaseBootTimings) => void;
     /** Receives the exact busy-timeout diagnostic emitted during a fresh database open. */
@@ -407,6 +409,11 @@ function migrateLegacyStorageIfNeeded(targetDbPath: string, targetDbDir: string)
     try {
         const legacyDb = new Database(legacyDbPath);
         try {
+            // This transient legacy handle intentionally does not set
+            // checkpoint_fullfsync: its TRUNCATE is a best-effort fold before
+            // a file copy whose own durability already does not push the
+            // drive cache to stable storage, and the copied target is
+            // initialized through the usual opener, which sets the pragma.
             configureContextDatabasePragmas(legacyDb, true);
             legacyDb.exec("PRAGMA wal_checkpoint(TRUNCATE)");
         } finally {
@@ -1442,6 +1449,7 @@ function finishDatabaseOpen(
 export function initializeDatabase(
     db: Database,
     busyTimeoutMs = BOOT_SQLITE_BUSY_TIMEOUT_MS,
+    platform: NodeJS.Platform = process.platform,
 ): void {
     // Keep the same finite timeout through schema creation and migrations. The
     // open paths install it before their first read; direct initializer callers
@@ -1451,7 +1459,7 @@ export function initializeDatabase(
     // or writes: it defaults to OFF, which silently breaks every ON DELETE
     // CASCADE / SET NULL declared in the schema below and in migrations.
     db.exec("PRAGMA foreign_keys=ON");
-    configureContextDatabasePragmas(db);
+    configureContextDatabasePragmas(db, false, platform);
     applySqliteTuningPragmas(db);
     installHostRunnerSchema(db);
     // A database created here starts in the session_meta layout of migration 103:
@@ -3119,7 +3127,7 @@ export function openDatabase(dbPathOrOptions?: string | OpenDatabaseOptions): Da
             closeQuietly(db);
             return null;
         }
-        initializeDatabase(db, busyTimeoutMs);
+        initializeDatabase(db, busyTimeoutMs, options?.platform);
         if (options?.allowMigrations === false) {
             if (hasPendingMigrations(db)) {
                 closeQuietly(db);
@@ -3317,7 +3325,7 @@ export async function openDatabaseAsync(
                     "the migration worker did not complete the pending migration; reinstall or rebuild the plugin",
                 );
             }
-            initializeDatabase(db, busyTimeoutMs);
+            initializeDatabase(db, busyTimeoutMs, options?.platform);
             if (hasPendingMigrations(db)) {
                 throw new Error(
                     "storage initialization left a pending migration; reinstall or rebuild the plugin",

@@ -8,6 +8,7 @@ import type {
 } from "./compartment-chunk-embedding";
 import type { acquireGitSweepLease } from "./git-commits/sweep-coordinator";
 import { isSynapseEmbeddingTruncated } from "./memory/embedding-synapse";
+import type { ReconcilePageInput, ReconcilePageResult } from "./message-index-reconcile-worker";
 
 export interface ChunkEmbeddingWrite {
     kind: "replace";
@@ -36,8 +37,19 @@ export type ChunkEmbeddingWorkerRequest =
       }
     | { kind: "acquire" | "renew" | "release"; project: string; holder: string };
 
+export class ReconciliationDeadlineError extends Error {
+    constructor() {
+        super("message FTS reconciliation request reached its deadline");
+    }
+}
+
 /** Keep disk commits off the host event loop; a filesystem flush can exceed any CPU slice. */
-export function createChunkEmbeddingWriter(db: Database) {
+export function createChunkEmbeddingWriter(
+    db: Database,
+    job?: "fts-reconciliation",
+    poolScope?: string,
+    giveUp?: AbortSignal,
+) {
     const path = getSqliteDatabasePath(db);
     if (!path) return null;
     if (path.startsWith("file:"))
@@ -50,13 +62,24 @@ export function createChunkEmbeddingWriter(db: Database) {
     );
     const timeout = (db.prepare("PRAGMA busy_timeout").get() as { timeout: number }).timeout;
     const worker = inRootAsyncContext(() =>
-        reuseWorker(entry, { workerData: { path, harness: getHarness(), timeout } }),
+        reuseWorker(entry, {
+            workerData: {
+                path,
+                harness: getHarness(),
+                timeout,
+                job,
+                poolScope,
+            },
+        }),
     );
-    // The worker reads the close request between operations. One operation may
-    // first wait up to this connection's busy timeout for the writer lock and
-    // then write a batch of vectors, so allow that wait plus a margin before
-    // terminating it.
-    const shutdown = createWorkerShutdown(worker, "chunk-embedding-writer", timeout + 2_000);
+    // Embedding writes may wait for SQLite before writing a vector batch.
+    // Reconciliation uses a zero busy timeout and a shorter shutdown deadline.
+    const shutdown = createWorkerShutdown(
+        worker,
+        job ?? "chunk-embedding-writer",
+        job ? 1500 : timeout + 2_000,
+        giveUp,
+    );
     let pending: { resolve: (value: unknown) => void; reject: (error: Error) => void } | undefined;
     let failure: Error | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -79,7 +102,9 @@ export function createChunkEmbeddingWriter(db: Database) {
     // Renewal timers may arrive during a write. Serialize their requests instead
     // of moving SQLite lease updates back onto the host event loop.
     let queue: Promise<unknown> = Promise.resolve();
-    const request = <T>(message: ChunkEmbeddingWorkerRequest): Promise<T> => {
+    const request = <T>(
+        message: ChunkEmbeddingWorkerRequest | { kind: "reconcile"; input: ReconcilePageInput },
+    ): Promise<T> => {
         const result = queue.then(() => {
             if (failure) throw failure;
             return new Promise<unknown>((resolve, reject) => {
@@ -87,9 +112,11 @@ export function createChunkEmbeddingWriter(db: Database) {
                 deadline = inRootAsyncContext(() =>
                     setTimeout(() => {
                         fail(
-                            new Error(
-                                "chunk embedding database operation timed out; coverage will be rechecked",
-                            ),
+                            job
+                                ? new ReconciliationDeadlineError()
+                                : new Error(
+                                      "chunk embedding database operation timed out; coverage will be rechecked",
+                                  ),
                         );
                         void shutdown.close();
                     }, 30_000),
@@ -102,6 +129,11 @@ export function createChunkEmbeddingWriter(db: Database) {
         return result as Promise<T>;
     };
     return {
+        get failed() {
+            return failure !== undefined;
+        },
+        reconcile: (input: ReconcilePageInput) =>
+            request<ReconcilePageResult>({ kind: "reconcile", input }),
         async replace(
             rows: SaveCompartmentChunkEmbeddingInput[],
             sourceKey: string,

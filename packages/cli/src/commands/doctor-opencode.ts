@@ -1929,7 +1929,7 @@ export async function runDoctor(
         // diagnostic, so doctor never assumes either mode.
         const cwd = process.cwd();
         const compactionEnabled = resolveCompactionEnabledForDoctor();
-        const conflictResult = detectConflicts(cwd, { compactionEnabled });
+        const conflictResult = detectConflicts(cwd, { compactionEnabled, hostGeneration });
 
         // Doctor has no OpenCode server handle, so it uses the file-based
         // compaction check (the same one the plugin falls back to when its

@@ -2,6 +2,16 @@ import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import * as configLoader from "../../config";
 import { MagicContextConfigSchema } from "../../config/schema/magic-context";
+import { acquireLease, releaseLease } from "../../features/magic-context/dreamer/lease";
+import { getDreamRuns } from "../../features/magic-context/dreamer/storage-dream-runs";
+import {
+    getTaskScheduleState,
+    writeTaskScheduleState,
+} from "../../features/magic-context/dreamer/storage-task-schedule";
+import { leaseKeyFor } from "../../features/magic-context/dreamer/task-registry";
+import * as scheduler from "../../features/magic-context/dreamer/task-scheduler";
+import { resolveProjectIdentityForSession } from "../../features/magic-context/memory/project-identity";
+import { insertMemory } from "../../features/magic-context/memory/storage-memory";
 import { closeDatabase, openDatabase } from "../../features/magic-context/storage";
 import { resetCtxReduceRegisteredGloballyForTest } from "../../hooks/magic-context/ctx-reduce-availability";
 import { BOOT_QUIET_MS, setBootQuietPeriodForTests } from "../../plugin/boot-quiet";
@@ -13,7 +23,7 @@ import {
 import { _resetHarnessForTesting } from "../../shared/harness";
 import * as logger from "../../shared/logger";
 import { MagicContextRpcServer } from "../../shared/rpc-server";
-import { Database } from "../../shared/sqlite";
+import { Database, type Statement } from "../../shared/sqlite";
 import { isolatedTestGitEnv } from "../../shared/test-git-env";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
 import * as hiddenCompletion from "../hidden-completion";
@@ -22,6 +32,7 @@ import { V2StoreReader, V2StoreReaderPool } from "../store-reader";
 import * as commands from "./commands";
 import { registerContext } from "./context";
 import { findV2DreamParentSession } from "./dream-timer";
+import { DREAM_EVENT_TYPES } from "./dream-trigger";
 import * as embeddings from "./embedding-lifecycle";
 import * as backfill from "./session-project-backfill";
 import * as storageGate from "./storage-gate";
@@ -80,22 +91,165 @@ function mockConfig(dreamer: { disable: boolean }, gitIndexing = false) {
         embedding: { provider: "off" },
     });
     const detailed = configLoader.loadPluginConfigDetailed(projectDirectory(), false);
-    const load = spyOn(configLoader, "loadPluginConfigDetailed").mockReturnValue({
+    const load = spyOn(configLoader, "loadPluginConfigDetailed");
+    disposers.push(async () => load.mockRestore());
+    load.mockReturnValue({
         ...detailed,
         config,
     });
     // Storage opens at boot, so the dreamer's carrier is wired during setup.
     const db = openDatabase();
     if (!db) throw new Error("throwaway test store unavailable");
-    const probe = spyOn(storageGate, "probeV2StorageAtBoot").mockResolvedValue(db);
-    disposers.push(async () => {
-        load.mockRestore();
-        probe.mockRestore();
-    });
+    const probe = spyOn(storageGate, "probeV2StorageAtBoot");
+    disposers.push(async () => probe.mockRestore());
+    probe.mockResolvedValue(db);
     return config;
 }
 
 describe("OpenCode 2 dream schedule timer registration", () => {
+    for (const source of ["timer", "event trigger"] as const) {
+        test(`a scheduled retrospective from the ${source} stops after its first SQL page on reload`, async () => {
+            mockConfig({ disable: false });
+            const directory = projectDirectory();
+            const project = resolveProjectIdentityForSession(directory);
+            if (!project) throw new Error("test directory has no project identity");
+            const path = join(directory, "opencode.db");
+            const native = new Database(path);
+            try {
+                native.exec(`CREATE TABLE session_v2(id TEXT PRIMARY KEY, parent_id TEXT, metadata TEXT, directory TEXT);
+                    CREATE TABLE session_message(session_id TEXT, type TEXT, time_created INTEGER);
+                    WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<501)
+                    INSERT INTO session_v2 SELECT printf('root-%03d', i), NULL, '{}', '' FROM ids`);
+                native.prepare("UPDATE session_v2 SET directory = ?").run(directory);
+                native
+                    .prepare("INSERT INTO session_message SELECT id, 'user', ? FROM session_v2")
+                    .run(Date.now());
+            } finally {
+                native.close();
+            }
+            const previousPath = process.env.OPENCODE_DB;
+            process.env.OPENCODE_DB = path;
+            disposers.unshift(async () => {
+                if (previousPath === undefined) delete process.env.OPENCODE_DB;
+                else process.env.OPENCODE_DB = previousPath;
+            });
+            const db = openDatabase()!;
+            const task = "retrospective";
+            const schedule = "0 3 * * *";
+            const leaseKey = leaseKeyFor(task, project);
+            const done = Promise.withResolvers<number>();
+            const realPass = scheduler.runDueTasksForProject;
+            const pass = spyOn(scheduler, "runDueTasksForProject");
+            disposers.unshift(async () => pass.mockRestore());
+            pass.mockImplementationOnce(async (args) => {
+                const result = await realPass({
+                    ...args,
+                    projectMemoryEnabled: true,
+                    tasks: [{ task, schedule, timeoutMinutes: 5, model: "provider/model" }],
+                });
+                done.resolve(result);
+                return result;
+            });
+            const reader = V2StoreReader.prototype as unknown as {
+                prepare(sql: string): Statement;
+            };
+            const prepare = reader.prepare;
+            const pages: number[] = [];
+            let leaseHeld = false;
+            let dispose: (() => Promise<void>) | undefined;
+            let stopping: Promise<void> | undefined;
+            const statements = spyOn(reader, "prepare");
+            disposers.unshift(async () => statements.mockRestore());
+            statements.mockImplementation(function (this: V2StoreReader, sql) {
+                const statement = prepare.call(this, sql);
+                if (!sql.includes("SELECT MAX(time_created) FROM session_message"))
+                    return statement;
+                return {
+                    ...statement,
+                    all(...ids: unknown[]) {
+                        const rows = statement.all(...ids);
+                        if (ids.length === 1 && ids[0] === "dream-event") return rows;
+                        pages.push(ids.length);
+                        if (pages.length === 1) {
+                            const acquired = acquireLease(db, "replacement", leaseKey);
+                            if (acquired) releaseLease(db, "replacement", leaseKey);
+                            leaseHeld = !acquired;
+                            setImmediate(() => {
+                                stopping = dispose?.();
+                            });
+                        }
+                        return rows;
+                    },
+                };
+            });
+            const lines = spyOn(logger, "log");
+            disposers.unshift(async () => lines.mockRestore());
+            const restoreStages = _setDreamTimerStagesForTests({
+                runMessageHistoryMaintenance: async () => {},
+            });
+            disposers.unshift(async () => restoreStages());
+            const event = Promise.withResolvers<void>();
+            const host = fakeHost(directory);
+            if (source === "event trigger") {
+                host.event.subscribe = async function* ({ types }) {
+                    if (types !== DREAM_EVENT_TYPES) return;
+                    await event.promise;
+                    yield { type: DREAM_EVENT_TYPES[0], data: { sessionID: "dream-event" } };
+                };
+            }
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+            disposers.unshift(async () => {
+                jest.useRealTimers();
+            });
+            setBootQuietPeriodForTests(Date.now());
+            disposers.unshift(async () => {
+                setBootQuietPeriodForTests(null);
+            });
+            try {
+                dispose = await setup(host);
+                insertMemory(db, {
+                    projectPath: project,
+                    category: "PROJECT_RULES",
+                    content: "Keep this project active.",
+                });
+                db.prepare(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<501)
+                    INSERT OR REPLACE INTO session_projects (session_id, harness, project_path, updated_at)
+                    SELECT printf('root-%03d', i), 'opencode2', ?, 0 FROM ids`).run(project);
+                writeTaskScheduleState(db, {
+                    projectPath: project,
+                    task,
+                    schedule,
+                    nextDueAt: Date.now() - 1,
+                    lastRunAt: null,
+                    lastStatus: null,
+                    lastError: null,
+                    retryCount: 0,
+                });
+                const before = getTaskScheduleState(db, project, task);
+                if (source === "timer") {
+                    jest.advanceTimersByTime(15 * 60 * 1000);
+                } else event.resolve();
+                const ran = await done.promise;
+                await new Promise<void>((resolve) => setImmediate(resolve));
+                await stopping;
+                expect(pages).toEqual([500]);
+                expect(leaseHeld).toBe(true);
+                expect(getDreamRuns(db, project)).toEqual([]);
+                expect(getTaskScheduleState(db, project, task)).toEqual(before);
+                expect(ran).toBe(0);
+                expect(
+                    lines.mock.calls.some(([line]) =>
+                        String(line).includes("task retrospective failed"),
+                    ),
+                ).toBe(false);
+                expect(acquireLease(db, "replacement", leaseKey)).toBe(true);
+                releaseLease(db, "replacement", leaseKey);
+            } finally {
+                event.resolve();
+                await dispose?.();
+            }
+        });
+    }
     test.each([
         "hung",
         "rejected",
@@ -268,7 +422,7 @@ describe("OpenCode 2 dream schedule timer registration", () => {
         }
     });
 
-    test("failed setup waits at most two seconds for a running backfill", async () => {
+    test("failed setup gives up a running backfill at the shutdown deadline", async () => {
         mockConfig({ disable: false });
         jest.useFakeTimers({ doNotFake: ["setImmediate"] });
         setBootQuietPeriodForTests(0);
@@ -296,7 +450,7 @@ describe("OpenCode 2 dream schedule timer registration", () => {
             registration.reject(original);
             const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
             await flush();
-            jest.advanceTimersByTime(1_999);
+            jest.advanceTimersByTime(4_999);
             await flush();
             expect(failure).toBeUndefined();
             expect(pool).not.toHaveBeenCalled();
@@ -306,9 +460,9 @@ describe("OpenCode 2 dream schedule timer registration", () => {
             expect(pool).toHaveBeenCalledTimes(1);
             expect(
                 lines.mock.calls.filter(([line]) =>
-                    String(line).includes("backfill still running"),
+                    String(line).includes("backfill cleanup reached the shutdown deadline"),
                 ),
-            ).toEqual([["[magic-context] v2 backfill still running after setup cleanup"]]);
+            ).toEqual([["[magic-context] v2 backfill cleanup reached the shutdown deadline"]]);
         } finally {
             lines.mockRestore();
             pool.mockRestore();

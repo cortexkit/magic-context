@@ -101,7 +101,7 @@ class GateTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "CI job Rust shard: failure"):
                         gate.wait_ci(SHA, "train/check-pr-123", 23, 10)
                 self.assertEqual(len(polls), 2)
-                self.assertEqual(job_routes, ["repos/cortexkit/magic-context/actions/runs/1/jobs?filter=latest&per_page=100"] * 2)
+                self.assertEqual(job_routes, ["repos/cortexkit/magic-context/actions/runs/1/jobs?filter=latest&per_page=50"] * 2)
 
     def test_latest_slow_run_ignores_fast_master_but_not_newer_failed_candidate(self):
         candidate = {"id": 1, "name": "CI", "head_sha": SHA, "head_branch": "train/check-pr-123", "event": "push"}
@@ -126,7 +126,7 @@ GREEN = {"id": 7, "name": "CI", "head_sha": SHA, "head_branch": "train/check-pr-
          "event": "push", "status": "completed", "conclusion": "success"}
 SMOKE = dict(GREEN, id=8, name="Smoke (opencode bring-up on Linux)")
 RUNS_ROUTE = f"actions/runs?head_sha={SHA}&per_page=100"
-JOBS_ROUTE = "actions/runs/7/jobs?filter=latest&per_page=100"
+JOBS_ROUTE = "actions/runs/7/jobs?filter=latest&per_page=50"
 GREEN_RUNS = json.dumps([{"workflow_runs": [GREEN]}])
 GREEN_JOBS = json.dumps([{"jobs": SLOW_JOBS}])
 

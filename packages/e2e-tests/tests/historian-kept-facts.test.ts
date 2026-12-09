@@ -1,6 +1,7 @@
 /// <reference types="bun-types" />
 
-import { expect, it } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { spawnSync } from "node:child_process";
 import { dirname, sep } from "node:path";
 import { TestHarness } from "../src/harness";
@@ -18,7 +19,8 @@ const facts = [
 // By default, the historian records selected facts as candidates for a second turn.
 // When the second turn is off, it promotes those facts to memories at once.
 forEachHost(import.meta.url, "historian facts from retained summaries", (host) => {
-    it.each(["promoted memories", "pending candidates"] as const)("stores the first two facts as %s when the third summary is discarded", async (destination) => {
+    for (const destination of ["promoted memories", "pending candidates"] as const)
+    hostTest(`stores the first two facts as ${destination} when the third summary is discarded`, async () => {
         const h = await createScenarioHarness(host, {
             magicContextConfig: {
                 execute_threshold_percentage: 40,

@@ -1,5 +1,6 @@
 import { openTestDb } from "../src/test-db";
 import { expect, test } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -140,7 +141,7 @@ const heavyThinking = (n: number) => ({
 for (const { band, mode } of [{ band: 76, mode: "drops" }, { band: 85, mode: "drops" }, { band: 10, mode: "drops" }, { band: 76, mode: "primary" }, { band: 85, mode: "primary" }, { band: 76, mode: "legacy-accepted" }, { band: 76, mode: "legacy-rejected" }]) {
 	const heldBand = band === 10;
 	const busts = !heldBand && (mode === "drops" || (mode === "primary" && band === 85));
-	test(mode === "primary" ? band === 76 ? "Anthropic primary unheld execute reclaim strips thinking once and replays the rebuilt prefix at 76%" : `Anthropic primary long tool loop applies a thinking-changing queued drop mid-turn above the hold cap at ${band}%` : mode === "drops" ? heldBand ? `Anthropic task held for heavy reasoning preserves latest-turn thinking and queues ctx_reduce at ${band}%` : `Anthropic task applies ctx_reduce mid-turn above the hold cap and strips the turn's thinking at ${band}%` : `Anthropic task ${mode} thinking replay`, async () => {
+	hostTest(mode === "primary" ? band === 76 ? "Anthropic primary unheld execute reclaim strips thinking once and replays the rebuilt prefix at 76%" : `Anthropic primary long tool loop applies a thinking-changing queued drop mid-turn above the hold cap at ${band}%` : mode === "drops" ? heldBand ? `Anthropic task held for heavy reasoning preserves latest-turn thinking and queues ctx_reduce at ${band}%` : `Anthropic task applies ctx_reduce mid-turn above the hold cap and strips the turn's thinking at ${band}%` : `Anthropic task ${mode} thinking replay`, async () => {
         let enforceLegacy = mode !== "legacy-accepted";
         const modelID = mode.startsWith("legacy-") ? "mock-sonnet" : "claude-sonnet-5-5";
 		const oldTmp = process.env.TMPDIR;

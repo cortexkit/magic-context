@@ -36,7 +36,7 @@ import {
 } from "../../features/magic-context/storage-meta";
 import { normalizeSDKResponse } from "../../shared";
 import { getErrorMessage } from "../../shared/error-message";
-import { getHarness } from "../../shared/harness";
+import { getHarness, harnessOwnsOpenCodeStore } from "../../shared/harness";
 import { sessionLog } from "../../shared/logger";
 import { RECOMP_PAUSED_HEADING } from "../../shared/recomp-outcome";
 import type { Database } from "../../shared/sqlite";
@@ -59,6 +59,22 @@ import {
 } from "./compartment-runner-validation";
 import { invalidateAutoEmbedSession } from "./embed-session-state";
 import { describeHistorianPromptTrim, fitRecompHistorianPrompt } from "./historian-prompt-fit";
+import {
+    beginHistorianInputAttempt,
+    clearUnverifiedKeptStaging,
+    createHistorianInputCheck,
+    discardStaleRecompInput,
+    firstMismatchedHistorianInputWindow,
+    forgetStagedHistorianInput,
+    loadStagedHistorianInput,
+    RECOMP_INPUT_LEASE_LOST,
+    rememberStagedHistorianInput,
+    retainStagedHistorianPass,
+    stagedPassAtMismatch,
+    stagedPassAtWindowMismatch,
+    verifyStagedPromptPrefix,
+    withKeptStagingRestartNotice,
+} from "./historian-publication-input";
 import { clearInjectionCache } from "./inject-compartments";
 import {
     createDefaultBoundarySnapshotForTests,
@@ -147,7 +163,9 @@ type PromotionResult =
     | "staging-removed"
     | "lease-lost";
 
-function promoteRecompStaging(
+const STOPPED_PROMOTION_PLAN_ATTEMPTS = 3;
+
+export function promoteRecompStaging(
     db: Database,
     sessionId: string,
     holderId: string,
@@ -156,6 +174,35 @@ function promoteRecompStaging(
     options: { preserveCachedM0M1?: boolean } = {},
 ): PromotionResult {
     const now = Date.now();
+    for (let attempt = 0; ; attempt++) {
+        const plan =
+            stopped && attempt < STOPPED_PROMOTION_PLAN_ATTEMPTS
+                ? planStoppedPromotion(db, sessionId, stopped)
+                : undefined;
+        const result = runPromotionAttempt(
+            db,
+            sessionId,
+            holderId,
+            now,
+            stopped,
+            carriedRows,
+            plan,
+            options.preserveCachedM0M1 === true,
+        );
+        if (result !== "replan") return result;
+    }
+}
+
+function runPromotionAttempt(
+    db: Database,
+    sessionId: string,
+    holderId: string,
+    now: number,
+    stopped: StoppedRecomp | undefined,
+    carriedRows: CarriedRowsBySequence | undefined,
+    plan: StoppedPromotionPlan | undefined,
+    preserveCachedM0M1: boolean,
+): PromotionResult | "replan" {
     db.exec("BEGIN IMMEDIATE");
     const transactionStartedAt = performance.now();
     let finished = false;
@@ -166,6 +213,11 @@ function promoteRecompStaging(
             return "lease-lost";
         }
 
+        if (plan && !sameStagedIdentity(plan.staged, readStagedIdentity(db, sessionId))) {
+            db.exec("ROLLBACK");
+            finished = true;
+            return "replan";
+        }
         const staging = getRecompStaging(db, sessionId);
         const staged = staging?.compartments.at(-1);
         if (!staging || !staged) {
@@ -174,13 +226,25 @@ function promoteRecompStaging(
             return "staging-removed";
         }
 
-        let carried: ReturnType<typeof readAlignedLiveTail> = null;
+        let carried: ReturnType<typeof carryAlignedLiveTail> = null;
         if (stopped) {
-            const live = readLiveRanges(db, sessionId);
-            const stagedEnd = resolvedOrdinal(sessionId, staged.endMessageId) ?? staged.endMessage;
-            if (live.some((row) => row.end > stagedEnd)) {
-                if (stopped.allowCarry)
-                    carried = readAlignedLiveTail(db, sessionId, live, staging, stagedEnd);
+            const live = readLiveRangeRows(db, sessionId);
+            if (
+                plan &&
+                (plan.staged?.count !== staging.compartments.length ||
+                    !sameLiveRanges(plan.live, live))
+            ) {
+                db.exec("ROLLBACK");
+                finished = true;
+                return "replan";
+            }
+            const planned = plan?.coverage;
+            if (planned && "error" in planned) throw planned.error;
+            const coverage =
+                planned?.value ?? resolveStoppedCoverage(sessionId, stopped, live, staged);
+            if (coverage.wouldShrink) {
+                if (coverage.tail)
+                    carried = carryAlignedLiveTail(db, sessionId, staging, coverage.tail);
                 if (!carried) {
                     if (stopped.discardIfShort) {
                         clearRecompStaging(db, sessionId);
@@ -223,7 +287,7 @@ function promoteRecompStaging(
         db.prepare("DELETE FROM recomp_compartments WHERE session_id = ?").run(sessionId);
         db.prepare("DELETE FROM recomp_facts WHERE session_id = ?").run(sessionId);
         acknowledgeHistoryHealPublication(db, sessionId);
-        if (!options.preserveCachedM0M1) clearCachedM0M1(db, sessionId);
+        if (!preserveCachedM0M1) clearCachedM0M1(db, sessionId);
 
         db.exec("COMMIT");
         finished = true;
@@ -250,32 +314,121 @@ function resolvedOrdinal(sessionId: string, id: string | null): number | null {
     return id ? readRawSessionMessageOrdinalById(sessionId, id) : null;
 }
 
-function readLiveRanges(db: Database, sessionId: string) {
-    const rows = db
-        .prepare(
+type LiveRangeRow = {
+    sequence: number;
+    start_message: number;
+    start_message_id: string | null;
+    end_message: number;
+    end_message_id: string | null;
+};
+
+function readLiveRangeRows(db: Database, sessionId: string): LiveRangeRow[] {
+    return db
+        .prepare<[string], LiveRangeRow>(
             `SELECT sequence, start_message, start_message_id, end_message, end_message_id FROM compartments
          WHERE session_id = ? ORDER BY sequence`,
         )
-        .all(sessionId) as Array<{
-        sequence: number;
-        start_message: number;
-        start_message_id: string | null;
-        end_message: number;
-        end_message_id: string | null;
-    }>;
-    return rows.map((row) => {
+        .all(sessionId);
+}
+
+function sameLiveRanges(
+    planned: readonly LiveRangeRow[],
+    current: readonly LiveRangeRow[],
+): boolean {
+    return (
+        planned.length === current.length &&
+        planned.every((row, i) => {
+            const other = current[i];
+            return (
+                row.sequence === other.sequence &&
+                row.start_message === other.start_message &&
+                row.start_message_id === other.start_message_id &&
+                row.end_message === other.end_message &&
+                row.end_message_id === other.end_message_id
+            );
+        })
+    );
+}
+
+type StagedIdentity = {
+    lastRowId: number;
+    count: number;
+    endMessage: number;
+    endMessageId: string | null;
+};
+
+function readStagedIdentity(db: Database, sessionId: string): StagedIdentity | undefined {
+    return db
+        .prepare<[string, string], StagedIdentity>(
+            `SELECT id AS lastRowId, end_message AS endMessage, end_message_id AS endMessageId,
+                (SELECT COUNT(*) FROM recomp_compartments WHERE session_id = ?) AS count
+           FROM recomp_compartments WHERE session_id = ? ORDER BY sequence DESC LIMIT 1`,
+        )
+        .get(sessionId, sessionId);
+}
+
+function sameStagedIdentity(left?: StagedIdentity, right?: StagedIdentity): boolean {
+    return (
+        left?.lastRowId === right?.lastRowId &&
+        left?.count === right?.count &&
+        left?.endMessageId === right?.endMessageId &&
+        left?.endMessage === right?.endMessage
+    );
+}
+
+type AlignedTail = { seam: number; count: number; end: number };
+type StoppedCoverage = { wouldShrink: false } | { wouldShrink: true; tail: AlignedTail | null };
+type StoppedPromotionPlan = {
+    staged: StagedIdentity | undefined;
+    live: LiveRangeRow[];
+    coverage: { value: StoppedCoverage } | { error: unknown } | null;
+};
+
+function planStoppedPromotion(
+    db: Database,
+    sessionId: string,
+    stopped: StoppedRecomp,
+): StoppedPromotionPlan {
+    const staged = readStagedIdentity(db, sessionId);
+    if (!staged) return { staged, live: [], coverage: null };
+    const live = readLiveRangeRows(db, sessionId);
+    try {
+        // The host uses a different store, so the shared write lock would not
+        // keep the host's message positions from changing.
+        return {
+            staged,
+            live,
+            coverage: { value: resolveStoppedCoverage(sessionId, stopped, live, staged) },
+        };
+    } catch (error) {
+        // A host read error only matters if the lease and shared rows still call for that read.
+        return { staged, live, coverage: { error } };
+    }
+}
+
+function resolveStoppedCoverage(
+    sessionId: string,
+    stopped: StoppedRecomp,
+    rows: LiveRangeRow[],
+    staged: { endMessageId: string | null; endMessage: number },
+): StoppedCoverage {
+    const live = rows.map((row) => {
         const resolvedEnd = resolvedOrdinal(sessionId, row.end_message_id);
         return { ...row, end: resolvedEnd ?? row.end_message, resolvedEnd };
     });
+    const stagedEnd = resolvedOrdinal(sessionId, staged.endMessageId) ?? staged.endMessage;
+    if (!live.some((row) => row.end > stagedEnd)) return { wouldShrink: false };
+    return {
+        wouldShrink: true,
+        tail: stopped.allowCarry ? findAlignedLiveTail(sessionId, live, stagedEnd) : null,
+    };
 }
 
-function readAlignedLiveTail(
-    db: Database,
+function findAlignedLiveTail(
     sessionId: string,
-    live: ReturnType<typeof readLiveRanges>,
-    staging: RecompStaging,
+    live: Array<LiveRangeRow & { end: number; resolvedEnd: number | null }>,
     stagedEnd: number,
-): { compartments: CandidateCompartment[]; rows: CarriedRowsBySequence; end: number } | null {
+): AlignedTail | null {
     let next = 1;
     let seam: number | undefined;
     for (const row of live) {
@@ -288,15 +441,24 @@ function readAlignedLiveTail(
     }
     if (seam === undefined) return null;
     const seamSequence = seam;
-    const tail = getCompartments(db, sessionId).filter((row) => row.sequence > seamSequence);
-    if (!tail.length || tail.length !== live.filter((row) => row.sequence > seamSequence).length)
-        return null;
+    return { seam, count: live.filter((row) => row.sequence > seamSequence).length, end: next - 1 };
+}
+
+function carryAlignedLiveTail(
+    db: Database,
+    sessionId: string,
+    staging: RecompStaging,
+    plan: AlignedTail,
+): { compartments: CandidateCompartment[]; rows: CarriedRowsBySequence; end: number } | null {
+    const tail = getCompartments(db, sessionId).filter((row) => row.sequence > plan.seam);
+    // The full row reader can reject malformed payloads that the endpoint read accepted.
+    if (!tail.length || tail.length !== plan.count) return null;
     return {
         compartments: tail.map((row, index) =>
             compartmentToInput(row, staging.compartments.length + index),
         ),
         rows: new Map(tail.map((row, index) => [staging.compartments.length + index, row])),
-        end: next - 1,
+        end: plan.end,
     };
 }
 
@@ -304,8 +466,8 @@ function getResumableFullStaging(
     db: Database,
     sessionId: string,
     rawMessageCount: number,
+    staging: RecompStaging | null,
 ): RecompStaging | null {
-    const staging = getRecompStaging(db, sessionId);
     let reason: string | null = null;
     if (getRecompPartialRange(db, sessionId)) {
         reason = "the staged passes were for a range rebuild";
@@ -340,6 +502,17 @@ const STAGING_REMOVED =
     "## Magic Recomp — Failed\n\nThe unfinished rebuild was removed because the session's history changed. Nothing was published.\nRun /ctx-recomp again.";
 
 export async function executeContextRecompInternal(deps: CompartmentRunnerDeps): Promise<string> {
+    let restarted = false;
+    const reply = await runContextRecomp(deps, () => {
+        restarted = true;
+    });
+    return restarted ? withKeptStagingRestartNotice(reply) : reply;
+}
+
+async function runContextRecomp(
+    deps: CompartmentRunnerDeps,
+    onRestart: () => void,
+): Promise<string> {
     const {
         client,
         db,
@@ -389,7 +562,18 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
 
     try {
         const rawMessageCount = getRawSessionMessageCount(sessionId);
-        const existingStaging = getResumableFullStaging(db, sessionId, rawMessageCount);
+        const readPublicationInput = deps.readRecompPublicationInput;
+        let staging = getRecompStaging(db, sessionId);
+        const keptInput = staging?.keptByCut
+            ? loadStagedHistorianInput(db, sessionId, !!readPublicationInput)
+            : undefined;
+        if (keptInput && !keptInput.keptByCut) {
+            if (!clearUnverifiedKeptStaging(db, sessionId, leaseHolderId))
+                return RECOMP_INPUT_LEASE_LOST;
+            staging = null;
+            onRestart();
+        }
+        const existingStaging = getResumableFullStaging(db, sessionId, rawMessageCount, staging);
         if (rawMessageCount <= 0) {
             return "## Magic Recomp\n\nNo raw history exists, so nothing was rebuilt.";
         }
@@ -432,17 +616,66 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
         let candidateFacts: Array<{ category: string; content: string }> =
             existingStaging?.facts ?? [];
         let offset = existingStaging ? existingStaging.lastEndMessage + 1 : 1;
-        let passCount = existingStaging?.passCount ?? 0;
         let currentTokenBudget = historianChunkTokens;
         let passAttempt = 1;
         let hadModelFailureOrBudgetReduction = false;
         const resumed = existingStaging !== null;
+        const stagedInput =
+            (existingStaging && keptInput) ||
+            loadStagedHistorianInput(db, sessionId, !!readPublicationInput);
+        const initialPassCount = existingStaging?.passCount ?? 0;
+        let passCount = initialPassCount;
+        const countInputMismatch = beginHistorianInputAttempt(db, sessionId, "recomp");
+
+        async function checkPromotionInput(end: number) {
+            const inputCheck = createHistorianInputCheck(stagedInput.digests);
+            const tagKeys =
+                end > 0
+                    ? await getRawSessionTagKeysThrough(sessionId, end, {
+                          db,
+                          onMessage: inputCheck.observe,
+                      })
+                    : null;
+            let failingIndex: number | undefined;
+            if (stagedInput.windows && readPublicationInput) {
+                const failingWindow = await firstMismatchedHistorianInputWindow(
+                    readPublicationInput,
+                    stagedInput.windows,
+                );
+                if (failingWindow >= 0)
+                    failingIndex = stagedPassAtWindowMismatch(stagedInput, failingWindow);
+            } else {
+                const mismatch = inputCheck.firstMismatch();
+                if (mismatch !== undefined)
+                    failingIndex = stagedPassAtMismatch(stagedInput, mismatch);
+            }
+            if (failingIndex === undefined && !stagedInput.keptByCut)
+                return { ok: true as const, tagKeys };
+            const cut = await verifyStagedPromptPrefix(
+                sessionId,
+                stagedInput,
+                failingIndex,
+                readPublicationInput,
+            );
+            if (cut === undefined) return { ok: true as const, tagKeys };
+            return {
+                ok: false as const,
+                message: discardStaleRecompInput(
+                    db,
+                    sessionId,
+                    leaseHolderId,
+                    countInputMismatch,
+                    stagedInput,
+                    cut,
+                ),
+            };
+        }
 
         if (resumed) {
             await sendStatusNotification(
                 client,
                 sessionId,
-                `## Magic Recomp — Resumed\n\nFound ${existingStaging.compartments.length} staged compartment(s) from ${existingStaging.passCount} previous pass(es), covering messages 1-${existingStaging.lastEndMessage}. Resuming from message ${offset}.`,
+                `## Magic Recomp — Resumed\n\nFound ${existingStaging.compartments.length} staged compartment(s) from ${initialPassCount} previous pass(es), covering messages 1-${existingStaging.lastEndMessage}. Resuming from message ${offset}.`,
                 notifParams(),
             );
         }
@@ -489,10 +722,9 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
 
             const lastCompartmentEnd =
                 candidateCompartments[candidateCompartments.length - 1]?.endMessage ?? 0;
-            const compartmentTagKeys =
-                lastCompartmentEnd > 0
-                    ? await getRawSessionTagKeysThrough(sessionId, lastCompartmentEnd, { db })
-                    : null;
+            const checkedInput = await checkPromotionInput(lastCompartmentEnd);
+            if (!checkedInput.ok) return checkedInput.message;
+            const compartmentTagKeys = checkedInput.tagKeys;
 
             // Check the live boundary under the same transaction and lease as publication:
             // the normal historian could have added summaries while this rebuild was paused.
@@ -508,7 +740,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                     passAttempt === 1 &&
                     !hadModelFailureOrBudgetReduction &&
                     resumed &&
-                    passCount === existingStaging.passCount,
+                    passCount === initialPassCount,
             });
             if (promoted === "would-shrink" || promoted === "discarded") {
                 const detail = renderUserFacingFailure(failure, "markdown", {
@@ -516,6 +748,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                     ...(failure !== "historian_window_too_small" ? { action: "" } : {}),
                 });
                 if (promoted === "discarded") {
+                    forgetStagedHistorianInput(db, sessionId);
                     return [
                         "## Magic Recomp — Failed",
                         "",
@@ -538,7 +771,11 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                 ].join("\n");
             }
             if (promoted === "lease-lost") return PUBLISH_LEASE_LOST;
-            if (promoted === "staging-removed") return STAGING_REMOVED;
+            if (promoted === "staging-removed") {
+                forgetStagedHistorianInput(db, sessionId);
+                return STAGING_REMOVED;
+            }
+            forgetStagedHistorianInput(db, sessionId);
 
             // Rebuilt summaries start again at depth zero. Carried ordinals keep
             // their depth, just as they do outside a range rebuild.
@@ -699,7 +936,12 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                 promptFit.chunkTokens,
                 offset,
                 protectedTailStart,
-                { expandTools: deps.historianExpandTools },
+                {
+                    expandTools: deps.historianExpandTools,
+                    captureInputDigests: stagedInput.windows
+                        ? "rendered"
+                        : harnessOwnsOpenCodeStore(),
+                },
             );
             if (!chunk.text || chunk.messageCount === 0 || chunk.endIndex < offset) {
                 // Remaining messages before the protected tail are too few or all noise.
@@ -938,11 +1180,23 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                         passCount,
                         candidateCompartments,
                         candidateFacts,
+                        stagedInput.keptByCut ? passCount : undefined,
                     );
                     return true;
                 })
                 .immediate();
-            if (!saved) return STAGING_REMOVED;
+            if (!saved) {
+                forgetStagedHistorianInput(db, sessionId);
+                return STAGING_REMOVED;
+            }
+            retainStagedHistorianPass(
+                stagedInput,
+                passCount,
+                chunk,
+                validatedPass.compartments,
+                deps.historianExpandTools,
+            );
+            rememberStagedHistorianInput(db, sessionId, stagedInput);
 
             offset = nextOffset;
             emitProgress();
@@ -952,6 +1206,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
         if (mergedValidationError) {
             // Clean up staging on final validation failure
             clearRecompStaging(db, sessionId);
+            forgetStagedHistorianInput(db, sessionId);
             sessionLog(
                 sessionId,
                 `recomp failed code=${userFacingFailureCode("recomp_unavailable")} reason="${mergedValidationError}"`,
@@ -962,18 +1217,19 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
         // Final success: promote staging → real tables
         const lastCompartmentEnd =
             candidateCompartments[candidateCompartments.length - 1]?.endMessage ?? 0;
-        const compartmentTagKeys =
-            lastCompartmentEnd > 0
-                ? await getRawSessionTagKeysThrough(sessionId, lastCompartmentEnd, { db })
-                : null;
+        const checkedInput = await checkPromotionInput(lastCompartmentEnd);
+        if (!checkedInput.ok) return checkedInput.message;
+        const compartmentTagKeys = checkedInput.tagKeys;
         const promoted = promoteRecompStaging(db, sessionId, leaseHolderId);
         if (promoted === "staging-removed") {
+            forgetStagedHistorianInput(db, sessionId);
             return candidateCompartments.length > 0 ? STAGING_REMOVED : PUBLISH_LEASE_LOST;
         }
         if (typeof promoted === "string") {
             sessionLog(sessionId, "recomp publish skipped: compartment lease no longer held");
             return PUBLISH_LEASE_LOST;
         }
+        forgetStagedHistorianInput(db, sessionId);
         // Full recomp rebuilds every compartment, so all pre-existing depth
         // rows are stale. Matches partial recomp's behavior for rebuilt ranges.
         afterPublish("compression-depth", () => clearCompressionDepth(db, sessionId));

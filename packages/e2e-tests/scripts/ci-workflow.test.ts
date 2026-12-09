@@ -15,7 +15,7 @@ const differentialBase = (await Bun.file(resolve(root, ".github/standalone-diffe
     .find((line) => line.trim().length > 0 && !line.trim().startsWith("#"))
     ?.trim();
 type Step = { name?: string; run?: string; if?: string; uses?: string; with?: Record<string, string>; env?: Record<string, string>; "timeout-minutes"?: number };
-type Job = { name: string; needs?: string[]; if?: string; env?: Record<string, string>; "timeout-minutes"?: number; permissions?: Record<string, string>; steps: Step[]; strategy?: { "fail-fast": boolean; matrix: { shard?: number[]; mode?: string[]; version?: string[] } } };
+type Job = { name: string; "runs-on"?: string; needs?: string[]; if?: string; env?: Record<string, string>; "timeout-minutes"?: number; permissions?: Record<string, string>; steps: Step[]; strategy?: { "fail-fast": boolean; matrix: { shard?: number[]; mode?: string[]; version?: string[] } } };
 const workflow = Bun.YAML.parse(text) as { jobs: Record<string, Job> };
 // Inspect the commands CI actually invokes, not a second copy of their shell bodies.
 for (const job of Object.values(workflow.jobs)) {
@@ -44,6 +44,23 @@ test("workflows install Bun through the local retry action", () => {
         ),
     );
     expect(directSetup).toEqual([]);
+});
+
+test("Linux workspace installs use the registry-first package-cache fallback", () => {
+    const bypasses = allWorkflowDocuments.flatMap(({ file, workflow: current }) =>
+        Object.entries(current.jobs).flatMap(([id, job]) =>
+            (job.steps ?? [])
+                .filter((step) => /(?:^|\n)\s*(?:bash scripts\/ci\/install-workspace\.sh|bun install --frozen-lockfile)/.test(step.run ?? ""))
+                .filter((step) => job["runs-on"]?.startsWith("ubuntu") ||
+                    (file === "dashboard-release.yml" && step.if !== "runner.os != 'Linux'"))
+                .map((step) => `${file}:${id}: ${step.name ?? step.run}`),
+        ),
+    );
+    expect(bypasses).toEqual([]);
+    const preflightInstall = workflow.jobs.preflight!.steps.find((step) =>
+        step.uses === "./.github/actions/install-workspace",
+    );
+    expect(preflightInstall?.with?.["save-cache"]).toBe("true");
 });
 
 test("summary requires every job and always runs", () => {
@@ -111,7 +128,7 @@ test("dashboard Rust backend runs locked tests with Linux dependencies and sibli
     expect(job.steps.some((step) => step.uses === "dtolnay/rust-toolchain@stable")).toBe(true);
     const invocation = (step: Step) => step.run?.split("\n", 1)[0];
     const aptSetup = "scripts/ci/rust-dashboard-install-linux-dependencies.sh";
-    const install = job.steps.findIndex((step) => invocation(step) === "bash scripts/ci/install-workspace.sh --frozen-lockfile");
+    const install = job.steps.findIndex((step) => step.uses === "./.github/actions/install-workspace");
     const native = job.steps.findIndex((step) => invocation(step) === `bash ${aptSetup}`);
     const tests = job.steps.findIndex((step) => step.run?.startsWith("bash scripts/ci/rust-dashboard-test.sh"));
     expect(install).toBeGreaterThan(-1);

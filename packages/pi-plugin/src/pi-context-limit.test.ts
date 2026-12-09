@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import * as logger from "@magic-context/core/shared/logger";
 import { setOutputReserveConfig } from "@magic-context/core/shared/models-dev-cache";
 import {
 	resolvePiUsableContextLimit,
@@ -7,6 +8,70 @@ import {
 
 describe("resolvePiUsableContextLimit", () => {
 	afterEach(() => setOutputReserveConfig(undefined));
+
+	test("accepts a 4,194,304-token Pi model catalog window", () => {
+		expect(
+			resolvePiUsableContextLimit({
+				model: {
+					provider: "google",
+					id: "wide",
+					contextWindow: 4_194_304,
+					maxTokens: 4_194_304,
+				},
+			}),
+		).toBe(4_194_304);
+	});
+
+	test("logs rejected reported and catalog windows once with Pi's fallback", () => {
+		const logs = spyOn(logger, "sessionLog");
+		try {
+			for (let attempt = 0; attempt < 2; attempt++) {
+				expect(
+					resolvePiUsableContextLimit({
+						rawContextWindow: 10_000_001,
+						model: {
+							provider: "pi-catalog",
+							id: "alternate-window",
+							contextWindow: 16_000,
+						},
+					}),
+				).toBe(16_000);
+				expect(
+					resolvePiUsableContextLimit({
+						model: {
+							provider: "pi-catalog",
+							id: "below-floor",
+							contextWindow: 15_999,
+						},
+					}),
+				).toBeUndefined();
+				expect(
+					resolvePiUsableContextLimit({
+						model: {
+							provider: "pi-catalog",
+							id: "no-window",
+							contextWindow: 0,
+						},
+					}),
+				).toBeUndefined();
+			}
+			expect(
+				logs.mock.calls
+					.map(([, message]) => message)
+					.filter(
+						(message) =>
+							message.startsWith("models-dev-cache:") &&
+							message.includes("pi-catalog/"),
+					),
+			).toEqual([
+				"models-dev-cache: rejected reported contextWindow 10000001 for pi-catalog/alternate-window; using 16000 instead",
+				"models-dev-cache: rejected catalog contextWindow 15999 for pi-catalog/below-floor; using no usable limit instead",
+				"models-dev-cache: catalog gives no window for pi-catalog/no-window (catalog contextWindow 0); using no usable limit",
+			]);
+		} finally {
+			logs.mockRestore();
+		}
+	});
 
 	test("honors the reporter's default output_reserve instead of the 25% fallback", () => {
 		setOutputReserveConfig({ default: 16_384 });

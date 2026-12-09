@@ -465,3 +465,12 @@ it("health check summaries retain configuration labels and measurements", () => 
         ),
     ).toContain("1 KB");
 });
+
+it("keeps the historian trigger path label in issue logs", () => {
+    const privacy = new IssuePrivacy({});
+    expect(
+        privacy.logLine(
+            "[2026-09-05T10:41:03.130Z] [magic-context][ses_fixture] historian trigger raw read: path=anchored rows=26 duration_ms=21.0",
+        ),
+    ).toContain("path=anchored");
+});

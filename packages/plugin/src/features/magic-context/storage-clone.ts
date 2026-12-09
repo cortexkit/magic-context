@@ -94,6 +94,11 @@ export interface CopySessionStateForCloneResult {
     pendingMarkerMigrated: boolean;
 }
 
+/** The caller already owns the writer and publishes effects only after its commit. */
+export interface CloneWriterAdmission {
+    afterCommit(publish: () => void): void;
+}
+
 type RawCompartmentRow = {
     sequence: number;
     start_message: number;
@@ -515,9 +520,10 @@ export function copySessionStateForClone(
     sourceSessionId: string,
     destinationSessionId: string,
     filter: CloneSessionStateFilter,
+    admission?: CloneWriterAdmission,
 ): CopySessionStateForCloneResult {
     let clearedMarker: PendingPiCompactionMarker | null = null;
-    const result: CopySessionStateForCloneResult = runImmediate(db, () => {
+    const copy = (): CopySessionStateForCloneResult => {
         // The offline clone command also supports pre-v95 stores without
         // upgrading them; only current stores have indexed temporal choices.
         const hasTemporalDecisions = tableExists(db, "temporal_decisions");
@@ -900,8 +906,15 @@ export function copySessionStateForClone(
             factsCopied: inherited.factsCopied,
             pendingMarkerMigrated: pendingMarker !== null,
         };
-    });
-    if (clearedMarker)
-        logPiCompactionMarkerClear(destinationSessionId, clearedMarker, "clone-replaced");
+    };
+    // A savepoint lets a failed copy roll back without abandoning the pass's writer.
+    const result = admission ? db.transaction(copy).immediate() : runImmediate(db, copy);
+    const marker = clearedMarker;
+    if (marker) {
+        const publish = () =>
+            logPiCompactionMarkerClear(destinationSessionId, marker, "clone-replaced");
+        if (admission) admission.afterCommit(publish);
+        else publish();
+    }
     return result;
 }

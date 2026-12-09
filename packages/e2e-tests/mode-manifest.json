@@ -148,6 +148,46 @@
             "hosts": ["omp"]
         },
         {
+            "path": "tests/omp-rich-text-rows-host.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OMP on Codex Responses with WebSockets off and on: prompts stored with rich text (an issue mention, a bound model mention), a steered rich message mid-tool-turn and on a tool turn aborted before the tool ran. Magic Context's tag reaches the wire, a dropped rich message is sent as its placeholder alone, and continued requests carrying rich rows are accepted. On 18.2.6 the same prompts carry no rich text. PID lsof verifies throwaway-store containment.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
+            "path": "tests/omp-rich-text-foreign-rows.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OMP on Anthropic Messages with a second extension after Magic Context that adds a text user row to every request (the shape of issue 895): prompts stored with rich text, an atom the host renders, and a resumed session are sent, the added row is still accepted, and the rich rows carry their tags. PID lsof verifies throwaway-store containment.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
+            "path": "tests/omp-rich-text-rows.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "The installed OMP host's own rich-text formatter, conversion, secret obfuscation and Responses serializers over generated lists: plain lists send the same row with the field deleted, rendered atoms do not, the plugin's real pipeline puts its tags, time markers and drops on the wire, and every row the host builds for a returned list matches the continued-request model while any change outside a paste body is refused. On hosts before 19.4.2 the field is ignored.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
+            "path": "tests/omp-rich-text-host-only-fields.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "The installed OMP host's own conversion and Anthropic, Google, Responses and Codex serializers: each message field that Magic Context's first-pass comparison leaves out (usage, timing, context-size note, an error id of 0) leaves every request byte unchanged, a changed byte of a user message or a reply changes every request, and on 19.4.3 and later the steering flag changes the bytes sent for a row.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
+            "path": "tests/omp-rich-text-processes.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OMP on Anthropic Messages with a model whose signed thinking is bound to the bytes in front of it: a second process opened on a session another live process owns continues in its own copy from 19.4.3 (a drop there does not apply to the first), while on 18.2.6 both share the session and the other process sends the placeholder; after a host restart the first request keeps every kept block when the bytes in front of it equal the saved request, and removes them from the first message whose bytes differ. PID lsof verifies throwaway-store containment.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
             "path": "tests/omp-codex-leading-skills.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
@@ -240,6 +280,14 @@
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
             "rationale": "Real host automatic and manual checkpoints store the fixed note, and every provider request matches a no-checkpoint control byte for byte across the fold and a host restart.",
+            "contract_refs": ["OC2-S1"],
+            "hosts": ["opencode2"]
+        },
+        {
+            "path": "tests/opencode2/legacy-fold-idle-recovery.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "OpenCode 2.4.5 and 2.4.6 run the same stores across the release that wrote a fold/v1-only checkpoint, the release whose idle windows refuse it, and the plugin that recovers it after cache expiry without another manual compaction. PID lsof proves throwaway-store containment.",
             "contract_refs": ["OC2-S1"],
             "hosts": ["opencode2"]
         },
@@ -1923,6 +1971,22 @@
             ]
         },
         {
+            "path": "tests/opencode2/conflict-notice.test.ts",
+            "exclusion": {"reason": "manual-tui"},
+            "tier": "excluded",
+            "invocation": {
+                "ts": false,
+                "rust": false
+            },
+            "rationale": "A project that also configures DCP: the real OpenCode 2 host serves the turn with no byte of Magic Context's conflict notice in the request bodies, and the terminal UI paints the conflict alert and the disabled sidebar; requires a PTY and TUI capture.",
+            "contract_refs": [
+                "OC2-S1"
+            ],
+            "hosts": [
+                "opencode2"
+            ]
+        },
+        {
             "path": "tests/opencode2/status-dialog.test.ts",
             "exclusion": {"reason": "manual-tui"},
             "tier": "excluded",
@@ -2799,11 +2863,29 @@
             "hosts": []
         },
         {
+            "path": "src/host-exit.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Recognizes recorded runtime reports without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
             "path": "src/host-open-files.test.ts",
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },
             "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
             "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/host-test.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Exercises retry decisions and fixture cleanup ordering with a fake host.",
             "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
             "hosts": []
         },

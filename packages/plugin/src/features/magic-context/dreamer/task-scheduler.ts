@@ -118,6 +118,7 @@ export interface RunDueTasksDeps {
     tasks: readonly DreamTaskRuntimeConfig[];
     executor: TaskExecutor;
     now?: number;
+    signal?: AbortSignal;
     /**
      * The host's `memory.enabled` for this project. `false` means this caller
      * leaves the project-memory tasks alone (their existing rows are kept) and
@@ -413,6 +414,7 @@ interface DomainGroupCallbacks {
      * up. Scheduled ticks leave this unset (the next tick retries anyway).
      */
     leaseWaitMs?: number;
+    signal?: AbortSignal;
     onRan?: (task: DreamTaskName, detail?: string, backlog?: DreamTaskBacklog) => void;
     onSkipped?: (task: DreamTaskName, reason?: string) => void;
     onFailed?: (task: DreamTaskName, error?: string) => void;
@@ -430,6 +432,8 @@ async function runDomainGroup(
     cb?: DomainGroupCallbacks,
 ): Promise<number> {
     const { db, projectIdentity, executor } = deps;
+    const signal = cb?.signal ?? deps.signal;
+    if (signal?.aborted) return 0;
     // All tasks in a group share a lease domain → one key for the group.
     const leaseKey = leaseKeyFor(group[0].config.task, projectIdentity);
     const holderId = crypto.randomUUID();
@@ -444,6 +448,7 @@ async function runDomainGroup(
         const deadline = Date.now() + cb.leaseWaitMs;
         while (!acquisition && Date.now() < deadline) {
             await new Promise((resolve) => setTimeout(resolve, LEASE_WAIT_POLL_MS));
+            if (signal?.aborted) return 0;
             acquisition = acquireLeaseWithAcquisition(db, holderId, leaseKey);
         }
     }
@@ -461,6 +466,7 @@ async function runDomainGroup(
         for (const due of [...group].sort((a, b) =>
             compareTaskOrder(a.config.task, b.config.task),
         )) {
+            if (signal?.aborted) break;
             // Refresh at each task boundary so setup and gated siblings cannot
             // consume the next task's entire lease before its heartbeat starts.
             if (!reacquireOwnedLease(db, holderId, leaseKey, acquisition.generation)) {
@@ -533,6 +539,7 @@ async function runDomainGroup(
                 outcome = { status: "failed", transient: true, error: String(error) };
             }
 
+            if (signal?.aborted) break;
             const finishedAt = Date.now();
             if (outcome.status === "skipped") {
                 advanceAfterRun(
@@ -625,9 +632,7 @@ export interface ManualRunResult {
  * Still advances next_due_at on completion so the manual run resets the cadence.
  */
 export async function runManualDream(
-    deps: Omit<RunDueTasksDeps, "now"> & {
-        task?: DreamTaskName;
-    },
+    deps: Omit<RunDueTasksDeps, "now"> & { task?: DreamTaskName; signal?: AbortSignal },
 ): Promise<ManualRunResult> {
     const now = Date.now();
     const result: ManualRunResult = {
@@ -641,7 +646,7 @@ export async function runManualDream(
         backlogAfter: {},
     };
 
-    if (!isUsableProjectIdentity(deps.projectIdentity)) return result;
+    if (deps.signal?.aborted || !isUsableProjectIdentity(deps.projectIdentity)) return result;
     // The same per-task settings gate as scheduled runs: a forced project-memory
     // task still honors the project's memory opt-out, while docs, smart-note and
     // user-memory tasks stay available with memory off.
@@ -720,6 +725,7 @@ export async function runManualDream(
                 forceGate,
                 ignoreSchedule: true,
                 leaseWaitMs: MANUAL_RUN_LEASE_WAIT_MS,
+                signal: deps.signal,
                 onRan: (t, detail, backlog) => {
                     result.ran.push(t);
                     if (detail) result.details?.push(detail);
@@ -735,6 +741,7 @@ export async function runManualDream(
             }),
         ),
     );
+    if (deps.signal?.aborted) return result;
     result.backlogAfter = {
         ...getDreamTaskBacklogs(deps.db, deps.projectIdentity, selectedTaskNames),
         ...runLocalBacklogs,
@@ -749,6 +756,7 @@ export async function runManualDream(
  * counts tasks that pass the pre-lease gate, excluding slots another scheduler consumed.
  */
 export async function runDueTasksForProject(deps: RunDueTasksDeps): Promise<number> {
+    if (deps.signal?.aborted) return 0;
     // A blank identity is an unresolved directory, not a project; running tasks
     // for it would read and write project-scoped rows under the key "".
     if (!isUsableProjectIdentity(deps.projectIdentity)) return 0;
@@ -828,5 +836,6 @@ export async function runDueTasksForProject(deps: RunDueTasksDeps): Promise<numb
     const staleSlots = await Promise.all(
         [...groups.values()].map((group) => runDomainGroup(deps, group)),
     );
+    if (deps.signal?.aborted) return 0;
     return gated.length - staleSlots.reduce((total, count) => total + count, 0);
 }

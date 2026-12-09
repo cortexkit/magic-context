@@ -16,8 +16,8 @@ import { materializeM0 } from "./inject-compartments";
 // already holds a transaction on the connection (the OpenCode 2 manual-compact
 // staging renders inside one and rolls it back) needs both to nest as
 // savepoints, because SQLite refuses a nested BEGIN and a COMMIT would end the
-// caller's transaction. Every other caller must see exactly the statements it
-// saw before nesting existed.
+// caller's transaction. The ordinary fold keeps one writer; its head and
+// saved-change counter must commit together inside that writer.
 
 const SESSION = "materialize-nesting-session";
 const databases: Database[] = [];
@@ -118,7 +118,7 @@ function storedHead(db: Database) {
 }
 
 describe("materializeM0 transaction boundaries", () => {
-    it("an ordinary fold runs exactly the statements it ran before nesting existed", () => {
+    it("an ordinary fold records the head and its saved-change counter under one writer", () => {
         const db = store();
         const recording = recordStatements(db);
         try {
@@ -248,12 +248,16 @@ describe("materializeM0 transaction boundaries", () => {
     }
 });
 
-// Recorded on the commit before the boundaries could nest (MC_RECORD_FOLD_STATEMENTS=1).
+// Recorded with MC_RECORD_FOLD_STATEMENTS=1, including the saved-change write.
 const BASE_TRANSACTION_CONTROL: string[] = [
     "exec BEGIN",
     "exec COMMIT",
     "exec BEGIN IMMEDIATE",
     "exec SAVEPOINT mc_tx_sp",
+    "exec SAVEPOINT mc_tx_sp",
+    "exec RELEASE mc_tx_sp",
+    "exec SAVEPOINT mc_tx_sp",
+    "exec RELEASE mc_tx_sp",
     "exec RELEASE mc_tx_sp",
     "exec SAVEPOINT mc_tx_sp",
     "exec RELEASE mc_tx_sp",
@@ -262,8 +266,8 @@ const BASE_TRANSACTION_CONTROL: string[] = [
     "exec COMMIT",
 ];
 const BASE_STATEMENTS = {
-    count: 77,
-    sha256: "afe634e609ef4c78e49fdbaa08a0a1736dc86274bdda2a920f5369c45d15a480",
+    count: 128,
+    sha256: "92dd7e4e5dfd51e409322788ba25b1c270e0caf70fe2fac884602b266bad9ae1",
 };
 
 // The write section's helper must return holding the write lock, whichever way

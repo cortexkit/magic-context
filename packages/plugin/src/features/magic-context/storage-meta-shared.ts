@@ -4,6 +4,7 @@ import { piModelRefToCanonical } from "../../shared/harness-provider-map";
 import { type Database, prepareCachedStatement, type Statement } from "../../shared/sqlite";
 import { SESSION_RENDER_CACHE_COLUMNS, writeSessionRenderCache } from "./storage-session-cache";
 import { writeSessionMetaCollection } from "./storage-session-collections";
+import { raiseForHeadWrite, readStoredHead } from "./storage-unserved-rewrite";
 import type { SessionMeta } from "./types";
 
 /** Read the boundary's coverage in the same SELECT as the cached summary. */
@@ -554,6 +555,7 @@ export function persistCachedM0(
     // decision. Commit it in the same transaction as the bytes it identifies.
     db.transaction(() => {
         ensureSessionMetaRow(db, sessionId);
+        const before = readStoredHead(db, sessionId);
         writeSessionRenderCache(db, sessionId, "cached_m0_bytes", Buffer.from(payload.m0Bytes));
         writeSessionRenderCache(
             db,
@@ -604,6 +606,7 @@ export function persistCachedM0(
             payload.projectIdentity ?? null,
             sessionId,
         );
+        raiseForHeadWrite(db, sessionId, before);
     }).immediate();
 }
 

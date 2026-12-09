@@ -7,6 +7,7 @@ import { updateSessionMeta } from "@magic-context/core/features/magic-context/st
 import { __test as decisions } from "@magic-context/core/features/magic-context/transform-decision-log";
 import { resetLkgSlotsForTest } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { Database } from "@magic-context/core/shared/sqlite";
+import { beginTestWriterLock } from "@magic-context/core/shared/sqlite-writer-lock-test-support";
 import {
 	__test,
 	clearContextHandlerSession,
@@ -247,11 +248,11 @@ test("WITNESS: frozen unresolved thinking must not price cleanup on unchanged re
 				contextWindow: 1000000,
 			}),
 		});
-		if (busy) {
-			db.exec("PRAGMA busy_timeout=0");
-			locker.exec("BEGIN IMMEDIATE");
-		}
 		try {
+			if (busy) {
+				db.exec("PRAGMA busy_timeout=0");
+				await beginTestWriterLock(locker);
+			}
 			const result = await handler(
 				{ messages: messages as never[] },
 				ctx as never,

@@ -30,6 +30,27 @@ Subagent sessions (delegated workers and historian or Dreamer child sessions) ge
 
 Subagents are driven by a parent agent, have bounded lifetimes, and often run in parallel. Turning on the full feature set in each subagent would create redundant work and per-agent cache churn.
 
+A session counts as a subagent only when the host says so: an OpenCode child session, or a native Oh My Pi child. A session the host does not mark is an ordinary primary session, however it was started.
+
+### Pi: children of the `pi-subagents` extension
+
+The third-party [`pi-subagents`](https://github.com/nicobailon/pi-subagents) extension starts child sessions that Pi does not mark as subagents, so Magic Context never applies the subagent mode to them. What a child gets depends only on whether the extension loads Magic Context into it. Measured with Pi 1.8.0 and pi-subagents 0.90.0 on Linux:
+
+| Child | Magic Context loaded | Result |
+|-------|:---:|--------|
+| Background child, default extension loading | ✓ | A primary session of its own: historian, compartments, all tools, the project's memory (read and write). It keeps that state across a resume and a restart. |
+| Background child whose agent sets `extensions: []` | | Not managed by Magic Context. |
+| Foreground (in-process) child, default | | Not managed by Magic Context: pi-subagents does not load ambient extensions into foreground children. |
+| Foreground child whose agent lists the Magic Context entry in `extensions` | ✓ | A primary session of its own. |
+
+Three consequences:
+
+- A child without Magic Context has no context management at all when Pi's `compaction.enabled` is `false`. That setting is global (or per trusted project) in Pi, and pi-subagents passes the same settings to every child, so it cannot be turned back on for one agent. Keep such tasks short, or load Magic Context in them.
+- A background child that loads Magic Context shares the project's memory with its parent and writes to the same store. In testing, a parent and a child working at the same time on one store ran without conflicts.
+- In a background child the historian starts Pi as a helper process by name, so the `pi` executable must be on the runner's `PATH` (it is when you start Pi from a shell where `pi` resolves). If it is not, `/ctx-status` in the child shows the historian failing and the child gets no compartments.
+
+To leave Magic Context out of one agent's background children, set `"subagents": {"agentOverrides": {"<agent>": {"extensions": []}}}` in the pi-subagents settings. Magic Context's own helper processes (historian, Dreamer) are separate from all of this: they are marked by Magic Context itself and never run the full plugin.
+
 ### Compaction-off mode
 
 Set `compaction.enabled: false` in the user-level `magic-context.jsonc` and restart the harness. Memory, docs, user-profile, key-file, notes, search, expand, and raw-message indexing stay live through additive injection. The transform remains registered, but Magic Context stops managing context: it creates no new tags or compartments, writes no Magic Context boundary markers, performs no folds, drops, strips, splices, heuristic or emergency reclaim, synthetic context-management injection, temporal markers, nudges, or blocking. `ctx_reduce` is unavailable; `ctx_expand` remains available. The harness's native compaction may run, but this setting does not enable it. `fail_closed_blocking` is inert: a failed transform passes input messages through.

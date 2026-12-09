@@ -31,7 +31,7 @@ describe("two-pass prompt fixes", () => {
     test("one-pass prompts stay pinned with exact continuation prefix", async () => {
         const first = turnOne(fixture);
         expect(lifecycleTextHash(historianSystemPrompt(false))).toBe(
-            "ce17011adfd826c7d89d19564caf15869921c99cbd33b2a636d616218550075b",
+            "96dc630730c5f1fa0c01a72560a835ac4c3abd75139a7697f53d1986240b1b68",
         );
         expect(
             lifecycleTextHash(

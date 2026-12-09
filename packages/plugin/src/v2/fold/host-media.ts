@@ -18,8 +18,8 @@
  *    the host's own `Media.base64(data, mediaType)` does when it renders a stored row.
  * 2. The host's own schema, reached from a draft message's class:
  *    `fields.content.value` (the content-part union) → the member whose `type` is the
- *    literal "media" → `fields.media` (`Media.AssetSchema`) → `ast.encoding[0]
- *    .transformation.decode`. OpenCode 2.0.22 (Effect 4.0.0-rc.112) exposes a getter whose
+ *    literal "media" → the schema tree (`Media.AssetSchema.ast`) → `encoding[0].transformation.decode`.
+ *    OpenCode 2.0.22 (Effect 4.0.0-rc.112) exposes a getter whose
  *    `run(some(encoded), {})` returns `Success(some(asset))`. OpenCode 2.2.3 (Effect 4.0.6)
  *    uses a plain `{ _tag: "Transform", transform }` getter whose `transform(encoded)`
  *    returns the asset directly. Both invoke the host's `new Asset(encoded)`. Other getter
@@ -47,51 +47,61 @@ function isClassInstance(value: unknown): value is object {
 }
 
 let rememberedAssetClass: AssetConstructor | undefined;
-/** The `media` field schema of the host's media content part (`Media.AssetSchema`). */
-let rememberedAssetSchema: Part | undefined;
-/** Per message class: its media field schema, or null when its content has no media member. */
-const assetSchemaByClass = new WeakMap<object, Part | null>();
+/** The schema tree for the `media` field (`Media.AssetSchema.ast`). */
+let rememberedAssetAST: Part | undefined;
+/** Per message class: its asset schema AST, or null when its content has no media member. */
+const assetASTByClass = new WeakMap<object, Part | null>();
 
 /** Test hook: forget what earlier drafts taught this process. */
 export function resetHostMediaForTests(): void {
     rememberedAssetClass = undefined;
-    rememberedAssetSchema = undefined;
+    rememberedAssetAST = undefined;
 }
 
-/**
- * The `media` field schema of the content-part union member whose `type` is the literal
- * "media", reached from a host message class; undefined when the class has no such member.
- */
-function assetSchemaOf(messageClass: object): Part | undefined {
-    const known = assetSchemaByClass.get(messageClass);
+function mediaAssetAST(member: unknown): Part | undefined {
+    const schema = member as Part | undefined;
+    const fields = schema?.fields as Part | undefined;
+    const typeAST = (fields?.type as Part | undefined)?.ast as Part | undefined;
+    if (typeAST?.literal === "media") {
+        const ast = (fields?.media as Part | undefined)?.ast;
+        if (isRecord(ast)) return ast;
+    }
+
+    // The codec that accepts legacy provider metadata in OpenCode 2.4.6 does not
+    // expose .fields. Its decoded schema tree still describes the media part and its asset.
+    const properties = (schema?.ast as Part | undefined)?.propertySignatures;
+    if (!Array.isArray(properties)) return undefined;
+    const discriminator = properties.find((field) => field?.name === "type")?.type;
+    if (discriminator?.literal !== "media") return undefined;
+    const asset = properties.find((field) => field?.name === "media")?.type;
+    return isRecord(asset) ? asset : undefined;
+}
+
+/** Find the asset schema in a host message class's content union. */
+function assetASTOf(messageClass: object): Part | undefined {
+    const known = assetASTByClass.get(messageClass);
     if (known !== undefined) return known ?? undefined;
     const fields = (messageClass as Part).fields as Part | undefined;
     const union = (fields?.content as Part | undefined)?.value as Part | undefined;
     const members = union?.members;
-    const mediaPart = Array.isArray(members)
-        ? (members.find((member) => {
-              const memberFields = (member as Part | undefined)?.fields as Part | undefined;
-              const literal = ((memberFields?.type as Part | undefined)?.ast as Part | undefined)
-                  ?.literal;
-              return literal === "media";
-          }) as Part | undefined)
-        : undefined;
-    const media = (mediaPart?.fields as Part | undefined)?.media;
-    // Effect schemas can be callable, so a function counts as a schema object here.
-    const schema =
-        (typeof media === "object" && media !== null) || typeof media === "function"
-            ? (media as Part)
-            : undefined;
-    assetSchemaByClass.set(messageClass, schema ?? null);
-    return schema;
+    if (Array.isArray(members)) {
+        for (const member of members) {
+            const ast = mediaAssetAST(member);
+            if (!ast) continue;
+            assetASTByClass.set(messageClass, ast);
+            return ast;
+        }
+    }
+    assetASTByClass.set(messageClass, null);
+    return undefined;
 }
 
 /** Learn the host's media schema and, when present, its `Media.Asset` class from a draft. */
 export function rememberHostMedia(messages: ReadonlyArray<unknown>): void {
     for (const message of messages) {
-        if (rememberedAssetClass && rememberedAssetSchema) return;
+        if (rememberedAssetClass && rememberedAssetAST) return;
         if (!isClassInstance(message)) continue;
-        rememberedAssetSchema ??= assetSchemaOf(Object.getPrototypeOf(message).constructor);
+        rememberedAssetAST ??= assetASTOf(Object.getPrototypeOf(message).constructor);
         if (rememberedAssetClass) continue;
         const content = (message as Part).content;
         if (!Array.isArray(content)) continue;
@@ -108,9 +118,8 @@ export function rememberHostMedia(messages: ReadonlyArray<unknown>): void {
 
 function decodeThroughHostSchema(encoded: Part & { source: Part }): object | string {
     const source = encoded.source;
-    const assetSchema = rememberedAssetSchema;
-    if (!assetSchema) return "no host message schema with a media member seen";
-    const encoding = (assetSchema.ast as Part | undefined)?.encoding;
+    if (!rememberedAssetAST) return "no host message schema with a media member seen";
+    const encoding = rememberedAssetAST.encoding;
     const decode = Array.isArray(encoding)
         ? ((encoding[0] as Part | undefined)?.transformation as Part | undefined)?.decode
         : undefined;

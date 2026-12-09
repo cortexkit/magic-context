@@ -208,6 +208,7 @@ async function createOc2ContextFixture(
         instructions = true,
         temporal = true,
         host = "2.0.22" as HostVersion,
+        appVersion = undefined as string | undefined,
         protectedTokens = 4000,
         /** The model's limits as the host reports them (`limit.input` caps the prompt). */
         limit = { context: 1000000 } as { context: number; input?: number; output?: number },
@@ -215,6 +216,7 @@ async function createOc2ContextFixture(
         configOverrides = {} as Record<string, unknown>,
         listModels = undefined as V2Context["model"]["list"] | undefined,
         mockStorageBoot = true,
+        degradedStorageBoot = false,
         eventStream = (_options: { signal: AbortSignal }): AsyncIterable<unknown> =>
             (async function* () {})(),
     } = {},
@@ -268,7 +270,13 @@ async function createOc2ContextFixture(
         config,
     } as ReturnType<typeof configLoader.loadPluginConfigDetailed>);
     const probe = mockStorageBoot
-        ? spyOn(storageGate, "probeV2StorageAtBoot").mockResolvedValue(db)
+        ? spyOn(storageGate, "probeV2StorageAtBoot").mockImplementation(async (gate) => {
+              if (!degradedStorageBoot) return db;
+              spyOn(gate, "probe").mockResolvedValue(db);
+              spyOn(gate, "current").mockReturnValue(db);
+              spyOn(gate, "require").mockReturnValue(db);
+              return undefined;
+          })
         : undefined;
     const logs = spyOn(logger, "sessionLog");
     fixtureSpies.push(load, logs);
@@ -277,6 +285,7 @@ async function createOc2ContextFixture(
     let hooks = new Map<string, (draft: SessionContext) => Promise<void>>();
     let duties: Awaited<ReturnType<typeof registerContext>> | undefined;
     const hostContext = {
+        app: { version: appVersion },
         location: { directory: root },
         agent: { transform: async () => {}, reload: async () => {} },
         model: {
@@ -426,10 +435,14 @@ async function createOc2ContextFixture(
     // release's module graph loaded by a test (see `useRelease`).
     let release: (context: V2Context) => ReturnType<typeof registerContext> = registerContext;
     const cleanups: (() => Promise<void> | void)[] = [];
-    const disposeHook = async () => {
+    const disposeHook = async (deadline?: number) => {
         const current = duties;
         duties = undefined;
-        await current?.dispose();
+        await current?.dispose(deadline);
+    };
+    teardown.stop = async () => {
+        await disposeHook();
+        for (const cleanup of cleanups.splice(0)) await cleanup();
     };
     teardown.stop = async () => {
         await disposeHook();

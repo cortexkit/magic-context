@@ -81,6 +81,7 @@ function fixture() {
 			} as never,
 			next as never,
 		);
+		return convertEntriesToRawMessages(next.sessionManager.getBranch());
 	};
 	const search = (query: string) =>
 		unifiedSearch(db, sessionId, process.cwd(), query, {
@@ -145,6 +146,23 @@ it("message search hides abandoned rows while a tree rebuild waits for boot quie
 		await dispatchIndexTimers(250);
 		expect(isSessionReconciled(sessionId)).toBe(true);
 		expect(await search("survivorquartz")).toHaveLength(1);
+	} finally {
+		db.close();
+	}
+});
+
+it("switching away preserves the pending authoritative clear for the return pass", async () => {
+	const { db, navigate, search } = fixture();
+	try {
+		setBootQuietPeriodForTests(Date.now() - BOOT_QUIET_MS + 250);
+		const active = await navigate();
+		clearContextHandlerSession(sessionId);
+		scheduleReconciliation(db, sessionId, () => active);
+		const beforeClear = await search("abandonedzephyr");
+		await dispatchIndexTimers(250);
+		expect(beforeClear).toEqual([]);
+		expect(await search("abandonedzephyr")).toEqual([]);
+		expect(await search("replacement")).toHaveLength(1);
 	} finally {
 		db.close();
 	}

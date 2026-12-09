@@ -11,6 +11,8 @@ import { getLastIndexedOrdinal } from "../../features/magic-context/message-inde
 import {
     __resetMessageIndexAsyncForTests,
     getMessageIndexQueueHeapStats,
+    isMessageIndexSearchable,
+    scheduleClearAndReindex,
 } from "../../features/magic-context/message-index-async";
 import { searchMessageHistory } from "../../features/magic-context/search";
 import {
@@ -37,7 +39,9 @@ import {
 } from "../../features/magic-context/temporal-decisions";
 import { registerActiveCompartmentRun } from "../../hooks/magic-context/compartment-runner";
 import { getServedRecordForTest } from "../../hooks/magic-context/served-check";
+import * as bootQuiet from "../../plugin/boot-quiet";
 import { setBootQuietPeriodForTests } from "../../plugin/boot-quiet";
+import * as reusableWorker from "../../shared/reusable-worker";
 import { contentTagOwnerMessageId } from "../../shared/tag-owner-id";
 import { openTestDb } from "../../shared/test-db";
 import { createCtxReduceTools } from "../../tools/ctx-reduce/tools";
@@ -94,6 +98,77 @@ function eventBus() {
         },
     };
 }
+
+test("deleting a session after FTS projection prevents the page from writing", async () => {
+    __resetMessageIndexAsyncForTests();
+    const events = eventBus();
+    const fixture = await oc2ContextFixture(1096, {
+        temporal: false,
+        instructions: false,
+        eventStream: events.stream,
+    });
+    setBootQuietPeriodForTests(null);
+    const queued: Array<() => void> = [];
+    const schedule = spyOn(bootQuiet, "scheduleAfterBootQuiet").mockImplementation((work) => {
+        queued.push(work);
+        return setTimeout(() => {}, 0);
+    });
+    const release = new Int32Array(new SharedArrayBuffer(12));
+    let cancelled: Int32Array | undefined;
+    const reuse = reusableWorker.reuseWorker;
+    const workers = spyOn(reusableWorker, "reuseWorker").mockImplementation(
+        (entry, options, idle) => {
+            if (options.workerData?.job !== "fts-reconciliation")
+                return reuse(entry, options, idle);
+            const worker = reuse(
+                new URL("./message-index-gated-worker.fixture.ts", import.meta.url),
+                { ...options, workerData: { ...options.workerData, gate: release.buffer } },
+                idle,
+            );
+            const post = worker.postMessage.bind(worker);
+            worker.postMessage = (message: unknown) => {
+                if (message && typeof message === "object" && "input" in message) {
+                    const input = message.input as { cancelled?: SharedArrayBuffer };
+                    if (input.cancelled) cancelled = new Int32Array(input.cancelled);
+                }
+                post(message);
+            };
+            return worker;
+        },
+    );
+    try {
+        try {
+            await fixture.pass();
+            for (const work of queued.splice(0)) work();
+            while (!Atomics.load(release, 2) && getMessageIndexQueueHeapStats().queueLength > 0)
+                await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(Atomics.load(release, 2)).toBe(1);
+            scheduleClearAndReindex(fixture.db, fixture.session, () => []);
+            expect(isMessageIndexSearchable(fixture.session)).toBe(false);
+            const deleted = events.emit({
+                type: "session.deleted",
+                data: { sessionID: fixture.session },
+            });
+            await deleted;
+            expect(isMessageIndexSearchable(fixture.session)).toBe(true);
+            expect(cancelled && Atomics.load(cancelled, 0)).toBe(1);
+        } finally {
+            Atomics.store(release, 1, 1);
+            Atomics.notify(release, 1);
+            workers.mockRestore();
+            schedule.mockRestore();
+        }
+        await drained();
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
+    } finally {
+        try {
+            await drained();
+        } finally {
+            await fixture.cleanup();
+            __resetMessageIndexAsyncForTests();
+        }
+    }
+});
 
 async function drained() {
     const deadline = performance.now() + 10000;

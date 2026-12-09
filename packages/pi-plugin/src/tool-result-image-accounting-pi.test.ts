@@ -7,7 +7,10 @@ import { toolReclaimDistanceEntries } from "@magic-context/core/hooks/magic-cont
 import type { Database } from "@magic-context/core/shared/sqlite";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import { tagTranscript } from "@magic-context/core/shared/tag-transcript";
-import { piToolImageCostTokens } from "./pi-overflow-recovery";
+import {
+	piRecoveryToolImageTokens,
+	piToolImageCostTokens,
+} from "./pi-overflow-recovery";
 import { estimatePiOutgoingInputTokens } from "./pi-raw-fallback";
 import {
 	PI_NON_VISION_TOOL_IMAGE_PLACEHOLDER,
@@ -23,6 +26,66 @@ import { createPiTranscript } from "./transcript-pi";
 
 // A generated image as Pi carries it: several hundred kilobytes of base64.
 const IMAGE_DATA = "iVBORw0KGgo".repeat(60_000);
+
+describe("serialized image credit in provider-overflow recovery", () => {
+	const image = (data: unknown) => ({
+		type: "image",
+		mimeType: "image/png",
+		data,
+	});
+
+	it.each([
+		[
+			"adds the 35-token envelope to an empty image",
+			"toolResult",
+			[image("")],
+			35,
+		],
+		[
+			"rounds 0.70 tokens per data character plus the envelope",
+			"toolResult",
+			[image("AAAAAAAA")],
+			41,
+		],
+		[
+			"credits the envelope for each image",
+			"toolResult",
+			[image("AAAA"), image("AAAAAAAAAAAAAAAA")],
+			84,
+		],
+		[
+			"ignores text even when it carries a data field",
+			"toolResult",
+			[{ type: "text", text: "caption", data: "AAAA" }],
+			undefined,
+		],
+		[
+			"ignores a non-image block containing an image",
+			"toolResult",
+			[{ type: "resource", content: [image("AAAA")] }],
+			undefined,
+		],
+		[
+			"ignores an assistant-role image",
+			"assistant",
+			[image("AAAA")],
+			undefined,
+		],
+		[
+			"currently credits only the envelope for malformed non-string data",
+			"toolResult",
+			[image({ length: 1_000 })],
+			35,
+		],
+	])("%s", (_description, role, content, expected) => {
+		const credit = piRecoveryToolImageTokens([
+			{ role, toolCallId: "call", content },
+		]);
+		expect([...credit]).toEqual(
+			expected === undefined ? [] : [["call", expected]],
+		);
+	});
+});
 
 it.each([
 	[true, true, STRIPPED_IMAGE_MARKER],

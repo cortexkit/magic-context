@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { TestHarness } from "../src/harness";
@@ -172,5 +173,5 @@ async function witness(bank: boolean): Promise<void> {
     }
 }
 
-test("OpenCode 1 verify-broad refuses tools on finalize and banks its answer above the hard limit", () => witness(true), 25_000);
-test("OpenCode 1 verify-broad stops after the second finalize refusal without banking verdicts", () => witness(false), 25_000);
+hostTest("OpenCode 1 verify-broad refuses tools on finalize and banks its answer above the hard limit", () => witness(true), 25_000);
+hostTest("OpenCode 1 verify-broad stops after the second finalize refusal without banking verdicts", () => witness(false), 25_000);

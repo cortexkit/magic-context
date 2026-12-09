@@ -25,7 +25,13 @@ import { resolveProjectIdentity } from "@magic-context/core/features/magic-conte
 import { promoteSessionFactsDurable } from "@magic-context/core/features/magic-context/memory/promotion";
 import { getMemoriesByProject } from "@magic-context/core/features/magic-context/memory/storage-memory";
 import { runMigrations } from "@magic-context/core/features/magic-context/migrations";
-import { updateSessionMeta } from "@magic-context/core/features/magic-context/storage";
+import {
+	getHistorianFailureState,
+	getPendingOps,
+	insertTag,
+	loadProtectedTailMeta,
+	updateSessionMeta,
+} from "@magic-context/core/features/magic-context/storage";
 import { initializeDatabase } from "@magic-context/core/features/magic-context/storage-db";
 import {
 	getOverflowState,
@@ -55,6 +61,7 @@ import {
 	consumePendingMaterialization,
 } from "../context-handler";
 import { resolveHistorianFromConfig } from "../index";
+import { __setPiHarnessKindForTesting } from "../pi-harness-kind";
 import { buildPiHistorianCommandOptions } from "../pi-historian-command-options";
 import { recordPiProvenFloorModel } from "../pi-proven-floor";
 import {
@@ -774,12 +781,201 @@ describe("Pi /ctx-wrapup", () => {
 	});
 
 	it.each([
-		[8, 100_000],
-		[24, 100],
-	])("persists tokens and covers the full target with the real Pi historian (%i messages, %i tokens)", async (messageCount, historianChunkTokens) => {
+		["unchanged input", null, "", true, false],
+		[
+			"same-length published edit",
+			2,
+			"message X alpha beta gamma delta",
+			false,
+			false,
+		],
+		[
+			"different-length published edit",
+			2,
+			"longer replacement in published history",
+			false,
+			false,
+		],
+		["edit outside the requested range", 8, "edited live tail", true, false],
+		[
+			"edit to the first message of the summary",
+			1,
+			"Changed first message",
+			false,
+			false,
+		],
+		[
+			"edit to the last message of the summary",
+			2,
+			"Changed last message",
+			false,
+			false,
+		],
+		[
+			"same text at the same ordinal with a different id",
+			4,
+			null,
+			false,
+			false,
+		],
+		[
+			"OMP rewrites unrendered tool output, thinking and image",
+			null,
+			"",
+			true,
+			true,
+		],
+	] as const)("real wrapup handles %s", async (_case, ordinal, replacement, publishes, rewritesOmpContent) => {
+		const db = createDb();
+		const sessionId = "pi-wrapup-publication-input";
+		const entries = branch(8);
+		const thinking = { type: "thinking", thinking: "old reasoning" };
+		const image = { type: "image", mimeType: "image/png", data: "old image" };
+		const resultPart = { type: "text", text: "old unrendered output" };
+		const source = rewritesOmpContent
+			? [
+					{
+						...entries[0],
+						message: {
+							role: "assistant",
+							content: [
+								{ type: "text", text: entries[0].message.content },
+								thinking,
+								{
+									type: "toolCall",
+									id: "read-call",
+									name: "read",
+									arguments: { path: "test.txt" },
+								},
+							],
+						},
+					},
+					{
+						type: "message",
+						id: "read-result",
+						message: {
+							role: "toolResult",
+							toolName: "read",
+							toolCallId: "read-call",
+							content: [resultPart],
+						},
+					},
+					{
+						...entries[1],
+						message: {
+							role: "user",
+							content: [
+								{ type: "text", text: entries[1].message.content },
+								image,
+							],
+						},
+					},
+					...entries.slice(2),
+				]
+			: entries;
+		const project = resolveProjectIdentity("/tmp/pi-wrapup");
+		const readPublished = () => ({
+			compartments: getCompartments(db, sessionId),
+			memories: getMemoriesByProject(db, project),
+			drops: getPendingOps(db, sessionId),
+			marker: getPendingPiCompactionMarkerState(db, sessionId),
+		});
+		const run = mock(async (options: SubagentRunOptions) => {
+			const end = Number(
+				[...options.userMessage.matchAll(/Messages (\d+)-(\d+):/g)].at(-1)?.[2],
+			);
+			if (ordinal !== null) {
+				const entry = entries[ordinal - 1];
+				if (replacement === null) entry.id = "replacement-id";
+				else entry.message.content = replacement;
+			}
+			if (rewritesOmpContent) {
+				thinking.thinking = "cleared";
+				image.data = "new image";
+				resultPart.text = "new unrendered output";
+			}
+			return {
+				ok: true as const,
+				assistantText: `<compartment start="1" end="2" title="Pi wrapup head"><p1>Summarized the first two messages.</p1></compartment><compartment start="3" end="${end}" title="Pi wrapup tail"><p1>Summarized the remaining messages.</p1></compartment>\n<PROJECT_RULES>\n* [at_compartment=1 messages=1] Preserve the previously published history.\n</PROJECT_RULES>`,
+				durationMs: 1,
+			};
+		});
+		try {
+			if (rewritesOmpContent) __setPiHarnessKindForTesting("omp");
+			insertTag(db, sessionId, "m-1:p0", "message", 10, 1);
+			const before = readPublished();
+			const original =
+				ordinal === null ? undefined : { ...entries[ordinal - 1].message };
+			const originalId = ordinal === null ? undefined : entries[ordinal - 1].id;
+			const attempts = publishes ? 1 : 3;
+			for (let attempt = 1; attempt <= attempts; attempt++) {
+				if (ordinal !== null && original && originalId) {
+					entries[ordinal - 1].id = originalId;
+					entries[ordinal - 1].message.content = original.content;
+				}
+				await runPiWrapup(
+					pi().api,
+					deps(db, {
+						runner: {
+							harness: rewritesOmpContent ? "omp" : "pi",
+							run,
+						} as SubagentRunner,
+						runPiHistorianForWrapup: undefined,
+						historianChunkTokens: 100_000,
+						memoryEnabled: true,
+						autoPromote: true,
+					}),
+					ctx(sessionId, source),
+					sessionId,
+					2,
+				);
+				expect(run).toHaveBeenCalledTimes(attempt);
+				if (publishes) {
+					expect(
+						readPublished().compartments.map((item) => item.title),
+					).toEqual(["Pi wrapup head", "Pi wrapup tail"]);
+					expect(readPublished().marker?.ordinal).toBe(6);
+					expect(readPublished().drops.map((op) => op.tagId)).toEqual([1]);
+					expect(readPublished().memories.map((item) => item.content)).toEqual([
+						"Preserve the previously published history.",
+					]);
+				} else {
+					expect(readPublished()).toEqual(before);
+					expect(getHistorianFailureState(db, sessionId).failureCount).toBe(
+						attempt === 3 ? 1 : 0,
+					);
+					const drain = loadProtectedTailMeta(db, sessionId);
+					expect(drain.protectedTailDrainTokens).toBe(0);
+					if (attempt < 3) expect(drain.historianDrainFailureAt).toBe(0);
+					else expect(drain.historianDrainFailureAt).toBeGreaterThan(0);
+				}
+			}
+		} finally {
+			if (rewritesOmpContent) __setPiHarnessKindForTesting(undefined);
+			consumeDeferredHistoryRefresh(sessionId);
+			consumeDeferredMaterialization(sessionId);
+			consumePendingMaterialization(sessionId);
+			closeQuietly(db);
+		}
+	});
+
+	it.each([
+		[8, 100_000, false],
+		[24, 100, false],
+		[24, 100, true],
+	] as const)("persists tokens and covers the full target with the real Pi historian (%i messages, %i tokens, edit discarded summary: %s)", async (messageCount, historianChunkTokens, editDiscarded) => {
 		const db = createDb();
 		try {
-			const sessionId = `pi-wrapup-persisted-tokens-${messageCount}`;
+			const sessionId = `pi-wrapup-persisted-tokens-${messageCount}-${editDiscarded}`;
+			const entries = branch(messageCount).map((entry, index) => ({
+				...entry,
+				message: {
+					role: index % 2 === 0 ? "user" : "assistant",
+					content: [{ type: "text", text: entry.message.content }],
+				},
+			}));
+			let editedOrdinal: number | undefined;
+			let nextChunkSawEdit = false;
 			const runner = {
 				harness: "pi",
 				run: mock(async (options: SubagentRunOptions) => {
@@ -803,6 +999,16 @@ describe("Pi /ctx-wrapup", () => {
 						throw new Error("historian prompt did not include a message range");
 					const start = Number(range[1]);
 					const end = Number(range[2]);
+					if (editDiscarded && editedOrdinal === undefined) {
+						editedOrdinal = end;
+						entries[end - 1].message.content = [
+							{ type: "text", text: "Rewritten provisional text." },
+						];
+					} else if (start === editedOrdinal) {
+						nextChunkSawEdit = options.userMessage.includes(
+							"Rewritten provisional text.",
+						);
+					}
 					// Non-final chunks need lookahead so the runner can discard only the last compartment.
 					const head =
 						start < end
@@ -823,22 +1029,14 @@ describe("Pi /ctx-wrapup", () => {
 					runPiHistorianForWrapup: undefined,
 					historianChunkTokens,
 				}),
-				ctx(
-					sessionId,
-					branch(messageCount).map((entry, index) => ({
-						...entry,
-						message: {
-							role: index % 2 === 0 ? "user" : "assistant",
-							content: [{ type: "text", text: entry.message.content }],
-						},
-					})),
-				),
+				ctx(sessionId, entries),
 				sessionId,
 				2,
 			);
 
 			expect(result).toContain("## Magic Wrapup");
 			expect(result).not.toContain("## Magic Wrapup — Partial");
+			if (editDiscarded) expect(nextChunkSawEdit).toBe(true);
 			expect(getLastCompartmentEndMessage(db, sessionId)).toBe(
 				messageCount - 2,
 			);
@@ -959,24 +1157,28 @@ describe("Pi /ctx-wrapup", () => {
 			}
 		});
 
-		it("keeps the marker waiting when the branch it reads is empty", async () => {
+		it.each([
+			false,
+			true,
+		])("rechecks the covered input separately from the missing first kept entry (%s)", async (losesCoveredMessages) => {
 			const db = createDb();
 			try {
 				const sessionId = "pi-wrapup-offset-marker-empty";
 				seedShiftedHistory(db, sessionId);
 				const entries = offsetBranch();
-				// The branch reads normally while the historian summarizes, then
-				// reads empty for the marker step that follows the publish.
-				let branchGone = false;
+				let modelReturned = false;
 				const context = ctx(sessionId, entries) as unknown as {
 					sessionManager: { getBranch: () => unknown[] };
 				};
-				context.sessionManager.getBranch = () => (branchGone ? [] : entries);
+				context.sessionManager.getBranch = () =>
+					modelReturned
+						? entries.slice(0, losesCoveredMessages ? 0 : 10)
+						: entries;
 				const result = await runPiWrapup(
 					pi().api,
 					deps(db, {
 						runner: wrapupRunner(() => {
-							branchGone = true;
+							modelReturned = true;
 						}),
 						runPiHistorianForWrapup: undefined,
 						historianChunkTokens: 100_000,
@@ -987,6 +1189,11 @@ describe("Pi /ctx-wrapup", () => {
 				);
 
 				expect(result).toContain("## Magic Wrapup");
+				if (losesCoveredMessages) {
+					expect(getLastCompartmentEndMessage(db, sessionId)).toBe(OFFSET + 4);
+					expect(getPendingPiCompactionMarkerState(db, sessionId)).toBeNull();
+					return;
+				}
 				expect(getLastCompartmentEndMessage(db, sessionId)).toBe(OFFSET + 10);
 				expect(getPendingPiCompactionMarkerState(db, sessionId)).toMatchObject({
 					ordinal: OFFSET + 10,

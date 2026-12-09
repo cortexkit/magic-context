@@ -86,7 +86,7 @@ import {
     resolveOpenCodeWrapupWindow,
     WRAPUP_WINDOW_UNAVAILABLE,
 } from "../hooks/magic-context/event-resolvers";
-import { executeFlush } from "../hooks/magic-context/execute-flush";
+import { executeFlushCounted } from "../hooks/magic-context/execute-flush";
 import { formatEmbedStatusText } from "../hooks/magic-context/format-embed-status";
 import { getLiveNotificationParams } from "../hooks/magic-context/hook-handlers";
 import type { LiveSessionState } from "../hooks/magic-context/live-session-state";
@@ -1537,7 +1537,7 @@ export function registerRpcHandlers(
         if (!compactionEnabled) return { ok: true, message: compactionOffRefusal("ctx-flush") };
         const db = readDatabase();
         if (!db) return { ok: false, error: "db unavailable" };
-        const message = executeFlush(db, sessionId, {
+        const { message, dropped } = executeFlushCounted(db, sessionId, {
             deferToTransform: config.signed_thinking_hold === "on",
         });
         // The user asked for a full refresh, so signal all three one-shot sets:
@@ -1551,6 +1551,10 @@ export function registerRpcHandlers(
             sessionId,
             "user_flush",
         );
+        // Saved drops are rendered by every pass, so the pass carrying this
+        // flush is not held for signed thinking.
+        if (dropped > 0)
+            noteFlushedChange(liveSessionState.pendingMaterializationSessions, sessionId);
         return { ok: true, message };
     });
 
@@ -1694,6 +1698,9 @@ export function registerRpcHandlers(
     });
 }
 
-import { requestPendingMaterialization } from "../hooks/magic-context/pending-materialization";
+import {
+    noteFlushedChange,
+    requestPendingMaterialization,
+} from "../hooks/magic-context/pending-materialization";
 import { rescoreCommandErrorText } from "../hooks/magic-context/rescore-command";
 import { readCompartmentScoreVisibility } from "../hooks/magic-context/score-visibility";

@@ -1,7 +1,8 @@
 import { openTestDb } from "../src/test-db";
 /// <reference types="bun-types" />
 
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,7 +19,7 @@ if (!root || !resolve(root).startsWith(resolve(join(tmpdir(), "magic-context")) 
     throw new Error("Set MC_ISSUE_570_ROOT under the throwaway TMPDIR/magic-context tree");
 }
 for (const allowHomeProject of [true, false]) {
-    test(`OpenCode 1 home project with allow_home_project=${allowHomeProject}`, async () => {
+    hostTest(`OpenCode 1 home project with allow_home_project=${allowHomeProject}`, async () => {
         const originalHome = process.env.HOME;
         const mock = new MockProvider();
         const { baseURL } = await mock.start();
@@ -60,7 +61,7 @@ for (const allowHomeProject of [true, false]) {
                     usage: { input_tokens: 500, output_tokens: 200, cache_creation_input_tokens: 500 },
                 };
             });
-            const client = createOpencodeClient({ baseUrl: host.url });
+            const client = createOpencodeClient({ baseUrl: host.url, fetch: host.fetch });
             const created = await client.session.create({ query: { directory: env.workdir } });
             const sessionId = created.data?.id;
             if (!sessionId) throw new Error(`Session creation failed: ${JSON.stringify(created)}`);

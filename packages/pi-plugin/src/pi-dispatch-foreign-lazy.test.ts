@@ -177,3 +177,141 @@ test("entry-body replacement under a stable id is indexed incrementally", () => 
 		).toContain("session-content");
 	}
 });
+
+const openToolWindow =
+	"a message in the request sits inside an open tool exchange; this check cannot tell what added it";
+
+test.each([
+	{
+		label: "equal-row",
+		extraWire: [{ role: "user", content: "other" }],
+	},
+	{
+		label: "fewer-row",
+		extraWire: [],
+	},
+])("$label session-content mismatch classifies as rule=1 prepared-row and keeps session-match evidence", ({
+	extraWire,
+}) => {
+	const prior = {
+		...prompt,
+		content: "previous session message",
+		timestamp: 0,
+	};
+	const assistant = {
+		role: "assistant",
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		timestamp: 2,
+		content: [{ type: "text", text: "expected reply" }],
+		stopReason: "stop",
+	};
+	const output = [...managed, assistant];
+	const structure = piPreparedStructure(output, model);
+	const evidence = piForeignEvidence(
+		{ getEntries: () => [{ type: "message", id: "prior", message: prior }] },
+		[prompt],
+	);
+	piProtectPreparedRows(evidence, output, structure);
+	const payload = {
+		system: "system",
+		messages: [{ role: "user", content: prior.content }, ...extraWire],
+	};
+	const refusal = piCheckPreparedDispatch(
+		payload,
+		structure,
+		evidence,
+	).mismatch;
+	expect(refusal).toBeDefined();
+	expect(refusal).toContain(
+		`expectedRows=${output.length} actualRows=${payload.messages.length}`,
+	);
+	expect(refusal).toContain(
+		"foreign rule=1 reason=prepared-row count=0 chars=0",
+	);
+	expect(refusal).toContain(unattributed);
+	expect(refusal).not.toContain("session-content");
+});
+
+test.each([
+	{ label: "equal-row", extraExpected: [] },
+	{
+		label: "fewer-row",
+		extraExpected: [
+			{
+				role: "assistant",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				timestamp: 4,
+				content: [{ type: "text", text: "follow-up" }],
+				stopReason: "stop",
+			},
+		],
+	},
+])("$label tool-pair mismatch classifies as rule=1 prepared-row and keeps open-tool-window evidence", ({
+	extraExpected,
+}) => {
+	const call = {
+		role: "assistant",
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		timestamp: 2,
+		content: [
+			{
+				type: "toolCall",
+				id: "call_1",
+				name: "read",
+				arguments: { path: "file" },
+			},
+		],
+		stopReason: "toolUse",
+	};
+	const result = {
+		role: "toolResult",
+		toolCallId: "call_1",
+		toolName: "read",
+		content: [{ type: "text", text: "result" }],
+		timestamp: 3,
+	};
+	const output = [...managed, call, result, ...extraExpected];
+	const structure = piPreparedStructure(output, model);
+	const evidence = piForeignEvidence({ getEntries: () => [] }, [
+		prompt,
+		call,
+		result,
+	]);
+	piProtectPreparedRows(evidence, output, structure);
+	const payload = {
+		system: "system",
+		messages: [
+			...managed,
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "tool_use",
+						id: "call_1",
+						name: "read",
+						input: { path: "file" },
+					},
+				],
+			},
+			{ role: "user", content: "plain user replacement" },
+		],
+	};
+	const refusal = piCheckPreparedDispatch(
+		payload,
+		structure,
+		evidence,
+	).mismatch;
+	expect(refusal).toBeDefined();
+	expect(refusal).toContain(`expectedRows=${output.length} actualRows=3`);
+	expect(refusal).toContain(
+		"foreign rule=1 reason=prepared-row count=0 chars=0",
+	);
+	expect(refusal).toContain(openToolWindow);
+	expect(refusal).not.toContain("tool-pair");
+});

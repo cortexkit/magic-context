@@ -179,6 +179,9 @@ function buildV2Commands(rpc: MagicContextRpcServer, directory: string): V2Comma
                     ...(task ? { task } : {}),
                 });
                 if (reply.ok !== true) {
+                    if (reply.error === "reloading") {
+                        throw new Error("Magic Context was reloading. Run /ctx-dream again.");
+                    }
                     const error =
                         typeof reply.error === "string" ? reply.error : "dream request failed";
                     throw new Error(`Magic Context could not start the dream run: ${error}`);

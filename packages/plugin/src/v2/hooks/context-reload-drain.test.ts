@@ -1,12 +1,19 @@
 import { expect, jest, spyOn, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import * as rebase from "../../features/magic-context/store-generation-rebase";
 import * as tokenizer from "../../hooks/magic-context/read-session-formatting";
 import * as systemPrompt from "../../hooks/magic-context/system-prompt-hash";
+import * as logger from "../../shared/logger";
+import * as modelCache from "../../shared/models-dev-cache";
 import * as notifications from "../../shared/rpc-notifications";
+import * as legacyCleanup from "../hidden-child-cleanup";
+import { HIDDEN_CHILD_SWEEP_INTERVAL_MS } from "../hidden-child-sweep";
+import * as hiddenCompletion from "../hidden-completion";
 import { V2StoreReader, V2StoreReaderPool } from "../store-reader";
 import { type Oc2ContextFixture, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
+import { USAGE_EVENT_TYPES } from "./context";
 import { HiddenChildHook } from "./hidden-child";
 import { HEAD_IDS } from "./payload";
 import { V2ContextRefusal } from "./refusal";
@@ -361,16 +368,17 @@ test("compaction after disposal refuses without opening a reader", async () => {
     }
 });
 
-function pauseStorageProbe(barrier: Gate) {
+function pauseStorageProbe(barrier: Gate, probeAlreadyReady = false) {
     const original = storageGate.createV2StorageGate;
     let armed = false;
     const storage = spyOn(storageGate, "createV2StorageGate").mockImplementationOnce((options) => {
         const real = original(options);
         return {
             ...real,
-            probe: async () => {
-                if (armed) await barrier.pause();
-                return real.probe();
+            probe: () => {
+                if (!armed) return real.probe();
+                if (probeAlreadyReady) return barrier.pause().then(() => real.current());
+                return barrier.pause().then(() => real.probe());
             },
         };
     });
@@ -380,6 +388,193 @@ function pauseStorageProbe(barrier: Gate) {
         },
         restore: () => storage.mockRestore(),
     };
+}
+
+test.each([
+    "model list",
+    "model list rejects",
+    "limit refresh",
+] as const)("usage does not write when %s returns after give-up", async (window) => {
+    const barrier = gate();
+    const reply = Promise.withResolvers<string>();
+    const workerDone = Promise.withResolvers<void>();
+    let armed = false;
+    const original = modelCache.refreshModelLimitsFromApi;
+    const refresh = spyOn(modelCache, "refreshModelLimitsFromApi").mockImplementation(
+        async (...args) => {
+            if (armed && window === "limit refresh") await barrier.pause();
+            return original(...args);
+        },
+    );
+    const f = await oc2ContextFixture(1087, {
+        area,
+        limit: { context: 1_000_000 },
+        async listModels() {
+            if (armed && window !== "limit refresh") {
+                await barrier.pause();
+                if (window === "model list rejects") throw new Error("model catalog unavailable");
+            }
+            return [{ id: "gpt-4.1", providerID: "openai", limit: { context: 1_000_000 } }];
+        },
+        async *eventStream(options) {
+            if (!("types" in options) || options.types !== USAGE_EVENT_TYPES) return;
+            try {
+                const sessionID = await reply.promise;
+                yield { type: "model.updated" };
+                yield { type: "session.execution.succeeded", data: { sessionID } };
+            } finally {
+                workerDone.resolve();
+            }
+        },
+    });
+    try {
+        await f.pass();
+        f.respond(1, 120_000);
+        const tokens = () => getOrCreateSessionMeta(f.db, f.session).lastInputTokens;
+        const before = tokens();
+        refresh.mockClear();
+        armed = true;
+        reply.resolve(f.session);
+        await barrier.entered;
+        jest.useFakeTimers({ doNotFake: ["Date", "setImmediate"] });
+        const disposal = f.disposeHook();
+        try {
+            jest.advanceTimersByTime(5000);
+            await disposal;
+        } finally {
+            barrier.release();
+        }
+        await workerDone.promise;
+        expect(tokens()).toBe(before);
+        expect(refresh).toHaveBeenCalledTimes(window === "limit refresh" ? 1 : 0);
+    } finally {
+        barrier.release();
+        reply.resolve(f.session);
+        jest.useRealTimers();
+        refresh.mockRestore();
+        await f.cleanup();
+    }
+});
+
+test("legacy cleanup that returns after reload does not arm a sweep timer", async () => {
+    const barrier = gate();
+    const legacy = spyOn(legacyCleanup, "cleanupLegacyHiddenChildren").mockImplementationOnce(() =>
+        barrier.pause(),
+    );
+    const boot = spyOn(storageGate, "probeV2StorageAtBoot").mockResolvedValueOnce(undefined);
+    const f = await oc2ContextFixture(1085, { area, mockStorageBoot: false });
+    const interval = spyOn(globalThis, "setInterval");
+    const pass = f.pass().catch((error: unknown) => error);
+    try {
+        await atGate(barrier.entered, pass);
+        await f.disposeHook();
+        barrier.release();
+        await pass;
+        expect(
+            interval.mock.calls.filter(([, ms]) => ms === HIDDEN_CHILD_SWEEP_INTERVAL_MS),
+        ).toEqual([]);
+    } finally {
+        barrier.release();
+        await pass;
+        for (const { value } of interval.mock.results) clearInterval(value);
+        interval.mockRestore();
+        legacy.mockRestore();
+        boot.mockRestore();
+        await f.cleanup();
+    }
+});
+
+for (const phase of [
+    "before give-up",
+    "after give-up",
+    "after give-up before timer delivery",
+    "after a synchronous cleanup throw crosses the deadline",
+] as const) {
+    const late = phase !== "before give-up";
+    const syncThrow = phase === "after a synchronous cleanup throw crosses the deadline";
+    test(`in-flight usage ${late ? `does not write ${phase}` : "writes before give-up"}`, async () => {
+        const barrier = gate();
+        const storage = pauseStorageProbe(barrier, syncThrow);
+        const reply = Promise.withResolvers<string>();
+        const workerDone = Promise.withResolvers<void>();
+        let now = 0;
+        const create = hiddenCompletion.createV2HiddenCompletionExecutor;
+        const executor = syncThrow
+            ? spyOn(hiddenCompletion, "createV2HiddenCompletionExecutor").mockImplementationOnce(
+                  async (...args) => {
+                      const real = await create(...args);
+                      return {
+                          ...real,
+                          dispose: () => {
+                              void real.dispose();
+                              now = 5001;
+                              barrier.release();
+                              throw new Error("hidden cleanup crossed the deadline");
+                          },
+                      };
+                  },
+              )
+            : undefined;
+        const f = await oc2ContextFixture(1088, {
+            area,
+            async *eventStream(options) {
+                if (!("types" in options) || options.types !== USAGE_EVENT_TYPES) return;
+                try {
+                    const sessionID = await reply.promise;
+                    yield { type: "session.execution.succeeded", data: { sessionID } };
+                } finally {
+                    workerDone.resolve();
+                }
+            },
+        });
+        let disposal: Promise<void> | undefined;
+        let releasePool: (() => void) | undefined;
+        let clock: ReturnType<typeof spyOn<typeof performance, "now">> | undefined;
+        const closeWhenIdle = V2StoreReaderPool.prototype.closeWhenIdle;
+        const drain = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle").mockImplementation(
+            function (this: V2StoreReaderPool, timeout) {
+                if (late) releasePool = this.hold();
+                return closeWhenIdle.call(this, timeout);
+            },
+        );
+        try {
+            await f.pass();
+            f.respond(1, 120_000);
+            const tokens = () => getOrCreateSessionMeta(f.db, f.session).lastInputTokens;
+            const previous = tokens();
+            storage.arm();
+            reply.resolve(f.session);
+            await barrier.entered;
+            jest.useFakeTimers({ doNotFake: ["Date", "setImmediate"] });
+            if (syncThrow) {
+                clock = spyOn(performance, "now").mockImplementation(() => now);
+            } else if (phase === "after give-up before timer delivery") {
+                clock = spyOn(performance, "now").mockReturnValue(5001).mockReturnValueOnce(0);
+            }
+            disposal = f.disposeHook();
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            if (late) {
+                if (!clock) jest.advanceTimersByTime(5000);
+                await disposal;
+            }
+            barrier.release();
+            await workerDone.promise;
+            await disposal;
+            if (late) expect(tokens()).toBe(previous);
+            else expect(tokens()).toBeGreaterThan(previous ?? 0);
+        } finally {
+            reply.resolve(f.session);
+            barrier.release();
+            releasePool?.();
+            drain.mockRestore();
+            clock?.mockRestore();
+            jest.useRealTimers();
+            await disposal;
+            storage.restore();
+            executor?.mockRestore();
+            await f.cleanup();
+        }
+    });
 }
 
 test("compaction holds the pool while waiting for storage", async () => {
@@ -458,6 +653,64 @@ test("expired compaction stops before reading the watermark after the storage pr
     } finally {
         readWatermark.mockRestore();
         storage.restore();
+        await f.cleanup();
+    }
+});
+
+test("a reader drain that outlives shutdown still refuses the held compaction without a late log", async () => {
+    const hide = gate();
+    const create = hiddenCompletion.createV2HiddenCompletionExecutor;
+    const executor = spyOn(
+        hiddenCompletion,
+        "createV2HiddenCompletionExecutor",
+    ).mockImplementationOnce(async (...args) => {
+        const real = await create(...args);
+        return { ...real, dispose: () => hide.pause() };
+    });
+    const read = gate();
+    const storage = pauseStorageProbe(read);
+    const f = await oc2ContextFixture(1086, { area });
+    const drain = watchPoolDrain();
+    const log = spyOn(logger, "log");
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    storage.arm();
+    const pass = f.prepareCompaction().catch((error: unknown) => error);
+    let shutdown: Promise<void> | undefined;
+    let returned = false;
+    try {
+        await atGate(read.entered, pass);
+        shutdown = f.disposeHook().then(() => {
+            returned = true;
+        });
+        await atGate(hide.entered, shutdown);
+        jest.advanceTimersByTime(5000);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(returned).toBe(true);
+        const pool = await drain.started;
+        expect(pool.isClosed()).toBe(false);
+        expect(log.mock.calls.map(([line]) => line)).toContain(
+            "[magic-context] v2 readerPool cleanup started after the shutdown deadline",
+        );
+        jest.advanceTimersByTime(1000);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(
+            log.mock.calls.some(([line]) => line.includes("v2 store reader pool still has")),
+        ).toBe(false);
+        read.release();
+        expectReload(await pass);
+        expect(pool.isClosed()).toBe(true);
+    } finally {
+        hide.release();
+        read.release();
+        await pass;
+        jest.advanceTimersByTime(1000);
+        await shutdown;
+        jest.useRealTimers();
+        log.mockRestore();
+        drain.restore();
+        storage.restore();
+        executor.mockRestore();
         await f.cleanup();
     }
 });

@@ -637,7 +637,7 @@ test("v2 arms host folding without a capture from the served response's frozen T
         ready.resolve();
         await until(() => consumed);
         expect(arm).toHaveBeenCalledTimes(1);
-        expect(arm.mock.calls[0]).toEqual([sessionID, "30m", 2000]);
+        expect(arm.mock.calls[0]).toEqual([sessionID, "30m", 2000, true]);
         expect(active).toHaveBeenCalledWith(sessionID);
     } finally {
         ready.resolve();

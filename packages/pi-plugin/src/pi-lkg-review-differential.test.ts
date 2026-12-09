@@ -11,6 +11,7 @@ import {
 import { __test as decisions } from "@magic-context/core/features/magic-context/transform-decision-log";
 import { resetLkgSlotsForTest } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { Database } from "@magic-context/core/shared/sqlite";
+import { beginTestWriterLock } from "@magic-context/core/shared/sqlite-writer-lock-test-support";
 import {
 	__test,
 	clearContextHandlerSession,
@@ -63,10 +64,6 @@ async function runTrials(first: number, last: number, seed: number) {
 		rmSync(path, { force: true });
 		const db = createTestDb(path);
 		const locker = new Database(path);
-		// Message indexing can finish on a worker after a context pass returns.
-		// Let only the locker wait for that writer; the handler still uses zero
-		// busy timeout below and must serve its LKG replay while this lock is held.
-		locker.exec("PRAGMA busy_timeout=5000");
 		const sessionId = `pi-independent-${trial}`;
 		const fake = createFakePi();
 		Object.assign(fake.pi, { getAllTools: () => [] });
@@ -163,12 +160,12 @@ async function runTrials(first: number, last: number, seed: number) {
 			});
 			gate = undefined;
 			const logStart = logs.length;
-			if (busy) {
-				db.exec("PRAGMA busy_timeout=0");
-				locker.exec("BEGIN IMMEDIATE");
-				expect(locker.inTransaction).toBe(true);
-			}
 			try {
+				if (busy) {
+					db.exec("PRAGMA busy_timeout=0");
+					await beginTestWriterLock(locker);
+					expect(locker.inTransaction).toBe(true);
+				}
 				const result = await handler(
 					{ messages: messages as never[] },
 					ctx as never,

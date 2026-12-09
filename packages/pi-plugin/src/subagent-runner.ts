@@ -568,6 +568,82 @@ function describeSpawnFailure(
 		: message;
 }
 
+function resolveLoadedHostCli(harness: PiHarnessKind): string | null {
+	// An SDK host can load Pi from a different package than the running script.
+	// Use the package root the host supplies, not the plugin's own dependencies.
+	const root = process.env.PI_PACKAGE_DIR;
+	if (!root || !isAbsolute(root)) return null;
+	try {
+		const requireFromHost = createRequire(join(root, "package.json"));
+		const manifest = requireFromHost.resolve("./package.json");
+		const cli = resolvePiCliFromPackageJson(
+			manifest,
+			DEFAULT_PI_RESOLUTION_FS,
+			[],
+		);
+		return cli.targetHarness === harness ? cli.cliPath : null;
+	} catch {
+		return null;
+	}
+}
+
+type HostSpawnResult = { child: childProcess.ChildProcess } | { error: string };
+
+function spawnHostChild(
+	spawn: typeof childProcess.spawn,
+	invocation: PiInvocation,
+	args: string[],
+	options: childProcess.SpawnOptions,
+	signal?: AbortSignal,
+): HostSpawnResult | Promise<HostSpawnResult> {
+	const start = (command: string, argv: string[]) =>
+		inRootAsyncContext(() => spawn(command, argv, options));
+	const { command, targetHarness } = invocation;
+	const byName =
+		command === targetHarness && invocation.prefixArgs.length === 0;
+	const handleFailure = (
+		error: unknown,
+	): HostSpawnResult | Promise<HostSpawnResult> => {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		const cli =
+			byName && code === "ENOENT" && !signal?.aborted
+				? resolveLoadedHostCli(targetHarness)
+				: null;
+		if (!cli) return { error: describeSpawnFailure(error, invocation) };
+
+		const bothFailed = (): HostSpawnResult => ({
+			error: `${describeSpawnFailure(`spawn ${command} ENOENT`, invocation)}. "${command}" was not found on PATH and the host's own launcher ${JSON.stringify(cli)} could not be started; put "${command}" on PATH and restart the host.`,
+		});
+		try {
+			const child = start(process.execPath, [cli, ...args]);
+			return child.pid === undefined
+				? waitForSpawnError(child, bothFailed)
+				: { child };
+		} catch {
+			return bothFailed();
+		}
+	};
+	try {
+		const child = start(command, args);
+		// Node assigns the PID before returning a successfully started child. A
+		// failed lookup reports its error asynchronously and never gets a PID.
+		return byName && child.pid === undefined
+			? waitForSpawnError(child, handleFailure)
+			: { child };
+	} catch (error) {
+		return handleFailure(error);
+	}
+}
+
+function waitForSpawnError(
+	child: childProcess.ChildProcess,
+	onError: (error: Error) => HostSpawnResult | Promise<HostSpawnResult>,
+): Promise<HostSpawnResult> {
+	return new Promise((resolve) => {
+		child.once("error", (error) => resolve(onError(error)));
+	});
+}
+
 /** Resolve an optional child extension bundled beside the Pi plugin entry. */
 function resolveSiblingEntryPath(fileName: string): string | undefined {
 	try {
@@ -1762,6 +1838,73 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 			rpc: rpcBudget,
 			retainedOmp,
 		});
+		const parentEnv = { ...process.env };
+		// Calibration and output caps belong to this invocation, not to a
+		// spawning historian child.
+		delete parentEnv.MAGIC_CONTEXT_HISTORIAN_TEMPERATURE;
+		delete parentEnv[HISTORIAN_MAX_OUTPUT_TOKENS_ENV];
+		delete parentEnv[SUBAGENT_OUTPUT_CEILING_ENV];
+		delete parentEnv[HISTORIAN_CACHE_TAIL_ENV];
+		const spawnResult = spawnHostChild(
+			this.spawnImpl,
+			this.invocation,
+			[...this.invocation.prefixArgs, ...this.extraArgs, ...args],
+			{
+				windowsHide: true,
+				cwd: options.cwd,
+				// Merge over the parent env so PATH/HOME/auth variables flow
+				// through for provider extensions. The subagent variable set
+				// below only makes the child skip registering the whole Magic
+				// Context extension; it must not replace the process env.
+				env: {
+					...parentEnv,
+					...(this.invocation.targetHarness === "omp"
+						? OMP_CHILD_TOOL_ENV
+						: {}),
+					[MAGIC_CONTEXT_PI_SUBAGENT_ENV]: "1",
+					MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE: systemPromptPath,
+					[HISTORIAN_CACHE_TAIL_ENV]:
+						/^(magic-context-)?historian(?:-recomp)?$/.test(options.agent) &&
+						options.accountingSubagent !== "historian_editor"
+							? options.cacheTail
+							: undefined,
+					MAGIC_CONTEXT_SUBAGENT_BUDGET_GUARD_FILE: budgetGuardFile,
+					MAGIC_CONTEXT_SUBAGENT_PROVENANCE_ONLY:
+						options.agent === "rescore" ||
+						/^(magic-context-)?historian(?:-recomp|-editor)?$/.test(
+							options.agent,
+						)
+							? undefined
+							: "1",
+					...(options.temperature !== undefined
+						? {
+								MAGIC_CONTEXT_HISTORIAN_TEMPERATURE: String(
+									options.temperature,
+								),
+							}
+						: {}),
+					...(options.maxOutputTokens !== undefined
+						? {
+								[HISTORIAN_MAX_OUTPUT_TOKENS_ENV]: String(
+									options.maxOutputTokens,
+								),
+							}
+						: {
+								// With no configured cap, Pi would request the model's whole
+								// output limit. Match OpenCode's hidden-child cap.
+								[SUBAGENT_OUTPUT_CEILING_ENV]: String(
+									HIDDEN_CHILD_OUTPUT_CEILING,
+								),
+							}),
+				},
+				// Process arguments are readable by other local processes and
+				// size-limited, so the child receives the message only on stdin.
+				stdio: ["pipe", "pipe", "pipe"],
+			},
+			options.signal,
+		);
+		const spawned =
+			spawnResult instanceof Promise ? await spawnResult : spawnResult;
 
 		// The model spec is `provider/model` — Pi accepts that directly via
 		// `--model provider/id` (no separate `--provider` flag needed). When a
@@ -1989,86 +2132,17 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 				}
 			};
 
-			let child: ReturnType<typeof childProcess.spawn>;
-			const parentEnv = { ...process.env };
-			// Calibration and output caps belong to this invocation, not to a
-			// spawning historian child.
-			delete parentEnv.MAGIC_CONTEXT_HISTORIAN_TEMPERATURE;
-			delete parentEnv[HISTORIAN_MAX_OUTPUT_TOKENS_ENV];
-			delete parentEnv[SUBAGENT_OUTPUT_CEILING_ENV];
-			delete parentEnv[HISTORIAN_CACHE_TAIL_ENV];
-			try {
-				child = inRootAsyncContext(() =>
-					this.spawnImpl(
-						this.invocation.command,
-						[...this.invocation.prefixArgs, ...this.extraArgs, ...args],
-						{
-							windowsHide: true,
-							cwd: options.cwd,
-							// Merge over the parent env so PATH/HOME/auth variables flow
-							// through for provider extensions. The guard only disables Magic
-							// Context's full entry; it must not replace the process env.
-							env: {
-								...parentEnv,
-								...(this.invocation.targetHarness === "omp"
-									? OMP_CHILD_TOOL_ENV
-									: {}),
-								[MAGIC_CONTEXT_PI_SUBAGENT_ENV]: "1",
-								MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE: systemPromptPath,
-								[HISTORIAN_CACHE_TAIL_ENV]:
-									/^(magic-context-)?historian(?:-recomp)?$/.test(
-										options.agent,
-									) && options.accountingSubagent !== "historian_editor"
-										? options.cacheTail
-										: undefined,
-								MAGIC_CONTEXT_SUBAGENT_BUDGET_GUARD_FILE: budgetGuardFile,
-								[OMP_RETAINED_NO_TOOLS_ENV]: retainedOmp ? "1" : undefined,
-								MAGIC_CONTEXT_SUBAGENT_PROVENANCE_ONLY:
-									options.agent === "rescore" ||
-									/^(magic-context-)?historian(?:-recomp|-editor)?$/.test(
-										options.agent,
-									)
-										? undefined
-										: "1",
-								...(options.temperature !== undefined
-									? {
-											MAGIC_CONTEXT_HISTORIAN_TEMPERATURE: String(
-												options.temperature,
-											),
-										}
-									: {}),
-								...(options.maxOutputTokens !== undefined
-									? {
-											[HISTORIAN_MAX_OUTPUT_TOKENS_ENV]: String(
-												options.maxOutputTokens,
-											),
-										}
-									: {
-											// With no configured cap, Pi would request the
-											// model's whole output limit. Match OpenCode, which
-											// caps every hidden child at min(model limit, 32k).
-											[SUBAGENT_OUTPUT_CEILING_ENV]: String(
-												HIDDEN_CHILD_OUTPUT_CEILING,
-											),
-										}),
-							},
-							// Process arguments are readable by other local processes and
-							// size-limited, so the child receives the message only on stdin.
-							stdio: ["pipe", "pipe", "pipe"],
-						},
-					),
-				);
-				childCreated = true;
-			} catch (error) {
-				cleanupSystemPromptFile();
+			if ("error" in spawned) {
 				settle({
 					ok: false,
 					reason: "spawn_failed",
-					error: describeSpawnFailure(error, this.invocation),
+					error: spawned.error,
 					durationMs: Date.now() - startTime,
 				});
 				return;
 			}
+			const { child } = spawned;
+			childCreated = true;
 
 			if (options.signal?.aborted) {
 				terminateChild(child);

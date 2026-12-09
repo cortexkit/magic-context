@@ -433,6 +433,10 @@ describe("Pi history head insertion failure", () => {
 	}, 120_000);
 
 	test("replays the last good request when one exists", async () => {
+		// Open the database before installing the recovery observer. Opening
+		// can fail, and a failure must not leave the observer installed for
+		// the following tests.
+		const db = createTestDb();
 		captureSessionLog();
 		const recoveryLines: string[] = [];
 		const restoreLog =
@@ -440,7 +444,6 @@ describe("Pi history head insertion failure", () => {
 				recoveryLines.push(line),
 			);
 		const sessionId = session("inject-replay");
-		const db = createTestDb();
 		try {
 			const { branch, messages } = hostSession(false);
 			// A summary through the last answer leaves a small request that fits

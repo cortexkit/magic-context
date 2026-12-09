@@ -38,7 +38,11 @@ import {
     readSessionIdentityDecision,
     recoverCachedSessionProjectOwner,
 } from "../../features/magic-context/memory/session-identity-decision";
-import { scheduleClearAndReindex } from "../../features/magic-context/message-index-async";
+import {
+    forgetDeletedSessionIndex,
+    scheduleClearAndReindex,
+} from "../../features/magic-context/message-index-async";
+import { createMessageIndexReconciler } from "../../features/magic-context/message-index-reconcile-client";
 import {
     isMeasuredRefusalStatusVeto,
     isPrefixBoundThinkingModel,
@@ -138,6 +142,7 @@ import {
     snapshotRefusalHistory,
     withProviderRefusalPass,
 } from "../../hooks/magic-context/provider-refusal-count";
+import { createV2HistorianReader } from "../../hooks/magic-context/raw-historian-read";
 import { setBoundedRawMessageProvider } from "../../hooks/magic-context/read-session-chunk";
 import {
     estimateTokens,
@@ -180,7 +185,6 @@ import {
     storedSubagentMode,
 } from "../../plugin/subagent-tool-policy";
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
-import { detectConflicts } from "../../shared/conflict-detector";
 import { getDataDir, getMagicContextStorageDir } from "../../shared/data-path";
 import { getErrorMessage } from "../../shared/error-message";
 import { recordHostSqliteRuntime } from "../../shared/host-sqlite-runtime";
@@ -193,6 +197,7 @@ import {
     setOutputReserveConfig,
     useV2DraftModelLimits,
 } from "../../shared/models-dev-cache";
+import { detectOpenCode2Conflicts } from "../../shared/opencode2-conflicts";
 import type { PromptSurfaceConfig } from "../../shared/prompt-surface";
 import {
     ACTIVE_TOOL_IDS,
@@ -231,7 +236,6 @@ import { stageManualBaseline } from "../fold/manual-baseline";
 import { v2CompactionMarkerStrategy } from "../fold/markers";
 import { nativeFoldCache } from "../fold/memory-cache";
 import {
-    bindNativeRowID,
     copyNativeInput,
     forgetNativeFoldProvenance,
     isLocalCheckpoint,
@@ -239,15 +243,15 @@ import {
     nativeRowID,
     nativeRowSequence,
 } from "../fold/native-replay";
-import { controlKey, effortPart, rememberedControlKey } from "../fold/native-replay-v3";
 import {
     boundToCheckpoint,
     FoldOwner,
     foldDigest,
+    ownsCheckpoint,
     stripCheckpointRecentContext,
 } from "../fold/owner";
 import { hasUnsummarizedBlocks } from "../fold/partial-boundary";
-import { HostFoldPolicy } from "../fold/policy";
+import { HostFoldPolicy, type RunningLegacyRecovery } from "../fold/policy";
 import { readerRestoreMedia, restoreRow } from "../fold/restore";
 import {
     CHECKPOINT_NOTE,
@@ -264,12 +268,12 @@ import { createHiddenChildSweeper, HIDDEN_CHILD_SWEEP_INTERVAL_MS } from "../hid
 import {
     createLateHiddenExecutor,
     createV2HiddenCompletionExecutor,
-    DEFAULT_DISPOSE_DRAIN_MS,
     settleWithin,
     type V2HiddenCompletionExecutor,
 } from "../hidden-completion";
 import { HiddenModelActivity, waitForEventSubscriptionRetry } from "../hidden-model-activity";
 import { V2MessageTimesCache } from "../message-times";
+import { SHUTDOWN_WAIT_MS, shutdownTurn } from "../shutdown-budget";
 import {
     gaDatabasePath,
     RAW_MESSAGE_TYPES,
@@ -284,6 +288,12 @@ import {
     observeSyntheticAdmissionEvent,
     syntheticCandidates,
 } from "./channel2";
+import {
+    applyCheckpointHead,
+    bindKeptInstructionCoordinates,
+    restoreNativeCheckpointInput,
+    servableCarrier,
+} from "./checkpoint-request-history";
 import { registerV2Commands } from "./commands";
 import { stripCopiedTagNotation } from "./copied-tag-notation";
 import { DeletedSessionTombstones } from "./deleted-session-tombstones";
@@ -296,6 +306,7 @@ import { generateReplayAnchor, V2GenerateReplay } from "./generate";
 import { HiddenChildHook, hiddenToolCallRefusal, registerHiddenChildAgents } from "./hidden-child";
 import { hiddenTerminalError } from "./hidden-terminal-error";
 import { readOpenCode2RefusalMessage, V2HttpRefusalCounts } from "./http-refusal-count";
+import { budgetImageSizingMessages, hasPostHookImageBudget } from "./image-budget";
 import { type V2LkgCheckpointHead, type V2LkgHostInput, V2LkgSystemReplay } from "./lkg-system";
 import {
     catalogProvidersPayload,
@@ -337,222 +348,7 @@ import { resolveUsageReading } from "./usage-reading";
 
 class V2LkgAdmissionReplay extends Error {}
 
-/**
- * After a host fold the request starts with the host's checkpoint message in
- * place of the history head message (m[0]): the summary inside the checkpoint
- * is replaced by the head's text, and the head's other parts move to the
- * second head message. Returns whether it applied; it needs the head message
- * in the draft. `head.checkpoint` is used as the served message.
- */
-function applyCheckpointHead(draft: SessionContext, head: V2LkgCheckpointHead): boolean {
-    const { checkpoint, submitted } = head;
-    const first = draft.messages.find((message) => message.id === HEAD_IDS[0]);
-    const baseline = first?.content.find((part) => part.type === "text")?.text;
-    if (typeof baseline !== "string") {
-        // A migrated host window may contain only its checkpoint. With no raw
-        // tail the shared transform has no head to replace, but the checkpoint
-        // is still the only account of the earlier conversation. One that
-        // stores the note serves the head recorded for it, as before the note.
-        draft.messages.unshift(withRecordedHead(checkpoint, submitted, head.head));
-        return true;
-    }
-    for (const part of checkpoint.content)
-        if (part.type === "text" && typeof part.text === "string") {
-            // A function replacement keeps `$&`, `$'` and the like in the head literal.
-            part.text = part.text.replace(
-                `<summary>\n${submitted}\n</summary>`,
-                () => `<summary>\n${baseline}\n</summary>`,
-            );
-        }
-    const volatile = draft.messages.find((message) => message.id === HEAD_IDS[1]);
-    if (volatile && first)
-        volatile.content.push(...first.content.filter((part) => part.type !== "text"));
-    draft.messages.splice(
-        0,
-        draft.messages.length,
-        checkpoint,
-        ...draft.messages.filter((message) => message !== first),
-    );
-    return true;
-}
-
-/**
- * Whether a host checkpoint may be served as the carrier of earlier history. One
- * whose stored text is a note stands for history only through the head its fold
- * record kept; without that head it would put the note where history belongs, so
- * the pass restores the rows instead and renders its own history head.
- */
-function servableCarrier(stored: string, head: string | undefined): boolean {
-    return !isCheckpointNote(stored) || head !== undefined;
-}
-
-export function bindKeptInstructionCoordinates(
-    messages: readonly V2Message[],
-    incoming: V2Message | undefined,
-    reader: Pick<V2StoreReader, "instructionRowsThrough" | "latestSequence" | "sequencesForIds">,
-    sessionID: string,
-): ReturnType<V2StoreReader["instructionRowsThrough"]> {
-    const rows = reader.instructionRowsThrough(sessionID, reader.latestSequence(sessionID));
-    const visible = (message: V2Message) => message !== incoming && !effortPart(message);
-    const ids = new Set<string>();
-    for (const message of messages) {
-        if (!visible(message)) continue;
-        const id = nativeRowID(message);
-        if (id) ids.add(id);
-    }
-    const sequences = reader.sequencesForIds(sessionID, [...ids]);
-    let previous: number | undefined;
-    let pending: V2Message[] = [];
-    const matches = (message: V2Message | undefined, row: (typeof rows)[number] | undefined) =>
-        message?.role === "system" &&
-        message.content.length === 1 &&
-        message.content[0]?.type === "text" &&
-        message.content[0].text === row?.data.text;
-    const bindRow = (message: V2Message, row: (typeof rows)[number]) => {
-        bindNativeRowID(message, row.id, row.seq);
-        // The same message object can appear again later in the walk, now with an id.
-        sequences.set(row.id, row.seq);
-    };
-    const bind = (next?: number) => {
-        if (!pending.length) return;
-        const candidates = rows.filter(
-            (row) =>
-                (previous === undefined || row.seq > previous) &&
-                (next === undefined || row.seq < next),
-        );
-        // Kept history is an ordered suffix. Between two visible source IDs it
-        // is contiguous; at its leading edge use the suffix before the next ID.
-        // The text only verifies that structural alignment, never defines identity.
-        const selected =
-            previous === undefined
-                ? candidates.slice(-pending.length)
-                : next === undefined
-                  ? candidates.slice(0, pending.length)
-                  : candidates;
-        if (
-            selected.length === pending.length &&
-            selected.every((row, index) => matches(pending[index], row))
-        ) {
-            selected.forEach((row, index) => {
-                const message = pending[index];
-                if (message) bindRow(message, row);
-            });
-        } else {
-            // A hole (rows a native fold retired) breaks that window. Then bind
-            // only a row every order-preserving text match places on the same
-            // candidate: its earliest and latest placements agree. Rows with
-            // equal text elsewhere in the window, or no match, stay unbound.
-            const earliest: number[] = [];
-            let at = 0;
-            for (const message of pending) {
-                while (at < candidates.length && !matches(message, candidates[at])) at++;
-                earliest.push(at++);
-            }
-            const latest: number[] = [];
-            at = candidates.length - 1;
-            for (let index = pending.length - 1; index >= 0; index--) {
-                while (at >= 0 && !matches(pending[index], candidates[at])) at--;
-                latest[index] = at--;
-            }
-            if (earliest.every((position) => position < candidates.length))
-                pending.forEach((message, index) => {
-                    const row = candidates[earliest[index]];
-                    if (row && earliest[index] === latest[index]) bindRow(message, row);
-                });
-        }
-        pending = [];
-    };
-    for (const message of messages) {
-        if (!visible(message)) continue;
-        const id = nativeRowID(message);
-        const seq = id ? sequences.get(id) : undefined;
-        if (seq !== undefined) {
-            bind(seq);
-            previous = seq;
-        } else if (!id && message.role === "system") pending.push(message);
-    }
-    bind();
-    return rows;
-}
-
-function controlSuffixKeys(
-    messages: readonly V2Message[],
-    skip?: V2Message,
-): Map<V2Message, string> {
-    const keys = new Map<V2Message, string>();
-    let before: string | undefined;
-    let occurrence = 0;
-    for (let index = messages.length - 1; index >= 0; index--) {
-        const message = messages[index];
-        if (!message || message === skip) continue;
-        const part = effortPart(message);
-        if (part) {
-            if (before)
-                keys.set(
-                    message,
-                    JSON.stringify({
-                        before,
-                        occurrence: occurrence++,
-                        effort: part.effort,
-                        previous: part.previous,
-                    }),
-                );
-        } else {
-            before = nativeRowID(message);
-            occurrence = 0;
-        }
-    }
-    return keys;
-}
-
-function restoreNativeCheckpointInput(
-    messages: readonly V2Message[],
-    incoming: V2Message,
-    restored: readonly V2Message[],
-    reader: V2StoreReader,
-    sessionID: string,
-): V2Message[] {
-    bindKeptInstructionCoordinates(messages, incoming, reader, sessionID);
-    const present = new Set(messages.flatMap((message) => nativeRowID(message) ?? []));
-    const currentControls = new Map<string, number>();
-    const currentSuffixKeys = controlSuffixKeys(messages, incoming);
-    const restoredSuffixKeys = controlSuffixKeys(restored);
-    const leadingControls = new Set<string>();
-    let after: string | undefined;
-    for (const message of messages) {
-        const part = effortPart(message);
-        if (part) {
-            // At the kept suffix's leading edge the left source row is hidden.
-            // Align controls backwards from the next source row instead, so equal
-            // controls at different positions remain distinct occurrences.
-            const suffixKey = currentSuffixKeys.get(message);
-            if (!after && suffixKey) {
-                leadingControls.add(suffixKey);
-                continue;
-            }
-            const key = controlKey({
-                after,
-                effort: part.effort as string | undefined,
-                previous: part.previous as string | undefined,
-            });
-            currentControls.set(key, (currentControls.get(key) ?? 0) + 1);
-        } else if (message !== incoming && nativeRowID(message)) after = nativeRowID(message);
-    }
-    const hidden = restored.filter((message) => {
-        const suffixKey = restoredSuffixKeys.get(message);
-        if (suffixKey && leadingControls.delete(suffixKey)) return false;
-        const key = rememberedControlKey(message);
-        const count = key ? (currentControls.get(key) ?? 0) : 0;
-        if (key && count > 0) {
-            currentControls.set(key, count - 1);
-            return false;
-        }
-        const id = nativeRowID(message);
-        return !id || !present.has(id);
-    });
-    const at = messages.indexOf(incoming);
-    return [...messages.slice(0, at), ...hidden, ...messages.slice(at + 1)];
-}
+export { bindKeptInstructionCoordinates } from "./checkpoint-request-history";
 
 function latestDraftAssistantID(messages: readonly V2Message[]): string | undefined {
     for (let index = messages.length - 1; index >= 0; index--) {
@@ -561,7 +357,18 @@ function latestDraftAssistantID(messages: readonly V2Message[]): string | undefi
     }
 }
 
-function checkpointRequestSizingInput(draft: SessionContext) {
+function adaptSizingMessages(draft: SessionContext, messages = draft.messages) {
+    return adaptPayload({
+        ...draft,
+        // The adapter excludes the synthetic heads by ID. Count them in the
+        // sizing copy, since OpenCode still sends their content.
+        messages: messages.map((message) =>
+            HEAD_IDS.some((id) => message.id === id) ? { ...message, id: undefined } : message,
+        ),
+    }).messages;
+}
+
+function checkpointRequestSizingInput(draft: SessionContext, applyImageBudget = false) {
     let toolDefinitionTokens = 0;
     for (const tool of Object.values(draft.tools)) {
         const schema = JSON.stringify(tool.input);
@@ -569,17 +376,11 @@ function checkpointRequestSizingInput(draft: SessionContext) {
             throw new Error("Checkpoint request has an unserializable tool schema");
         toolDefinitionTokens += estimateTokens(tool.description) + estimateTokens(schema);
     }
-    const estimateDraft = {
-        ...draft,
-        // HEAD_IDS identify the two synthetic context messages. adaptPayload
-        // excludes messages with those IDs, so clear them only in this estimation
-        // copy to count the synthetic content already in the request.
-        messages: draft.messages.map((message) =>
-            HEAD_IDS.some((id) => message.id === id) ? { ...message, id: undefined } : message,
-        ),
-    };
     return {
-        messages: adaptPayload(estimateDraft).messages,
+        messages: adaptSizingMessages(
+            draft,
+            applyImageBudget ? budgetImageSizingMessages(draft.messages) : draft.messages,
+        ),
         toolDefinitionTokens,
         systemPromptTokens: estimateTokens(JSON.stringify(draft.system)),
         providerID: draft.model.providerID,
@@ -589,8 +390,8 @@ function checkpointRequestSizingInput(draft: SessionContext) {
     };
 }
 
-function estimateCheckpointRequest(draft: SessionContext) {
-    return estimateFinalWireInputTokens(checkpointRequestSizingInput(draft));
+function estimateCheckpointRequest(draft: SessionContext, applyImageBudget = false) {
+    return estimateFinalWireInputTokens(checkpointRequestSizingInput(draft, applyImageBudget));
 }
 
 /**
@@ -766,8 +567,16 @@ interface V2ContextPass {
     nativeReplayCheckpointID?: string;
     restoredAfterSummaryId?: string;
     servedInstructionIDs?: ReadonlySet<string>;
+    legacyCarrier?: ServedLegacyCarrier;
     loggedUncoveredFloor?: boolean;
     checkpointWithoutTail?: string;
+}
+
+interface ServedLegacyCarrier {
+    source: string;
+    id: string;
+    seq: number;
+    summaryDigest: string;
 }
 
 interface RecoveredInstructions {
@@ -1215,6 +1024,8 @@ const contextDisposalOrder = [
     "idle",
     "abortUsage",
     "hidden",
+    "historianReader",
+    "indexReconciler",
     "joinUsage",
     "rpc",
     "tools",
@@ -1229,8 +1040,15 @@ const contextDisposalOrder = [
 ] as const;
 
 type ContextCleanup = Partial<
-    Record<(typeof contextDisposalOrder)[number], (failedSetup: boolean) => void | Promise<void>>
->;
+    Record<
+        (typeof contextDisposalOrder)[number],
+        (
+            failedSetup: boolean,
+            deadlinePassed: () => boolean,
+            remainingMs: () => number,
+        ) => void | Promise<void>
+    >
+> & { cancelIndexReconciliation?: () => void };
 
 export async function registerContext(context: V2Context) {
     const directory = context.location.directory;
@@ -1273,37 +1091,109 @@ export async function registerContext(context: V2Context) {
         return;
     }
     const compactionOff = !isCompactionEnabled(config);
-    const conflicts = detectConflicts(directory, {
-        compactionEnabled: !compactionOff,
-        hostGeneration: "v2",
-    });
+    const conflicts = detectOpenCode2Conflicts(directory, config);
     if (conflicts.hasConflict) {
         console.warn(
+            `[magic-context] v2 setup disabled by conflicting context hooks: ${conflicts.reasons.join("; ")}`,
+        );
+        // The terminal UI shows the reason itself; Desktop and API clients have
+        // no Magic Context surface, so the plugin log is where they find it.
+        log(
             `[magic-context] v2 setup disabled by conflicting context hooks: ${conflicts.reasons.join("; ")}`,
         );
         return;
     }
     const cleanup: ContextCleanup = {};
     let disposed = false;
-    const dispose = async (failedSetup = false) => {
+    const shutdown = new AbortController();
+    const giveUp = new AbortController();
+    let disposal: Promise<void> | undefined;
+    const dispose = (failedSetup = false, deadline?: number) => {
+        if (disposal) return disposal;
+        const done = Promise.withResolvers<void>();
+        disposal = done.promise;
+        void drainContext(failedSetup, deadline).then(done.resolve, done.reject);
+        return disposal;
+    };
+    const drainContext = async (failedSetup: boolean, outerDeadline?: number) => {
+        const startedAt = performance.now();
+        const deadline = outerDeadline ?? startedAt + SHUTDOWN_WAIT_MS;
+        const remainingMs = () => Math.max(0, deadline - performance.now());
+        const elapsed = Promise.withResolvers<false>();
+        let expired = false;
+        const observeDeadline = () => {
+            if (!expired && performance.now() < deadline) return false;
+            giveUp.abort();
+            return true;
+        };
+        const timer = setTimeout(
+            () => {
+                expired = true;
+                giveUp.abort();
+                elapsed.resolve(false);
+            },
+            Math.max(0, deadline - startedAt),
+        );
         disposed = true;
-        for (const resource of contextDisposalOrder) {
-            try {
-                const drain = cleanup[resource]?.(failedSetup);
-                if (drain) await drain;
-            } catch (error) {
-                const kind = error instanceof Error ? error.constructor.name : typeof error;
-                log(`[magic-context] v2 ${resource} cleanup failed (${kind})`);
+        shutdown.abort();
+        cleanup.cancelIndexReconciliation?.();
+        try {
+            for (const resource of contextDisposalOrder) {
+                const startedAfterDeadline = observeDeadline();
+                let gaveUp = false;
+                const failed = (error: unknown) => {
+                    if (gaveUp) return;
+                    const kind = error instanceof Error ? error.constructor.name : typeof error;
+                    log(`[magic-context] v2 ${resource} cleanup failed (${kind})`);
+                };
+                try {
+                    const drain = cleanup[resource]?.(failedSetup, observeDeadline, remainingMs);
+                    if (!drain) continue;
+                    const watched = Promise.resolve(drain).then(
+                        () => true,
+                        (error: unknown) => {
+                            if (!observeDeadline()) failed(error);
+                            return true;
+                        },
+                    );
+                    if (!observeDeadline()) {
+                        if (await Promise.race([watched, elapsed.promise])) continue;
+                    } else {
+                        if (await Promise.race([watched, shutdownTurn()])) continue;
+                    }
+                    gaveUp = true;
+                    if (startedAfterDeadline)
+                        log(
+                            `[magic-context] v2 ${resource} cleanup started after the shutdown deadline`,
+                        );
+                    else
+                        log(`[magic-context] v2 ${resource} cleanup reached the shutdown deadline`);
+                } catch (error) {
+                    observeDeadline();
+                    failed(error);
+                }
             }
+        } finally {
+            observeDeadline();
+            clearTimeout(timer);
         }
     };
     try {
-        await setupContext(context, config, nativeRemove, compactionOff, cleanup, () => disposed);
+        await setupContext(
+            context,
+            config,
+            nativeRemove,
+            compactionOff,
+            cleanup,
+            () => disposed,
+            shutdown.signal,
+            giveUp.signal,
+        );
     } catch (error) {
         await dispose(true);
         throw error;
     }
-    return { dispose: () => dispose() };
+    return { dispose: (deadline?: number) => dispose(false, deadline) };
 }
 
 export const USAGE_EVENT_TYPES: readonly string[] = [
@@ -1329,8 +1219,11 @@ async function setupContext(
     compactionOff: boolean,
     cleanup: ContextCleanup,
     isDisposed: () => boolean,
+    shutdownSignal: AbortSignal,
+    giveUpSignal: AbortSignal,
 ) {
     const directory = context.location.directory;
+    const applyImageBudget = hasPostHookImageBudget(context.app?.version);
     const liveConfigReader = pluginConfigReader(directory, config);
     const embeddings = createV2EmbeddingScope(
         resolveProjectIdentityForSession(directory, config.allow_home_project),
@@ -1434,6 +1327,7 @@ async function setupContext(
     const storageOpenedAtBoot = db !== undefined;
     let legacyCleanupStarted = false;
     const hiddenChildSweep = createHiddenChildSweeper(nativeRemove, log, {
+        giveUpSignal,
         isLive: isLiveHiddenChild,
     });
     let hiddenChildSweepTimer: ReturnType<typeof setInterval> | undefined;
@@ -1448,6 +1342,7 @@ async function setupContext(
         if (legacyCleanupStarted) return;
         legacyCleanupStarted = true;
         await cleanupLegacyHiddenChildren(database, nativeRemove, log);
+        if (isDisposed()) return;
         sweepChildren(database);
         hiddenChildSweepTimer = inRootAsyncContext(() =>
             setInterval(() => {
@@ -1591,13 +1486,23 @@ async function setupContext(
     });
     let hiddenAgentsReady: Promise<void> | undefined;
     const readerPool = new V2StoreReaderPool();
+    const historianReads = createV2HistorianReader(isDisposed);
+    cleanup.historianReader = (_failedSetup, deadlinePassed, remainingMs) =>
+        settleWithin(historianReads.stop(), Math.min(2_000, remainingMs())).then((joined) => {
+            if (!joined && !deadlinePassed())
+                log("[magic-context] v2 historian reader still running after cleanup");
+        });
     let poolDrainExpired = false;
-    cleanup.readerPool = async () => {
-        poolDrainExpired = !(await readerPool.closeWhenIdle(STORE_POOL_DISPOSE_WAIT_MS));
-        if (poolDrainExpired)
-            log(
-                `[magic-context] v2 store reader pool still has ${readerPool.holdCount()} hold(s) at dispose; it closes after the last release`,
-            );
+    cleanup.readerPool = (_failedSetup, deadlinePassed) => {
+        const drain = readerPool.closeWhenIdle(STORE_POOL_DISPOSE_WAIT_MS);
+        if (readerPool.isClosed()) return;
+        return drain.then((closed) => {
+            poolDrainExpired = !closed;
+            if (poolDrainExpired && !deadlinePassed())
+                log(
+                    `[magic-context] v2 store reader pool still has ${readerPool.holdCount()} hold(s) at dispose; it closes after the last release`,
+                );
+        });
     };
     const checkPoolDrain = () => {
         if (poolDrainExpired && !compactionOff) throw new V2ReloadRefusal();
@@ -1763,6 +1668,7 @@ async function setupContext(
                 };
             },
             executor: cappedExecutor,
+            shutdownSignal,
             projectIdentity: () => launchProjectIdentity,
             projectMemoryEnabled: config.memory.enabled,
             memoryInjectionBudgetTokens: config.memory.injection_budget_tokens,
@@ -1807,6 +1713,7 @@ async function setupContext(
             ),
             openReader: openStoreReader,
             ensureRegistered: embeddings.ensureRegistered,
+            shutdownSignal,
         });
     };
     if (db && isDatabasePersisted(db)) startMaintenance();
@@ -1937,21 +1844,28 @@ async function setupContext(
             log("[magic-context] v2 Channel 2 delivery deferred", error);
         }
     });
-    const pagedRead = createV2RawMessageReader(
-        openStoreReader,
-        gaDatabasePath(getDataDir(), process.env.OPENCODE_CHANNEL ?? "latest"),
-    );
+    let indexReconciler: ReturnType<typeof createMessageIndexReconciler> | undefined;
+    cleanup.cancelIndexReconciliation = () => indexReconciler?.cancelAll();
+    cleanup.indexReconciler = () => indexReconciler?.stop();
+    const pagedRead = {
+        ...createV2RawMessageReader(
+            openStoreReader,
+            gaDatabasePath(getDataDir(), process.env.OPENCODE_CHANNEL ?? "latest"),
+        ),
+        get reconciliationWorker() {
+            return (indexReconciler ??=
+                !isDisposed() && db && isDatabasePersisted(db)
+                    ? createMessageIndexReconciler(db, isDisposed, giveUpSignal)
+                    : undefined);
+        },
+    };
     // Commands can precede the first context pass after a restart. Their background
     // historian reads need the same durable v2 source as automatic historian work.
     const prepareHistorySession = (sessionID: string): void => {
-        if (!rawProviders.has(sessionID))
-            rawProviders.set(
-                sessionID,
-                setBoundedRawMessageProvider(
-                    sessionID,
-                    createV2RawMessageProvider(pagedRead, sessionID),
-                ),
-            );
+        if (rawProviders.has(sessionID)) return;
+        const provider = createV2RawMessageProvider(pagedRead, sessionID);
+        if (provider.workerSource) provider.workerSource.historian = historianReads;
+        rawProviders.set(sessionID, setBoundedRawMessageProvider(sessionID, provider));
     };
     if (db && isDatabasePersisted(db)) {
         const backfillDb = db;
@@ -1961,28 +1875,33 @@ async function setupContext(
                 backfillDb,
                 openStoreReader,
                 config.allow_home_project,
+                shutdownSignal,
             )
-                .then(() =>
-                    backfillSessionActivity(backfillDb, "opencode", (sessionId) => {
-                        const reader = openStoreReader();
-                        try {
-                            return reader.latestMessageTime(sessionId);
-                        } finally {
-                            reader.close();
-                        }
-                    }),
-                )
-                .catch((error: unknown) =>
-                    log("[session-project-backfill] OpenCode 2 backfill failed:", error),
-                );
+                .then(() => {
+                    if (shutdownSignal.aborted) return;
+                    return backfillSessionActivity(
+                        backfillDb,
+                        "opencode",
+                        (sessionId) => {
+                            const reader = openStoreReader();
+                            try {
+                                return reader.latestMessageTime(sessionId);
+                            } finally {
+                                reader.close();
+                            }
+                        },
+                        shutdownSignal,
+                    );
+                })
+                .catch((error: unknown) => {
+                    if (!shutdownSignal.aborted)
+                        log("[session-project-backfill] OpenCode 2 backfill failed:", error);
+                });
         });
         cleanup.backfill = (failedSetup) => {
             if (!failedSetup) return;
             clearTimeout(timer);
-            if (!running) return;
-            return settleWithin(running, DEFAULT_DISPOSE_DRAIN_MS).then((joined) => {
-                if (!joined) log("[magic-context] v2 backfill still running after setup cleanup");
-            });
+            return running;
         };
     }
     const readAllForConversion = (sessionID: string) =>
@@ -2055,12 +1974,14 @@ async function setupContext(
     const recordUsage = async (
         draft: Pick<SessionContext, "sessionID" | "model"> & Partial<Pick<SessionContext, "agent">>,
         passStarting = false,
+        signal?: AbortSignal,
     ): Promise<boolean> => {
         let unsafe = false;
         try {
             // A turn may await the one in-flight recovery; unlike setup it needs
             // durable state before transforming. Process discovery yields meanwhile.
             await storage.probe();
+            if (signal?.aborted) return false;
             db = storage.require();
             getOrCreateSessionMeta(db, draft.sessionID);
             const reader = openStoreReader();
@@ -2105,7 +2026,9 @@ async function setupContext(
                     let catalogFailed = false;
                     try {
                         catalog = await Promise.resolve(context.model.list());
+                        if (signal?.aborted) return false;
                     } catch (error) {
+                        if (signal?.aborted) return false;
                         // The transform's fit guard, not just usage math, needs
                         // the selected model's window. Retry the catalog next pass.
                         if (
@@ -2161,6 +2084,7 @@ async function setupContext(
                             },
                             { mode: "merge", draftOnlyModelKey },
                         );
+                        if (signal?.aborted) return false;
                         queriedModels.add(draftModelKey);
                     }
                 }
@@ -2207,6 +2131,7 @@ async function setupContext(
                 reader.close();
             }
         } catch (error) {
+            if (signal?.aborted) return false;
             if (
                 storage.current() ||
                 !storage.reason() ||
@@ -2217,8 +2142,33 @@ async function setupContext(
         }
         return unsafe;
     };
-    // Context runs before generation. Persist terminal usage at execution completion
-    // so pressure is visible even when the user has not started another turn.
+    // A matching KV record alone does not mean the request used the legacy wrapper.
+    const servedLegacyCarriers = new BoundedSessionMap<ServedLegacyCarrier>(1000);
+    const matchesServedLegacyCarrier = async (
+        sessionID: string,
+        reader: V2StoreReader,
+        served: ServedLegacyCarrier,
+    ) => {
+        const cut = reader.latestCompaction(sessionID);
+        if (
+            !cut ||
+            !isLocalCheckpoint(cut) ||
+            reader.hostIdentity() !== served.source ||
+            cut.id !== served.id ||
+            cut.seq !== served.seq ||
+            foldDigest(cut.data.summary ?? "") !== served.summaryDigest
+        )
+            return false;
+        const owner = await folds.read(sessionID);
+        return (
+            owner?.cutSeq === cut.seq &&
+            owner.submittedSha === served.summaryDigest &&
+            ownsCheckpoint(owner, cut.id) &&
+            servableCarrier(owner.renderedSummary ?? owner.submitted, owner.head) &&
+            (await nativeFoldReplay?.canBootstrapLegacy(sessionID)) === true &&
+            servedLegacyCarriers.peek(sessionID) === served
+        );
+    };
     const hostFolds =
         nativeFoldReplay && nativeFoldMemory
             ? new HostFoldPolicy({
@@ -2226,24 +2176,44 @@ async function setupContext(
                   storage: nativeFoldMemory,
                   openReader: openStoreReader,
                   canReplay: (sessionID, reader) => nativeFoldReplay.canReplay(sessionID, reader),
-                  canFold: async (sessionID, reader) => {
+                  canFold: async (sessionID, reader, recoverLegacy) => {
                       const meta = getOrCreateSessionMeta(storage.require(), sessionID);
                       const summary = [
                           await nativeFoldReplay.baseline(sessionID),
                           meta.cachedM0Bytes?.toString("utf8"),
                       ].find(isHistoryHead);
-                      return (
-                          !meta.isSubagent &&
-                          isHistoryHead(summary) &&
-                          nativeFoldReplay.canFold(sessionID, reader)
+                      if (meta.isSubagent || !isHistoryHead(summary)) return false;
+                      const served = recoverLegacy
+                          ? servedLegacyCarriers.peek(sessionID)
+                          : undefined;
+                      const matches = served
+                          ? (source: V2StoreReader) =>
+                                matchesServedLegacyCarrier(sessionID, source, served)
+                          : undefined;
+                      const decision = await nativeFoldReplay.canFold(
+                          sessionID,
+                          reader,
+                          matches && (() => matches(reader)),
                       );
+                      return decision === "recover-legacy" && matches
+                          ? {
+                                matches,
+                                logFailure: (reason: string) =>
+                                    sessionLog(
+                                        sessionID,
+                                        `v3 host fold: legacy checkpoint recovery failed: ${JSON.stringify(reason)}; run a manual /compact to recover`,
+                                    ),
+                            }
+                          : decision === true;
                   },
                   threshold: Number(process.env.MC_OC2_HOST_FOLD_ROWS ?? 1000),
                   log: sessionLog,
               })
             : undefined;
     const hostFoldIdle = hostFolds
-        ? new HostFoldIdle((sessionID, eligible) => hostFolds.idle(sessionID, eligible))
+        ? new HostFoldIdle((sessionID, eligible, recoverLegacy) =>
+              hostFolds.idle(sessionID, eligible, recoverLegacy),
+          )
         : undefined;
     const considerPublishedHostFold = (sessionID: string) => {
         // The next draft may preserve recent reasoning signed against its prefix.
@@ -2280,6 +2250,7 @@ async function setupContext(
     cleanup.idle = () => {
         messageTimesCache.clear();
         recoveredInstructions.clear();
+        servedLegacyCarriers.clear();
         loggedUncoveredCheckpoints.clear();
         hostFoldIdle?.dispose();
     };
@@ -2547,12 +2518,15 @@ async function setupContext(
                         }
                         if (event.type === "session.deleted") {
                             forgetSessionIdentityDecision(sessionID);
+                            indexReconciler?.forget(sessionID);
+                            forgetDeletedSessionIndex(sessionID);
                             recoveredInstructions.delete(sessionID);
                             overflowRecovery.forget(sessionID);
                             hostFoldIdle?.active(sessionID);
                             clearLkgMeasuredRequest(sessionID);
                             dropServedRecord(sessionID, "session_deleted");
                             deletedSessions.add(sessionID);
+                            servedLegacyCarriers.delete(sessionID);
                             // A failed store clear (a busy writer lock, say) must not skip
                             // the in-memory cleanup below: the pending-cleanup marker
                             // retries the rows later, but nothing retries this map
@@ -2568,6 +2542,7 @@ async function setupContext(
                                 failures.push(error);
                             }
                             try {
+                                historianReads.forget(sessionID);
                                 rawProviders.get(sessionID)?.();
                                 rawProviders.delete(sessionID);
                                 usage.delete(sessionID);
@@ -2589,6 +2564,7 @@ async function setupContext(
                                 restoredRows.forget(sessionID);
                                 if (nativeFoldReplay) await nativeFoldReplay.forget(sessionID);
                                 else await forgetNativeFoldProvenance(context.storage, sessionID);
+                                if (usageController.signal.aborted) break;
                                 generateReplay.forget(sessionID);
                                 systemPromptRefreshSessions.delete(sessionID);
                                 systemPrompt?.clearSession(sessionID);
@@ -2607,25 +2583,34 @@ async function setupContext(
                         if (event.type !== "session.execution.succeeded") continue;
                         const model = liveModels.get(sessionID);
                         if (model) {
-                            await recordUsage({
-                                sessionID,
-                                model: { providerID: model.providerID, id: model.modelID },
-                            });
+                            await recordUsage(
+                                {
+                                    sessionID,
+                                    model: { providerID: model.providerID, id: model.modelID },
+                                },
+                                false,
+                                giveUpSignal,
+                            );
+                            if (giveUpSignal.aborted) break;
                             // Use the TTL already frozen by the served request, not
                             // a live config edit made while its cache is still warm.
                             if (!compactionOff) {
                                 if (db) {
                                     const meta = getOrCreateSessionMeta(db, sessionID);
+                                    // A successful execution confirms the preceding
+                                    // context pass served its legacy checkpoint wrapper.
                                     hostFoldIdle?.idle(
                                         sessionID,
                                         meta.cacheTtl,
                                         meta.lastResponseTime,
+                                        true,
                                     );
                                     considerPublishedHostFold(sessionID);
                                 }
                             }
                         }
                     } catch (error) {
+                        if (giveUpSignal.aborted) break;
                         log(
                             `[magic-context] v2 event handler failed (type=${event.type ?? "unknown"}, session=${event.data?.sessionID ?? "none"})`,
                             error,
@@ -2737,7 +2722,7 @@ async function setupContext(
         const state = readSessionMeta(store, draft.sessionID);
         return materializeM0(m0RenderOptions(draft, store, state), { persist: false }).m0Text;
     };
-    const runCompaction = async (draft: SessionContext) => {
+    const runCompaction = async (draft: SessionContext, recovery?: RunningLegacyRecovery) => {
         await prepareSessionIdentity(draft.sessionID);
         if (nativeFoldReplay) rememberHostMedia(draft.messages);
         let openedReader: V2StoreReader | undefined;
@@ -2746,16 +2731,30 @@ async function setupContext(
             // Compaction may precede the first context callback. Wait for the pending
             // database open instead of refusing while its asynchronous probe is running.
             await storage.probe();
+            const running = reader.latestRunningCompaction(draft.sessionID);
+            // The row may become visible while the storage probe yields.
+            recovery ??= hostFolds?.runningRecovery(draft.sessionID, () => running?.id);
             checkPoolDrain();
             const watermark = reader.latestSequenceForIds(
                 draft.sessionID,
                 draft.messages.flatMap((message) => (message.id ? [message.id] : [])),
             );
-            const running = reader.latestRunningCompaction(draft.sessionID);
             const attempt = running && nativeFoldMemory?.admission(draft.sessionID, running.id);
+            if (
+                recovery &&
+                (running?.id !== recovery.id ||
+                    attempt?.status !== "pending" ||
+                    !attempt.owner_token ||
+                    !(await recovery.matches(reader)))
+            )
+                throw new V2ContextRefusal(
+                    "The served legacy checkpoint changed before admission.",
+                );
             const manual =
+                !recovery &&
                 running?.data.reason === "manual" &&
                 !(attempt?.status === "pending" && attempt.owner_token);
+            const manualAdmission = manual || recovery !== undefined;
             // The host can ask for a checkpoint while retrying without starting
             // compaction. Only a running manual compaction clears the count here;
             // the next transform checks whether an automatic checkpoint cut history.
@@ -2776,7 +2775,7 @@ async function setupContext(
                     const state = running
                         ? getOrCreateSessionMeta(storage.require(), draft.sessionID)
                         : readSessionMeta(storage.require(), draft.sessionID);
-                    const staged = manual
+                    const staged = manualAdmission
                         ? stageManualBaseline(storage.require(), draft.sessionID, () =>
                               materialize(draft),
                           )
@@ -2806,7 +2805,9 @@ async function setupContext(
                             ((publishedHistory && value?.includes("<session-history>")) ||
                                 hasFoldSummary(value)),
                     );
-                    const manualHistory = manual && hasFoldSummary(staged?.summary);
+                    const manualHistory = manualAdmission && hasFoldSummary(staged?.summary);
+                    if (recovery && !manualHistory)
+                        throw new V2ContextRefusal("Manual compaction has no renderable history.");
                     const summary = manualHistory
                         ? (staged?.summary ?? candidate ?? RAW_HISTORY_ACCOUNT)
                         : (candidate ?? RAW_HISTORY_ACCOUNT);
@@ -2839,6 +2840,12 @@ async function setupContext(
                             manual: manualReplay
                                 ? { replay: manualReplay, commit: () => staged?.commit() }
                                 : undefined,
+                            expectedRunningID: recovery?.id,
+                            onRefusal: recovery
+                                ? (reason) => {
+                                      throw new V2ContextRefusal(reason);
+                                  }
+                                : undefined,
                         }))
                     ) {
                         if (manualHistory) {
@@ -2864,12 +2871,12 @@ async function setupContext(
                         };
                         return;
                     }
-                    if (manual)
+                    if (manualAdmission)
                         throw new V2ContextRefusal(
                             "Magic Context could not admit the manual fold.",
                         );
                 } catch (error) {
-                    if (error instanceof V2ContextRefusal || manual) throw error;
+                    if (error instanceof V2ContextRefusal || manualAdmission) throw error;
                     nativeFoldReplay.invalidate(draft.sessionID, true);
                     sessionLog(
                         draft.sessionID,
@@ -2921,6 +2928,14 @@ async function setupContext(
             // A checkpoint request still over the model limit is refused before egress.
             draft.result = { summary: answer, metadata: { keepID: undefined } };
         } catch (cause) {
+            if (recovery) {
+                recovery.failure = getErrorMessage(cause);
+                // A reload refusal normally interrupts the user's turn. The
+                // queued checkpoint must fail without taking down that turn.
+                if (cause instanceof V2ReloadRefusal)
+                    throw new V2ContextRefusal(cause.message, { cause });
+                throw cause;
+            }
             if (cause instanceof V2ReloadRefusal) throw cause;
             await refuseBeforeProvider(context.session, draft.sessionID, "compaction-fold", cause);
             throw new V2ContextRefusal("Magic Context could not preserve the host checkpoint.", {
@@ -2947,7 +2962,27 @@ async function setupContext(
             removeDreamerOnlyTools(draft, [CTX_MEMORY_CURATE_TOOL_NAME]);
             return;
         }
-        await withPassHold(draft.sessionID, () => runCompaction(draft));
+        const recovery = hostFolds?.runningRecovery(draft.sessionID, () => {
+            const reader = openStoreReader();
+            try {
+                return reader.latestRunningCompaction(draft.sessionID)?.id;
+            } finally {
+                reader.close();
+            }
+        });
+        if (!recovery) return withPassHold(draft.sessionID, () => runCompaction(draft));
+        // A queue admission is not a user turn. Refuse the checkpoint without
+        // interrupting the session or sending a reload notice to the user.
+        const release = holdPass();
+        try {
+            if (!release) throw new V2ReloadRefusal();
+            await runCompaction(draft, recovery);
+        } catch (error) {
+            recovery.failure = getErrorMessage(error);
+            throw error;
+        } finally {
+            release?.();
+        }
     });
     // Which stored message times a pass reads. With temporal awareness on, every
     // message carries its time, as before: temporal markers render from them.
@@ -3804,6 +3839,7 @@ async function setupContext(
             let submitted: string | undefined;
             // The head Magic Context recorded for a checkpoint that stores the note.
             let recordedHead: string | undefined;
+            let legacyCarrier: ServedLegacyCarrier | undefined;
             let upgradeCheckpointSequence: number | undefined;
             let restoredFirstRow: string | undefined;
             // The identity of the host database file this pass's reader read
@@ -4028,6 +4064,18 @@ async function setupContext(
                             // This owner record answered this very cut, so its head
                             // is the account the stored note stands for.
                             recordedHead = identity.head;
+                            if (
+                                draftSourceIdentity !== undefined &&
+                                identity.cutSeq === cut.seq &&
+                                identity.submittedSha === legacy.submittedSha &&
+                                ownsCheckpoint(identity, cut.id)
+                            )
+                                legacyCarrier = {
+                                    source: draftSourceIdentity,
+                                    id: cut.id,
+                                    seq: cut.seq,
+                                    summaryDigest: identity.submittedSha,
+                                };
                         } else
                             sessionLog(
                                 draft.sessionID,
@@ -4099,7 +4147,19 @@ async function setupContext(
                 anchorTimesOnly,
                 instructionRows,
             );
-            bindSystemDateRequestIdentity(mapped, draft);
+            const transformInput = applyImageBudget
+                ? {
+                      ...mapped,
+                      messagesForFinalFit: () => {
+                          const rendered = mapped.render(false);
+                          const budgeted = budgetImageSizingMessages(rendered);
+                          return budgeted === rendered
+                              ? undefined
+                              : adaptSizingMessages(draft, budgeted);
+                      },
+                  }
+                : mapped;
+            bindSystemDateRequestIdentity(transformInput, draft);
             beginV2LkgRequest(
                 draft.sessionID,
                 `${draft.model.providerID}/${draft.model.id}`,
@@ -4140,7 +4200,7 @@ async function setupContext(
                 onLkgReplay: restoreLkgSystem,
             })(
                 {},
-                mapped as unknown as Parameters<
+                transformInput as unknown as Parameters<
                     ReturnType<typeof createMessagesTransformHandler>
                 >[1],
             );
@@ -4282,6 +4342,7 @@ async function setupContext(
                       : null;
             const servedHead = head && structuredClone(head);
             const headApplied = head ? applyCheckpointHead(draft, head) : false;
+            if (headApplied && replayHead === undefined) pass.legacyCarrier = legacyCarrier;
             if (
                 nativeMessages &&
                 draftSourceIdentity !== undefined &&
@@ -4487,7 +4548,7 @@ async function setupContext(
         if (!hasCheckpoint || !limit) return;
         let estimate: ReturnType<typeof estimateCheckpointRequest>;
         try {
-            estimate = estimateCheckpointRequest(draft);
+            estimate = estimateCheckpointRequest(draft, applyImageBudget);
         } catch (cause) {
             await refuseBeforeProvider(
                 context.session,
@@ -4532,6 +4593,7 @@ async function setupContext(
             // The session lookup above can outlast a reload's pool drain; an
             // expired drain stops a held pass here, before any reader opens.
             if (!routedHidden) checkPoolDrain();
+            servedLegacyCarriers.delete(draft.sessionID);
             const previousRecovery = recoveredInstructions.peek(draft.sessionID);
             recoveredInstructions.delete(draft.sessionID);
             // A hidden maintenance run (summary or dreamer) never asks a `/btw`
@@ -4627,6 +4689,8 @@ async function setupContext(
                 }
                 // Set last: the admission commits above can still throw, and a
                 // throw here refuses the turn, so no request reaches the provider.
+                if (pass.legacyCarrier && !deletedSessions.has(draft.sessionID))
+                    servedLegacyCarriers.set(draft.sessionID, pass.legacyCarrier);
                 returned = true;
             } finally {
                 admissionRebuildPasses.delete(draft.sessionID);
@@ -4781,6 +4845,7 @@ async function setupContext(
     // command-template path. The run continues in the background and reports its
     // result through the notification socket.
     rpcServer.handle("dream", async (params) => {
+        if (shutdownSignal.aborted) return { ok: false, error: "reloading" };
         const sessionId = String(params.sessionId ?? "");
         if (!sessionId) return { ok: false, error: "no session" };
         // Sample the live configuration per request, as the scheduled runs do:
@@ -4833,10 +4898,12 @@ async function setupContext(
             mural: sampled.mural,
             executor: runExecutor,
             memoryInjectionBudgetTokens: config.memory.injection_budget_tokens,
+            signal: shutdownSignal,
             sessionId,
             ...(requested.task !== undefined ? { task: requested.task } : {}),
         })
             .then(({ summary, unsupportedTasks }) => {
+                if (shutdownSignal.aborted) return;
                 // When an explicitly requested task is unsupported, omit the
                 // otherwise misleading "No enabled dream tasks" empty summary.
                 const hasSummaryContent =
@@ -4874,6 +4941,7 @@ async function setupContext(
                 );
             })
             .catch((error) => {
+                if (shutdownSignal.aborted) return;
                 pushNotification(
                     "toast",
                     { message: `Dream run failed: ${getErrorMessage(error)}`, variant: "error" },

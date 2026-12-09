@@ -33,7 +33,8 @@
  * normal state for any model Magic Context has no measurements for.
  */
 
-import { expect, it } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -426,22 +427,22 @@ async function runCase(host: Parameters<typeof createScenarioHarness>[0], kind: 
 }
 
 forEachHost(import.meta.url, "issue 752 first pass after a host restart", (host) => {
-    it.skipIf(!ENABLED)(
+    hostTest.skipIf(!ENABLED)(
         "a warm restart inside the cache window serves the same bytes and owes no work",
         () => runCase(host, "warm"),
         300_000,
     );
-    it.skipIf(!ENABLED)(
+    hostTest.skipIf(!ENABLED)(
         "an expired restart rebuilds once without sizing a 60% session into the emergency band",
         () => runCase(host, "expired"),
         300_000,
     );
-    it.skipIf(!ENABLED)(
+    hostTest.skipIf(!ENABLED)(
         "control: a content-free m[0] fold in a warm process serves the same bytes",
         () => runCase(host, "identical-fold-warm"),
         300_000,
     );
-    it.skipIf(!ENABLED)(
+    hostTest.skipIf(!ENABLED)(
         "a content-free m[0] fold on the first pass after a restart serves the same bytes",
         () => runCase(host, "identical-fold-restart"),
         300_000,

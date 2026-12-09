@@ -9,7 +9,7 @@
 
 import { createE2ETempDir, cleanupE2ETempDir } from "../temp-dir";
 
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import {
     existsSync,
     mkdirSync,
@@ -23,6 +23,7 @@ import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { hostExtractCache } from '../host-extract-cache';
+import { HostExitedError, observeHostExit } from "../host-exit";
 import { seedModelsCatalog } from "../models-catalog";
 import { prepareContextDatabase } from "../prepare-context-db";
 import type { MockProvider } from "../mock-provider/server";
@@ -80,6 +81,7 @@ export interface SpawnedOpencode {
     kill: (options?: { root?: "keep" | "remove" }) => Promise<void>;
     stdout: () => string;
     stderr: () => string;
+    fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
     withPromptDiagnostics: <T>(prompt: () => Promise<T>, mock: MockProvider) => Promise<T>;
     /** The hermetic Rust stack is provisioned only when MC_E2E_MODE is set to "rust"; this property exposes it when available. */
     rustStack?: HermeticSubcStack;
@@ -496,6 +498,7 @@ interface ReadinessHost {
     child: Pick<ChildProcess, "pid" | "exitCode" | "signalCode">;
     stdout: () => string;
     stderr: () => string;
+    failure?: ReturnType<typeof observeHostExit>["failure"];
 }
 
 export function configureOfflineOpenCode1Boot(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -650,10 +653,11 @@ export async function waitForReady(
             if (exited()) break;
             await Bun.sleep(200);
         }
-        const reason = exited()
+        const hostEnded = exited();
+        const reason = hostEnded
             ? "opencode serve exited before becoming ready."
             : `opencode serve did not become ready in ${timeoutMs}ms.`;
-        throw new Error(
+        const error = new Error(
             `${reason}\n` +
                 `  expectedMagicContextState=${expectedMagicContextState}\n` +
                 `  failedStage=${stage}\n` +
@@ -666,6 +670,7 @@ export async function waitForReady(
                 `  readinessErrors=${JSON.stringify(readinessErrors)}\n` +
                 await startupDiagnostics(options.host, sessionUrl),
         );
+        throw (hostEnded && await options.host?.failure?.(error)) || error;
     };
 
     await waitForStage("session", async () => {
@@ -864,6 +869,12 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
         // loopback bind so a leaked process never listens on external interfaces.
         // Clients always connect to `127.0.0.1:${port}` either way.
         const listenHost = process.env.CI ? "0.0.0.0" : "127.0.0.1";
+        const probe = spawnSync("opencode", ["--version"], {
+            cwd: env.workdir,
+            env: configureOfflineOpenCode1Boot(childEnv),
+            encoding: "utf8",
+        });
+        const version = probe.stdout?.trim().split("\n").at(-1) || "(unknown version)";
         // `detached: true` gives the child its own process group so kill()/reapers
         // can signal the entire tree (serve + anything it forks) as one unit.
         const child: ChildProcess = spawn(
@@ -877,7 +888,7 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
                 windowsHide: true,
             },
         );
-        const exited = new Promise<void>((resolveExit) => child.once("close", resolveExit));
+        const exit = observeHostExit(child, "OpenCode 1", version);
         if (child.pid) {
             liveChildGroups.add(child.pid);
             child.once("exit", () => {
@@ -886,20 +897,14 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
         }
 
         let stdoutBuf = "";
-        let stderrBuf = "";
         let spawnError: Error | undefined;
         child.once("error", (error) => {
             spawnError = error;
-            stderrBuf += String(error);
         });
         child.stdout?.on("data", (chunk: Buffer) => {
             stdoutBuf += chunk.toString();
         });
-        child.stderr?.on("data", (chunk: Buffer) => {
-            stderrBuf += chunk.toString();
-        });
-
-        const host = { child, stdout: () => stdoutBuf, stderr: () => stderrBuf };
+        const host = { child, stdout: () => stdoutBuf, stderr: () => spawnError ? String(spawnError) : exit.stderr(), failure: exit.failure };
         let url = "";
         let ready = false;
         try {
@@ -912,7 +917,8 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
                         break;
                     }
                     if (spawnError || childExited(child)) {
-                        throw new Error(`opencode serve exited before reporting its bound port\n${await startupDiagnostics(host)}`);
+                        const error = new Error(`opencode serve exited before reporting its bound port\n${await startupDiagnostics(host)}`);
+                        throw (await exit.failure(error)) ?? error;
                     }
                     await Bun.sleep(20);
                 }
@@ -930,7 +936,7 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
                 host,
             });
             ready = true;
-            const providers = await fetch(`${url}/config/providers`).then((response) => response.json());
+            const providers = await exit.fetch(`${url}/config/providers`).then((response) => response.json());
             assertMockProviders(providers, resolvedOpts.mockProviderURL);
             if (process.env.MC_E2E_TRACE_PROVIDER === "1") {
                 const endpoints = (providers as { providers: Array<{ id: string; options?: { baseURL?: string } }> }).providers
@@ -939,9 +945,14 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
             }
         } catch (err) {
             const diagnostics = ready ? await startupDiagnostics(host, new URL(url)) : undefined;
-            if (child.pid) killGroup(child.pid, "SIGKILL");
-            await exited;
+            if (child.pid && !childExited(child)) {
+                exit.beginTeardown();
+                exit.markSignalled();
+                killGroup(child.pid, "SIGKILL");
+            }
+            await exit.closed;
             await resources?.stack.stop();
+            if (err instanceof HostExitedError) throw err;
             if (diagnostics) throw new Error(`opencode serve failed its provider safety check.\n${diagnostics}`, { cause: err });
             throw err;
         }
@@ -959,9 +970,10 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
             pid: child.pid!,
             env,
             stdout: () => stdoutBuf,
-            stderr: () => stderrBuf,
+            stderr: exit.stderr,
+            fetch: exit.fetch,
             withPromptDiagnostics: (prompt, mock) => withOpenCode1PromptDiagnostics(prompt, {
-                child, url, stdout: () => stdoutBuf, stderr: () => stderrBuf,
+                child, url, stdout: () => stdoutBuf, stderr: exit.stderr,
                 hostLogDirectory: join(env.dataDir, "opencode", "log"),
                 pluginLogPath,
             }, mock),
@@ -969,6 +981,8 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
             kill: async (options?: { root?: "keep" | "remove" }) => {
                 try {
                     if (child.exitCode === null && child.signalCode === null && child.pid) {
+                        exit.beginTeardown();
+                        exit.markSignalled();
                         killGroup(child.pid, "SIGTERM");
                         await new Promise<void>((resolveKill) => {
                             const timer = setTimeout(() => {
@@ -980,6 +994,7 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
                             });
                         });
                     }
+                    await exit.closed;
                 } finally {
                     if (child.pid) liveChildGroups.delete(child.pid);
                     try { await stopProvisionedRustStack(); } finally {

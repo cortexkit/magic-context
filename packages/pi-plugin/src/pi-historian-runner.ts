@@ -158,6 +158,12 @@ import {
 	PRODUCER_PROMPT_FIT_FAILURE_PATTERN,
 	withHistorianHintReserve,
 } from "@magic-context/core/hooks/magic-context/historian-prompt-fit";
+import {
+	beginHistorianInputAttempt,
+	HISTORIAN_INPUT_CHANGED,
+	matchesHistorianInputWindow,
+	retainHistorianInputWindow,
+} from "@magic-context/core/hooks/magic-context/historian-publication-input";
 import { logWeakTailFactPromotion } from "@magic-context/core/hooks/magic-context/historian-publish-stage-logger";
 import { readTurnTwoExcerpt } from "@magic-context/core/hooks/magic-context/historian-turn-two-step";
 import { onNoteTrigger } from "@magic-context/core/hooks/magic-context/note-nudger";
@@ -181,6 +187,8 @@ import {
 import {
 	getRawSessionTagKeysThrough,
 	type RawMessageProvider,
+	type ReadHistorianInputRange,
+	readRawSessionMessageRangeFromSource,
 	readSessionChunk,
 	withRawMessageProvider,
 } from "@magic-context/core/hooks/magic-context/read-session-chunk";
@@ -197,6 +205,7 @@ import type {
 import {
 	belowFloorProducerHint,
 	isSaneLimit,
+	logRejectedModelLimit,
 } from "@magic-context/core/shared/models-dev-cache";
 import { toModelEntry } from "@magic-context/core/shared/resolve-fallbacks";
 import {
@@ -228,6 +237,7 @@ import {
 } from "./pi-ordinal-alignment";
 import { ZEN_FREE_TIER_FAILURE } from "./pi-zen-free-tier";
 import {
+	convertEntriesToRawMessagePage,
 	iterateEntriesToRawMessageRange,
 	SYNTH_USER_ID_PREFIX,
 } from "./read-session-pi";
@@ -554,6 +564,14 @@ export interface PiHistorianDeps {
 	) => string | undefined;
 	/** Optional raw Pi branch entries used to map raw ordinals back to entry ids. */
 	readBranchEntries?: () => unknown[];
+	/**
+	 * Reads the session's branch as it is at the moment a summary is about to
+	 * be saved. Automatic runs give the model a copy of the branch taken when
+	 * the run started; the changed-input check before saving must not use that
+	 * copy, or a change made during the run is not seen. `null` means the
+	 * branch cannot be read now, and the run then saves nothing.
+	 */
+	readPublicationBranch?: () => readonly unknown[] | null;
 	/** Optional callback for surfacing failure notices (Pi UI / logs). */
 	notifyIssue?: (message: string) => void | Promise<void>;
 	/**
@@ -588,6 +606,23 @@ export interface PiHistorianDeps {
 	hasUI?: boolean;
 }
 
+export function createPiHistorianPublicationInput(
+	db: Database,
+	sessionId: string,
+	entries: readonly unknown[],
+): ReadHistorianInputRange | null {
+	const alignment = resolvePiOrdinalAlignment(db, sessionId, entries);
+	if (isPiOrdinalAlignmentUnanchored(alignment)) return null;
+	return (from, to) =>
+		convertEntriesToRawMessagePage(
+			entries,
+			from - 1,
+			to - from + 1,
+			to,
+			alignment.offset,
+		);
+}
+
 export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 	const {
 		db,
@@ -618,6 +653,7 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 		onPublished,
 		compartmentLeaseHolderId,
 		readBranchEntries,
+		readPublicationBranch,
 		notifyIssue,
 		ensureProjectRegistered = ensureProjectRegisteredFromPiDirectory,
 		forceDrainQuota,
@@ -626,12 +662,18 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 	const primaryModelKey = piModelRefToCanonical(
 		historianModel ?? fallbackModelId ?? "",
 	);
-	const trustedHostWindow = (key: string) => {
-		const window = deps.resolveHostContextLimit?.(key);
-		return isSaneLimit(window) ? window : undefined;
-	};
-	const primaryWindow =
-		trustedHostWindow(primaryModelKey) ?? historianContextLimit;
+	const primaryHostWindow = deps.resolveHostContextLimit?.(primaryModelKey);
+	const primaryWindow = isSaneLimit(primaryHostWindow)
+		? primaryHostWindow
+		: historianContextLimit;
+	if (!isSaneLimit(primaryHostWindow)) {
+		logRejectedModelLimit(
+			primaryModelKey,
+			"registry contextWindow",
+			primaryHostWindow,
+			primaryWindow,
+		);
+	}
 	const maxOutputTokens =
 		configuredMaxOutputTokens ??
 		(primaryWindow === undefined
@@ -703,7 +745,8 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 		model: string,
 		logWindow = true,
 	): number | undefined => {
-		const hostWindow = trustedHostWindow(model);
+		const rawHostWindow = deps.resolveHostContextLimit?.(model);
+		const hostWindow = isSaneLimit(rawHostWindow) ? rawHostWindow : undefined;
 		const primaryWindow =
 			model === piModelRefToCanonical(historianModel)
 				? historianContextLimit
@@ -712,6 +755,14 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 		const cachedWindow = resolveKnownHistorianContextLimit(model);
 		const window =
 			hostWindow ?? primaryWindow ?? suppliedWindow ?? cachedWindow;
+		if (hostWindow === undefined) {
+			logRejectedModelLimit(
+				model,
+				"registry contextWindow",
+				rawHostWindow,
+				window,
+			);
+		}
 		if (logWindow && !loggedProducerWindows.has(model)) {
 			loggedProducerWindows.add(model);
 			sessionLog(
@@ -821,6 +872,15 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 		if (!drainReservation) return;
 		rollbackProtectedTailDrainReservation(db, drainReservation);
 		drainReservation = null;
+	};
+	const skipForUnavailableSource = (): void => {
+		telemetry.status = "noop";
+		telemetry.failureReason = "live publication branch unavailable";
+		retainDrainReservationForRetryThrottle = false;
+		sessionLog(
+			sessionId,
+			"historian no-op: live publication branch unavailable",
+		);
 	};
 
 	try {
@@ -1176,12 +1236,18 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				eligibleEndOrdinal,
 				{
 					expandTools: deps.expandTools,
+					captureInputDigests: "rendered",
 					singleMessageLines: turnOneLane === "enabled",
 				},
 			);
 			const forceKeepLastCompartmentForChunk =
 				forceKeepLastCompartment === true && !chunk.hasMore;
 			selectedChunk = { start: chunk.startIndex, end: chunk.endIndex };
+			const countInputMismatch = beginHistorianInputAttempt(
+				db,
+				sessionId,
+				"incremental",
+			);
 			deps.onChunkSelected?.(selectedChunk);
 			if (!chunk.text || chunk.messageCount === 0) {
 				if (persistFilteredNoise(db, sessionId, chunk, eligibleEndOrdinal)) {
@@ -1738,6 +1804,10 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				}
 			}
 
+			if (signal?.aborted && readPublicationBranch) {
+				skipForUnavailableSource();
+				return;
+			}
 			if (turnOneLane === "enabled" && turnOneSend && projectPath) {
 				const current = retained as { options: SubagentRunOptions } | null;
 				const actual = reportedProfile(
@@ -1957,13 +2027,13 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 			const lastNewEndMessageId =
 				newCompartments[newCompartments.length - 1]?.endMessageId;
 			let firstKeptEntryId: string | null = null;
-			if (readBranchEntries) {
+			const placeMarkerFromBranch = (readEntries: () => readonly unknown[]) => {
 				try {
 					firstKeptEntryId = lastNewEndMessageId
 						? placePiMarkerKeptEntry(
 								db,
 								sessionId,
-								readBranchEntries(),
+								readEntries(),
 								lastNewEndMessageId,
 								lastNewEnd,
 							)
@@ -1980,7 +2050,9 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 						`historian: native compaction queue lookup failed: ${error instanceof Error ? error.message : String(error)}`,
 					);
 				}
-			}
+			};
+			if (!readPublicationBranch && readBranchEntries)
+				placeMarkerFromBranch(readBranchEntries);
 
 			// A wrapup caller may request final weak-lookahead preservation, but the
 			// runner is authoritative: a token-capped chunk (`chunk.hasMore`) still has
@@ -2057,7 +2129,33 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				lastNewEnd,
 				compartmentTagKeys,
 			);
-			let published = false;
+			let readPublicationInput: ReadHistorianInputRange = (from, to) =>
+				readRawSessionMessageRangeFromSource(sessionId, from, to);
+			let publicationEntries: readonly unknown[] | null = null;
+			if (readPublicationBranch) {
+				try {
+					if (!signal?.aborted) publicationEntries = readPublicationBranch();
+				} catch {
+					// A replaced Pi runtime can reject reads on the outgoing context.
+				}
+				const liveReader =
+					publicationEntries &&
+					createPiHistorianPublicationInput(db, sessionId, publicationEntries);
+				if (!liveReader) {
+					skipForUnavailableSource();
+					return;
+				}
+				readPublicationInput = liveReader;
+			}
+			const inputMatches = matchesHistorianInputWindow(
+				readPublicationInput,
+				retainHistorianInputWindow(chunk, newCompartments, deps.expandTools),
+			);
+			if (inputMatches && publicationEntries) {
+				const entries = publicationEntries;
+				placeMarkerFromBranch(() => entries);
+			}
+			let committed = false;
 			db.exec("BEGIN IMMEDIATE");
 			const transactionStartedAt = performance.now();
 			try {
@@ -2070,6 +2168,24 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 						"historian publish skipped: compartment lease no longer held",
 					);
 					rollbackDrainReservation();
+					return;
+				}
+				if (!inputMatches) {
+					const failed = countInputMismatch();
+					telemetry.status = failed ? "failed" : "noop";
+					telemetry.failureReason = HISTORIAN_INPUT_CHANGED;
+					const failCount = failed
+						? incrementHistorianFailure(db, sessionId, HISTORIAN_INPUT_CHANGED)
+						: 0;
+					db.exec("COMMIT");
+					committed = true;
+					if (failed) {
+						retainDrainReservationForRetryThrottle = true;
+						await notifyCountedFailure(
+							failCount,
+							buildHistorianFailureNotice(failCount, HISTORIAN_INPUT_CHANGED),
+						);
+					}
 					return;
 				}
 				appendCompartments(db, sessionId, newCompartments);
@@ -2214,11 +2330,11 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 					});
 				}
 				db.exec("COMMIT");
-				published = true;
+				committed = true;
 				clearHistorianHistoryWait(sessionId);
 				logSlowWriteTransaction("pi_historian_publish", transactionStartedAt);
 			} finally {
-				if (!published) {
+				if (!committed) {
 					try {
 						db.exec("ROLLBACK");
 					} catch {
@@ -2448,7 +2564,6 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 					)
 				: null;
 			if (
-				published &&
 				projectPath &&
 				turnOneSend &&
 				retained &&

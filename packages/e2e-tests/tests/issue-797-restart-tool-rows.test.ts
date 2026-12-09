@@ -25,7 +25,8 @@
  * must list only database files under that root.
  */
 
-import { expect, it } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { estimateTokens } from "../../plugin/src/hooks/magic-context/read-session-formatting";
@@ -239,7 +240,7 @@ async function runCase(host: Parameters<typeof createScenarioHarness>[0]) {
 }
 
 forEachHost(import.meta.url, "issue 797 tool-definition totals after a host restart", (host) => {
-    it.skipIf(!ENABLED)(
+    hostTest.skipIf(!ENABLED)(
         "an expired restart with stored rows of retired tools sizes the session from the request's own tools",
         () => runCase(host),
         300_000,

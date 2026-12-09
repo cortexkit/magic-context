@@ -17,6 +17,10 @@ export type PendingMaterializationOrigin =
 // (or Pi's pipeline) drains it only after an allowed materialization succeeds.
 const origins = new WeakMap<Set<string>, Map<string, PendingMaterializationOrigin>>();
 const causes = new WeakMap<Set<string>, Map<string, Set<PendingMaterializationOrigin>>>();
+// Sessions whose live `user_flush` request saved at least one drop. A flush
+// with nothing pending still asks for a refresh, but it changed no byte, so it
+// must not count as a change already in front of kept signed thinking.
+const flushedChanges = new WeakMap<Set<string>, Set<string>>();
 
 export function requestPendingMaterialization(
     sessions: Set<string>,
@@ -31,6 +35,7 @@ export function requestPendingMaterialization(
     if (!sessions.has(sessionId) || !pendingCauses) {
         pendingCauses = new Set();
         sessionCauses.set(sessionId, pendingCauses);
+        flushedChanges.get(sessions)?.delete(sessionId);
     }
     pendingCauses.add(origin);
     if (!sessions.has(sessionId) || !reasons.has(sessionId) || origin === "fit_retry")
@@ -64,6 +69,30 @@ export function clearPendingMaterialization(sessions: Set<string>, sessionId: st
     sessions.delete(sessionId);
     origins.get(sessions)?.delete(sessionId);
     causes.get(sessions)?.delete(sessionId);
+    flushedChanges.get(sessions)?.delete(sessionId);
+}
+
+/**
+ * /ctx-flush saved at least one drop. Call it after requesting the
+ * `user_flush` materialization; it lives exactly as long as that request.
+ */
+export function noteFlushedChange(sessions: Set<string>, sessionId: string): void {
+    if (!hasPendingMaterializationOrigin(sessions, sessionId, "user_flush")) return;
+    let flushed = flushedChanges.get(sessions);
+    if (!flushed) flushedChanges.set(sessions, (flushed = new Set()));
+    flushed.add(sessionId);
+}
+
+/**
+ * A live `user_flush` request whose flush saved at least one drop. Every pass
+ * renders those drops from the store, so they already changed bytes in front
+ * of any kept signed thinking.
+ */
+export function hasLiveFlushedChange(sessions: Set<string>, sessionId: string): boolean {
+    return (
+        hasPendingMaterializationOrigin(sessions, sessionId, "user_flush") &&
+        flushedChanges.get(sessions)?.has(sessionId) === true
+    );
 }
 
 /** Save a pending rebuild and every reason for it; a failed edit/removal transaction restores this session only. */
@@ -108,6 +137,7 @@ export function clearPendingMaterializationOrigin(
     const pendingCauses = causes.get(sessions)?.get(sessionId);
     if (!sessions.has(sessionId) || !pendingCauses?.has(origin)) return;
     pendingCauses.delete(origin);
+    if (origin === "user_flush") flushedChanges.get(sessions)?.delete(sessionId);
     const [next] = pendingCauses;
     if (next === undefined) {
         clearPendingMaterialization(sessions, sessionId);

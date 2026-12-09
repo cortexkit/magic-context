@@ -101,7 +101,10 @@ function normalizeCategory(category?: string): string | undefined {
     return trimmed ? trimmed : undefined;
 }
 
-function formatMemoryList(memories: Memory[]): string {
+function formatMemoryList(
+    memories: Memory[],
+    dateField: "createdAt" | "updatedAt" = "updatedAt",
+): string {
     if (memories.length === 0) {
         return "No active memories found.";
     }
@@ -111,7 +114,7 @@ function formatMemoryList(memories: Memory[]): string {
         category: memory.category,
         status: memory.status,
         verification: memory.verificationStatus,
-        updated: new Date(memory.updatedAt).toISOString(),
+        timestamp: new Date(memory[dateField]).toISOString(),
         content: memory.content.replace(/\s+/g, " ").trim(),
     }));
     const headers = {
@@ -119,7 +122,7 @@ function formatMemoryList(memories: Memory[]): string {
         category: "CATEGORY",
         status: "STATUS",
         verification: "VERIFY",
-        updated: "UPDATED",
+        timestamp: dateField === "createdAt" ? "CREATED" : "UPDATED",
         content: "CONTENT",
     };
     const widths = {
@@ -130,7 +133,7 @@ function formatMemoryList(memories: Memory[]): string {
             headers.verification.length,
             ...rows.map((row) => row.verification.length),
         ),
-        updated: Math.max(headers.updated.length, ...rows.map((row) => row.updated.length)),
+        timestamp: Math.max(headers.timestamp.length, ...rows.map((row) => row.timestamp.length)),
     };
     const formatRow = (row: (typeof rows)[number] | typeof headers) =>
         [
@@ -138,7 +141,7 @@ function formatMemoryList(memories: Memory[]): string {
             row.category.padEnd(widths.category),
             row.status.padEnd(widths.status),
             row.verification.padEnd(widths.verification),
-            row.updated.padEnd(widths.updated),
+            row.timestamp.padEnd(widths.timestamp),
             row.content,
         ].join(" | ");
 
@@ -154,7 +157,7 @@ function formatMemoryList(memories: Memory[]): string {
             "-".repeat(widths.category),
             "-".repeat(widths.status),
             "-".repeat(widths.verification),
-            "-".repeat(widths.updated),
+            "-".repeat(widths.timestamp),
             "-------",
         ].join("-+-"),
         ...rows.map(formatRow),
@@ -175,15 +178,19 @@ function formatGetOutput(args: {
     requestedIds: number[];
     memoriesById: Map<number, Memory>;
 }): string {
-    const parts: string[] = [];
+    // One table for every memory found, in the order asked, so the count line
+    // and the header appear once and not once per id. Ids that gave nothing
+    // follow the table, one per line.
+    const found: Memory[] = [];
+    const missing: string[] = [];
     for (const id of args.requestedIds) {
         const memory = args.memoriesById.get(id);
-        if (!memory) {
-            parts.push(GET_NOT_VISIBLE_MESSAGE(id));
-        } else {
-            parts.push(formatMemoryList([memory]));
-        }
+        if (memory) found.push(memory);
+        else missing.push(GET_NOT_VISIBLE_MESSAGE(id));
     }
+    const parts: string[] = [];
+    if (found.length > 0) parts.push(formatMemoryList(found, "createdAt"));
+    if (missing.length > 0) parts.push(missing.join("\n"));
     return parts.join("\n\n");
 }
 

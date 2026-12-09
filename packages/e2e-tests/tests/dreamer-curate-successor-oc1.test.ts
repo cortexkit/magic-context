@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { insertMemory } from "../../plugin/src/features/magic-context/memory/storage-memory";
 import { Database } from "../../plugin/src/shared/sqlite";
 import { TestHarness } from "../src/harness";
@@ -106,12 +107,12 @@ async function witness(agentAllowsAll: boolean): Promise<void> {
     }
 }
 
-test(
+hostTest(
     "OpenCode 1 Curate names a survivor using the advertised dreamer tool",
     () => witness(false),
     60_000,
 );
-test(
+hostTest(
     "OpenCode 1 keeps Curate private when the build agent allows all tools",
     () => witness(true),
     60_000,

@@ -2,7 +2,7 @@
 
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { convertToModelMessages, type UIMessage } from "ai";
@@ -78,6 +78,10 @@ import {
     markWhitespaceAssistantTagInert,
     updateTagStatus,
 } from "../../features/magic-context/storage-tags";
+import {
+    readUnservedRewrite,
+    recordServedRewriteEpoch,
+} from "../../features/magic-context/storage-unserved-rewrite";
 import { createTagger } from "../../features/magic-context/tagger";
 import { _resetHarnessForTesting, setHarness } from "../../shared/harness";
 import * as loggerModule from "../../shared/logger";
@@ -340,6 +344,8 @@ async function runPostTransformPhase(args: Parameters<typeof runUnfinalizedPostT
     // A completed request includes final record publication, which production
     // performs after restoring any recovery prefix.
     if (result.finalizeServedPrefix?.()) result.bustedThisPass = true;
+    if (result.servedRewriteEpoch !== undefined)
+        recordServedRewriteEpoch(args.db, args.sessionId, result.servedRewriteEpoch);
     return result;
 }
 
@@ -969,6 +975,49 @@ for (const host of ["opencode", "opencode2"] as const) {
                 },
             };
         }
+
+        it("keeps the added hint writes on a wide ledger within eight WAL pages", async () => {
+            async function measureHintCost(enabled: boolean) {
+                const fixture = setup(`prompt-wal-budget-${enabled}`);
+                try {
+                    const { db, sessionId } = fixture;
+                    const wal = join(fixture.directory, "context.db-wal");
+                    await fixture.invoke("u1");
+                    const ledger = Array.from(
+                        { length: 40_000 },
+                        (_, index) => `msg_${index.toString(36).padStart(37, "0")}`,
+                    );
+                    patchSessionMeta(db, sessionId, {
+                        merged_reasoning_stripped_ids: JSON.stringify(ledger),
+                    });
+                    db.exec("PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)");
+                    expect(statSync(wal).size).toBe(0);
+
+                    const served = await fixture.invoke("u2", false, enabled);
+                    if (enabled) expect(served.userBytes).toContain(replayHint.content);
+                    else expect(served.userBytes).not.toContain(replayHint.content);
+                    expect(
+                        replayStorage
+                            .getAutoSearchHintDecisions(db, sessionId)
+                            .map(({ messageId }) => messageId),
+                    ).toEqual(enabled ? ["u1", "u2"] : ["u1"]);
+                    const { page_size } = db.prepare("PRAGMA page_size").get() as {
+                        page_size: number;
+                    };
+                    const walBytes = statSync(wal).size;
+                    return { walBytes, pageBytes: page_size };
+                } finally {
+                    fixture.close();
+                }
+            }
+            const withoutHint = await measureHintCost(false);
+            const withHint = await measureHintCost(true);
+            // Both passes pay for the same bookkeeping. Isolate the hint's added WAL
+            // cost instead of charging it for revision and chunk writes in the control.
+            const extra = withHint.walBytes - withoutHint.walBytes;
+            expect(extra).toBeGreaterThan(0);
+            expect(extra).toBeLessThanOrEqual(32 + 8 * (withHint.pageBytes + 24));
+        });
 
         it("full host processor logs a disabled auto-search turn without searching", async () => {
             const fixture = setup("disabled-logging");
@@ -14966,6 +15015,22 @@ describe("execute rebuild while the force ride waits on a local count", () => {
     }
 });
 
+/**
+ * Seed a history head that a request already carried. A head stored outside
+ * any pass and never carried by a served request is exactly what the
+ * saved-change counters call owed (storage-unserved-rewrite.ts), so the next
+ * main pass on a prefix-bound model would be a rebuild. The tests that use
+ * this are about a session whose head was served, so the seed records it.
+ */
+function seedServedHead(options: Parameters<typeof injectM0M1>[0]): void {
+    injectM0M1(options);
+    recordServedRewriteEpoch(
+        options.db,
+        options.sessionId,
+        readUnservedRewrite(options.db, options.sessionId).rewriteEpoch,
+    );
+}
+
 describe("signed-prefix riders on unavoidable busts", () => {
     for (const cause of ["first render", "idle expiry"] as const) {
         it(
@@ -14984,7 +15049,7 @@ describe("signed-prefix riders on unavoidable busts", () => {
                     historyBudgetTokens: 1000,
                 };
                 if (cause === "idle expiry")
-                    injectM0M1({
+                    seedServedHead({
                         db,
                         sessionId,
                         state: getOrCreateSessionMeta(db, sessionId),
@@ -15107,7 +15172,7 @@ it("an already-cold held pass runs no routine cleanup and keeps every signed blo
         injectDocs: false,
         historyBudgetTokens: 1000,
     };
-    injectM0M1({
+    seedServedHead({
         db,
         sessionId,
         state: getOrCreateSessionMeta(db, sessionId),

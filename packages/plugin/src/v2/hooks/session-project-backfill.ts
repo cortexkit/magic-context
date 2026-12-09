@@ -21,6 +21,7 @@ export function runV2SessionProjectBackfill(
     db: Database,
     openStoreReader: () => Pick<V2StoreReader, "sessionDirectoryPage" | "close">,
     allowHomeProject = false,
+    signal?: AbortSignal,
 ): Promise<BackfillResult> {
     return runSessionProjectBackfill(
         db,
@@ -32,6 +33,6 @@ export function runV2SessionProjectBackfill(
                 reader.close();
             }
         },
-        { leaseKey: `${getHarness()}:session-projects-creation-v2`, allowHomeProject },
+        { leaseKey: `${getHarness()}:session-projects-creation-v2`, allowHomeProject, signal },
     );
 }

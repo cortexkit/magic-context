@@ -13,7 +13,8 @@
  * fold, while the sticky date stays frozen there too, because the TypeScript
  * system hook owns the date in both modes.
  */
-import { expect, it } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { type AddressInfo, createServer } from "node:net";
@@ -844,7 +845,7 @@ export default async (ctx) => {
 }
 
 forEachHost(import.meta.url, "idle TTL head replay", (host) => {
-	it("completed replies without usage move the idle clock after a reporting/model switch, but failures do not", async () => {
+	hostTest("completed replies without usage move the idle clock after a reporting/model switch, but failures do not", async () => {
 		const oldLogPath = process.env.MAGIC_CONTEXT_LOG_PATH;
 		const logPath = join(createE2ETempDir("no-usage-clock-"), "pass.log");
 		process.env.MAGIC_CONTEXT_LOG_PATH = logPath;
@@ -1097,7 +1098,7 @@ forEachHost(import.meta.url, "idle TTL head replay", (host) => {
 	// it, so a host that still asks either one fails here on that record instead of
 	// timing out in a later test. Both settings belong to the shared OpenCode spawn,
 	// which Rust mode uses too, so running this check in TypeScript mode is enough.
-	it.skipIf(host !== "opencode" || RUST_MODE)(
+	hostTest.skipIf(host !== "opencode" || RUST_MODE)(
 		"boots the OpenCode host and serves a turn without contacting the npm registry or the models catalogue",
 		async () => {
 			const requests: string[] = [];
@@ -1142,7 +1143,7 @@ forEachHost(import.meta.url, "idle TTL head replay", (host) => {
 		120_000,
 	);
 	for (const expired of [false, true])
-		it.skipIf(host !== "opencode")(
+		hostTest.skipIf(host !== "opencode")(
 			`a ${expired ? "genuinely expired" : "normal warm"} turn across midnight keeps the frozen date until /ctx-flush rebuilds the prompt`,
 			async () => {
 				const root = createE2ETempDir("warm-midnight-");
@@ -1231,7 +1232,7 @@ forEachHost(import.meta.url, "idle TTL head replay", (host) => {
 		);
 	for (const restart of [false, true]) {
 		const suffix = `${restart ? "with" : "without"} a host restart`;
-		it(
+		hostTest(
 			`replays the expired head and keeps a queued drop until /ctx-flush ${suffix}`,
 			// Rust mode queues no drop here: the experimental Rust module does not
 			// keep a drop of this short session's first prompt queued across a warm
@@ -1240,13 +1241,13 @@ forEachHost(import.meta.url, "idle TTL head replay", (host) => {
 			120_000,
 		);
 		for (const queued of [false, true]) {
-			it.skipIf(host !== "opencode" || process.env.IDLE_TTL_LONG !== "1")(
+			hostTest.skipIf(host !== "opencode" || process.env.IDLE_TTL_LONG !== "1")(
 				`replays the entire 240k tool-loop prefix ${suffix} (${queued ? "queued drops" : "no drops"})`,
 				() => probe(host, restart, true, queued),
 				240_000,
 			);
 		}
-		it.skipIf(host !== "opencode")(
+		hostTest.skipIf(host !== "opencode")(
 			`an aborted idle attempt and late date change rewrite nothing until /ctx-flush ${suffix}`,
 			() => probe(host, restart, true, false, true),
 			240_000,

@@ -41,6 +41,7 @@ const ENUMS = new Set([
     "error",
     "trace",
     "validation",
+    "anchored",
     "exception",
     "cli",
     "npm",

@@ -163,6 +163,11 @@ jobs:
           key: ${{ steps.dashboard-apt-save.outputs.key }}
 
       - name: Install dependencies
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/install-workspace
+
+      - name: Install dependencies on macOS and Windows
+        if: runner.os != 'Linux'
         shell: bash
         run: bash scripts/ci/install-workspace.sh
 
@@ -311,7 +316,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install dependencies
-        run: bash scripts/ci/install-workspace.sh
+        uses: ./.github/actions/install-workspace
 
       # Build latest.json here from the release's installers and .sig files
       # rather than downloading the copy the build legs used to merge into. Each

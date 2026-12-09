@@ -597,12 +597,16 @@ describe("reconcileCompactionMode — transition algebra", () => {
             compartmentInProgress: false,
         };
         const path = ocDb.filename;
-        const probe = observeSqliteBusy(
-            (sql, method, connection) =>
-                method === "exec" && sql === "BEGIN IMMEDIATE" && connection.filename === path,
-        );
-        const locker = await startGatedSqliteWriteLocker(path);
+        let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+        let holder: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
         try {
+            const probe = observeSqliteBusy(
+                (sql, method, connection) =>
+                    method === "exec" && sql === "BEGIN IMMEDIATE" && connection.filename === path,
+            );
+            probeToRestore = probe;
+            const locker = await startGatedSqliteWriteLocker(path);
+            holder = locker;
             const busy = expect.objectContaining({ code: "SQLITE_BUSY" });
             expect(() => withSqliteTransformPass(() => reconcileCompactionMode(args))).toThrow(
                 busy,
@@ -628,10 +632,13 @@ describe("reconcileCompactionMode — transition algebra", () => {
                 parts: [],
             });
         } finally {
-            locker.release();
-            await locker.exited;
-            closeQuietly(ocDb);
-            probe.restore();
+            try {
+                holder?.release();
+                await holder?.exited;
+            } finally {
+                probeToRestore?.restore();
+                closeQuietly(ocDb);
+            }
         }
     });
 

@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { validateChunkCoverage, validateHistorianOutput } from "./compartment-runner-validation";
-import { readSessionChunk, withRawMessageProvider } from "./read-session-chunk";
+import {
+    digestHistorianInputMessage,
+    matchesRenderedHistorianInput,
+    readSessionChunk,
+    withRawMessageProvider,
+} from "./read-session-chunk";
 import type { RawMessage } from "./read-session-raw";
 import { buildToolArcs, fenceBoundaryForCompletedToolArcs } from "./read-session-true-raw-tokens";
 
@@ -41,6 +46,21 @@ function read(messages: RawMessage[], expand = true, budget = 32_000) {
         () => readSessionChunk("chunk-coverage", budget, 1, undefined, { expand }),
     );
 }
+
+test("detects a role-only change in rendered historian input", () => {
+    const user: RawMessage = {
+        ordinal: 1,
+        id: "same-message",
+        role: "user",
+        parts: [{ type: "text", text: "Check the settings." }],
+    };
+    const expected = new Map([[user.ordinal, digestHistorianInputMessage(user)]]);
+    const matches = (current: RawMessage) =>
+        matchesRenderedHistorianInput(() => [current], 1, 1, expected);
+
+    expect(matches(user)).toBe(true);
+    expect(matches({ ...user, role: "assistant" })).toBe(false);
+});
 
 describe("trailing filtered chunk coverage", () => {
     test.each([

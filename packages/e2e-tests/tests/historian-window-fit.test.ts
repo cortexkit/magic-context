@@ -1,6 +1,7 @@
 /// <reference types="bun-types" />
 
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -137,7 +138,7 @@ const highUsage = {
 	},
 };
 
-(enabled ? test : test.skip)(
+hostTest.skipIf(!enabled)(
 	"a 64k historian window keeps producing compartments with chunks sized to fit",
 	async () => {
 		assertIsolatedEnvironment();
@@ -220,7 +221,7 @@ const highUsage = {
 	600_000,
 );
 
-(enabled ? test : test.skip)(
+hostTest.skipIf(!enabled)(
 	"a 32k historian window fails once, backs off, and opens no hidden child session",
 	async () => {
 		assertIsolatedEnvironment();

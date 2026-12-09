@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { TestHarness } from "../src/harness";
 import { inspectHostOpenFiles } from "../src/host-open-files";
 import { dirname } from "node:path";
@@ -47,7 +48,7 @@ const HIDDEN_AGENT_TOOLS: Record<string, string[]> = {
 	"smart-note-compiler": [],
 };
 
-test("OpenCode 1 keeps every hidden Magic Context agent's denies over a user config that allows everything", async () => {
+hostTest("OpenCode 1 keeps every hidden Magic Context agent's denies over a user config that allows everything", async () => {
 	const h = await TestHarness.create({
 		magicContextConfig: { dreamer: { disable: false } },
 		openCodeGlobalConfigExtra: {

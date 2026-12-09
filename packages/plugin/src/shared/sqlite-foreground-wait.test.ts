@@ -45,57 +45,70 @@ for (const refused of [false, true]) {
         async () => {
             let now = 0;
             let watched: unknown;
-            const probe = observeSqliteBusy(
-                (sql, method, connection) =>
-                    connection === watched && sql === "BEGIN IMMEDIATE" && method === "exec",
-                () => {
-                    now += refused ? 2000 : 1000;
-                },
-            );
-            const { db, path, close } = fixture();
-            watched = db;
-            const sessionId = `foreground-wait-${refused}`;
-            const output = {
-                messages: [
-                    {
-                        info: { id: "u", sessionID: sessionId, role: "user" },
-                        parts: [{ type: "text", text: "raw input must not be served on failure" }],
-                    },
-                ],
-            };
+            let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+            let opened: ReturnType<typeof fixture> | undefined;
+            let clockToRestore: ReturnType<typeof spyOn<typeof performance, "now">> | undefined;
             let locker: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
-            let refusals = 0;
-            let served = false;
-            const clock = spyOn(performance, "now").mockImplementation(() => now);
-            const diagnostics: string[] = [];
-            registerSqliteDiagnosticSink((line) => diagnostics.push(line));
-            const handler = createMessagesTransformHandler({
-                onRefusal: async (id) => {
-                    expect(id).toBe(sessionId);
-                    refusals++;
-                },
-                magicContext: {
-                    "experimental.chat.messages.transform": async (_input, result) => {
-                        // Start the competing writer only once the transform callback begins;
-                        // otherwise the wrapper's yielding lock check would absorb the wait.
-                        locker = await startGatedSqliteWriteLocker(path);
-                        const write = () =>
-                            withPrivilegedWriter(db, () => {
-                                db.prepare("INSERT INTO result VALUES ('managed')").run();
-                            });
-                        if (refused) write();
-                        else {
-                            expect(write).toThrow(SqliteAcquisitionBusyError);
-                            expect(db.prepare("SELECT * FROM result").all()).toEqual([]);
-                            locker.release();
-                            expect(await locker.exited).toBe(0);
-                            write();
-                        }
-                        (result.messages[0].parts[0] as { text: string }).text = "managed output";
-                    },
-                },
-            });
+            // The busy probe must be installed before the fixture opens its
+            // connection. Install it and run every fallible setup inside the
+            // try, so a failed open cannot leave the probe installed for the
+            // following tests.
             try {
+                const probe = observeSqliteBusy(
+                    (sql, method, connection) =>
+                        connection === watched && sql === "BEGIN IMMEDIATE" && method === "exec",
+                    () => {
+                        now += refused ? 2000 : 1000;
+                    },
+                );
+                probeToRestore = probe;
+                opened = fixture();
+                const { db, path } = opened;
+                watched = db;
+                const sessionId = `foreground-wait-${refused}`;
+                const output = {
+                    messages: [
+                        {
+                            info: { id: "u", sessionID: sessionId, role: "user" },
+                            parts: [
+                                { type: "text", text: "raw input must not be served on failure" },
+                            ],
+                        },
+                    ],
+                };
+                let refusals = 0;
+                let served = false;
+                const clock = spyOn(performance, "now").mockImplementation(() => now);
+                clockToRestore = clock;
+                const diagnostics: string[] = [];
+                registerSqliteDiagnosticSink((line) => diagnostics.push(line));
+                const handler = createMessagesTransformHandler({
+                    onRefusal: async (id) => {
+                        expect(id).toBe(sessionId);
+                        refusals++;
+                    },
+                    magicContext: {
+                        "experimental.chat.messages.transform": async (_input, result) => {
+                            // Start the competing writer only once the transform callback begins;
+                            // otherwise the wrapper's yielding lock check would absorb the wait.
+                            locker = await startGatedSqliteWriteLocker(path);
+                            const write = () =>
+                                withPrivilegedWriter(db, () => {
+                                    db.prepare("INSERT INTO result VALUES ('managed')").run();
+                                });
+                            if (refused) write();
+                            else {
+                                expect(write).toThrow(SqliteAcquisitionBusyError);
+                                expect(db.prepare("SELECT * FROM result").all()).toEqual([]);
+                                locker.release();
+                                expect(await locker.exited).toBe(0);
+                                write();
+                            }
+                            (result.messages[0].parts[0] as { text: string }).text =
+                                "managed output";
+                        },
+                    },
+                });
                 const pass = handler({}, output as Parameters<typeof handler>[1]).then(
                     (messages) => {
                         served = true;
@@ -126,11 +139,11 @@ for (const refused of [false, true]) {
                 expect(db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
             } finally {
                 registerSqliteDiagnosticSink(log);
-                clock.mockRestore();
+                clockToRestore?.mockRestore();
                 locker?.release();
                 if (locker) expect(await locker.exited).toBe(0);
-                close();
-                probe.restore();
+                opened?.close();
+                probeToRestore?.restore();
             }
         },
     );
@@ -139,53 +152,64 @@ for (const refused of [false, true]) {
 for (const refused of [false, true]) {
     test(`slow uncontended SQL preserves the autocommit budget before ${refused ? "refusal" : "success after release"}`, async () => {
         let now = 0;
-        const probe = observeSqliteBusy(
-            (sql, method) => method === "run" && sql.startsWith("INSERT INTO result"),
-            () => {
-                now += 3000;
-            },
-        );
-        const { db, path, close } = fixture();
+        let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+        let opened: ReturnType<typeof fixture> | undefined;
+        let clockToRestore: ReturnType<typeof spyOn<typeof performance, "now">> | undefined;
         let locker: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
-        const clock = spyOn(performance, "now").mockImplementation(() => now);
-        let served = false;
-        let refusals = 0;
-        const output = {
-            messages: [
-                {
-                    info: { id: "u", sessionID: "slow", role: "user" },
-                    parts: [{ type: "text", text: "raw" }],
-                },
-            ],
-        };
-        const handler = createMessagesTransformHandler({
-            onRefusal: async () => {
-                refusals++;
-            },
-            magicContext: {
-                "experimental.chat.messages.transform": async (_input, result) => {
-                    // This write succeeds without contention, and the stubbed
-                    // `performance.now` jumps forward when it enters SQLite, so it
-                    // looks slow. Time a statement spends executing must not be
-                    // charged to the lock-wait allowance; only waiting for a lock is.
-                    db.prepare("INSERT INTO result VALUES ('uncontended')").run();
-                    locker = await startGatedSqliteWriteLocker(path);
-                    const write = () => db.prepare("INSERT INTO result VALUES ('managed')").run();
-                    if (refused) write();
-                    else {
-                        expect(write).toThrow(SqliteAcquisitionBusyError);
-                        expect(db.prepare("SELECT * FROM result").all()).toEqual([
-                            { value: "uncontended" },
-                        ]);
-                        locker.release();
-                        expect(await locker.exited).toBe(0);
-                        write();
-                    }
-                    (result.messages[0].parts[0] as { text: string }).text = "managed";
-                },
-            },
-        });
+        // The busy probe must be installed before the fixture opens its
+        // connection. Install it and run every fallible setup inside the
+        // try, so a failed open cannot leave the probe installed for the
+        // following tests.
         try {
+            const probe = observeSqliteBusy(
+                (sql, method) => method === "run" && sql.startsWith("INSERT INTO result"),
+                () => {
+                    now += 3000;
+                },
+            );
+            probeToRestore = probe;
+            opened = fixture();
+            const { db, path } = opened;
+            const clock = spyOn(performance, "now").mockImplementation(() => now);
+            clockToRestore = clock;
+            let served = false;
+            let refusals = 0;
+            const output = {
+                messages: [
+                    {
+                        info: { id: "u", sessionID: "slow", role: "user" },
+                        parts: [{ type: "text", text: "raw" }],
+                    },
+                ],
+            };
+            const handler = createMessagesTransformHandler({
+                onRefusal: async () => {
+                    refusals++;
+                },
+                magicContext: {
+                    "experimental.chat.messages.transform": async (_input, result) => {
+                        // This write succeeds without contention, and the stubbed
+                        // `performance.now` jumps forward when it enters SQLite, so it
+                        // looks slow. Time a statement spends executing must not be
+                        // charged to the lock-wait allowance; only waiting for a lock is.
+                        db.prepare("INSERT INTO result VALUES ('uncontended')").run();
+                        locker = await startGatedSqliteWriteLocker(path);
+                        const write = () =>
+                            db.prepare("INSERT INTO result VALUES ('managed')").run();
+                        if (refused) write();
+                        else {
+                            expect(write).toThrow(SqliteAcquisitionBusyError);
+                            expect(db.prepare("SELECT * FROM result").all()).toEqual([
+                                { value: "uncontended" },
+                            ]);
+                            locker.release();
+                            expect(await locker.exited).toBe(0);
+                            write();
+                        }
+                        (result.messages[0].parts[0] as { text: string }).text = "managed";
+                    },
+                },
+            });
             const pass = handler({}, output as Parameters<typeof handler>[1]).then(() => {
                 served = true;
             });
@@ -208,34 +232,42 @@ for (const refused of [false, true]) {
             );
             expect(db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
         } finally {
-            clock.mockRestore();
+            clockToRestore?.mockRestore();
             locker?.release();
             if (locker) expect(await locker.exited).toBe(0);
-            close();
-            probe.restore();
+            opened?.close();
+            probeToRestore?.restore();
         }
     });
 }
 
 test("BUSY autocommit probes do not double-apply INSERT OR IGNORE, UPSERT or RETURNING", async () => {
     let activeSql: string | undefined;
-    const probe = observeSqliteBusy(
-        (sql, method) => sql === activeSql && ["run", "get", "all"].includes(method),
-    );
-    const { db, path, close } = fixture();
-    db.exec(
-        "CREATE TABLE counter(id INTEGER PRIMARY KEY, n INTEGER); INSERT INTO counter VALUES (1, 0)",
-    );
-    const forms = [
-        ["INSERT OR IGNORE INTO counter VALUES (2, 1)", "run"],
-        ["INSERT INTO counter VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET n = n + 1", "run"],
-        ["UPDATE counter SET n = n + 1 WHERE id = 1 RETURNING n", "get"],
-        [
-            "INSERT INTO counter VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET n = n + 1 RETURNING n",
-            "all",
-        ],
-    ] as const;
+    let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+    let opened: ReturnType<typeof fixture> | undefined;
+    // The busy probe must be installed before the fixture opens its
+    // connection. Install it and run every fallible setup inside the
+    // try, so a failed open cannot leave the probe installed for the
+    // following tests.
     try {
+        const probe = observeSqliteBusy(
+            (sql, method) => sql === activeSql && ["run", "get", "all"].includes(method),
+        );
+        probeToRestore = probe;
+        opened = fixture();
+        const { db, path } = opened;
+        db.exec(
+            "CREATE TABLE counter(id INTEGER PRIMARY KEY, n INTEGER); INSERT INTO counter VALUES (1, 0)",
+        );
+        const forms = [
+            ["INSERT OR IGNORE INTO counter VALUES (2, 1)", "run"],
+            ["INSERT INTO counter VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET n = n + 1", "run"],
+            ["UPDATE counter SET n = n + 1 WHERE id = 1 RETURNING n", "get"],
+            [
+                "INSERT INTO counter VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET n = n + 1 RETURNING n",
+                "all",
+            ],
+        ] as const;
         for (const [sql, method] of forms) {
             activeSql = sql;
             const statement = db.prepare(sql);
@@ -261,23 +293,35 @@ test("BUSY autocommit probes do not double-apply INSERT OR IGNORE, UPSERT or RET
             { id: 2, n: 1 },
         ]);
     } finally {
-        close();
-        probe.restore();
+        opened?.close();
+        probeToRestore?.restore();
     }
 });
 
 test("many contended autocommit writes share at most two seconds of lock waiting", async () => {
     let now = 0;
-    const probe = observeSqliteBusy(
-        (sql, method) => method === "run" && sql.includes("'one'"),
-        (timeout) => {
-            if (timeout !== 0) now += 400;
-        },
-    );
-    const { db, path, close } = fixture();
-    const locker = await startGatedSqliteWriteLocker(path);
-    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+    let opened: ReturnType<typeof fixture> | undefined;
+    let holder: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
+    let clockToRestore: ReturnType<typeof spyOn<typeof performance, "now">> | undefined;
+    // The busy probe must be installed before the fixture opens its
+    // connection. Install it and run every fallible setup inside the
+    // try, so a failed open cannot leave the probe installed for the
+    // following tests.
     try {
+        const probe = observeSqliteBusy(
+            (sql, method) => method === "run" && sql.includes("'one'"),
+            (timeout) => {
+                if (timeout !== 0) now += 400;
+            },
+        );
+        probeToRestore = probe;
+        opened = fixture();
+        const { db, path } = opened;
+        const locker = await startGatedSqliteWriteLocker(path);
+        holder = locker;
+        const clock = spyOn(performance, "now").mockImplementation(() => now);
+        clockToRestore = clock;
         await withSqliteTransformPass(async () => {
             guardSqliteTransformPass({ assert() {}, remainingMs: () => 10 });
             for (let i = 0; i < 8; i++) {
@@ -299,11 +343,11 @@ test("many contended autocommit writes share at most two seconds of lock waiting
         });
         expect(db.prepare("SELECT * FROM result").all()).toEqual([{ value: "uncontended" }]);
     } finally {
-        clock.mockRestore();
-        locker.release();
-        await locker.exited;
-        close();
-        probe.restore();
+        clockToRestore?.mockRestore();
+        holder?.release();
+        if (holder) await holder.exited;
+        opened?.close();
+        probeToRestore?.restore();
     }
 });
 
@@ -370,21 +414,31 @@ test("an explicit transaction keeps its timeout and never probes or retries", ()
 for (const mode of ["BEGIN", "autocommit"]) {
     test(`foreground ${mode} wait is capped by the pass deadline`, async () => {
         const sql = "INSERT INTO result VALUES ('late')";
-        const probe = observeSqliteBusy((statement, method) =>
-            mode === "BEGIN"
-                ? method === "exec" && statement === "BEGIN IMMEDIATE"
-                : method === "run" && statement === sql,
-        );
-        const { db, path, close } = fixture();
-        const locker = await startGatedSqliteWriteLocker(path);
-        const write = () => db.prepare(sql).run();
-        const attempt = () =>
-            withSqliteTransformPass(() => {
-                guardSqliteTransformPass({ assert() {}, remainingMs: () => 100 });
-                if (mode === "BEGIN") withPrivilegedWriter(db, write);
-                else write();
-            });
+        let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+        let opened: ReturnType<typeof fixture> | undefined;
+        let holder: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
+        // The busy probe must be installed before the fixture opens its
+        // connection. Install it and run every fallible setup inside the
+        // try, so a failed open cannot leave the probe installed for the
+        // following tests.
         try {
+            const probe = observeSqliteBusy((statement, method) =>
+                mode === "BEGIN"
+                    ? method === "exec" && statement === "BEGIN IMMEDIATE"
+                    : method === "run" && statement === sql,
+            );
+            probeToRestore = probe;
+            opened = fixture();
+            const { db, path } = opened;
+            const locker = await startGatedSqliteWriteLocker(path);
+            holder = locker;
+            const write = () => db.prepare(sql).run();
+            const attempt = () =>
+                withSqliteTransformPass(() => {
+                    guardSqliteTransformPass({ assert() {}, remainingMs: () => 100 });
+                    if (mode === "BEGIN") withPrivilegedWriter(db, write);
+                    else write();
+                });
             expect(attempt).toThrow(SqliteAcquisitionBusyError);
             expect(probe.timeouts).toEqual(mode === "BEGIN" ? [100] : [0, 100]);
             expect(db.prepare("SELECT * FROM result").all()).toEqual([]);
@@ -394,26 +448,42 @@ for (const mode of ["BEGIN", "autocommit"]) {
             attempt();
             expect(db.prepare("SELECT * FROM result").all()).toEqual([{ value: "late" }]);
         } finally {
-            locker.release();
-            await locker.exited;
-            close();
-            probe.restore();
+            holder?.release();
+            if (holder) await holder.exited;
+            opened?.close();
+            probeToRestore?.restore();
         }
     });
 }
 
 test("an autocommit exec script never replays a committed prefix after BUSY", async () => {
-    const probe = observeSqliteBusy(
-        (sql, method) => method === "exec" && sql.includes("'blocked'"),
-    );
-    const main = fixture();
-    const auxiliary = fixture();
-    const free = fixture();
-    main.db.prepare("ATTACH DATABASE ? AS aux").run(auxiliary.path);
-    main.db.prepare("ATTACH DATABASE ? AS free").run(free.path);
-    const locker = await startGatedSqliteWriteLocker(auxiliary.path);
-    const clock = spyOn(performance, "now").mockReturnValue(0);
+    let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+    let mainFixture: ReturnType<typeof fixture> | undefined;
+    let auxiliaryFixture: ReturnType<typeof fixture> | undefined;
+    let freeFixture: ReturnType<typeof fixture> | undefined;
+    let holder: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
+    let clockToRestore: ReturnType<typeof spyOn<typeof performance, "now">> | undefined;
+    // The busy probe must be installed before the fixtures open their
+    // connections. Install it and run every fallible setup inside the
+    // try, so a failed open cannot leave the probe installed for the
+    // following tests.
     try {
+        const probe = observeSqliteBusy(
+            (sql, method) => method === "exec" && sql.includes("'blocked'"),
+        );
+        probeToRestore = probe;
+        mainFixture = fixture();
+        const main = mainFixture;
+        auxiliaryFixture = fixture();
+        const auxiliary = auxiliaryFixture;
+        freeFixture = fixture();
+        const free = freeFixture;
+        main.db.prepare("ATTACH DATABASE ? AS aux").run(auxiliary.path);
+        main.db.prepare("ATTACH DATABASE ? AS free").run(free.path);
+        const locker = await startGatedSqliteWriteLocker(auxiliary.path);
+        holder = locker;
+        const clock = spyOn(performance, "now").mockReturnValue(0);
+        clockToRestore = clock;
         withSqliteTransformPass(() => {
             guardSqliteTransformPass({ assert() {}, remainingMs: () => 100 });
             expect(() =>
@@ -438,12 +508,12 @@ test("an autocommit exec script never replays a committed prefix after BUSY", as
             main.db.prepare("SELECT name FROM sqlite_schema WHERE name='applied_once'").all(),
         ).toHaveLength(1);
     } finally {
-        clock.mockRestore();
-        locker.release();
-        expect(await locker.exited).toBe(0);
-        auxiliary.close();
-        main.close();
-        free.close();
-        probe.restore();
+        clockToRestore?.mockRestore();
+        holder?.release();
+        if (holder) expect(await holder.exited).toBe(0);
+        auxiliaryFixture?.close();
+        mainFixture?.close();
+        freeFixture?.close();
+        probeToRestore?.restore();
     }
 });

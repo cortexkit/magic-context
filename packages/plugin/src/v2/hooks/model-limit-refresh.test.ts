@@ -1,13 +1,16 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as configLoader from "../../config";
 import { MagicContextConfigSchema } from "../../config/schema/magic-context";
 import { closeDatabase, openDatabase } from "../../features/magic-context/storage";
 import { resetCtxReduceRegisteredGloballyForTest } from "../../hooks/magic-context/ctx-reduce-availability";
 import * as budgets from "../../hooks/magic-context/derive-budgets";
+import { resolveContextLimit } from "../../hooks/magic-context/event-resolvers";
 import * as transformModule from "../../hooks/magic-context/transform";
 import { _resetDreamTimerForTests } from "../../plugin/dream-timer";
+import { getMagicContextStorageDir } from "../../shared/data-path";
+import * as harness from "../../shared/harness";
 import {
     getSdkContextLimit,
     getSdkOutputLimit,
@@ -197,4 +200,27 @@ test("re-reads the model catalog after a provider reload", async () => {
     expect(limit()).toBe(450_000);
     expect(modelSupportsVision("openai", "gpt-4.1")).toBe(false);
     expect(getSdkOutputLimit("openai", "gpt-4.1")).toBeUndefined();
+});
+
+test("accepts and persists a 4,194,304-token OpenCode 2 selected model", async () => {
+    const host = spyOn(harness, "getHarness").mockReturnValue("opencode2");
+    try {
+        const draft = pass("wide-user");
+        draft.model = {
+            ...draft.model,
+            providerID: "google",
+            id: "wide-selected",
+            limit: { context: 4_194_304, output: 4_194_304 },
+        };
+        await hook!(draft);
+        expect(resolveContextLimit("google", "wide-selected")).toBe(4_194_304);
+        const file = join(getMagicContextStorageDir(), "model-context-limits-opencode2.json");
+        expect(JSON.parse(readFileSync(file, "utf8"))["google/wide-selected"]).toMatchObject({
+            limit: 4_194_304,
+            contextLimit: 4_194_304,
+            outputLimit: 4_194_304,
+        });
+    } finally {
+        host.mockRestore();
+    }
 });

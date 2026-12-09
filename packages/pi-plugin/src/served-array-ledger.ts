@@ -351,6 +351,26 @@ export function getPiLastServedArray(sessionId: string): string | undefined {
 	return previous ? `[${previous.serializedMessages.join(",")}]` : undefined;
 }
 
+/**
+ * The first `count` messages of the last served request, parsed on their own
+ * so a pass can compare its history head without parsing the whole request.
+ * Null when nothing was served in this process or a message cannot be read.
+ */
+export function getPiLastServedLeading(
+	sessionId: string,
+	count: number,
+): unknown[] | null {
+	const previous = previousBySession.get(sessionId);
+	if (!previous) return null;
+	try {
+		return previous.serializedMessages
+			.slice(0, count)
+			.map((message) => JSON.parse(message) as unknown);
+	} catch {
+		return null;
+	}
+}
+
 function sha256(value: string): string {
 	return createHash("sha256").update(value).digest("hex");
 }

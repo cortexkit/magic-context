@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -246,6 +247,6 @@ async function recover(belowExit: boolean, failHistorian = false): Promise<void>
     }
 }
 
-test("provider overflow recovers on resend with a spent drain budget and bypass off", () => recover(false), 120_000);
-test("provider overflow recovers from below the drain bypass exit line", () => recover(true), 120_000);
-test("provider recovery logs each skipped pass during the historian failure backoff", () => recover(false, true), 120_000);
+hostTest("provider overflow recovers on resend with a spent drain budget and bypass off", () => recover(false), 120_000);
+hostTest("provider overflow recovers from below the drain bypass exit line", () => recover(true), 120_000);
+hostTest("provider recovery logs each skipped pass during the historian failure backoff", () => recover(false, true), 120_000);

@@ -43,6 +43,8 @@ const READ_ONLY_DEFERRED_TRANSACTIONS: Record<string, string> = {
         "reads the served marker and durable slot id in one snapshot; never hydrates, repairs or writes",
     "packages/plugin/src/v2/store-reader.ts#withOrdinalSequences":
         "pins data_version, ordinal seq anchors and the requested lookup to one snapshot on a read-only OpenCode 2 connection; never writes",
+    "packages/plugin/src/v2/store-reader.ts#withReadSnapshot":
+        "pins historian validation or selection to one snapshot on a read-only OpenCode 2 connection; never writes",
     "packages/plugin/src/v2/store-reader.ts#window":
         "reads the latest compaction and the rows after it as one consistent snapshot of the OpenCode 2 store; never writes",
     "packages/pi-plugin/src/inject-compartments-pi.ts#readFrozenM0InputsPi":

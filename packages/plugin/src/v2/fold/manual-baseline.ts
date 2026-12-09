@@ -15,6 +15,11 @@ import {
     writeSessionMetaCollection,
     writeSessionMetaCollectionBytes,
 } from "../../features/magic-context/storage-session-collections";
+import {
+    raiseForHeadWrite,
+    readStoredHead,
+    stagingHeadWrite,
+} from "../../features/magic-context/storage-unserved-rewrite";
 import { cachedM0UpgradeIdentityKey } from "../../hooks/magic-context/compartment-render-epoch";
 import {
     type HostCheckpointCommit,
@@ -343,7 +348,7 @@ export function stageManualBaseline(db: Database, sessionID: string, render: () 
             const layout = layoutOf(db, readMeta(db, sessionID));
             const before = readHead(db, sessionID, layout);
             const murals = readMuralIdentities(db);
-            const summary = render();
+            const summary = stagingHeadWrite(sessionID, render);
             stage.value = {
                 layout,
                 before,
@@ -370,8 +375,10 @@ export function stageManualBaseline(db: Database, sessionID: string, render: () 
                 // Do not overwrite a head changed while host storage yielded.
                 if (headKey(layout, readHead(db, sessionID, layout)) !== beforeKey)
                     throw new Error("Manual compaction baseline changed during admission");
+                const before = readStoredHead(db, sessionID);
                 writeHead(db, sessionID, layout, staged);
                 writeRenderedMurals(db, murals);
+                raiseForHeadWrite(db, sessionID, before);
             }).immediate();
             committed = true;
         },

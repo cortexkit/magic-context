@@ -219,6 +219,8 @@ export interface CompartmentRunnerDeps<
      *  low-signal U: lines and cross-compartment duplicates. */
     historianTwoPass?: boolean;
     historianExpandTools?: Record<string, string | false>;
+    /** Live source for checking rebuilt input when model reads use a frozen projection. */
+    readRecompPublicationInput?: import("./read-session-chunk").ReadHistorianInputRange;
     /**
      * Cross-session memory feature gate (`memory.enabled` config). When false,
      * historian/recomp must NOT promote session facts into project memories

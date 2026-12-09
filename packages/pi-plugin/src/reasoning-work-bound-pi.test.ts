@@ -199,11 +199,15 @@ test("large Pi reasoning cleanup clears 113 steps and replays identical bytes", 
 test("Pi watermark persistence under a second writer uses the bounded pass timeout", async () => {
 	const temp = createTestTempDir("pi-reasoning-replay-");
 	const path = join(temp.dir, "context.db");
-	const probe = observeSqliteBusy(
-		(sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE",
-	);
-	const db = openDatabase(path);
+	let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+	let opened: ReturnType<typeof openDatabase> | undefined;
 	try {
+		const probe = observeSqliteBusy(
+			(sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE",
+		);
+		probeToRestore = probe;
+		const db = openDatabase(path);
+		opened = db;
 		getOrCreateSessionMeta(db, "locked-fixture");
 		db.exec("PRAGMA busy_timeout=5000");
 		const persist = () =>
@@ -234,8 +238,8 @@ test("Pi watermark persistence under a second writer uses the bounded pass timeo
 			getOrCreateSessionMeta(db, "locked-fixture").clearedReasoningThroughTag,
 		).toBe(58245);
 	} finally {
-		db.close();
-		probe.restore();
+		opened?.close();
+		probeToRestore?.restore();
 		temp.cleanup();
 	}
 });

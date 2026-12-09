@@ -77,6 +77,8 @@ Before sending, `producer-window-guard.ts` checks the actual prompt fits the mod
 
 ## Publish
 
+Before writing new summaries, the TypeScript historian rereads the host messages and compares the text it would send to the model. Only messages covered by the new summaries count: an edit outside that range, in a discarded last summary, or to content the model did not see does not block publication. If the input changed, the run stores no summaries or facts, queues no drops, and does not move the marker. It tries again with current input; the first two consecutive conflicts do not count as failures. The read happens before the write transaction, so an edit after the check has read a message can still slip through. When a rebuild resumes in another process, earlier chunks have no saved digests: it still checks that their endpoint message IDs line up and their ranges cover the expected history, but does not check their text.
+
 Publishing runs in one immediate transaction under the session's compartment lease:
 
 - New compartments are appended with their tier columns; existing rows are untouched. A boundary that disappeared from the store during the run is refused (`findDanglingPublicationBoundary`).

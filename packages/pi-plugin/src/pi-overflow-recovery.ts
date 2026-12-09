@@ -3,7 +3,6 @@ import {
 	type DecisionCalibration,
 	providerMass,
 } from "@magic-context/core/hooks/magic-context/decision-calibration";
-import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import { UNKNOWN_FIT_RATIO } from "@magic-context/core/hooks/magic-context/tokenizer-calibration";
 import { resolveUnknownUsageFromWireEstimate } from "@magic-context/core/hooks/magic-context/transform-context-state";
 import {
@@ -29,29 +28,47 @@ export function piRecoveryFitCalibration(calibration: DecisionCalibration): {
  */
 export function piRecoveryToolImageTokens(
 	messages: readonly unknown[],
+	observeImage?: PiToolImageCreditObserver,
 ): Map<string, number> {
-	return piToolResultImageTokens(messages, (part) =>
-		estimateTokens(JSON.stringify(part)),
-	);
+	return piToolResultImageTokens(messages, true, observeImage);
 }
 
 /** Image token cost by tool call id against a successful provider reading. */
 export function piToolImageCostTokens(
 	messages: readonly unknown[],
+	observeImage?: PiToolImageCreditObserver,
 ): Map<string, number> {
-	return piToolResultImageTokens(messages, () => PI_IMAGE_TOKENS);
+	return piToolResultImageTokens(messages, false, observeImage);
 }
+
+// The recovery tokenizer used about 0.70 tokens per Base64 character on
+// PNG, JPEG and WebP samples. Base64 is ASCII; 50 characters cover the small
+// Pi JSON envelope (type, data and MIME type). Neither value prices admission.
+const RECOVERY_TOKENS_PER_BASE64_CHARACTER = 0.7;
+function piRecoveryImageCredit(dataLength: number): number {
+	return Math.round((dataLength + 50) * RECOVERY_TOKENS_PER_BASE64_CHARACTER);
+}
+
+type PiToolImageCreditObserver = (
+	messageIndex: number,
+	partIndex: number,
+	callId: string,
+	tokens: number,
+	bytes: number,
+) => void;
 
 /**
  * A reused call id makes it unclear which result these images belong to.
  */
 function piToolResultImageTokens(
 	messages: readonly unknown[],
-	priceImage: (part: unknown) => number,
+	recovery: boolean,
+	observeImage: PiToolImageCreditObserver | undefined,
 ): Map<string, number> {
 	const counts = new Map<string, number>();
 	const seen = new Set<string>();
-	for (const value of messages) {
+	for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
+		const value = messages[messageIndex];
 		const message = value as {
 			role?: string;
 			toolCallId?: string;
@@ -68,12 +85,25 @@ function piToolResultImageTokens(
 			continue;
 		}
 		seen.add(message.toolCallId);
-		for (const part of message.content) {
-			if (part?.type === "image")
-				counts.set(
-					message.toolCallId,
-					(counts.get(message.toolCallId) ?? 0) + priceImage(part),
-				);
+		for (let partIndex = 0; partIndex < message.content.length; partIndex++) {
+			const part = message.content[partIndex];
+			if (part?.type !== "image") continue;
+			const bytes =
+				(recovery || observeImage) && typeof part.data === "string"
+					? part.data.length
+					: 0;
+			const tokens = recovery ? piRecoveryImageCredit(bytes) : PI_IMAGE_TOKENS;
+			counts.set(
+				message.toolCallId,
+				(counts.get(message.toolCallId) ?? 0) + tokens,
+			);
+			observeImage?.(
+				messageIndex,
+				partIndex,
+				message.toolCallId,
+				tokens,
+				bytes,
+			);
 		}
 	}
 	return counts;
@@ -141,7 +171,8 @@ function measurePiOverflowRecoveryInput(
 				if (typeof part.data !== "string") return;
 				imageParts++;
 				if (options.includeReclaim) {
-					const delta = estimateTokens(JSON.stringify(part)) - PI_IMAGE_TOKENS;
+					const delta =
+						piRecoveryImageCredit(part.data.length) - PI_IMAGE_TOKENS;
 					if (message.role === "toolResult") reclaimToolDelta += delta;
 					else reclaimProseDelta += delta;
 				}

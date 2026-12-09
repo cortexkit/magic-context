@@ -137,6 +137,7 @@ import {
 	getNativeReplayState,
 	removeNativeToolInputs,
 } from "@magic-context/core/features/magic-context/storage-native-replay";
+import type { ReplayDocument } from "@magic-context/core/features/magic-context/storage-replay-document";
 import { getSourceContents } from "@magic-context/core/features/magic-context/storage-source";
 import { tagIdentityRevisionKey } from "@magic-context/core/features/magic-context/storage-tag-identity-revision";
 import {
@@ -147,6 +148,18 @@ import {
 	hasPiFallbackToolOwnerTags as hasPersistedPiFallbackToolOwnerTags,
 	PiTagIdentityConflictError,
 } from "@magic-context/core/features/magic-context/storage-tags";
+import {
+	beginPassRewriteEpoch,
+	passSawForeignRaise,
+	peekHeadWriteRaise,
+	raiseRewriteEpoch,
+	readUnservedRewrite,
+	recordServedRewriteEpoch,
+	takeHeadWriteRaise,
+	UNREADABLE_UNSERVED_REWRITE,
+	type UnservedRewriteState,
+	unservedRewriteFromDocument,
+} from "@magic-context/core/features/magic-context/storage-unserved-rewrite";
 import {
 	createTagger,
 	type Tagger,
@@ -254,7 +267,10 @@ import {
 	LkgRecoveryFenceError,
 } from "@magic-context/core/hooks/magic-context/lkg-recovery-fence";
 import type { LkgSlot } from "@magic-context/core/hooks/magic-context/lkg-slot";
-import { getInMemorySlot } from "@magic-context/core/hooks/magic-context/lkg-slot";
+import {
+	getInMemorySlot,
+	getSlot,
+} from "@magic-context/core/hooks/magic-context/lkg-slot";
 import {
 	markNoteNudgeDelivered,
 	observeNoteNudgeServe,
@@ -317,7 +333,10 @@ import {
 	resolveSignedThinkingHoldPolicy,
 } from "@magic-context/core/hooks/magic-context/signed-thinking-hold";
 
-import { servedPrefixMatches } from "@magic-context/core/hooks/magic-context/strict-thinking-prefix";
+import {
+	headPairOf,
+	servedPrefixMatches,
+} from "@magic-context/core/hooks/magic-context/strict-thinking-prefix";
 import {
 	buildEditSupersessionReclaim,
 	buildSupersessionReclaimOps,
@@ -351,11 +370,14 @@ import { getHarness } from "@magic-context/core/shared/harness";
 import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provider-map";
 import { log, sessionLog } from "@magic-context/core/shared/logger";
 import type { ModelInput } from "@magic-context/core/shared/model-resolution";
-import { isSaneLimit } from "@magic-context/core/shared/models-dev-cache";
+import {
+	isSaneLimit,
+	logRejectedModelLimit,
+} from "@magic-context/core/shared/models-dev-cache";
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
-import { recoveryReasoningPrefixes } from "@magic-context/core/shared/recovery-reasoning-prefix";
 import {
 	guardSqliteTransformPass,
+	isTransientSqliteError,
 	type Statement as PreparedStatement,
 	SqliteAcquisitionBusyError,
 	withAsyncPrivilegedWriter,
@@ -364,7 +386,6 @@ import {
 } from "@magic-context/core/shared/sqlite";
 import type { SubagentRunner } from "@magic-context/core/shared/subagent-runner";
 import {
-	buildPersistedDropTargets,
 	isUntaggedAssistantText,
 	TEXT_TAG_IDENTITY_MARKER,
 	tagTranscript,
@@ -374,6 +395,15 @@ import {
 	clearAutoSearchForPiSession,
 	runAutoSearchHintForPi,
 } from "./auto-search-pi";
+import {
+	beginPiCloneSession,
+	isCurrentPiCloneSession,
+	type PiCloneInheritanceDeps,
+	type PiCloneSession,
+	preparePiCloneSession,
+	recordPiCloneAdmissionBusy,
+	writePiCloneInAdmission,
+} from "./clone-inheritance";
 import { clearPiEmbedSessionState } from "./commands/ctx-embed";
 import { sendCtxStatusMessage } from "./commands/pi-command-utils";
 import {
@@ -469,17 +499,22 @@ import {
 import { applyNativeResponseTagReplayPi } from "./native-replay-tags-pi";
 import { hasVisibleNoteReadCallPi } from "./note-visibility-pi";
 import {
-	projectPiReplayDrops,
+	piMessageTagNumbersByEntryId,
 	protectedPiPassTagNumbers,
 } from "./pass-tag-projection-pi";
 import {
 	type PiPrefixBranch,
 	pendingUserAlias,
 } from "./pending-user-prefix-pi";
+import {
+	recordPiSpawnedSession,
+	writePendingPiSpawnedSession,
+} from "./pi-agent-identity";
 import { adaptPiAppendCompaction } from "./pi-append-compaction";
 import {
 	PI_CONTEXT_BUDGET,
 	PI_LATE_LKG_RECOVERY,
+	type PiContextBudget,
 	PiContextDeadlineError,
 	PiHistorianJoinDeadlineError,
 } from "./pi-context-budget";
@@ -600,6 +635,7 @@ import {
 	assertPiOldestThinkingRun,
 	assertPiThinkingEntryIds,
 	frozenBindingEntryIds,
+	hasThinkingPart,
 	hasUnfrozenPiThinking,
 	persistPiLatestTurnThinkingRemoval,
 	piBindingStripsAtStart,
@@ -609,6 +645,7 @@ import {
 	recordPiBindingStripEndOrder,
 	resolvePiBindingStripOrder,
 	stripPiThinkingOfIds,
+	stripPiThinkingUnrecorded,
 } from "./provider-error-recovery-pi";
 import {
 	convertEntriesToRawMessagePage,
@@ -634,9 +671,34 @@ import {
 } from "./reasoning-replay-pi";
 import { replayPiReminderStrips } from "./reminder-strip-pi";
 import {
+	applyPiStoredStateToReplay,
+	PiReplayStoreUnreadableError,
+} from "./replay-stored-state-pi";
+import {
+	clearPiResendCopyState,
+	notePiRequestHandedToHost,
+	notePiResendAsSavedForm,
+	notePiSavedCopyCaptured,
+} from "./resend-copy-state-pi";
+import { reportPiResendThinkingRemoved } from "./resend-thinking-report-pi";
+import { finishPiRichTextRows } from "./rich-text-release-pi";
+import {
+	type PiRichTextRowsSnapshot,
+	piRichTextPlainMismatchLine,
+	piRichTextRowsNeedRelease,
+	snapshotPiRichTextRows,
+	withoutRichTextRenderedTargets,
+} from "./rich-text-rows-pi";
+import {
+	decidePiRichTextSettle,
+	notePiRichTextReplayServed,
+	piRichTextSettleWriteFailureLine,
+} from "./rich-text-settle-time-pi";
+import {
 	capturePiServedArray,
 	clearPiServedArraySession,
 	getPiLastServedArray,
+	getPiLastServedLeading,
 	getPiServedTagNumbers,
 	PiServedIdentityError,
 } from "./served-array-ledger";
@@ -781,7 +843,11 @@ function observePipelineResultForTests(
 ): void {
 	pipelineResultObserverForTests?.(sessionId, {
 		prefixBustPermitted: result.prefixBustPermitted,
-		bustedThisPass: result.bustedThisPass,
+		// Read when the test looks: the settle step at the end of the pass can
+		// still set it for a pass that changes only rich-text rows.
+		get bustedThisPass() {
+			return result.bustedThisPass;
+		},
 		identityRebuilt: result.identityRebuilt,
 		signedPrefixRewritten: result.signedPrefixRewritten,
 	});
@@ -1217,6 +1283,8 @@ class PiLkgAdmissionReplay extends Error {
 		readonly messages: unknown[],
 		readonly recovery = "fitting LKG before writer retries",
 		readonly trigger: "writer_busy" | "held_identity_repair" = "writer_busy",
+		/** Kept signed reasoning was removed from the saved request. */
+		readonly thinkingReleased = false,
 	) {
 		super("Saved request served before writer wait");
 	}
@@ -1675,6 +1743,11 @@ export function signalPiPendingMaterialization(
 		sessionId,
 		origin,
 	);
+}
+
+/** The live /ctx-flush request of this session saved at least one drop. */
+export function notePiFlushedChange(sessionId: string): void {
+	noteFlushedChange(pendingMaterializationSessions, sessionId);
 }
 
 export function clearPiM0Cache(
@@ -4873,9 +4946,12 @@ function dispatchCertificateFor(
 export function registerPiContextHandler(
 	pi: ExtensionAPI,
 	baseOptions: PiContextHandlerOptions,
+	cloneInheritance?: PiCloneInheritanceDeps,
 ): ProviderRefusalCounts {
 	const refusalCounts = new ProviderRefusalCounts();
 	const tagger = createTagger();
+	// Keep each pass's clone session from onPassStart, before the hook waits for the writer.
+	const cloneSessionsByPass = new WeakMap<PiContextBudget, PiCloneSession>();
 	const lkgCoordinator = createPiLkgCoordinator(
 		baseOptions.db,
 		undefined,
@@ -4990,6 +5066,9 @@ export function registerPiContextHandler(
 		if (sessionId) refusalCounts.endRun(sessionId);
 	});
 
+	// The session each pass resolved, for the hand-off below (keyed by the
+	// pass's budget, so a finished pass's entry goes with it).
+	const passSessionByBudget = new WeakMap<object, string>();
 	const runHandler: Parameters<typeof registerPiGuardedContext>[1] = async (
 		event,
 		ctx,
@@ -5101,6 +5180,7 @@ export function registerPiContextHandler(
 				return;
 			}
 			sessionIdForError = sessionId;
+			passSessionByBudget.set(budget, sessionId);
 			// A history cut that cannot be placed is logged once per pass.
 			resetPiUnplacedCutLog(sessionId);
 			// Context runs after every before_agent_start handler. Measure the final
@@ -5148,7 +5228,8 @@ export function registerPiContextHandler(
 				}),
 			);
 			const deliveryModelKey = resolvePiContextModelKey(ctx);
-			if (!budget.sideTurn && deliveryModelKey) {
+			const beginSystemPromptRequest = () => {
+				if (budget.sideTurn || !deliveryModelKey) return;
 				const parentId = ctx.sessionManager.getLeafId?.();
 				beginPiSystemPromptRequest(
 					options.db,
@@ -5158,7 +5239,7 @@ export function registerPiContextHandler(
 						? { parentId, readBranch: () => ctx.sessionManager.getBranch() }
 						: undefined,
 				);
-			}
+			};
 			const schedulerConfig = options.scheduler ?? DEFAULT_SCHEDULER_CONFIG;
 			const scheduler = schedulerFor(options);
 			lkgCompactionOff = options.compactionOff === true;
@@ -5187,6 +5268,21 @@ export function registerPiContextHandler(
 				);
 				if (hydration) await guardAwait(hydration);
 			}
+			const cloneSession = cloneSessionsByPass.get(budget);
+			const pendingClone =
+				cloneInheritance &&
+				cloneSession?.sessionId === sessionId &&
+				preparePiCloneSession(
+					ctx,
+					cloneInheritance,
+					cloneSession,
+					assertCurrentPass,
+				);
+			const clone =
+				pendingClone instanceof Promise
+					? await guardAwait(pendingClone)
+					: pendingClone;
+			if (!clone) beginSystemPromptRequest();
 			logTransformTiming(
 				sessionId,
 				"findSessionId",
@@ -5232,7 +5328,7 @@ export function registerPiContextHandler(
 					snapshotRefusalHistory(event.messages, readPiRefusalMessage),
 				);
 			assertCurrentPass();
-			if (!budget.sideTurn)
+			if (!clone && !budget.sideTurn)
 				repairPiHistoryBoundary(options.db, sessionId, ctx, branchEntries);
 			// Pi's live usage figure is a whole-raw-branch estimate while a context
 			// edit or compaction follows the last recorded usage (e.g. after a
@@ -5308,7 +5404,7 @@ export function registerPiContextHandler(
 			// numbers under them, so it waits.
 			const indexOrdinalsPlaceable = (): boolean =>
 				!isPiOrdinalAlignmentUnanchored(ordinalAlignment());
-			if (indexOrdinalsPlaceable())
+			if (!clone && indexOrdinalsPlaceable())
 				scheduleReconciliation(options.db, sessionId, readRawSessionMessages);
 			const alignedEntryIds =
 				branchEntries === null
@@ -5359,7 +5455,53 @@ export function registerPiContextHandler(
 			let checkedReplay = false;
 			budget.stage = "writer admission";
 			assertCurrentPass();
-			const sessionMetaForUsage = await guardAwait(
+			let publishClone: (() => boolean) | undefined;
+			let inheritedInAdmission = false;
+			let publishSpawnedIdentity: (() => void) | undefined;
+			let admissionBusy: unknown;
+			let admissionCommitted = false;
+			const waitForAdmission =
+				clone && cloneInheritance && cloneSession
+					? async <T>(admission: Promise<T>) => {
+							try {
+								return await guardAwait(
+									admission.then(
+										(meta) => {
+											admissionCommitted = true;
+											inheritedInAdmission = publishClone?.() ?? false;
+											return meta;
+										},
+										(error: unknown) => {
+											if (isTransientSqliteError(error)) admissionBusy = error;
+											throw error;
+										},
+									),
+								);
+							} catch (error) {
+								if (
+									admissionBusy &&
+									!admissionCommitted &&
+									!budget.isCancelled(error) &&
+									!(error instanceof PiContextSupersededError)
+								) {
+									// The refusal may create session_meta. Read now, before it
+									// does, whether this session has no metadata row yet: only
+									// then is the postponed copy still allowed later. The read
+									// runs outside the expired admission budget.
+									withoutSqliteTransformPass(() =>
+										recordPiCloneAdmissionBusy(
+											clone,
+											cloneInheritance,
+											cloneSession,
+											admissionBusy,
+										),
+									);
+								}
+								throw error;
+							}
+						}
+					: guardAwait;
+			const sessionMetaForUsage = await waitForAdmission(
 				withAsyncPrivilegedWriter(
 					options.db,
 					() => {
@@ -5368,6 +5510,25 @@ export function registerPiContextHandler(
 						// releasing an empty transaction would let another writer win before
 						// this write. Subsequent tagging/materialization failures refuse the
 						// turn rather than rerunning already committed work.
+						// An ended lifetime cannot start a copy in the reopened session's store.
+						if (
+							clone &&
+							cloneInheritance &&
+							cloneSession &&
+							isCurrentPiCloneSession(cloneSession)
+						) {
+							publishClone = writePiCloneInAdmission(
+								clone,
+								ctx,
+								cloneInheritance,
+								cloneSession,
+							);
+							recordPiSpawnedSession(options.db, sessionId, ctx, true);
+						}
+						publishSpawnedIdentity = writePendingPiSpawnedSession(
+							options.db,
+							sessionId,
+						);
 						return getOrCreateSessionMeta(options.db, sessionId);
 					},
 					{
@@ -5376,6 +5537,7 @@ export function registerPiContextHandler(
 						assertCurrentPass,
 						jitter: true,
 						beforeRetry: (error) => {
+							admissionBusy = error;
 							assertCurrentPass();
 							if (!lkgCompactionOff)
 								assertPiTagSnapshotReady(options.db, sessionId);
@@ -5405,6 +5567,46 @@ export function registerPiContextHandler(
 									timing.start,
 								);
 								if (!replay.ok) return;
+								// A copy: the replay's tail is the pass snapshot's own, and this
+								// request may not be sent.
+								const messages = structuredClone(replay.messages);
+								notePiResendAsSavedForm(messages, JSON.stringify(messages));
+								// Resent as it was saved, as before rich-text rows existed: the
+								// store is busy as the turn begins, and a wait for it here (or a
+								// refused turn) costs more than one request that still carries a
+								// message dropped since; the next ordinary request sends its
+								// placeholder. Only a stale copy (another process captured a newer
+								// request) loses its signed thinking. A store that cannot be read
+								// sends the copy unchanged.
+								let thinkingReleased = false;
+								try {
+									thinkingReleased = applyPiStoredStateToReplay({
+										db: options.db,
+										sessionId,
+										messages,
+										entryIds: lkgCoordinator.recoveryEntryIds(
+											snapshot,
+											timing.start,
+										),
+										model: ctx.model,
+										flushedToolTags: pendingFlushedToolTags.get(sessionId),
+										asSaved: true,
+										cause: error,
+										onStage: timing.start,
+									}).thinkingReleased;
+								} catch (stateError) {
+									if (!(stateError instanceof PiReplayStoreUnreadableError)) {
+										logPiLkgRecovery(
+											sessionId,
+											`LKG replay before writer retries not sent: ${stateError instanceof DegradedPassRefusalError ? stateError.site : stateError instanceof Error ? stateError.message : String(stateError)}`,
+										);
+										return;
+									}
+									logPiLkgRecovery(
+										sessionId,
+										`LKG replay before writer retries: ${stateError.message}; resending the saved request as this process saved it`,
+									);
+								}
 								try {
 									timing.start("envelopeRead");
 									const envelope = readPiLkgFitEnvelope(
@@ -5416,7 +5618,7 @@ export function registerPiContextHandler(
 									);
 									timing.start("fitCheck");
 									assertPiRawFallbackFits(
-										replay.messages,
+										messages,
 										rawFallbackLimit,
 										(line) => logPiLkgRecovery(sessionId, line),
 										error,
@@ -5429,9 +5631,14 @@ export function registerPiContextHandler(
 								timing.end();
 								logPiLkgRecovery(
 									sessionId,
-									`TRANSIENT STORAGE FAILURE ${piStorageErrorReason(error)}: LKG replay served ${replay.messages.length} messages instead of raw ${rawMessageCount}`,
+									`TRANSIENT STORAGE FAILURE ${piStorageErrorReason(error)}: LKG replay served ${messages.length} messages instead of raw ${rawMessageCount}`,
 								);
-								throw new PiLkgAdmissionReplay(replay.messages);
+								throw new PiLkgAdmissionReplay(
+									messages,
+									undefined,
+									undefined,
+									thinkingReleased,
+								);
 							} finally {
 								timing.finish();
 							}
@@ -5439,7 +5646,26 @@ export function registerPiContextHandler(
 					},
 				),
 			);
+			publishSpawnedIdentity?.();
 			assertCurrentPass();
+			if (clone) {
+				if (inheritedInAdmission && !options.compactionOff) {
+					// The snapshot loaded before admission predates the copied tags.
+					// Refresh it outside the lock before the tagger consumes it.
+					const hydration = ensurePiTagSnapshotReady(
+						options.db,
+						sessionId,
+						budget,
+						"pass",
+					);
+					if (hydration) await guardAwait(hydration);
+				}
+				beginSystemPromptRequest();
+				if (!budget.sideTurn)
+					repairPiHistoryBoundary(options.db, sessionId, ctx, branchEntries);
+				if (indexOrdinalsPlaceable())
+					scheduleReconciliation(options.db, sessionId, readRawSessionMessages);
+			}
 			// A subagent has no history head: no m[0]/m[1], so no summaries, project
 			// docs, user profile or memories (ARCHITECTURE.md, Session modes). Time
 			// markers are not part of the head and still follow options.injection.
@@ -5507,6 +5733,58 @@ export function registerPiContextHandler(
 				event.messages,
 				sessionId,
 			);
+			// Oh My Pi user messages carrying rich text, as the host handed them
+			// over, for the step that settles them at the end of the pass
+			// (rich-text-rows-pi.ts).
+			const richTextRows = snapshotPiRichTextRows(
+				event.messages,
+				lkgEntryIds ?? [],
+			);
+			const richTextMismatchLine =
+				richTextRows &&
+				piRichTextPlainMismatchLine(sessionId, richTextRows.plainMismatches);
+			if (richTextMismatchLine) sessionLog(sessionId, richTextMismatchLine);
+			// A rich row in front of signed thinking produced while such rows
+			// were still sent in the host's form: settling it changes bytes that
+			// thinking is bound to on a prefix-bound model, so this pass releases
+			// the thinking the way a changed tool list does (see
+			// piRichTextRowsNeedRelease for the rule and its assumptions). Whether
+			// the pass settles, and the settle time T it compares with, are decided
+			// here, before any stage edits a message: a main pass without T stores
+			// it first, and settles only once it is stored; a side turn settles only
+			// once T exists and never writes it (rich-text-settle-time-pi.ts).
+			const richTextSettle =
+				richTextRows !== undefined
+					? decidePiRichTextSettle({
+							db: options.db,
+							sessionId,
+							sideTurn: budget.sideTurn,
+							compactionOff: options.compactionOff === true,
+							now: Date.now(),
+						})
+					: undefined;
+			if (richTextSettle?.writeFailure !== undefined) {
+				const line = piRichTextSettleWriteFailureLine(
+					sessionId,
+					richTextSettle.writeFailure,
+				);
+				if (line) sessionLog(sessionId, line);
+			}
+			const richTextRowsSettle = richTextSettle?.settle === true;
+			const richTextRowsRelease =
+				richTextRowsSettle &&
+				isPrefixBoundThinkingModel(ctx.model?.provider, ctx.model?.id) &&
+				piRichTextRowsNeedRelease({
+					messages: event.messages as unknown[],
+					entryIds: lkgEntryIds ?? [],
+					stripped: frozenBindingEntryIds(options.db, sessionId),
+					settledAt: richTextSettle?.settledAt,
+				});
+			if (richTextRowsRelease)
+				sessionLog(
+					sessionId,
+					"rich text rows: a rich user row stands in front of signed thinking produced before its rows were settled; releasing kept signed thinking",
+				);
 			// Binding-mismatch strips normally run on the final array at the end of
 			// the pass, so every stage sees the same thinking on every pass. A
 			// session whose strips predate that order keeps stripping here, before
@@ -5517,7 +5795,7 @@ export function registerPiContextHandler(
 				messages: event.messages as unknown[],
 				entryIds: lkgEntryIds ?? [],
 				bustPermittedAtStart: hasPendingMaterialization(sessionId),
-				releasesAllThinking: requestToolsChange !== null,
+				releasesAllThinking: requestToolsChange !== null || richTextRowsRelease,
 			});
 			const startOfPassBindingRecovery = applyPiThinkingBindingRecovery({
 				db: options.db,
@@ -5974,6 +6252,14 @@ export function registerPiContextHandler(
 				provenInputTokens: provenInputTokens || undefined,
 			});
 			usageContextLimit = windowGeometry?.usableSoft;
+			if (!isSaneLimit(piUsage?.contextWindow)) {
+				logRejectedModelLimit(
+					`${ctx.model?.provider ?? "unknown"}/${ctx.model?.id ?? "unknown"}`,
+					"reported contextWindow",
+					piUsage?.contextWindow,
+					usageContextLimit,
+				);
+			}
 			const effectiveExecuteThresholdPercentage = resolveExecuteThreshold(
 				schedulerConfig.executeThresholdPercentage,
 				modelKey,
@@ -6465,6 +6751,11 @@ export function registerPiContextHandler(
 			if (!ctxReduceCallable && !budget.sideTurn)
 				clearPiChannel1State(sessionId);
 			const pipelineArgs: RunPipelineArgs = {
+				savedChange:
+					options.signedThinkingHold === "on"
+						? undefined
+						: { raised: false, epoch: 0 },
+				sideTurn: budget.sideTurn,
 				ctxReduceCallable,
 				servedCtxReduceCallable,
 				...(refusedInputTokens === undefined ? {} : { refusedInputTokens }),
@@ -6484,6 +6775,7 @@ export function registerPiContextHandler(
 				sessionMeta,
 				effectiveSystemHash: systemHashForPass,
 				messages: event.messages,
+				richTextRows,
 				lkgEntryIds: event.messages.map((message) =>
 					lkgInputIdByRef.get(message),
 				),
@@ -6538,6 +6830,7 @@ export function registerPiContextHandler(
 				forceMaterializationPercentage,
 				signedThinkingHold:
 					requestToolsChange === null &&
+					!richTextRowsRelease &&
 					// A change of the tool list invalidates signed thinking like any
 					// other tools change, so it is never held.
 					ctxReduceCallable === servedCtxReduceCallable &&
@@ -6564,6 +6857,7 @@ export function registerPiContextHandler(
 							}),
 					}),
 				requestToolsChange,
+				richTextRowsRelease,
 				contextUsage: {
 					percentage: usagePercentage,
 					inputTokens: usageInputTokens,
@@ -6601,6 +6895,11 @@ export function registerPiContextHandler(
 				isSubagent: sessionMeta.isSubagent,
 				compactionOff: options.compactionOff === true,
 				injectionPassSnapshot: piM0M1PassSnapshot,
+				readLastServedLeading: (count) =>
+					getPiLastServedLeading(sessionId, count),
+				modelChangedOntoPrefixBound:
+					modelChanged &&
+					isPrefixBoundThinkingModel(ctx.model?.provider, ctx.model?.id),
 				readLastServedMessages: () => {
 					const serialized = getPiLastServedArray(sessionId);
 					try {
@@ -6626,6 +6925,41 @@ export function registerPiContextHandler(
 							);
 							return;
 						}
+						// Resent as it was saved, as before rich-text rows existed (see the
+						// writer-admission replay): only a stale copy loses its signed
+						// thinking, and a store that cannot be read sends it unchanged.
+						const messages = structuredClone(replay.messages);
+						notePiResendAsSavedForm(messages, JSON.stringify(messages));
+						let thinkingReleased = false;
+						try {
+							thinkingReleased = applyPiStoredStateToReplay({
+								db: options.db,
+								sessionId,
+								messages,
+								entryIds: lkgCoordinator.recoveryEntryIds(
+									snapshot,
+									timing.start,
+								),
+								model: ctx.model,
+								flushedToolTags: pendingFlushedToolTags.get(sessionId),
+								asSaved: true,
+								cause: undefined,
+								onStage: timing.start,
+							}).thinkingReleased;
+						} catch (error) {
+							if (!(error instanceof PiReplayStoreUnreadableError)) {
+								timing.end();
+								sessionLog(
+									sessionId,
+									`Pi held identity rebuild: the saved request cannot be prepared (${error instanceof DegradedPassRefusalError ? error.site : error instanceof Error ? error.message : String(error)}); applying the declared rebuild`,
+								);
+								return;
+							}
+							sessionLog(
+								sessionId,
+								`Pi held identity rebuild: ${error.message}; resending the saved request as this process saved it`,
+							);
+						}
 						try {
 							timing.start("envelopeRead");
 							const envelope = readPiLkgFitEnvelope(
@@ -6637,7 +6971,7 @@ export function registerPiContextHandler(
 							);
 							timing.start("fitCheck");
 							assertPiRawFallbackFits(
-								replay.messages,
+								messages,
 								rawFallbackLimit,
 								(line) => logPiLkgRecovery(sessionId, line),
 								undefined,
@@ -6658,9 +6992,10 @@ export function registerPiContextHandler(
 							"Pi held identity rebuild: replaying the served prefix and retaining the pending repair",
 						);
 						throw new PiLkgAdmissionReplay(
-							replay.messages,
+							messages,
 							"held tag-identity rebuild: replaying the served prefix",
 							"held_identity_repair",
+							thinkingReleased,
 						);
 					} finally {
 						timing.finish();
@@ -6807,8 +7142,13 @@ export function registerPiContextHandler(
 				hasPendingPiSystemPromptHashChange(sessionId)
 					? findNewestPiAssistantEntryId(branchEntries)
 					: undefined;
-			const publishTransformDecision =
-				!budget.sideTurn && piDecisionSnapshotNewestAssistant !== undefined
+			// The decision record of a pass that changed bytes. A pass whose only
+			// change is to rich-text rows learns that at its end, when the settle
+			// step runs, and builds its record there.
+			const transformDecisionPublisher = (
+				newestAssistant: string | null | undefined,
+			) =>
+				!budget.sideTurn && newestAssistant !== undefined
 					? () => {
 							recordPendingPiTransformDecision(
 								sessionId,
@@ -6843,11 +7183,14 @@ export function registerPiContextHandler(
 									bustedThisPass: true,
 									lkgFrozenReleaseReason: result.lkgFrozenReleaseReason,
 								},
-								piDecisionSnapshotNewestAssistant,
+								newestAssistant ?? null,
 								budget.assertDecisionPublication,
 							);
 						}
 					: undefined;
+			let publishTransformDecision = transformDecisionPublisher(
+				piDecisionSnapshotNewestAssistant,
+			);
 			logTransformTiming(
 				sessionId,
 				"transformDecisionAndReuseState",
@@ -7900,6 +8243,78 @@ export function registerPiContextHandler(
 					);
 				}
 			}
+			// Every edit of a user message has been made, and the accounting, the
+			// saved request and the request check read the messages after this:
+			// carry the edits of rich-text user messages into the field Oh My Pi
+			// builds their rows from, and release kept signed thinking that no
+			// longer stands behind its bytes (rich-text-release-pi.ts). It runs
+			// before the lifted-reasoning strip below, which must see every
+			// removal of thinking this pass makes.
+			const richTextEntryIds = richTextRows
+				? resolvePiLkgOutputEntryIds(
+						outputMessages,
+						result.syntheticLeadingCount,
+						(message) =>
+							result.postCommitEntryIdByRef.get(message) ??
+							result.lkgEntryIdByRef.get(message) ??
+							bindingEntryIdByRef.get(message),
+					).map((entryId) => entryId ?? undefined)
+				: [];
+			const richTextFinish = richTextRows
+				? finishPiRichTextRows({
+						db: options.db,
+						sessionId,
+						sideTurn: budget.sideTurn,
+						provider: ctx.model?.provider,
+						model: ctx.model?.id,
+						messages: outputMessages,
+						entryIds: richTextEntryIds,
+						snapshot: richTextRows,
+						decision: richTextSettle,
+						now: Date.now(),
+						log: (line) => sessionLog(sessionId, line),
+						ownTags: (() => {
+							// Read once, only when a row's plain copy is a bare placeholder.
+							let byEntry: ReturnType<typeof piMessageTagNumbersByEntryId>;
+							return (index: number) => {
+								byEntry ??= piMessageTagNumbersByEntryId(
+									getPiPassTagSnapshotView(options.db, sessionId),
+								);
+								return byEntry(richTextEntryIds[index]);
+							};
+						})(),
+						savedRequest: () => {
+							const slot = getSlot(sessionId);
+							if (!slot) return undefined;
+							try {
+								const messages = JSON.parse(slot.jsonPrefix) as unknown;
+								return Array.isArray(messages) ? messages : undefined;
+							} catch {
+								return undefined;
+							}
+						},
+					})
+				: undefined;
+			// What that step changed joins the pass's cache-bust result for the
+			// final accounting, the decision record and the saved request, and
+			// permits nothing else: every other lane has already run. It
+			// over-reports once for a session whose first rich row arrives after
+			// plain-only passes (that row was never served in another form), and on
+			// each pass that sends a dropped rich row while no T is stored.
+			if (richTextFinish?.busted === true && !result.bustedThisPass) {
+				result.bustedThisPass = true;
+				publishTransformDecision ??= transformDecisionPublisher(
+					findNewestPiAssistantEntryId(branchEntries),
+				);
+			}
+			// A side turn that finds a saved change no served request carried
+			// removes the thinking from its own request only, and saves nothing.
+			if (budget.sideTurn && result.unservedRewrite)
+				stripPiThinkingUnrecorded(
+					outputMessages,
+					lkgProviderKey ?? undefined,
+					ctx.model?.id,
+				);
 			const prefixStableId = (message: unknown): string | undefined =>
 				result.prefixStableIds?.get(message as object) ??
 				result.postCommitEntryIdByRef.get(message as object) ??
@@ -8044,6 +8459,7 @@ export function registerPiContextHandler(
 						assertCurrentPass: budget.assertOutcome,
 						onCommitted: (slot) => {
 							committedSlot = slot;
+							notePiSavedCopyCaptured(sessionId, outputMessages);
 						},
 						hostEnvelopeSignature,
 						snapshot: lkgPassSnapshot,
@@ -8188,6 +8604,13 @@ export function registerPiContextHandler(
 			// A test hook that may throw to inject a failure after the capture; it is
 			// not run through afterCapture so that failure still refuses the pass.
 			options.onPostprocess?.({ bustedThisPass: result.bustedThisPass });
+			// A pass that released kept thinking for rich-text rows (main or side)
+			// records its end strip order once it was served, as a tools release
+			// does. The settle time itself was stored at the start of the pass.
+			if (richTextRowsRelease)
+				afterCapture(sessionId, "rich text rows release record", () => {
+					recordPiBindingStripEndOrder(options.db, sessionId);
+				});
 			// The pass succeeded, and the pipeline persisted the strip a tools
 			// release required (or refused the pass), so the new tool list becomes
 			// the one later passes compare with. A release pass is served in the end
@@ -8260,6 +8683,54 @@ export function registerPiContextHandler(
 						ctxReduceCallable,
 					),
 				);
+			// The request is decided and goes out. Only a pass that had rebuild
+			// permission has carried every saved change, so only such a pass records
+			// the saved-change counter it read at entry or raised before its first
+			// save. A pass that served old bytes while a change was held back (a
+			// signed-thinking hold, a live flush) records nothing, and the debt
+			// survives into a restart. A request that replays the last served prefix
+			// carries none of it. A failure here leaves the debt, which costs the
+			// next pass one rewrite.
+			const savedChangeServed = pipelineArgs.savedChange;
+			// A head this event wrote raised the counter in the head's own
+			// write; the request carries that head too.
+			const headRaiseServed = takeHeadWriteRaise(sessionId);
+			// Another writer raised the counter while this pass ran: the pass
+			// settles only what it read at entry, even when it removed the kept
+			// thinking, because it may not carry the other change (a head written
+			// by another process after this pass read its own); the next pass
+			// rebuilds.
+			const foreignRaiseUnsettled =
+				savedChangeServed?.state !== undefined &&
+				!budget.sideTurn &&
+				passSawForeignRaise(sessionId);
+			if (savedChangeServed?.state && foreignRaiseUnsettled)
+				savedChangeServed.epoch = savedChangeServed.state.rewriteEpoch;
+			else if (savedChangeServed && headRaiseServed !== undefined) {
+				savedChangeServed.headRaised = true;
+				savedChangeServed.epoch = Math.max(
+					savedChangeServed.epoch,
+					headRaiseServed,
+				);
+			}
+			if (
+				!budget.sideTurn &&
+				!options.compactionOff &&
+				savedChangeServed?.state?.readable === true &&
+				// A pass that only wrote a changed head carried that head, and
+				// records it when nothing older was owed.
+				(result.prefixBustPermitted === true ||
+					(savedChangeServed.headRaised === true &&
+						!savedChangeServed.state.owed)) &&
+				!(recovery.prefix && !result.recoveryNormalized)
+			)
+				afterCapture(sessionId, "served saved-change record", () =>
+					recordServedRewriteEpoch(
+						options.db,
+						sessionId,
+						savedChangeServed.epoch,
+					),
+				);
 			// Pi can send while its background summarizer is still running. The
 			// request cannot say whether enough older history remains for a retry.
 			if (!budget.sideTurn)
@@ -8286,6 +8757,9 @@ export function registerPiContextHandler(
 				);
 				refusalOwners.set(sessionId, refusalCounts);
 			}
+			// This request is returned: its rich rows' bytes are what the next pass
+			// compares with.
+			richTextFinish?.record();
 			return { messages: outputMessages } as {
 				messages: typeof event.messages;
 			};
@@ -8339,6 +8813,8 @@ export function registerPiContextHandler(
 				// path dirty would make an ordinary restart change a held prefix.
 				if (lkgPassSnapshot && err.trigger === "writer_busy")
 					lkgCoordinator.noteRecovery(lkgPassSnapshot, err.messages);
+				// The saved request was brought up to the store's drops where it was
+				// built (applyPiStoredStateToReplay).
 				if (!budget.sideTurn)
 					captureServedEvidence(sessionIdForError, err.messages, {
 						recoveryWithoutTagState: true,
@@ -8348,6 +8824,25 @@ export function registerPiContextHandler(
 				budget.recovery = err.recovery;
 				recordServedSystemHash();
 				noteServedReplay(sessionIdForError);
+				const resentSession = sessionIdForError;
+				if (err.thinkingReleased)
+					reportPiResendThinkingRemoved({
+						sessionId: resentSession,
+						readBranchEntries: () =>
+							readPiBranchEntriesForContext(ctx, resentSession),
+						path:
+							err.trigger === "writer_busy"
+								? "writer admission"
+								: "held tag-identity repair",
+						log: (line) => logPiLkgRecovery(resentSession, line),
+						publicationGuard: budget.assertDecisionPublication,
+					});
+				// The replay's newest rows go out unsettled; the next settling pass
+				// moves T so thinking produced behind them is released. Only a main
+				// pass gets here: a side request always carries Oh My Pi's developer
+				// row after the saved request, which the replay's fit check cannot
+				// count, so a side pass is never served a replay.
+				notePiRichTextReplayServed(lkgOptions.db, sessionIdForError);
 				return { messages: err.messages } as {
 					messages: typeof event.messages;
 				};
@@ -8414,124 +8909,28 @@ export function registerPiContextHandler(
 					timing.end();
 					if (replay.ok) {
 						budget.recovery = "saved request rebuilt; not sent";
-						timing.start("reasoningPrefixCheck");
-						const reasoningPrefixes = recoveryReasoningPrefixes(
-							replay.messages,
-							"content",
-						);
 						// A later write can fail after earlier drops committed. Render those
 						// decisions on the saved request now, not for the first time on defer.
 						const entryIds = lkgCoordinator.recoveryEntryIds(
 							lkgPassSnapshot,
 							timing.start,
 						);
-						timing.start("transcriptBuild");
-						const recoverySessionId = sessionIdForError;
-						const flushedToolTags = isPiAnthropicMessagesRoute(
-							ctx.model?.provider,
-							ctx.model?.api,
-						)
-							? undefined
-							: pendingFlushedToolTags.get(recoverySessionId);
-						// Kept drops on the saved request follow the same rule as an
-						// ordinary pass: real arguments when a removal of the pair is
-						// recorded. The records are read once, and only when a kept drop
-						// asks; records that do not parse leave the marker, as on an
-						// ordinary pass. A saved request that already carries the marker
-						// no longer holds the arguments, so it is sent with the marker as
-						// it was saved.
-						let recoveryRemovals:
-							| ReadonlyMap<string, string>
-							| null
-							| undefined;
-						const recoveryRemovalRecorded = (callId: string): boolean => {
-							if (recoveryRemovals === undefined) {
-								try {
-									recoveryRemovals = getNativeReplayState(
-										lkgOptions.db,
-										recoverySessionId,
-									).toolInputs;
-								} catch (error) {
-									// As on an ordinary pass, only content that does not
-									// parse keeps the marker; a store that cannot be read
-									// fails this fallback.
-									if (!isNativeReplayContentError(error)) throw error;
-									recoveryRemovals = null;
-								}
-							}
-							return (
-								recoveryRemovals?.get(callId) === NATIVE_TOOL_REMOVAL_MARKER
-							);
-						};
-						const recoveryTranscript = createPiTranscript(
+						notePiResendAsSavedForm(
 							replay.messages,
-							sessionIdForError,
-							entryIds.map((id) => id ?? undefined),
-							{
-								preserveReasoningToolArcs:
-									ctx.model?.api !== "openai-codex-responses" &&
-									ctx.model?.api !== "openai-responses",
-								keptCallKeepsRealArguments: keptCallsKeepMarkerFor(
-									ctx.model?.provider,
-								)
-									? undefined
-									: recoveryRemovalRecorded,
-								authorizeToolRemoval: (callId) =>
-									authorizePiToolRemoval({
-										db: lkgOptions.db,
-										sessionId: recoverySessionId,
-										callId,
-										saved: getNativeReplayState(
-											lkgOptions.db,
-											recoverySessionId,
-										).toolInputs,
-										canApply: false,
-									}),
-							},
+							JSON.stringify(replay.messages),
 						);
-						timing.start("tagSnapshotCheck");
-						assertPiTagSnapshotReady(lkgOptions.db, sessionIdForError);
-						timing.start("tagSnapshotSync");
-						const drops = projectPiReplayDrops(
-							recoveryTranscript,
-							getPiPassTagSnapshotView(lkgOptions.db, sessionIdForError),
-						);
-						timing.start("storedDropApplication");
-						const changed = applyFlushedStatuses(
-							sessionIdForError,
-							lkgOptions.db,
-							buildPersistedDropTargets(recoveryTranscript, drops, {
-								allowReasoningPrefixRewrite: true,
-							}),
-							drops,
-							flushedToolTags,
-						);
-						const working = recoveryTranscript.getWorkingMessages();
-						recoveryTranscript.commit();
-						const idsByOutput = new Map<unknown, string | null>(
-							working.map((message, index) => [message, entryIds[index]]),
-						);
-						recoveryTranscript.finalizeToolRemovals();
-						// Applying already stored drops does not authorize new history edits.
-						// Removing every thinking block needs a successful rebuild that also
-						// persists those omissions. Refuse here instead of removing thinking
-						// on a fallback that may run while scheduled edits are deferred.
-						timing.start("reasoningPrefixCheck");
-						if (
-							JSON.stringify(
-								recoveryReasoningPrefixes(replay.messages, "content"),
-							) !== JSON.stringify(reasoningPrefixes)
-						)
-							throw new DegradedPassRefusalError(
-								"lkg-reasoning-prefix-changed",
-								{
-									cause: err,
-								},
-							);
-						timing.start("replayRebuild");
-						const recoveryIds = replay.messages.map(
-							(message) => idsByOutput.get(message) ?? null,
-						);
+						// A store that cannot be read refuses this replay, as before.
+						const { changed, recoveryIds, thinkingReleased } =
+							applyPiStoredStateToReplay({
+								db: lkgOptions.db,
+								sessionId: sessionIdForError,
+								messages: replay.messages,
+								entryIds,
+								model: ctx.model,
+								flushedToolTags: pendingFlushedToolTags.get(sessionIdForError),
+								cause: err,
+								onStage: timing.start,
+							});
 						// A valid stored prefix does not bound the newly appended raw tail.
 						timing.start("envelopeRead");
 						const envelope = readPiLkgFitEnvelope(
@@ -8578,6 +8977,20 @@ export function registerPiContextHandler(
 						budget.recovery = "fitting LKG replay";
 						recordServedSystemHash();
 						noteServedReplay(sessionIdForError);
+						const resentSession = sessionIdForError;
+						if (thinkingReleased)
+							reportPiResendThinkingRemoved({
+								sessionId: resentSession,
+								readBranchEntries: () =>
+									readPiBranchEntriesForContext(ctx, resentSession),
+								path: "failed pass",
+								log: (line) => logPiLkgRecovery(resentSession, line),
+								publicationGuard: budget.assertDecisionPublication,
+							});
+						// The replay's newest rows go out unsettled; the next settling pass
+						// moves T so thinking produced behind them is released. A side
+						// pass never gets here (see the writer-admission replay above).
+						notePiRichTextReplayServed(lkgOptions.db, sessionIdForError);
 						return { messages: replay.messages } as unknown as {
 							messages: typeof event.messages;
 						};
@@ -8649,10 +9062,27 @@ export function registerPiContextHandler(
 	const contextHandler: Parameters<typeof registerPiGuardedContext>[1] = (
 		...args
 	) =>
-		withTransformTimingSummary(
-			async () => (await runHandler(...args)) ?? undefined,
-		);
+		withTransformTimingSummary(async () => {
+			const result = (await runHandler(...args)) ?? undefined;
+			// Every main request handed to the host, whichever path built it, is
+			// compared here with the saved copy a busy-store resend would send
+			// (resend-copy-state-pi.ts). A pass that returns nothing hands the host
+			// its own messages. A pass that found no session has no saved copy.
+			const [event, , budget] = args;
+			const sessionId = passSessionByBudget.get(budget);
+			if (sessionId && !budget.sideTurn)
+				notePiRequestHandedToHost(
+					sessionId,
+					result ? result.messages : event.messages,
+				);
+			return result;
+		});
 	registerPiGuardedContext(pi, contextHandler, {
+		onPassStart:
+			cloneInheritance &&
+			((sessionId, budget) => {
+				cloneSessionsByPass.set(budget, beginPiCloneSession(sessionId));
+			}),
 		compactionOff: (ctx) =>
 			(baseOptions.resolveForProject?.(ctx.cwd) ?? baseOptions)
 				.compactionOff === true,
@@ -9092,6 +9522,7 @@ function spawnPiHistorianRun(args: {
 						key.slice(slash + 1),
 					);
 				};
+				const readBranchEntries = resolvePiReadBranchEntries(ctx);
 				await runPiHistorian({
 					db,
 					// OMP's RPC UI adapter reports hasUI=true even without a TUI.
@@ -9102,7 +9533,11 @@ function spawnPiHistorianRun(args: {
 					directory: ctx.cwd,
 					provider,
 					appendCompaction: resolvePiAppendCompaction(ctx),
-					readBranchEntries: resolvePiReadBranchEntries(ctx),
+					readBranchEntries,
+					readPublicationBranch: () =>
+						resolveSessionId(ctx) === sessionId
+							? (resolvePiReadBranchEntries(ctx)?.() ?? null)
+							: null,
 					runner: historian.runner,
 					signal: controller.signal,
 					historianModel: historian.model,
@@ -9411,6 +9846,14 @@ function maybeFireHistorian(args: {
 					),
 				}) || undefined,
 		});
+		if (!isSaneLimit(piUsage?.contextWindow)) {
+			logRejectedModelLimit(
+				`${ctx.model?.provider ?? "unknown"}/${ctx.model?.id ?? "unknown"}`,
+				"reported contextWindow",
+				piUsage?.contextWindow,
+				usageContextLimit,
+			);
+		}
 		if (args.pressureSnapshot) {
 			usage = args.pressureSnapshot;
 			usageSource = "request snapshot";
@@ -9815,7 +10258,29 @@ function maybeFireHistorian(args: {
 		if (!triggered) unregister();
 	}
 }
+/**
+ * The saved-change record (storage-unserved-rewrite.ts) for one context event.
+ * Every run of the event's pipeline shares it: an outgoing-fit rerun must see
+ * the debt as it stood when the event began, not the raise its first run made.
+ */
+interface PiSavedChangePass {
+	/** The counters read by the event's first pipeline run. */
+	state?: UnservedRewriteState;
+	/** This event already raised the counter, found the debt recorded, or must not write. */
+	raised: boolean;
+	/** A live /ctx-flush signal held the change back when the event began. */
+	heldBack?: boolean;
+	/** The counter value the event's request carries when it is served. */
+	epoch: number;
+	/** The event wrote a changed history head, whose write raised the counter. */
+	headRaised?: boolean;
+}
+
 interface RunPipelineArgs {
+	/** Shared by every pipeline run of one context event; absent in compaction-off. */
+	savedChange?: PiSavedChangePass;
+	/** An Oh My Pi side request: it serves a temporary conversation, not the session's request. */
+	sideTurn?: boolean;
 	providerOverflowRecovery?: boolean;
 	refusedInputTokens?: number;
 	dropBranchEntries?: readonly unknown[];
@@ -9831,6 +10296,14 @@ interface RunPipelineArgs {
 	recoveryRebuildReason?: string;
 	tryReplayHeldIdentityRebuild?: () => void;
 	readLastServedMessages?: () => readonly unknown[] | null;
+	/** The first `count` messages of the last request served in this process. */
+	readLastServedLeading?: (count: number) => readonly unknown[] | null;
+	/**
+	 * The model changed since the last pass and the new one is prefix-bound:
+	 * signed thinking produced on another model, or before a head change made
+	 * while on it, is not bound to what this request sends in front of it.
+	 */
+	modelChangedOntoPrefixBound?: boolean;
 	forceSignedRebuildForFit?: boolean;
 	signedThinkingHold?: boolean | "off" | "on";
 	signedThinkingHoldPolicy?: "off" | "on";
@@ -9840,6 +10313,12 @@ interface RunPipelineArgs {
 	 * pass strips every signed block and the caller passes no hold.
 	 */
 	requestToolsChange?: RequestToolsChange | null;
+	/**
+	 * The first pass that settles Oh My Pi rich-text user rows a build before
+	 * that step sent (rich-text-rows-pi.ts) rewrites bytes in front of kept
+	 * signed thinking: strip every signed block, as for a changed tool list.
+	 */
+	richTextRowsRelease?: boolean;
 	/**
 	 * The session can call ctx_reduce on this request: compaction is on and the
 	 * request's tool list carries the tool. Decides the tag prefixes and the
@@ -9871,6 +10350,12 @@ interface RunPipelineArgs {
 	effectiveSystemHash?: string;
 	messages: Parameters<typeof createPiTranscript>[0];
 	lkgEntryIds?: readonly (string | undefined)[];
+	/**
+	 * Rich-text user rows as the host handed them over (rich-text-rows-pi.ts):
+	 * the lanes that edit inside a message's text read from it which rows they
+	 * must leave alone, for every copy of the messages a retry runs on.
+	 */
+	richTextRows?: PiRichTextRowsSnapshot;
 	/** Smart-drops (experimental, default off): also reclaim tool output that a
 	 *  later call supersedes, on top of the age-based auto-drop. Off → messages
 	 *  sent to the model are byte-identical to the age-based-only behavior. */
@@ -10117,6 +10602,12 @@ interface RunPipelineResult {
 	 * the arguments the model wrote (absent: none).
 	 */
 	keptRealArgumentBytes?: number;
+	/**
+	 * A saved change no served request carried was owed when the event began:
+	 * this pass rebuilt for it. A side turn strips its own request instead, for
+	 * that and for a held request that shows drops a /ctx-flush saved.
+	 */
+	unservedRewrite?: boolean;
 }
 
 function pendingPiMarkerCoveredByRenderedBoundary(
@@ -10853,6 +11344,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 function piSessionFirstRender(args: RunPipelineArgs): boolean {
 	if (!args.injection) return false;
 	if (args.recoveryRebuildReason || args.forceSignedRebuildForFit) return false;
+	if (args.richTextRowsRelease || args.requestToolsChange) return false;
 	if (!(args.messages as unknown[]).some(piMessageHasThinking)) return false;
 	if (
 		hasActiveAnthropicThinkingTurn(
@@ -10871,6 +11363,15 @@ function piSessionFirstRender(args: RunPipelineArgs): boolean {
 
 /** The refusal of a pass outside the companion transaction that reached a rewrite. */
 const UNPAIRED_PREFIX_REWRITE_SITE = "pi-unpaired-prefix-rewrite";
+
+function piThinkingPolicy(args: RunPipelineArgs) {
+	return resolveSignedThinkingHoldPolicy(
+		args.signedThinkingHoldPolicy ??
+			(typeof args.signedThinkingHold === "string"
+				? args.signedThinkingHold
+				: undefined),
+	);
+}
 
 /**
  * Whether this pass's state can lead the pipeline into a signed-prefix rewrite,
@@ -10894,7 +11395,39 @@ function piPassMayRewritePrefix(args: RunPipelineArgs): boolean {
 	const carriesThinking = (args.messages as unknown[]).some(
 		piMessageHasThinking,
 	);
-	if (args.requestToolsChange && carriesThinking) return true;
+	if (args.modelChangedOntoPrefixBound && carriesThinking) return true;
+	if ((args.requestToolsChange || args.richTextRowsRelease) && carriesThinking)
+		return true;
+	if (!policy.strict && carriesThinking && args.savedChange) {
+		// A bounded pass releasing saved changes must use the full companion transaction.
+		if (hasLiveFlushedChange(pendingMaterializationSessions, args.sessionId))
+			return true;
+		if (!args.sideTurn && readUnservedRewrite(args.db, args.sessionId).owed)
+			return true;
+		// A failed refresh can still render a different head. The full companion
+		// transaction can then save the thinking omissions that head needs.
+		if (
+			args.injection &&
+			(historyRefreshSessions.has(args.sessionId) ||
+				deferredHistoryRefreshSessions.has(args.sessionId))
+		)
+			return true;
+		const served = args.injection && args.readLastServedLeading?.(2);
+		if (served) {
+			const head = getOrCreateSessionMeta(args.db, args.sessionId);
+			if (
+				head.cachedM0Bytes &&
+				head.cachedM1Bytes &&
+				!servedPrefixMatches({
+					messages: served,
+					m0Text: head.cachedM0Bytes.toString(),
+					m1Text: head.cachedM1Bytes.toString(),
+					muralDataUrl: head.cachedM0MuralDataUrl,
+				})
+			)
+				return true;
+		}
+	}
 	// The same hash comparison (effectiveSystemChangedThisPass) and held-turn
 	// test (protectedSignedPrefix) the pipeline makes before it releases.
 	if (
@@ -11086,6 +11619,116 @@ function runSynchronousPipeline(
 					).value,
 				)
 			: Number.MAX_SAFE_INTEGER;
+	// One read of the replay document per pass carries both the native replay
+	// inputs and the saved-change counters. A busy or locked store fails the
+	// pass like any failed store read: the handler serves the last good request
+	// or refuses the turn. Native state that reads but does not parse retains
+	// the whole pair, as it always has.
+	let passEnvelope: ReplayDocument | undefined;
+	let passNativeInputs: Map<string, string> | undefined;
+	let passNativeUnreadable = false;
+	try {
+		passNativeInputs = getNativeReplayState(args.db, args.sessionId, (doc) => {
+			passEnvelope = doc;
+		}).toolInputs;
+	} catch (error) {
+		if (!isNativeReplayContentError(error)) throw error;
+		passNativeUnreadable = true;
+	}
+	const savedChange = piThinkingPolicy(args).strict
+		? undefined
+		: args.savedChange;
+	if (savedChange && savedChange.state === undefined) {
+		// A document this pass cannot read, including served tag numbers it
+		// cannot read, is neither consulted nor written: the session keeps the
+		// behaviour it had before the record existed.
+		const servedNumbers = passEnvelope?.piServedTagNumbers;
+		const readable =
+			passEnvelope !== undefined &&
+			!passNativeUnreadable &&
+			(servedNumbers === undefined ||
+				(Array.isArray(servedNumbers) &&
+					servedNumbers.every((n) => Number.isSafeInteger(n) && n > 0)));
+		savedChange.state =
+			readable && passEnvelope
+				? unservedRewriteFromDocument(passEnvelope)
+				: UNREADABLE_UNSERVED_REWRITE;
+		savedChange.epoch = savedChange.state.rewriteEpoch;
+		// A head written before this event (another pass that was refused, or
+		// a write outside any pass) raised in its own transaction; the
+		// counters just read carry it.
+		takeHeadWriteRaise(args.sessionId);
+		// Every raise this pass makes compares the stored value with what the
+		// pass knows, so a raise by another writer meanwhile is noticed.
+		if (savedChange.state.readable && !args.sideTurn)
+			beginPassRewriteEpoch(args.sessionId, savedChange.state.rewriteEpoch);
+		// Nothing to raise when the debt is already recorded, or when the
+		// document cannot be written safely.
+		savedChange.raised = !savedChange.state.readable || savedChange.state.owed;
+		// A /ctx-flush in this process whose drops no pass has carried yet: the
+		// next main pass carries them (it is not held, see
+		// flushedChangeUnderHold), so the owed rebuild leaves them to it. A flush
+		// that dropped nothing holds nothing back.
+		savedChange.heldBack = hasLiveFlushedChange(
+			pendingMaterializationSessions,
+			args.sessionId,
+		);
+	}
+	// A change to bytes already sent was saved, no served main request has
+	// carried it, and nothing in this process holds it back: a /ctx-flush
+	// before a restart, or a rebuilding pass that saved its change and was
+	// refused. This pass would replay that change as old state, so its bytes
+	// differ from the last served request whatever it decides. Only the model
+	// this request goes to matters: when its signed thinking is not bound to
+	// the bytes in front of it, keeping it behind the change is no risk, and
+	// the pass replays the last served bytes as it always has.
+	const unservedRewrite =
+		savedChange?.state?.owed === true &&
+		savedChange.heldBack !== true &&
+		isPrefixBoundThinkingModel(args.resolvedProviderID, args.resolvedModelID);
+	if (unservedRewrite && savedChange?.state)
+		sessionLog(
+			args.sessionId,
+			`saved change not yet served: ${args.sideTurn ? "side turn strips its own request" : "rebuilding"} (rewriteEpoch=${savedChange.state.rewriteEpoch} servedEpoch=${savedChange.state.servedEpoch})`,
+		);
+	// Once per context event, at the decision that the pass may change bytes an
+	// earlier request served, and before any lane can save: one raise in its
+	// own write, never taken back. A pass refused afterwards leaves the debt,
+	// so the next pass rebuilds instead of replaying a saved change in front of
+	// kept thinking. One that saved nothing costs the next pass one needless
+	// removal of kept thinking, never a wrong request. A changed history head
+	// raises in its own write transaction instead (raiseForHeadWrite), and that
+	// raise is this pass's.
+	const raiseForPermission = (): void => {
+		if (!savedChange || savedChange.raised) return;
+		// A counter that cannot be read or is at its largest value returns null
+		// and the pass goes on as before this record existed. A raise that lost
+		// every compare-and-swap, or met a busy store, throws and ends the pass:
+		// nothing after it runs or saves.
+		let raised: number | null = null;
+		try {
+			raised = raiseRewriteEpoch(args.db, args.sessionId, true);
+		} catch (error) {
+			// Only a model whose signed thinking is bound to the bytes in front
+			// of it acts on the record (the owed rule's own test), so only there
+			// is a raise that cannot be written (lost, busy or locked) a reason to
+			// end the pass. Elsewhere the request goes out as it did before the
+			// record existed.
+			if (
+				isPrefixBoundThinkingModel(
+					args.resolvedProviderID,
+					args.resolvedModelID,
+				)
+			)
+				throw error;
+			sessionLog(
+				args.sessionId,
+				`saved-change counter: raise not written on a model that is not prefix-bound; going on (${error instanceof Error ? error.message : String(error)})`,
+			);
+		}
+		savedChange.raised = true;
+		if (raised !== null) savedChange.epoch = raised;
+	};
 	const dropBranchEntries = args.dropBranchEntries;
 	const dropBranchIds = dropBranchEntries
 		? piDropBranchIds(dropBranchEntries)
@@ -11169,12 +11812,7 @@ function runSynchronousPipeline(
 								(part as { type?: unknown })?.type === "redacted_thinking",
 						),
 				)));
-	const signedThinkingPolicy = resolveSignedThinkingHoldPolicy(
-		args.signedThinkingHoldPolicy ??
-			(typeof args.signedThinkingHold === "string"
-				? args.signedThinkingHold
-				: undefined),
-	);
+	const signedThinkingPolicy = piThinkingPolicy(args);
 	let protectedSignedPrefix = signedThinkingPolicy.holdsPrefix(
 		signedTurnOnPrefixBoundModel,
 		false,
@@ -11206,6 +11844,10 @@ function runSynchronousPipeline(
 			pendingMaterializationSessions,
 			args.sessionId,
 		);
+	const flushedChangeUnderHold =
+		!holdEnabled &&
+		isPrefixBoundThinkingModel(args.resolvedProviderID, args.resolvedModelID) &&
+		hasLiveFlushedChange(pendingMaterializationSessions, args.sessionId);
 	let rewritingSignedPrefix = false;
 	// A changed recovery input or a new thinking omission rewrites the request.
 	// A restart that only replays already recorded decisions does not price cleanup.
@@ -11229,8 +11871,13 @@ function runSynchronousPipeline(
 				model: args.resolvedModelID,
 			}));
 	let workingForRewrite: unknown[] | undefined;
-	const stripForPrefixRewrite = (permitRewrite = true) => {
+	const passStrippedEntryIds = new Set<string>();
+	const stripForPrefixRewrite = (
+		permitRewrite = true,
+		requirePersistence = true,
+	) => {
 		// Replayed omissions do not authorize a fresh edit to the saved request.
+		const previouslyBusting = isCacheBustingPass;
 		isCacheBustingPass ||= permitRewrite;
 		const messages = workingForRewrite ?? args.messages;
 		// Omitting every signed block is a companion write: it must commit with
@@ -11247,7 +11894,7 @@ function runSynchronousPipeline(
 				});
 			requirePairing?.();
 		}
-		applyPiProactiveThinkingStrip({
+		const result = applyPiProactiveThinkingStrip({
 			db: args.db,
 			sessionId: args.sessionId,
 			messages: messages as unknown[],
@@ -11266,13 +11913,21 @@ function runSynchronousPipeline(
 			cacheBustingPass: isCacheBustingPass,
 			stripActiveTurn: true,
 			persistOnly: true,
-			requirePersistence: true,
+			requirePersistence,
 		});
+		// The rich-row pass can leave its rewrite to the end of the request,
+		// which either records the matching omission or refuses the request.
+		if (!requirePersistence && !result) {
+			isCacheBustingPass = previouslyBusting;
+			return result;
+		}
 		// Required persistence throws on an unresolved ID or failed write. The
 		// helper can return null when no new omissions are needed.
+		for (const id of result?.entryIds ?? []) passStrippedEntryIds.add(id);
 		rewritingSignedPrefix = true;
 		activeThinkingTurn = false;
 		protectedSignedPrefix = false;
+		return result;
 	};
 	// The bounded policy can release an open turn for a fit rebuild. The
 	// explicit strict policy keeps its prefix and must refuse if it cannot fit.
@@ -11284,16 +11939,125 @@ function runSynchronousPipeline(
 	)
 		stripForPrefixRewrite(isCacheBustingPass);
 	// The request's tools changed (the caller logged what changed and passed
-	// no hold). Tools come first in the request, so this pass already loses the
-	// whole provider cache: strip every signed block, completed turns included,
-	// and let queued work ride the rewrite. The m[0] fold decision is unaffected.
-	if (args.requestToolsChange && !rewritingSignedPrefix)
+	// no hold), or rich-text user rows sent by an older build are settled for
+	// the first time. Either way bytes in front of the kept thinking change
+	// and this pass rewrites the provider cache from there: strip every signed
+	// block, completed turns included, and let queued work ride the rewrite.
+	// The m[0] fold decision is unaffected.
+	if (
+		(args.requestToolsChange || args.richTextRowsRelease) &&
+		!rewritingSignedPrefix
+	)
+		stripForPrefixRewrite(true, holdEnabled || !!args.requestToolsChange);
+	// A saved change no served request carried makes this pass a rebuild (see
+	// unservedRewrite above): remove every signed block, completed turns
+	// included, and save the removal before any stage saves anything. The hold
+	// keeps nothing unchanged any more, so it is lifted. A side turn removes the
+	// thinking from its own request only, without saving it (its caller).
+	if (unservedRewrite && !args.sideTurn && !rewritingSignedPrefix)
 		stripForPrefixRewrite();
+	// A /ctx-flush that saved a drop changed bytes in front of the held
+	// thinking when the command ran: every pass renders stored drops, held or
+	// not. The hold keeps nothing unchanged any more, so it is lifted like the
+	// other declared rebuilds: every signed block is removed (and saved) before
+	// any stage saves anything, and the flush rides this pass. A side turn
+	// keeps the hold and removes the thinking from its own request only (its
+	// caller); the next main pass carries out the flush.
+	if (flushedChangeUnderHold && !args.sideTurn && !rewritingSignedPrefix) {
+		sessionLog(
+			args.sessionId,
+			"flushed drops under a signed-thinking hold: stripping signed thinking",
+		);
+		stripForPrefixRewrite();
+	}
+
+	// A switch onto a prefix-bound model loses the provider cache anyway, and
+	// the signed thinking it would keep was produced on another model or behind
+	// a head that changed while on it (the passes on the other model settled
+	// that change). Remove it on the switch pass, saved first, as any other
+	// declared rebuild does.
+	const modelSwitchRelease =
+		args.modelChangedOntoPrefixBound === true &&
+		!args.sideTurn &&
+		!rewritingSignedPrefix &&
+		(args.messages as unknown[]).some(hasThinkingPart);
+	if (modelSwitchRelease) {
+		sessionLog(
+			args.sessionId,
+			"model switched onto a prefix-bound model: stripping signed thinking",
+		);
+		stripForPrefixRewrite();
+	}
+
 	// An unheld bust invalidates the signed thinking still kept in the turn.
 	// Strip every block before any lane edits, so latest-turn protection is
 	// lifted and queued drops and cleanup land on this bust as on any other
 	// model. Every such bust is treated as changing bytes before the kept
 	// thinking; removing every block is always accepted.
+	// Set when the head this request sends differs from the served head behind
+	// kept signed thinking (checkSentHeadAgainstServed): the pass removed that
+	// thinking and is a declared rebuild.
+	let sentHeadRelease = false;
+	let sideTurnSentHeadChanged = false;
+	const checkSentHeadAgainstServed = (injected: PiInjectionResult) => {
+		if (holdEnabled || !injected.injected || rewritingSignedPrefix) return;
+		if (
+			!isPrefixBoundThinkingModel(args.resolvedProviderID, args.resolvedModelID)
+		)
+			return;
+		if (!(args.messages as unknown[]).some(hasThinkingPart)) return;
+		const end = injected.syntheticLeadingCount;
+		if (end < 2) return;
+		const served = args.readLastServedLeading?.(end);
+		// A failed preflight can render or commit a different head at final
+		// injection, after the earlier lanes decided which signatures to omit.
+		const lateHead = prefixPreflightContended || injected.contentionExhausted;
+		if (!served && !lateHead) return;
+		const sent = headPairOf((args.messages as unknown[]).slice(end - 2, end));
+		if (
+			served &&
+			sent &&
+			servedPrefixMatches({
+				messages: served.slice(end - 2, end),
+				m0Text: sent.m0Text,
+				m1Text: sent.m1Text,
+				muralDataUrl: sent.muralDataUrl,
+			})
+		)
+			return;
+		// A permitted pass that does not hold its signed thinking is checked only
+		// when the head this request sends is not the head the store holds after
+		// the pass's head step (the head write failed, or a fallback or a soft
+		// refresh was not saved). When the head change was saved, the pass's own
+		// lanes remove the thinking behind it, and this check has nothing to add.
+		// A pass without permission is always checked: it has no lane that removes
+		// the thinking, and the head it sends can be saved yet never served (another
+		// writer's head on a session whose saved-change counters cannot be read).
+		if (!lateHead && isCacheBustingPass && !protectedSignedPrefix && sent) {
+			const stored = getOrCreateSessionMeta(args.db, args.sessionId);
+			if (
+				servedPrefixMatches({
+					messages: (args.messages as unknown[]).slice(end - 2, end),
+					m0Text: stored.cachedM0Bytes?.toString(),
+					m1Text: stored.cachedM1Bytes?.toString(),
+					muralDataUrl: stored.cachedM0MuralDataUrl,
+				})
+			)
+				return;
+		}
+		if (args.sideTurn) {
+			// A side turn removes the thinking from its own request only.
+			sideTurnSentHeadChanged = true;
+			return;
+		}
+		sessionLog(
+			args.sessionId,
+			"history head sent differs from the served head behind kept signed thinking: stripping signed thinking",
+		);
+		stripForPrefixRewrite();
+		raiseForPermission();
+		sentHeadRelease = true;
+	};
 	const stripUnheldSignedTurnOnBust = () => {
 		if (
 			isCacheBustingPass &&
@@ -11855,6 +12619,14 @@ function runSynchronousPipeline(
 			`pi m[0] HARD fold decision: reason=${preFoldInjectionResult?.m0Reason ?? foldDueDecision.reason ?? "soft_refresh"}${mismatch} executed=${foldExecutedThisPass} bustsServedPrefix=${foldBustsServedPrefixThisPass}`,
 		);
 	}
+	// A changed head written above raised the counter in its own transaction:
+	// that is this pass's raise (taken when the request is recorded as served).
+	const headRaise = peekHeadWriteRaise(args.sessionId);
+	if (savedChange && headRaise !== undefined) {
+		savedChange.raised = true;
+		savedChange.headRaised = true;
+		savedChange.epoch = Math.max(savedChange.epoch, headRaise);
+	}
 	// A held signed turn whose system prompt changed (mid-turn, as Pi's
 	// setActiveTools rebuilds it) is invalid behind the new prompt, and the
 	// changed prompt already loses the provider cache. The head stays as the
@@ -11936,20 +12708,8 @@ function runSynchronousPipeline(
 		? undefined
 		: piUndecidedFlushTags(args.db, args.sessionId);
 	let probingExecuteRemoval = false;
-	try {
-		nativeRemovalInputs = getNativeReplayState(
-			args.db,
-			args.sessionId,
-		).toolInputs;
-	} catch (error) {
-		// Stored state that reads but does not parse retains the whole pair, as
-		// it always has. A store that cannot be read (busy, locked, an I/O
-		// error) says nothing about what was recorded, so the pass fails like any
-		// other failed store read: the handler serves the last good request or
-		// refuses the turn, and no request is built from a guess, such as a kept
-		// call sent with the marker although its removal is recorded.
-		if (!isNativeReplayContentError(error)) throw error;
-	}
+	// Read at the head of the pipeline (see passNativeInputs).
+	nativeRemovalInputs = passNativeInputs;
 	const removalBatch = <T>(edit: (flush: () => void) => T): T =>
 		withPiToolRemovalBatch(
 			{ db: args.db, sessionId: args.sessionId, saved: nativeRemovalInputs },
@@ -12213,6 +12973,7 @@ function runSynchronousPipeline(
 						getEmergencyInputSample(args.db, args.sessionId) === 0))),
 		explicitFlush: !protectedSignedPrefix && userFlushRequested,
 		publishedHistory: !prefixPreflightContended && publishedM1RefreshedThisPass,
+		unservedRewrite: unservedRewrite && !args.sideTurn,
 	};
 	// Thinking holds defer every new prefix edit, whether or not the provider
 	// cache is still warm. First render and pressure relief can admit work, but
@@ -12223,6 +12984,7 @@ function runSynchronousPipeline(
 	const ridePermissionGate = {
 		signedThinkingHold: protectedSignedPrefix,
 		firstRender: firstRenderBust,
+		unservedRewrite: unservedRewrite && !args.sideTurn,
 		emergency: emergencyDropEligible,
 	};
 	let prefixMutationAllowed = prefixMutationPermitted(ridePermissionGate);
@@ -12236,8 +12998,10 @@ function runSynchronousPipeline(
 	// The served check (served-check.ts) compares the request this pass returns
 	// with the one served before it and needs the pass's permission to say
 	// whether a change was allowed. A memory note only; every later write of
-	// the permission below notes it again, so the last value wins.
-	const noteServedPermission = () =>
+	// the permission below notes it again, so the last value wins. Each write of
+	// the permission is also where the pass raises the saved-change counter
+	// once, before any lane that the permission opens can save.
+	const noteServedPermission = () => {
 		noteServedPassPermission(args.sessionId, {
 			permitted: isCacheBustingPass,
 			rides: reclaimRideLabel(rideSignals),
@@ -12247,6 +13011,28 @@ function runSynchronousPipeline(
 			emergency: emergencyDropEligible,
 			schedulerDecision: args.schedulerDecision,
 		});
+		if (isCacheBustingPass) raiseForPermission();
+		// Another writer raised the counter after this pass read it (another
+		// process's /ctx-flush): the pass has permission, so it is that change's
+		// owed rebuild itself and removes the kept thinking now, before any lane.
+		if (
+			isCacheBustingPass &&
+			!holdEnabled &&
+			!args.sideTurn &&
+			!rewritingSignedPrefix &&
+			isPrefixBoundThinkingModel(
+				args.resolvedProviderID,
+				args.resolvedModelID,
+			) &&
+			passSawForeignRaise(args.sessionId)
+		) {
+			sessionLog(
+				args.sessionId,
+				"saved-change counter raised by another writer during this pass: stripping signed thinking",
+			);
+			stripForPrefixRewrite();
+		}
+	};
 	noteServedPermission();
 	stripUnheldSignedTurnOnBust();
 	const usesTokenProtection =
@@ -12293,6 +13079,7 @@ function runSynchronousPipeline(
 		stripForPrefixRewrite();
 		unavoidableCarriedIdentityRebuild = true;
 		prefixMutationAllowed = true;
+		raiseForPermission();
 		args.tagger.cleanup(args.sessionId);
 		args.tagger.initFromDb(args.sessionId, args.db);
 	}
@@ -13299,30 +14086,56 @@ function runSynchronousPipeline(
 	// both the planner and the measurement before the drain count them. A
 	// provider refusal may be a body-size limit, so recovery keeps serialized
 	// image credit for reclaim. Admission measures the token window separately.
-	// Only images the request
-	// carries count: one the processed-image strip froze, or one the model cannot
-	// take, goes out as text and is no image mass (piMessagesWithWireImages).
-	const emergencyToolImageTokens = () => {
+	// An image replaced with a text marker, either by a persisted strip decision
+	// or because the model only takes text, adds no image mass to the request.
+	const measureEmergencyToolImages = (trackReplacements: boolean) => {
+		const start = performance.now();
+		const positions: {
+			messageIndex: number;
+			partIndex: number;
+			callId: string;
+			tokens: number;
+		}[] = [];
+		let images = 0;
+		let bytes = 0;
 		const sent = piMessagesWithWireImages(workingMessages, {
 			modelAcceptsImages: args.modelAcceptsImages !== false,
 			strippedMessage: imageStrippedMessage,
 		});
-		return args.providerOverflowRecovery === true
-			? piRecoveryToolImageTokens(sent)
-			: piToolImageCostTokens(sent);
+		const priceImages =
+			args.providerOverflowRecovery === true
+				? piRecoveryToolImageTokens
+				: piToolImageCostTokens;
+		const tokens = priceImages(
+			sent,
+			(messageIndex, partIndex, callId, tokens, size) => {
+				images++;
+				bytes += size;
+				if (trackReplacements)
+					positions.push({ messageIndex, partIndex, callId, tokens });
+			},
+		);
+		sessionLog(
+			args.sessionId,
+			`heuristic cleanup stage: stage=imageAccounting elapsed=${(performance.now() - start).toFixed(1)}ms images=${images} bytes=${bytes}`,
+		);
+		return { tokens, positions };
 	};
-	const emergencyServedBeforeDrain =
+	const imagesBeforeDrain =
 		emergencyPlannerMayRun && shouldApplyPendingOps && queuedDropTags.size > 0
-			? snapshotPiEmergencyServedMass(
-					getPiActiveTagSnapshotView(args.db, args.sessionId).filter(
-						(tag) =>
-							queuedDropTags.has(tag.tagNumber) &&
-							!tagsNewerThanReading?.has(tag.tagNumber),
-					),
-					newTargets,
-					emergencyToolImageTokens(),
-				)
+			? measureEmergencyToolImages(true)
 			: undefined;
+	const emergencyServedBeforeDrain = imagesBeforeDrain
+		? snapshotPiEmergencyServedMass(
+				getPiActiveTagSnapshotView(args.db, args.sessionId).filter(
+					(tag) =>
+						queuedDropTags.has(tag.tagNumber) &&
+						!tagsNewerThanReading?.has(tag.tagNumber),
+				),
+				newTargets,
+				imagesBeforeDrain.tokens,
+			)
+		: undefined;
 	mutationGateObserverForTests?.({
 		foldDue: foldDueDecision.value,
 		foldExecuted: foldExecutedThisPass,
@@ -13597,7 +14410,13 @@ function runSynchronousPipeline(
 			const replayed = replayCavemanCompression(
 				args.sessionId,
 				args.db,
-				targets,
+				withoutRichTextRenderedTargets(
+					targets,
+					tags,
+					args.messages,
+					stableIdResolver,
+					args.richTextRows,
+				),
 				tags,
 			);
 			if (replayed > 0) {
@@ -13760,6 +14579,28 @@ function runSynchronousPipeline(
 				rideSignals.explicitFlush ||
 				deferredMaterialize ||
 				independentMutationBeforeHeuristics;
+			let toolImageTokens: ReadonlyMap<string, number> | undefined;
+			if (emergencyPlannerMayRun) {
+				if (imagesBeforeDrain) {
+					// Pending drops can replace previously measured images with text.
+					// Remove that credit without measuring the remaining images twice.
+					const { tokens, positions } = imagesBeforeDrain;
+					for (const image of positions) {
+						const message = workingMessages[image.messageIndex];
+						if (
+							message?.role === "toolResult" &&
+							message.content[image.partIndex]?.type === "image"
+						)
+							continue;
+						const remaining = (tokens.get(image.callId) ?? 0) - image.tokens;
+						if (remaining > 0) tokens.set(image.callId, remaining);
+						else tokens.delete(image.callId);
+					}
+					toolImageTokens = tokens;
+				} else {
+					toolImageTokens = measureEmergencyToolImages(false).tokens;
+				}
+			}
 			heuristicsResult = applyToolRemovalGroup(
 				() =>
 					applyPiHeuristicCleanup(
@@ -13798,13 +14639,14 @@ function runSynchronousPipeline(
 											...(args.refusedInputTokens === undefined
 												? {}
 												: { refusedInputTokens: args.refusedInputTokens }),
-											toolImageTokens: emergencyToolImageTokens(),
+											toolImageTokens,
 											fitCalibration: providerOverflow
 												? piRecoveryFitCalibration(recoveryCalibration)
 												: undefined,
 										}
 									: undefined,
 							caveman: args.isSubagent ? undefined : args.heuristics?.caveman,
+							richTextRows: args.richTextRows,
 						},
 						activeTags,
 						stableIdResolver,
@@ -13842,6 +14684,7 @@ function runSynchronousPipeline(
 								staleReduceStripEnabled: true,
 								onStaleReduceEdit: recordStaleReduceEdit,
 								caveman: args.isSubagent ? undefined : args.heuristics?.caveman,
+								richTextRows: args.richTextRows,
 							},
 							getActiveTagsBySession(args.db, args.sessionId),
 							stableIdResolver,
@@ -14324,7 +15167,15 @@ function runSynchronousPipeline(
 		db: args.db,
 		sessionId: args.sessionId,
 		activeTags,
-		targets,
+		// A rich-text user message whose list the settle step keeps, or which it
+		// leaves alone, keeps its text as the host made it (rich-text-rows-pi.ts).
+		targets: withoutRichTextRenderedTargets(
+			targets,
+			activeTags,
+			args.messages,
+			stableIdResolver,
+			args.richTextRows,
+		),
 		legacyReminderTagNumbers: textIdentityPlan.legacyReminderTagNumbers,
 		cacheBusting: isCacheBustingPass,
 		mayRecordDecision: (tagNumber) =>
@@ -14564,6 +15415,15 @@ function runSynchronousPipeline(
 						m0ModelKeyNew: preFoldInjectionResult.m0ModelKeyNew ?? null,
 					}
 				: wireInjectionResult;
+			// The history head this request sends is final here, on every path:
+			// a pre-execution that succeeded, one that failed and fell back to
+			// rendering the head now, or a soft refresh that fell back to a fresh
+			// head it could not save. A request that keeps signed thinking must not
+			// send a head other than the one that thinking was produced behind:
+			// when it differs from the served head, the kept thinking is removed
+			// (the removal saved first, or the pass is refused) and the pass is a
+			// declared rebuild.
+			checkSentHeadAgainstServed(wireInjectionResult);
 			// A prior trim's marker removal remains authoritative after caveman
 			// restores pre-trim source, even when this pass trims nothing late.
 			for (const message of args.messages) {
@@ -15084,6 +15944,10 @@ function runSynchronousPipeline(
 		? PI_TAG_IDENTITY_REPAIR_REASON
 		: (injectionResult?.m0Reason ?? null);
 	const bustedThisPass =
+		(unservedRewrite && !args.sideTurn) ||
+		(flushedChangeUnderHold && !args.sideTurn) ||
+		sentHeadRelease ||
+		modelSwitchRelease ||
 		!!args.recoveryRebuildReason ||
 		recoveryNormalized ||
 		identityRebuild ||
@@ -15207,6 +16071,20 @@ function runSynchronousPipeline(
 		parkedBustTriggersBySession.delete(args.sessionId);
 	if (prefixPass) prefixPass.boundary = protectedSignedPrefix;
 	if (bustedThisPass) clearExecuteReclaimState(args.db, args.sessionId);
+	if (!holdEnabled && rewritingSignedPrefix && isCacheBustingPass) {
+		// Rebuilt output can contain restored prefix objects instead of the
+		// objects used to record the omissions. No signature survives the rewrite.
+		stripPiThinkingUnrecorded(
+			outputMessages,
+			args.resolvedProviderID,
+			args.resolvedModelID,
+		);
+	} else if (passStrippedEntryIds.size > 0)
+		stripPiThinkingOfIds(outputMessages, passStrippedEntryIds, (message) =>
+			message && typeof message === "object"
+				? postCommitStableIdByRef.get(message)
+				: undefined,
+		);
 	if (removedTurnIds.size > 0 && !removedTurnAtStart)
 		stripPiThinkingOfIds(outputMessages, removedTurnIds, (message) =>
 			message && typeof message === "object"
@@ -15264,6 +16142,10 @@ function runSynchronousPipeline(
 		postCommitEntryIdByRef,
 		lkgEntryIdByRef,
 		keptRealArgumentBytes: transcript.getKeptRealArgumentBytes(),
+		unservedRewrite:
+			unservedRewrite ||
+			(args.sideTurn === true &&
+				(flushedChangeUnderHold || sideTurnSentHeadChanged)),
 	};
 }
 
@@ -15846,6 +16728,7 @@ export function clearContextHandlerSession(
 	invalidateTrueRawTokenCache({ sessionId, reason: "pi.branch.changed" });
 	clearPiLiveUsageClassification(sessionId);
 	clearPiLkgSessionState(sessionId);
+	clearPiResendCopyState(sessionId);
 	clearPiServedArraySession(sessionId);
 	activeContextHandlerSessions.delete(sessionId);
 	clearAutoSearchForPiSession(sessionId);
@@ -15943,8 +16826,10 @@ import {
 	clearReclaimedMaterialization,
 	clearSystemPromptEdit,
 	hasExplicitRefreshRequest,
+	hasLiveFlushedChange,
 	hasPendingMaterializationOrigin,
 	hasSystemPromptEdit,
+	noteFlushedChange,
 	pendingMaterializationOrigin,
 	recordSystemPromptEdit,
 	requestPendingMaterialization,

@@ -1,10 +1,15 @@
 import { createHash } from "node:crypto";
+import { TEMPORAL_MARKER_REPLAY_PATTERN } from "@magic-context/core/hooks/magic-context/temporal-awareness";
 import { stableStringify } from "@magic-context/core/shared/stable-json";
 import {
 	PI_HISTORY_ORIGIN,
 	piIsDeveloperHistory,
 } from "./pi-dispatch-agent-history";
 import { piDateReminderText } from "./pi-dispatch-date-reminder";
+import {
+	matchPiRichTextRow,
+	piRichTextRowPattern,
+} from "./pi-dispatch-rich-text-row";
 import {
 	type PiPreparedStructure,
 	piPreparedUserSources,
@@ -19,6 +24,11 @@ import {
 	piForeignRevision,
 	piSameForeignRevision,
 } from "./pi-foreign-revision";
+import {
+	flattenPiRichText,
+	piPlainRichTextPartText,
+	piUserRowFromRichText,
+} from "./rich-text-parts-pi";
 
 export const piForeignRecord = (
 	value: unknown,
@@ -148,6 +158,133 @@ export interface PiForeignEvidence {
 	untagged?: readonly unknown[];
 	preparedTexts?: Set<string>;
 	wireFingerprints?: Map<string, string>;
+	/** The rendered forms of session user messages that carry rich text. */
+	richForms?: PiRichSessionForm[];
+}
+
+/**
+ * How Oh My Pi 19.4.2+ may send a session user message that carries rich text:
+ * the row is built from the list, not from `content`, so its text can hold an
+ * element the content does not (`<ATT ...>` for a wrapped paste, `<MDL .../>`
+ * for a bound model mention). `tokens` is the list's continued-request model
+ * (pi-dispatch-rich-text-row.ts): its exact strings, and for each rendered
+ * atom the outline of the element the host renders, that is the element's
+ * fixed opening with the atom's id and its fixed closing. `strings` are the
+ * list's exact strings in order, for a list holding an atom the host renders
+ * in a way that has no such outline (a secret mention, an unknown kind).
+ */
+type PiRichSessionForm =
+	| { tokens: Parameters<typeof matchPiRichTextRow>[0] }
+	| { strings: string[] };
+
+const richForms = new WeakMap<object, PiRichSessionForm | null>();
+
+/**
+ * How many characters that are not white space a rich message's exact strings
+ * must hold together before the message is matched by them alone (a list with
+ * an atom that has no outline).
+ */
+export const PI_RICH_SESSION_CONTENT_MIN_CHARACTERS = 16;
+
+function richSessionForm(message: unknown): PiRichSessionForm | undefined {
+	if (!piUserRowFromRichText(message)) return undefined;
+	const list = (message as Record<string, unknown>).richText;
+	const cached =
+		typeof list === "object" ? richForms.get(list as object) : undefined;
+	if (cached !== undefined) return cached ?? undefined;
+	let form: PiRichSessionForm | null = null;
+	const parts = flattenPiRichText(list);
+	if (parts.length > 0) {
+		const pattern = piRichTextRowPattern({ richText: list });
+		if ("tokens" in pattern) form = { tokens: pattern.tokens };
+		else {
+			const strings: string[] = [];
+			let run = "";
+			for (const part of parts) {
+				const plain = piPlainRichTextPartText(part);
+				if (plain !== undefined) run += plain;
+				else {
+					if (run) strings.push(run);
+					run = "";
+				}
+			}
+			if (run) strings.push(run);
+			// Strings this short (or none at all, a message that is only a secret
+			// mention) occur in almost any text, so they would mark every row
+			// another extension adds as session content, for the rest of the
+			// session. Such a message identifies no row. The cost: an unprepared
+			// copy of it would pass as another extension's row.
+			const identifying = strings.reduce(
+				(count, string) =>
+					count + Array.from(string.replace(/\s/gu, "")).length,
+				0,
+			);
+			if (identifying >= PI_RICH_SESSION_CONTENT_MIN_CHARACTERS)
+				form = { strings };
+		}
+	}
+	if (typeof list === "object") richForms.set(list as object, form);
+	return form ?? undefined;
+}
+
+function collectRichForm(evidence: PiForeignEvidence, message: unknown): void {
+	const form = richSessionForm(message);
+	if (!form) return;
+	evidence.richForms ??= [];
+	evidence.richForms.push(form);
+}
+
+/**
+ * Whether a candidate's text is a session message in a rendered rich form:
+ * the list read from the start of the text (after the host's date reminder and
+ * steering notice, with or without the tag label and one time marker the
+ * plugin puts in front), with any text behind it (the plugin's hints and reminders). A list
+ * whose atom has no outline cannot be read exactly; a candidate holding all
+ * of its exact strings in order counts as session content, which fails closed;
+ * a list whose strings are too short to identify anything is not matched
+ * (richSessionForm).
+ */
+function richSessionContent(
+	evidence: PiForeignEvidence,
+	text: string,
+): boolean {
+	if (!evidence.richForms) return false;
+	// The tag label is read off one at a time (at most eight, as stripTagPrefix
+	// does), so a message whose own text starts with tag-like notation is still
+	// read from its first string.
+	const candidates: string[] = [];
+	let rest = piForeignWireIdentity(text);
+	for (let tags = 0; tags <= 8; tags += 1) {
+		candidates.push(rest);
+		const marker = TEMPORAL_MARKER_REPLAY_PATTERN.exec(rest);
+		if (marker) candidates.push(rest.slice(marker[0].length));
+		const tag = /^§\d+§ ?/u.exec(rest);
+		if (!tag) break;
+		rest = rest.slice(tag[0].length);
+	}
+	for (const form of evidence.richForms)
+		for (const candidate of candidates) {
+			if ("tokens" in form) {
+				if (
+					matchPiRichTextRow(form.tokens, candidate, { prefix: true }) ===
+					undefined
+				)
+					return true;
+				continue;
+			}
+			let at = 0;
+			let found = true;
+			for (const string of form.strings) {
+				const index = candidate.indexOf(string, at);
+				if (index < 0) {
+					found = false;
+					break;
+				}
+				at = index + string.length;
+			}
+			if (found) return true;
+		}
+	return false;
 }
 
 /** Capture references only: an ordinary matching dispatch never reads or hashes the session. */
@@ -325,6 +462,7 @@ export function piMaterializeForeignEvidence(
 		index.stats.reads++;
 		index.pass++;
 		evidence.wireFingerprints = undefined;
+		evidence.richForms = undefined;
 		const source = piForeignRecord(evidence.source);
 		const entries = Array.isArray(evidence.source)
 			? evidence.source
@@ -358,6 +496,7 @@ export function piMaterializeForeignEvidence(
 			try {
 				if (message !== undefined)
 					rendering = protectSession(index, message, role, true);
+				if (entry.type === "message") collectRichForm(evidence, message);
 			} catch (error) {
 				releaseRendering(index, prior?.rendering);
 				forgetSource(index, prior?.body);
@@ -394,7 +533,10 @@ export function piMaterializeForeignEvidence(
 					forgetSource(index, prior.body);
 					index.entries.delete(id);
 				}
-		for (const message of evidence.input) protectSession(index, message);
+		for (const message of evidence.input) {
+			protectSession(index, message);
+			collectRichForm(evidence, message);
+		}
 		piForeignPreparedTags(evidence);
 		evidence.preparedTexts = new Set();
 		for (const message of evidence.untagged ?? [])
@@ -420,6 +562,9 @@ export function piForeignSessionContent(
 	)
 		return true;
 	const key = canonical(text);
+	// A session message the host sends from its rich text (Oh My Pi 19.4.2+)
+	// reaches the wire in a form its content does not hold.
+	if (richSessionContent(evidence, text)) return true;
 	let hash =
 		evidence.index.currentTexts.get(key)?.hash ??
 		evidence.wireFingerprints?.get(key);

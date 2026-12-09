@@ -24,11 +24,7 @@
  * running until it finishes, so the next attempt cannot start a second scan of
  * the same session; that attempt reads afresh once the first one has finished.
  *
- * Only sessions read straight from the OpenCode 1 store file use the worker.
- * Sessions served by a registered provider (OpenCode 2, Pi, in-memory test
- * stores) return null so the caller keeps its synchronous read: another
- * connection cannot see those stores, and their range reads do not parse each
- * preceding message.
+ * OpenCode 1 supplies its store file. This helper validates other providers synchronously.
  */
 import { sessionLog } from "../../shared/logger";
 import { getSqliteDatabasePath } from "../../shared/sqlite";
@@ -38,7 +34,7 @@ import {
     validateBoundarySnapshot,
 } from "./protected-tail-boundary";
 import { type RawOrdinalWarmupOptions, runSessionWarmupWorker } from "./raw-ordinal-warmup";
-import { hasRawMessageProvider } from "./read-session-chunk";
+import { hasRawMessageProvider, rawMessageWorkerSource } from "./read-session-chunk";
 import { openCodeDbExists, withReadOnlySessionDb } from "./read-session-db";
 
 /**
@@ -165,6 +161,7 @@ export function readExactRawMessageIdsOffThread(
  * reaches it in this process is logged.
  */
 export function noteTransformPassForExactOrdinalReads(sessionId: string): void {
+    rawMessageWorkerSource(sessionId)?.historian?.notePass(sessionId);
     for (const read of outstanding.values()) {
         if (read.sessionId !== sessionId || read.released) continue;
         read.passes += 1;

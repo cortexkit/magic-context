@@ -9,8 +9,12 @@ export function observePiWriterAdmission(
 	onAttempt?: () => void,
 	beforeBackoff?: () => void,
 ) {
-	const scope = new AsyncLocalStorage<boolean>();
 	const acquire = sqlite.withAsyncPrivilegedWriter;
+	if ("mock" in acquire)
+		throw new Error(
+			"Leaked withAsyncPrivilegedWriter spy before Pi writer admission",
+		);
+	const scope = new AsyncLocalStorage<boolean>();
 	const admission = spyOn(
 		sqlite,
 		"withAsyncPrivilegedWriter",

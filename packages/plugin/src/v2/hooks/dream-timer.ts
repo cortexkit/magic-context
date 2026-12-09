@@ -59,6 +59,7 @@ export function registerV2DreamScheduleTimer(args: {
     /** The live configuration, re-read before each timer pass. */
     liveConfig: () => MagicContextPluginConfig;
     executor: HiddenCompletionExecutor;
+    shutdownSignal?: AbortSignal;
     openReader: () => Pick<V2StoreReader, "latestRootSessionInDirectory" | "close">;
 }): { dispose(): Promise<void> } {
     const { config, directory, dreamer, executor } = args;
@@ -69,10 +70,12 @@ export function registerV2DreamScheduleTimer(args: {
         projectIdentity: args.projectIdentity,
         harness: "opencode",
         hiddenCompletionExecutor: executor,
+        shutdownSignal: args.shutdownSignal,
         findParentSessionId: () => findV2DreamParentSession(args.openReader, directory),
         // OpenCode 2 sessions are not in OpenCode 1's store.
         openOpenCodeDb: () => null,
-        retrospectiveRawProvider: (db) => new V2RetrospectiveRawProvider(db),
+        retrospectiveRawProvider: (db) =>
+            new V2RetrospectiveRawProvider(db, undefined, args.shutdownSignal),
         dreamerConfig: dreamer,
         sampleDreamRun: () => {
             const current = dreamerRunConfig(config, args.liveConfig());
@@ -97,7 +100,10 @@ export function registerV2DreamScheduleTimer(args: {
         gitCommitIndexing: gitCommitIndexing?.enabled ? gitCommitIndexing : undefined,
         ensureRegistered: args.ensureRegistered ?? ensureProjectRegisteredFromOpenCodeDirectory,
     }).catch((error: unknown) => {
-        log(`[magic-context] v2 dream timer registration failed (continuing without it): ${error}`);
+        if (!disposed)
+            log(
+                `[magic-context] v2 dream timer registration failed (continuing without it): ${error}`,
+            );
         return undefined;
     });
     return {

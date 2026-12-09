@@ -137,18 +137,22 @@ test("a held writer exhausts admission before OMP's context deadline", async () 
 	const { dir, cleanup } = createTestTempDir("combined-held-writer-");
 	const path = join(dir, "context.db");
 	let entered = Promise.withResolvers<void>();
-	const probe = observePiWriterAdmission(() => entered.resolve());
-	const db = createTestDb(path);
 	// Serving the retry records tag numbers in a file keyed by session ID. Give
 	// each repetition a new key so it cannot load a prior run's record.
 	const sessionId = basename(dir);
 	const raw = [userMessage("request behind a held writer", 1)];
 	const history = Promise.withResolvers<void>();
-	const restoreHistory = __test.setInFlightHistorianForTests(
-		sessionId,
-		history.promise,
-	);
+	let probe: ReturnType<typeof observePiWriterAdmission> | undefined;
+	let opened: ReturnType<typeof createTestDb> | undefined;
+	let restoreHistory: (() => void) | undefined;
 	try {
+		probe = observePiWriterAdmission(() => entered.resolve());
+		const db = createTestDb(path);
+		opened = db;
+		restoreHistory = __test.setInFlightHistorianForTests(
+			sessionId,
+			history.promise,
+		);
 		const fake = createFakePi();
 		registerPiContextHandler(fake.pi as never, { db });
 		const ctx = {
@@ -210,7 +214,7 @@ test("a held writer exhausts admission before OMP's context deadline", async () 
 			expect(await holder.exited).toBe(0);
 		}
 		history.resolve();
-		restoreHistory();
+		restoreHistory?.();
 		const served = (await handler(
 			{ messages: raw } as never,
 			fakeContext(sessionId, dir, ["u1"], raw) as never,
@@ -218,11 +222,11 @@ test("a held writer exhausts admission before OMP's context deadline", async () 
 		expect(textOf(served.messages[0])).toContain("§");
 	} finally {
 		history.resolve();
-		restoreHistory();
+		restoreHistory?.();
 		clearContextHandlerSession(sessionId);
 		resetLkgSlotsForTest();
-		db.close();
-		probe.restore();
+		opened?.close();
+		probe?.restore();
 		cleanup();
 	}
 });

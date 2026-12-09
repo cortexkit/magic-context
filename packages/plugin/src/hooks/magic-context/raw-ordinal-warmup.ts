@@ -25,9 +25,10 @@ import type {
 import { registerExitAbort } from "../../shared/exit-abort-registry";
 import type { HarnessId } from "../../shared/harness";
 import { log } from "../../shared/logger";
-import { reuseWorker } from "../../shared/reusable-worker";
+import { type createReusableWorkerScope, reuseWorker } from "../../shared/reusable-worker";
 import { type Database, getSqliteDatabasePath, releaseIndexOwner } from "../../shared/sqlite";
 import { createWorkerShutdown, type WorkerShutdown } from "../../shared/worker-shutdown";
+import type { HistorianRead } from "./raw-historian-read";
 import {
     countRawSessionMessageOrdinalsFromDb,
     getRawSessionSummaryEpoch,
@@ -55,7 +56,10 @@ export interface RawOrdinalWarmupInput {
     indexOwner?: number;
     /** Ordinals whose message ids the worker reads exactly (see raw-exact-ordinal-read.ts). */
     exactOrdinalIds?: number[];
+    v2HistorianRead?: HistorianRead;
     ftsRowidBackfill?: boolean;
+    /** Test override for the macOS checkpoint pragma; production uses the host platform. */
+    platform?: NodeJS.Platform;
     /** Archive rendering uses explicit store paths; workers never discover a host store. */
     searchArchive?: {
         start: number;
@@ -75,8 +79,9 @@ export type RawOrdinalWarmupReply =
     | { kind: "tag-delta"; delta: TagOwnerDelta }
     | { kind: "indexed"; inserted: boolean; measurements?: IndexWorkerMeasurements }
     | { kind: "exact-ordinal-ids"; ids: Array<[number, string | null]> }
+    | { kind: "v2-historian"; payload: string }
     | { kind: "search-archive"; text: string | null }
-    | { kind: "fts-rowid-backfill" }
+    | { kind: "fts-rowid-backfill"; checkpointFullfsync?: number }
     | { kind: "error"; error: string; code?: string; errcode?: number };
 
 /**
@@ -101,6 +106,7 @@ export interface RawOrdinalWarmupOptions {
     inThreadMaxRows?: number;
     acceptMs?: number;
     resultMs?: number;
+    scope?: ReturnType<typeof createReusableWorkerScope>;
 }
 
 /** Thread start only: the worker reports before loading any module. */
@@ -173,22 +179,7 @@ export function runSessionWarmupWorker(
         let shutdown: WorkerShutdown | undefined;
         let deadline: ReturnType<typeof setTimeout> | undefined;
         let settled = false;
-        const finish = (
-            result:
-                | { scan: RawSessionSummaryScan }
-                | { summary: TagOwnerSummary }
-                | { delta: TagOwnerDelta }
-                | { inserted: boolean; measurements?: IndexWorkerMeasurements }
-                | { exactOrdinalIds: Array<[number, string | null]> }
-                | { searchArchive: string | null }
-                | { ftsRowidBackfill: true }
-                | {
-                      failure: RawOrdinalWarmupFailureReason;
-                      detail: string;
-                      code?: string;
-                      errcode?: number;
-                  },
-        ) => {
+        const finish = (result: WorkerResult) => {
             if (settled) return;
             settled = true;
             // Worker termination is asynchronous; publish cancellation before requesting it.
@@ -232,7 +223,7 @@ export function runSessionWarmupWorker(
                     ? new Worker(options.entry, {
                           workerData: { ...input, openCancellation: openCancellation.buffer },
                       })
-                    : reuseWorker(defaultEntry(), {
+                    : (options.scope?.reuse ?? reuseWorker)(defaultEntry(), {
                           workerData: {
                               ...input,
                               job: rawWorkerJobKind(input),
@@ -260,8 +251,10 @@ export function runSessionWarmupWorker(
             else if (reply.kind === "indexed")
                 finish({ inserted: reply.inserted, measurements: reply.measurements });
             else if (reply.kind === "exact-ordinal-ids") finish({ exactOrdinalIds: reply.ids });
+            else if (reply.kind === "v2-historian") finish({ v2Historian: reply.payload });
             else if (reply.kind === "search-archive") finish({ searchArchive: reply.text });
-            else if (reply.kind === "fts-rowid-backfill") finish({ ftsRowidBackfill: true });
+            else if (reply.kind === "fts-rowid-backfill")
+                finish({ ftsRowidBackfill: true, checkpointFullfsync: reply.checkpointFullfsync });
             else
                 finish({
                     failure: "worker-error",
@@ -276,10 +269,11 @@ export function runSessionWarmupWorker(
 }
 
 function rawWorkerJobKind(input: RawOrdinalWarmupInput): string {
-    if (input.indexMessage) return "index-message";
+    if (input.v2HistorianRead) return "v2-historian";
     if (input.ftsRowidBackfill) return "fts-rowid-backfill";
     if (input.searchArchive) return "search-archive";
     if (input.exactOrdinalIds) return "exact-ordinal-ids";
+    if (input.indexMessage) return "index-message";
     if (input.tagRatio !== undefined) return input.tagState ? "tag-delta" : "tag-summary";
     return "ordinal-scan";
 }
@@ -378,8 +372,9 @@ type WorkerResult =
     | { delta: TagOwnerDelta }
     | { inserted: boolean; measurements?: IndexWorkerMeasurements }
     | { exactOrdinalIds: Array<[number, string | null]> }
+    | { v2Historian: string }
     | { searchArchive: string | null }
-    | { ftsRowidBackfill: true }
+    | { ftsRowidBackfill: true; checkpointFullfsync?: number }
     | { failure: RawOrdinalWarmupFailureReason; detail: string; code?: string; errcode?: number };
 
 /** One worker scan of a store and session, shared by every connection that asks meanwhile. */

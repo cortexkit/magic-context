@@ -97,6 +97,34 @@ test("host fold threshold uses queue, coalesces concurrent nominations, and logs
     expect(f.calls).toHaveLength(1);
 });
 
+test("an idle legacy recovery failure keeps its own queue identity and reports its failure once", async () => {
+    const f = fixture();
+    const failures: string[] = [];
+    const policy = new HostFoldPolicy({
+        ...f.deps,
+        canFold: async (_sessionID, _reader, recoverLegacy) =>
+            recoverLegacy
+                ? { matches: async () => true, logFailure: (reason) => failures.push(reason) }
+                : false,
+        session: {
+            compact: async ({ sessionID, id, delivery }) => {
+                expect(delivery).toBe("queue");
+                expect(policy.runningRecovery(sessionID, () => "unrelated-cut")).toBeUndefined();
+                const recovery = policy.runningRecovery(sessionID, () => id);
+                expect(recovery?.id).toBe(id);
+                recovery!.failure = "Manual compaction baseline changed during admission";
+                return { id };
+            },
+            wait: async () => {},
+        },
+    });
+    await policy.idle("s", () => true, true);
+    expect(f.deps.storage.latestAttempt("s")?.status).toBe("failed");
+    expect(f.logs).toEqual([]);
+    expect(failures).toEqual(["Manual compaction baseline changed during admission"]);
+    expect(policy.runningRecovery("s", () => "unrelated-cut")).toBeUndefined();
+});
+
 test("host folding is disabled at zero, below threshold or without the native capability", async () => {
     const f = fixture(999);
     await new HostFoldPolicy(f.deps).idle("s");

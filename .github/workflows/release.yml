@@ -11,6 +11,11 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  # static.rust-lang.org and crates.io downloads fail now and then on hosted
+  # runners (a toolchain sync failure turned a whole master run red). rustup
+  # and cargo retry each download this many times before giving up.
+  RUSTUP_MAX_RETRIES: "10"
+  CARGO_NET_RETRY: "10"
 
 # Pipeline shape:
 #
@@ -56,7 +61,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
-      - run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+      - uses: ./.github/actions/install-workspace
       - run: bun run build
       - name: Require full corpora and isolated timing checks on the release candidate
         env:
@@ -80,7 +85,7 @@ jobs:
           node-version: "24"
 
       - name: Install dependencies
-        run: bash scripts/ci/install-workspace.sh
+        uses: ./.github/actions/install-workspace
 
       - name: TypeScript typecheck
         run: bun run typecheck
@@ -132,7 +137,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install dependencies
-        run: bash scripts/ci/install-workspace.sh
+        uses: ./.github/actions/install-workspace
 
       - name: TypeScript typecheck
         run: bun run --cwd packages/pi-plugin typecheck
@@ -155,7 +160,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install dependencies
-        run: bash scripts/ci/install-workspace.sh
+        uses: ./.github/actions/install-workspace
 
       - name: TypeScript typecheck
         run: bun run --cwd packages/cli typecheck
@@ -179,7 +184,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install workspace deps
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       - name: Build OpenCode plugin
         run: bun run --cwd packages/plugin build
@@ -210,7 +215,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install workspace deps
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       - name: Build Pi plugin
         run: bun run --cwd packages/pi-plugin build
@@ -246,7 +251,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install workspace deps
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       # Install opencode the same way the Docker image does — the host
       # suite spawns `opencode serve` from PATH.
@@ -298,7 +303,7 @@ jobs:
       # @earendil-works/pi-coding-agent, which is a workspace dep of
       # packages/pi-plugin.
       - name: Install workspace deps
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       # pi-cross-harness.test.ts spawns BOTH a Pi runner and an OpenCode
       # serve to verify cross-harness memory sharing, so this job needs
@@ -391,7 +396,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install dependencies
-        run: bash scripts/ci/install-workspace.sh
+        uses: ./.github/actions/install-workspace
 
       - name: Sync version from tag
         run: node scripts/version-sync.mjs --from-tag
@@ -440,7 +445,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install dependencies
-        run: bash scripts/ci/install-workspace.sh
+        uses: ./.github/actions/install-workspace
 
       - name: Sync version from tag
         run: node scripts/version-sync.mjs --from-tag
@@ -484,7 +489,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install dependencies
-        run: bash scripts/ci/install-workspace.sh
+        uses: ./.github/actions/install-workspace
 
       - name: Sync version from tag
         run: node scripts/version-sync.mjs --from-tag

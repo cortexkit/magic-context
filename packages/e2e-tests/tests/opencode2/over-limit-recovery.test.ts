@@ -11,7 +11,8 @@ import { openTestDb } from "../../src/test-db";
  * context hook turned every following turn away before any Magic Context work ran,
  * so nothing could shrink the session and the stored reading never changed.
  */
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../../src/host-test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
@@ -97,7 +98,7 @@ function requestsContaining(mock: MockProvider, text: string): number {
 	return mock.requests().filter((request) => JSON.stringify(request.body).includes(text)).length;
 }
 
-test("a converted session over its usable window gets a reducing pass and reaches the provider on every turn", async () => {
+hostTest("a converted session over its usable window gets a reducing pass and reaches the provider on every turn", async () => {
 	const fixture = conversionFixture("over-limit-recovery-e2e");
 	const mock = new MockProvider();
 	const provider = await mock.start();
@@ -126,7 +127,7 @@ test("a converted session over its usable window gets a reducing pass and reache
 			logLabel: "v1-over-limit",
 		});
 		const sdk = await import("@opencode-ai/sdk");
-		const client1 = sdk.createOpencodeClient({ baseUrl: v1.url });
+		const client1 = sdk.createOpencodeClient({ baseUrl: v1.url, fetch: v1.fetch });
 		const session = await client1.session.create({ query: { directory: fixture.cwd } });
 		const sessionID = session.data?.id;
 		if (!sessionID) throw new Error("v1 session create failed");

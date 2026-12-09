@@ -30,8 +30,10 @@ describe("read-only hot context opens", () => {
         db.prepare(
             "UPDATE session_meta SET channel2_nudge_state = 'claimed', channel2_nudge_claimed_at = ? WHERE session_id = 'fresh'",
         ).run(Date.now());
-        const exec = spyOn(db, "exec");
+        // Open the sibling before spying: opening can fail, and a failure
+        // must not leave the exec spy installed for the following tests.
         const sibling = new Database(path);
+        const exec = spyOn(db, "exec");
         try {
             sibling.exec("BEGIN IMMEDIATE");
             expect(withSqliteBackgroundWriter(() => openDatabase(path))).toBe(db);

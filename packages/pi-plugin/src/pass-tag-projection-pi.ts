@@ -50,6 +50,26 @@ export function projectPiReplayDrops(
 	);
 }
 
+/**
+ * The message tag numbers of each entry id (a message's text parts are tagged
+ * under `<entry id>:p<ordinal>`), read from one tag snapshot.
+ */
+export function piMessageTagNumbersByEntryId(
+	metadata: readonly PiTagMetadata[],
+): (entryId: string | null | undefined) => ReadonlySet<number> | undefined {
+	const byEntry = new Map<string, Set<number>>();
+	for (const tag of metadata) {
+		if (tag.type !== "message") continue;
+		const cut = tag.messageId.lastIndexOf(":p");
+		if (cut <= 0) continue;
+		const entryId = tag.messageId.slice(0, cut);
+		const numbers = byEntry.get(entryId) ?? new Set<number>();
+		numbers.add(tag.tagNumber);
+		byEntry.set(entryId, numbers);
+	}
+	return (entryId) => (entryId ? byEntry.get(entryId) : undefined);
+}
+
 /** Reverse canonical rows without allocating sorted copies or historical tie-group arrays. */
 export function protectedPiPassTagNumbers(
 	rows: readonly PiTagMetadata[],

@@ -1,5 +1,6 @@
 import { openTestDb } from "../src/test-db";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Database } from "../../plugin/src/shared/sqlite";
@@ -8,7 +9,7 @@ import { sessionMetaFieldSelect } from "../src/session-meta-fields";
 import { MockProvider } from "../src/mock-provider/server";
 import { createIsolatedEnv, PLUGIN_ENTRY, spawnOpencode } from "../src/opencode-runner/spawn";
 
-test("issue 699 OpenCode 1 wire image bytes drop after an admitted positive-watermark rewrite and stay frozen", async () => {
+hostTest("issue 699 OpenCode 1 wire image bytes drop after an admitted positive-watermark rewrite and stay frozen", async () => {
     const mock = new MockProvider();
     const { baseURL } = await mock.start();
     mock.setDefault({ text: "Image inspected", usage: { input_tokens: 1000, output_tokens: 20 } });

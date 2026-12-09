@@ -5763,7 +5763,7 @@ describe("registerPiContextHandler", () => {
 					sessionId,
 					process.cwd(),
 					messages.map((_, index) => `entry-${index + 1}`),
-					messages as never,
+					structuredClone(messages),
 				) as never,
 			);
 			await started;
@@ -5832,7 +5832,7 @@ describe("registerPiContextHandler", () => {
 					sessionId,
 					process.cwd(),
 					messages.map((_, index) => `entry-${index + 1}`),
-					messages as never,
+					structuredClone(messages),
 				) as never,
 			);
 			await started;
@@ -5902,7 +5902,7 @@ describe("registerPiContextHandler", () => {
 					clearedSessionId,
 					process.cwd(),
 					clearedMessages.map((_, index) => `cleared-entry-${index + 1}`),
-					clearedMessages as never,
+					structuredClone(clearedMessages),
 				) as never,
 			);
 			await handler(
@@ -5911,7 +5911,7 @@ describe("registerPiContextHandler", () => {
 					activeSessionId,
 					process.cwd(),
 					activeMessages.map((_, index) => `active-entry-${index + 1}`),
-					activeMessages as never,
+					structuredClone(activeMessages),
 				) as never,
 			);
 			await bothStarted;

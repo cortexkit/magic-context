@@ -651,6 +651,32 @@ describe("createMagicContextCommandHandler", () => {
             expect(onFlush).toHaveBeenCalledWith("ses-flush-cache");
             expect(getCachedM0Row(db, "ses-flush-cache")).toEqual(before);
         });
+
+        it("reports a flushed change only when the flush dropped something", async () => {
+            const onFlushedChange = mock(() => {});
+            const handler = createMagicContextCommandHandler({
+                db,
+                sendNotification: mock(async () => {}),
+                onFlush: mock(() => {}),
+                onFlushedChange,
+            });
+            const flush = (sessionID: string) =>
+                expectSentinel(
+                    handler["command.execute.before"](
+                        { command: "ctx-flush", sessionID, arguments: "" },
+                        makeOutput(""),
+                        {},
+                    ),
+                    "__CONTEXT_MANAGEMENT_CTX-FLUSH_HANDLED__",
+                );
+            await flush("ses-flush-empty");
+            expect(onFlushedChange).not.toHaveBeenCalled();
+            insertTag(db, "ses-flush-change", 1, 500);
+            insertPendingOp(db, "ses-flush-change", 1);
+            await flush("ses-flush-change");
+            expect(onFlushedChange).toHaveBeenCalledTimes(1);
+            expect(onFlushedChange).toHaveBeenCalledWith("ses-flush-change");
+        });
     });
 
     describe("ctx-status", () => {

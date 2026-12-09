@@ -31,6 +31,7 @@ import {
     readSessionMetaCollection,
     updateSessionMetaCollection,
 } from "./storage-session-collections";
+import { type UnservedRewriteState, unservedRewriteFromRaw } from "./storage-unserved-rewrite";
 
 export type { PersistedTrailingBlankDecision } from "./storage-replay-document";
 
@@ -3426,6 +3427,8 @@ export interface PostprocessReplaySnapshot {
     mergedReasoningStrippedIds: Set<string>;
     thinkingBindingRecoveryTarget: string | null;
     trailingBlankDecisions: Map<string, PersistedTrailingBlankDecision>;
+    /** The saved-change counters, read from the same replay-document column. */
+    unservedRewrite: UnservedRewriteState;
 }
 
 function executeReclaimFromReplay(raw: string | null | undefined): unknown {
@@ -3542,6 +3545,7 @@ export function loadPostprocessReplaySnapshot(
             sessionId,
             row?.trailing_blank_decisions,
         ),
+        unservedRewrite: unservedRewriteFromRaw(row?.trailing_blank_decisions),
     };
 }
 
