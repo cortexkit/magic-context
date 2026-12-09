@@ -74,7 +74,7 @@ fn create(module_path: &Path) -> Result<Snapshot, Refusal> {
             .set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(snapshot_failed)?;
     }
-    let connection = Connection::open_with_flags(
+    let connection = crate::sqlite_checkpoint::open_context(
         file.path(),
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
