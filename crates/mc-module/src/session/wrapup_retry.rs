@@ -22,6 +22,14 @@ pub struct Retry {
     wait: Option<(Party, i64)>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PauseDetails {
+    pub(crate) tries: u8,
+    pub(crate) next_ms: Option<i64>,
+    pub(crate) stopped: bool,
+    pub(crate) expires_ms: Option<i64>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Deadline {
     pub(crate) at_ms: i64,
@@ -98,6 +106,15 @@ impl Retry {
             || self.tries > 0
             || self.next.is_some()
             || self.expires_ms.is_none_or(|expires| now >= expires)
+    }
+
+    pub(crate) fn pause_details(&self, now: i64) -> Option<PauseDetails> {
+        self.paused(now).then(|| PauseDetails {
+            tries: self.tries,
+            next_ms: self.next.map(|next| next.at_ms),
+            stopped: self.stopped,
+            expires_ms: self.expires_ms,
+        })
     }
 
     pub(crate) fn next_attempt(&self, now: i64) -> Option<i64> {

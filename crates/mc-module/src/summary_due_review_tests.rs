@@ -104,6 +104,120 @@ fn audit_historian_read_range_obeys_remaining_drain_quota() {
     assert_eq!(requested, reserved);
 }
 
+#[tokio::test]
+async fn live_summarizer_read_after_two_publications_and_a_spent_quota() {
+    use crate::summary::drain::Usage;
+    use crate::summary::{run, two_pass::turn_two};
+
+    const NOW: i64 = 1_800_000_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, mut settings) = super::head_fixture(dir.path());
+    session.set_memory_context(crate::memory_profile::desk_tests::context());
+    session.conditions.last_prompt_tokens = None;
+    settings.execute_threshold_percentage = 75.0;
+    let client = Client::default();
+    let entries: Vec<_> = (61..=65)
+        .map(|ordinal| {
+            let mut entry = text(ordinal, &format!("m{ordinal}"));
+            entry.written_at = NOW as u64;
+            entry
+        })
+        .collect();
+    session.index.extend(entries);
+    *client.entries.lock().unwrap() = session.index.entries().to_vec();
+    let app = crate::app_read::AppRead::new(None, None);
+    let key = session.key().clone();
+    let mut usage = Usage {
+        now: NOW,
+        percentage: 75.0,
+        threshold: 75.0,
+        force: false,
+        usable: 654_000,
+        per_run_cap: 65_400,
+    };
+
+    let read = async |session: &mut Session, at, expected| {
+        session.publish_app(&app, false);
+        let row = app.summarizer_read_at(&key, at).await;
+        assert_eq!(row["state"], expected, "{row}");
+        assert!(row.get("wrapup").is_none(), "{row}");
+        assert!(row.get("until_ms").is_none(), "{row}");
+    };
+    read(&mut session, NOW - 1, "idle").await;
+    for (from, until, start_ms, end_ms) in [
+        (13, 30, NOW, NOW + 15_000),
+        (30, 45, NOW + 37_000, NOW + 47_000),
+    ] {
+        usage.now = start_ms;
+        session.reservation = session.drain.reserve(&usage, 65_400);
+        assert!(session.reservation.is_some());
+        session.begin_summary(&settings, from, until, false, false);
+        read(&mut session, start_ms, "running").await;
+
+        let validated = crate::summary::validate::ValidatedChunk {
+            compartments: vec![serde_json::from_value(serde_json::json!({
+                "sequence": session.summaries.len() + 1,
+                "start_message": from, "end_message": until - 1,
+                "start_message_id": format!("m{from}"),
+                "end_message_id": format!("m{}", until - 1),
+                "title": "Earlier work", "content": "Earlier work.", "p1": "Earlier work."
+            }))
+            .unwrap()],
+            ..Default::default()
+        };
+        let result = run::Summarized {
+            validated,
+            source: run::PublicationSource::new(from, until, session.index.entries()),
+            telemetry: None,
+            publication: None,
+            continuation: Some(run::Continuation {
+                child: crate::client::Child {
+                    session: SessionRef::new("test", "mock", "child"),
+                    project_root: None,
+                },
+                telemetry: None,
+                model: session.conditions.model.clone(),
+                decision_id: "fixture".into(),
+                output_tokens: 1_000,
+                history: None,
+                language: None,
+                publication_id: format!("fixture-{from}"),
+                prompts: crate::summary::prompts::SummaryPrompts::bundled(),
+                keep_child: false,
+            }),
+        };
+        let continuation = session
+            .summary_finished(&client, &settings, Ok(Some(result)), end_ms)
+            .await
+            .expect("a successful first turn leaves a continuation");
+        assert_eq!(session.summarized_through(), Some(until - 1));
+        let job = session.turn_two_job(&settings, continuation).unwrap();
+        read(&mut session, end_ms, "idle").await;
+        let outcome = turn_two::run(&client, session.db.as_deref().unwrap(), &job).await;
+        assert!(matches!(outcome, turn_two::Outcome::NothingToSend));
+        assert_eq!(
+            app.summarizer_read_at(&key, end_ms + 9_000).await["state"],
+            "idle"
+        );
+    }
+
+    assert_eq!(session.drain.spent, 130_800);
+    let window = crate::pass::usable_window(&session.conditions);
+    session.conditions.last_prompt_tokens = Some(window * 3 / 4);
+    for after_start_ms in [156_000, 160_000, 193_000] {
+        let at = NOW + after_start_ms;
+        let (due, log) = crate::test_log::logged(|| session.summary_due(&settings));
+        assert!(due.is_none());
+        assert!(
+            log.contains("the drain quota is spent (130800 tokens this window)"),
+            "{log}"
+        );
+        read(&mut session, at, "idle").await;
+    }
+    assert!(!session.durable().summarizer_status.unwrap().paused);
+    assert!(session.durable().wrapup_retry.is_none());
+}
+
 struct Rng(u64);
 
 impl Rng {
