@@ -595,6 +595,9 @@ describe("C8 preflight and campaign", () => {
             preflight(tampered, matrix, lifecycleTextHash(matrix), [profile], assignments),
         ).toThrow("controls");
     });
+    // Each repeat initializes a real SQLite store. Round up the larger of 3 times
+    // the slowest of 10 isolated Linux runs (7.21 s) and 2 times the time observed
+    // when CI timed out (35.539 s) to the next whole second.
     test("a full fake campaign records 120 runs, the matrix hash, calibration and actual human graders", async () => {
         const f = fixture();
         const c = corpusFixture();
@@ -701,11 +704,12 @@ describe("C8 preflight and campaign", () => {
         const output = join(root, "artifact.json");
         result.profiles[0].isolation!.env.CLINE_API_KEY = "do-not-record";
         writeArtifact(output, result, ["private recording"]);
-        expect(readFileSync(output, "utf8")).not.toContain("do-not-record");
-        expect(readFileSync(output, "utf8")).not.toContain("private recording");
-        expect(
-            JSON.parse(readFileSync(output, "utf8")).profiles[0].isolation.env.XDG_DATA_HOME,
-        ).toBe(f.driver.isolation.env.XDG_DATA_HOME);
+        const persisted = readFileSync(output, "utf8");
+        expect(persisted).not.toContain("do-not-record");
+        expect(persisted).not.toContain("private recording");
+        expect(JSON.parse(persisted).profiles[0].isolation.env.XDG_DATA_HOME).toBe(
+            f.driver.isolation.env.XDG_DATA_HOME,
+        );
         const failed = await runCampaign({
             specimensRoot: root,
             manifestPath: "missing.json",
@@ -723,7 +727,7 @@ describe("C8 preflight and campaign", () => {
         expect(failed.preflightError).toBe("preflight_failed");
         expect(failed.profiles[0].stop).toBe("not-run");
         expect(failed.profiles[0].runs).toHaveLength(0);
-    }, 30000);
+    }, 72_000);
 });
 
 describe("real-host adapter contracts on fake transports", () => {

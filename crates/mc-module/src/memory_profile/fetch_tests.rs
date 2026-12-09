@@ -321,7 +321,7 @@ async fn a_parent_comes_from_the_compiled_packs_then_from_the_packs_sent_along()
     let child = legal(|_| {});
     let fake = Fake::serving(&[&child]);
     let held = load(&loader, &fake, &child, &[]).await.unwrap();
-    assert_eq!(held.chain[0].env["version"], "1.2.0");
+    assert_eq!(held.chain[0].env["version"], "1.2.1");
 
     // ^1.3.0 needs a base the module does not carry: from the closure.
     let newer = |env: &mut Value| {

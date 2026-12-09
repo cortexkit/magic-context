@@ -1532,12 +1532,16 @@ fn pending(method: &str, answer: &Outcome) -> bool {
     }
 }
 
-/// Retry as a client would when it wants the eventual answer, not the
-/// result of one specific attempt that the service may already have forgotten.
+/// Await the worker's own answer for wrap-up: the service can return the
+/// same retryable refusal both while work is pending and after it fails.
+/// For moves, retry as a client would to exercise the eventual reply.
 pub(super) async fn settle_module<C>(module: &Module<C>, method: &str, params: &Value) -> Outcome
 where
     C: RunnerClient + Router + Send + Sync + 'static,
 {
+    if method == WRAPUP_START {
+        return outcome_module(module, method, params).await;
+    }
     let request = wire::encode(method, params);
     for _ in 0..1000 {
         let answer = handle(module, &request).await;

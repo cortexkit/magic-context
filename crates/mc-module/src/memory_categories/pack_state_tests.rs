@@ -18,7 +18,7 @@ pub(crate) fn reports() -> [(&'static str, Value); 5] {
     [
         (
             "chosen",
-            json!({"state":"chosen","name":"@cortexkit/memory-swe","version":"1.2.0"}),
+            json!({"state":"chosen","name":"@cortexkit/memory-swe","version":"1.2.1"}),
         ),
         (
             "unresolved",

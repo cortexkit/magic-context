@@ -126,8 +126,9 @@ async fn different_wrapup_requests_conflict_while_the_first_is_running() {
     let fixture = super::wrapup_service_tests::cold_chat().await;
     fixture.lists.reads_open.send_replace(false);
     let module = fixture.module.clone();
-    let body = wire::encode(WRAPUP_START, &wrapup_params("same-switch"));
-    let first = tokio::spawn(async move { crate::harness_switch::handle(&module, &body).await });
+    let first = tokio::spawn(async move {
+        outcome_module(&module, WRAPUP_START, &wrapup_params("same-switch")).await
+    });
     // Busy until the first request's transcript read has started, so the
     // paused clock does not move meanwhile.
     while fixture.lists.reads.load(Ordering::SeqCst) == 0 {
@@ -143,17 +144,7 @@ async fn different_wrapup_requests_conflict_while_the_first_is_running() {
     }
     assert_eq!(fixture.lists.reads.load(Ordering::SeqCst), 1);
     fixture.lists.reads_open.send_replace(true);
-    let first = first.await.unwrap();
-    let answer = match first {
-        Ok(answer) => answer,
-        // The first call stopped waiting after five seconds of the paused
-        // clock; the work goes on and the identical call finds its answer.
-        Err(refusal) if refusal.code == "not_ready" => fixture
-            .settle(WRAPUP_START, &wrapup_params("same-switch"))
-            .await
-            .unwrap(),
-        Err(refusal) => panic!("{refusal:?}"),
-    };
+    let answer = first.await.unwrap().unwrap();
     assert_eq!(answer["outcome"], "scheduled", "{answer}");
     let reads = fixture.lists.reads.load(Ordering::SeqCst);
     assert_eq!(
