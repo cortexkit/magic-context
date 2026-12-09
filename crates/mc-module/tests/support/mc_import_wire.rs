@@ -45,8 +45,8 @@ impl ImportStores {
             .unwrap();
         writer
             .execute(
-                "INSERT INTO tags(harness,session_id,tag_number,type,message_id)
-            VALUES ('pi',?1,2,'message','00000001:0')",
+                "INSERT INTO tags(harness,session_id,tag_number,type,message_id,status,drop_mode)
+            VALUES ('pi',?1,2,'message','00000001:p0','dropped','full')",
                 [OLD_PI],
             )
             .unwrap();
@@ -403,7 +403,13 @@ fn runner_reply(answer: &Value) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs real Thalamus and its pinned companion assets; run through scripts/wire-gate.sh"]
-async fn thalamus_v1_import_list_is_paged_but_refused_without_parts() {
+async fn import_list_pages_from_real_thalamus() {
+    let list_version =
+        std::env::var("MC_TEST_THALAMUS_LIST_VERSION").unwrap_or_else(|_| "v1".into());
+    assert!(
+        matches!(list_version.as_str(), "v1" | "v2.1"),
+        "unknown Thalamus list version: {list_version}"
+    );
     let stores = ImportStores::new();
     let root = &stores.root.0;
     let companions = PathBuf::from(std::env::var_os("MC_TEST_THALAMUS_COMPANIONS").unwrap());
@@ -464,17 +470,46 @@ async fn thalamus_v1_import_list_is_paged_but_refused_without_parts() {
         installed["list"].clone(),
         2,
     );
-    // This binary seals numbers but omits their part descriptors. Reaching
-    // the shape refusal proves ck-mc read and verified the real list bytes.
-    let refused = machine.drive("prefrontal", IMPORT_RUN, &request).await;
-    assert_eq!(refused["refused"]["code"], "list_unreadable", "{refused}");
-    assert!(
-        refused["refused"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("no kept-part descriptors"),
-        "{refused}"
-    );
+    if list_version == "v1" {
+        // The v1 binary seals numbers but omits their part descriptors.
+        // This refusal occurs only after verifying the actual list bytes.
+        let refused = machine.drive("prefrontal", IMPORT_RUN, &request).await;
+        assert_eq!(refused["refused"]["code"], "list_unreadable", "{refused}");
+        assert!(
+            refused["refused"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("no kept-part descriptors"),
+            "{refused}"
+        );
+    } else {
+        use cortexkit_role_compaction::view::EditOp;
+        use mc_module::import::wire::{Reply, RunReply, WorkReply};
+        let bytes = machine.settle(IMPORT_RUN, &request).await;
+        let Reply {
+            result: WorkReply::Done { done },
+        } = serde_json::from_str::<Reply<RunReply>>(&bytes).unwrap()
+        else {
+            panic!("expected a completed import: {bytes}")
+        };
+        assert_eq!(
+            done.tag_checkpoint,
+            installed["tag_highest"].as_u64().unwrap()
+        );
+        assert_eq!(done.tags_unresolved, 0);
+        assert!(
+            done.view.edits.iter().any(|edit| matches!(&edit.op,
+            EditOp::Drop { mid, part: Some(part) } if mid == "00000001" && !part.is_empty())),
+            "{:?}",
+            done.view
+        );
+        assert_eq!(machine.settle(IMPORT_RUN, &request).await, bytes);
+        runner_reply(&machine.forward("prefrontal", json!({
+            "runner":"thalamus-harness", "harness":"pi", "method":"import.install_view",
+            "params":{"request_key":"pi-wire-view","session_id_new":installed["session_id_new"],
+                "view":done.view,"tag_checkpoint":done.tag_checkpoint}
+        })).await);
+    }
     stores.unchanged();
 }
 

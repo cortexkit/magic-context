@@ -24,7 +24,7 @@ cargo build --locked -p mc-mock-runner --bin ck-mock-runner
 runner_gate=()
 if [ -z "${MC_TEST_THALAMUS_COMPANIONS:-}" ] || [ -z "${MC_TEST_THALAMUS_BIN:-}" ]; then
 	echo 'Skipping real Thalamus import: set MC_TEST_THALAMUS_BIN and MC_TEST_THALAMUS_COMPANIONS.'
-	runner_gate+=(--skip thalamus_v1_import_list_is_paged_but_refused_without_parts)
+	runner_gate+=(--skip import_list_pages_from_real_thalamus)
 fi
 if [ -z "${MC_TEST_BROCA_BIN:-}" ] || [ -z "${MC_TEST_BROCA_DAEMON_BIN:-}" ] || [ -z "${MC_TEST_BROCA_CATALOG:-}" ]; then
 	echo 'Skipping real Model Runner import: set MC_TEST_BROCA_BIN, MC_TEST_BROCA_DAEMON_BIN (0.58+) and MC_TEST_BROCA_CATALOG.'
