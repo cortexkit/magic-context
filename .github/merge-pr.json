@@ -1,0 +1,7 @@
+{
+  "base": "master",
+  "review_bots": ["cubic-dev-ai", "greptile-apps"],
+  "findings_check": "review-findings",
+  "required_workflows": ["CI"],
+  "ci_gate": "merged-tree"
+}

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { getErrorMessage } from "../../shared/error-message";
 import type { V2Context } from "../hooks/types";
 import type { StoreRow, V2StoreReader } from "../store-reader";
 import type { NativeFoldCache } from "./memory-cache";
@@ -15,12 +16,20 @@ interface Attempt {
     capture: boolean;
 }
 
+type LegacyRecovery = {
+    matches(reader: V2StoreReader): Promise<boolean>;
+    logFailure(reason: string): void;
+};
+
+export type RunningLegacyRecovery = LegacyRecovery & { id: string; failure?: string };
+
 /** Process-local queue admissions. Only the claimant in this plugin instance can
  * dispatch or report settlement. If the host substitutes another pending request,
  * this instance must not report that other request's checkpoint as its own fold.
  */
 export class HostFoldPolicy {
     private readonly active = new Set<string>();
+    private readonly recoveries = new Map<string, RunningLegacyRecovery>();
     private readonly owner = randomUUID();
     constructor(
         private readonly deps: {
@@ -28,7 +37,11 @@ export class HostFoldPolicy {
             storage: NativeFoldCache;
             openReader(): V2StoreReader;
             canReplay(sessionID: string, reader: V2StoreReader): Promise<boolean>;
-            canFold?(sessionID: string, reader: V2StoreReader): Promise<boolean>;
+            canFold?(
+                sessionID: string,
+                reader: V2StoreReader,
+                recoverLegacy: boolean,
+            ): Promise<boolean | LegacyRecovery>;
             threshold: number;
             log(sessionID: string, line: string): void;
             now?: () => number;
@@ -37,7 +50,18 @@ export class HostFoldPolicy {
     private owned(sessionID: string, cut: StoreRow<"compaction">, id: string): boolean {
         return cut.id === id && isAdmittedLocalCheckpoint(this.deps.storage, sessionID, cut);
     }
-    async idle(sessionID: string, eligible: () => boolean = () => true): Promise<void> {
+    runningRecovery(
+        sessionID: string,
+        runningID: () => string | undefined,
+    ): RunningLegacyRecovery | undefined {
+        const recovery = this.recoveries.get(sessionID);
+        return recovery && recovery.id === runningID() ? recovery : undefined;
+    }
+    async idle(
+        sessionID: string,
+        eligible: () => boolean = () => true,
+        recoverLegacy = false,
+    ): Promise<void> {
         const { storage, session, threshold } = this.deps;
         if (
             !Number.isSafeInteger(threshold) ||
@@ -50,6 +74,7 @@ export class HostFoldPolicy {
         this.active.add(sessionID);
         const now = this.deps.now ?? Date.now;
         let attempt: Attempt | undefined;
+        let recovery: RunningLegacyRecovery | undefined;
         let claimed = false;
         try {
             const reader = this.deps.openReader();
@@ -88,7 +113,10 @@ export class HostFoldPolicy {
                 const after = cut?.seq ?? -1;
                 const before = reader.storedRowsAfter(sessionID, after);
                 if (before < threshold) return;
-                if (this.deps.canFold && !(await this.deps.canFold(sessionID, reader))) return;
+                const decision = this.deps.canFold
+                    ? await this.deps.canFold(sessionID, reader, recoverLegacy)
+                    : true;
+                if (!decision) return;
                 const capture = await this.deps.canReplay(sessionID, reader);
                 const retry =
                     old?.after === after
@@ -118,6 +146,7 @@ export class HostFoldPolicy {
                     now(),
                 );
                 if (!claimed) return;
+                if (typeof decision === "object") recovery = { ...decision, id };
             } finally {
                 reader.close();
             }
@@ -127,12 +156,14 @@ export class HostFoldPolicy {
                 await storage.finish(sessionID, attempt.id, this.owner, "coalesced", now());
                 return;
             }
+            if (recovery) this.recoveries.set(sessionID, recovery);
             const admitted = (await session.compact({
                 sessionID,
                 id: attempt.id,
                 delivery: "queue",
             })) as { id?: string } | undefined;
             await session.wait({ sessionID });
+            if (recovery?.failure) throw new Error(recovery.failure);
             const settled = this.deps.openReader();
             try {
                 const cut = settled.latestCompaction(sessionID);
@@ -142,6 +173,8 @@ export class HostFoldPolicy {
                     cut.seq <= attempt.after ||
                     !this.owned(sessionID, cut, attempt.id)
                 ) {
+                    if (recovery && admitted?.id === attempt.id)
+                        throw new Error("OpenCode did not complete the admitted checkpoint");
                     if (await storage.finish(sessionID, attempt.id, this.owner, "coalesced", now()))
                         this.deps.log(
                             sessionID,
@@ -172,7 +205,8 @@ export class HostFoldPolicy {
                 } catch {
                     finished = true;
                 }
-                if (finished)
+                if (recovery) recovery.logFailure(recovery.failure ?? getErrorMessage(error));
+                else if (finished)
                     this.deps.log(
                         sessionID,
                         `v2 host fold: rows_before=${attempt.before} rows_after=unknown duration_ms=${now() - attempt.started} reason=row_threshold id=${attempt.id} status=failed error=${JSON.stringify(String(error))}`,
@@ -183,6 +217,7 @@ export class HostFoldPolicy {
                     `v2 host fold: rows_before=unknown rows_after=unknown duration_ms=0 reason=row_threshold status=failed error=${JSON.stringify(String(error))} cache_error=${JSON.stringify(String(error))}`,
                 );
         } finally {
+            this.recoveries.delete(sessionID);
             this.active.delete(sessionID);
         }
     }

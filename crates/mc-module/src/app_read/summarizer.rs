@@ -2,10 +2,11 @@ use super::*;
 use crate::session::wrapup_retry::Retry;
 use crate::summary::account_wait::Party;
 use rusqlite::OptionalExtension;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const RETENTION_MS: i64 = 10 * 60 * 1000;
 const COLD_LIMIT: usize = 512;
+const PAUSE_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// A compact checkpoint, independent of the app's transcript projection.
 /// An in-flight attempt and account waits still belong to the live worker.
@@ -112,6 +113,7 @@ impl Wrapup {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Projection {
     pub(crate) saved: Saved,
+    pub(crate) failure_at_ms: Option<i64>,
     pub(crate) hide_counts: bool,
     pub(crate) running: bool,
     pub(crate) wait: Option<(Party, i64)>,
@@ -196,6 +198,38 @@ impl Projection {
         }
         json!({"summarizer":row})
     }
+
+    fn log_pause(&self, key: &SessionRef, source: &str, now: i64) {
+        let cause = if self.failure_at_ms.is_some() {
+            "failure_backoff"
+        } else if self.saved.paused {
+            "saved_pause"
+        } else if self.saved.legacy_pause.is_some() {
+            "legacy_pause"
+        } else {
+            "wrapup_retry"
+        };
+        let retry = self
+            .retry
+            .as_ref()
+            .and_then(|retry| retry.pause_details(now));
+        tracing::info!(
+            runner = %key.runner,
+            harness = %key.harness,
+            session = %key.session,
+            projection_source = %source,
+            cause = %cause,
+            failure_at_ms = self.failure_at_ms,
+            saved_pause = self.saved.paused,
+            legacy_pause_ms = self.saved.legacy_pause,
+            retry_tries = retry.map(|details| details.tries),
+            retry_next_ms = ?retry.and_then(|details| details.next_ms),
+            retry_stopped = retry.map(|details| details.stopped),
+            retry_expires_ms = ?retry.and_then(|details| details.expires_ms),
+            retry_timer_live = retry.map(|_| self.timer_live),
+            "ck-mc: app read: summarizer answered paused"
+        );
+    }
 }
 
 struct Kept {
@@ -212,6 +246,32 @@ pub(super) struct Tracker {
     entries: HashMap<SessionRef, Kept>,
     deadlines: BTreeMap<i64, HashSet<SessionRef>>,
     cold: ColdCache,
+    pause_logs: PauseLogs,
+}
+
+#[derive(Default)]
+struct PauseLogs {
+    last: HashMap<SessionRef, Instant>,
+    next_sweep: Option<Instant>,
+}
+
+impl PauseLogs {
+    fn permit(&mut self, key: &SessionRef, now: Instant) -> bool {
+        if self.next_sweep.is_none_or(|next| now >= next) {
+            self.last
+                .retain(|_, last| now.duration_since(*last) < PAUSE_LOG_INTERVAL);
+            self.next_sweep = Some(now + PAUSE_LOG_INTERVAL);
+        }
+        if self
+            .last
+            .get(key)
+            .is_some_and(|last| now.duration_since(*last) < PAUSE_LOG_INTERVAL)
+        {
+            return false;
+        }
+        self.last.insert(key.clone(), now);
+        true
+    }
 }
 
 #[derive(Default)]
@@ -452,29 +512,33 @@ impl Replica {
         params: &Map<String, Value>,
         now: i64,
     ) -> Result<Value, Refusal> {
-        let row = if let Some(kept) = self.summarizers.entries.get(key) {
-            let row = kept.projection.row(now);
+        let (source, projection) = if let Some(kept) = self.summarizers.entries.get(key) {
             if let Some(cached) = self.summarizers.cold.remove(key) {
                 self.summarizers.cold.insert(key.clone(), cached);
             }
-            row
+            ("tracked", &kept.projection)
         } else {
-            let projection = self
-                .summarizers
-                .cold
-                .remove(key)
-                .map_or_else(|| self.cold_summarizer(key), Ok)?;
-            let row = projection.row(now);
+            let (source, projection) = match self.summarizers.cold.remove(key) {
+                Some(cached) => ("cold_cache", cached),
+                None => ("store", self.cold_summarizer(key)?),
+            };
             if projection.deadline(now).is_some() {
                 self.summarizers
                     .install(key.clone(), projection.clone(), false, now);
             }
             self.summarizers.cold.insert(key.clone(), projection);
-            row
+            (source, &self.summarizers.cold.entries[key].1)
         };
+        let row = projection.row(now);
         let mut result = conditional(params, &row)?;
         result["section"] = json!("summarizer");
         if result["state"] == "ready" {
+            if row["summarizer"]["state"] == "paused"
+                && tracing::enabled!(tracing::Level::INFO)
+                && self.summarizers.pause_logs.permit(key, Instant::now())
+            {
+                projection.log_pause(key, source, now);
+            }
             result["row"] = row;
         }
         envelope("session_data.read", &mut result);

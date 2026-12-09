@@ -33,6 +33,7 @@ import { createMessagesTransformHandler } from "../../plugin/messages-transform"
 import type { PluginContext } from "../../plugin/types";
 import * as loggerModule from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
+import { beginTestWriterLock } from "../../shared/sqlite-writer-lock-test-support";
 import { openTestDatabase, openTestDb } from "../../shared/test-db";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
 import * as autoSearchRunner from "./auto-search-runner";
@@ -63,16 +64,15 @@ function useTempDataHome(prefix: string): void {
     process.env.XDG_DATA_HOME = dir;
 }
 
-/**
- * Take the store's write lock on a second connection. The busy timeout lets
- * it wait out a background writer the previous pass scheduled (for example a
- * deferred decision write); without it `BEGIN IMMEDIATE` fails at once with
- * SQLITE_BUSY whenever such a write is still in progress.
- */
-function holdWriteLock(path: string): void {
+/** Inject contention at the tagger stage of a pass that already owns its reservation. */
+function holdWriteLockDuringPass(path: string): void {
     heldLock = openTestDb(path);
-    heldLock.exec("PRAGMA busy_timeout = 5000");
     heldLock.exec("BEGIN IMMEDIATE");
+}
+
+async function holdWriteLockAfterPass(path: string): Promise<void> {
+    heldLock = openTestDb(path);
+    await beginTestWriterLock(heldLock);
 }
 
 function releaseLock(): void {
@@ -187,7 +187,7 @@ async function sessionWithPersistedDrop(
                 lockDuringTagging = false;
                 const path = getDatabasePath(db);
                 if (!path) throw new Error("test database has no file path");
-                holdWriteLock(path);
+                holdWriteLockDuringPass(path);
             }
             return baseTagger.initFromDb(...args);
         },
@@ -377,7 +377,7 @@ describe("a degraded transform pass is never served", () => {
             const path = getDatabasePath(session.db);
             if (!path) throw new Error("Expected throwaway database");
             const before = getTagsBySession(session.db, sessionId);
-            holdWriteLock(path);
+            await holdWriteLockAfterPass(path);
             const busy = await session.serve(nextTurn(sessionId));
             expect(JSON.stringify(busy.slice(-2))).toBe(
                 JSON.stringify(nextTurn(sessionId).slice(-2)),
@@ -464,7 +464,7 @@ describe("a degraded transform pass is never served", () => {
                 },
             ];
             session.db.exec("PRAGMA busy_timeout=0");
-            holdWriteLock(path);
+            await holdWriteLockAfterPass(path);
             await expect(session.serve(structuredClone(raw))).rejects.toThrow(STORAGE_BUSY_MESSAGE);
             releaseLock();
         }, 30_000);
@@ -484,7 +484,7 @@ describe("a degraded transform pass is never served", () => {
                 const path = getDatabasePath(session.db);
                 if (!path) throw new Error("Expected throwaway database");
                 session.db.exec("PRAGMA busy_timeout=0");
-                holdWriteLock(path);
+                await holdWriteLockAfterPass(path);
                 const busy = await session.serve(nextTurn(sessionId));
                 expect(String(busy.at(-1)?.parts[0].text)).toBe("follow-up");
                 let next = nextTurn(sessionId);

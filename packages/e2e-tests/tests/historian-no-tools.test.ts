@@ -1,6 +1,7 @@
 /// <reference types="bun-types" />
 
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -33,7 +34,7 @@ function assertIsolatedProcess(pid: number) {
 	return dbPaths;
 }
 
-(enabled ? test : test.skip)(
+hostTest.skipIf(!enabled)(
 	"OpenCode 1.18.30 historian variants send no tool definitions despite user overrides",
 	async () => {
 		expect(
@@ -64,7 +65,7 @@ function assertIsolatedProcess(pid: number) {
 					memory: { auto_promote: false, auto_search: { enabled: false } },
 				},
 			});
-			const client = createOpencodeClient({ baseUrl: host.url });
+			const client = createOpencodeClient({ baseUrl: host.url, fetch: host.fetch });
 			for (const agent of variants) {
 				const session = await client.session.create({
 					query: { directory: env.workdir },
@@ -100,7 +101,7 @@ function assertIsolatedProcess(pid: number) {
 	300_000,
 );
 
-(enabled ? test : test.skip)(
+hostTest.skipIf(!enabled)(
 	"Pi historian variants send no tool definitions even when an extension registers a tool",
 	async () => {
 		for (const name of [

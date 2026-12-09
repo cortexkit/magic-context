@@ -19,6 +19,7 @@ import {
 } from "../../hooks/magic-context/lkg-slot";
 import { getServedCheckCountersForTest } from "../../hooks/magic-context/served-check";
 import * as models from "../../shared/models-dev-cache";
+import { beginTestWriterLock } from "../../shared/sqlite-writer-lock-test-support";
 import { openTestDb } from "../../shared/test-db";
 import { foldDigest } from "../fold/owner";
 import * as restore from "../fold/restore";
@@ -270,29 +271,6 @@ async function publishHistoryOverNotice(
     return f.pass();
 }
 
-async function failPendingLastGoodSave(f: Oc2ContextFixture) {
-    const { file } = f.db.prepare("PRAGMA database_list").get() as { file: string };
-    const { timeout } = f.db.prepare("PRAGMA busy_timeout").get() as { timeout: number };
-    const competing = openTestDb(file);
-    try {
-        // Take the writer lock after the pass returns, while its save is still queued.
-        const before = f.sessionLogs().length;
-        competing.exec("BEGIN IMMEDIATE");
-        try {
-            f.db.exec("PRAGMA busy_timeout = 0");
-            await drainLastGoodSaves();
-        } finally {
-            competing.exec("ROLLBACK");
-            f.db.exec(`PRAGMA busy_timeout = ${timeout}`);
-        }
-        expect(f.sessionLogs().slice(before)).toContainEqual(
-            expect.stringMatching(/LKG snapshot persistence failed .*database is locked/),
-        );
-    } finally {
-        competing.close();
-    }
-}
-
 function holdLastGoodSaves() {
     const immediate = globalThis.setImmediate;
     const pending: (() => void)[] = [];
@@ -344,13 +322,13 @@ function evictLastGood(f: Oc2ContextFixture) {
     expect(getInMemorySlot(f.session)).toBeUndefined();
 }
 
-function failLastGoodCallback(f: Oc2ContextFixture, save: () => void) {
+async function failLastGoodCallback(f: Oc2ContextFixture, save: () => void) {
     const { file } = f.db.prepare("PRAGMA database_list").get() as { file: string };
     const { timeout } = f.db.prepare("PRAGMA busy_timeout").get() as { timeout: number };
     const competing = openTestDb(file);
     const logStart = f.sessionLogs().length;
     try {
-        competing.exec("BEGIN IMMEDIATE");
+        await beginTestWriterLock(competing);
         f.db.exec("PRAGMA busy_timeout = 0");
         save();
     } finally {
@@ -609,7 +587,7 @@ for (const evicted of [false, true]) {
         const saves = holdLastGoodSaves();
         try {
             const { first, latest } = await queueSecondLastGood(f, saves.pending);
-            failLastGoodCallback(f, saves.pending.shift()!);
+            await failLastGoodCallback(f, saves.pending.shift()!);
             expect(durableLastGoodDigest(f)).toBe(foldDigest(first.jsonPrefix));
             if (evicted) evictLastGood(f);
             await f.disposeHook();
@@ -689,7 +667,7 @@ test("dispose gives up once with the writer held and the cold pass strips thinki
         const competing = openTestDb(file);
         const logStart = f.sessionLogs().length;
         try {
-            competing.exec("BEGIN IMMEDIATE");
+            await beginTestWriterLock(competing);
             // SQLite supplies the bounded attempt. Release the lock only after dispose
             // signals completion, and then run the queued saves to check they do not retry.
             await f.disposeHook();
@@ -753,7 +731,7 @@ test("busy disposal stops after its first session and leaves the next session's 
         const competing = openTestDb(file);
         const logStart = f.sessionLogs().length;
         try {
-            competing.exec("BEGIN IMMEDIATE");
+            await beginTestWriterLock(competing);
             f.db.exec("PRAGMA busy_timeout = 0");
             await f.disposeHook();
             const giveUps = f
@@ -834,21 +812,28 @@ test("ordering limit: a later identical save does not advance the stored time, s
 
 test("a kill before the new head's last-good request was saved drops the kept thinking once", async () => {
     const f = await oc2ContextFixture(11509, boundModel);
+    let saves: ReturnType<typeof holdLastGoodSaves> | undefined;
     try {
         const boundary = await serveNoticeBeforeCheckpoint(f, false);
         await drainLastGoodSaves();
         const oldDigest = capturedLastGoodDigest(f);
         expect(durableLastGoodDigest(f)).toBe(oldDigest);
 
+        // Keep the saves queued even if the test locker has to wait for an index write.
+        saves = holdLastGoodSaves();
         const advance = await publishHistoryOverNotice(f, boundary, true, false);
-        await failPendingLastGoodSave(f);
+        expect(saves.pending).toHaveLength(1);
+        await failLastGoodCallback(f, saves.pending.shift()!);
         expect(advance.logs).toContainEqual(
             expect.stringContaining("m[0] HARD fold decision: reason=system_hash executed=true"),
         );
 
         const pass = addThinking(f, 211_000, { storeThinking: true });
         const held = await pass();
-        await failPendingLastGoodSave(f);
+        expect(saves.pending).toHaveLength(1);
+        await failLastGoodCallback(f, saves.pending.shift()!);
+        saves.restore();
+        saves = undefined;
         expect(held.logs).toContainEqual(
             expect.stringContaining("rewrite permission: allowed=false"),
         );
@@ -926,6 +911,7 @@ test("a kill before the new head's last-good request was saved drops the kept th
         ]);
         expect(getServedCheckCountersForTest(f.session)).toMatchObject({ commits: 3, refused: 0 });
     } finally {
+        saves?.restore();
         await f.cleanup();
     }
 }, 60000);

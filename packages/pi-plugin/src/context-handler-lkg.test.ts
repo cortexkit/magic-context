@@ -23,6 +23,7 @@ import {
 } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
+import { beginTestWriterLock } from "@magic-context/core/shared/sqlite-writer-lock-test-support";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 
 import {
@@ -178,7 +179,7 @@ describe("Pi context handler LKG replay", () => {
 					.query("SELECT * FROM tags WHERE session_id = ? ORDER BY id")
 					.all(sessionId);
 				db.exec("PRAGMA busy_timeout=0");
-				locker.exec("BEGIN IMMEDIATE");
+				await beginTestWriterLock(locker);
 				const busy = await pass(structuredClone(raw), ids);
 				expect(busy).toBeDefined();
 				if (!busy || !first) throw new Error("Expected served recovery");
@@ -369,7 +370,7 @@ describe("Pi context handler LKG replay", () => {
 					index === 0 ? "head" : `tail-${index}`,
 				);
 				db.exec("PRAGMA busy_timeout=0");
-				locker.exec("BEGIN IMMEDIATE");
+				await beginTestWriterLock(locker);
 				const busy = await pass(structuredClone(raw), rawIds);
 				expect(textOf(busy?.messages.at(-1))).toBe(
 					change.includes("multiple") ? "another signed reply" : "served raw",
@@ -691,7 +692,7 @@ describe("Pi context handler LKG replay", () => {
 					// Publication removes only the covered head; replay retains the captured
 					// surviving entry and appends untouched new entries.
 					db.exec("PRAGMA busy_timeout=0");
-					locker.exec("BEGIN IMMEDIATE");
+					await beginTestWriterLock(locker);
 					const ctx = fakeContext(sessionId, process.cwd(), ids, raw as never);
 					Object.assign(ctx, {
 						model,
@@ -779,7 +780,7 @@ describe("Pi context handler LKG replay", () => {
 				try {
 					db.exec("PRAGMA busy_timeout=0");
 					locker.exec("PRAGMA busy_timeout=0");
-					locker.exec("BEGIN IMMEDIATE");
+					await beginTestWriterLock(locker);
 					const ctx = fakeContext(
 						sessionId,
 						process.cwd(),
@@ -879,7 +880,7 @@ describe("Pi context handler LKG replay", () => {
 			try {
 				db.exec("PRAGMA busy_timeout=0");
 				locker.exec("PRAGMA busy_timeout=0");
-				locker.exec("BEGIN IMMEDIATE");
+				await beginTestWriterLock(locker);
 				await expect(
 					runPass(handler, sessionId, editedRaw, ["entry-u1-edited"]),
 				).rejects.toMatchObject({ code: "PI_STORAGE_BUSY" });
@@ -905,11 +906,14 @@ describe("Pi context handler LKG replay", () => {
 		const sessionId = "pi-lkg-miss";
 		sessions.add(sessionId);
 		const logLines: string[] = [];
+		// Open the locker before installing the log observer. Opening can
+		// fail, and a failure must not leave the observer installed for the
+		// following tests.
+		const locker = new Database(dbPath);
 		const restoreLog =
 			contextHandlerInternals.setLkgRecoveryLogObserverForTests((message) =>
 				logLines.push(message),
 			);
-		const locker = new Database(dbPath);
 		try {
 			updateSessionMeta(db, sessionId, { piStableIdScheme: 1 });
 			const handler = handlerFor(db);
@@ -972,7 +976,7 @@ describe("Pi context handler LKG replay", () => {
 			try {
 				db.exec("PRAGMA busy_timeout=0");
 				locker.exec("PRAGMA busy_timeout=0");
-				locker.exec("BEGIN IMMEDIATE");
+				await beginTestWriterLock(locker);
 				expect(getInMemorySlot(sessionId)).toBeUndefined();
 				await expect(
 					runPass(restartedHandler, sessionId, secondRaw, [
@@ -1063,7 +1067,7 @@ describe("Pi context handler LKG replay", () => {
 			try {
 				db.exec("PRAGMA busy_timeout=0");
 				locker.exec("PRAGMA busy_timeout=0");
-				locker.exec("BEGIN IMMEDIATE");
+				await beginTestWriterLock(locker);
 				await expect(
 					runPass(handler, sessionId, thirdRaw, [
 						"entry-u1",

@@ -54,6 +54,7 @@ import {
     primeTailRawMessageCache,
     readSessionChunk,
     withRawSessionMessageCache,
+    withTriggerRawReadMeasurement,
 } from "./read-session-chunk";
 import {
     buildInMemoryTailRawMessages,
@@ -503,6 +504,12 @@ export function formatProjectedPostDropPercentage(value: number | null): string 
 }
 
 export function checkCompartmentTrigger(
+    ...args: Parameters<typeof checkCompartmentTriggerImpl>
+): CompartmentTriggerResult {
+    return withTriggerRawReadMeasurement(args[1], () => checkCompartmentTriggerImpl(...args));
+}
+
+function checkCompartmentTriggerImpl(
     db: Database,
     sessionId: string,
     sessionMeta: SessionMeta,

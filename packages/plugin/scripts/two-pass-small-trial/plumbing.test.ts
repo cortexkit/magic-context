@@ -39,7 +39,7 @@ test("one-pass request bytes match the fact-attribution golden", () => {
                 { role: "user", content: user },
             ]),
         ),
-    ).toBe("bc06424284a058e5f77f8456f2fce240a8193e45679b3348c161bf508916cd81");
+    ).toBe("ea7182249fff6d51ede2074991f0372121b022d9af113778cefe84e610f22b60");
     const messages = [1, 2, 3].map((ordinal) => ({
         id: `m${ordinal}`,
         ordinal,
@@ -66,7 +66,7 @@ test("one-pass request bytes match the fact-attribution golden", () => {
                 { role: "user", content: mixed },
             ]),
         ),
-    ).toBe("3485cb60282282a7689f897a3c3904f08f4ede3ef5069b8eaf2eb0890833dfc6");
+    ).toBe("fd9dba9167837e655dde21a35ec5a800b99f35c7248df55a74eef94934a23f3d");
 });
 
 test("dedicated source files render without changing user-authored text", () => {

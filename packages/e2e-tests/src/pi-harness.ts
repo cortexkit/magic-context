@@ -4,6 +4,7 @@ import { openTestDb } from "./test-db";
 import type { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { HostExitedError } from "./host-exit";
 import type { HostCapabilities, PiHostHarness } from "./host-harness";
 import { assertHistorianMockRouting } from "./mock-routing";
 import {
@@ -521,6 +522,7 @@ export class PiTestHarness implements PiHostHarness {
       return result;
     } catch (error) {
       void agentEnd.catch(() => undefined);
+      if (error instanceof HostExitedError) throw error;
       const message = error instanceof Error ? error.message : String(error);
       const timeoutDiagnostics = needsRpcWaitDiagnostics(message)
         ? `\n--- pi rpc event tail ---\n${recentEvents.length > 0 ? recentEvents.map(summarizeRpcEvent).join("\n") : "(empty)"}` +

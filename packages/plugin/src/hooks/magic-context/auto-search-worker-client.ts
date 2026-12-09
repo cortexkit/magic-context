@@ -191,6 +191,8 @@ export function retryUnpublishedAutoSearchNoHint(
 }
 
 export interface AutoSearchWorkerInput {
+    /** Test override for the macOS checkpoint pragma; production uses the host platform. */
+    platform?: NodeJS.Platform;
     jobId?: number;
     persistent?: boolean;
     job?: "search" | "backfill" | "messages";
@@ -218,7 +220,13 @@ export interface AutoSearchWorkerInput {
 }
 export type AutoSearchWorkerReply = { jobId?: number } & (
     | { kind: "diagnostics"; diagnostics: AutoSearchDiagnostics }
-    | { kind: "result"; results: UnifiedSearchResult[]; timings?: AutoSearchJobTimings }
+    | {
+          kind: "result";
+          results: UnifiedSearchResult[];
+          timings?: AutoSearchJobTimings;
+          /** Backfill-job readback of the macOS checkpoint pragma, for the durability gate test. */
+          checkpointFullfsync?: number;
+      }
     | { kind: "messages"; outcome: MessageHistorySearchOutcome }
     /** Sent by a "messages" job as soon as its thread runs, before loading search code. */
     | { kind: "accepted" }

@@ -359,8 +359,8 @@ fn lifecycle_move_converts_the_plugins_numbers_across_a_compaction() {
         entry,
         finished_summary,
         added: false,
-        pi: None,
         numbers: Vec::new(),
+        pi: None,
         parts: Vec::new(),
         source_parts: None,
     };

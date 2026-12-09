@@ -78,6 +78,10 @@ import {
     writeSessionMetaCollection,
 } from "../../features/magic-context/storage-session-collections";
 import {
+    raiseForHeadWrite,
+    readStoredHead,
+} from "../../features/magic-context/storage-unserved-rewrite";
+import {
     getActiveUserMemories,
     type UserMemory,
 } from "../../features/magic-context/user-memory/storage-user-memory";
@@ -3056,6 +3060,9 @@ export function materializeM0(
     const transactionStartedAt = performance.now();
     steps.reset();
     try {
+        // The head this write replaces: a changed head raises the saved-change
+        // counter in this same transaction (raiseForHeadWrite).
+        const headBefore = readStoredHead(options.db, options.sessionId);
         const currentWorkspace = resolveWorkspaceRenderContext({
             db: options.db,
             projectPath,
@@ -3227,6 +3234,7 @@ export function materializeM0(
         commitFold?.(options.db, { m0Bytes, m1Bytes, muralDataUrl: frozenMuralDataUrl });
 
         steps.mark("onFoldCommit");
+        raiseForHeadWrite(options.db, options.sessionId, headBefore);
         writer.commit(() => options.db.exec("COMMIT"));
         options.state.memoryBlockCount = visibleMemoryIds.length;
         steps.mark("commit");
@@ -4162,6 +4170,7 @@ function softRefreshCachedM1(options: M0M1RenderOptions): RenderM1Result {
     const transactionStartedAt = performance.now();
     steps.reset();
     try {
+        const headBefore = readStoredHead(options.db, options.sessionId);
         const row = readCachedM0M1Row(options.db, options.sessionId);
         if (!row || !cachedRowMatchesState(row, options.state)) {
             options.db.exec("ROLLBACK");
@@ -4266,6 +4275,7 @@ function softRefreshCachedM1(options: M0M1RenderOptions): RenderM1Result {
             row.cached_m0_last_baseline_end_message_id !== baselineEndMessageId
         )
             options.onM1Commit?.();
+        raiseForHeadWrite(options.db, options.sessionId, headBefore);
         options.db.exec("COMMIT");
         options.state.memoryBlockCount = visibleMemoryIds.length;
         steps.mark("commit");

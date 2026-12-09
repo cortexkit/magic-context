@@ -31,6 +31,7 @@ import {
 	heavyReasoningUsage,
 	toolResultMessage,
 } from "../test-utils.test";
+import { captureProviderRequest } from "./provider-request-capture.fixture";
 
 export type Model = {
 	id: string;
@@ -131,8 +132,8 @@ export function arc({
 						},
 					}
 				: {}),
-		}) as Message,
-		toolResultMessage(id, output, time + 1) as Message,
+		}) as unknown as Message,
+		toolResultMessage(id, output, time + 1) as unknown as Message,
 	];
 }
 
@@ -161,6 +162,7 @@ export function fixture(
 	const results: { prefixBustPermitted: boolean }[] = [];
 	const logs: string[] = [];
 	let failAfterPipeline: Error | undefined;
+	let lastContext: unknown;
 	// Fails the pass after the pipeline returned and before its request is
 	// published, the way a late refusal or a degraded pass does.
 	const restoreResults = __test.setPipelineResultObserverForTests(
@@ -207,6 +209,15 @@ export function fixture(
 		passModel: Model = model,
 		/** The run signal the host hands this pass; aborting it cancels the pass. */
 		signal?: AbortSignal,
+		/**
+		 * Which messages are on the session's branch (the others reach the pass
+		 * without a session entry, as a row another extension adds does), and
+		 * each one's entry id (by default `entry-<timestamp>`).
+		 */
+		layout: {
+			onBranch?: (message: Message) => boolean;
+			idOf?: (message: Message, index: number) => string;
+		} = {},
 	) => {
 		updateSessionMeta(db, sessionId, {
 			lastResponseTime: Date.now(),
@@ -215,12 +226,20 @@ export function fixture(
 			lastInputTokens: percent * 1000,
 		});
 		const fresh = structuredClone(input);
+		const idOf =
+			layout.idOf ?? ((message: Message) => `entry-${message.timestamp}`);
+		const onBranch = fresh.flatMap((message, index) =>
+			(layout.onBranch ?? (() => true))(message)
+				? [{ message, id: idOf(message, index) }]
+				: [],
+		);
 		const ctx = fakeContext(
 			sessionId,
 			process.cwd(),
-			fresh.map((message) => `entry-${message.timestamp}`),
-			fresh as never,
+			onBranch.map((entry) => entry.id),
+			onBranch.map((entry) => entry.message) as never,
 		);
+		lastContext = ctx;
 		const branch = ctx.sessionManager.getBranch().map((entry, index, all) => ({
 			...entry,
 			parentId: all[index - 1]?.id ?? null,
@@ -250,6 +269,33 @@ export function fixture(
 		if (!result) throw new Error("Missing context result");
 		return result.messages;
 	};
+	// The real request check (the host's provider-request fence) over a
+	// request built from `served` by Pi's own Anthropic serializer, for the
+	// context of the last pass; undefined when the check stopped it.
+	const check = async (served: Message[]) => {
+		const fence = fake.handlers.get("before_provider_request") as (
+			event: unknown,
+			ctx: unknown,
+		) => unknown;
+		return captureProviderRequest({
+			model: {
+				...model,
+				name: model.id,
+				baseUrl: "https://api.anthropic.com",
+				reasoning: true,
+				input: ["text", "image"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			} as never,
+			systemPrompt: "complete synthetic system",
+			messages: served as never,
+			tools: [],
+			beforeRequest: async (payload) => {
+				const event = { payload };
+				await fence(event, lastContext);
+				return event.payload;
+			},
+		});
+	};
 	const tag = (call = CALL) => {
 		const row = getTagsBySession(db, sessionId).find(
 			(candidate) => candidate.type === "tool" && candidate.messageId === call,
@@ -271,6 +317,7 @@ export function fixture(
 		pass,
 		flush,
 		restart,
+		check,
 		tag,
 		results,
 		logs,

@@ -5,10 +5,10 @@ function fixture() {
     let now = 10_000;
     const pending = new Map<number, { at: number; callback: () => void }>();
     let serial = 0;
-    const calls: Array<{ sessionID: string; eligible: () => boolean }> = [];
+    const calls: Array<{ sessionID: string; eligible: () => boolean; recoverLegacy: boolean }> = [];
     const idle = new HostFoldIdle(
-        async (sessionID, eligible) => {
-            calls.push({ sessionID, eligible });
+        async (sessionID, eligible, recoverLegacy) => {
+            calls.push({ sessionID, eligible, recoverLegacy });
         },
         () => now,
         {
@@ -40,13 +40,14 @@ function fixture() {
 
 test("automatic host folding waits strictly past the frozen idle cache lifetime", () => {
     const f = fixture();
-    f.idle.idle("s", "5m", 10_000);
+    f.idle.idle("s", "5m", 10_000, true);
     expect(f.calls).toHaveLength(0);
     f.advance(300_000);
     expect(f.calls).toHaveLength(0);
     f.advance(1);
     expect(f.calls).toHaveLength(1);
     expect(f.calls[0]!.eligible()).toBe(true);
+    expect(f.calls[0]!.recoverLegacy).toBe(true);
     f.advance(300_000);
     expect(f.calls).toHaveLength(1);
 });
@@ -110,6 +111,7 @@ test("a publication after 250 ms of idle nominates once, and a new turn cancels 
     f.idle.published("s", () => true);
     expect(f.calls).toHaveLength(1);
     expect(f.calls[0]!.eligible()).toBe(true);
+    expect(f.calls[0]!.recoverLegacy).toBe(false);
     f.idle.published("s", () => true);
     await Promise.resolve();
     f.idle.idle("s", "never", 10_000);

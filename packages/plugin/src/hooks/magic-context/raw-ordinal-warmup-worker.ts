@@ -69,6 +69,21 @@ serveWorkerJobs<RawOrdinalWarmupInput>(async (input, port) => {
             ) {
                 throw new Error("warm-up owner closed before database open");
             }
+            if (input.v2HistorianRead) {
+                const { readV2Historian } = await import("./raw-historian-worker-read");
+                const result = readV2Historian(
+                    input.path,
+                    input.sessionId,
+                    input.v2HistorianRead,
+                    input.openCancellation ? new Int32Array(input.openCancellation) : undefined,
+                );
+                port.postMessage({
+                    kind: "v2-historian",
+                    ...result,
+                } satisfies RawOrdinalWarmupReply);
+                closePort();
+                return;
+            }
             db =
                 input.indexMessage || input.ftsRowidBackfill
                     ? new Database(input.path)
@@ -79,10 +94,22 @@ serveWorkerJobs<RawOrdinalWarmupInput>(async (input, port) => {
                 const { runMessageFtsRowidMapBackfill } = await import(
                     "../../features/magic-context/message-fts-rowid-map"
                 );
+                const { applyCheckpointFullfsyncPragma } = await import(
+                    "../../shared/sqlite-context-pragmas"
+                );
                 // Startup reschedules transient SQLite contention; fail fast instead of waiting for the writer.
                 db.exec("PRAGMA busy_timeout = 0");
+                // The full context policy would also switch journal mode and
+                // synchronous here; this backfill keeps its existing settings
+                // and takes only the macOS checkpoint pragma.
+                applyCheckpointFullfsyncPragma(db, false, input.platform ?? process.platform);
+                const checkpointFullfsync = (
+                    db.prepare("PRAGMA checkpoint_fullfsync").get() as {
+                        checkpoint_fullfsync?: number;
+                    }
+                ).checkpoint_fullfsync;
                 await runMessageFtsRowidMapBackfill(db);
-                reply = { kind: "fts-rowid-backfill" };
+                reply = { kind: "fts-rowid-backfill", checkpointFullfsync };
             } else if (input.searchArchive) {
                 const { renderSearchArchive } = await import(
                     "../../tools/ctx-expand/search-archive"

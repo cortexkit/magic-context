@@ -1,0 +1,9 @@
+# cubic (the review bot) settings for this repository; anything left out here
+# falls through to the settings in cubic's dashboard.
+version: 1
+
+# The bot must not rewrite a pull request's description. Its generated summary
+# added "Fixes #<issue>" to a contributor's description, and GitHub closes the
+# named issue at merge on that keyword, before the fix is released.
+pr_descriptions:
+  generate: false

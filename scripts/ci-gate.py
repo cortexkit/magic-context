@@ -19,6 +19,10 @@ UNDETERMINED_EXIT = 3  # argparse already uses 2 for usage errors.
 # gh --include prints a header block after each slurp delimiter.
 HTTP_HEADERS = re.compile(r"(?m)(?:^|(?<=[\[,]))HTTP/\d(?:\.\d)? +([1-5]\d\d)\b[^\r\n]*\r?\n"
                           r"((?:[^\r\n]+\r?\n)*)\r?\n")
+# GitHub answers 502 for one large page of a run's job list once the run has a rerun
+# (observed 6 Dec 2026: 79 job records failed at 80 and 100 per page, passed at 60).
+# `--paginate` follows the pages, so a smaller page costs one extra request.
+JOBS_PAGE_SIZE = 50
 WAIT_ITEM_TYPES = {
     "workflow_runs": {"id": (int,), "head_sha": (str,), "name": (str,), "head_branch": (str, type(None)),
                       "event": (str,), "status": (str,), "conclusion": (str, type(None))},
@@ -53,6 +57,10 @@ def gh_read_error(key, error):
     detail = " ".join((stderr + " " + body).split())
     return GitHubReadError(f"{key}: {label}" + (f": {detail}" if detail else ""),
                            bounded=400 <= status < 500 and not rate_limited)
+
+
+def jobs_route(run_id):
+    return f"actions/runs/{int(run_id)}/jobs?filter=latest&per_page={JOBS_PAGE_SIZE}"
 
 
 def inventory(route, key, *, deadline=None):
@@ -170,7 +178,7 @@ def verify_release(sha, sleep=time.sleep):
                key=lambda run: int(run["id"]), default=None)
     if not slow:
         raise RuntimeError(f"CI slow lane for {sha}: no completed/success nightly or train/check-* run")
-    verify_slow_jobs(inventory(f"actions/runs/{int(slow['id'])}/jobs?filter=latest&per_page=100", "jobs"))
+    verify_slow_jobs(inventory(jobs_route(slow["id"]), "jobs"))
     print(f"Slow unit: completed/success for {sha} (run {slow['id']})", flush=True)
 
 
@@ -184,8 +192,7 @@ def wait_ci(sha, branch, timeout, interval):
             run = latest_run(sha, "CI", branch, deadline=deadline)
             jobs = []
             if run:
-                jobs = inventory(f"actions/runs/{int(run['id'])}/jobs?filter=latest&per_page=100",
-                                 "jobs", deadline=deadline)
+                jobs = inventory(jobs_route(run["id"]), "jobs", deadline=deadline)
         except GitHubReadError as error:
             last_error = error
             client_errors += error.bounded
@@ -228,7 +235,7 @@ def main():
     parser.add_argument("sha")
     parser.add_argument("--branch")
     parser.add_argument("--timeout", type=float, default=7200)
-    parser.add_argument("--interval", type=float, default=10)
+    parser.add_argument("--interval", type=float, default=60)
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
         parser.error("Expected a full commit SHA")

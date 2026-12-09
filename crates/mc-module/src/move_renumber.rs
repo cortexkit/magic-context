@@ -314,8 +314,8 @@ pub fn opencode1_to_2(
                     merged_into: None,
                     finished_summary: false,
                     added: true,
-                    pi: None,
                     numbers: Vec::new(),
+                    pi: None,
                     parts: Vec::new(),
                     source_parts: None,
                 });
@@ -334,8 +334,8 @@ pub fn opencode1_to_2(
                 merged_into: None,
                 finished_summary: row.finished_summary,
                 added: false,
-                pi: None,
                 numbers: Vec::new(),
+                pi: None,
                 parts: Vec::new(),
                 source_parts: None,
             })

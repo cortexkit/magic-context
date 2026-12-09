@@ -32,7 +32,15 @@ const factAttribution =
     "- N is the 1-based index of the compartment above that the fact came from (the same convention as events).\n" +
     "- When you can't tell which compartment, write `* [at_compartment=unknown] Fact text`. Never guess.\n\n";
 
-test("XML and combined prompt artifacts match Rust outside the TypeScript fact-attribution instructions", () => {
+// ck-mc carries the same own-range rule in the built-in memory packs 1.2.1
+// summarizer section, not in its Rust base prompt.
+const ownRangeHeading = "### A compartment holds only its own messages\n";
+const ownRangeStart = source.indexOf(ownRangeHeading);
+const ownRangeEnd = source.indexOf("---\n\n## Importance", ownRangeStart);
+const ownRange = source.slice(ownRangeStart, ownRangeEnd);
+
+test("XML and combined prompts match the Rust base outside fact attribution and the own-range section", () => {
+    expect(ownRange).toStartWith(ownRangeHeading);
     for (const [rendered, generated, artifact, enabled] of [
         [xml, COMPARTMENT_AGENT_SYSTEM_PROMPT, "historian-system-prompt.txt", false],
         [
@@ -44,10 +52,12 @@ test("XML and combined prompt artifacts match Rust outside the TypeScript fact-a
     ] as const) {
         expect(Buffer.from(generated)).toEqual(Buffer.from(rendered));
         expect(generated.split(factAttribution)).toHaveLength(2);
+        expect(generated.split(ownRange)).toHaveLength(2);
         const schemaBullet = "\n* [at_compartment=N] Fact text\n";
         expect(generated.split(schemaBullet)).toHaveLength(6);
         const shared = generated
             .replace(factAttribution, "")
+            .replace(ownRange, "")
             .replaceAll(schemaBullet, "\n* Fact text\n");
         expect(
             readFileSync(
@@ -126,7 +136,7 @@ test("dormant historian's fact-attribution XML system bytes are pinned", () => {
     // Pin the XML contract independently of the generator so it cannot drift
     // when the optional two-pass prompt changes.
     expect(hash(historianSystemPrompt(false))).toBe(
-        "ce17011adfd826c7d89d19564caf15869921c99cbd33b2a636d616218550075b",
+        "96dc630730c5f1fa0c01a72560a835ac4c3abd75139a7697f53d1986240b1b68",
     );
     expect(hash(xml)).toBe(hash(historianSystemPrompt(false)));
 });

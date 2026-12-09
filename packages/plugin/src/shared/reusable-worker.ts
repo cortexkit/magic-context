@@ -40,6 +40,7 @@ function cloneJobValue<T>(value: T, transferList?: readonly object[]): T {
 interface Slot {
     worker: Worker;
     controller: AbortController;
+    owner: Map<string, Slot>;
     queue: Lease[];
     active?: Lease;
     idle?: ReturnType<typeof timers.setTimeout>;
@@ -93,10 +94,46 @@ class Lease extends EventEmitter {
 
 /** A job-local Worker interface; only the idle thread, never job state, is reused. */
 export function reuseWorker(entry: URL | string, options: WorkerOptions, idleMs = IDLE_MS): Worker {
+    return leaseWorker(entry, options, idleMs, pools);
+}
+
+export function createReusableWorkerScope() {
+    const slots = new Map<string, Slot>();
+    let stopped: Promise<void> | undefined;
+    return {
+        reuse(entry: URL | string, options: WorkerOptions): Worker {
+            if (stopped) throw new Error("worker scope is stopped");
+            return leaseWorker(entry, options, IDLE_MS, slots);
+        },
+        stop(): Promise<void> {
+            stopped ??= Promise.all(
+                [...liveSlots].filter((slot) => slot.owner === slots).map(stopSlot),
+            ).then(() => undefined);
+            return stopped;
+        },
+    };
+}
+
+function stopSlot(slot: Slot): Promise<void> {
+    return new Promise<void>((resolve) => {
+        timers.clearTimeout(slot.idle);
+        slot.idle = undefined;
+        slot.worker.ref();
+        slot.worker.once("exit", () => resolve());
+        slot.controller.abort();
+    });
+}
+
+function leaseWorker(
+    entry: URL | string,
+    options: WorkerOptions,
+    idleMs: number,
+    slots: Map<string, Slot>,
+): Worker {
     // Native Worker construction copies its input immediately, even if the job
     // cannot start yet. Do not let a queued job observe later caller mutations.
     const data = cloneJobValue(options.workerData);
-    const slot = acquireSlot(entry, options, idleMs);
+    const slot = acquireSlot(entry, options, idleMs, slots);
     const lease = new Lease(slot, data);
     enqueue(slot, lease);
     return lease as unknown as Worker;
@@ -107,17 +144,7 @@ export async function resetReusableWorkersForTests(): Promise<void> {
     while (liveSlots.size) {
         const slots = [...liveSlots];
         pools.clear();
-        await Promise.all(
-            slots.map(
-                (slot) =>
-                    new Promise<void>((resolve) => {
-                        timers.clearTimeout(slot.idle);
-                        slot.idle = undefined;
-                        slot.worker.once("exit", () => resolve());
-                        slot.controller.abort();
-                    }),
-            ),
-        );
+        await Promise.all(slots.map(stopSlot));
     }
     cloneChannel?.port1.close();
     cloneChannel?.port2.close();
@@ -132,22 +159,28 @@ function enqueue(slot: Slot, lease: Lease): void {
     queueMicrotask(() => slot.advance());
 }
 
-function acquireSlot(entry: URL | string, options: WorkerOptions, idleMs: number): Slot {
+function acquireSlot(
+    entry: URL | string,
+    options: WorkerOptions,
+    idleMs: number,
+    slots: Map<string, Slot>,
+): Slot {
     const data = options.workerData;
     const key = JSON.stringify([
         String(entry),
-        data?.path ?? data?.dbPath,
+        slots === pools ? (data?.path ?? data?.dbPath) : undefined,
         data?.harness,
         data?.job,
+        data?.poolScope,
     ]);
-    let slot = pools.get(key);
+    let slot = slots.get(key);
     if (!slot) {
         const worker = inRootAsyncContext(
             () => new Worker(entry, { ...options, workerData: { reusableWorker: true } }),
         );
         const controller = new AbortController();
-        slot = { worker, controller, queue: [], advance: () => {} };
-        pools.set(key, slot);
+        slot = { worker, controller, owner: slots, queue: [], advance: () => {} };
+        slots.set(key, slot);
         liveSlots.add(slot);
         const owned = slot;
         const advance = () => {
@@ -159,8 +192,8 @@ function acquireSlot(entry: URL | string, options: WorkerOptions, idleMs: number
                 worker.unref();
                 // A caller's temporary clock must not own a shared pool's lifetime.
                 owned.idle = timers.setTimeout(() => {
-                    if (pools.get(key) === owned) pools.delete(key);
-                    void worker.terminate();
+                    if (slots.get(key) === owned) slots.delete(key);
+                    controller.abort();
                 }, idleMs);
                 owned.idle.unref();
                 return;
@@ -180,7 +213,7 @@ function acquireSlot(entry: URL | string, options: WorkerOptions, idleMs: number
                 lease.ended = true;
                 owned.active = undefined;
                 if (message.code) {
-                    if (pools.get(key) === owned) pools.delete(key);
+                    if (slots === pools && slots.get(key) === owned) slots.delete(key);
                     lease.emit("exit", message.code);
                     void worker.terminate();
                     return;
@@ -190,13 +223,13 @@ function acquireSlot(entry: URL | string, options: WorkerOptions, idleMs: number
             },
         );
         worker.on("error", (error) => {
-            if (pools.get(key) === owned) pools.delete(key);
+            if (slots === pools && slots.get(key) === owned) slots.delete(key);
             owned.active?.emit("error", error);
         });
         worker.on("exit", (code) => {
             liveSlots.delete(owned);
             timers.clearTimeout(owned.idle);
-            if (pools.get(key) === owned) pools.delete(key);
+            if (slots.get(key) === owned) slots.delete(key);
             const active = owned.active;
             owned.active = undefined;
             if (active && !active.ended) {
@@ -213,7 +246,7 @@ function acquireSlot(entry: URL | string, options: WorkerOptions, idleMs: number
                     lease.emit("exit", code);
                 } else {
                     try {
-                        enqueue(acquireSlot(entry, options, idleMs), lease);
+                        enqueue(acquireSlot(entry, options, idleMs, slots), lease);
                     } catch (error) {
                         // Bun can destroy a test file's worker communication
                         // channel without firing process exit. Report a failed

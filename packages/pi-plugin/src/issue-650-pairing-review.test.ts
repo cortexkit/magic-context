@@ -8,6 +8,8 @@ import {
 } from "@magic-context/core/features/magic-context/storage-replay-document";
 import * as persistence from "@magic-context/core/hooks/magic-context/lkg-persist";
 import { resetLkgSlotsForTest } from "@magic-context/core/hooks/magic-context/lkg-slot";
+import { withSqliteTransformPass } from "@magic-context/core/shared/sqlite";
+import { startGatedSqliteWriteLocker } from "@magic-context/core/shared/sqlite-write-locker-test-support";
 import * as storagePermissions from "@magic-context/core/shared/storage-permissions";
 import {
 	readSessionMetaCollection,
@@ -518,33 +520,18 @@ describe.skipIf(!enabled)("issue 650 concurrent and growth controls", () => {
 		await fixture(async (f) => {
 			const first = await f.serve();
 			f.dispatch();
-			const child = peer(
-				f,
-				`${writerImports}
-				const db = new Database(${JSON.stringify(f.dbPath)}); db.exec('BEGIN IMMEDIATE');
-				console.log('LOCKED');
-				for await (const chunk of Bun.stdin.stream()) break;
-				db.exec('ROLLBACK'); db.close();
-			`,
+			const locker = await withSqliteTransformPass(() =>
+				startGatedSqliteWriteLocker(f.dbPath),
 			);
-			const reader = child.stdout.getReader();
 			try {
-				const ready = await reader.read();
-				expect(new TextDecoder().decode(ready.value)).toContain("LOCKED");
 				const replayed = await f.serve();
 				f.dispatch();
 				expect(replayed.messages).toEqual(first.messages);
 				expect(f.dispatches()).toBe(2);
 				expect(readPiCommittedServedNumbers(f.db, f.sessionId)).toEqual([1]);
 			} finally {
-				child.stdin.write("release\n");
-				child.stdin.end();
-				while (!(await reader.read()).done) {
-					/* Drain the already-acquired pipe. */
-				}
-				reader.releaseLock();
-				const error = await new Response(child.stderr).text();
-				expect(await child.exited, error).toBe(0);
+				locker.release();
+				expect(await locker.exited).toBe(0);
 			}
 		});
 	}, 30_000);

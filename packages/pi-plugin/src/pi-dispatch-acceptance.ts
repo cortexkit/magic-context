@@ -59,8 +59,11 @@ export function piCheckPreparedDispatch(
 	// The analysis returns a payload only after tag binding and the unchanged
 	// comparator pass; an explanatory reason can never accompany acceptance.
 	if (foreign.payload !== undefined && !foreign.reason) return { foreign };
+	// Counts are the comparator's normalized rows, used here to pick a headline, not to rule out a replaced or inserted row.
 	const reason =
-		foreign.reason === "not-text-user" &&
+		(foreign.reason === "not-text-user" ||
+			foreign.reason === "session-content" ||
+			foreign.reason === "tool-pair") &&
 		rowCounts &&
 		Number(rowCounts[2]) <= Number(rowCounts[1])
 			? "prepared-row"
@@ -75,7 +78,21 @@ export function piCheckPreparedDispatch(
 				: reason === "not-text-user" || reason === "tool-pair"
 					? 2
 					: 1;
+	const detail =
+		reason === "ambiguous-rewrite"
+			? ` gapPrepared=${foreign.gapPrepared ?? 0} gapWire=${foreign.gapWire ?? 0} gapChars=${foreign.gapChars ?? 0}; another extension is adding messages beside a rewritten untagged prepared row (maximum 4 rows, 32768 characters)`
+			: reason === "search-limit"
+				? "; another extension is adding messages after Magic Context's pass; bounded reconciliation search exhausted (maximum 64 comparator runs)"
+				: reason === "limit"
+					? "; another extension is adding messages after Magic Context's pass (maximum 4 rows, 32768 characters)"
+					: reason === "unreadable-branch"
+						? "; the host's complete session entries could not be read"
+						: foreign.reason === "session-content"
+							? "; a message in the request is identical to session content at another position; this check cannot tell what added it"
+							: foreign.reason === "tool-pair"
+								? "; a message in the request sits inside an open tool exchange; this check cannot tell what added it"
+								: "";
 	return {
-		mismatch: `${mismatch}; foreign rule=${rule} reason=${reason} count=${foreign.count} chars=${foreign.chars}${reason === "ambiguous-rewrite" ? ` gapPrepared=${foreign.gapPrepared ?? 0} gapWire=${foreign.gapWire ?? 0} gapChars=${foreign.gapChars ?? 0}; another extension is adding messages beside a rewritten untagged prepared row (maximum 4 rows, 32768 characters)` : reason === "search-limit" ? "; another extension is adding messages after Magic Context's pass; bounded reconciliation search exhausted (maximum 64 comparator runs)" : reason === "limit" ? "; another extension is adding messages after Magic Context's pass (maximum 4 rows, 32768 characters)" : reason === "unreadable-branch" ? "; the host's complete session entries could not be read" : reason === "session-content" ? "; a message in the request is identical to session content at another position; this check cannot tell what added it" : ""}`,
+		mismatch: `${mismatch}; foreign rule=${rule} reason=${reason} count=${foreign.count} chars=${foreign.chars}${detail}`,
 	};
 }

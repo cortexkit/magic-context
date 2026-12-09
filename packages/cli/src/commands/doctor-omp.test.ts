@@ -149,6 +149,37 @@ describe("OMP doctor", () => {
         }
     });
 
+    const agentIdentityWarning = (version: string) =>
+        `warn:WARN Oh My Pi ${version}: this version does not tell extensions which sessions are spawned task agents, so Magic Context manages every spawned agent as a full session, with its own history summaries and memory. Run \`omp update\` to get 18.3.2 or newer.`;
+
+    it("warns without failing that spawned task agents are full sessions on Oh My Pi 17.1.7 through 18.3.1", async () => {
+        const { options } = healthyOmpFixture();
+        for (const version of ["17.1.7", "18.2.6", "18.3.1"]) {
+            const prompts = new MockPrompts();
+            expect(await runDoctor({ ...options(cliVersion, version), prompts })).toBe(0);
+            expect(prompts.messages).toContain(agentIdentityWarning(version));
+        }
+    });
+
+    it("does not warn about spawned task agents on Oh My Pi 18.3.2 and newer", async () => {
+        const { options } = healthyOmpFixture();
+        for (const version of ["18.3.2", "18.4.4", "19.4.3"]) {
+            const prompts = new MockPrompts();
+            expect(await runDoctor({ ...options(cliVersion, version), prompts })).toBe(0);
+            expect(prompts.messages.join("\n")).not.toContain("spawned task agents");
+        }
+    });
+
+    it("shows the spawned task agent and Codex WebSocket warnings together on Oh My Pi 18.3.1", async () => {
+        const { options } = healthyOmpFixture();
+        const prompts = new MockPrompts();
+        expect(await runDoctor({ ...options(cliVersion, "18.3.1"), prompts })).toBe(0);
+        expect(prompts.messages).toContain(agentIdentityWarning("18.3.1"));
+        expect(prompts.messages).toContain(
+            "warn:WARN Oh My Pi 18.3.1: Magic Context refuses ChatGPT (Codex) WebSocket follow-ups on this version. Run `omp update` or turn off WebSockets with `omp config set providers.openaiWebsockets off`.",
+        );
+    });
+
     it.each([
         true,
         false,
@@ -394,6 +425,7 @@ describe("OMP doctor", () => {
             "OMP 17.0.0 is older than tested minimum 17.1.7",
         );
         expect(prompts.messages.join("\n")).not.toContain("Codex) WebSocket follow-ups");
+        expect(prompts.messages.join("\n")).not.toContain("spawned task agents");
     });
 
     /**

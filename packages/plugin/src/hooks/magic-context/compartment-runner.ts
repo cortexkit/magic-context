@@ -29,7 +29,11 @@ import type {
 } from "./compartment-runner-types";
 import type { HistorianRunProgress } from "./historian-failure-report";
 import type { ProtectedTailBoundarySnapshot } from "./protected-tail-boundary";
-import { primeTailRawMessageCache, withRawSessionMessageCache } from "./read-session-chunk";
+import {
+    primeTailRawMessageCache,
+    rawMessageWorkerSource,
+    withRawSessionMessageCache,
+} from "./read-session-chunk";
 
 /**
  * A run that mutates compartment state. Its start and end times, and the
@@ -250,17 +254,21 @@ function startBackgroundCompartmentAgent(
             return withRawSessionMessageCache(() => {
                 const snapshot = deps.boundarySnapshot;
                 try {
-                    primeTailRawMessageCache({
-                        sessionId: deps.sessionId,
-                        lastCompartmentEnd:
-                            snapshot?.lastCompartmentEndMessageId !== undefined
-                                ? snapshot.offset - 1
-                                : getLastCompartmentEndMessage(deps.db, deps.sessionId),
-                        anchorMessageId:
-                            snapshot?.lastCompartmentEndMessageId !== undefined
-                                ? snapshot.lastCompartmentEndMessageId
-                                : getLastCompartmentEndMessageId(deps.db, deps.sessionId),
-                    });
+                    if (
+                        !rawMessageWorkerSource(deps.sessionId)?.historian ||
+                        (prepareBoundary && !snapshot)
+                    )
+                        primeTailRawMessageCache({
+                            sessionId: deps.sessionId,
+                            lastCompartmentEnd:
+                                snapshot?.lastCompartmentEndMessageId !== undefined
+                                    ? snapshot.offset - 1
+                                    : getLastCompartmentEndMessage(deps.db, deps.sessionId),
+                            anchorMessageId:
+                                snapshot?.lastCompartmentEndMessageId !== undefined
+                                    ? snapshot.lastCompartmentEndMessageId
+                                    : getLastCompartmentEndMessageId(deps.db, deps.sessionId),
+                        });
                 } catch (error) {
                     sessionLog(
                         deps.sessionId,

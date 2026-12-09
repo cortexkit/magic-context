@@ -178,7 +178,7 @@ export class TestHarness implements HostHarness {
         try {
             opencode = await spawnOpencode(spawnOpts);
             const sdk = await import("@opencode-ai/sdk");
-            const client = sdk.createOpencodeClient({ baseUrl: opencode.url }) as unknown as SdkClient;
+            const client = sdk.createOpencodeClient({ baseUrl: opencode.url, fetch: opencode.fetch }) as unknown as SdkClient;
             return new TestHarness(mock, opencode, client, expectMagicContext, spawnOpts);
         } catch (error) {
             await Promise.allSettled([opencode?.kill() ?? Promise.resolve(), mock.stop()]);
@@ -205,6 +205,7 @@ export class TestHarness implements HostHarness {
         const sdk = await import("@opencode-ai/sdk");
         this.clientInstance = sdk.createOpencodeClient({
             baseUrl: this.opencodeInstance.url,
+            fetch: this.opencodeInstance.fetch,
         }) as unknown as SdkClient;
     }
 
@@ -231,7 +232,7 @@ export class TestHarness implements HostHarness {
             modelID: "mock-sonnet",
         },
     ): Promise<void> {
-        const response = await fetch(
+        const response = await this.opencodeInstance.fetch(
             `${this.opencode.url}/session/${encodeURIComponent(sessionId)}/summarize`,
             {
                 method: "POST",
@@ -247,7 +248,7 @@ export class TestHarness implements HostHarness {
     }
 
     async removeSession(sessionId: string): Promise<void> {
-        const response = await fetch(
+        const response = await this.opencodeInstance.fetch(
             `${this.opencode.url}/session/${encodeURIComponent(sessionId)}`,
             { method: "DELETE" },
         );

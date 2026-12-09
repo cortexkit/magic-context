@@ -633,7 +633,42 @@ export interface RecompStaging {
     compartments: CompartmentInput[];
     facts: Array<{ category: string; content: string }>;
     passCount: number;
+    keptByCut: boolean;
     lastEndMessage: number;
+}
+
+const RECOMP_METADATA_PREFIX = "__mc_recomp_";
+const KEPT_RECOMP_PREFIX_CATEGORY = `${RECOMP_METADATA_PREFIX}verified_prefix`;
+
+// When a message changes while /ctx-recomp runs, the rebuild deletes the staged
+// summaries whose prompts read that message and keeps the earlier ones. Those
+// kept summaries may be resumed only by a run that still holds the in-memory
+// record of what each prompt read, so staging must say durably that it was
+// kept this way. This row says it. It lives in the staging fact table because
+// this release line takes no schema change; released rebuild runners read
+// staging facts but neither send them to the model nor publish them.
+export function markRecompStagingKept(db: Database, sessionId: string, passCount: number): void {
+    db.prepare(
+        "INSERT INTO recomp_facts (session_id, category, content, pass_number, created_at, harness) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run(
+        sessionId,
+        KEPT_RECOMP_PREFIX_CATEGORY,
+        String(passCount),
+        passCount,
+        Date.now(),
+        getHarness(),
+    );
+}
+
+function readRecompStagingFacts(rows: RecompStaging["facts"], storedCount: number) {
+    const marker = rows.find((row) => row.category === KEPT_RECOMP_PREFIX_CATEGORY);
+    // Keep the count in content as well, so the existing fact read is sufficient.
+    const markedCount = Number(marker?.content);
+    return {
+        facts: rows.filter((row) => !row.category.startsWith(RECOMP_METADATA_PREFIX)),
+        keptByCut: marker !== undefined,
+        passCount: Number.isSafeInteger(markedCount) && markedCount > 0 ? markedCount : storedCount,
+    };
 }
 
 /** Append one pass's results to the staging tables. */
@@ -643,6 +678,7 @@ export function saveRecompStagingPass(
     passNumber: number,
     compartments: CompartmentInput[],
     facts: Array<{ category: string; content: string }>,
+    keptPrefixPassCount?: number,
 ): void {
     const now = Date.now();
     db.transaction(() => {
@@ -681,6 +717,9 @@ export function saveRecompStagingPass(
         );
         for (const f of facts) {
             factStmt.run(sessionId, f.category, f.content, passNumber, now, getHarness());
+        }
+        if (keptPrefixPassCount !== undefined) {
+            markRecompStagingKept(db, sessionId, keptPrefixPassCount);
         }
     }).immediate();
 }
@@ -722,8 +761,7 @@ export function getRecompStaging(db: Database, sessionId: string): RecompStaging
 
     return {
         compartments,
-        facts: factRows,
-        passCount: maxPass,
+        ...readRecompStagingFacts(factRows, maxPass),
         lastEndMessage: lastEnd,
     };
 }

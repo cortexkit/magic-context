@@ -21,7 +21,7 @@ function manifestWith(entries: ModeManifest["entries"]): ModeManifest {
 
 describe("mode manifest validator", () => {
     it("covers every live e2e test exactly once", () => {
-        expect(validation.files.length).toBe(234);
+        expect(validation.files.length).toBe(243);
         expect(validation.manifest.entries).toHaveLength(validation.files.length);
         expect(new Set(validation.manifest.entries.map((entry) => entry.path)).size).toBe(
             validation.files.length,
@@ -32,7 +32,7 @@ describe("mode manifest validator", () => {
     it("derives separate TS and Rust invocation lists", () => {
         const ts = filesForMode(validation, "ts");
         const rust = filesForMode(validation, "rust");
-        expect(ts).toHaveLength(160);
+        expect(ts).toHaveLength(166);
         // The Rust lane is retired with transform_mode: no entry has a rust
         // invocation. Former both-modes files stay in the TypeScript list.
         expect(validation.manifest.rust_lane).toBe("retired");
@@ -67,7 +67,7 @@ describe("mode manifest validator", () => {
         expect(ts).toContain("tests/reasoning-token-budget.test.ts");
         expect(rust).not.toContain("tests/reasoning-token-budget.test.ts");
         expect(filesForMode(validation, "ts", "pi")).toHaveLength(37);
-        expect(filesForMode(validation, "ts", "opencode2")).toHaveLength(108);
+        expect(filesForMode(validation, "ts", "opencode2")).toHaveLength(109);
         // These OpenCode 2 files are ts-only with hosts ["opencode2"], so only the
         // OpenCode 2 host lane runs them; the other host lanes never select them.
         for (const path of [
@@ -97,6 +97,7 @@ describe("mode manifest validator", () => {
             "tests/opencode2/fork-stale-summary.test.ts",
             "tests/opencode2/historian-small-window.test.ts",
             "tests/opencode2/native-fold-provenance.test.ts",
+            "tests/opencode2/legacy-fold-idle-recovery.test.ts",
             "tests/opencode2/image-attachment.test.ts",
             "tests/opencode2/restored-image-system-first-draft.test.ts",
         ]) {
@@ -105,7 +106,9 @@ describe("mode manifest validator", () => {
         }
         // OMP hashes each request into its system header, breaking within-session byte identity
         // in cache-stability and long-running-session; their manifest entries declare the omission.
-        expect(filesForMode(validation, "ts", "omp")).toHaveLength(35);
+        expect(filesForMode(validation, "ts", "omp")).toHaveLength(40);
+        expect(filesForMode(validation, "ts", "omp")).toContain("tests/omp-rich-text-host-only-fields.test.ts");
+        expect(filesForMode(validation, "ts", "omp")).toContain("tests/omp-rich-text-processes.test.ts");
         expect(filesForMode(validation, "ts", "omp")).toContain("tests/omp-lifted-unsigned-text.test.ts");
         expect(filesForMode(validation, "ts", "omp")).toContain("tests/omp-new-store-beside-live-host.test.ts");
         expect(filesForMode(validation, "ts", "omp")).toContain("tests/omp-mounted-todowrite.test.ts");
@@ -137,6 +140,7 @@ describe("mode manifest validator", () => {
             "tests/live-providers.test.ts",
             "tests/opencode2/commands-s2-keymap.test.ts",
             "tests/opencode2/commands-s2-tui-feedback.test.ts",
+            "tests/opencode2/conflict-notice.test.ts",
             "tests/opencode2/context-s2-lanes.test.ts",
             "tests/opencode2/converted-store-overwindow.test.ts",
             "tests/opencode2/fork-inheritance.test.ts",

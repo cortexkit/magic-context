@@ -484,6 +484,8 @@ historian's `onPublished`. Eager signals / eager marker apply would force a
 materialization (or mutate `getBranch()`) on a cache-stable transform pass,
 causing an otherwise avoidable cache bust.
 
+Before a scheduled run, wrapup or rebuild publishes on Pi or OMP, it compares the rendered input for the summaries it will keep with the current history. An edit that changes that input defers publication and leaves the existing history, memories, drop queue and marker alone. The first two conflicts do not count as failures; after that they do. An edit after the check has read a message can still slip through. For rebuild chunks saved by another process, the existing checks still verify endpoint message IDs and range coverage, but not the text.
+
 ## 11. Work-metrics: Pi folds the in-memory wire array; OpenCode computes lazily in RPC
 
 The TUI/status "work metrics" (new-work / total-input tokens) are a display-only

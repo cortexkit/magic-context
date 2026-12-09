@@ -14,6 +14,7 @@ import {
     extractLatestAssistantText,
 } from "./assistant-message-extractor";
 import { hiddenModelCooldowns, selectHiddenModelStart } from "./hidden-model-cooldown";
+import { hiddenTerminalFailure, hiddenTerminalFailureLogFields } from "./hidden-provider-failure";
 import { log } from "./logger";
 import type { ModelInput } from "./model-resolution";
 import { sanitizeDiagnosticText } from "./redaction";
@@ -307,7 +308,18 @@ export function parseModelSuggestion(error: unknown): ModelSuggestionInfo | null
         }
     }
 
-    const message = extractMessage(error);
+    const terminal = hiddenTerminalFailure(error);
+    if (terminal) {
+        for (const message of terminal.messages) {
+            const result = parseModelSuggestionText(message);
+            if (result) return result;
+        }
+        return null;
+    }
+    return parseModelSuggestionText(extractMessage(error));
+}
+
+function parseModelSuggestionText(message: string): ModelSuggestionInfo | null {
     const modelMatch = message.match(/model not found:\s*([^/\s]+)\s*\/\s*([^.,\s]+)/i);
     const suggestionMatch = message.match(/did you mean:\s*([^,?]+)/i);
 
@@ -793,7 +805,7 @@ export async function promptSyncWithModelSuggestionRetry(
         }
 
         log(
-            `[${callContext}] primary (${explicitPrimaryLabel}) failed: ${shortErr(error)}; trying ${fallbacks.length} fallback(s)`,
+            `[${callContext}] primary (${explicitPrimaryLabel}) failed:${hiddenTerminalFailureLogFields(error)} ${shortErr(error)}; trying ${fallbacks.length} fallback(s)`,
         );
     }
 
@@ -840,7 +852,7 @@ export async function promptSyncWithModelSuggestionRetry(
             const remaining = fallbacks.length - i - 1;
             if (remaining > 0) {
                 log(
-                    `[${callContext}] ${label} failed: ${shortErr(error)}; ${remaining} fallback(s) left`,
+                    `[${callContext}] ${label} failed:${hiddenTerminalFailureLogFields(error)} ${shortErr(error)}; ${remaining} fallback(s) left`,
                 );
             }
         }
@@ -850,7 +862,7 @@ export async function promptSyncWithModelSuggestionRetry(
     // caller's report (e.g. /ctx-dream tasks_json) still surfaces a real
     // diagnostic.
     log(
-        `[${callContext}] all models exhausted; tried: ${[explicitPrimaryLabel, ...fallbacks.map((fallback) => toModelEntry(fallback)?.model ?? String(fallback))].join(", ")}; last error: ${shortErr(lastError)}`,
+        `[${callContext}] all models exhausted; tried: ${[explicitPrimaryLabel, ...fallbacks.map((fallback) => toModelEntry(fallback)?.model ?? String(fallback))].join(", ")}; last error:${hiddenTerminalFailureLogFields(lastError)} ${shortErr(lastError)}`,
     );
     throw lastError ?? new Error("All fallback models failed");
 }
@@ -1015,7 +1027,7 @@ export async function promptSyncWithValidatedOutputRetry<TOutput, TValidated = T
         }
 
         log(
-            `[${callContext}] primary (${explicitPrimaryLabel}) failed validation/prompt: ${shortErr(failure.error)}; ${fallbacks.length} fallback(s) configured, subject to remaining budget`,
+            `[${callContext}] primary (${explicitPrimaryLabel}) failed validation/prompt:${hiddenTerminalFailureLogFields(failure.error)} ${shortErr(failure.error)}; ${fallbacks.length} fallback(s) configured, subject to remaining budget`,
         );
     }
 
@@ -1077,14 +1089,14 @@ export async function promptSyncWithValidatedOutputRetry<TOutput, TValidated = T
             const remaining = fallbacks.length - i - 1;
             if (remaining > 0) {
                 log(
-                    `[${callContext}] ${label} failed validation/prompt: ${shortErr(failure.error)}; ${remaining} fallback(s) left`,
+                    `[${callContext}] ${label} failed validation/prompt:${hiddenTerminalFailureLogFields(failure.error)} ${shortErr(failure.error)}; ${remaining} fallback(s) left`,
                 );
             }
         }
     }
 
     log(
-        `[${callContext}] all models exhausted; tried: ${failedAttempts.map((failure) => failure.attempt.label).join(", ")}; original error: ${shortErr(firstError)}; last error: ${shortErr(lastError)}`,
+        `[${callContext}] all models exhausted; tried: ${failedAttempts.map((failure) => failure.attempt.label).join(", ")}; original error:${hiddenTerminalFailureLogFields(firstError)} ${shortErr(firstError)}; last error:${hiddenTerminalFailureLogFields(lastError)} ${shortErr(lastError)}`,
     );
     const cause = lastError ?? firstError;
     const exhausted =

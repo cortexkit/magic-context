@@ -30,6 +30,7 @@ import {
 	LATEST_SUPPORTED_VERSION,
 } from "@magic-context/core/features/magic-context/storage-db";
 import { getSubagentInvocations } from "@magic-context/core/features/magic-context/storage-subagent-invocations";
+import { buildHistorianFailureNotice } from "@magic-context/core/hooks/magic-context/compartment-runner-validation";
 import * as loggerModule from "@magic-context/core/shared/logger";
 import type { SubagentRunOptions } from "@magic-context/core/shared/subagent-runner";
 import { __temperatureTest } from "@magic-context/core/shared/subagent-temperature";
@@ -84,7 +85,7 @@ afterEach(() => {
 
 type MockChild = ReturnType<typeof createMockChild>;
 
-function createMockChild({ stdout = true }: { stdout?: boolean } = {}) {
+function createMockChild({ stdout = true, started = true } = {}) {
 	const events = new EventEmitter();
 	const stdinStream = new PassThrough();
 	stdinStream.setEncoding("utf8");
@@ -113,7 +114,7 @@ function createMockChild({ stdout = true }: { stdout?: boolean } = {}) {
 	const killSignals: Array<NodeJS.Signals | number | undefined> = [];
 
 	const child = {
-		pid: 42,
+		pid: started ? 42 : undefined,
 		stdin: stdinStream,
 		stdout: stdoutStream,
 		stderr: stderrStream,
@@ -317,6 +318,29 @@ function writeOmpCliFixture(bin: string, useBinShim = false) {
 
 const originalTestDataDir = process.env.MAGIC_CONTEXT_TEST_DATA_DIR;
 const originalXdgDataHome = process.env.XDG_DATA_HOME;
+
+function withHostPackageRoot<T>(root: string | undefined, fn: () => T): T {
+	const saved = process.env.PI_PACKAGE_DIR;
+	if (root === undefined) delete process.env.PI_PACKAGE_DIR;
+	else process.env.PI_PACKAGE_DIR = root;
+	try {
+		return fn();
+	} finally {
+		if (saved === undefined) delete process.env.PI_PACKAGE_DIR;
+		else process.env.PI_PACKAGE_DIR = saved;
+	}
+}
+
+function spawnError(
+	command: string,
+	code: string,
+	message = `spawn ${command} ${code}`,
+) {
+	return Object.assign(new Error(message), {
+		code,
+		syscall: `spawn ${command}`,
+	});
+}
 
 describe("subagent-runner pure helpers", () => {
 	it("extracts the last assistant text and status from mixed messages", () => {
@@ -1521,6 +1545,238 @@ describe("subagent-runner pure helpers", () => {
 });
 
 describe("PiSubagentRunner spawn lifecycle", () => {
+	const complete = (child: MockChild) => {
+		child.writeStdoutLine(
+			agentEnd([
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "done" }],
+					stopReason: "stop",
+				},
+			]),
+		);
+		child.emitClose();
+		jest.advanceTimersByTime(0);
+	};
+
+	it("keeps the recorded first spawn by name byte-for-byte", async () => {
+		jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+		openDatabase();
+		const child = createMockChild();
+		const { runner, spawnImpl } = runnerWith(child, {
+			invocation: { command: "pi", prefixArgs: [], targetHarness: "pi" },
+		});
+		const saved = process.env;
+		process.env = {
+			...saved,
+			PATH: "/recorded-host/bin:/usr/bin",
+		};
+		let pending: ReturnType<PiSubagentRunner["run"]>;
+		try {
+			pending = runner.run({ ...baseOptions, cwd: "/recorded/work" });
+		} finally {
+			process.env = saved;
+		}
+		complete(child);
+		expect(await pending).toMatchObject({ ok: true, assistantText: "done" });
+		expect(spawnImpl).toHaveBeenCalledTimes(1);
+		const [command, args, options] = spawnImpl.mock.calls[0]! as unknown as [
+			string,
+			string[],
+			{ env: Record<string, string | undefined> },
+		];
+		const promptPath = requirePromptPath(
+			options.env.MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE,
+		);
+		const inherited = new Set(Object.keys(saved));
+		inherited.delete("PATH");
+		const env = Object.entries(options.env).filter(([key, value]) => {
+			return !inherited.has(key) || saved[key] !== value;
+		});
+		for (const key of inherited) {
+			if (
+				key.startsWith("MAGIC_CONTEXT_HISTORIAN_") ||
+				key.startsWith("MAGIC_CONTEXT_SUBAGENT_") ||
+				key === "MAGIC_CONTEXT_PI_SUBAGENT"
+			)
+				continue;
+			expect(options.env[key]).toBe(saved[key]);
+		}
+		// The child's command, arguments and environment must stay exactly what
+		// they were when the command is found by its name. Only inherited entries
+		// and the random prompt filename are normalized; key order and undefined
+		// slots matter.
+		expect(
+			JSON.stringify([
+				command,
+				args.map((value) => (value === promptPath ? "<prompt>" : value)),
+				{
+					...options,
+					env: env.map(([key, value]) => [
+						key,
+						value === promptPath ? "<prompt>" : value,
+					]),
+				},
+			]),
+		).toBe(
+			'["pi",["--print","--mode","json","--no-session","--no-skills","--no-prompt-templates","--no-context-files","--no-tools","--system-prompt","<prompt>"],{"windowsHide":true,"cwd":"/recorded/work","env":[["PATH","/recorded-host/bin:/usr/bin"],["MAGIC_CONTEXT_PI_SUBAGENT","1"],["MAGIC_CONTEXT_SUBAGENT_PROMPT_FILE","<prompt>"],["MAGIC_CONTEXT_HISTORIAN_CACHE_TAIL",null],["MAGIC_CONTEXT_SUBAGENT_BUDGET_GUARD_FILE",null],["MAGIC_CONTEXT_SUBAGENT_PROVENANCE_ONLY",null],["MAGIC_CONTEXT_SUBAGENT_OUTPUT_CEILING","32000"]],"stdio":["pipe","pipe","pipe"]}]',
+		);
+	});
+
+	for (const command of ["pi", "omp"] as const) {
+		it(`retries a missing ${command} with the loaded package CLI and completes`, async () => {
+			jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+			const fixture =
+				command === "pi"
+					? writePiCliFixture("dist/bundle/cli.js")
+					: writeOmpCliFixture("dist/cli.js");
+			const missing = createMockChild({ started: false });
+			const fallback = createMockChild();
+			const { runner, spawnImpl } = runnerWith([missing, fallback], {
+				invocation: { command, prefixArgs: [], targetHarness: command },
+			});
+			const pending = withHostPackageRoot(fixture.packageRoot, () => {
+				const run = runner.run(baseOptions);
+				missing.emitError(spawnError(command, "ENOENT"));
+				return run;
+			});
+			try {
+				if (
+					(await Promise.race([fallback.waitForStdinEnd(), pending])) ===
+					undefined
+				) {
+					expect(fallback.stdinText).toBe(baseOptions.userMessage);
+					complete(fallback);
+				}
+				expect(await pending).toMatchObject({
+					ok: true,
+					assistantText: "done",
+				});
+				expect(spawnImpl).toHaveBeenCalledTimes(2);
+				const [primary, retry] = spawnImpl.mock.calls as unknown as [
+					[string, string[], unknown],
+					[string, string[], unknown],
+				];
+				expect(retry).toEqual([
+					process.execPath,
+					[realpathSync(fixture.cliPath), ...primary[1]],
+					primary[2],
+				]);
+			} finally {
+				rmSync(fixture.root, { recursive: true, force: true });
+			}
+		});
+	}
+
+	it("names both failed attempts without changing the failure class or notice", async () => {
+		const fixture = writePiCliFixture("dist/bundle/cli.js");
+		const executable = realpathSync(fixture.cliPath);
+		const missingRuntime = createMockChild({ started: false });
+		const spawnImpl = mock((command: string) => {
+			if (command === "pi")
+				throw spawnError(command, "ENOENT", "private first spawn detail");
+			queueMicrotask(() =>
+				missingRuntime.emitError(
+					spawnError(command, "ENOENT", "private retry spawn detail"),
+				),
+			);
+			return missingRuntime;
+		});
+		const runner = new PiSubagentRunner({
+			invocation: {
+				command: "pi",
+				prefixArgs: [],
+				targetHarness: "pi",
+				fallbackDiagnostic: "script-detection miss on SDK bootstrap",
+			},
+			spawnImpl: spawnImpl as never,
+		});
+		try {
+			const result = await withHostPackageRoot(fixture.packageRoot, () =>
+				runner.run(baseOptions),
+			);
+			expect(result).toMatchObject({
+				ok: false,
+				reason: "spawn_failed",
+				error: `spawn pi ENOENT after script-detection miss on SDK bootstrap. "pi" was not found on PATH and the host's own launcher ${JSON.stringify(executable)} could not be started; put "pi" on PATH and restart the host.`,
+			});
+			if (result.ok) throw new Error("expected a spawn failure");
+			expect(buildHistorianFailureNotice(1, result.error)).toBe(
+				"## Magic Context\n\nHistory compression could not finish this turn. It will retry automatically. (MC-H01)",
+			);
+			expect(spawnImpl).toHaveBeenCalledTimes(2);
+		} finally {
+			rmSync(fixture.root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not retry a named spawn denied with EACCES", async () => {
+		const fixture = writePiCliFixture("dist/bundle/cli.js");
+		const refused = createMockChild({ started: false });
+		const { runner, spawnImpl } = runnerWith([refused], { piBinary: "pi" });
+		try {
+			const pending = withHostPackageRoot(fixture.packageRoot, () => {
+				const run = runner.run(baseOptions);
+				refused.emitError(spawnError("pi", "EACCES"));
+				return run;
+			});
+			expect(spawnImpl).toHaveBeenCalledTimes(1);
+			expect(await pending).toMatchObject({
+				ok: false,
+				reason: "spawn_failed",
+				error: "spawn pi EACCES",
+			});
+		} finally {
+			rmSync(fixture.root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not retry a named child that exits 127", async () => {
+		jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+		const fixture = writePiCliFixture("dist/bundle/cli.js");
+		const child = createMockChild();
+		const { runner, spawnImpl } = runnerWith([child], { piBinary: "pi" });
+		try {
+			const pending = withHostPackageRoot(fixture.packageRoot, () => {
+				const run = runner.run(baseOptions);
+				child.emitExit(127);
+				child.emitClose(127);
+				jest.advanceTimersByTime(0);
+				return run;
+			});
+			expect(await pending).toMatchObject({
+				ok: false,
+				reason: "non_zero_exit",
+			});
+			expect(spawnImpl).toHaveBeenCalledTimes(1);
+		} finally {
+			rmSync(fixture.root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps today's ENOENT when the host package is missing or belongs to the other harness", async () => {
+		const otherHost = writeOmpCliFixture("dist/cli.js");
+		try {
+			for (const root of [undefined, otherHost.packageRoot]) {
+				const missing = createMockChild({ started: false });
+				const { runner, spawnImpl } = runnerWith([missing], { piBinary: "pi" });
+				const pending = withHostPackageRoot(root, () => {
+					const run = runner.run(baseOptions);
+					missing.emitError(spawnError("pi", "ENOENT"));
+					return run;
+				});
+				expect(spawnImpl).toHaveBeenCalledTimes(1);
+				expect(await pending).toMatchObject({
+					ok: false,
+					reason: "spawn_failed",
+					error: "spawn pi ENOENT",
+				});
+			}
+		} finally {
+			rmSync(otherHost.root, { recursive: true, force: true });
+		}
+	});
+
 	for (const harness of ["omp", "pi"] as const) {
 		for (const delivery of [
 			"linux-stdin",

@@ -62,6 +62,7 @@ export function startDreamTrigger(
             mural?: { enabled: boolean };
         };
         executor: HiddenCompletionExecutor;
+        shutdownSignal?: AbortSignal;
         projectIdentity: () => string;
         /** The project's `memory.enabled`; `false` leaves its project-memory tasks unscheduled. */
         projectMemoryEnabled?: boolean;
@@ -81,11 +82,13 @@ export function startDreamTrigger(
                 log("[magic-context] v2 dream event subscription ended; retrying", error),
             handlerFailed: (error) => log("[magic-context] v2 dream scheduling failed", error),
         },
-        async (value) => {
+        async (value, signal) => {
             const event = value as { type?: string; data?: { sessionID?: string } };
             if (event?.type !== DREAM_EVENT_TYPES[0]) return false;
             if (!event.data?.sessionID) return false;
             if (!(await sessionInThisLocation(context, event.data.sessionID))) return false;
+            const shutdownSignal = args.shutdownSignal ?? signal;
+            if (signal.aborted || shutdownSignal.aborted) return false;
             const db = openDatabase();
             if (!db) return false;
             // OpenCode 2 does not emit the OpenCode 1 message events that keep
@@ -129,12 +132,15 @@ export function startDreamTrigger(
                 projectMemoryEnabled: args.projectMemoryEnabled,
                 smartNotesEnabled: args.smartNotesEnabled,
                 tasks: runnable,
+                signal: shutdownSignal,
                 executor: createDreamTaskExecutor({
+                    manualShutdown: shutdownSignal,
                     hiddenCompletionExecutor: args.executor,
                     parentSessionId: event.data.sessionID,
                     sessionDirectory: context.location.directory,
                     openOpenCodeDb: () => null,
-                    retrospectiveRawProvider: (db) => new V2RetrospectiveRawProvider(db),
+                    retrospectiveRawProvider: (db) =>
+                        new V2RetrospectiveRawProvider(db, undefined, shutdownSignal),
                     language: args.language,
                     mural: sampled?.mural ?? args.mural,
                     memoryInjectionBudgetTokens: args.memoryInjectionBudgetTokens,

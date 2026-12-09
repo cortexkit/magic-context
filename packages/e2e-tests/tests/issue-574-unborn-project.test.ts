@@ -1,7 +1,8 @@
 import { openTestDb } from "../src/test-db";
 /// <reference types="bun-types" />
 
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
@@ -17,7 +18,7 @@ import { createIsolatedEnv, spawnOpencode } from "../src/opencode-runner/spawn";
 
 // This opt-in host test must never use the user's existing configuration or memory stores.
 const enabled = /\/magic-context\/issue-574(?:\/|$)/.test(resolve(tmpdir()));
-(enabled ? test : test.skip)(
+hostTest.skipIf(!enabled)(
 	"OpenCode 1.18.30 unborn project loads existing dir memories without refresh stacks",
 	async () => {
 		expect(
@@ -44,7 +45,7 @@ const enabled = /\/magic-context\/issue-574(?:\/|$)/.test(resolve(tmpdir()));
 					memory: { auto_promote: false, auto_search: { enabled: false } },
 				},
 			});
-			const client = createOpencodeClient({ baseUrl: host.url });
+			const client = createOpencodeClient({ baseUrl: host.url, fetch: host.fetch });
 			const warmup = await client.session.create({ query: { directory } });
 			const warmupId = warmup.data?.id;
 			if (!warmupId) throw new Error("Warmup session absent");

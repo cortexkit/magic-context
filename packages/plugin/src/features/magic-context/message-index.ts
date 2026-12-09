@@ -741,12 +741,39 @@ export function indexSourcesAfterOrdinal(
     return indexItemsAfterOrdinal(db, sessionId, sources, finalWatermark, (source) => source);
 }
 
+export interface MessageIndexPageFence {
+    current(): boolean;
+    start: number;
+    dirtyFloor: number | null;
+    maxBytes: number;
+    onCommit?(holdMs: number): void;
+    onBegin?(): void;
+    onBytes?(bytes: number): void;
+}
+
+export class MessageIndexPageTooLarge extends Error {
+    constructor(readonly reason: "dirty-byte-limit" | "legacy-unmapped") {
+        super(reason);
+    }
+}
+
+export function indexBoundedMessagePage(
+    db: Database,
+    sessionId: string,
+    sources: readonly MessageIndexSource[],
+    watermark: number,
+    fence: MessageIndexPageFence,
+): void {
+    indexItemsAfterOrdinal(db, sessionId, sources, watermark, (source) => source, fence);
+}
+
 function indexItemsAfterOrdinal<T extends { ordinal: number }>(
     db: Database,
     sessionId: string,
     items: readonly T[],
     finalWatermark: number,
     toSource: (item: T) => MessageIndexSource,
+    fence?: MessageIndexPageFence,
 ): number {
     const now = Date.now();
     let inserted = 0;
@@ -759,12 +786,16 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
     const transactionStartedAt = performance.now();
     let committed = false;
     try {
+        if (fence && !fence.current()) return 0;
+        fence?.onBegin?.();
         const currentWatermark = getLastIndexedOrdinal(db, sessionId);
         const dirtyFloor = getDirtyIndexFloor(db, sessionId);
         const effectiveWatermark =
             dirtyFloor === null
                 ? currentWatermark
                 : Math.min(currentWatermark, Math.max(0, dirtyFloor - 1));
+        if (fence && (effectiveWatermark !== fence.start || dirtyFloor !== fence.dirtyFloor))
+            return 0;
 
         // A dirty rewind may delete only rowid-mapped documents. Deferring keeps the
         // existing prefix intact instead of duplicating legacy rows during startup.
@@ -778,6 +809,7 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
                 Math.min(currentWatermark, finalWatermark),
             )
         ) {
+            if (fence) throw new MessageIndexPageTooLarge("legacy-unmapped");
             db.exec("COMMIT");
             committed = true;
             logSlowWriteTransaction("message_index_reconcile", transactionStartedAt);
@@ -785,6 +817,19 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
         }
 
         if (dirtyFloor !== null && dirtyFloor <= finalWatermark) {
+            if (fence) {
+                const old = db
+                    .prepare(`SELECT coalesce(sum(length(CAST(content AS BLOB))),0) AS bytes
+                    FROM message_history_fts WHERE rowid IN (SELECT fts_rowid FROM message_fts_rowid_map
+                        WHERE session_id = ? AND message_ordinal BETWEEN ? AND ?)`)
+                    .get(sessionId, dirtyFloor, finalWatermark) as { bytes: number };
+                let incoming = 0;
+                for (const source of sources.values())
+                    incoming += Buffer.byteLength(source.content);
+                if (old.bytes + incoming > fence.maxBytes)
+                    throw new MessageIndexPageTooLarge("dirty-byte-limit");
+                fence.onBytes?.(old.bytes + incoming);
+            }
             // Rebuild only the portion represented by this source snapshot. A
             // stale snapshot must never delete newer live rows beyond its end.
             getDeleteFtsRangeStatement(db).run(sessionId, dirtyFloor, finalWatermark);
@@ -843,8 +888,10 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
         // The FTS watermark advances only over contiguous source ordinals. A
         // dirty floor remains recorded until a source page actually covers it.
         setIndexProgress(db, sessionId, coveredWatermark, nextDirtyFloor, now);
+        if (fence && !fence.current()) return 0;
         db.exec("COMMIT");
         committed = true;
+        fence?.onCommit?.(performance.now() - transactionStartedAt);
         logSlowWriteTransaction("message_index_reconcile", transactionStartedAt);
     } finally {
         if (!committed) {

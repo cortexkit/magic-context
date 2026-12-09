@@ -1299,31 +1299,58 @@ export function validateBoundarySnapshot(args: {
     exactIds?: ReadonlyMap<number, string | null>;
 }): BoundarySnapshotValidationResult {
     const { snapshot, exactIds } = args;
-    if (args.currentContextLimit && args.currentContextLimit !== snapshot.contextLimit) {
+    return validateBoundarySnapshotFromSource(snapshot, {
+        currentContextLimit: args.currentContextLimit,
+        count: () => getRawSessionMessageOrdinalCount(snapshot.sessionId),
+        idAt: (ordinal) => {
+            if (!exactIds)
+                return (
+                    readRawSessionMessageIdOrdinalsForRange(snapshot.sessionId, ordinal, ordinal)
+                        .keys()
+                        .next().value ?? null
+                );
+            const id = exactIds.get(ordinal);
+            if (id === undefined)
+                throw new Error(`boundary validation was given no exact id for ordinal ${ordinal}`);
+            return id;
+        },
+        offset: () => Math.max(1, getLastCompartmentEndMessage(args.db, snapshot.sessionId) + 1),
+        fingerprint: () =>
+            computeRawRangeFingerprint(
+                readRawSessionMessageRange(
+                    snapshot.sessionId,
+                    snapshot.offset,
+                    snapshot.eligibleEndOrdinal - 1,
+                ),
+                snapshot.offset,
+                snapshot.eligibleEndOrdinal,
+            ),
+    });
+}
+
+export function validateBoundarySnapshotFromSource(
+    snapshot: ProtectedTailBoundarySnapshot,
+    source: {
+        currentContextLimit?: number;
+        count(): number;
+        idAt(ordinal: number): string | null;
+        offset(): number;
+        fingerprint(): string;
+    },
+): BoundarySnapshotValidationResult {
+    if (source.currentContextLimit && source.currentContextLimit !== snapshot.contextLimit) {
         return {
             ok: false,
             reason: "model_or_limit_changed",
-            detail: `context limit changed from ${snapshot.contextLimit} to ${args.currentContextLimit}`,
+            detail: `context limit changed from ${snapshot.contextLimit} to ${source.currentContextLimit}`,
         };
     }
-    const currentRawMessageCount = getRawSessionMessageOrdinalCount(snapshot.sessionId);
+    const currentRawMessageCount = source.count();
     if (snapshot.rawMessageCountAtTrigger > currentRawMessageCount) {
         return { ok: false, reason: "stale_snapshot", detail: "raw message count shrank" };
     }
-    const idAt = (ordinal: number): string | null => {
-        if (!exactIds)
-            return (
-                readRawSessionMessageIdOrdinalsForRange(snapshot.sessionId, ordinal, ordinal)
-                    .keys()
-                    .next().value ?? null
-            );
-        const id = exactIds.get(ordinal);
-        if (id === undefined)
-            throw new Error(`boundary validation was given no exact id for ordinal ${ordinal}`);
-        return id;
-    };
     for (const [ordinal, expected, label] of boundarySnapshotIdChecks(snapshot)) {
-        if (expected !== idAt(ordinal)) {
+        if (expected !== source.idAt(ordinal)) {
             return {
                 ok: false,
                 reason: "stale_snapshot",
@@ -1336,10 +1363,7 @@ export function validateBoundarySnapshot(args: {
     // the unclamped expectation (0) would mismatch the clamped snapshot offset
     // (1) and permanently reject every FIRST-compartment snapshot as stale —
     // a fresh session could never publish its first compartment.
-    const expectedOffset = Math.max(
-        1,
-        getLastCompartmentEndMessage(args.db, snapshot.sessionId) + 1,
-    );
+    const expectedOffset = source.offset();
     if (expectedOffset !== snapshot.offset) {
         return {
             ok: false,
@@ -1347,17 +1371,7 @@ export function validateBoundarySnapshot(args: {
             detail: `last compartment moved: offset ${snapshot.offset} -> ${expectedOffset}`,
         };
     }
-    const fingerprintMessages = readRawSessionMessageRange(
-        snapshot.sessionId,
-        snapshot.offset,
-        snapshot.eligibleEndOrdinal - 1,
-    );
-    const fingerprint = computeRawRangeFingerprint(
-        fingerprintMessages,
-        snapshot.offset,
-        snapshot.eligibleEndOrdinal,
-    );
-    if (fingerprint !== snapshot.rawRangeFingerprint) {
+    if (source.fingerprint() !== snapshot.rawRangeFingerprint) {
         return { ok: false, reason: "stale_snapshot", detail: "raw range fingerprint changed" };
     }
     return { ok: true };

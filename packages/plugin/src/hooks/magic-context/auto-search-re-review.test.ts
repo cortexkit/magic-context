@@ -165,7 +165,7 @@ for (const finding of [
     });
 }
 
-test("owner decisions retain master's exact JSON and older-reader replay", () => {
+test("owner decisions retain canonical JSON and older-reader replay with padding", () => {
     const { db } = fixture();
     const decision = { messageId: "user", decision: "hint" as const, text: "served" };
     const clock = spyOn(performance, "now").mockReturnValue(0);
@@ -185,19 +185,25 @@ test("owner decisions retain master's exact JSON and older-reader replay", () =>
 });
 
 test("re-review control: exhausted publication budget returns no hint without waiting for a writer", async () => {
-    const probe = observeSqliteBusy(
-        (sql, method) =>
-            method === "run" &&
-            (sql.startsWith("INSERT OR IGNORE INTO session_meta") ||
-                sql.startsWith("UPDATE session_meta SET auto_search_hint_decisions")),
-    );
-    const { db, path } = fixture();
-    db.exec("PRAGMA busy_timeout=5000");
-    probe.timeouts.length = 0;
-    const locker = await startGatedSqliteWriteLocker(path);
-    const clock = startSqliteRetryClock();
     const decision = { messageId: "user", decision: "hint" as const, text: "fresh hint" };
+    let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+    let holder: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
+    let clockToRestore: ReturnType<typeof startSqliteRetryClock> | undefined;
     try {
+        const probe = observeSqliteBusy(
+            (sql, method) =>
+                method === "run" &&
+                (sql.startsWith("INSERT OR IGNORE INTO session_meta") ||
+                    sql.startsWith("UPDATE session_meta SET auto_search_hint_decisions")),
+        );
+        probeToRestore = probe;
+        const { db, path } = fixture();
+        db.exec("PRAGMA busy_timeout=5000");
+        probe.timeouts.length = 0;
+        const locker = await startGatedSqliteWriteLocker(path);
+        holder = locker;
+        const clock = startSqliteRetryClock();
+        clockToRestore = clock;
         await clock.advance(999);
         expect(persistAutoSearchDecision(db, "before", decision, 0)).toEqual({
             ok: false,
@@ -216,10 +222,13 @@ test("re-review control: exhausted publication budget returns no hint without wa
         expect(persistAutoSearchDecision(db, "fresh", decision, 1000)?.ok).toBe(true);
         expect(getAutoSearchHintDecisions(db, "fresh")).toEqual([decision]);
     } finally {
-        clock.restore();
-        locker.release();
-        await locker.exited;
-        probe.restore();
+        clockToRestore?.restore();
+        try {
+            holder?.release();
+            await holder?.exited;
+        } finally {
+            probeToRestore?.restore();
+        }
     }
 });
 

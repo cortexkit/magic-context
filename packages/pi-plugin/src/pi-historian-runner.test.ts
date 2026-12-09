@@ -1,5 +1,8 @@
 import { describe, expect, it, mock, spyOn } from "bun:test";
-import { acquireCompartmentLease } from "@magic-context/core/features/magic-context/compartment-lease";
+import {
+	acquireCompartmentLease,
+	releaseCompartmentLease,
+} from "@magic-context/core/features/magic-context/compartment-lease";
 import {
 	appendCompartments,
 	getCompartments,
@@ -24,8 +27,10 @@ import {
 	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage";
 import { getUserMemoryCandidates } from "@magic-context/core/features/magic-context/user-memory/storage-user-memory";
+import { executeContextRecompWithResult } from "@magic-context/core/hooks/magic-context/compartment-runner";
 import { producerPromptFailureReason } from "@magic-context/core/hooks/magic-context/producer-window-guard";
 import type { ProtectedTailBoundarySnapshot } from "@magic-context/core/hooks/magic-context/protected-tail-boundary";
+import { withRawMessageProvider } from "@magic-context/core/hooks/magic-context/read-session-chunk";
 import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import type { RawMessage } from "@magic-context/core/hooks/magic-context/read-session-raw";
 import * as loggerModule from "@magic-context/core/shared/logger";
@@ -39,6 +44,7 @@ import {
 	clearPiHistorianAlertState,
 	runPiHistorian,
 } from "./pi-historian-runner";
+import { createPiHistorianClient } from "./pi-recomp-client-shared";
 import { createTestDb } from "./test-utils.test";
 
 describe("buildPiCompactionSummary", () => {
@@ -241,6 +247,7 @@ function attemptedUserMessages(
 }
 
 async function runHistorianWith(args: {
+	db?: ReturnType<typeof createTestDb>;
 	outputs?: string[];
 	runner?: SubagentRunner;
 	historianModel?: string;
@@ -260,6 +267,7 @@ async function runHistorianWith(args: {
 	boundarySnapshot?: ProtectedTailBoundarySnapshot;
 	refreshBoundarySnapshot?: () => ProtectedTailBoundarySnapshot;
 	providerMessages?: RawMessage[];
+	expandTools?: Parameters<typeof runPiHistorian>[0]["expandTools"];
 	forceKeepLastCompartment?: boolean;
 	forceDrainQuota?: boolean;
 	historianChunkTokens?: number;
@@ -276,7 +284,7 @@ async function runHistorianWith(args: {
 		typeof runPiHistorian
 	>[0]["memoryLifecycleLane"];
 }) {
-	const db = createTestDb();
+	const db = args.db ?? createTestDb();
 	const runner = args.runner ?? runnerReturning([...(args.outputs ?? [])]);
 	const holderId = "test-holder";
 	expect(acquireCompartmentLease(db, "ses-historian", holderId)).not.toBeNull();
@@ -291,6 +299,7 @@ async function runHistorianWith(args: {
 		fallbackModels: args.fallbackModels,
 		fallbackModelId: args.fallbackModelId,
 		historianChunkTokens: args.historianChunkTokens ?? 20_000,
+		expandTools: args.expandTools,
 		historianContextLimit:
 			args.historianContextLimit ??
 			(args.resolveHostContextLimit ? undefined : 200_000),
@@ -461,6 +470,334 @@ function latestHistorianFailureReason(
 		.get("ses-historian") as { failure_reason: string | null } | undefined;
 	return row?.failure_reason ?? null;
 }
+
+function publishedHistorianState(db: ReturnType<typeof createTestDb>) {
+	const sessionId = "ses-historian";
+	return {
+		compartments: getCompartments(db, sessionId),
+		memories: getMemoriesByProject(db, resolveProjectIdentity(process.cwd())),
+		drops: getPendingOps(db, sessionId),
+		marker: getPendingPiCompactionMarkerState(db, sessionId),
+	};
+}
+
+describe("Pi historian compares the input it publishes", () => {
+	it.each([
+		["unchanged input", null, "", true],
+		["same-length published edit", 2, "Assistant response X", false],
+		[
+			"different-length published edit",
+			2,
+			"A much longer replacement response",
+			false,
+		],
+		[
+			"edit to the first message of the summary",
+			1,
+			"Changed user request",
+			false,
+		],
+		["edit to the last message of the summary", 2, "Changed answer", false],
+		["same text at the same ordinal with a different id", 1, null, false],
+		["edit outside the chunk", 8, "Outside the chunk", true],
+		[
+			"edit in the discarded last compartment",
+			4,
+			"Changed provisional response",
+			true,
+		],
+	] as const)("handles %s", async (_name, editedOrdinal, replacement, publishes) => {
+		const messages = rawMessages();
+		const runner = {
+			harness: "pi",
+			run: mock(async () => {
+				if (editedOrdinal !== null) {
+					const message = messages[editedOrdinal - 1];
+					if (replacement === null) message.id = "replacement-id";
+					else message.parts = [{ type: "text", text: replacement }];
+				}
+				return okRun(
+					twoCompartmentSuccessXml().replace(
+						"* Pi mid-loop wrapup facts must promote.",
+						"* [at_compartment=1 messages=1] Release tags must be signed.",
+					),
+				);
+			}),
+		} as unknown as SubagentRunner;
+		const db = createTestDb();
+		try {
+			insertTag(db, "ses-historian", "m1:p0", "message", 10, 1);
+			const before = publishedHistorianState(db);
+			await runHistorianWith({
+				db,
+				runner,
+				providerMessages: messages,
+				forceDrainQuota: true,
+				boundarySnapshot: makeBoundarySnapshot({
+					protectedTailStart: 5,
+					protectedTailStartMessageId: "m5",
+					eligibleEndOrdinal: 5,
+					eligibleEndMessageId: "m4",
+				}),
+			});
+			expect(runner.run).toHaveBeenCalledTimes(1);
+			const after = publishedHistorianState(db);
+			if (publishes) {
+				expect(after.compartments.map((row) => row.endMessage)).toEqual([2]);
+				expect(after.drops.map((row) => row.tagId)).toEqual([1]);
+				expect(after.marker?.ordinal).toBe(2);
+				expect(after.memories.map((row) => row.content)).toEqual([
+					"Release tags must be signed.",
+				]);
+			} else {
+				expect(after).toEqual(before);
+			}
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it.each([
+		false,
+		true,
+	])("compares a split tool result only when its output is rendered (%s)", async (rendersOutput) => {
+		const messages = completedArcMessages();
+		messages[1].parts.push(
+			{ type: "reasoning", text: "old thinking" },
+			{ type: "file", mime: "image/png", url: "old image" },
+		);
+		const run = mock(async (options: { userMessage: string }) => {
+			if (rendersOutput)
+				expect(options.userMessage).toContain("preview: flow contents");
+			else expect(options.userMessage).not.toContain("flow contents");
+			messages[1].parts = [
+				messages[1].parts[0],
+				{ type: "reasoning", text: "cleared" },
+				{ type: "file", mime: "image/png", url: "new image" },
+			];
+			messages[2].parts = [
+				{
+					type: "tool",
+					tool: "read",
+					callID: "pi-call",
+					state: { output: "rewritten result" },
+				},
+			];
+			return okRun(
+				`<compartment start="1" end="4" title="Read and fix"><p1>Read the flow and fixed it.</p1></compartment>`,
+			);
+		});
+		const { db } = await runHistorianWith({
+			runner: { harness: "pi", run } as unknown as SubagentRunner,
+			providerMessages: messages,
+			forceDrainQuota: true,
+			boundarySnapshot: makeBoundarySnapshot({
+				protectedTailStart: 5,
+				protectedTailStartMessageId: "m5",
+				eligibleEndOrdinal: 5,
+				eligibleEndMessageId: "m4",
+				rawMessageCountAtTrigger: 5,
+				rawLastMessageIdAtTrigger: "m5",
+			}),
+			expandTools: rendersOutput ? { read: `preview: \${output}` } : undefined,
+		});
+		try {
+			expect(run).toHaveBeenCalledTimes(1);
+			expect(getCompartments(db, "ses-historian")).toHaveLength(
+				rendersOutput ? 0 : 1,
+			);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("pauses only from the third consecutive conflict, then rereads the current text", async () => {
+		const db = createTestDb();
+		const messages = rawMessages();
+		const boundarySnapshot = makeBoundarySnapshot({
+			protectedTailStart: 5,
+			protectedTailStartMessageId: "m5",
+			eligibleEndOrdinal: 5,
+			eligibleEndMessageId: "m4",
+			summaryRemovedEligibleTokens: 10,
+		});
+		const notifyIssue = mock(() => {});
+		const run = mock(async () => {
+			messages[1].parts = [
+				{ type: "text", text: `Changed response ${run.mock.calls.length}` },
+			];
+			return okRun(twoCompartmentSuccessXml());
+		});
+		clearPiHistorianAlertState("ses-historian");
+		try {
+			for (let attempt = 1; attempt <= 4; attempt++) {
+				await runHistorianWith({
+					db,
+					providerMessages: messages,
+					runner: { harness: "pi", run } as unknown as SubagentRunner,
+					notifyIssue,
+					boundarySnapshot,
+				});
+				expect(run).toHaveBeenCalledTimes(attempt);
+				expect(getCompartments(db, "ses-historian")).toEqual([]);
+				expect(getHistorianFailureState(db, "ses-historian").failureCount).toBe(
+					Math.max(0, attempt - 2),
+				);
+				const drain = loadProtectedTailMeta(db, "ses-historian");
+				expect(drain.protectedTailDrainTokens).toBe(
+					Math.max(0, attempt - 2) * 10,
+				);
+				if (attempt < 3) {
+					expect(notifyIssue).not.toHaveBeenCalled();
+					expect(drain.historianDrainFailureAt).toBe(0);
+				} else {
+					expect(notifyIssue).toHaveBeenCalled();
+					expect(drain.historianDrainFailureAt).toBeGreaterThan(0);
+				}
+			}
+			const stable = runnerReturning([twoCompartmentSuccessXml()]);
+			await runHistorianWith({
+				db,
+				providerMessages: messages,
+				runner: stable,
+				boundarySnapshot,
+			});
+			expect(attemptedUserMessages(stable)[0]).toContain("Changed response 4");
+			expect(getCompartments(db, "ses-historian")).toHaveLength(1);
+		} finally {
+			clearPiHistorianAlertState("ses-historian");
+			closeQuietly(db);
+		}
+	});
+
+	it("starts a new conflict streak after a successful scheduled run", async () => {
+		const db = createTestDb();
+		const messages = rawMessages();
+		const notifyIssue = mock(() => {});
+		try {
+			for (const [index, edit] of [true, true, false, true, true].entries()) {
+				const start = index < 3 ? 1 : 3;
+				const run = mock(async () => {
+					if (edit)
+						messages[start - 1].parts = [
+							{ type: "text", text: `edit ${index}` },
+						];
+					return okRun(
+						twoCompartmentSuccessXml().replace(
+							/(start|end)="(\d+)"/g,
+							(_match, attr, ordinal) =>
+								`${attr}="${Number(ordinal) + start - 1}"`,
+						),
+					);
+				});
+				await runHistorianWith({
+					db,
+					providerMessages: messages,
+					runner: { harness: "pi", run } as unknown as SubagentRunner,
+					notifyIssue: edit ? notifyIssue : undefined,
+					forceDrainQuota: true,
+					boundarySnapshot: makeBoundarySnapshot({
+						offset: start,
+						offsetMessageId: `m${start}`,
+						protectedTailStart: start + 4,
+						protectedTailStartMessageId: `m${start + 4}`,
+						eligibleEndOrdinal: start + 4,
+						eligibleEndMessageId: `m${start + 3}`,
+					}),
+				});
+				expect(run).toHaveBeenCalledTimes(1);
+				expect(
+					getCompartments(db, "ses-historian").map((row) => row.endMessage),
+				).toEqual(index < 2 ? [] : [2]);
+				expect(getHistorianFailureState(db, "ses-historian").failureCount).toBe(
+					0,
+				);
+				expect(notifyIssue).not.toHaveBeenCalled();
+			}
+		} finally {
+			clearPiHistorianAlertState("ses-historian");
+			closeQuietly(db);
+		}
+	});
+
+	it("keeps scheduled and rebuild conflict streaks separate", async () => {
+		const db = createTestDb();
+		const sessionId = "ses-historian";
+		const messages = rawMessages(20);
+		let edit = 0;
+		const change = () => {
+			messages[1].parts = [{ type: "text", text: `edit ${++edit}` }];
+		};
+		const run = mock(async () => {
+			change();
+			return okRun(twoCompartmentSuccessXml());
+		});
+		const scheduled = async () => {
+			await runHistorianWith({
+				db,
+				providerMessages: messages,
+				runner: { harness: "pi", run } as unknown as SubagentRunner,
+				forceDrainQuota: true,
+				boundarySnapshot: makeBoundarySnapshot({
+					protectedTailStart: 5,
+					protectedTailStartMessageId: "m5",
+					eligibleEndOrdinal: 5,
+					eligibleEndMessageId: "m4",
+					rawMessageCountAtTrigger: 20,
+					rawLastMessageIdAtTrigger: "m20",
+				}),
+			});
+			releaseCompartmentLease(db, sessionId, "test-holder");
+		};
+		try {
+			await scheduled();
+			await scheduled();
+			expect(run).toHaveBeenCalledTimes(2);
+			const frozen = structuredClone(messages);
+			const result = await withRawMessageProvider(
+				sessionId,
+				{ readMessages: () => frozen },
+				() =>
+					executeContextRecompWithResult({
+						db,
+						sessionId,
+						directory: process.cwd(),
+						client: createPiHistorianClient({
+							runner: {
+								harness: "pi",
+								run: async ({ userMessage }) => {
+									change();
+									const end = [
+										...userMessage.matchAll(/^\[(\d+)\] [UA]:/gm),
+									].at(-1)?.[1];
+									return okRun(
+										`<compartment start="1" end="${end}" title="Rebuilt history"><p1>Covered the transcript.</p1></compartment>`,
+									);
+								},
+							},
+							model: "test/model",
+							systemPrompt: "Summarize the transcript.",
+							directory: process.cwd(),
+							accountingSessionId: sessionId,
+							notify: () => {},
+						}) as never,
+						historianChunkTokens: 100_000,
+						readRecompPublicationInput: (from, to) =>
+							messages.slice(from - 1, to),
+					}),
+			);
+			expect(result.message).toContain("Magic Recomp — Deferred");
+			expect(getHistorianFailureState(db, sessionId).failureCount).toBe(0);
+			await scheduled();
+			expect(run).toHaveBeenCalledTimes(3);
+			expect(getCompartments(db, sessionId)).toEqual([]);
+			expect(getHistorianFailureState(db, sessionId).failureCount).toBe(1);
+		} finally {
+			clearPiHistorianAlertState(sessionId);
+			closeQuietly(db);
+		}
+	});
+});
 
 describe("runPiHistorian", () => {
 	it("logs only exact UTF-8 section sizes for each request, including repair", async () => {

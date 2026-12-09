@@ -1,5 +1,6 @@
 import { openTestDb } from "../../src/test-db";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../../src/host-test";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
@@ -68,7 +69,7 @@ async function until(check: () => boolean, description: string): Promise<void> {
     throw new Error(`timed out waiting for ${description}`);
 }
 
-test("converted tool drop lands on ordinary pass and remains valid on replay", async () => {
+hostTest("converted tool drop lands on ordinary pass and remains valid on replay", async () => {
     const fixture = conversionFixture("converted-drop-replay-e2e");
     const mock = new MockProvider();
     const provider = await mock.start();
@@ -112,7 +113,7 @@ test("converted tool drop lands on ordinary pass and remains valid on replay", a
             magicContextConfig: config, modelContextLimit: 750_000, modelOutputLimit: 1024, logLabel: "v1-drop" });
         expect(registryRequests).toEqual([]);
         const sdk = await import("@opencode-ai/sdk");
-        const client1 = sdk.createOpencodeClient({ baseUrl: v1.url });
+        const client1 = sdk.createOpencodeClient({ baseUrl: v1.url, fetch: v1.fetch });
         const sessionId = (await client1.session.create({ query: { directory: fixture.cwd } })).data!.id;
         const promptV1 = async (text: string) => {
             await client1.session.prompt({ path: { id: sessionId }, body: { model: MODEL, parts: [{ type: "text", text }] } });

@@ -35,7 +35,11 @@ export class HostFoldIdle {
     private readonly publicationWindows = new BoundedSessionMap<{ responseTime: number }>(1000);
     private readonly publicationAttempts = new BoundedSessionMap<number>(1000);
     constructor(
-        private readonly fold: (sessionID: string, eligible: () => boolean) => Promise<void>,
+        private readonly fold: (
+            sessionID: string,
+            eligible: () => boolean,
+            recoverLegacy: boolean,
+        ) => Promise<void>,
         private readonly now = Date.now,
         private readonly timers = { setTimeout, clearTimeout },
     ) {}
@@ -47,7 +51,12 @@ export class HostFoldIdle {
         this.publicationWindows.delete(sessionID);
     }
 
-    idle(sessionID: string, cacheTtl: string, lastResponseTime: number): void {
+    idle(
+        sessionID: string,
+        cacheTtl: string,
+        lastResponseTime: number,
+        recoverLegacy = false,
+    ): void {
         const previousPublication = this.publicationWindows.peek(sessionID);
         this.active(sessionID);
         let ttl: number;
@@ -85,7 +94,7 @@ export class HostFoldIdle {
                 const release = () => {
                     if (this.windows.get(sessionID) === window) this.windows.delete(sessionID);
                 };
-                void this.fold(sessionID, eligible).then(release, release);
+                void this.fold(sessionID, eligible, recoverLegacy).then(release, release);
                 return;
             }
             // Node clamps longer delays to 1ms. Chunk long waits, while
@@ -105,7 +114,7 @@ export class HostFoldIdle {
         // Even a refused or failed queue admission must not retry during the
         // same idle period, including duplicate terminal events from the host.
         this.publicationAttempts.set(sessionID, window.responseTime);
-        void this.fold(sessionID, eligible).catch(() => undefined);
+        void this.fold(sessionID, eligible, false).catch(() => undefined);
     }
 
     dispose(): void {

@@ -242,6 +242,9 @@ impl<'a> RunnerMove<'a> {
                 .map_err(|error| error.to_string())?
                 .attach(&mut reply);
         }
+        reply.tag_checkpoint = reply
+            .tag_checkpoint
+            .max(self.request.runner_tag_checkpoint(conn)?);
         Ok(Some(reply))
     }
 
@@ -703,14 +706,10 @@ fn run(
                 &settings,
                 cut.as_ref().map(|(n, mid)| (*n, mid.as_str())),
             )?;
-            let tag_checkpoint = db
-                .with_connection(|conn| tag_floor(conn, &target.harness, &target.session))?
-                .0
-                .max(request.tag_floor.unwrap_or(0));
             snapshot::PreparedView {
                 reply: Moved {
                     view,
-                    tag_checkpoint,
+                    tag_checkpoint: 0,
                     warnings: Vec::new(),
                     source_state_kept: Some(true),
                     fallback_ranges: progress["fallback_ranges"].as_u64().unwrap_or(0),
@@ -723,6 +722,11 @@ fn run(
             }
         }
     };
+    // The tags have reached the destination, even when resuming an older
+    // prepared view that did not account for numbers on the list.
+    reply.tag_checkpoint = reply
+        .tag_checkpoint
+        .max(db.with_connection(|conn| request.runner_tag_checkpoint(conn))?);
     let cut_mid = reply.view.edits.iter().find_map(|edit| match &edit.op {
         cortexkit_role_compaction::view::EditOp::Cut { through } => Some(through.clone()),
         _ => None,
@@ -1593,12 +1597,7 @@ pub(super) fn render_rekeyed_for_test(
     session.load_summaries();
     let view = session
         .first_view_after_move(&settings, cut.as_ref().map(|(n, mid)| (*n, mid.as_str())))?;
-    let tag_checkpoint = db
-        .with_connection(|conn| {
-            tag_floor(conn, &request.session.harness, &request.session.session)
-        })?
-        .0
-        .max(request.tag_floor.unwrap_or(0));
+    let tag_checkpoint = db.with_connection(|conn| request.runner_tag_checkpoint(conn))?;
     Ok(Moved {
         view,
         tag_checkpoint,

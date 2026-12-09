@@ -1658,7 +1658,9 @@ export async function withAsyncPrivilegedWriter<T>(
             };
             // The acquisition and hold of this transaction are reported when it
             // commits or rolls back (see endWriterTransaction).
-            return admissionScope.run(true, () =>
+            // The transform pass waits for an active index maintenance chunk to
+            // release its permit. Await so a later BEGIN failure reaches the retry.
+            return await admissionScope.run(true, () =>
                 withSqliteTransformPass(() =>
                     writerAcquisitionScope.run(acquisition, () =>
                         withPrivilegedWriter(db, () => {

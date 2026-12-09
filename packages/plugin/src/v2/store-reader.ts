@@ -516,6 +516,8 @@ export interface V2MessageTimeVersion {
     updated: number | null;
 }
 
+export const RETROSPECTIVE_SESSION_PAGE_SIZE = 500;
+
 /** Opens an existing store read-only; missing/corrupt stores propagate errors, never an empty history. */
 export class V2StoreReader {
     private readonly db: Database;
@@ -543,6 +545,129 @@ export class V2StoreReader {
             .digest("hex");
     }
 
+    /** Check the byte limit in the same read snapshot as hydration. */
+    reconciliationRow(
+        sessionId: string,
+        after: number,
+        afterId: string | undefined,
+        maxBytes: number,
+    ): { row: StoreRow; digest: string; bytes: number } | null | "oversized" | "missing-anchor" {
+        this.db.exec("BEGIN");
+        try {
+            return this.readReconciliationRow(sessionId, after, afterId, maxBytes);
+        } finally {
+            this.db.exec("ROLLBACK");
+        }
+    }
+
+    matchesReconciliationPage(
+        sessionId: string,
+        start: number,
+        anchor: string | undefined,
+        maxBytes: number,
+        fingerprints: readonly string[],
+        short: boolean,
+        current: () => boolean,
+    ): boolean {
+        if (fileIdentity(this.path) !== this.connection.identity) return false;
+        this.db.exec("BEGIN");
+        try {
+            let ordinal = start;
+            let remaining = maxBytes;
+            for (const expected of fingerprints) {
+                if (!current()) return false;
+                const row = this.readReconciliationRow(
+                    sessionId,
+                    ordinal++,
+                    anchor,
+                    remaining,
+                    false,
+                );
+                if (!row || typeof row === "string" || row.digest !== expected) return false;
+                remaining -= row.bytes;
+                anchor = row.id;
+            }
+            return (
+                !short || this.readReconciliationRow(sessionId, ordinal, anchor, -1, false) === null
+            );
+        } finally {
+            this.db.exec("ROLLBACK");
+        }
+    }
+
+    private readReconciliationRow(
+        sessionId: string,
+        after: number,
+        afterId: string | undefined,
+        maxBytes: number,
+        hydrate?: true,
+    ):
+        | { id: string; row: StoreRow; digest: string; bytes: number }
+        | null
+        | "oversized"
+        | "missing-anchor";
+    private readReconciliationRow(
+        sessionId: string,
+        after: number,
+        afterId: string | undefined,
+        maxBytes: number,
+        hydrate: false,
+    ): { id: string; digest: string; bytes: number } | null | "oversized" | "missing-anchor";
+    private readReconciliationRow(
+        sessionId: string,
+        after: number,
+        afterId: string | undefined,
+        maxBytes: number,
+        hydrate = true,
+    ):
+        | { id: string; row?: StoreRow; digest: string; bytes: number }
+        | null
+        | "oversized"
+        | "missing-anchor" {
+        const seq = afterId ? this.sequenceForId(sessionId, afterId) : undefined;
+        if (afterId !== undefined && seq === undefined) return "missing-anchor";
+        const row = this.prepare(`SELECT id, type, length(CAST(data AS BLOB)) AS bytes
+                FROM session_message WHERE session_id = ? AND type IN (${RAW_MESSAGE_TYPE_PARAMETERS})
+                AND seq > ? ORDER BY seq LIMIT 1 OFFSET ?`).get(
+            sessionId,
+            ...RAW_MESSAGE_TYPES,
+            seq ?? -1,
+            seq === undefined ? after : 0,
+        ) as { id: string; type: string; bytes: number } | null;
+        if (!row) return null;
+        if (maxBytes < 0) return "oversized";
+        const parts =
+            row.type === "assistant" && this.hasPartTable()
+                ? (
+                      this.prepare(
+                          "SELECT coalesce(sum(length(CAST(data AS BLOB))),0) AS bytes FROM session_part WHERE message_id = ?",
+                      ).get(row.id) as { bytes: number }
+                  ).bytes
+                : 0;
+        const bytes = row.bytes + parts;
+        if (bytes > maxBytes) return "oversized";
+        const raw = this.prepare(
+            `SELECT id, session_id, type, seq, time_created, data FROM session_message
+                 WHERE session_id = ? AND id = ?`,
+        ).get(sessionId, row.id) as RawRow;
+        const hash = createHash("sha256");
+        hash.update(JSON.stringify([raw.id, raw.session_id, raw.type, raw.seq, raw.time_created]));
+        // Lengths separate the message text and each ordered part without copying the JSON.
+        const append = (data: string) => hash.update(`${Buffer.byteLength(data)}:`).update(data);
+        append(raw.data);
+        if (!hydrate) {
+            if (raw.type === "assistant" && parts > 0) {
+                const rows = this.prepare(
+                    "SELECT data FROM session_part WHERE message_id = ? ORDER BY ordinal ASC",
+                ).all(raw.id) as Array<{ data: string }>;
+                for (const part of rows) append(part.data);
+            }
+            return { id: raw.id, digest: hash.digest("hex"), bytes };
+        }
+        const message = this.withParts([decode(raw)], append)[0]!;
+        return { id: raw.id, row: message, digest: hash.digest("hex"), bytes };
+    }
+
     private prepare(sql: string): Statement {
         if (this.closed) throw new Error("Store reader is closed");
         const statements = this.connection.statements;
@@ -554,6 +679,10 @@ export class V2StoreReader {
             statements.set(sql, statement);
         }
         return statement;
+    }
+
+    withReadSnapshot<T>(read: () => T): T {
+        return this.db.transaction(read).deferred();
     }
 
     /** Whether this database has OpenCode's `session_part` table. Checked once per
@@ -578,7 +707,7 @@ export class V2StoreReader {
      * unchanged, so sessions that never used part rows read exactly the bytes
      * they did before.
      */
-    private withParts(rows: StoreRow[]): StoreRow[] {
+    private withParts(rows: StoreRow[], observeText?: (text: string) => void): StoreRow[] {
         const ids = rows.flatMap((row) => (row.type === "assistant" ? [row.id] : []));
         if (ids.length === 0 || !this.hasPartTable()) return rows;
         const parts = new Map<string, unknown[]>();
@@ -590,6 +719,7 @@ export class V2StoreReader {
                      ORDER BY message_id ASC, ordinal ASC`,
             ).all(...chunk) as Array<{ message_id: string; ordinal: number; data: string }>;
             for (const part of partRows) {
+                observeText?.(part.data);
                 let data: unknown;
                 try {
                     data = JSON.parse(part.data);
@@ -860,8 +990,12 @@ export class V2StoreReader {
      * activity keys in Magic Context's store. */
     rootSessionActivity(sessionIDs: readonly string[]): Map<string, number> {
         const roots = new Map<string, number>();
-        for (let offset = 0; offset < sessionIDs.length; offset += 500) {
-            const chunk = sessionIDs.slice(offset, offset + 500);
+        for (
+            let offset = 0;
+            offset < sessionIDs.length;
+            offset += RETROSPECTIVE_SESSION_PAGE_SIZE
+        ) {
+            const chunk = sessionIDs.slice(offset, offset + RETROSPECTIVE_SESSION_PAGE_SIZE);
             const rows = this.prepare(`SELECT id, (
                     SELECT MAX(time_created) FROM session_message
                     WHERE session_id = session_v2.id AND type = 'user'
@@ -882,8 +1016,12 @@ export class V2StoreReader {
         sinceMs: number,
     ): Map<string, number> {
         const result = new Map<string, number>();
-        for (let offset = 0; offset < sessionIDs.length; offset += 500) {
-            const chunk = sessionIDs.slice(offset, offset + 500);
+        for (
+            let offset = 0;
+            offset < sessionIDs.length;
+            offset += RETROSPECTIVE_SESSION_PAGE_SIZE
+        ) {
+            const chunk = sessionIDs.slice(offset, offset + RETROSPECTIVE_SESSION_PAGE_SIZE);
             const rows =
                 this.prepare(`SELECT session_id, MIN(time_created) AS time FROM session_message
                 WHERE type = 'user' AND time_created > ? AND session_id IN (${chunk.map(() => "?").join(",")})

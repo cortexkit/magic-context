@@ -88,11 +88,14 @@ export async function backfillSessionActivity(
     db: Database,
     harness: string,
     latestTime: (sessionId: string) => number | undefined | Promise<number | undefined>,
+    signal?: AbortSignal,
 ): Promise<void> {
+    if (signal?.aborted) return;
     const completedKey = `retrospective_activity_backfill:${harness}:v1`;
     if (db.prepare("SELECT 1 FROM schema_migrations_meta WHERE key = ?").get(completedKey)) return;
     let cursor = "";
     while (true) {
+        if (signal?.aborted) return;
         const rows = db
             .prepare(`SELECT session_id FROM session_projects
             WHERE harness = ? AND session_id > ? ORDER BY session_id LIMIT 100`)
@@ -100,6 +103,7 @@ export async function backfillSessionActivity(
         if (rows.length === 0) break;
         for (const row of rows) {
             const time = await latestTime(row.session_id);
+            if (signal?.aborted) return;
             if (time !== undefined) advanceSessionActivity(db, row.session_id, time);
         }
         cursor = rows[rows.length - 1].session_id;

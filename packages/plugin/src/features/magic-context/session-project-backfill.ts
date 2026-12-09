@@ -57,6 +57,7 @@ interface RunSessionProjectBackfillOptions {
     /** Separate a new one-time discovery pass from an older completed pass. */
     leaseKey?: string;
     allowHomeProject?: boolean;
+    signal?: AbortSignal;
 }
 
 function ensureBackfillStateTable(db: Database): void {
@@ -328,6 +329,12 @@ async function runSessionProjectBackfillPass(
     const baseLeaseKey = options.leaseKey ?? harness;
     // An opted-in pass can map home sessions that a completed default pass skipped.
     const leaseKey = options.allowHomeProject ? `${baseLeaseKey}:allow-home-project` : baseLeaseKey;
+    const cancelled = () => {
+        result.status = "retry_pending";
+        result.durationMs = performance.now() - startedAt;
+        return result;
+    };
+    if (options.signal?.aborted) return cancelled();
     const leaseStatus = acquireBackfillLease(db, leaseKey, holderId, now());
     if (leaseStatus !== "acquired") {
         result.status = leaseStatus;
@@ -335,6 +342,10 @@ async function runSessionProjectBackfillPass(
         return result;
     }
     const readPage = createPageReader(source);
+    const releaseCancelled = () => {
+        markBackfillRetryPending(db, leaseKey, holderId, now());
+        return cancelled();
+    };
 
     const finishWithLostLease = (): BackfillResult => {
         result.status = "lost_lease";
@@ -344,6 +355,7 @@ async function runSessionProjectBackfillPass(
     const yieldAndRenew = async (): Promise<boolean> => {
         if (!renewBackfillLease(db, leaseKey, holderId, now())) return false;
         await yieldFn();
+        if (options.signal?.aborted) return false;
         return renewBackfillLease(db, leaseKey, holderId, now());
     };
 
@@ -359,6 +371,7 @@ async function runSessionProjectBackfillPass(
         try {
             sourcePage = await readPage(afterSessionId, SESSION_PAGE_SIZE);
         } catch (error) {
+            if (options.signal?.aborted) return releaseCancelled();
             try {
                 if (!markBackfillRetryPending(db, leaseKey, holderId, now())) {
                     log("[session-projects] backfill lease changed before failure cleanup");
@@ -370,6 +383,7 @@ async function runSessionProjectBackfillPass(
             }
             throw error;
         }
+        if (options.signal?.aborted) return releaseCancelled();
         if (sourcePage.length === 0) break;
         afterSessionId = sourcePage.at(-1)?.sessionId ?? afterSessionId;
         const page = dedupeSessions(sourcePage).filter((session) => {
@@ -402,11 +416,20 @@ async function runSessionProjectBackfillPass(
                         let identity = identityCache.get(session.directory);
                         if (!identity) {
                             if (identityResolutionsSinceYield >= YIELD_EVERY_IDENTITY_RESOLUTIONS) {
-                                if (!(await yieldAndRenew())) return finishWithLostLease();
+                                if (!(await yieldAndRenew()))
+                                    return options.signal?.aborted
+                                        ? releaseCancelled()
+                                        : finishWithLostLease();
                                 processedSinceYield = 0;
                                 identityResolutionsSinceYield = 0;
                             }
-                            identity = await resolveIdentity(session.directory);
+                            try {
+                                identity = await resolveIdentity(session.directory);
+                            } catch (error) {
+                                if (options.signal?.aborted) return releaseCancelled();
+                                throw error;
+                            }
+                            if (options.signal?.aborted) return releaseCancelled();
                             identityResolutionsSinceYield += 1;
                             // A synchronous resolver can block past the lease deadline.
                             // Revalidate ownership before persisting its result.
@@ -426,7 +449,8 @@ async function runSessionProjectBackfillPass(
             }
 
             if (processedSinceYield >= YIELD_EVERY_PROCESSED_SESSIONS) {
-                if (!(await yieldAndRenew())) return finishWithLostLease();
+                if (!(await yieldAndRenew()))
+                    return options.signal?.aborted ? releaseCancelled() : finishWithLostLease();
                 processedSinceYield = 0;
                 identityResolutionsSinceYield = 0;
             }

@@ -192,6 +192,7 @@ async function presentCtxStatusMessage(
 	ctx: Pick<ExtensionCommandContext, "mode" | "ui">,
 	content: CtxStatusMessageContent,
 	signal?: AbortSignal,
+	canShowStatus?: () => boolean,
 ): Promise<void> {
 	if (ctx.mode !== "rpc" || signal?.aborted) return;
 	const type =
@@ -204,9 +205,10 @@ async function presentCtxStatusMessage(
 	}
 	try {
 		const shown = await showCtxStatusDialog(ctx, content);
-		if (!shown && !signal?.aborted) ctx.ui.notify(content.text, type);
+		if (!shown && !signal?.aborted && canShowStatus?.() !== false)
+			ctx.ui.notify(content.text, type);
 	} catch (err) {
-		if (signal?.aborted) return;
+		if (signal?.aborted || canShowStatus?.() === false) return;
 		sessionLog(
 			"pi-status",
 			`ctx status dialog failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -219,6 +221,7 @@ export function createCtxStatusSender(
 	pi: PiMessageSender,
 	ctx: ExtensionCommandContext,
 	signal?: AbortSignal,
+	canShowStatus?: () => boolean,
 ): (content: CtxStatusMessageContent, details?: unknown) => void {
 	const lifecycleSignal = statusLifecycleSignals.get(pi);
 	const effectiveSignal =
@@ -227,7 +230,14 @@ export function createCtxStatusSender(
 			: (signal ?? lifecycleSignal);
 	return (content, details) => {
 		if (!effectiveSignal?.aborted)
-			sendCtxStatusMessage(pi, content, details, ctx, effectiveSignal);
+			sendCtxStatusMessage(
+				pi,
+				content,
+				details,
+				ctx,
+				effectiveSignal,
+				canShowStatus,
+			);
 	};
 }
 
@@ -237,8 +247,10 @@ export function sendCtxStatusMessage(
 	details?: unknown,
 	ctx?: ExtensionCommandContext,
 	signal?: AbortSignal,
+	canShowStatus?: () => boolean,
 ): void {
 	if (signal?.aborted) return;
+	if (canShowStatus?.() === false) return;
 	const data: CtxStatusEntryData = {
 		...content,
 		details: details ?? content.details,
@@ -249,7 +261,7 @@ export function sendCtxStatusMessage(
 	if (typeof pi.appendEntry === "function") {
 		pi.appendEntry<CtxStatusEntryData>(CTX_STATUS_CUSTOM_TYPE, data);
 	}
-	if (ctx) void presentCtxStatusMessage(ctx, data, signal);
+	if (ctx) void presentCtxStatusMessage(ctx, data, signal, canShowStatus);
 
 	// Minimal non-interactive API shims may omit appendEntry; logging remains the
 	// safe fallback and status text must never be routed through sendMessage.

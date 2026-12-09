@@ -8,7 +8,7 @@ const root = createTestTempDirFromPath(join(tmpdir(), "doctor-opencode-fresh-"))
 const cli = resolve(import.meta.dir, "../index.ts");
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
-async function doctor(name: string, config: string) {
+async function doctor(name: string, config: string, version = "1.18.31") {
     const home = join(root, name);
     const bin = join(home, "bin");
     const configDir = join(home, "config");
@@ -21,7 +21,7 @@ async function doctor(name: string, config: string) {
     mkdirSync(join(configDir, "opencode"), { recursive: true });
     writeFileSync(join(configDir, "opencode", "opencode.json"), config);
     // Only installation discovery needs this executable; no host or provider starts.
-    writeFileSync(join(bin, "opencode"), "#!/bin/sh\necho 1.18.31\n", { mode: 0o755 });
+    writeFileSync(join(bin, "opencode"), `#!/bin/sh\necho ${version}\n`, { mode: 0o755 });
     const child = Bun.spawn([process.execPath, cli, "doctor", "--harness", "opencode", "--force"], {
         windowsHide: true,
         env: {
@@ -75,4 +75,36 @@ test("unreadable OpenCode registration still exposes a missing session database"
     const result = await doctor("unreadable", "{broken");
     expect(result.output).toContain("FAIL OpenCode session database");
     expect(result.output).not.toContain("OpenCode session database not yet created");
+});
+
+const DCP_CONFLICT =
+    "Conflict: opencode-dcp plugin is installed — it conflicts with Magic Context's context management";
+
+test("doctor reports a DCP string under plugins on OpenCode 2 but not OpenCode 1", async () => {
+    const config = JSON.stringify({
+        plugin: ["@cortexkit/opencode-magic-context"],
+        plugins: ["@tarquinen/opencode-dcp@latest"],
+    });
+    const v2 = await doctor("dcp-string-v2", config, "2.0.22");
+    expect(v2.output).toContain(DCP_CONFLICT);
+    const v1 = await doctor("dcp-string-v1", config);
+    expect(v1.output).toContain("No conflicts detected (compaction, DCP, OMO hooks)");
+    expect(v1.output).not.toContain(DCP_CONFLICT);
+});
+
+test("doctor reports the same DCP conflict for a plugins object and a legacy plugin entry", async () => {
+    const magicContext = "@cortexkit/opencode-magic-context";
+    const dcp = "@tarquinen/opencode-dcp@latest";
+    const plural = await doctor(
+        "dcp-object-v2",
+        JSON.stringify({ plugin: [magicContext], plugins: [{ package: dcp }] }),
+        "2.0.22",
+    );
+    expect(plural.output).toContain(DCP_CONFLICT);
+    const legacy = await doctor(
+        "dcp-legacy-v2",
+        JSON.stringify({ plugin: [magicContext, dcp] }),
+        "2.0.22",
+    );
+    expect(legacy.output).toContain(DCP_CONFLICT);
 });

@@ -1,6 +1,7 @@
 import { openTestDb } from "../../src/test-db";
-import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from "node:fs";
+import { expect } from "bun:test";
+import { hostTest } from "../../src/host-test";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import ts from "../../../plugin/node_modules/typescript";
@@ -89,7 +90,7 @@ function historian(body: unknown) {
 }
 async function until(predicate: () => boolean, failure = "historian publication did not complete") { const end = Date.now()+15000; while (!predicate()) { if (Date.now()>end) throw new Error(failure); await Bun.sleep(25); } }
 
-test("I10 real-host counters: v2 fold plus historian publication plus ten turns invoke no v1 marker members; v1 control invokes all four", async () => {
+hostTest("I10 real-host counters: v2 fold plus historian publication plus ten turns invoke no v1 marker members; v1 control invokes all four", async () => {
     const fixture = await instrument();
     const host = await spawnOpencode2({ modelContextLimit: 16_000, modelOutputLimit: 1024 });
     try {

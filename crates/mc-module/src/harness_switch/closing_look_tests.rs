@@ -445,6 +445,110 @@ fn put_state(fixture: &Fixture, text: &str) {
         .unwrap();
 }
 
+fn imported_list(numbered: bool) -> Vec<u8> {
+    let mut list: Value = serde_json::from_str(FORWARD).unwrap();
+    list["tag_floor"] = 0.into();
+    if numbered {
+        list["messages"][0]["numbers"] = json!([{"part": 0, "number": 1}]);
+        list["messages"][1]["numbers"] = json!([
+            {"part": 0, "number": 2}, {"part": 1, "number": 3}
+        ]);
+        list["messages"][2]["numbers"] = json!([]); // Tool results receive no number.
+        list["messages"][3]["numbers"] = json!([{"part": 0, "number": 4}]);
+        list["messages"][4]["numbers"] = json!([
+            {"part": 0, "number": 5}, {"part": 1, "number": 6}
+        ]);
+        list["messages"][7]["numbers"] = json!([
+            {"part": 0, "number": 7}, {"part": 1, "number": 8}
+        ]);
+    }
+    serde_json::to_vec(&list).unwrap()
+}
+
+fn serve_imported_list(fixture: &Fixture, bytes: Vec<u8>) -> Value {
+    let mut call = params("s1", "list-imported", &bytes);
+    call["list"]["served_by"] = "destination".into();
+    fixture
+        .lists
+        .lists
+        .lock()
+        .unwrap()
+        .insert("list-imported".into(), bytes);
+    call
+}
+
+#[tokio::test]
+async fn move_run_covers_eight_imported_tags_and_keeps_any_higher_stored_floor() {
+    let _serial = SERIAL.lock().await;
+    for (stored, expected) in [(0, 8), (12, 12)] {
+        let mut fixture = Fixture::new();
+        let call = serve_imported_list(&fixture, imported_list(true));
+        let conn = Connection::open(fixture.path("context.db")).unwrap();
+        assert_eq!(
+            crate::move_in::tag_floor(&conn, "opencode2", "oc-synthetic").unwrap(),
+            (0, 0)
+        );
+        if stored != 0 {
+            conn.execute(
+                "INSERT INTO tags(session_id,harness,message_id,type,tag_number) VALUES ('oc-synthetic','opencode2','oc-1','text',?1)",
+                [stored],
+            ).unwrap();
+        }
+        assert_eq!(fixture.settle(MOVE_CHECK, &call).await, Ok(ok_check()));
+        let moved = fixture.settle(MOVE_RUN, &call).await.unwrap();
+        assert_eq!(
+            moved["tag_checkpoint"], expected,
+            "source tag floor {stored}"
+        );
+        fixture.restart();
+        fixture.lists.lists.lock().unwrap().remove("list-imported");
+        let pages = fixture.pages();
+        assert_eq!(fixture.call(MOVE_RUN, &call).await, Ok(moved));
+        assert_eq!(
+            fixture.pages(),
+            pages,
+            "a new receipt needs no more list pages"
+        );
+    }
+}
+
+#[tokio::test]
+async fn move_run_replays_a_pre_upgrade_zero_checkpoint_from_the_sealed_list() {
+    let _serial = SERIAL.lock().await;
+    let mut fixture = Fixture::new();
+    let call = serve_imported_list(&fixture, imported_list(false));
+    assert_eq!(fixture.settle(MOVE_CHECK, &call).await, Ok(ok_check()));
+    let mut expected = fixture.settle(MOVE_RUN, &call).await.unwrap();
+    assert_eq!(expected["tag_checkpoint"], 0);
+
+    // The old parser ignored numbers altogether. Keeping the original
+    // progress and receipt checks that their message checksum still matches.
+    let call = serve_imported_list(&fixture, imported_list(true));
+    edit_record(
+        &fixture,
+        &record_key("opencode2", "oc-synthetic"),
+        |record| {
+            record.as_object_mut().unwrap().remove("list_tag_floor");
+            record["list_sha256"] = call["list"]["sha256"].clone();
+        },
+    );
+    fixture.restart();
+    expected["tag_checkpoint"] = 8.into();
+    let before = fixture.dump();
+    let pages = fixture.pages();
+    let replay = fixture.call(MOVE_RUN, &call).await.unwrap();
+    assert_eq!(result_bytes(&replay), result_bytes(&expected));
+    assert_eq!(fixture.pages(), pages + 1);
+    assert_eq!(fixture.dump(), before);
+
+    fixture.lists.lists.lock().unwrap().remove("list-imported");
+    assert_eq!(
+        fixture.call(MOVE_RUN, &call).await.unwrap_err().code,
+        list::LIST_GONE
+    );
+    assert_eq!(fixture.dump(), before);
+}
+
 /// One way to change a finished move's records: its name, the records'
 /// keys, and the change made to each.
 type Case<'a> = (&'static str, Vec<&'a str>, fn(&mut Value));
@@ -468,6 +572,7 @@ async fn the_stored_read_falls_back_when_any_field_of_a_finished_move_differs() 
             &fixture.path("context.db"),
             &fixture.path("sessions.db"),
             &params,
+            None,
         )
         .unwrap()
     };

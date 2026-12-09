@@ -537,12 +537,12 @@ fn pi_resume_keeps_original_alignment_after_summaries_commit() {
             entry: Some(i as u64 + 1),
             finished_summary: false,
             added: false,
+            numbers: Vec::new(),
             pi: Some(crate::move_renumber::PiRow {
                 kind: "message".into(),
                 role: Some(role.into()),
                 has_tool_call_id: role == "toolResult",
             }),
-            numbers: Vec::new(),
             parts: Vec::new(),
             source_parts: None,
         })

@@ -12,8 +12,10 @@ import {
     inspectCurateMemoryOperations,
 } from "../features/magic-context/dreamer/task-executor";
 import { leaseKeyFor } from "../features/magic-context/dreamer/task-registry";
+import { externalHistorianFailureReason } from "../features/magic-context/historian-failure-reason";
 import { getMemoryVerifications, insertMemory } from "../features/magic-context/memory";
 import { runMigrations } from "../features/magic-context/migrations";
+import { detectOverflow } from "../features/magic-context/overflow-detection";
 import { RescoreService } from "../features/magic-context/rescore-service";
 import { closeDatabase, openDatabase } from "../features/magic-context/storage";
 import { initializeDatabase } from "../features/magic-context/storage-db";
@@ -23,20 +25,26 @@ import {
     HiddenCompletionRefusal,
     type HiddenRunIdentity,
 } from "../hooks/magic-context/compartment-runner-types";
+import { buildHistorianFailureNotice } from "../hooks/magic-context/compartment-runner-validation";
 import {
     clearProducerModelObservations,
     observeProducerModelsForTest,
 } from "../hooks/magic-context/producer-window-test-support";
 import { createOpenCodeRescoreCarrier } from "../hooks/magic-context/rescore-driver";
-import { hiddenModelCooldowns } from "../shared/hidden-model-cooldown";
+import { HiddenModelCooldowns, hiddenModelCooldowns } from "../shared/hidden-model-cooldown";
+import { hiddenTerminalFailureLogFields } from "../shared/hidden-provider-failure";
+import { isTransientHiddenHistorianFailure } from "../shared/historian-transient-error";
 import * as logger from "../shared/logger";
 import { resolveHistorianModel } from "../shared/model-resolution";
 import {
     getPromptFailureDetail,
+    parseModelSuggestion,
     promptSyncWithValidatedOutputRetry,
 } from "../shared/model-suggestion-retry";
 import { Database } from "../shared/sqlite";
 import { createTestTempDir } from "../shared/test-temp-dir";
+import { dreamFailureCode } from "../shared/user-facing-codes";
+import { failureCases } from "./fixtures/hidden-completion-failure-cases";
 import * as nativeChildren from "./hidden-child-native";
 import {
     HIDDEN_CHILD_DEADLINE_GRACE_MS,
@@ -608,6 +616,175 @@ afterEach(() => {
     // The stub hands out the same child IDs in independent fixtures.
     __resetDisposedChildrenForTests();
 });
+
+describe("OpenCode 2 hidden terminal failure decisions", () => {
+    const terminals = [
+        "assistant+event",
+        "assistant without event",
+        "idle+event",
+        "idle without event",
+        "settled assistant error",
+    ] as const;
+    const providerStatusLikeIDs = [408, 413, 429, 500, 502, 503, 504, 520, 529].flatMap(
+        (status) => [`${status}-child`, `a${status}b`, `child-${status}`],
+    );
+
+    for (const shape of failureCases) {
+        test(shape.name, async () => {
+            let terminal: (typeof terminals)[number] = "assistant+event";
+            let id = "child";
+            const outcome = shape.name === "aborted message" ? "interrupted" : "failed";
+            const f = await setup("host-generation-1", {
+                writeRows(rows, sessionID) {
+                    const row = terminal.startsWith("idle")
+                        ? rows.appendIdle(sessionID, outcome, shape.error)
+                        : rows.append(sessionID, "", {
+                              error: shape.error,
+                              usage: false,
+                              ...(terminal === "settled assistant error"
+                                  ? { finish: "error" }
+                                  : { omitFinish: true, outcome }),
+                          });
+                    row.id = id;
+                    row.session_id = id;
+                },
+            });
+            try {
+                for (terminal of terminals) {
+                    if (terminal === "settled assistant error" && shape.error === undefined)
+                        continue;
+                    f.setEventSessionError(terminal.endsWith("+event") ? shape.error : undefined);
+                    const providerClass =
+                        terminal === "settled assistant error" ||
+                        (!shape.plain && terminal !== "idle without event");
+                    const expected = {
+                        retry: shape.retry ?? false,
+                        chain: shape.overflow ? "stop:overflow" : "next model",
+                        cooldownMs:
+                            terminal === "idle without event" ? null : (shape.cooldownMs ?? null),
+                        errorClass: providerClass ? "HiddenProviderError" : "Error",
+                        failureReason: [
+                            "exception",
+                            shape.reason,
+                            providerClass ? "class_HiddenProviderError" : undefined,
+                        ]
+                            .filter(Boolean)
+                            .join(":"),
+                        failureClass: "provider_error",
+                        historianNotice: "MC-H01",
+                        dreamNotice: "MC-D02",
+                        suggestion: shape.suggestion ?? null,
+                    };
+                    for (id of ["child", ...providerStatusLikeIDs]) {
+                        const handle = await f.executor.open(run);
+                        const error = await f.executor.attempt(handle, request()).then(
+                            () => {
+                                throw new Error("Expected a failing terminal row");
+                            },
+                            (failure: unknown) => failure,
+                        );
+                        await close(f.executor, handle, false);
+                        expect(await failureDecision(error), `${terminal}, id=${id}`).toEqual(
+                            expected,
+                        );
+                    }
+                }
+            } finally {
+                await f.executor.dispose();
+                f.db.close();
+            }
+        });
+    }
+
+    test("host TimeoutError stops without retrying a possibly running child", async () => {
+        // Even if the host includes transient-looking words, the error is the
+        // request timer, not a provider rejection of a completed attempt.
+        const error = new DOMException("Connection timeout", "TimeoutError");
+        expect(await failureDecision(error)).toMatchObject({
+            retry: false,
+            chain: "stop:other",
+            failureClass: "provider_timeout",
+            dreamNotice: "MC-D01",
+        });
+    });
+
+    test("status and retry delay are log fields, not part of the hidden error message", async () => {
+        const f = await setup("host-generation-1", {
+            writeRows(rows, sessionID) {
+                rows.appendIdle(sessionID, "failed", {
+                    type: "provider.rate-limit",
+                    status: 429,
+                    retryAfterMs: 120_000,
+                    message: "Rate limit reached",
+                });
+            },
+        });
+        try {
+            const handle = await f.executor.open(run);
+            const error = await f.executor
+                .attempt(handle, request())
+                .catch((failure: unknown) => failure);
+            expect(hiddenTerminalFailureLogFields(error)).toBe(" status=429 retry_after_ms=120000");
+            expect(String(error)).not.toContain("429");
+            expect(String(error)).not.toContain("120000");
+            expect(hiddenTerminalFailureLogFields(new Error("429"))).toBe("");
+        } finally {
+            await f.executor.dispose();
+            f.db.close();
+        }
+    });
+});
+
+async function failureDecision(error: unknown) {
+    const cooldowns = new HiddenModelCooldowns(() => 0);
+    cooldowns.record("mock/cheap", error);
+    const retry = isTransientHiddenHistorianFailure(error);
+    const overflow = detectOverflow(error).isOverflow;
+    const failureReason = externalHistorianFailureReason(error, "exception");
+    const suggestion = parseModelSuggestion(error)?.suggestion ?? null;
+    // Let the model chain decide. Both models throw so the chain
+    // reports a failure class whether it stops immediately or uses the fallback.
+    const models: string[] = [];
+    const fallback = "mock/fallback";
+    try {
+        await promptSyncWithValidatedOutputRetry(undefined, request(), {
+            fallbackModels: [fallback],
+            allowModelSuggestions: false,
+            transport: async ({ body }) => {
+                models.push(body.model?.modelID ?? "no model");
+                throw error;
+            },
+            fetchOutput: () => {
+                throw new Error("No failed attempt should read output");
+            },
+            validateOutput: () => {
+                throw new Error("No failed attempt should be validated");
+            },
+        });
+        throw new Error("Expected a failing model chain");
+    } catch (failure) {
+        const detail = getPromptFailureDetail(failure);
+        expect(detail).not.toBeNull();
+        return {
+            retry,
+            chain: models.includes("fallback")
+                ? "next model"
+                : overflow
+                  ? "stop:overflow"
+                  : "stop:other",
+            cooldownMs: cooldowns.live()[0]?.until ?? null,
+            errorClass: (error as Error).constructor.name,
+            failureReason,
+            failureClass: detail?.failureClass,
+            historianNotice: buildHistorianFailureNotice(1, String(error)).match(/MC-H\d+/)?.[0],
+            dreamNotice: detail && dreamFailureCode(detail.failureClass),
+            suggestion,
+        };
+    } finally {
+        hiddenModelCooldowns.succeeded("mock/cheap");
+        hiddenModelCooldowns.succeeded(fallback);
+    }
+}
 
 describe("OpenCode 2 hidden child completion", () => {
     const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -1726,6 +1903,109 @@ describe("OpenCode 2 hidden child completion", () => {
         }
     });
 
+    const retryIdentifiers = [429, 500, 502, 503, 529].flatMap((status) => [
+        `${status}-message`,
+        `message-${status}-more`,
+        `message-${status}`,
+        `fa${status}be`,
+    ]);
+
+    async function historianRequestsBeforeSettling(
+        providerError: unknown,
+        id: string,
+        failures: number,
+        terminalEvent = true,
+    ) {
+        let attempts = 0;
+        const state = await setup("host-generation-1", {
+            writeRows(rows, sessionID) {
+                if (++attempts <= failures) {
+                    const row = rows.appendIdle(sessionID, "failed", providerError);
+                    row.id = id;
+                    row.session_id = `ses_aut_${id}`;
+                } else {
+                    rows.append(
+                        sessionID,
+                        '<compartment start="1" end="2" title="Recovered"><p1>Summary</p1></compartment>',
+                    );
+                }
+            },
+        });
+        if (terminalEvent) state.setEventSessionError(providerError);
+        try {
+            const result = await runValidatedHistorianPass({
+                client: undefined,
+                hiddenCompletionExecutor: state.executor,
+                db: state.db,
+                parentSessionId: "v2-historian-retry-parent",
+                sessionDirectory: "/project",
+                prompt: "Summarize history",
+                chunk: {
+                    startIndex: 1,
+                    endIndex: 2,
+                    lines: [
+                        { ordinal: 1, messageId: "m1" },
+                        { ordinal: 2, messageId: "m2" },
+                    ],
+                },
+                priorCompartments: [],
+                sequenceOffset: 0,
+                dumpLabelBase: "v2-historian-retry",
+                model: "mock/cheap",
+            });
+            return { result, attempts, models: state.requests.map(({ model }) => model.id) };
+        } finally {
+            await state.executor.dispose();
+            state.db.close();
+        }
+    }
+
+    test.each(
+        retryIdentifiers,
+    )("OC2 historian does not retry for terminal row identifier %s", async (id) => {
+        const refusal = {
+            type: "provider.invalid-request",
+            status: 400,
+            message: "This model's maximum context length is 16384 tokens.",
+            response: { body: JSON.stringify({ error: { type: "context_length_exceeded" } }) },
+        };
+        const observed = await historianRequestsBeforeSettling(refusal, id, 1);
+        expect(observed.attempts).toBe(1);
+        expect(observed.result).toMatchObject({
+            ok: false,
+            failureReason: "exception:context_length_exceeded:class_HiddenProviderError",
+        });
+    });
+
+    test.each([
+        429, 503,
+    ])("OC2 historian still retries twice on provider HTTP %i", async (status) => {
+        const observed = await historianRequestsBeforeSettling(
+            { type: "provider.error", status, message: "The provider refused this attempt." },
+            "clean-message-id",
+            2,
+            false,
+        );
+        // A retry can send another prompt in the same child session after an idle-only failure.
+        expect(observed.models).toEqual(["cheap", "cheap", "cheap"]);
+        expect(observed.result.ok).toBe(true);
+    }, 20_000);
+
+    test("OC2 historian does not retry an explicit context refusal with transient-looking prose", async () => {
+        const observed = await historianRequestsBeforeSettling(
+            {
+                type: "provider.error",
+                status: 503,
+                message: "Retry later: upstream timeout; provider trace-429-ab.",
+                response: { body: JSON.stringify({ error: { code: "context_length_exceeded" } }) },
+            },
+            "clean-message-id",
+            1,
+        );
+        expect(observed.attempts).toBe(1);
+        expect(observed.result.ok).toBe(false);
+    });
+
     for (const streaming of [false, true]) {
         test(`OpenCode 2 dreamer ${streaming ? "streamed primary keeps its full timeout" : "silent primary is cut and fallback completes with a timed_out attempt row"}`, async () => {
             const f = await setup();
@@ -2500,7 +2780,7 @@ describe("OpenCode 2 hidden child completion", () => {
             await flush();
             expect(result()).toMatchObject({ status: "rejected" });
             await expect(failure).rejects.toThrow("outcome=failed");
-            await expect(failure).rejects.toThrow('"type":"idle"');
+            await expect(failure).rejects.toThrow("terminal=idle");
             expect(state.rows.latestIdleCalls - pollsBefore).toBe(1);
             await close(state.executor, handle, false);
 

@@ -17,7 +17,10 @@ import { resolveProjectIdentity } from "../../features/magic-context/memory/proj
 import { getMemoriesByProject } from "../../features/magic-context/memory/storage-memory";
 import { runMigrations } from "../../features/magic-context/migrations";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
-import { reserveProtectedTailDrainTokens } from "../../features/magic-context/storage-meta-persisted";
+import {
+    getHistorianFailureState,
+    reserveProtectedTailDrainTokens,
+} from "../../features/magic-context/storage-meta-persisted";
 import { getPendingOps } from "../../features/magic-context/storage-ops";
 import { getPrimerCandidatesForProject } from "../../features/magic-context/storage-primers";
 import { insertTag } from "../../features/magic-context/storage-tags";
@@ -647,6 +650,7 @@ describe("runCompartmentAgent wrapup controls", () => {
                     "historian publish refused: sequence=0 side=start missing_id=m-1",
                 ),
             );
+            expect(getHistorianFailureState(db, sessionId).failureCount).toBe(1);
             expect(logSpy).toHaveBeenCalledWith(
                 sessionId,
                 "historian output discarded: reason=dangling_boundary",

@@ -1,10 +1,36 @@
 import { expect, spyOn, test } from "bun:test";
 import { readSessionMeta } from "../../features/magic-context/storage-meta-session";
+import * as logger from "../../shared/logger";
 import { refreshModelLimitsFromApi } from "../../shared/models-dev-cache";
 import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 import { V2ContextRefusal } from "./refusal";
 
 const listModels = () => Promise.reject(new Error("host model catalog unavailable"));
+
+test("logs a listed selected model's rejected context on its first pass", async () => {
+    const f = await oc2ContextFixture(9805, {
+        area: "catalog-failure",
+        provider: "custom",
+        model: "listed-invalid-context",
+        limit: { context: 10_000_001, input: 70_000 },
+    });
+    const logs = spyOn(logger, "sessionLog");
+    try {
+        await f.pass();
+        const messages = () =>
+            logs.mock.calls
+                .map(([, message]) => message)
+                .filter((message) => message.includes("models-dev-cache: rejected catalog"));
+        expect(messages()).toEqual([
+            "models-dev-cache: rejected catalog limit.context 10000001 for custom/listed-invalid-context; using 70000 instead",
+        ]);
+        await f.pass();
+        expect(messages()).toHaveLength(1);
+    } finally {
+        logs.mockRestore();
+        await f.cleanup();
+    }
+});
 
 test("two turns are managed using the selected model window while its catalog rejects", async () => {
     const f = await oc2ContextFixture(980, {

@@ -375,12 +375,15 @@ for (const rows of [1, 600]) {
 			}
 			return statement;
 		});
-		const ready = track(
-			Promise.resolve(
-				ensurePiTagSnapshotReady(h.db, h.sessionId, new PiContextBudget()),
-			),
-		);
+		// Starting snapshot readiness can throw synchronously, which must not
+		// leave the prepare spy installed for the following tests.
+		let ready: ReturnType<typeof track> | undefined;
 		try {
+			ready = track(
+				Promise.resolve(
+					ensurePiTagSnapshotReady(h.db, h.sessionId, new PiContextBudget()),
+				),
+			);
 			await Promise.race([worker.entered, ready.promise]);
 			await hostTurn();
 			expect(ready.settled()).toBe(false);
@@ -388,7 +391,7 @@ for (const rows of [1, 600]) {
 		} finally {
 			worker.release();
 			try {
-				await ready.promise;
+				if (ready) await ready.promise;
 				expect(reads).toEqual([]);
 			} finally {
 				statements.mockRestore();

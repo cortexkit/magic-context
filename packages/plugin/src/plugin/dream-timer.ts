@@ -102,6 +102,7 @@ interface ProjectRegistration {
      * When set, the executor uses it instead of `client`.
      */
     hiddenCompletionExecutor?: HiddenCompletionExecutor;
+    shutdownSignal?: AbortSignal;
     /**
      * Finds the session a timer-started run's child session hangs under. A
      * timer run has no triggering session; see `DreamTaskExecutorDeps`.
@@ -691,6 +692,7 @@ async function sweepProject(
         // executor runs in THIS registration's own checkout (not a sibling
         // worktree the shared git:<sha> identity might resolve to).
         const executor = createDreamTaskExecutor({
+            manualShutdown: reg.shutdownSignal,
             client: reg.client,
             hiddenCompletionExecutor: reg.hiddenCompletionExecutor,
             findParentSessionId: reg.findParentSessionId,
@@ -720,6 +722,7 @@ async function sweepProject(
             db,
             projectIdentity: reg.projectIdentity,
             tasks: runtimeConfigs,
+            signal: reg.shutdownSignal,
             executor,
             projectMemoryEnabled: reg.memoryEnabled !== false,
             smartNotesEnabled: reg.smartNotesEnabled,

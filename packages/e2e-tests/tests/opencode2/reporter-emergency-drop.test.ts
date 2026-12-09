@@ -1,5 +1,6 @@
 import { openTestDb } from "../../src/test-db";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../../src/host-test";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
@@ -94,7 +95,7 @@ async function flush(host: Awaited<ReturnType<typeof spawnOpencode2>>, sessionID
     return typeof result.message === "string" ? result.message : "";
 }
 
-test("converted 750k session explicit flush exercises reporter emergency drop path", async () => {
+hostTest("converted 750k session explicit flush exercises reporter emergency drop path", async () => {
     const fixture = conversionFixture("reporter-emergency-drop-e2e");
     const mock = new MockProvider();
     const provider = await mock.start();
@@ -112,7 +113,7 @@ test("converted 750k session explicit flush exercises reporter emergency drop pa
             logLabel: "v1-reporter",
         });
         const sdk = await import("@opencode-ai/sdk");
-        const client1 = sdk.createOpencodeClient({ baseUrl: v1.url });
+        const client1 = sdk.createOpencodeClient({ baseUrl: v1.url, fetch: v1.fetch });
         const session = await client1.session.create({ query: { directory: fixture.cwd } });
         const sessionID = session.data?.id;
         if (!sessionID) throw new Error("v1 session create failed");

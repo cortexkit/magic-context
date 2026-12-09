@@ -920,17 +920,22 @@ describe("applyDeferredCompactionMarker — outcomes", () => {
         setPersistedCompactionMarkerState(db, "ses-lock", oldState);
 
         const path = opencodeDb.filename;
-        const probe = observeSqliteBusy(
-            (sql, method, connection) =>
-                method === "exec" && sql === "BEGIN IMMEDIATE" && connection.filename === path,
-        );
-        // Candidate discovery must be ready before we test writer admission.
-        // The controlled clock stops its watchdog, so discovery can only
-        // finish with the worker's reply and never by a timeout.
-        const clock = startSqliteRetryClock();
+        let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+        let clock: ReturnType<typeof startSqliteRetryClock> | undefined;
         let locker: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
-        const logged = spyOn(logger, "log").mockImplementation(() => {});
+        let restoreLog: (() => void) | undefined;
         try {
+            const probe = observeSqliteBusy(
+                (sql, method, connection) =>
+                    method === "exec" && sql === "BEGIN IMMEDIATE" && connection.filename === path,
+            );
+            probeToRestore = probe;
+            // Candidate discovery must be ready before we test writer admission.
+            // The controlled clock stops its watchdog, so discovery can only
+            // finish with the worker's reply and never by a timeout.
+            clock = startSqliteRetryClock();
+            const logged = spyOn(logger, "log").mockImplementation(() => {});
+            restoreLog = () => logged.mockRestore();
             expect(await prepareCompactionMarkerCandidates("ses-lock")).toBe(true);
             locker = await startGatedSqliteWriteLocker(path);
             const outcome = applyDeferredOriginal(db, "ses-lock", makePending(), dataHome);
@@ -965,12 +970,15 @@ describe("applyDeferredCompactionMarker — outcomes", () => {
             ).toBe("applied");
             expect(getPersistedCompactionMarkerState(db, "ses-lock")?.boundaryOrdinal).toBe(10);
         } finally {
-            logged.mockRestore();
-            locker?.release();
-            await locker?.exited;
-            closeQuietly(opencodeDb);
-            probe.restore();
-            clock.restore();
+            try {
+                locker?.release();
+                await locker?.exited;
+            } finally {
+                restoreLog?.();
+                clock?.restore();
+                probeToRestore?.restore();
+                closeQuietly(opencodeDb);
+            }
         }
     });
 

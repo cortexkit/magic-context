@@ -16,6 +16,7 @@ import {
 import { homedir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { hostExtractCache } from '../host-extract-cache';
+import { HostExitedError, observeHostExit } from "../host-exit";
 import { pinMockAgents } from "../mock-routing";
 import { seedModelsCatalog } from "../models-catalog";
 import { prepareContextDatabase } from "../prepare-context-db";
@@ -587,11 +588,10 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 			},
 		);
 		if (child.pid) groups.add(child.pid);
+		const exit = observeHostExit(child, "OpenCode 2", schemaGuard.version);
 		let stdout = "";
 		let stderr = "";
-		const exited = new Promise<void>((resolveExit) =>
-			child.once("close", () => resolveExit()),
-		);
+		child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
 		let hostStopped = false;
 		const stopHost = async () => {
 			if (hostStopped) return;
@@ -603,11 +603,20 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 			} catch (error) {
 				safetyError = error;
 			}
-			if (child.pid) killGroup(child.pid);
-			await exited;
+			const groupGone = safetyError instanceof ProcessGroupGone;
+			const failure = groupGone ? await exit.confirmExit(safetyError) : undefined;
+			if (child.pid && child.exitCode === null && child.signalCode === null) {
+				exit.beginTeardown();
+				exit.markSignalled();
+				if (groupGone) child.kill("SIGKILL");
+				else killGroup(child.pid);
+			}
+			await exit.closed;
 			if (child.pid) groups.delete(child.pid);
 			assertWriteFenceUnchanged(fence);
-			if (safetyError) throw safetyError;
+			if (failure) {
+				if (!exit.inTestAttempt) throw failure;
+			} else if (safetyError) throw safetyError;
 			if (existsSync(schemaTrace)) {
 				const failures = readFileSync(schemaTrace, "utf8").split("\n").filter((line) => line.startsWith("FAIL "));
 				if (failures.length) throw new Error(`OC2 LLM schema guard rejected returned drafts:\n${failures.join("\n")}`);
@@ -652,13 +661,8 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 							resolveReady(value);
 						}
 					});
-					child.stderr.on("data", (chunk) => {
-						stderr += chunk.toString();
-					});
 					child.once("error", (error) => finish(error));
-					child.once("close", (code) =>
-						finish(new Error(`v2 exited ${code}\n${stdout}\n${stderr}`)),
-					);
+					void exit.closed.then((facts) => finish(new HostExitedError(facts)));
 				},
 			);
             const readinessClient = OpenCode.make({
@@ -666,7 +670,7 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
                 headers: { authorization: `Basic ${btoa(`opencode:${ready.password}`)}` },
             });
             await awaitOpenCode2Transport(options.waitForTransport ?? true,
-                (signal) => readinessClient.plugin.list({ location: { directory: fixture.cwd } }, { signal }), {
+                (signal) => exit.transport(() => readinessClient.plugin.list({ location: { directory: fixture.cwd } }, { signal })), {
                     log: (line) => { stderr += `${line}\n`; console.error(line); },
                 });
 			if (child.pid) inspectOpenFiles(child.pid, fixture.root, fixture.env);
@@ -686,8 +690,9 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 				pluginLog: () => readPluginLog(fixture.env),
 			};
 		} catch (error) {
+			const failure = error instanceof ProcessGroupGone ? await exit.confirmExit(error) : undefined;
 			await stop();
-			throw error;
+			throw failure ?? error;
 		}
 	} catch (error) {
 		if (!options.existingIsolation) cleanupE2ETempDir(fixture.root);
@@ -749,6 +754,8 @@ export interface GroupInventorySource {
 	state(pid: string): string | undefined;
 }
 
+export class ProcessGroupGone extends Error {}
+
 const systemGroupInventory: GroupInventorySource = {
 	members(group) {
 		const ps = spawnSync("ps", ["-axo", "pid=,pgid=,stat="], { encoding: "utf8", windowsHide: true });
@@ -785,7 +792,7 @@ export function inventoryProcessGroup(
 	source: GroupInventorySource = systemGroupInventory,
 ): string {
 	const running = source.members(group).filter(([, state]) => !holdsNoFiles(state));
-	if (!running.length) throw new Error(`${label} process group disappeared before fd inspection`);
+	if (!running.length) throw new ProcessGroupGone(`${label} process group disappeared before fd inspection`);
 	let inventory = "";
 	let read = 0;
 	for (const [pid] of running) {
@@ -797,7 +804,7 @@ export function inventoryProcessGroup(
 			throw new Error(`Cannot inspect ${label} open files of process ${pid}: ${result.stderr}`);
 		}
 	}
-	if (!read) throw new Error(`${label} process group exited during fd inspection`);
+	if (!read) throw new ProcessGroupGone(`${label} process group exited during fd inspection`);
 	return inventory;
 }
 

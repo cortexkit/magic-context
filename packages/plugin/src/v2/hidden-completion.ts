@@ -15,6 +15,12 @@ import type {
 } from "../hooks/magic-context/compartment-runner-types";
 import { HiddenCompletionRefusal } from "../hooks/magic-context/compartment-runner-types";
 import { estimateTokens } from "../hooks/magic-context/read-session-formatting";
+import {
+    hiddenProviderDetail,
+    hiddenProviderFailure,
+    hiddenTerminalFailure,
+    withHiddenTerminalFailure,
+} from "../shared/hidden-provider-failure";
 import { recordHiddenVariantWarning } from "../shared/hidden-variant-warnings";
 import { needsBlockedRead } from "../shared/hidden-zen-read";
 import { log } from "../shared/logger";
@@ -34,7 +40,6 @@ import { subagentTemperature } from "../shared/subagent-temperature";
 import { createNativeHiddenChildren, isSessionNotFound } from "./hidden-child-native";
 import {
     assistantOutcome,
-    errorText,
     type HiddenChildHost,
     type HiddenChildLifecycle,
     type HiddenChildModel,
@@ -541,6 +546,22 @@ function isProviderFailure(error: unknown): boolean {
     );
 }
 
+function terminalFailure(
+    outcome: "failed" | "interrupted",
+    terminal: "idle" | "assistant",
+    sessionError: unknown,
+    rowError: unknown,
+): Error {
+    // Both errors can explain the refusal, but only the session/assistant error
+    // determines how to retire the child and whether its model enters cooldown.
+    const facts = hiddenProviderFailure(sessionError, rowError);
+    const detail = `outcome=${outcome}; terminal=${terminal}; ${hiddenProviderDetail(facts) || "no provider detail"}`;
+    const error = isProviderFailure(sessionError)
+        ? new HiddenProviderError(detail, { hostError: sessionError })
+        : new Error(`Hidden completion failed: ${detail}`, { cause: sessionError });
+    return withHiddenTerminalFailure(error, facts);
+}
+
 async function awaitAssistantRow(
     openReader: () => HiddenChildRows & { close?: () => void },
     readSessionError: () => Promise<unknown>,
@@ -582,16 +603,7 @@ async function awaitAssistantRow(
             }
             if (outcome === "failed" || outcome === "interrupted") {
                 const sessionError = (await readSessionError()) ?? newAssistant?.data.error;
-                const details = [
-                    `outcome=${outcome}`,
-                    `terminal_row=${errorText(newIdle)}`,
-                    `session_error=${sessionError === undefined ? "unavailable" : errorText(sessionError)}`,
-                ];
-                throw sessionError === undefined || !isProviderFailure(sessionError)
-                    ? new Error(`Hidden completion failed: ${details.join("; ")}`, {
-                          cause: sessionError,
-                      })
-                    : new HiddenProviderError(details.join("; "), { hostError: sessionError });
+                throw terminalFailure(outcome, "idle", sessionError, newIdle.data.error);
             }
             if (outcome === "succeeded" && newAssistant) return { row: newAssistant };
         }
@@ -599,22 +611,17 @@ async function awaitAssistantRow(
             const outcome = assistantOutcome(newAssistant);
             if (outcome === "failed" || outcome === "interrupted") {
                 const sessionError = (await readSessionError()) ?? newAssistant.data.error;
-                const details = [
-                    `outcome=${outcome}`,
-                    `terminal_row=${errorText(newAssistant)}`,
-                    `session_error=${sessionError === undefined ? "unavailable" : errorText(sessionError)}`,
-                ];
-                throw sessionError === undefined || !isProviderFailure(sessionError)
-                    ? new Error(`Hidden completion failed: ${details.join("; ")}`, {
-                          cause: sessionError,
-                      })
-                    : new HiddenProviderError(details.join("; "), { hostError: sessionError });
+                throw terminalFailure(outcome, "assistant", sessionError, newAssistant.data.error);
             }
             if (newAssistant.data.error !== undefined) {
-                throw new HiddenProviderError(errorText(newAssistant.data.error), {
-                    settled: typeof newAssistant.data.finish === "string",
-                    hostError: newAssistant.data.error,
-                });
+                const facts = hiddenProviderFailure(newAssistant.data.error);
+                throw withHiddenTerminalFailure(
+                    new HiddenProviderError(hiddenProviderDetail(facts), {
+                        settled: typeof newAssistant.data.finish === "string",
+                        hostError: newAssistant.data.error,
+                    }),
+                    facts,
+                );
             }
             if (typeof newAssistant.data.finish === "string" || outcome === "succeeded") {
                 return { row: newAssistant };
@@ -1445,6 +1452,10 @@ export async function createV2HiddenCompletionExecutor(
                     run.unsettledFailure = true;
                 }
                 const dispatchedTimeout = dispatched && isPromptTimeoutError(error);
+                const terminal = hiddenTerminalFailure(error);
+                const timedOutText = terminal
+                    ? terminal.messages.some((message) => message.includes("timed out"))
+                    : error instanceof Error && error.message.includes("timed out");
                 if (error instanceof HiddenSetupTimeout) {
                     retireFailedSetup(error);
                 } else if (
@@ -1456,11 +1467,7 @@ export async function createV2HiddenCompletionExecutor(
                     void interruptAndRetire(run, "prompt-timeout");
                 } else if (request.signal?.aborted && !run.retired) {
                     await stopWithinWork("prompt-aborted");
-                } else if (
-                    !run.retired &&
-                    (dispatchedTimeout ||
-                        (error instanceof Error && error.message.includes("timed out")))
-                ) {
+                } else if (!run.retired && (dispatchedTimeout || timedOutText)) {
                     if (dispatchedTimeout) noteTimedOutHiddenChild(run.child.id);
                     await stopWithinWork("prompt-timeout");
                 } else if (

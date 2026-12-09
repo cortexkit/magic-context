@@ -27,6 +27,7 @@ import { hasCleanLkgRecoveryFence } from ${JSON.stringify(join(import.meta.dir, 
 import { __test as decisions } from ${JSON.stringify(join(import.meta.dir, "../../plugin/src/features/magic-context/transform-decision-log.ts"))};
 import { updateSessionMeta } from ${JSON.stringify(join(import.meta.dir, "../../plugin/src/features/magic-context/storage.ts"))};
 import { Database } from ${JSON.stringify(join(import.meta.dir, "../../plugin/src/shared/sqlite.ts"))};
+import { beginTestWriterLock } from ${JSON.stringify(join(import.meta.dir, "../../plugin/src/shared/sqlite-writer-lock-test-support.ts"))};
 const dir = ${JSON.stringify(dir)};
 const sessionId = 'review-lost-receipt';
 const db = createTestDb(dir + '/context.db');
@@ -78,7 +79,7 @@ await new Promise(resolve => setImmediate(resolve));
 flushPiServedArrayLedger();
 ${loss === "clean restart" ? `console.log('WITNESS ' + JSON.stringify({messages:first.messages})); process.exit(0);` : ""}
 const locker = new Database(dir + '/context.db');
-locker.exec('BEGIN IMMEDIATE');
+await beginTestWriterLock(locker);
 const result = await pass(raw, ['head', 'tail']);
 ${loss === "swallowed diagnostic write" ? `spyOn(permissions, 'writeStorageFileSync').mockImplementation(() => { throw new Error('diagnostic disk failure'); }); flushPiServedArrayLedger();` : ""}
 console.log('WITNESS ' + JSON.stringify({ messages: result.messages, diagnosticFailures: ledger.getDiagnostics().swallowedWriteCount }));

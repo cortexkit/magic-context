@@ -48,6 +48,7 @@ import {
 	piChainResponse,
 	piExpandChainedRequest,
 	piPreparedHistory,
+	piRestoreCodexFullInput,
 } from "./pi-dispatch-chain";
 import {
 	piCursorConversation,
@@ -485,6 +486,7 @@ export function registerPiGuardedContext(
 		| Promise<void>,
 	options: {
 		compactionOff?: (ctx: ExtensionContext) => boolean;
+		onPassStart?: (sessionId: string, budget: PiContextBudget) => void;
 		onRefusal?: (
 			ctx: ExtensionContext,
 			budget: PiContextBudget,
@@ -796,8 +798,24 @@ export function registerPiGuardedContext(
 				operations.set(key, operation);
 			}
 			const active = operation;
-			const isCurrent = () => operations.get(key) === active;
 			const budget = active.pass ?? new PiContextBudget();
+			return admitDispatch(payload, ctx, key, active, budget);
+		});
+
+		function admitDispatch(
+			payload: unknown,
+			ctx: ExtensionContext,
+			key: string | object,
+			active: Operation,
+			budget: PiContextBudget,
+			restored?: { error?: Error },
+		): object | undefined {
+			const signal = (ctx as { signal?: AbortSignal }).signal;
+			const isCurrent = () =>
+				operations.get(key) === active && (!restored || active.pass === budget);
+			// OMP assigns the full input after its request hook returns. A late
+			// replacement must not admit or mark a newer pass as refused.
+			if (restored && !isCurrent()) return piRefusedPayload(RETRY_MESSAGE);
 			// Later callbacks for an already-refused context pass must still block serialization.
 			// Emit one notice, rather than wrapping the previous "provider dispatch"
 			// stage into itself on each attempt and repeatedly asking for a resend.
@@ -807,6 +825,9 @@ export function registerPiGuardedContext(
 			let missingCodexResponse = false;
 			let refusalOrigin: "agent_end" | undefined;
 			try {
+				if (restored && (signal ? signal.aborted : budget.isCancelled()))
+					throw new Error("request cancelled before full input was restored");
+				if (restored?.error) throw restored.error;
 				if (!active.pass)
 					throw new Error("no context pass ran for this operation");
 				// Judge this operation's latest pass from operation state only, not
@@ -848,6 +869,12 @@ export function registerPiGuardedContext(
 				let checked: unknown = managed;
 				let chainInput: readonly unknown[] | undefined;
 				if (chained) {
+					if (active.preparedHistory?.sendImageTailFull)
+						return piRestoreCodexFullInput(
+							managed as Record<string, unknown>,
+							(full, error) =>
+								admitDispatch(full, ctx, key, active, budget, { error }),
+						);
 					const expanded = piExpandChainedRequest(
 						managed as Record<string, unknown>,
 						chained,
@@ -1041,7 +1068,7 @@ export function registerPiGuardedContext(
 				);
 				return piRefusedPayload(active.refusalMessage);
 			}
-		});
+		}
 	}
 	// Stock Pi has no managed-shape fence, but a failed preparation must
 	// not fall through its exception-swallowing request hook either.
@@ -1115,6 +1142,7 @@ export function registerPiGuardedContext(
 			owner,
 		);
 		budget.assertOwner = assertOwner;
+		if (typeof key === "string") options.onPassStart?.(key, budget);
 		try {
 			// Do not start storage work for the post-tool context hook that Pi may
 			// invoke while the cancelled run is unwinding.

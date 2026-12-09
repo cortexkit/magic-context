@@ -2,12 +2,16 @@ import { expect, spyOn, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { log } from "./logger";
 import {
     beginSqliteWriterAsync,
     Database,
     guardSqliteTransformPass,
+    indexCoordinationInput,
+    registerSqliteDiagnosticSink,
     SqliteAcquisitionBusyError,
     withAsyncPrivilegedWriter,
+    withIndexChunk,
     withPrivilegedWriter,
     withSqliteBackgroundWriter,
     withSqliteTransformPass,
@@ -42,16 +46,22 @@ async function withHeldWriter(
         rows: () => unknown;
     }) => Promise<void>,
 ) {
-    const probe = observeSqliteBusy(
-        (sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE",
-    );
-    const { db, path, close } = fixture();
-    const locker = await startGatedSqliteWriteLocker(path);
-    const release = async () => {
-        locker.release();
-        expect(await locker.exited).toBe(0);
-    };
+    let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+    let opened: ReturnType<typeof fixture> | undefined;
+    let holder: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
     try {
+        const probe = observeSqliteBusy(
+            (sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE",
+        );
+        probeToRestore = probe;
+        opened = fixture();
+        const { db, path } = opened;
+        const locker = await startGatedSqliteWriteLocker(path);
+        holder = locker;
+        const release = async () => {
+            locker.release();
+            expect(await locker.exited).toBe(0);
+        };
         await run({
             db,
             timeouts: probe.timeouts,
@@ -60,10 +70,13 @@ async function withHeldWriter(
             rows: () => db.prepare("SELECT * FROM result").all(),
         });
     } finally {
-        locker.release();
-        await locker.exited;
-        close();
-        probe.restore();
+        try {
+            holder?.release();
+            await holder?.exited;
+            opened?.close();
+        } finally {
+            probeToRestore?.restore();
+        }
     }
 }
 
@@ -118,6 +131,128 @@ test("foreground admission keeps the loop ticking while a separate writer holds 
             clock.restore();
         }
     });
+});
+
+function holdMaintenancePermit() {
+    const gate = Promise.withResolvers<void>();
+    const held = withIndexChunk(indexCoordinationInput(), () => gate.promise);
+    return async () => {
+        gate.resolve();
+        await held;
+    };
+}
+
+for (const scenario of ["permit free", "permit held", "budget exhausted"] as const) {
+    test(`writer admission retries a busy BEGIN (${scenario})`, async () => {
+        await withHeldWriter(async ({ db, timeouts, release, write, rows }) => {
+            const releasePermit = scenario === "permit free" ? undefined : holdMaintenancePermit();
+            const exhausted = scenario === "budget exhausted";
+            const backoff = Promise.withResolvers<"backoff">();
+            const clock = startSqliteRetryClock((delay) => {
+                if (delay === 500) backoff.resolve("backoff");
+            });
+            const abort = new AbortController();
+            const diagnostics: string[] = [];
+            const retries: SqliteAcquisitionBusyError[] = [];
+            registerSqliteDiagnosticSink((line) => diagnostics.push(line));
+            const operation = () => {
+                write();
+                return "managed";
+            };
+            const pending = withAsyncPrivilegedWriter(
+                db,
+                releasePermit ? async () => operation() : operation,
+                {
+                    signal: abort.signal,
+                    budgetMs: exhausted ? 501 : 1000,
+                    beforeRetry: (error) => {
+                        retries.push(error);
+                    },
+                },
+            );
+            const outcome = pending.then(
+                (value) => ({ value }),
+                (error: unknown) => ({ error }),
+            );
+            try {
+                expect(timeouts).toEqual(releasePermit ? [] : [25]);
+                if (releasePermit) {
+                    await releasePermit();
+                    await clock.advance(1);
+                }
+                // Race the scheduled backoff against premature rejection so a lost
+                // retry fails here instead of leaving the test waiting on a timer.
+                const next = await Promise.race([backoff.promise, outcome]);
+                expect({ next, begins: timeouts.length, retries: retries.length }).toEqual({
+                    next: "backoff",
+                    begins: 1,
+                    retries: 1,
+                });
+                expect(rows()).toEqual([]);
+                if (!exhausted) await release();
+                await clock.advance(500);
+                if (exhausted) {
+                    await expect(pending).rejects.toBeInstanceOf(SqliteAcquisitionBusyError);
+                    expect(timeouts).toEqual([25, 0]);
+                    expect(retries).toHaveLength(2);
+                    expect(rows()).toEqual([]);
+                    expect(diagnostics.filter((line) => line.includes("outcome=busy"))).toEqual([
+                        expect.stringContaining("acquire_ms=501 attempts=2 outcome=busy"),
+                    ]);
+                } else {
+                    expect(await pending).toBe("managed");
+                    expect(timeouts).toEqual([25, 25]);
+                    expect(retries).toHaveLength(1);
+                    expect(rows()).toEqual([{ value: "once" }]);
+                }
+            } finally {
+                abort.abort();
+                await releasePermit?.();
+                await clock.advance(1);
+                await outcome;
+                clock.restore();
+                registerSqliteDiagnosticSink(log);
+            }
+        });
+    });
+}
+
+test("writer admission does not retry a callback throw after waiting for the permit", async () => {
+    const { db, close } = fixture();
+    const releasePermit = holdMaintenancePermit();
+    const clock = startSqliteRetryClock();
+    const busy = new SqliteAcquisitionBusyError(new Error("nested BEGIN"));
+    let callbacks = 0;
+    let retries = 0;
+    const pending = withAsyncPrivilegedWriter(
+        db,
+        () => {
+            callbacks++;
+            db.exec("INSERT INTO result VALUES ('rolled back')");
+            throw busy;
+        },
+        {
+            budgetMs: 1,
+            beforeRetry: () => {
+                retries++;
+            },
+        },
+    );
+    void pending.catch(() => {});
+    try {
+        expect(callbacks).toBe(0);
+        await releasePermit();
+        await clock.advance(1);
+        await expect(pending).rejects.toBe(busy);
+        expect({ callbacks, retries }).toEqual({ callbacks: 1, retries: 0 });
+        expect(db.prepare("SELECT * FROM result").all()).toEqual([]);
+    } finally {
+        await releasePermit();
+        await clock.advance(1);
+        await pending.catch(() => {});
+        clock.restore();
+        close();
+    }
 });
 
 test("a foreground in-pass writer has bounded 2000ms tolerance and restores its timeout", async () => {

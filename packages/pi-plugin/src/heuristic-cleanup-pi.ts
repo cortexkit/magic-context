@@ -71,6 +71,10 @@ import type { TagTarget } from "@magic-context/core/hooks/magic-context/tag-mess
 import { stripTagPrefix } from "@magic-context/core/hooks/magic-context/tag-part-guards";
 import { sessionLog } from "@magic-context/core/shared/logger";
 import type { TranscriptPart } from "@magic-context/core/shared/transcript";
+import {
+	type PiRichTextRowsSnapshot,
+	withoutRichTextRenderedTargets,
+} from "./rich-text-rows-pi";
 
 /**
  * Same DEDUP_SAFE_TOOLS list OpenCode uses. Read-only tools whose
@@ -168,6 +172,11 @@ export interface PiHeuristicCleanupConfig {
 	 * for forwarding this only for primary sessions where caveman is enabled.
 	 */
 	caveman?: CavemanCleanupConfig;
+	/**
+	 * Rich-text user rows as the host handed them over: the rows whose text
+	 * passes 2 and 4 must leave alone (rich-text-rows-pi.ts).
+	 */
+	richTextRows?: PiRichTextRowsSnapshot;
 }
 
 /**
@@ -721,6 +730,18 @@ export function applyPiHeuristicCleanup(
 	}
 
 	// ── Pass 2: strip system injections from message tags ─────────────
+	// Passes 2 and 4 change text inside a message, which a rich-text user
+	// message whose list the settle step keeps (or leaves alone) cannot carry
+	// (see rich-text-rows-pi.ts), so they skip such a message.
+	const innerEditTargets = routine
+		? withoutRichTextRenderedTargets(
+				targets,
+				tags,
+				piMessages,
+				resolveStableId,
+				config.richTextRows,
+			)
+		: targets;
 	if (routine) {
 		let existingDecisions: Set<string> | undefined;
 		db.transaction(() => {
@@ -729,7 +750,7 @@ export function applyPiHeuristicCleanup(
 				if (tag.tagNumber > protectedCutoff) continue;
 				if (tag.type !== "message") continue;
 
-				const target = targets.get(tag.tagNumber);
+				const target = innerEditTargets.get(tag.tagNumber);
 				if (!target) continue;
 
 				const content = target.getContent?.();
@@ -890,7 +911,7 @@ export function applyPiHeuristicCleanup(
 		const cavemanResult = applyCavemanCleanup(
 			sessionId,
 			db,
-			targets,
+			innerEditTargets,
 			cavemanTags,
 			{
 				enabled: true,

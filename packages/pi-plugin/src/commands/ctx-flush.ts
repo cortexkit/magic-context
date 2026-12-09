@@ -1,9 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import { getPendingOps } from "@magic-context/core/features/magic-context/storage";
-import { executeFlush } from "@magic-context/core/hooks/magic-context/execute-flush";
+import { executeFlushCounted } from "@magic-context/core/hooks/magic-context/execute-flush";
 import { COMPACTION_OFF_COMMAND_UNAVAILABLE } from "../compaction-off-pi";
 import {
+	notePiFlushedChange,
 	notePiFlushedToolTags,
 	signalPiHistoryRefresh,
 	signalPiPendingMaterialization,
@@ -44,16 +45,20 @@ export function registerCtxFlushCommand(
 			}
 
 			const pendingBefore = getPendingOps(deps.db, sessionId).length;
-			const result = executeFlush(deps.db, sessionId, {
-				deferToTransform: deps.signedThinkingHold === "on",
-				...(!isPiAnthropicMessagesRoute(
-					ctx.model?.provider,
-					ctx.model?.api,
-				) && {
-					onToolDrops: (tags: readonly number[]) =>
-						notePiFlushedToolTags(sessionId, tags),
-				}),
-			});
+			const { message: result, dropped } = executeFlushCounted(
+				deps.db,
+				sessionId,
+				{
+					deferToTransform: deps.signedThinkingHold === "on",
+					...(!isPiAnthropicMessagesRoute(
+						ctx.model?.provider,
+						ctx.model?.api,
+					) && {
+						onToolDrops: (tags: readonly number[]) =>
+							notePiFlushedToolTags(sessionId, tags),
+					}),
+				},
+			);
 
 			// Mirrors OpenCode `hook.ts:438-441` `onFlush`: explicit
 			// flush is a "force everything to refresh" semantic, so we
@@ -76,6 +81,9 @@ export function registerCtxFlushCommand(
 			//      turn.
 			signalPiHistoryRefresh(sessionId);
 			signalPiPendingMaterialization(sessionId);
+			// The drops are already saved and every pass renders them, so the pass
+			// that carries this flush is not held for signed thinking.
+			if (dropped > 0) notePiFlushedChange(sessionId);
 			signalPiSystemPromptRefresh(sessionId);
 
 			const text =

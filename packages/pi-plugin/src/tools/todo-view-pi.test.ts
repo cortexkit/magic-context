@@ -1,12 +1,25 @@
 import { beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { join } from "node:path";
 import type {
 	ExtensionCommandContext,
 	ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import {
+	getOrCreateSessionMeta,
+	updateSessionMeta,
+} from "@magic-context/core/features/magic-context/storage";
+import * as logger from "@magic-context/core/shared/logger";
+import { Database } from "@magic-context/core/shared/sqlite";
+import {
+	cleanupTestTempDir,
+	createTestTempDir,
+} from "@magic-context/core/shared/test-temp-dir";
+import { createTestDb } from "../test-utils.test";
+import {
 	__resetTodoSnapshotsForTests,
 	getTodoSnapshot,
 	registerTodoOverlay,
+	registerTodoStateLifecycle,
 	registerTodosCommand,
 	rememberTodowriteToolCallTodos,
 	setTodoSnapshot,
@@ -51,6 +64,130 @@ function widgetFactory(call: unknown[]) {
 beforeEach(() => {
 	__resetTodoSnapshotsForTests();
 });
+
+describe("optional todo startup reads", () => {
+	const skipped = "session_start: todo state read skipped (storage busy)";
+	type RegisterTodoLifecycle = typeof registerTodoStateLifecycle;
+	const handlers: ["state" | "overlay", RegisterTodoLifecycle][] = [
+		["state", registerTodoStateLifecycle],
+		["overlay", registerTodoOverlay],
+	];
+
+	function startFixture(db: Database, register: RegisterTodoLifecycle) {
+		const sessionId = "todo-startup-read";
+		const ui = makeUi();
+		const registered = new Map<
+			string,
+			(event: unknown, ctx: unknown) => unknown
+		>();
+		register(
+			{ on: (event, handler) => registered.set(event, handler as never) },
+			{
+				readLastTodoState: (id) => getOrCreateSessionMeta(db, id).lastTodoState,
+			},
+		);
+		const start = registered.get("session_start");
+		if (!start) throw new Error("missing todo startup handler");
+		return {
+			...ui,
+			sessionId,
+			async start() {
+				return start({ type: "session_start" }, commandCtx(sessionId, ui.ui));
+			},
+		};
+	}
+
+	it.each(
+		handlers,
+	)("%s skips a busy startup read and restores saved todos on the next start", async (kind, register) => {
+		const { dir } = createTestTempDir("pi-todo-startup-");
+		const path = join(dir, "context.db");
+		const db = createTestDb(path);
+		const writer = new Database(path);
+		const log = spyOn(logger, "sessionLog");
+		try {
+			const f = startFixture(db, register);
+			const cached = [
+				{ id: "old", content: "Keep the cached list", status: "pending" },
+			];
+			const todos = [
+				{ id: "next", content: "Show the saved list", status: "pending" },
+			];
+			const saved = JSON.stringify(todos);
+			setTodoSnapshot(f.sessionId, cached);
+			db.exec("PRAGMA busy_timeout=1");
+			writer.exec("BEGIN IMMEDIATE");
+			// The startup connection cannot see the row until the other writer
+			// commits. Its usual attempt to create the row hits the writer lock.
+			updateSessionMeta(writer, f.sessionId, { lastTodoState: saved });
+			await f.start();
+			expect(
+				log.mock.calls.filter(
+					([id, line]) => id === f.sessionId && line === skipped,
+				),
+			).toHaveLength(1);
+			expect(f.notifyCalls).toEqual([]);
+			expect(getTodoSnapshot(f.sessionId).todos).toEqual(cached);
+			writer.exec("COMMIT");
+			await f.start();
+			expect(getOrCreateSessionMeta(db, f.sessionId).lastTodoState).toBe(saved);
+			expect(getTodoSnapshot(f.sessionId).todos).toEqual(todos);
+			expect(f.notifyCalls).toEqual([]);
+			if (kind === "overlay") {
+				const call = f.setWidgetCalls.at(-1);
+				if (!call) throw new Error("todo overlay was not shown");
+				const widget = widgetFactory(call)(
+					{ requestRender: () => undefined },
+					identityTheme,
+				);
+				expect(widget.render(120).join("\n")).toContain("Show the saved list");
+			} else {
+				const commands = new Map<
+					string,
+					{
+						handler: (
+							args: string,
+							ctx: ExtensionCommandContext,
+						) => Promise<void>;
+					}
+				>();
+				registerTodosCommand({
+					registerCommand: (name, command) => commands.set(name, command),
+				} as never);
+				await commands.get("todos")?.handler("", commandCtx(f.sessionId, f.ui));
+				expect(f.notifyCalls).toEqual([
+					[expect.stringContaining("Show the saved list"), "info"],
+				]);
+			}
+		} finally {
+			log.mockRestore();
+			writer.close();
+			db.close();
+			cleanupTestTempDir(dir);
+		}
+	});
+
+	it.each(
+		handlers,
+	)("%s still rejects a non-busy startup read error", async (_kind, register) => {
+		const db = createTestDb();
+		const log = spyOn(logger, "sessionLog");
+		try {
+			const f = startFixture(db, register);
+			db.exec(`CREATE TEMP TRIGGER fail_pi_todo_restore BEFORE INSERT ON session_meta
+				BEGIN SELECT RAISE(ABORT, 'fixture rejected todo startup read'); END`);
+			await expect(f.start()).rejects.toThrow(
+				"fixture rejected todo startup read",
+			);
+			expect(log.mock.calls.some(([, line]) => line === skipped)).toBe(false);
+			expect(f.notifyCalls).toEqual([]);
+		} finally {
+			log.mockRestore();
+			db.close();
+		}
+	});
+});
+
 describe("todowrite tool rendering", () => {
 	it("renders glyph lines while preserving the exact JSON text result", async () => {
 		const tool = createTodowriteTool();

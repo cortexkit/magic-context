@@ -217,7 +217,10 @@ it("pi applied compaction bounds auto-search blob across 200 windows", () => {
 			).toEqual(
 				Array.from({ length: window }, (_, index) => id(cutoff + index + 1)),
 			);
-			expect(Buffer.byteLength(after)).toBeLessThanOrEqual(window * 800);
+			expect(Buffer.byteLength(after.trimEnd())).toBeLessThanOrEqual(
+				window * 800,
+			);
+			expect(after).toBe(after.trimEnd());
 		}
 		expect(getAutoSearchHintDecisions(db, sessionId)).toHaveLength(window);
 		console.log(

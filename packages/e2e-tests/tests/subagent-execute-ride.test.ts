@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { openTestDb } from "../src/test-db";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
@@ -12,7 +13,7 @@ import type { MockResponse, MockUsage } from "../src/mock-provider/server";
 const bytes = (value: unknown) =>
     JSON.stringify(value, (key, item) => (key === "cache_control" ? undefined : item));
 
-test("issue 619 task subagent drops ride execute once and replay the provider prefix", async () => {
+hostTest("issue 619 task subagent drops ride execute once and replay the provider prefix", async () => {
     const previousTmp = process.env.TMPDIR;
     const taskRoot = join(tmpdir(), "magic-context", "issue-619");
     mkdirSync(taskRoot, { recursive: true });

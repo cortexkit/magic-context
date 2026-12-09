@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getMagicContextStorageDir } from "../../shared/data-path";
 import * as harness from "../../shared/harness";
+import * as logger from "../../shared/logger";
 import {
     clearModelsDevCache,
     getSdkContextLimit,
@@ -163,6 +164,37 @@ describe("OpenCode 2 usage limit refresh", () => {
     }
 
     const disk = () => JSON.parse(readFileSync(file, "utf8"));
+
+    test("accepts a wide draft fallback without persisting it and logs rejected replacements", async () => {
+        await warm(secondModel);
+        const logs = spyOn(logger, "sessionLog");
+        try {
+            expect(useV2DraftModelLimits("google", "fallback-wide", { context: 4_194_304 })).toBe(
+                true,
+            );
+            expect(getSdkContextLimit("google", "fallback-wide")).toBe(4_194_304);
+            expect(disk()["google/fallback-wide"]).toBeUndefined();
+
+            for (let attempt = 0; attempt < 2; attempt++) {
+                expect(useV2DraftModelLimits("q", "other", { context: 10_000_001 })).toBe(true);
+                expect(useV2DraftModelLimits("q", "no-window", { context: 0 })).toBe(false);
+            }
+            expect(getSdkContextLimit("q", "other")).toBe(170_000);
+            expect(
+                logs.mock.calls
+                    .map(([, message]) => message)
+                    .filter(
+                        (message) =>
+                            message.includes("models-dev-cache:") && message.includes("q/"),
+                    ),
+            ).toEqual([
+                "models-dev-cache: rejected selected model limit.context 10000001 for q/other; using 170000 instead",
+                "models-dev-cache: catalog gives no window for q/no-window (selected model limit.context 0); using no usable limit",
+            ]);
+        } finally {
+            logs.mockRestore();
+        }
+    });
 
     beforeEach(() => {
         tempDir = createTestTempDir("mc-v2-usage-limits-").dir;

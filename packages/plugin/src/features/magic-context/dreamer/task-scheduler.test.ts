@@ -971,6 +971,37 @@ describe("task-scheduler — runManualDream", () => {
         expect(result.details).toEqual(["curate: 2 memory operations applied (merge, archive)"]);
     });
 
+    it("manual reload cancellation drops a late failure and never starts the next task", async () => {
+        db = freshDb();
+        seedActiveMemory(db);
+        const controller = new AbortController();
+        const entered = Promise.withResolvers<void>();
+        const worker = Promise.withResolvers<TaskExecOutcome>();
+        const executed: string[] = [];
+        const deps = {
+            db,
+            projectIdentity: PROJECT,
+            tasks: [cfg("verify", "0 3 * * *"), cfg("curate", "0 3 * * *")],
+            signal: controller.signal,
+            executor: async ({ task }: DreamTaskRuntimeConfig): Promise<TaskExecOutcome> => {
+                executed.push(task);
+                if (task !== "verify") return { status: "completed" };
+                entered.resolve();
+                return worker.promise;
+            },
+        };
+        const run = runManualDream(deps);
+        await entered.promise;
+        const before = getTaskScheduleState(db, PROJECT, "verify");
+        controller.abort();
+        worker.resolve({ status: "failed", transient: true, error: "late worker failure" });
+        const result = await run;
+        expect(executed).toEqual(["verify"]);
+        expect(result.failed).toEqual([]);
+        expect(getTaskScheduleState(db, PROJECT, "verify")).toEqual(before);
+        expect(acquireLease(db, "replacement", leaseKeyFor("verify", PROJECT))).toBe(true);
+    });
+
     it("a single DISABLED task can still be force-run by name", async () => {
         db = freshDb();
         const tasks = [cfg("maintain-docs", "")]; // disabled

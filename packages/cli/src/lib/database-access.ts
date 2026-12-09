@@ -124,7 +124,12 @@ export function openExistingDatabase(
  */
 export function openExistingContextDatabase(
     path: string,
-    options: { readonly: boolean; minimumSupportedVersion?: number },
+    options: {
+        readonly: boolean;
+        minimumSupportedVersion?: number;
+        /** Test override for the macOS checkpoint pragma; production uses the host platform. */
+        platform?: NodeJS.Platform;
+    },
 ): DatabaseType | null {
     const db = openExistingDatabase(path, options);
     if (db === null) return null;
@@ -144,7 +149,7 @@ export function openExistingContextDatabase(
         if (minimumSupportedVersion !== undefined && persistedVersion < minimumSupportedVersion) {
             throw new OutdatedSchemaVersionError(path, persistedVersion, minimumSupportedVersion);
         }
-        configureContextDatabasePragmas(db, options.readonly);
+        configureContextDatabasePragmas(db, options.readonly, options.platform);
         if (!options.readonly) {
             // The CLI has no module route during database open. It can mint the
             // local store identity, but REGRESSED detection remains a later

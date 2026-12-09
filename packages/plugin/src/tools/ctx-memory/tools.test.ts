@@ -40,6 +40,7 @@ import {
     ModuleMemoryAuthorityError,
 } from "../../features/magic-context/memory/storage-memory";
 import * as memoryEmbeddings from "../../features/magic-context/memory/storage-memory-embeddings";
+import { unifiedSearch } from "../../features/magic-context/search";
 import { handleUntrustedLoad } from "../../plugin/embedding-bootstrap-helpers";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
@@ -2328,6 +2329,20 @@ describe("createCtxMemoryTools", () => {
 
             expectAutomatedEdit(db, result, [first, second]);
             expect(getMemoriesByProject(db, "/repo/project")).toHaveLength(1);
+            const activeMemories = getMemoriesByProject(db, "/repo/project");
+            expect(activeMemories[0]?.content).toBe("Use bun for all scripts in this repository.");
+            const canonical = activeMemories[0];
+            db.prepare("UPDATE memories SET updated_at = ? WHERE id = ?").run(
+                canonical.createdAt + 1000,
+                canonical.id,
+            );
+            const fetched = await tools.ctx_memory.execute(
+                { action: "get", ids: [canonical.id] },
+                toolContext(),
+            );
+            expect(fetched).toContain(
+                `${new Date(canonical.createdAt).toISOString()} | ${canonical.content}`,
+            );
         });
 
         it("applies a merge matching a canonical hash and updates its bytes", async () => {
@@ -2750,6 +2765,65 @@ describe("createCtxMemoryTools", () => {
     });
 
     describe("#given get action", () => {
+        it("keeps the creation timestamp after a search hit touches the memory", async () => {
+            const created = "2025-01-02T03:04:05.000Z";
+            const retrieved = "2025-04-05T06:07:08.000Z";
+            const clock = spyOn(Date, "now").mockReturnValue(Date.parse(created));
+            try {
+                const memory = insertMemory(db, {
+                    projectPath: "/repo/project",
+                    category: "CONSTRAINTS",
+                    content: "Keep the lantern switch accessible.",
+                });
+                const get = () =>
+                    tools.ctx_memory.execute({ action: "get", ids: [memory.id] }, toolContext());
+                const before = await get();
+
+                clock.mockReturnValue(Date.parse(retrieved));
+                expect(
+                    await unifiedSearch(db, "ses-search", "/repo/project", "lantern", {
+                        sources: ["memory"],
+                        embeddingEnabled: false,
+                        measurementDisabled: true,
+                    }),
+                ).toMatchObject([{ source: "memory", memoryId: memory.id }]);
+                expect(getMemoryById(db, memory.id)).toMatchObject({
+                    retrievalCount: 1,
+                    updatedAt: Date.parse(retrieved),
+                });
+
+                expect(await get()).toBe(before);
+                const lines = String(before).split("\n");
+                const columns = (line: string) => line.split("|").map((column) => column.trim());
+                expect(lines[0]).toBe("Found 1 active memory:");
+                expect(columns(lines[2])).toEqual([
+                    "ID",
+                    "CATEGORY",
+                    "STATUS",
+                    "VERIFY",
+                    "CREATED",
+                    "CONTENT",
+                ]);
+                expect(columns(lines[4])).toEqual([
+                    String(memory.id),
+                    "CONSTRAINTS",
+                    "active",
+                    "unverified",
+                    created,
+                    memory.content,
+                ]);
+
+                const listed = await listTools.ctx_memory_list.execute(
+                    {},
+                    dreamerToolContext("/repo/project"),
+                );
+                expect(listed).toContain("| UPDATED");
+                expect(listed).toContain(`${retrieved} | ${memory.content}`);
+            } finally {
+                clock.mockRestore();
+            }
+        });
+
         it("returns an own-project memory by id", async () => {
             const memory = insertMemory(db, {
                 projectPath: "/repo/project",
@@ -2931,6 +3005,38 @@ describe("createCtxMemoryTools", () => {
             expect(result).toContain(String(own.id));
             expect(result).toContain("Own constraint present.");
             expect(result).toContain(`id ${missing}: not found or not visible from this project`);
+        });
+
+        it("answers several ids with one table, in call order, and the misses after it", async () => {
+            const first = insertMemory(db, {
+                projectPath: "/repo/project",
+                category: "CONSTRAINTS",
+                content: "First constraint asked second.",
+            });
+            const second = insertMemory(db, {
+                projectPath: "/repo/project",
+                category: "CONSTRAINTS",
+                content: "Second constraint asked first.",
+            });
+
+            const result = String(
+                await tools.ctx_memory.execute(
+                    { action: "get", ids: [second.id, 999_001, first.id, 999_002] },
+                    toolContext(),
+                ),
+            );
+            expect(result.startsWith("Found 2 active memories:\n\nID")).toBe(true);
+            expect(result.split("Found ").length - 1).toBe(1);
+            expect(result.split("| CREATED").length - 1).toBe(1);
+            expect(result.split("| CONTENT").length - 1).toBe(1);
+            expect(result.indexOf("Second constraint asked first.")).toBeLessThan(
+                result.indexOf("First constraint asked second."),
+            );
+            expect(
+                result.endsWith(
+                    "\n\nid 999001: not found or not visible from this project\nid 999002: not found or not visible from this project",
+                ),
+            ).toBe(true);
         });
     });
 

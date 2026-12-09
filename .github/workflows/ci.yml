@@ -24,6 +24,11 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  # static.rust-lang.org and crates.io downloads fail now and then on hosted
+  # runners (a toolchain sync failure turned a whole master run red). rustup
+  # and cargo retry each download this many times before giving up.
+  RUSTUP_MAX_RETRIES: "10"
+  CARGO_NET_RETRY: "10"
 
 # Pipeline shape on every push to master/main:
 #
@@ -67,7 +72,9 @@ jobs:
         with:
           components: rustfmt
       - name: Install dependencies
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
+        with:
+          save-cache: "true"
       - name: Build complete dists
         run: bash scripts/ci/preflight-build-complete-dists.sh
       - name: Check compiled contracts
@@ -138,7 +145,7 @@ jobs:
           node-version: "24"
 
       - name: Install dependencies
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       - uses: ./.github/actions/restore-ci-dists
         id: dists
@@ -204,7 +211,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install dependencies
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       - uses: ./.github/actions/restore-ci-dists
       - name: Run whole-file plugin shard
@@ -244,7 +251,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
-      - run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+      - uses: ./.github/actions/install-workspace
       - uses: ./.github/actions/restore-ci-dists
       - name: Run full corpora and isolated timing checks once per mode
         env:
@@ -263,7 +270,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
       - name: Install dependencies
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
       - uses: ./.github/actions/restore-ci-dists
       - name: Run whole-file Pi shard
         id: unit-shard
@@ -327,7 +334,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install dependencies
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       # Frontend-only checks (no Rust/Tauri needed). The key gate is the test
       # step, which runs config-parity.test.ts — it fails the build if the
@@ -346,7 +353,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install workspace deps
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       - uses: ./.github/actions/restore-ci-dists
 
@@ -364,7 +371,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install workspace dependencies
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       - uses: ./.github/actions/restore-ci-dists
 
@@ -383,7 +390,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install workspace deps
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       - uses: ./.github/actions/restore-ci-dists
 
@@ -404,7 +411,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install workspace deps
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       - uses: ./.github/actions/restore-ci-dists
 
@@ -427,7 +434,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install workspace deps
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       # Install opencode the same way the Docker image does — the host
       # suite spawns `opencode serve` from PATH.
@@ -490,7 +497,7 @@ jobs:
       # The host resolver selects the exact matrix version from the
       # pi-plugin workspace aliases installed by Bun.
       - name: Install workspace deps
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       # pi-cross-harness.test.ts spawns BOTH a Pi runner and an OpenCode
       # serve to verify cross-harness memory sharing, so this job needs
@@ -528,7 +535,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2]
-        version: [2.0.22, 2.1.0, 2.3.2, 2.4.2, 2.4.3, 2.4.4, 2.4.5]
+        version: [2.0.22, 2.1.0, 2.3.2, 2.4.2, 2.4.3, 2.4.4, 2.4.5, 2.4.6]
     env:
       MC_E2E_OPENCODE2_VERSION: ${{ matrix.version }}
     timeout-minutes: 40
@@ -541,7 +548,7 @@ jobs:
       # workspace dev dependency whose postinstall unpacks the platform binary
       # (trustedDependencies at the workspace root lets bun run it).
       - name: Install workspace deps
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       # The conversion regression boots both generations and doctor probes the
       # v1 CLI on PATH; the v2 binary comes from the pinned workspace dependency.
@@ -583,7 +590,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
       - name: Install workspace deps
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
       - name: Install the selected exact host
         run: bash scripts/ci/e2e-host-opencode2-install-the-selected-exact-host.sh "$MC_E2E_OPENCODE2_VERSION"
       - name: Guard the root completion exception
@@ -608,7 +615,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install workspace deps
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
 
       - name: Install the selected exact Oh My Pi host
         run: bash scripts/ci/e2e-host-omp-install-the-selected-exact-host.sh "$MC_E2E_OMP_VERSION"
@@ -715,7 +722,7 @@ jobs:
           key: ${{ steps.dashboard-apt-save.outputs.key }}
       # Backend tests create schema fixtures through the sibling TypeScript packages.
       - name: Install dependencies
-        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
+        uses: ./.github/actions/install-workspace
       - name: Test dashboard Rust backend
         run: bash scripts/ci/rust-dashboard-test.sh
 

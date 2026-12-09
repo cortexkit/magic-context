@@ -169,6 +169,7 @@ function truncateArg(value: string, maxLen = 60): string {
 // estimates are needed. The shared loader owns all package probing.
 let tokenizer: TokenizerLike | undefined;
 let tokenizerLoadAttempted = false;
+let tokenizerSyncAttempted = false;
 let tokenizerLoadPromise: Promise<boolean> | undefined;
 let tokenizerWarningSent = false;
 let tokenizerEncodingPath: string | undefined;
@@ -233,7 +234,8 @@ export function getTokenizerNativeMemoryStats(): TokenizerNativeMemoryStats {
     }
     return {
         loaded: tokenizer !== undefined,
-        loadAttempted: tokenizerLoadAttempted || tokenizerLoadPromise !== undefined,
+        loadAttempted:
+            tokenizerLoadAttempted || tokenizerSyncAttempted || tokenizerLoadPromise !== undefined,
         tableBytes: tokenizerSerializedTableBytes,
         tablePath: tokenizerEncodingPath ?? null,
     };
@@ -256,10 +258,16 @@ export async function preloadTokenizer(): Promise<boolean> {
 
     tokenizerLoadPromise = (async () => {
         try {
-            try {
-                tokenizer = loadTokenizer();
-            } catch {
+            if (tokenizerSyncAttempted) {
+                // The bare specifier already failed synchronously; retrying it
+                // would only repeat that failure.
                 tokenizer = await loadTokenizerFromInstalledPackage();
+            } else {
+                try {
+                    tokenizer = loadTokenizer();
+                } catch {
+                    tokenizer = await loadTokenizerFromInstalledPackage();
+                }
             }
             tokenizerLoadAttempted = true;
             return true;
@@ -276,11 +284,16 @@ export async function preloadTokenizer(): Promise<boolean> {
 
 function getTokenizer(): TokenizerLike | undefined {
     if (tokenizer || tokenizerLoadAttempted) return tokenizer;
-    tokenizerLoadAttempted = true;
+    // A failed synchronous load must not latch the process onto the heuristic:
+    // preloadTokenizer() can still import the installed package asynchronously.
+    if (tokenizerSyncAttempted) return undefined;
+    tokenizerSyncAttempted = true;
     try {
         tokenizer = loadTokenizer();
-    } catch (error) {
-        warnTokenizerFallback(error);
+    } catch {
+        // Nothing is logged here: every host preloads the tokenizer at start,
+        // the preload can still import the installed package, and a preload
+        // that gives up logs the fallback warning itself.
     }
     return tokenizer;
 }

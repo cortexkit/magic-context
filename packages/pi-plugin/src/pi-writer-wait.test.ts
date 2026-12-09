@@ -49,8 +49,8 @@ async function withWriterFixture(
 	const dir = createTestTempDirFromPath(join(tmpdir(), "pi-writer-wait-"));
 	const path = join(dir, "context.db");
 	let beforeBackoff = () => {};
-	const probe = observePiWriterAdmission(undefined, () => beforeBackoff());
-	const db = createTestDb(path);
+	let probeToRestore: ReturnType<typeof observePiWriterAdmission> | undefined;
+	let opened: ReturnType<typeof createTestDb> | undefined;
 	let holder:
 		| Awaited<ReturnType<typeof startGatedSqliteWriteLocker>>
 		| undefined;
@@ -61,12 +61,18 @@ async function withWriterFixture(
 		if (holder) expect(await holder.exited).toBe(0);
 	};
 	try {
+		const probe = observePiWriterAdmission(undefined, () => beforeBackoff());
+		probeToRestore = probe;
+		const db = createTestDb(path);
+		opened = db;
 		await ensurePiTagSnapshotReady(db, "waiter", new PiContextBudget(), "pass");
 		await run(db, dir, async (onWait) => {
 			beforeBackoff = onWait;
 			probe.timeouts.length = 0;
 			probe.busyTimeouts.length = 0;
-			holder = await startGatedSqliteWriteLocker(path);
+			holder = await sqlite.withSqliteTransformPass(() =>
+				startGatedSqliteWriteLocker(path),
+			);
 			clock = startSqliteRetryClock();
 			jitter = spyOn(Math, "random").mockReturnValue(0.5);
 			return {
@@ -77,13 +83,16 @@ async function withWriterFixture(
 			};
 		});
 	} finally {
-		clock?.restore();
 		jitter?.mockRestore();
-		await release();
-		db.close();
-		probe.restore();
-		clearContextHandlerSession("waiter");
-		rmSync(dir, { recursive: true, force: true });
+		clock?.restore();
+		try {
+			await release();
+		} finally {
+			opened?.close();
+			probeToRestore?.restore();
+			clearContextHandlerSession("waiter");
+			rmSync(dir, { recursive: true, force: true });
+		}
 	}
 }
 
@@ -108,15 +117,20 @@ for (const warmSnapshot of [true, false]) {
 			const dir = createTestTempDirFromPath(join(tmpdir(), "pi-native-read-"));
 			const path = join(dir, "context.db");
 			const busyTimeouts: number[] = [];
-			const admission = spyOn(sqlite, "withAsyncPrivilegedWriter");
-			const probe = observeSqliteBusy(
-				(sql, method) =>
-					method === "get" && sql.includes("AS foreign_revision FROM stamp"),
-				undefined,
-				(timeout) => busyTimeouts.push(timeout),
-			);
-			const db = createTestDb(path);
+			let restoreAdmission: (() => void) | undefined;
+			let probe: ReturnType<typeof observeSqliteBusy> | undefined;
+			let opened: ReturnType<typeof createTestDb> | undefined;
 			try {
+				const admission = spyOn(sqlite, "withAsyncPrivilegedWriter");
+				restoreAdmission = () => admission.mockRestore();
+				probe = observeSqliteBusy(
+					(sql, method) =>
+						method === "get" && sql.includes("AS foreign_revision FROM stamp"),
+					undefined,
+					(timeout) => busyTimeouts.push(timeout),
+				);
+				const db = createTestDb(path);
+				opened = db;
 				db.exec("PRAGMA journal_mode=DELETE; PRAGMA busy_timeout=5000");
 				const handler = install(db);
 				createPiTagSnapshotReader(db);
@@ -188,9 +202,9 @@ for (const warmSnapshot of [true, false]) {
 				);
 				expect(JSON.stringify(retry)).toContain("§");
 			} finally {
-				db.close();
-				probe.restore();
-				admission.mockRestore();
+				opened?.close();
+				probe?.restore();
+				restoreAdmission?.();
 				clearContextHandlerSession("waiter");
 				rmSync(dir, { recursive: true, force: true });
 			}

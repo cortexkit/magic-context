@@ -8,6 +8,7 @@ import {
     queuePendingOp,
     updateSessionMeta,
 } from "../../features/magic-context/storage";
+import { recordServedRewriteEpoch } from "../../features/magic-context/storage-unserved-rewrite";
 import { createTagger } from "../../features/magic-context/tagger";
 import { adaptPayload } from "../../v2/hooks/payload";
 import type { SessionContext } from "../../v2/hooks/types";
@@ -343,6 +344,10 @@ export function openCodeRideHarness(
                           temporalAwareness: false,
                       },
             });
+            // As transform.ts does once the request is decided: a pass that had
+            // rebuild permission records the saved-change counter it carried.
+            if (result.servedRewriteEpoch !== undefined)
+                recordServedRewriteEpoch(db, id, result.servedRewriteEpoch);
             lastPass = result;
             if (result.bustedThisPass) rebuilds++;
             previous = structuredClone(messages);

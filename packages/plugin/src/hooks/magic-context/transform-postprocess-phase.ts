@@ -81,6 +81,13 @@ import {
     tryGetReasoningTokenEstimatesByMessage,
     updateTagStatus,
 } from "../../features/magic-context/storage-tags";
+import {
+    beginPassRewriteEpoch,
+    passSawForeignRaise,
+    peekHeadWriteRaise,
+    raiseRewriteEpoch,
+    takeHeadWriteRaise,
+} from "../../features/magic-context/storage-unserved-rewrite";
 import type { Tagger } from "../../features/magic-context/tagger";
 import {
     freezeTemporalDecisions,
@@ -1991,6 +1998,12 @@ interface RunPostTransformPhaseArgs {
      * every block on the wire is invalid on this pass.
      */
     requestToolsChange?: RequestToolsChange | null;
+    /**
+     * The model changed since the last measured turn and the new one is
+     * prefix-bound: signed thinking kept from before is not bound to what this
+     * request sends in front of it.
+     */
+    modelChangedOntoPrefixBound?: boolean;
     readLastServedMessages?: () => readonly unknown[] | null;
     structuralSentinelUpgradeFailed?: boolean;
     deferredHistoryWasPendingAtPassStart: boolean;
@@ -2149,6 +2162,12 @@ export interface PostTransformPhaseResult {
      */
     pendingHostInstructionDecisions?: { reclaim?: HostRowReclaim; retention: boolean };
     thinkingReleasedForFit?: boolean;
+    /**
+     * The saved-change counter this pass carries (storage-unserved-rewrite.ts):
+     * transform.ts records it once the request is decided. Undefined when the
+     * pass keeps no such record (compaction off).
+     */
+    servedRewriteEpoch?: number;
     explicitMaterializedSuccessfully: boolean;
     deferredMaterializedSuccessfully: boolean;
     materialized: boolean;
@@ -2503,12 +2522,18 @@ export async function runPostTransformPhase(
             args.messageTagNumbers,
             args.sessionMeta?.clearedReasoningThroughTag ?? 0,
         );
+    // The replay snapshot this pass starts from. It also carries the
+    // saved-change counters (storage-unserved-rewrite.ts), so reading them adds
+    // no store read to the pass.
+    const replayAtStart = compactionOff
+        ? undefined
+        : postprocessReplaySnapshot(args.db, args.sessionId);
     const servedShapeRepair = prepareServedShapeRepair(
         args.db,
         args.sessionId,
         args.messages,
         args.readLastServedMessages,
-        compactionOff ? undefined : postprocessReplaySnapshot(args.db, args.sessionId),
+        replayAtStart,
     );
     // Capture before todo/history synthesis can add assistant messages. Reasoning replay skips a
     // metadata-only OpenCode request shell, while trailing-blank freezing still tracks that newest
@@ -2954,6 +2979,129 @@ export async function runPostTransformPhase(
     if (args.requestToolsChange && args.thinkingBindingRecoveryEnabledForModel === true) {
         releaseThinkingForRewrite(false, true);
     }
+    // A switch onto a prefix-bound model loses the provider cache anyway, and
+    // the signed thinking it would keep was produced on another model or behind
+    // a head that changed while on it (the passes on the other model settled
+    // that change). Remove it on the switch pass, saved first, as any other
+    // declared rebuild does.
+    const modelSwitchRelease =
+        args.modelChangedOntoPrefixBound === true &&
+        args.thinkingBindingRecoveryEnabledForModel === true &&
+        !rewritingSignedPrefix &&
+        !compactionOff &&
+        args.messages.some(
+            (message) =>
+                message.info.role === "assistant" &&
+                message.parts.some(
+                    (part) =>
+                        (part as { type?: string }).type === "reasoning" ||
+                        (part as { type?: string }).type === "redacted_thinking",
+                ),
+        );
+    if (modelSwitchRelease) {
+        sessionLog(
+            args.sessionId,
+            "model switched onto a prefix-bound model: stripping signed thinking",
+        );
+        releaseThinkingForRewrite(false, true);
+    }
+    // A /ctx-flush that saved a drop changed bytes in front of the held
+    // thinking when the command ran: every pass renders stored drops, held or
+    // not. As with a host checkpoint head, the hold keeps nothing unchanged any
+    // more, so this pass is the flush's declared rebuild: signed thinking leaves
+    // the wire (the removal saved first) and the flush rides it.
+    const liveFlushedChange = hasLiveFlushedChange(
+        args.pendingMaterializationSessions,
+        args.sessionId,
+    );
+    const flushedChangeRelease =
+        !holdEnabled && liveFlushedChange && activeThinkingPrefixHold && !compactionOff;
+    if (flushedChangeRelease) {
+        sessionLog(
+            args.sessionId,
+            "flushed drops under a signed-thinking hold: stripping signed thinking",
+        );
+        releaseThinkingForRewrite(false, true);
+    }
+    // A change to bytes already sent was saved, no served main request has
+    // carried it, and nothing in this process holds it back: a /ctx-flush
+    // before a restart, or a rebuilding pass that saved its change and was then
+    // refused. This pass would replay that change as old state, so its bytes
+    // differ from the last served request whatever it decides: it is a rebuild.
+    // Kept signed thinking leaves the wire (saved before anything else this
+    // pass saves), the hold keeps nothing unchanged any more, and queued work
+    // rides the rewrite. Two existing mechanisms already hold such a change
+    // back until a pass that may rebuild, and they keep doing so: a live
+    // /ctx-flush whose drops no pass carried yet (this pass carries them, see
+    // above; a flush that dropped nothing holds nothing back), and the frozen
+    // last-good replay of a refused fold (it serves the head the provider
+    // already has until a rewriting pass releases it).
+    // Strict holds use the served-prefix record and paired edit transactions instead.
+    const unservedRewriteAtStart = holdEnabled ? undefined : replayAtStart?.unservedRewrite;
+    const unservedRewrite =
+        unservedRewriteAtStart?.owed === true &&
+        !liveFlushedChange &&
+        args.frozenRecoveryRequest === undefined &&
+        // Only the model this request goes to matters: when its signed
+        // thinking is not bound to the bytes in front of it, keeping it behind
+        // the change is no risk, and the pass replays the last served bytes as
+        // it always has.
+        args.thinkingBindingRecoveryEnabledForModel === true;
+    if (unservedRewrite) {
+        sessionLog(
+            args.sessionId,
+            `saved change not yet served: rebuilding (rewriteEpoch=${unservedRewriteAtStart?.rewriteEpoch} servedEpoch=${unservedRewriteAtStart?.servedEpoch})`,
+        );
+        if (args.thinkingBindingRecoveryEnabledForModel === true) releaseThinkingForRewrite();
+    }
+    // The saved-change counter this pass carries when it is served: the value
+    // read at entry, or the one this pass raised itself.
+    let passRewriteEpoch = unservedRewriteAtStart?.rewriteEpoch ?? 0;
+    // Nothing to raise when the debt is already recorded, or when the document
+    // cannot be read (it is then neither consulted nor written).
+    let passRewriteRaised =
+        unservedRewriteAtStart === undefined ||
+        !unservedRewriteAtStart.readable ||
+        unservedRewriteAtStart.owed;
+    // This pass wrote a changed history head, and the head write raised the
+    // counter (raiseForHeadWrite): the pass serves that head, so it records it.
+    let passHeadRaised = false;
+    // A head written before this pass (OpenCode 2's compaction hook) raised in
+    // its own transaction; the counters read at entry already carry it.
+    takeHeadWriteRaise(args.sessionId);
+    // Every raise this pass makes compares the stored value with what the pass
+    // knows, so a raise by another writer meanwhile is noticed.
+    if (unservedRewriteAtStart?.readable === true)
+        beginPassRewriteEpoch(args.sessionId, unservedRewriteAtStart.rewriteEpoch);
+    // Once per pass, at the decision that the pass may change bytes an earlier
+    // request served, and before any lane can save: one raise in its own
+    // write, never taken back. A pass refused afterwards leaves the debt, so
+    // the next pass rebuilds instead of replaying a saved change in front of
+    // kept thinking. One that saved nothing costs the next pass one needless
+    // removal of kept thinking, never a wrong request.
+    const raiseForPermission = (): void => {
+        if (compactionOff || passRewriteRaised) return;
+        passRewriteRaised = true;
+        // A counter that cannot be read or is at its largest value returns null
+        // and the pass goes on as before this record existed. A raise that lost
+        // every compare-and-swap, or met a busy store, throws and ends the pass:
+        // nothing after it runs or saves.
+        let raised: number | null = null;
+        try {
+            raised = raiseRewriteEpoch(args.db, args.sessionId, true);
+        } catch (error) {
+            // Only a model whose signed thinking is bound to the bytes in front
+            // of it acts on the record (the owed rule's own test), so only there
+            // is a raise that cannot be written a reason to end the pass.
+            // Elsewhere the request goes out as it did before the record existed.
+            if (args.thinkingBindingRecoveryEnabledForModel === true) throw error;
+            sessionLog(
+                args.sessionId,
+                `saved-change counter: raise not written on a model that is not prefix-bound; going on (${error instanceof Error ? error.message : String(error)})`,
+            );
+        }
+        if (raised !== null) passRewriteEpoch = raised;
+    };
     const foldDueDecision =
         m0M1EnabledForFold && args.m0M1 && !freezeM0M1
             ? mustMaterialize({
@@ -3291,6 +3439,14 @@ export async function runPostTransformPhase(
         args.tags = getTagsBySession(args.db, args.sessionId);
         newTargets = protectTargets();
     }
+    // A changed head written above raised the counter in its own transaction:
+    // that is this pass's raise (taken when the pass records what it served).
+    const headRaise = peekHeadWriteRaise(args.sessionId);
+    if (headRaise !== undefined) {
+        passHeadRaised = true;
+        passRewriteRaised = true;
+        passRewriteEpoch = Math.max(passRewriteEpoch, headRaise);
+    }
     // Fold decision, cached-prefix capture and the m[1] soft refresh run above;
     // time precomputation and commit together so setup has no untimed stretch.
     logTransformTiming(
@@ -3379,6 +3535,7 @@ export async function runPostTransformPhase(
             measuredSizeRefusal,
             servedShapeRepair: servedShapeRepair.needsRebuild,
             rewritingSignedPrefix,
+            unservedRewrite,
             foldBustsServedPrefix: foldBustsServedPrefixThisPass,
             firstRenderBust,
             hostCheckpointHead: hostCheckpointRide,
@@ -3425,6 +3582,23 @@ export async function runPostTransformPhase(
     // Every first-application lane and m[1] refresh uses this same permission.
     // It authorizes mutation; individual lanes may still find no eligible work.
     const isCacheBustingPass = passDecision.isCacheBustingPass;
+    if (isCacheBustingPass) raiseForPermission();
+    // Another writer raised the counter after this pass read it (another
+    // process's /ctx-flush): the pass has permission, so it is that change's
+    // owed rebuild itself and removes the kept thinking now, before any lane.
+    const foreignRaiseRelease =
+        isCacheBustingPass &&
+        !holdEnabled &&
+        !rewritingSignedPrefix &&
+        args.thinkingBindingRecoveryEnabledForModel === true &&
+        passSawForeignRaise(args.sessionId);
+    if (foreignRaiseRelease) {
+        sessionLog(
+            args.sessionId,
+            "saved-change counter raised by another writer during this pass: stripping signed thinking",
+        );
+        releaseThinkingForRewrite(false, true);
+    }
     if (servedShapeRepair.needsRebuild && !isCacheBustingPass)
         throw new Error("Served-shape repair requires a rebuilding pass");
     servedShapeRepair.apply(isCacheBustingPass);
@@ -5840,6 +6014,10 @@ export async function runPostTransformPhase(
         explicitMaterializedSuccessfully ||
         deferredMaterializedSuccessfully;
     let bustedThisPass =
+        unservedRewrite ||
+        flushedChangeRelease ||
+        foreignRaiseRelease ||
+        modelSwitchRelease ||
         firstApplicationEdits.any ||
         firstRenderBust ||
         hostCheckpointRide ||
@@ -6782,6 +6960,22 @@ export async function runPostTransformPhase(
             thinkingReleasedForFit,
             pendingHostInstructionDecisions,
             restartHeadChanged,
+            // A pass that had rebuild permission has carried every saved change. A
+            // pass that only wrote a changed head carried that head, and records it
+            // when nothing older was owed.
+            // Another writer raised the counter while this pass ran: the pass settles
+            // only what it read at entry, even when it removed the kept thinking,
+            // because it may not carry the other change (a head written by another
+            // process after this pass read its own); the next pass rebuilds.
+            servedRewriteEpoch:
+                holdEnabled ||
+                (compactionOff && !passHeadRaised) ||
+                unservedRewriteAtStart?.readable !== true ||
+                !(isCacheBustingPass || (passHeadRaised && !unservedRewriteAtStart.owed))
+                    ? undefined
+                    : passSawForeignRaise(args.sessionId)
+                      ? unservedRewriteAtStart.rewriteEpoch
+                      : passRewriteEpoch,
         };
     });
 }
@@ -6817,6 +7011,7 @@ import {
     clearReclaimedMaterialization,
     clearSystemPromptEdit,
     hasExplicitRefreshRequest,
+    hasLiveFlushedChange,
     hasPendingMaterializationOrigin,
     hasSystemPromptEdit,
     pendingMaterializationOrigin,

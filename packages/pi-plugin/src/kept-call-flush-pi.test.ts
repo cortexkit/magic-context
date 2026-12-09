@@ -81,17 +81,33 @@ for (const omp of [false, true]) {
 			await f.flush(direct && omp ? router : model);
 			expect(getPendingOps(f.db, sid)).toHaveLength(0);
 			const placeholder = `[dropped §${tag.tagNumber}§]`;
+			// The flush already changed the dropped result in front of the held
+			// thinking, so the first pass after it is the deciding pass: not held,
+			// every signed block removed. The pass after it is a cache hit.
+			let first: Message[] | undefined;
 			for (let i = 0; i < 2; i++) {
 				const held = await f.pass(10, openTurn);
-				expect(f.permitted()).toBe(false);
-				expect(f.tag()).toMatchObject({ status: "dropped", dropMode: "full" });
+				if (i === 0) {
+					expect(f.permitted()).toBe(true);
+					first = held;
+				} else {
+					expect(JSON.stringify(held)).toBe(JSON.stringify(first));
+					expect(
+						(f.results.at(-1) as { bustedThisPass?: boolean }).bustedThisPass,
+					).toBe(false);
+				}
+				expect(f.tag()).toMatchObject({
+					status: "dropped",
+					dropMode: direct ? "full" : "skeleton_real",
+				});
 				expect(argsOf(held)).toEqual(
 					direct ? { dropped: placeholder } : { code },
 				);
 				expect(resultOf(held, CALL)).toEqual([
 					{ type: "text", text: placeholder },
 				]);
-				expect(JSON.stringify(held)).toContain(JSON.stringify(signature));
+				expect(JSON.stringify(held)).not.toContain(JSON.stringify(signature));
+				expect(JSON.stringify(held)).not.toContain('"type":"thinking"');
 			}
 			const closedTurn = [...openTurn, userMessage("continue", 6) as Message];
 			const released = await f.pass(90, closedTurn);

@@ -27,6 +27,8 @@ export interface PassMutationInput {
     measuredSizeRefusal?: boolean;
     servedShapeRepair: boolean;
     rewritingSignedPrefix: boolean;
+    /** A bounded-policy rebuild carrying a durable change no main request served. */
+    unservedRewrite?: boolean;
     /** An executed fold changed the served prefix. */
     foldBustsServedPrefix: boolean;
     /** No complete cached m[0]/m[1] pair exists, so this pass renders the head for the first time. */
@@ -57,7 +59,8 @@ export interface PassMutationDecision {
      * emergency tool drop and counts against the force episode.
      */
     forceBandConfirmed: boolean;
-    rideSignals: Required<ReclaimRideSignals>;
+    rideSignals: Required<Omit<ReclaimRideSignals, "unservedRewrite">> &
+        Pick<ReclaimRideSignals, "unservedRewrite">;
     /** The one permission every first-application lane and the m[1] refresh consult. */
     publishedWorkDrainAllowed: boolean;
     shouldApplyPendingOps: boolean;
@@ -98,7 +101,7 @@ export function decidePassMutation(
     // An expired provider cache is not a ride: when only the provider forgot
     // the cache, the pass replays byte-identically like a warm one, so queued
     // drops, cleanup and signed thinking all wait for a real ride.
-    const rideSignals: Required<ReclaimRideSignals> = {
+    const rideSignals: PassMutationDecision["rideSignals"] = {
         servedShapeRepair: input.servedShapeRepair,
         executeReclaim: false,
         subagentExecute: !input.fullFeatureMode && input.schedulerDecision === "execute",
@@ -120,6 +123,7 @@ export function decidePassMutation(
             }),
         explicitFlush: input.explicitFlush,
         publishedHistory: input.publishedHistory,
+        ...(input.unservedRewrite && { unservedRewrite: true }),
     };
     // From the force band up, the force ride normally takes over from the
     // execute pass's own rebuild. A reading that only a local count put there
@@ -150,6 +154,7 @@ export function decidePassMutation(
         (!input.compactionOff || input.servedShapeRepair) &&
         reclaimRidePermitted(rideSignals, {
             signedThinkingHold: input.signedThinkingHold,
+            unservedRewrite: input.unservedRewrite,
             firstRender: input.firstRenderBust,
             hostCheckpointHead,
             // A reading that only a local count put in the force band lifts the

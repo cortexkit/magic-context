@@ -27,6 +27,7 @@ import { __test as fence, hasCleanLkgRecoveryFence, lkgRecoveryFencePath } from 
 import { getSlot } from ${modulePath("../../plugin/src/hooks/magic-context/lkg-slot.ts")};
 import { updateSessionMeta } from ${modulePath("../../plugin/src/features/magic-context/storage.ts")};
 import { Database } from ${modulePath("../../plugin/src/shared/sqlite.ts")};
+import { beginTestWriterLock } from ${modulePath("../../plugin/src/shared/sqlite-writer-lock-test-support.ts")};
 const root = ${JSON.stringify(root)};
 const id = 'independent-killed-pi';
 const db = createTestDb(root + '/context.db');
@@ -75,7 +76,7 @@ updateSessionMeta(db, id, {lastResponseTime:Date.now(), cacheTtl:'59m', lastCont
 ${point === "before-dirty" ? "fence.setIoObserver(op => { if(op === 'mutex') kill(); });" : ""}
 ${point === "temp-synced" || point === "dirty" ? `fence.setObserver(phase => {console.log('PHASE ' + phase); if(phase === ${JSON.stringify(point)}) kill();});` : ""}
 const locker = new Database(root + '/context.db');
-locker.exec('BEGIN IMMEDIATE');
+await beginTestWriterLock(locker);
 const result = await pass(raw);
 writeFileSync(root + '/model-saw.json', JSON.stringify(result.messages));
 console.log('BEFORE_FOLD ' + readFileSync(lkgRecoveryFencePath(id),'utf8'));

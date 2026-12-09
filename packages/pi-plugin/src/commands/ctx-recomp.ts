@@ -16,6 +16,7 @@ import type { RawMessageProvider } from "@magic-context/core/hooks/magic-context
 import { describeError } from "@magic-context/core/shared/error-message";
 import { sessionLog } from "@magic-context/core/shared/logger";
 import type { ModelInput } from "@magic-context/core/shared/model-resolution";
+import { isRecord } from "@magic-context/core/shared/record-type-guard";
 import type { SubagentRunner } from "@magic-context/core/shared/subagent-runner";
 import { COMPACTION_OFF_COMMAND_UNAVAILABLE } from "../compaction-off-pi";
 import {
@@ -31,7 +32,10 @@ import {
 import { createPiHistorianClient } from "../pi-recomp-client-shared";
 import { stagePiRecompMarker } from "../pi-recomp-marker";
 import { isPiRecompInFlight, spawnPiRecompRun } from "../pi-recomp-runner";
-import { readPiSessionSnapshot } from "../read-session-pi";
+import {
+	readPiSessionMessagePage,
+	readPiSessionSnapshot,
+} from "../read-session-pi";
 import { updateStatusLine } from "../status-line";
 import { createCtxStatusSender, resolveSessionId } from "./pi-command-utils";
 
@@ -200,13 +204,42 @@ export function registerCtxRecompCommand(
 			const fallbackModelId = ctx.model
 				? `${ctx.model.provider}/${ctx.model.id}`
 				: undefined;
-			const snapshot = readPiSessionSnapshot(
-				ctx,
-				piRawOrdinalOffsetSource(currentDeps.db, sessionId),
-			);
+			const offsetSource = piRawOrdinalOffsetSource(currentDeps.db, sessionId);
+			const snapshot = readPiSessionSnapshot(ctx, offsetSource);
+			// The projection copies text but can still share nested tool arguments with the host.
+			for (const { parts } of snapshot.rawMessages) {
+				for (const part of parts) {
+					if (
+						isRecord(part) &&
+						part.type === "tool" &&
+						isRecord(part.state) &&
+						isRecord(part.state.input)
+					) {
+						part.state.input = structuredClone(part.state.input);
+					}
+				}
+			}
 			const provider = {
 				readMessages: () => snapshot.rawMessages,
 			} satisfies RawMessageProvider;
+
+			// The command context can follow a session switch while the rebuild
+			// still belongs to the session that supplied its snapshot. A missing
+			// current ID does not establish that the session changed.
+			const loggedStatusSkips = new Set<string>();
+			const canShowStatus = () => {
+				const activeSessionId = resolveSessionId(ctx);
+				if (activeSessionId === undefined || activeSessionId === sessionId)
+					return true;
+				if (!loggedStatusSkips.has(activeSessionId)) {
+					loggedStatusSkips.add(activeSessionId);
+					sessionLog(
+						sessionId,
+						`/ctx-recomp: status not shown (rebuild session=${sessionId}, current session=${activeSessionId})`,
+					);
+				}
+				return false;
+			};
 
 			// Detached: the recomp runs in the background so the Pi REPL stays
 			// responsive (parity with OpenCode's `void runManagedRecomp`). The
@@ -216,13 +249,20 @@ export function registerCtxRecompCommand(
 			spawnPiRecompRun({
 				sessionId,
 				provider,
-				onStatusChange: () =>
+				onStatusChange: () => {
+					if (!canShowStatus()) return;
 					updateStatusLine(ctx, {
 						db: currentDeps.db,
 						projectIdentity: cwd,
-					}),
+					});
+				},
 				work: async (signal) => {
-					const detachedSendStatus = createCtxStatusSender(pi, ctx, signal);
+					const detachedSendStatus = createCtxStatusSender(
+						pi,
+						ctx,
+						signal,
+						canShowStatus,
+					);
 					const result = await executeContextRecompWithResult(
 						{
 							client: createPiHistorianClient({
@@ -252,6 +292,16 @@ export function registerCtxRecompCommand(
 							sessionId,
 							model: currentDeps.historianModel,
 							historianChunkTokens: currentDeps.historianChunkTokens,
+							readRecompPublicationInput: (from, to) =>
+								signal.aborted
+									? []
+									: readPiSessionMessagePage(
+											ctx,
+											from - 1,
+											to - from + 1,
+											to,
+											offsetSource,
+										),
 							directory: cwd,
 							historianTimeoutMs: currentDeps.historianTimeoutMs,
 							memoryEnabled: currentDeps.memoryEnabled,

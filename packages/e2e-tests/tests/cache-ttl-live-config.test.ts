@@ -1,5 +1,6 @@
 import { openTestDb } from "../src/test-db";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
@@ -12,7 +13,7 @@ import { sessionMetaFieldSelect } from "../src/session-meta-fields";
 // system instruction and tool definition, excluding only those moving annotations.
 const bytes = (value: unknown) => JSON.stringify(value, (key, item) => key === "cache_control" ? undefined : item);
 
-test("OpenCode 1 live cache_ttl edits reach the idle diagnostics without changing the prompt or the scheduler decision", async () => {
+hostTest("OpenCode 1 live cache_ttl edits reach the idle diagnostics without changing the prompt or the scheduler decision", async () => {
     const startedAt = new Date().toISOString();
     const previousTmp = process.env.TMPDIR;
     const taskRoot = join(tmpdir(), "magic-context", "issue-624");

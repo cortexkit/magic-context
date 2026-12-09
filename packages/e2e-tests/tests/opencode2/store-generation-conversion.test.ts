@@ -609,7 +609,7 @@ beforeAll(async () => {
             }) => Promise<{ data?: { info?: { error?: unknown } }; error?: unknown }>;
         };
     };
-    const v1Client = sdk.createOpencodeClient({ baseUrl: v1.url }) as unknown as V1Client;
+    const v1Client = sdk.createOpencodeClient({ baseUrl: v1.url, fetch: v1.fetch }) as unknown as V1Client;
     const created = await v1Client.session.create({ query: { directory: fixture.cwd } });
     const sessionId = created.data?.id;
     if (!sessionId) throw new Error("1.x session create returned no id");
@@ -1083,7 +1083,7 @@ beforeAll(async () => {
     cleanup.push(async () => {
         if (!backStopped) await back.stop();
     });
-    const backClient = sdk.createOpencodeClient({ baseUrl: back.url }) as unknown as V1Client;
+    const backClient = sdk.createOpencodeClient({ baseUrl: back.url, fetch: back.fetch }) as unknown as V1Client;
     const promptBack = promptOn(back, backClient);
 
     const backFirstRequest = mock.requests().length;

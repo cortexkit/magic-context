@@ -21,6 +21,7 @@ import { openTestDb } from "../src/test-db";
  */
 
 import { expect, test } from "bun:test";
+import { HostExitedError, observeHostExit } from "../src/host-exit";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -343,7 +344,6 @@ function assertIsolatedProcess(pid: number): void {
 			`issue-586 plugin root ${process.env.MC_E2E_PI_PLUGIN_ROOT ?? "checkout"}`,
 		);
 		const protocol = new PiRpcProtocol();
-		let stderr = "";
 		const child: ChildProcess = spawn(
 			invocation.command,
 			[
@@ -366,9 +366,9 @@ function assertIsolatedProcess(pid: number): void {
 			],
 			{ cwd: env.workdir, env: childEnv(env), stdio: ["pipe", "pipe", "pipe"] },
 		);
-		child.stderr?.on("data", (chunk: Buffer) => {
-			stderr += chunk.toString();
-		});
+		const exit = observeHostExit(child, "Pi", version);
+		child.once("error", (error) => protocol.rejectPending(error));
+		void exit.closed.then((facts) => protocol.rejectPending(new HostExitedError(facts)));
 		attachStrictJsonlReader(child.stdout!, (line) =>
 			protocol.dispatchLine(line),
 		);
@@ -396,10 +396,9 @@ function assertIsolatedProcess(pid: number): void {
 					label: message,
 				},
 			);
-			const response = await send("prompt", { message });
+			const [response] = await Promise.all([send("prompt", { message }), settled]);
 			if (!response.success)
 				throw new Error(`prompt failed: ${JSON.stringify(response)}`);
-			await settled;
 		};
 
 		const log: string[] = [];
@@ -589,9 +588,11 @@ function assertIsolatedProcess(pid: number): void {
 			expect(summary.droppedToolTags as number).toBeGreaterThan(0);
 			expect(rejected).toEqual([]);
 		} finally {
+			exit.beginTeardown();
+			exit.markSignalled();
 			child.kill("SIGTERM");
 			await mock.stop();
-			if (process.env.MC_ISSUE_586_DEBUG) console.log(stderr.slice(-4000));
+			if (process.env.MC_ISSUE_586_DEBUG) console.log(exit.stderr().slice(-4000));
 		}
 	},
 	900_000,

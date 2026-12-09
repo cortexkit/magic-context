@@ -419,6 +419,35 @@ describe("runSessionProjectBackfill", () => {
         expect(_getSessionProjectBackfillState(db)?.status).toBe("completed");
     });
 
+    it("releases the backfill lease when an aborted identity resolver rejects", async () => {
+        const db = createDb();
+        const stop = new AbortController();
+        const entered = Promise.withResolvers<void>();
+        const identity = Promise.withResolvers<string>();
+        const now = () => 5500;
+        const pass = runSessionProjectBackfill(
+            db,
+            [{ sessionId: "ses-aborted-resolver", directory: process.cwd() }],
+            {
+                holderId: "aborted-resolver",
+                now,
+                signal: stop.signal,
+                resolveIdentity: () => {
+                    entered.resolve();
+                    return identity.promise;
+                },
+            },
+        );
+        await Promise.race([entered.promise, pass]);
+        stop.abort();
+        identity.reject(new Error("identity unavailable"));
+        await expect(pass).resolves.toMatchObject({ status: "retry_pending" });
+        expect(getStoredProjectPath(db, "ses-aborted-resolver")).toBeNull();
+        expect(_getSessionProjectBackfillState(db)?.lease_expires_at).toBe(now());
+        const retry = await runSessionProjectBackfill(db, [], { holderId: "retry-holder", now });
+        expect(retry.status).toBe("completed");
+    });
+
     it("makes the lease immediately retryable when page discovery fails", async () => {
         const db = createDb();
         const now = 5_500;

@@ -65,8 +65,10 @@ export async function ensureProjectRegisteredFromOpenCodeDirectory(
     options: {
         preflightLocalPooling?: boolean;
         onRegistered?: (projectIdentity: string) => void;
+        signal?: AbortSignal;
     } = {},
 ): Promise<void> {
+    if (options.signal?.aborted) return;
     const detailed = loadRegistrationConfig(directory);
     const projectIdentity = resolveProjectIdentityForSession(
         directory,
@@ -83,6 +85,7 @@ export async function ensureProjectRegisteredFromOpenCodeDirectory(
         projectRoot: directory,
         session: `bootstrap:${projectIdentity}`,
     });
+    if (options.signal?.aborted) return;
     for (const warning of routing.warnings) {
         log(`[magic-context] ${warning}`);
     }
@@ -93,6 +96,7 @@ export async function ensureProjectRegisteredFromOpenCodeDirectory(
     };
     if (options.preflightLocalPooling && routing.primary.provider === "local") {
         await preflightLocalEmbeddingPooling(routing.primary.model ?? "Xenova/all-MiniLM-L6-v2");
+        if (options.signal?.aborted) return;
     }
     const before = getProjectEmbeddingSnapshot(projectIdentity);
     const registered = registerProjectEmbedding(

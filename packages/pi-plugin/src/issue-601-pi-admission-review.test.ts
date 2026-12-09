@@ -6,6 +6,7 @@ import { Worker } from "node:worker_threads";
 import { updateSessionMeta } from "@magic-context/core/features/magic-context/storage";
 import { resetEmergencyRecoveryRegistryForTest } from "@magic-context/core/features/magic-context/storage-meta-persisted";
 import { resetLkgSlotsForTest } from "@magic-context/core/hooks/magic-context/lkg-slot";
+import { withSqliteTransformPass } from "@magic-context/core/shared/sqlite";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import { startSqliteRetryClock } from "../../plugin/src/shared/sqlite-busy-test-support";
 import { startGatedSqliteWriteLocker } from "../../plugin/src/shared/sqlite-write-locker-test-support";
@@ -164,19 +165,22 @@ describe("Pi in-turn lock wait at the production busy timeout", () => {
 			tempDirs.push(dir);
 			const path = join(dir, "context.db");
 			let entered = Promise.withResolvers<void>();
-			const probe = observePiWriterAdmission(() => entered.resolve());
-			const db = createTestDb(path);
 			const sessionId = `pi-envelope-${mode}`;
 			sessions.add(sessionId);
 			const host = contextHost();
 			const fake = createFakePi();
 			Object.assign(fake.pi, host.api, { getAllTools: () => [] });
 			const logs: string[] = [];
-			const restoreLog =
-				contextHandlerInternals.setLkgRecoveryLogObserverForTests((line) =>
-					logs.push(line),
-				);
+			let probe: ReturnType<typeof observePiWriterAdmission> | undefined;
+			let opened: ReturnType<typeof createTestDb> | undefined;
+			let restoreLog: (() => void) | undefined;
 			try {
+				probe = observePiWriterAdmission(() => entered.resolve());
+				const db = createTestDb(path);
+				opened = db;
+				restoreLog = contextHandlerInternals.setLkgRecoveryLogObserverForTests(
+					(line) => logs.push(line),
+				);
 				updateSessionMeta(db, sessionId, { piStableIdScheme: 1 });
 				db.exec(`PRAGMA busy_timeout=${PRODUCTION_PI_BUSY_TIMEOUT_MS}`);
 				registerPiContextHandler(fake.pi as never, { db });
@@ -287,7 +291,9 @@ describe("Pi in-turn lock wait at the production busy timeout", () => {
 				const tags = () =>
 					db.prepare("SELECT * FROM tags WHERE session_id=?").all(sessionId);
 				const before = tags();
-				const writer = await startGatedSqliteWriteLocker(path);
+				const writer = await withSqliteTransformPass(() =>
+					startGatedSqliteWriteLocker(path),
+				);
 				const clock = startSqliteRetryClock();
 				const jitter = spyOn(Math, "random").mockReturnValue(0.5);
 				try {
@@ -351,9 +357,9 @@ describe("Pi in-turn lock wait at the production busy timeout", () => {
 				expect(await retryHost.emit(handler as never, raw, ctx)).toEqual(first);
 				expect(retryHost.controller.signal.aborted).toBe(false);
 			} finally {
-				restoreLog();
-				closeQuietly(db);
-				probe.restore();
+				restoreLog?.();
+				if (opened) closeQuietly(opened);
+				probe?.restore();
 			}
 		}, 30000);
 	}
@@ -365,9 +371,12 @@ describe("Pi in-turn lock wait at the production busy timeout", () => {
 		tempDirs.push(dir);
 		const path = join(dir, "context.db");
 		let entered = Promise.withResolvers<void>();
-		const probe = observePiWriterAdmission(() => entered.resolve());
-		const db = createTestDb(path);
+		let probe: ReturnType<typeof observePiWriterAdmission> | undefined;
+		let opened: ReturnType<typeof createTestDb> | undefined;
 		try {
+			probe = observePiWriterAdmission(() => entered.resolve());
+			const db = createTestDb(path);
+			opened = db;
 			const sessionId = "pi-production-timeout";
 			sessions.add(sessionId);
 			updateSessionMeta(db, sessionId, { piStableIdScheme: 1 });
@@ -424,8 +433,8 @@ describe("Pi in-turn lock wait at the production busy timeout", () => {
 				expect(await writer.exited).toBe(0);
 			}
 		} finally {
-			closeQuietly(db);
-			probe.restore();
+			if (opened) closeQuietly(opened);
+			probe?.restore();
 		}
 	}, 30000);
 });

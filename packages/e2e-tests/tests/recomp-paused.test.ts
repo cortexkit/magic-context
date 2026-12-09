@@ -1,6 +1,7 @@
 /// <reference types="bun-types" />
 
-import { expect, it } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -87,7 +88,7 @@ async function expectNoLegacyAfterCarry(h: TestHarness | PiTestHarness, sessionI
 }
 
 forEachHost(import.meta.url, "recomp pause and resume", (host) => {
-    it("keeps the full next request byte-identical to a control and resumes after the staged prefix", async () => {
+    hostTest("keeps the full next request byte-identical to a control and resumes after the staged prefix", async () => {
         const magicContextConfig = {
             execute_threshold_percentage: 95,
             memory: { enabled: false },
@@ -274,10 +275,8 @@ forEachHost(import.meta.url, "recomp pause and resume", (host) => {
         }
     }, 300_000);
 
-    it.each([
-        "carry",
-        "discard",
-    ] as const)("keeps the full provider body after noise-tail %s", async (kind) => {
+    for (const kind of ["carry", "discard"] as const)
+    hostTest(`keeps the full provider body after noise-tail ${kind}`, async () => {
         const fixture = createE2ETempDir("recomp-tail-");
         const magicContextConfig = { memory: { enabled: false }, dreamer: { disable: true } };
         let h: TestHarness | PiTestHarness | undefined;

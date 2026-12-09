@@ -38,8 +38,8 @@ impl Fixture {
             entry,
             finished_summary: false,
             added: false,
-            pi: None,
             numbers: Vec::new(),
+            pi: None,
             parts: Vec::new(),
             source_parts: None,
         };

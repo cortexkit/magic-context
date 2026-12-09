@@ -7,7 +7,12 @@ import {
 import { piEncodeChainTail } from "./pi-dispatch-chain-tail";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
 import { piOmpVoiceRows } from "./pi-dispatch-omp-voice";
+import {
+	piChainDeltaMismatch,
+	piRichTextTailRefusal,
+} from "./pi-dispatch-rich-text-row";
 import { piDeduplicatedToolCallIds } from "./pi-dispatch-structure";
+import { ompVersionBefore } from "./pi-harness-kind";
 import { piProviderInput } from "./pi-provider-input";
 
 /**
@@ -40,6 +45,10 @@ export interface PiPreparedHistory {
 		responseItems: readonly unknown[];
 		delta: readonly unknown[];
 	};
+	/** Why the tail could not be encoded, when a rich-text user row is the cause. */
+	continuationRefusal?: string;
+	/** The host can describe a newly appended image after context preparation. */
+	sendImageTailFull?: true;
 }
 
 /** An admitted managed request: the full input it carried and the pass that prepared it. */
@@ -161,13 +170,38 @@ export function piPreparedHistory(
 		// where the tail starts.
 		const voiced = piOmpVoiceRows(renamed, ompHostVersion);
 		const start = voiced === renamed ? index : voiced.indexOf(renamed[index]);
-		const delta = piEncodeChainTail(
-			voiced.slice(start + 1),
-			object(renamed[index]) ?? assistant,
-			response.responseItems,
-			model,
+		const tail = voiced.slice(start + 1);
+		if (
+			model.api === "openai-codex-responses" &&
+			ompHostVersion !== undefined &&
+			!ompVersionBefore(ompHostVersion, [19, 2, 0]) &&
+			!model.input?.includes("image") &&
+			tail.some((row) => {
+				const parts = object(row)?.content;
+				return (
+					Array.isArray(parts) &&
+					parts.some((part) => object(part)?.type === "image")
+				);
+			})
+		) {
+			prepared.sendImageTailFull = true;
+			return prepared;
+		}
+		const richRefusal = piRichTextTailRefusal(
+			tail,
+			object((model as { identity?: unknown }).identity)?.class === "gpt-oss",
 			ompHostVersion,
 		);
+		if (richRefusal) prepared.continuationRefusal = richRefusal;
+		const delta = richRefusal
+			? undefined
+			: piEncodeChainTail(
+					tail,
+					object(renamed[index]) ?? assistant,
+					response.responseItems,
+					model,
+					ompHostVersion,
+				);
 		if (delta) prepared.continuation = { index, ...response, delta };
 	}
 	return prepared;
@@ -188,6 +222,47 @@ export function piChainedRequest(
 	)
 		throw new Error("invalid chained continuation frame");
 	return { previousResponseId: id, delta: body.input };
+}
+
+/** Ask Codex WebSockets to resend the full input, then admit exactly what it restores. */
+export function piRestoreCodexFullInput(
+	payload: Record<string, unknown>,
+	admit: (body: Record<string, unknown>, error?: Error) => object | undefined,
+): object {
+	const { previous_response_id: _previous, ...frame } = payload;
+	let input = frame.input;
+	let admitted = false;
+	const check = (error?: Error) => {
+		const refusal = admit(body, error);
+		// The ordinary refusal payload throws on serialization, including enumeration.
+		if (refusal) Reflect.ownKeys(refusal);
+	};
+	const body = {
+		...frame,
+		get input() {
+			return input;
+		},
+		set input(value: unknown) {
+			// With the delta untouched, OMP assigns the original transformed input
+			// to this frame. Its prefix test ignores lifecycle fields, so reconstructing
+			// the input from our chain anchor would not prove the bytes it sends.
+			admitted = false;
+			input = value;
+			check(
+				Array.isArray(value)
+					? undefined
+					: new Error("Codex did not restore a full input array"),
+			);
+			admitted = true;
+		},
+	};
+	return new Proxy(body, {
+		ownKeys(target) {
+			if (!admitted)
+				check(new Error("Codex did not restore the full input before send"));
+			return Reflect.ownKeys(target);
+		},
+	});
 }
 
 /**
@@ -276,6 +351,8 @@ export function piExpandChainedRequest(
 				"prepared history does not continue from the previous managed response",
 		};
 	const continuation = prepared.continuation;
+	if (!continuation && prepared.continuationRefusal)
+		return { refusal: prepared.continuationRefusal };
 	if (
 		!continuation ||
 		continuation.index !== carried ||
@@ -285,8 +362,8 @@ export function piExpandChainedRequest(
 			refusal:
 				"prepared response or tail encoding cannot continue the recorded response",
 		};
-	if (!isDeepStrictEqual(continuation.delta, chained.delta))
-		return { refusal: "delta differs from the prepared provider input tail" };
+	const mismatch = piChainDeltaMismatch(continuation.delta, chained.delta);
+	if (mismatch) return { refusal: mismatch };
 	const input = [...anchor.input, ...anchor.responseItems, ...chained.delta];
 	const { previous_response_id: _previous, ...rest } = payload;
 	return { payload: { ...rest, input }, input };

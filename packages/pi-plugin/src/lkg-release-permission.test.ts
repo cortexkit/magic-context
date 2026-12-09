@@ -12,6 +12,7 @@ import { getNativeReplayState } from "@magic-context/core/features/magic-context
 import { __test as decisions } from "@magic-context/core/features/magic-context/transform-decision-log";
 import { resetLkgSlotsForTest } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { Database } from "@magic-context/core/shared/sqlite";
+import { beginTestWriterLock } from "@magic-context/core/shared/sqlite-writer-lock-test-support";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
 	__test,
@@ -219,7 +220,7 @@ for (const failure of [
 				db.exec("DROP TRIGGER busy_drop");
 			} else {
 				db.exec("PRAGMA busy_timeout=0");
-				locker.exec("BEGIN IMMEDIATE");
+				await beginTestWriterLock(locker);
 				// Do not perform the pass helper's metadata write while another connection holds the writer.
 				const messages = structuredClone(raw);
 				const ctx = fakeContext(

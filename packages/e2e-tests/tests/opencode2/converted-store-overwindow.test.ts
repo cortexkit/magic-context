@@ -1,5 +1,6 @@
 import { openTestDb } from "../../src/test-db";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../../src/host-test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
@@ -121,7 +122,7 @@ function requestTokens(body: Record<string, unknown>): number {
     );
 }
 
-test("the first priced pass reclaims an over-window converted-store tail", async () => {
+hostTest("the first priced pass reclaims an over-window converted-store tail", async () => {
     const fixture = conversionFixture("converted-store-overwindow-e2e");
     const mock = new MockProvider();
     const provider = await mock.start();
@@ -148,7 +149,7 @@ test("the first priced pass reclaims an over-window converted-store tail", async
             logLabel: "v1-overwindow",
         });
         const sdk = await import("@opencode-ai/sdk");
-        const client1 = sdk.createOpencodeClient({ baseUrl: v1.url }) as unknown as V1Client;
+        const client1 = sdk.createOpencodeClient({ baseUrl: v1.url, fetch: v1.fetch }) as unknown as V1Client;
         const created = await client1.session.create({ query: { directory: fixture.cwd } });
         const sessionId = created.data?.id;
         if (!sessionId) throw new Error("OpenCode 1 did not create the conversion fixture session");

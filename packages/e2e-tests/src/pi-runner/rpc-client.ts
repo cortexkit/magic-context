@@ -15,7 +15,9 @@
 import { cleanupE2ETempDir } from "../temp-dir";
 
 import { type ChildProcess, spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
+import { HostExitedError, observeHostExit } from "../host-exit";
 import {
   childEnv,
   createPiIsolatedEnv,
@@ -88,6 +90,7 @@ export function attachStrictJsonlReader(
 }
 
 export class PiRpcProtocol {
+  private readonly pendingEventFailures = new Set<(error: Error) => void>();
   private nextId = 0;
   private readonly pendingRequests = new Map<string, PendingRequest>();
   private readonly eventListeners = new Set<(event: PiRpcEvent) => void>();
@@ -134,22 +137,28 @@ export class PiRpcProtocol {
     const timeoutMs = opts.timeoutMs ?? 60_000;
     const label = opts.label ? ` (${opts.label})` : "";
     return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        unsubscribe();
+        this.pendingEventFailures.delete(fail);
+      };
+      const fail = (error: Error) => {
+        cleanup();
+        reject(error);
+      };
       const unsubscribe = this.onEvent((event) => {
         try {
           if (!predicate(event)) return;
-          clearTimeout(timer);
-          unsubscribe();
+          cleanup();
           resolve(event);
         } catch (error) {
-          clearTimeout(timer);
-          unsubscribe();
-          reject(error instanceof Error ? error : new Error(String(error)));
+          fail(error instanceof Error ? error : new Error(String(error)));
         }
       });
       const timer = setTimeout(() => {
-        unsubscribe();
-        reject(new Error(`Timed out after ${timeoutMs}ms waiting for Pi RPC event${label}`));
+        fail(new Error(`Timed out after ${timeoutMs}ms waiting for Pi RPC event${label}`));
       }, timeoutMs);
+      this.pendingEventFailures.add(fail);
     });
   }
 
@@ -181,6 +190,7 @@ export class PiRpcProtocol {
   }
 
   rejectPending(error: Error): void {
+    for (const fail of this.pendingEventFailures) fail(error);
     for (const [id, pending] of this.pendingRequests) {
       clearTimeout(pending.timer);
       pending.reject(error);
@@ -223,7 +233,8 @@ export class PiRpcClient {
   private readonly extensionErrors: PiRpcEvent[] = [];
   private process: ChildProcess | null = null;
   private stopReadingStdout: (() => void) | null = null;
-  private stderr = "";
+  private exit?: ReturnType<typeof observeHostExit>;
+  private lastExit?: HostExitedError;
   private readonly ownsEnv: boolean;
 
   constructor(options: PiRpcClientOptions) {
@@ -250,6 +261,7 @@ export class PiRpcClient {
 
       const host = this.options.host ?? "pi";
       const invocation = resolvePiHostInvocation(host);
+      const { version } = JSON.parse(readFileSync(invocation.packageJson, "utf8")) as { version: string };
       // Skill files a scenario installs must be discovered; otherwise the
       // host's own skills stay out of every run.
       const ompSkills = Object.keys(this.options.ompAgentFiles ?? {}).some((path) =>
@@ -289,24 +301,28 @@ export class PiRpcClient {
       );
 
       const child = this.process;
+      const exit = observeHostExit(child, host === "omp" ? "Oh My Pi" : "Pi", version);
+      this.exit = exit;
+      this.lastExit = undefined;
       livePiChildren.add(child);
       child.once("close", () => livePiChildren.delete(child));
-      this.process.stderr?.on("data", (chunk: Buffer) => {
-        this.stderr += chunk.toString();
-      });
       this.stopReadingStdout = attachStrictJsonlReader(this.process.stdout!, (line) => {
         this.protocol.dispatchLine(line);
       });
-      this.process.once("exit", (code, signal) => {
-        this.protocol.rejectPending(
-          new Error(`Pi RPC process exited with code ${code ?? "null"} signal ${signal ?? "null"}\n${this.stderr}`),
-        );
+      let spawnError: Error | undefined;
+      child.once("error", (error) => {
+        spawnError = error;
+        this.protocol.rejectPending(error);
+      });
+      void exit.closed.then((facts) => {
+        if (!facts.teardownStarted && !facts.signalledByHarness) this.lastExit = new HostExitedError(facts);
+        this.protocol.rejectPending(this.lastExit ?? new Error(`${facts.kind} RPC host stopped during teardown`));
       });
 
       await Bun.sleep(100);
-      if (this.process.exitCode !== null) {
-        throw new Error(`Pi RPC process exited during startup with code ${this.process.exitCode}\n${this.stderr}`);
-      }
+      if (spawnError) throw spawnError;
+      const failure = await exit.failure();
+      if (failure) throw failure;
     } catch (error) {
       await this.shutdown();
       throw error;
@@ -317,10 +333,11 @@ export class PiRpcClient {
     return this.protocol.onEvent(listener);
   }
 
-  waitForEvent(
+  async waitForEvent(
     predicate: (event: PiRpcEvent) => boolean,
     opts: PiRpcWaitOptions = {},
   ): Promise<PiRpcEvent> {
+    if (this.lastExit) throw this.lastExit;
     return this.protocol.waitForEvent(predicate, opts);
   }
 
@@ -329,6 +346,8 @@ export class PiRpcClient {
     params: Record<string, unknown> = {},
     opts: PiRpcWaitOptions = {},
   ): Promise<PiRpcResponse<T>> {
+    const failure = await this.exit?.failure();
+    if (failure) throw failure;
     if (!this.process?.stdin || this.process.killed) {
       throw new Error("Pi RPC process is not running");
     }
@@ -341,13 +360,12 @@ export class PiRpcClient {
   }
 
   getStderr(): string {
-    return this.stderr;
+    return this.exit?.stderr() ?? "";
   }
 
   async restart(): Promise<void> {
     await this.shutdown(2_000, true);
     this.extensionErrors.length = 0;
-    this.stderr = "";
     await this.start();
   }
 
@@ -355,21 +373,26 @@ export class PiRpcClient {
     try {
       if (!this.process) return;
       const child = this.process;
+      const exit = this.exit;
       this.stopReadingStdout?.();
       this.stopReadingStdout = null;
       this.process = null;
 
-      if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+      if (!child.pid || child.exitCode !== null || child.signalCode !== null) {
+        await exit?.closed;
+        return;
+      }
+      exit?.beginTeardown();
+      exit?.markSignalled();
       child.kill("SIGTERM");
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-        }, timeoutMs);
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
+      const timer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      }, timeoutMs);
+      try {
+        await exit?.closed;
+      } finally {
+        clearTimeout(timer);
+      }
     } finally {
       if (this.ownsEnv && !preserveEnv) cleanupE2ETempDir(this.env.baseDir);
     }

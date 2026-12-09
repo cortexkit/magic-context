@@ -20,6 +20,7 @@ import {
 } from "@magic-context/core/hooks/magic-context/move-inputs";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
+import { beginTestWriterLock } from "@magic-context/core/shared/sqlite-writer-lock-test-support";
 import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
 import {
 	clearContextHandlerSession,
@@ -165,7 +166,7 @@ for (const api of ["google-generative-ai", "anthropic-messages"]) {
 			expect(readPiCommittedServedNumbers(db, sessionId)).toEqual([1]);
 			locker = new Database(join(root, "context.db"));
 			db.exec("PRAGMA busy_timeout=0");
-			locker.exec("BEGIN IMMEDIATE");
+			await beginTestWriterLock(locker);
 			let recovered: Awaited<ReturnType<typeof serve>>;
 			try {
 				recovered = await serve();

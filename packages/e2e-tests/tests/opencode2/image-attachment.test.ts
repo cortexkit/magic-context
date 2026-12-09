@@ -1,7 +1,15 @@
 import { expect, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
+import { largePngBase64 } from "../../../plugin/src/v2/hooks/__tests__/large-png.fixture";
+import { IMAGE_REMOVED_NOTICE } from "../../../plugin/src/v2/hooks/image-budget";
+import {
+	hostMediaAsset,
+	rememberHostMedia,
+	resetHostMediaForTests,
+} from "../../../plugin/src/v2/fold/host-media";
 import { gaDatabasePath, V2StoreReader } from "../../../plugin/src/v2/store-reader";
 import {
 	isolation,
@@ -14,7 +22,120 @@ import {
 const PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
+const exactSchemaRoot = process.env.MC_E2E_OPENCODE2_AI_ROOT;
+test.skipIf(!exactSchemaRoot)("a text-only host draft can rebuild a byte-identical PNG media part", async () => {
+	// Use the selected CLI's matching schema, not the workspace's pinned older copy.
+	const dist = join(exactSchemaRoot!, "node_modules/@opencode/ai/dist");
+	const { Message } = await import(join(dist, "schema/messages.js"));
+	const { Media } = await import(join(dist, "media.js"));
+	resetHostMediaForTests();
+	try {
+		rememberHostMedia([
+			Message.make({ role: "user", content: [{ type: "text", text: "no image yet" }] }),
+		]);
+		const media = hostMediaAsset(PNG_BASE64, "image/png");
+		expect(media).toBeInstanceOf(Media.Asset);
+		expect(JSON.stringify({ type: "media", media })).toBe(
+			JSON.stringify({ type: "media", media: Media.base64(PNG_BASE64, "image/png") }),
+		);
+	} finally {
+		resetHostMediaForTests();
+	}
+});
+
 type Row = { type?: string; outcome?: string };
+
+const version = process.env.MC_E2E_OPENCODE2_VERSION;
+test.skipIf(version !== "2.4.5" && version !== "2.4.6")(
+	"the exact host image budget can make a five-image turn fit after Magic Context's hook",
+	async () => {
+		const fixture = isolation();
+		const plugin = join(fixture.root, "image-budget-fixture");
+		mkdirSync(plugin);
+		const marker = "Count the five large PNGs in this request";
+		const images = Array.from({ length: 5 }, (_, i) => join(plugin, `${i}.base64`));
+		const digest = (data: string) => createHash("sha256").update(data).digest("hex");
+		let newestImage = "";
+		for (const [i, path] of images.entries()) {
+			const data = largePngBase64(i);
+			writeFileSync(path, data);
+			if (i === 4) newestImage = digest(`data:image/png;base64,${data}`);
+		}
+		// Expand a small upload after OpenCode's upload resizing and deduplication.
+		// Reuse the uploaded media's asset class so both hosts see the same five full PNGs.
+		writeFileSync(join(plugin, "server.js"), `
+			import { readFileSync } from "node:fs";
+			export default { id: "image-budget-fixture", async setup(context) {
+				await context.session.hook("context", (draft) => {
+					const message = draft.messages.find((row) => row.content.some((part) => part.text === ${JSON.stringify(marker)}));
+					const at = message?.content.findIndex((part) => part.type === "media");
+					if (at === undefined || at < 0) return;
+					const Asset = message.content[at].media.constructor;
+					message.content.splice(at, 1, ...${JSON.stringify(images)}.map((path, i) => ({
+						type: "media", filename: "large-" + i + ".png",
+						media: new Asset({ source: { type: "base64", data: readFileSync(path, "utf8"), mediaType: "image/png" } }),
+					})));
+				});
+			} };
+		`);
+		const host = await spawnOpencode2({
+			existingIsolation: fixture,
+			prePlugin: plugin,
+			visionModel: true,
+			compactionAuto: false,
+			modelContextLimit: 20_000,
+			modelOutputLimit: 1_024,
+			magicContextConfig: {
+				historian: { disable: true },
+				dreamer: { disable: true },
+				memory: { enabled: false },
+			},
+		});
+		try {
+			const client = OpenCode.make({
+				baseUrl: host.url,
+				headers: { authorization: `Basic ${btoa(`opencode:${host.password}`)}` },
+			});
+			await waitForPluginActive(client, host.cwd);
+			const session = await client.session.create({
+				location: { directory: host.cwd },
+				model: { providerID: "openai", id: "mock-model" },
+			});
+			await client.session.prompt({
+				sessionID: session.id,
+				text: marker,
+				files: [{ uri: `data:image/png;base64,${PNG_BASE64}`, name: "seed.png" }],
+			});
+			await client.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(60_000) });
+			const listed = (await client.message.list({ sessionID: session.id })) as { data: Row[] };
+			const outcome = listed.data.find((row) => row.type === "idle")?.outcome;
+			type InputPart = { type?: string; text?: string; image_url?: string };
+			const primary = host.mock.requests().flatMap(({ body }) => {
+				if (body.model !== "mock-model" || !Array.isArray(body.input)) return [];
+				const parts = body.input.flatMap((item: { content?: InputPart[] }) =>
+					Array.isArray(item.content) ? item.content : [],
+				);
+				return parts.some((part) => part.text?.includes(marker)) ? [parts] : [];
+			});
+			const log = readFileSync(fixture.env.MAGIC_CONTEXT_LOG_PATH!, "utf8");
+			if (version === "2.4.5") {
+				expect(outcome).toBe("interrupted");
+				expect(primary).toHaveLength(0);
+				expect(log).toContain("(MC-H06)");
+			} else {
+				expect(outcome).toBe("succeeded");
+				expect(primary).toHaveLength(1);
+				const parts = primary[0]!;
+				expect(parts.filter((part) => part.type === "input_image").map((part) => digest(part.image_url ?? ""))).toEqual([newestImage]);
+				expect(parts.filter((part) => part.text === IMAGE_REMOVED_NOTICE)).toHaveLength(4);
+				expect(log).not.toContain("(MC-H06)");
+			}
+		} finally {
+			await host.stop();
+		}
+	},
+	120_000,
+);
 
 for (const attach of ["inline", "file-uri"] as const) {
 	test(`image attachment (${attach}) and the turns after it reach the provider with Magic Context loaded`, async () => {

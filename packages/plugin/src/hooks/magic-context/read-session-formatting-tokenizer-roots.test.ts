@@ -100,10 +100,14 @@ function plantAiTokenizer(packageDir: string, marker: number): void {
 
 interface LoaderResult {
     ok?: boolean;
+    first?: boolean;
+    fit?: boolean;
+    loadAttempted?: boolean;
     loaded?: boolean;
     tablePath?: string | null;
     count?: number | null;
     encErr?: string | null;
+    logText?: string;
     error?: string;
 }
 
@@ -119,6 +123,8 @@ function runIsolatedLoader(opts: {
     cwd: string;
     argv1: string;
     sample: string;
+    beforePreload?: string;
+    betweenPreloads?: string;
 }): LoaderResult {
     const modulePath = join(
         opts.moduleDir,
@@ -135,12 +141,27 @@ function runIsolatedLoader(opts: {
         `    process.argv[1] = ${JSON.stringify(opts.argv1)};\n` +
         `    process.chdir(${JSON.stringify(opts.cwd)});\n` +
         `    const mod = await import(${JSON.stringify(moduleUrl)}); // fixture path is runtime-generated\n` +
-        `    const ok = await mod.preloadTokenizer();\n` +
+        `    ${opts.beforePreload ?? ""}\n` +
+        (opts.betweenPreloads === undefined
+            ? `    const ok = await mod.preloadTokenizer();\n`
+            : `    const first = await mod.preloadTokenizer();\n` +
+              `    ${opts.betweenPreloads}\n` +
+              `    const ok = await mod.preloadTokenizer();\n`) +
         `    const stats = mod.getTokenizerNativeMemoryStats();\n` +
+        `    const fit = mod.hasTokenizerForFit();\n` +
+        `    const logger = await import(${JSON.stringify(
+            (() => {
+                const loggerPath = join(opts.moduleDir, "src", "shared", "logger.ts");
+                return pathToFileURL(loggerPath).href;
+            })(),
+        )}); // fixture path is runtime-generated\n` +
+        `    logger.flushLogger();\n` +
+        `    let logText = "";\n` +
+        `    try { logText = (await import("node:fs")).readFileSync(logger.getLogFilePath(), "utf8"); } catch {}\n` +
         `    let count = null; let encErr = null;\n` +
         `    try { count = mod.estimateTokens(${JSON.stringify(opts.sample)}); } ` +
         `    catch (e) { encErr = String((e && e.stack) || e); }\n` +
-        `    process.stdout.write(JSON.stringify({ ok, loaded: stats.loaded, tablePath: stats.tablePath, count, encErr }));\n` +
+        `    process.stdout.write(JSON.stringify({ ok, first: typeof first === "undefined" ? undefined : first, fit, loadAttempted: stats.loadAttempted, loaded: stats.loaded, tablePath: stats.tablePath, logText, count, encErr }));\n` +
         `})().catch((e) => process.stdout.write(JSON.stringify({ error: String((e && e.stack) || e) })));\n`;
 
     // `--no-install` (plus fresh BUN_INSTALL / XDG_CACHE_HOME) stops Bun's
@@ -157,6 +178,9 @@ function runIsolatedLoader(opts: {
             HOME: opts.fakeHome,
             BUN_INSTALL: opts.fakeHome,
             XDG_CACHE_HOME: join(opts.fakeHome, ".cache"),
+            TMPDIR: join(opts.fakeHome, "tmp"),
+            NODE_ENV: "development",
+            MAGIC_CONTEXT_LOG_SYNC: "1",
         },
         encoding: "utf8",
         windowsHide: true,
@@ -334,6 +358,128 @@ test("the fallback loads from the plugin tree when the primary loader fails", ()
         expect(result.tablePath?.startsWith(resolve(neutral) + sep)).toBe(false);
         expect(result.tablePath?.startsWith(resolve(moduleDir) + sep)).toBe(false);
         expect(result.count).toBe(SAMPLE_TEXT.length + 991);
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+}, 30_000);
+
+test("a synchronous estimate before preload does not latch the heuristic", () => {
+    // getTokenizer() used to mark the load as attempted when the bare
+    // specifier failed, so the later preloadTokenizer() returned false without
+    // trying the installed-package fallback. The host then ran the whole
+    // process on the character heuristic and the fit envelope stayed
+    // incomplete.
+    mkdirSync(NEUTRAL_CWD, { recursive: true });
+    const base = join(TESTS_ROOT, `tokenizer-preload-race-${process.pid}-${Date.now()}`);
+    const fakeHome = join(base, "home");
+    const neutral = join(base, "neutral");
+    mkdirSync(neutral, { recursive: true });
+    try {
+        const { moduleDir } = buildLoaderFixture(base);
+        const hostPkg = join(fakeHome, ".omp", "plugins", "node_modules", "ai-tokenizer");
+        plantAiTokenizer(hostPkg, 993);
+
+        const result = runIsolatedLoader({
+            fakeHome,
+            moduleDir,
+            cwd: neutral,
+            argv1: "-p",
+            sample: SAMPLE_TEXT,
+            beforePreload: `mod.estimateTokens("warm the sync path");`,
+        });
+
+        expect(result.error).toBeUndefined();
+        expect(result.ok).toBe(true);
+        expect(result.loaded).toBe(true);
+        expect(result.fit).toBe(true);
+        expect(result.loadAttempted).toBe(true);
+        expect(result.count).toBe(SAMPLE_TEXT.length + 993);
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+}, 30_000);
+
+test("a second preload after a failed one does not retry the installed package", () => {
+    // The installed-package import is attempted once per process: a tokenizer
+    // that appears afterwards must not be picked up by another preload.
+    mkdirSync(NEUTRAL_CWD, { recursive: true });
+    const base = join(TESTS_ROOT, `tokenizer-preload-once-${process.pid}-${Date.now()}`);
+    const fakeHome = join(base, "home");
+    const neutral = join(base, "neutral");
+    mkdirSync(neutral, { recursive: true });
+    try {
+        const { moduleDir } = buildLoaderFixture(base);
+        const hostPkg = join(fakeHome, ".omp", "plugins", "node_modules", "ai-tokenizer");
+        const staged = join(base, "staged-ai-tokenizer");
+        plantAiTokenizer(staged, 995);
+
+        const result = runIsolatedLoader({
+            fakeHome,
+            moduleDir,
+            cwd: neutral,
+            argv1: "-p",
+            sample: SAMPLE_TEXT,
+            // The child script is a runtime-generated string, so this module
+            // can only be reached through a dynamic import there.
+            betweenPreloads: `await import("node:fs").then((fs) => fs.cpSync(${JSON.stringify(staged)}, ${JSON.stringify(hostPkg)}, { recursive: true }));`,
+        });
+
+        expect(result.error).toBeUndefined();
+        expect(result.first).toBe(false);
+        expect(result.ok).toBe(false);
+        expect(result.loaded).toBe(false);
+        expect(result.fit).toBe(false);
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+}, 30_000);
+
+test("a sync load failure that a preload repairs logs no final fallback warning", () => {
+    mkdirSync(NEUTRAL_CWD, { recursive: true });
+    const base = join(TESTS_ROOT, `tokenizer-warning-repaired-${process.pid}-${Date.now()}`);
+    const fakeHome = join(base, "home");
+    const neutral = join(base, "neutral");
+    mkdirSync(neutral, { recursive: true });
+    try {
+        const { moduleDir } = buildLoaderFixture(base);
+        plantAiTokenizer(join(fakeHome, ".omp", "plugins", "node_modules", "ai-tokenizer"), 997);
+
+        const result = runIsolatedLoader({
+            fakeHome,
+            moduleDir,
+            cwd: neutral,
+            argv1: "-p",
+            sample: SAMPLE_TEXT,
+            beforePreload: `mod.estimateTokens("warm the sync path");`,
+        });
+
+        expect(result.ok).toBe(true);
+        expect(result.logText).not.toContain("for this process");
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+}, 30_000);
+
+test("a sync load failure followed by a failed preload logs the fallback warning once", () => {
+    mkdirSync(NEUTRAL_CWD, { recursive: true });
+    const base = join(TESTS_ROOT, `tokenizer-warning-final-${process.pid}-${Date.now()}`);
+    const fakeHome = join(base, "home");
+    const neutral = join(base, "neutral");
+    mkdirSync(neutral, { recursive: true });
+    try {
+        const { moduleDir } = buildLoaderFixture(base);
+
+        const result = runIsolatedLoader({
+            fakeHome,
+            moduleDir,
+            cwd: neutral,
+            argv1: "-p",
+            sample: SAMPLE_TEXT,
+            beforePreload: `mod.estimateTokens("warm the sync path");`,
+        });
+
+        expect(result.ok).toBe(false);
+        expect((result.logText?.match(/for this process/g) ?? []).length).toBe(1);
     } finally {
         rmSync(base, { recursive: true, force: true });
     }

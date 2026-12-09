@@ -60,9 +60,11 @@ function signatures(messages: unknown[]): string[] {
 }
 
 test("Pi: a long signed turn in the force band folds mid-turn, strips its thinking once and then replays", async () => {
-	const logs = spyOn(logger, "sessionLog").mockImplementation(() => {});
 	const sessionId = "pi-issue-729";
 	const db = createTestDb();
+	// Mute session logging only after the database opens. A failed open must
+	// not leave the swallow installed for the following tests.
+	const logs = spyOn(logger, "sessionLog").mockImplementation(() => {});
 	try {
 		getOrCreateSessionMeta(db, sessionId);
 		updateSessionMeta(db, sessionId, {

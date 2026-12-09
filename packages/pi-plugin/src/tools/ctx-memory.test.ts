@@ -15,6 +15,7 @@ import { updateSessionMeta } from "@magic-context/core/features/magic-context/st
 import { handleUntrustedLoad } from "@magic-context/core/plugin/embedding-bootstrap-helpers";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
+import { createCtxMemoryTools as createOpenCodeMemoryTools } from "@magic-context/core/tools/ctx-memory/tools";
 import { Value } from "typebox/value";
 import { createTestDb, fakeContext } from "../test-utils.test";
 import { createCtxMemoryListTool, createCtxMemoryTool } from "./ctx-memory";
@@ -1560,6 +1561,74 @@ describe("createCtxMemoryTool", () => {
 				expect(text).toContain(
 					`id ${missing}: not found or not visible from this project`,
 				);
+			} finally {
+				closeQuietly(db);
+			}
+		});
+
+		it("matches OpenCode bytes for one table of several ids with misses after it", async () => {
+			const db = createTestDb();
+			try {
+				const ctx = fakeContext("ses-get-table");
+				const projectIdentity = resolveProjectIdentity(ctx.cwd);
+				const first = insertMemory(db, {
+					projectPath: projectIdentity,
+					category: "CONSTRAINTS",
+					content: "First constraint asked second.",
+				});
+				const second = insertMemory(db, {
+					projectPath: projectIdentity,
+					category: "CONSTRAINTS",
+					content: "Second constraint asked first.",
+				});
+				db.prepare("UPDATE memories SET updated_at = ? WHERE id = ?").run(
+					second.createdAt + 1000,
+					second.id,
+				);
+				const primary = createCtxMemoryTool({
+					db,
+					memoryEnabled: true,
+					embeddingEnabled: false,
+					allowDreamerActions: false,
+				});
+				const openCode = createOpenCodeMemoryTools({
+					db,
+					resolveProjectPath: () => projectIdentity,
+					memoryEnabled: true,
+					embeddingEnabled: false,
+				});
+
+				const args = {
+					action: "get" as const,
+					ids: [second.id, 999_001, first.id, 999_002],
+				};
+				const result = await primary.execute(
+					"call-get-table",
+					args,
+					new AbortController().signal,
+					undefined,
+					ctx as never,
+				);
+				const openCodeText = await openCode.ctx_memory.execute(args, {
+					directory: ctx.cwd,
+					sessionID: "ses-get-table",
+					agent: "general",
+				} as never);
+
+				const text = result.content[0]?.text ?? "";
+				expect(text).toBe(openCodeText);
+				expect(text.startsWith("Found 2 active memories:\n\nID")).toBe(true);
+				expect(text.split("Found ").length - 1).toBe(1);
+				expect(text.split("| CREATED").length - 1).toBe(1);
+				expect(text.split("| CONTENT").length - 1).toBe(1);
+				expect(text.indexOf("Second constraint asked first.")).toBeLessThan(
+					text.indexOf("First constraint asked second."),
+				);
+				expect(
+					text.endsWith(
+						"\n\nid 999001: not found or not visible from this project\nid 999002: not found or not visible from this project",
+					),
+				).toBe(true);
 			} finally {
 				closeQuietly(db);
 			}
