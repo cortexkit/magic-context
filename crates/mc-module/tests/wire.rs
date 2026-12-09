@@ -826,6 +826,26 @@ async fn a_plan_builder_fetches_the_catalog_with_or_without_declaring_the_role()
         },
     )
     .await;
+    let consumer = SubcConsumer::connect(&stack.connection_file, ConsumerOptions::default())
+        .await
+        .unwrap();
+    let entry = consumer
+        .catalog_list()
+        .await
+        .unwrap()
+        .modules
+        .into_iter()
+        .find(|entry| entry.module_id == PROVIDER)
+        .expect("the daemon catalog lists the registered ck-mc module");
+    let phone_contract: Value = serde_json::from_str(include_str!(
+        "../testdata/phone-declaration-magic-context.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(entry.operation_delivery).unwrap(),
+        phone_contract["operation_delivery"],
+        "the daemon catalogs delivery for the Connected Devices watch"
+    );
     let arguments = json!({
         "preset": "head",
         "params": {},

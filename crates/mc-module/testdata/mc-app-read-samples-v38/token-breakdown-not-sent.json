@@ -1,0 +1,134 @@
+{
+  "name": "token-breakdown-not-sent",
+  "request": {
+    "method": "session_data.read",
+    "params": {
+      "section": "token_breakdown",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s-not-sent"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "op": "session_data.read",
+      "row": {
+        "as_of": {
+          "at_ms": null,
+          "step_ref": null
+        },
+        "context_window": {
+          "source": "usage",
+          "tokens": 99000
+        },
+        "estimation_source": "counted",
+        "items": [
+          {
+            "item": "system_prompt",
+            "source": "estimate",
+            "tokens": null
+          },
+          {
+            "item": "tool_definitions",
+            "source": "estimate",
+            "tokens": null
+          },
+          {
+            "item": "memory",
+            "source": "counted",
+            "tokens": 0
+          },
+          {
+            "item": "project_docs",
+            "source": "counted",
+            "tokens": 0
+          },
+          {
+            "item": "user_profile",
+            "source": "counted",
+            "tokens": 0
+          }
+        ],
+        "last_user_message_in_history_raw": false,
+        "managed": {
+          "value": true
+        },
+        "parts": [
+          {
+            "estimate": true,
+            "part": "system_prompt",
+            "tokens": null
+          },
+          {
+            "estimate": true,
+            "part": "tool_definitions",
+            "tokens": null
+          },
+          {
+            "count": 0,
+            "estimate": false,
+            "part": "memory",
+            "tokens": 0
+          },
+          {
+            "estimate": false,
+            "part": "project_docs",
+            "tokens": 0
+          },
+          {
+            "estimate": false,
+            "part": "user_profile",
+            "tokens": 0
+          },
+          {
+            "estimate": false,
+            "part": "history_summaries",
+            "tokens": 0
+          },
+          {
+            "estimate": false,
+            "part": "history_raw",
+            "tokens": 6
+          },
+          {
+            "estimate": false,
+            "part": "tool_calls_results",
+            "tokens": 0
+          },
+          {
+            "estimate": false,
+            "part": "reasoning",
+            "tokens": 0
+          },
+          {
+            "estimate": false,
+            "part": "last_user_message",
+            "tokens": 0
+          },
+          {
+            "estimate": false,
+            "part": "user_messages",
+            "tokens": 8
+          },
+          {
+            "estimate": false,
+            "part": "notices",
+            "tokens": 0
+          }
+        ],
+        "total": {
+          "source": "estimate",
+          "tokens": 14
+        },
+        "unattributed": 0
+      },
+      "schema": 1,
+      "section": "token_breakdown",
+      "state": "ready",
+      "version": "mca1:06308aada7fabc938da9b0a8af870e5c9fe610740f95d76703ca2312c6953008"
+    }
+  }
+}

@@ -74,8 +74,21 @@ impl RunnerClient for Desk {
         if request["method"] == "context.session" {
             return session_reply(self.domain).map(|reply| Ok(serde_json::to_vec(&reply).unwrap()));
         }
-        (request["method"] == "context.project")
-            .then(|| Ok(serde_json::to_vec(&desk_tests::project_reply(self.domain)).unwrap()))
+        if request["method"] != "context.project" || self.domain == OFFLINE {
+            return None;
+        }
+        let mut reply = desk_tests::project_reply(self.domain);
+        reply["result"]["project_id"] = json!(PROJECT);
+        if self.domain == REFUSED[2].1 || self.domain == REFUSED[3].1 {
+            let blocked = self.domain == REFUSED[2].1;
+            reply["result"]["project_pack"] = json!({
+                "state":"set", "project_id":PROJECT, "dependencies":[], "local":false,
+                "pack":{"name":"@example/desk", "version":"1.0.0", "manifest_sha256":"a".repeat(64),
+                    "archive_sha256":"b".repeat(64), "publisher_fingerprint":"c".repeat(64)},
+                "status":{"blocked":blocked,"state":if blocked { "revoked" } else { "available" }}
+            });
+        }
+        Some(Ok(serde_json::to_vec(&reply).unwrap()))
     }
 }
 
@@ -108,6 +121,7 @@ pub(crate) const REFUSED: [(&str, &str, &str); 4] = [
 /// The agent a refused session works for: its pins are what Entorhinal's
 /// `context.session` answers.
 const AGENT: &str = "agent_0000000000000002";
+const OFFLINE: &str = "@test/domain-offline";
 
 /// Entorhinal's recorded `context.session` reply for an agent pinned to a
 /// pack, changed so that a project of one of the [`REFUSED`] domains gets
@@ -296,11 +310,11 @@ async fn ctx_memory_in_a_domain_no_profile_serves_saves_nothing_and_says_why() {
     assert!(filed(&dir).is_empty());
 }
 
-/// Every refused pack choice read through Entorhinal refuses a write with its
+/// A refused folder choice read through Entorhinal refuses a write with its
 /// own sentence, even under a coding category the bundled fallback has.
 #[tokio::test]
-async fn ctx_memory_in_each_refused_state_saves_nothing_and_says_why() {
-    for (state, domain, reason) in REFUSED {
+async fn ctx_memory_in_each_folder_refusal_saves_nothing_and_says_why() {
+    for (state, domain, reason) in [REFUSED[0], REFUSED[2], REFUSED[3]] {
         let (dir, module, mut route) = module(domain);
         route.agent_id = Some(AGENT.into());
         let refused = ctx_memory(
@@ -338,7 +352,7 @@ async fn a_stored_refused_context_without_its_id_lookup_still_saves_nothing() {
             "{state}"
         );
         let module = Module::new(
-            Desk { domain },
+            Desk { domain: OFFLINE },
             crate::pass::Settings::default(),
             Some(ContextDb::open(&dir.path().join("context.db")).unwrap()),
             Some(store),
@@ -359,7 +373,7 @@ async fn a_stored_refused_context_without_its_id_lookup_still_saves_nothing() {
 }
 
 #[tokio::test]
-async fn a_stored_pin_needs_an_agent_route_before_it_can_be_replaced() {
+async fn a_fresh_folder_answer_replaces_a_stored_agent_pin_without_an_agent_route() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -367,7 +381,7 @@ async fn a_stored_pin_needs_an_agent_route_before_it_can_be_replaced() {
     let mut previous = context_read_for(unavailable).await;
     previous.category_ids = None;
     let (_, domain, reason) = REFUSED[0];
-    let (dir, _, mut route) = module(domain);
+    let (dir, _, route) = module(domain);
     let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
     store.keep_memory_context(&route.session, previous);
     let writes = Arc::new(AtomicUsize::new(0));
@@ -380,15 +394,7 @@ async fn a_stored_pin_needs_an_agent_route_before_it_can_be_replaced() {
     );
     let input =
         json!({"action":"write","category":"ARCHITECTURE","content":"The desk has two drawers."});
-    assert_eq!(
-        ctx_memory(&module, &route, input.clone()).await,
-        "Error: This session's memory pack is not on this computer; memory was not saved."
-    );
-    assert_eq!(writes.load(Ordering::Relaxed), 0);
-
-    route.agent_id = Some(AGENT.into());
     for _ in 0..2 {
-        // This time both reads answer, and Entorhinal reports no pin.
         assert_eq!(
             ctx_memory(&module, &route, input.clone()).await,
             format!("Error: {reason}; memory was not saved.")
@@ -408,14 +414,13 @@ async fn a_stored_pin_needs_an_agent_route_before_it_can_be_replaced() {
 /// context, as a session set up by an earlier run of the module has.
 fn module_with_stored(
     dir: &tempfile::TempDir,
-    domain: &'static str,
     route: &Route,
     context: crate::memory_profile::MemoryContext,
 ) -> Module<Desk> {
     let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
     store.keep_memory_context(&route.session, context);
     Module::new(
-        Desk { domain },
+        Desk { domain: OFFLINE },
         crate::pass::Settings::default(),
         Some(ContextDb::open(&dir.path().join("context.db")).unwrap()),
         Some(store),
@@ -432,7 +437,7 @@ fn module_with_stored(
 async fn a_stored_context_whose_pack_cant_be_written_with_saves_nothing() {
     for (shape, context) in desk_tests::unwritable_contexts() {
         let (dir, _, route) = module(DOMAIN);
-        let module = module_with_stored(&dir, DOMAIN, &route, context);
+        let module = module_with_stored(&dir, &route, context);
         for category in ["PEOPLE", "ARCHITECTURE"] {
             let refused = ctx_memory(
                 &module,
@@ -484,7 +489,7 @@ async fn a_coding_context_stored_by_an_older_build_still_saves() {
         ("no lookup", no_lookup, None),
     ] {
         let (dir, _, route) = module(DOMAIN);
-        let module = module_with_stored(&dir, DOMAIN, &route, context);
+        let module = module_with_stored(&dir, &route, context);
         let saved = ctx_memory(
             &module,
             &route,

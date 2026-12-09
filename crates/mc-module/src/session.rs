@@ -284,6 +284,8 @@ pub struct Session {
     /// The agent the session works for, from its route's scope
     /// ([`Route::agent_id`]): its summaries' attribution facts name it.
     agent_id: Option<String>,
+    /// Kept separately so a tool call's route never becomes the saved Setup scope.
+    setup_scope: Option<crate::store::SetupScope>,
     /// The baseline a view being published was built on; it replaces
     /// `baseline` once the runner takes the view.
     next_baseline: Option<Arc<Baseline>>,
@@ -372,6 +374,9 @@ pub struct Session {
     /// The session's memory context, fixed once it has a final choice, and
     /// what its writes record from it.
     memory_context: Option<crate::memory_profile::MemoryContext>,
+    /// Whose metadata the live memory context carries. Stored context rows
+    /// do not record which agent, if any, supplied that metadata.
+    memory_context_agent: Option<String>,
     last_memory_context_read: Option<tokio::time::Instant>,
     /// The small pack report published in the app snapshot, not a second
     /// copy of the session's memory context.
@@ -379,7 +384,10 @@ pub struct Session {
     /// The state seen at the last Setup, to avoid repeating its pack log.
     setup_pack_state: Option<&'static str>,
     workspace_write_pending: bool,
+    project_context_write_pending: bool,
+    last_project_read: u64,
     authority: Option<crate::memory_levels::Authority>,
+    live_pack_authority: crate::summary::two_pass::pack_authority::Live,
     /// The categories of the memory profile `memory_context` resolves,
     /// built once when the context is set and shared by every render of the
     /// head: the authority's own when there is one. `None` until the
@@ -939,6 +947,18 @@ impl QuietCarry {
         workspace: Option<String>,
     ) -> bool {
         self.0.follow_workspace(project, workspace)
+    }
+
+    pub(crate) fn follow_project_pack(
+        &mut self,
+        read: u64,
+        outcome: &crate::memory_profile::MemoryContext,
+    ) -> bool {
+        self.0.follow_project_pack(read, outcome)
+    }
+
+    pub(crate) fn app_pack_projection(&self) -> Option<&Value> {
+        self.0.app_pack_projection()
     }
 }
 

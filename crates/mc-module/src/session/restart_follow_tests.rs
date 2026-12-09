@@ -33,12 +33,9 @@ pub(in crate::session) fn keep_dispatched_as(
     wrapup: bool,
     floor_lift: Option<turn_one::FloorLift>,
 ) {
-    let pack =
+    let prompts =
         crate::summary::prompts::SummaryPrompts::for_context(session.memory_context.as_ref())
-            .unwrap()
-            .categories
-            .pack()
-            .map(str::to_owned);
+            .unwrap();
     let shape = turn_one::Shape {
         chunk_tokens: 10_000,
         memory_enabled: true,
@@ -46,7 +43,8 @@ pub(in crate::session) fn keep_dispatched_as(
         child_harness: session.key.harness.clone(),
         context_window: 400_000,
         output_tokens: 32_000,
-        memory_pack: pack,
+        memory_pack: prompts.categories.pack().map(str::to_owned),
+        memory_pack_digest: Some(prompts.digest.clone()),
         source_digest: "digest".into(),
         wrapup,
         floor_lift,
@@ -103,6 +101,24 @@ fn visits(session: &Session) -> Option<i64> {
             )
         })
         .unwrap()
+}
+
+#[test]
+fn a_digestless_noncompiled_run_is_left_for_review_instead_of_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = session(dir.path());
+    keep_dispatched(&session);
+    session.db.as_ref().unwrap().with_connection(|conn| conn.execute(
+        "UPDATE memory_stage_attempts SET request_json=json_remove(request_json, '$.memoryPackDigest')", [],
+    )).unwrap();
+    assert!(session
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
+        .is_none());
+    assert_eq!(
+        visits(&session),
+        None,
+        "no attempt was spent under unverifiable prompts"
+    );
 }
 
 #[tokio::test]
@@ -723,12 +739,13 @@ fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
             seq, summaries, summaries_unread, baseline, summarizing,
             following_restart, stretch_check_pending, pending_publication, account_wait,
             routing_not_ready_streak, run_start, last_served_ms, fold_due, project, workdir,
-            agent_id, next_baseline, next_flush, caveman, next_caveman, next_covered,
+            agent_id, setup_scope, next_baseline, next_flush, caveman, next_caveman, next_covered,
             refused_once, transcript_retry, head_stale, marker_possible, lost_view_due,
             lost_view_offers, lost_view_offer, nudges, reduce_reminder_plan, clock_note, cut,
             pruned_turns, tools_only, no_progress, floor_lifted_for, floor_pending_for, drain,
-            reservation, image_outputs, memory_context, last_memory_context_read, app_memory_packs, setup_pack_state,
-            workspace_write_pending, authority, memory_categories, head_classes, unconfirmed,
+            reservation, image_outputs, memory_context, memory_context_agent, last_memory_context_read, app_memory_packs, setup_pack_state,
+            workspace_write_pending, project_context_write_pending, last_project_read,
+            authority, memory_categories, head_classes, unconfirmed,
             mural_image, move_floor, move_floor_unplaced_logged, move_floor_held,
             numbers_refused, numbers_floor_held, numbers_covered, numbers_views_held,
             numbers_running_logged, numbers_unknown_tags, reoffer_pending, signed_floor,
@@ -736,7 +753,7 @@ fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
             runner_reads, agent_recorded, read_wait, witness, owed, refused_reads,
         ],
         by_handle: [live_move_gate, db, store],
-        not_compared: [view_validation, head_summaries, app_projection],
+        not_compared: [view_validation, head_summaries, app_projection, live_pack_authority],
     );
     changed
 }

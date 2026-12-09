@@ -244,6 +244,7 @@ pub(crate) fn inherited(
     from: u64,
     cut: Option<u64>,
     pack: Option<&str>,
+    live: Option<&crate::summary::two_pass::pack_authority::Live>,
     stops: &Sessions,
 ) -> Option<Inherited> {
     let chat = chat_of(session);
@@ -262,7 +263,16 @@ pub(crate) fn inherited(
             return None;
         }
     };
-    if record.memory_pack.as_deref() != pack {
+    let matches = live.map_or(record.memory_pack.as_deref() == pack, |live| {
+        live.matches_record(
+            record.memory_pack.as_deref(),
+            record
+                .shape
+                .as_ref()
+                .and_then(|shape| shape.memory_pack_digest.as_deref()),
+        )
+    });
+    if !matches {
         return None;
     }
     let claim = Working::claim(db, &record.send.stage_key)?;

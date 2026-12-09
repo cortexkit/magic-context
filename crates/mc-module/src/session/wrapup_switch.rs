@@ -38,6 +38,8 @@ pub(crate) enum SwitchWrapupRefusal {
     SummarizerDisabled,
     /// The history cannot be cut at its end.
     NoSafeBoundary,
+    /// There is no folder to scope a summarizer child to.
+    MissingProjectFolder,
     /// The target could not be saved; nothing was accepted.
     SaveFailed,
 }
@@ -45,7 +47,7 @@ pub(crate) enum SwitchWrapupRefusal {
 impl SwitchWrapupRefusal {
     /// Every variant, for the test that each has a wire word.
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::NotCompacting,
         Self::Suspended,
         Self::IndexNotReady,
@@ -56,6 +58,7 @@ impl SwitchWrapupRefusal {
         Self::ShortOfNumbersFloor,
         Self::SummarizerDisabled,
         Self::NoSafeBoundary,
+        Self::MissingProjectFolder,
         Self::SaveFailed,
     ];
 }
@@ -94,6 +97,9 @@ impl Session {
                     through_message_id: self.last_summary_end(),
                 })
             }
+        }
+        if self.workdir.is_none() {
+            return Err(SwitchWrapupRefusal::MissingProjectFolder);
         }
         let until = self.wrapup_boundary(settings, 0);
         let same = self

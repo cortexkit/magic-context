@@ -1276,6 +1276,7 @@ async fn summarize_on<C: RunnerClient>(
                 system_tokens,
                 prompt_tokens,
                 memory_pack: call.prompts.categories.pack().map(str::to_owned),
+                memory_pack_digest: Some(call.prompts.digest.clone()),
                 source_digest: turn_one::source_digest(entries, chunk_range.0, chunk_range.1),
                 until: job.until,
                 wrapup: job.trigger == Some("wrapup"),

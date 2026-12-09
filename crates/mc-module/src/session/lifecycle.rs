@@ -39,6 +39,7 @@ impl Session {
             project: route.project.clone(),
             workdir: folder_of(route),
             agent_id: route.agent_id.clone(),
+            setup_scope: None,
             key: route.session.clone(),
             features,
             preset: crate::catalog::Preset::parse(&request.preset)
@@ -140,11 +141,15 @@ impl Session {
             reservation: None,
             image_outputs: std::collections::BTreeMap::new(),
             memory_context: None,
+            memory_context_agent: None,
             last_memory_context_read: None,
             app_memory_packs: None,
             setup_pack_state: None,
             workspace_write_pending: false,
+            project_context_write_pending: false,
+            last_project_read: 0,
             authority: None,
+            live_pack_authority: Default::default(),
             memory_categories: None,
             head_classes: None,
             unconfirmed: Vec::new(),
@@ -205,12 +210,6 @@ impl Session {
             .is_none_or(crate::memory_profile::MemoryContext::needs_resolve)
     }
 
-    pub(crate) fn memory_context_needs_agent_read(&self) -> bool {
-        self.memory_context
-            .as_ref()
-            .is_some_and(|context| context.profile.pin.is_some() || context.session_read_incomplete)
-    }
-
     pub(crate) fn begin_memory_context_read(&mut self, at_setup: bool) -> bool {
         let now = tokio::time::Instant::now();
         if !at_setup
@@ -224,10 +223,31 @@ impl Session {
         true
     }
 
-    pub(crate) fn memory_pack_is_unavailable(&self) -> bool {
-        self.memory_context
-            .as_ref()
-            .is_some_and(|context| context.profile.state == "unavailable")
+    pub(crate) fn current_memory_context(&self) -> Option<&crate::memory_profile::MemoryContext> {
+        self.memory_context.as_ref()
+    }
+
+    pub(crate) fn memory_context_agent(&self) -> Option<&str> {
+        self.memory_context_agent.as_deref()
+    }
+
+    pub(crate) fn note_memory_context_agent(&mut self, agent: Option<&str>) {
+        self.memory_context_agent = agent.map(str::to_owned);
+    }
+
+    pub(crate) fn inherit_memory_context(&mut self, old: &Self) {
+        if let Some(context) = old.current_memory_context() {
+            self.note_memory_context_agent(old.memory_context_agent());
+            self.set_memory_context(context.clone());
+        }
+    }
+
+    pub(crate) fn app_pack_projection(&self) -> Option<&Value> {
+        self.app_memory_packs.as_ref()
+    }
+
+    pub(crate) fn memory_folder(&self) -> Option<&str> {
+        crate::route::memory_folder(self.project.as_ref(), self.workdir.as_deref())
     }
 
     /// Whether the session's memory context was resolved from Entorhinal
@@ -275,6 +295,8 @@ impl Session {
             );
             context.workspace_id = workspace;
             self.authority = crate::memory_levels::Authority::from_context(context);
+            self.live_pack_authority
+                .update(context, self.authority.as_ref());
             self.workspace_write_pending = true;
         }
         // Memory authority takes effect now even if SQLite is busy. An
@@ -286,22 +308,83 @@ impl Session {
         changed
     }
 
-    /// Take the session's first or newly resolved memory context. Once a
-    /// choice is final, only its workspace can change ([`Self::follow_workspace`]).
+    /// Restore the stored outcome, without writing it again.
     pub fn set_memory_context(&mut self, context: crate::memory_profile::MemoryContext) {
-        if self.memory_context_needs_resolve() {
-            self.authority = crate::memory_levels::Authority::from_context(&context);
-            // The authority's categories when there is one, so the view is
-            // built once for the context either way.
-            self.memory_categories = Some(match &self.authority {
-                Some(authority) => authority.categories.clone(),
-                None => crate::memory_categories::Categories::of_context(&context),
+        self.authority = crate::memory_levels::Authority::from_context(&context);
+        self.live_pack_authority
+            .update(&context, self.authority.as_ref());
+        self.memory_categories = Some(match &self.authority {
+            Some(authority) => authority.categories.clone(),
+            None => crate::memory_categories::Categories::of_context(&context),
+        });
+        self.app_memory_packs = Some(crate::app_read::memory_packs(Some(&context)));
+        self.memory_context = Some(context);
+        self.head_classes = None;
+    }
+
+    pub(crate) fn live_pack_authority(&self) -> crate::summary::two_pass::pack_authority::Live {
+        self.live_pack_authority.clone()
+    }
+
+    /// Change the data the next tool call or summary run sees. The head's
+    /// categories change too, but the runner keeps its current request edits
+    /// until a normal rebuild is due.
+    pub(crate) fn apply_project_context(
+        &mut self,
+        read: u64,
+        context: crate::memory_profile::MemoryContext,
+    ) -> bool {
+        self.note_project_read(read);
+        let same_outcome = self
+            .memory_context
+            .as_ref()
+            .is_some_and(|old| old.same_outcome(&context));
+        let new_view = !same_outcome
+            || self
+                .memory_context
+                .as_ref()
+                .is_some_and(|old| old.loading != context.loading || old.loaded != context.loaded);
+        if !same_outcome || self.project_context_write_pending {
+            self.project_context_write_pending = self.store.as_ref().is_some_and(|store| {
+                self.live_move_gate
+                    .as_ref()
+                    .is_some_and(|gate| !gate.save_allowed(&self.key))
+                    || !store.write_project_context(&self.key, &context)
             });
-            self.app_memory_packs = Some(crate::app_read::memory_packs(Some(&context)));
-            self.memory_context = Some(context);
-            self.head_classes = None;
             self.workspace_write_pending = false;
         }
+        if new_view {
+            self.set_memory_context(context);
+        }
+        new_view
+    }
+
+    pub(crate) fn note_project_read(&mut self, read: u64) {
+        self.last_project_read = read;
+    }
+
+    /// The folder read can finish after a later Setup or tool retry. Apply
+    /// only an answer still meant for this session and its stamped project.
+    pub(crate) fn follow_project_pack(
+        &mut self,
+        read: u64,
+        outcome: &crate::memory_profile::MemoryContext,
+    ) -> bool {
+        if read < self.last_project_read
+            || self.config_project_id().is_none()
+            || self.config_project_id() != outcome.project_id.as_deref()
+        {
+            return false;
+        }
+        let Some(old) = &self.memory_context else {
+            return false;
+        };
+        let mut next = outcome.clone();
+        next.agent_gone = old.agent_gone;
+        next.session_read_incomplete = old.session_read_incomplete;
+        next.catalog_generations = old.catalog_generations.clone();
+        next.ignored_project_pins = old.ignored_project_pins.clone();
+        self.apply_project_context(read, next)
     }
 
     /// Whether the summarizer may read and admit memories: configured, and
@@ -343,6 +426,31 @@ impl Session {
         );
         let mut session = Self::new(route, &request, Features::NONE, db);
         session.tools_only = true;
+        session
+    }
+
+    /// Restore a chat for a job that has no runner route of its own.
+    pub(crate) fn restore_cold(
+        key: &SessionRef,
+        durable: crate::store::Durable,
+        db: Option<Arc<ContextDb>>,
+        store: Option<Arc<crate::store::Store>>,
+    ) -> Self {
+        let route = Route {
+            session: key.clone(),
+            project: None,
+            workdir: None,
+            agent_id: None,
+        };
+        let mut session = Self::tools_only(&route, db);
+        if let Some(scope) = &durable.setup_scope {
+            session.workdir.clone_from(&scope.workdir);
+            session.project.clone_from(&scope.project);
+            session.agent_id.clone_from(&scope.agent_id);
+        }
+        session.set_store(store);
+        session.load_summaries();
+        session.restore(durable);
         session
     }
 
@@ -425,6 +533,7 @@ impl Session {
             app: self.app.clone(),
             compaction: (!self.tools_only).then(|| (self.features, self.conditions.clone())),
             preset: (!self.tools_only).then(|| self.preset.as_str().to_owned()),
+            setup_scope: self.setup_scope.clone(),
             pending_keep: self.pending_keep.clone(),
             head_stale: self.head_stale,
             marker_possible: self.marker_possible,
@@ -466,6 +575,10 @@ impl Session {
     pub fn restore(&mut self, mut durable: crate::store::Durable) {
         // The offline reply is not part of a serving session's state.
         durable.move_reply = None;
+        // A live command rollback must not undo a Setup received in this worker.
+        if self.setup_scope.is_none() {
+            self.setup_scope = durable.setup_scope;
+        }
         self.command_answers = durable.command_answers;
         self.wrapup_target = durable.wrapup_target;
         self.wrapup_retry = durable.wrapup_retry;
@@ -779,6 +892,11 @@ impl Session {
         self.project = route.project.clone();
         self.workdir = folder_of(route);
         self.agent_id = route.agent_id.clone();
+        self.setup_scope = Some(crate::store::SetupScope {
+            workdir: self.workdir.clone(),
+            project: self.project.clone(),
+            agent_id: self.agent_id.clone(),
+        });
         self.seq = 0;
         self.note_transcript_growth(request.newest.as_ref());
         if self.waiting_for_adoption() {

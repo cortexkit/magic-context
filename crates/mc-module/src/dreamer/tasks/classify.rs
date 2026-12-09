@@ -372,6 +372,8 @@ impl Classify {
         let Owner::Project { id: project, .. } = context.owner else {
             return Err(format!("{KIND} works on a project's memories only"));
         };
+        // Scoring covers the whole project, including categories no longer
+        // declared by its memory pack. It doesn't rewrite memory content.
         let live = context
             .db
             .with_connection(|conn| live_memories(conn, project))

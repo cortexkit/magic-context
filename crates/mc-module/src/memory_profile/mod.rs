@@ -14,6 +14,7 @@ mod frames;
 mod history;
 mod load;
 mod preview;
+pub(crate) mod project;
 mod render;
 mod resolve;
 mod schema;
@@ -46,8 +47,10 @@ pub(crate) use load::{
 pub use preview::pack_change_preview;
 pub(crate) use preview::PACK_CHANGE_PREVIEW;
 pub(crate) use render::render;
+#[cfg(test)]
+pub(crate) use resolve::resolve;
 pub(crate) use resolve::{
-    bundled_identity, chosen_pack_missing, prompt_profile, resolve, stored_project_role_refusal,
+    bundled_identity, chosen_pack_missing, prompt_profile, stored_project_role_refusal,
 };
 pub use resolve::{MemoryContext, ProfilePin};
 pub(crate) use schema::is_category_tag;
@@ -59,11 +62,9 @@ pub(crate) fn bundled_swe() -> Result<Profile> {
     bundled::swe()
 }
 
-/// The memory profiles installed on this computer besides the bundled
-/// ones, which a session's profile choice may pick and its prompts render
-/// from. The module has no loader for them yet and reads none from disk, so
-/// outside tests there are none. A test installs its own with
-/// [`install`], for the whole test process.
+/// Stand-ins for additional compiled profiles in tests. Production has no
+/// additional compiled profiles; the catalog cache is never a source of
+/// defaults. A test installs its own with [`install`], for the test process.
 pub(crate) fn installed() -> Vec<Profile> {
     #[cfg(test)]
     {

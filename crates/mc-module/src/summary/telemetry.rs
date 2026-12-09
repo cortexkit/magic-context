@@ -79,6 +79,8 @@ struct Stored {
     last_id: Option<i64>,
     events: usize,
     promoted: usize,
+    pack_refused: usize,
+    pack_changed: usize,
     importance_min: Option<u64>,
     importance_max: Option<u64>,
     importance_avg: Option<f64>,
@@ -421,6 +423,8 @@ impl Record {
                 last_id: ids.iter().max().copied(),
                 events,
                 promoted: 0,
+                pack_refused: 0,
+                pack_changed: 0,
                 importance_min: scores().min(),
                 importance_max: scores().max(),
                 importance_avg: (!ids.is_empty())
@@ -437,6 +441,18 @@ impl Record {
             if let Some(output) = &mut run.output {
                 if output.publication_id.as_deref() == Some(publication_id) {
                     output.promoted += 1;
+                }
+            }
+        });
+    }
+
+    pub(crate) fn pack_rejected(&self, reason: &str, count: usize) {
+        self.update(|run| {
+            if let Some(output) = &mut run.output {
+                match reason {
+                    "memory_pack_refused" => output.pack_refused += count,
+                    "memory_pack_changed" => output.pack_changed += count,
+                    _ => {}
                 }
             }
         });
@@ -530,6 +546,14 @@ impl Finished {
         let output = self.output.as_ref();
         let mut counters = serde_json::to_value(&self.reply.facts).expect("numeric fact counts");
         counters["facts_promoted"] = json!(output.map_or(0, |o| o.promoted));
+        if let Some(output) = output {
+            if output.pack_refused > 0 {
+                counters["facts_pack_refused"] = json!(output.pack_refused);
+            }
+            if output.pack_changed > 0 {
+                counters["facts_pack_changed"] = json!(output.pack_changed);
+            }
+        }
         counters["events_published"] = json!(output.map_or(0, |o| o.events));
         counters["chunk_chars"] = json!(chunk.map_or(0, |c| c.chars));
         counters["chunk_messages"] = json!(chunk.map_or(0, |c| c.messages));

@@ -11,6 +11,18 @@ use subc_client_rs::RouteHandle;
 const DESKTOP: &str = "fed-app:sample-device";
 const PHONE: &str = "fed-phone:sample-device";
 
+#[test]
+fn manifest_declares_only_context_watch_as_watch_delivery() {
+    for agent_data in [false, true] {
+        let manifest = serde_json::to_value(manifest_for(crate::MODULE_ID, agent_data)).unwrap();
+        assert_eq!(
+            manifest["operation_delivery"],
+            json!({"context.watch": "watch"})
+        );
+        assert!(manifest["operation_payload"].get("context.watch").is_none());
+    }
+}
+
 fn management() -> RouteTarget {
     RouteTarget::ManagementSurface {
         module_id: crate::MODULE_ID.into(),

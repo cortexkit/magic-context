@@ -95,6 +95,8 @@ struct Lists {
     /// Whether the summary model question answers now; while false the run
     /// that asked waits, in flight.
     selects_open: watch::Sender<bool>,
+    /// When installed, let the summary reach the child send and report its scope.
+    child_scope: Mutex<Option<tokio::sync::oneshot::Sender<Result<String, ClientError>>>>,
 }
 
 impl Default for Lists {
@@ -116,6 +118,7 @@ impl Default for Lists {
             sends: AtomicUsize::new(0),
             selects: AtomicUsize::new(0),
             selects_open: watch::channel(true).0,
+            child_scope: Mutex::default(),
         }
     }
 }
@@ -214,8 +217,15 @@ impl RunnerClient for Runner {
         self.0.sends.fetch_add(1, Ordering::SeqCst);
         Err(ClientError::new("the test runner sends nothing"))
     }
-    async fn send_child(&self, _: &Child, _: SendRequest) -> Result<SendReply, ClientError> {
+    async fn send_child(&self, child: &Child, _: SendRequest) -> Result<SendReply, ClientError> {
         self.0.sends.fetch_add(1, Ordering::SeqCst);
+        if let Some(report) = self.0.child_scope.lock().unwrap().take() {
+            let _ = report.send(child.project_root.clone().ok_or_else(|| {
+                ClientError::new(
+                    "the session has no project folder, so its summarizer has no child scope",
+                )
+            }));
+        }
         Err(ClientError::new("the test runner sends nothing"))
     }
     async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
@@ -226,12 +236,27 @@ impl RunnerClient for Runner {
 impl Router for Runner {
     async fn select(
         &self,
-        _: cortexkit_role_routing::select::SelectRequest,
+        request: cortexkit_role_routing::select::SelectRequest,
     ) -> Result<cortexkit_role_routing::select::SelectAnswer, crate::routing::RouteError> {
         // No summary model: a summary run a wrap-up starts ends at once.
         self.0.selects.fetch_add(1, Ordering::SeqCst);
         let mut open = self.0.selects_open.subscribe();
         let _ = open.wait_for(|open| *open).await;
+        if self.0.child_scope.lock().unwrap().is_some() {
+            use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer};
+            let route = RouteRef::new("test", "summary-model");
+            let runner =
+                RunnerRef::new(request.runners.as_ref().unwrap()[0].clone(), route.clone());
+            return Ok(SelectAnswer::new(
+                "summary-decision",
+                route,
+                runner,
+                400_000,
+                32_000,
+                u64::MAX,
+                "test",
+            ));
+        }
         Err(crate::routing::RouteError {
             code: "routing_unavailable".into(),
             message: "the test runner routes nothing".into(),

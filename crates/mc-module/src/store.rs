@@ -46,6 +46,14 @@ fn no_command_answers(answers: &Arc<Vec<CommandAnswer>>) -> bool {
 #[path = "store_live_reader_803f807b83.rs"]
 pub(crate) mod live_reader;
 
+/// The scope of the last runner Setup, not the scope of a tool call or move.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupScope {
+    pub workdir: Option<String>,
+    pub project: Option<crate::route::Project>,
+    pub agent_id: Option<String>,
+}
+
 /// What a session keeps across a restart.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Durable {
@@ -73,6 +81,8 @@ pub struct Durable {
     /// The preset used to select tools for a compacting session restored before Setup.
     #[serde(default)]
     pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_scope: Option<SetupScope>,
     #[serde(default)]
     pub pending_keep: Option<BTreeSet<(String, String)>>,
     #[serde(default)]
@@ -1557,35 +1567,6 @@ impl Store {
         self.memory_context(key).unwrap_or(context)
     }
 
-    /// Replace a provisional choice, never a final one. A failed write must
-    /// not change the live choice while the stored refusal still stands.
-    pub(crate) fn replace_memory_context(
-        &self,
-        key: &SessionRef,
-        context: MemoryContext,
-    ) -> Option<MemoryContext> {
-        let text = serde_json::to_string(&context).expect("memory context serializes");
-        // The nightly engine, apps and doctor use row order to find the
-        // project's last resolved choice. Move the replacement to the end
-        // in the same statement.
-        let result = self.lock().execute(
-            "UPDATE memory_contexts
-                SET context = ?4, rowid = (SELECT max(rowid) + 1 FROM memory_contexts)
-              WHERE runner = ?1 AND harness = ?2 AND session = ?3
-                AND (json_extract(context, '$.profile.state') IN ('unavailable', 'entorhinal_not_answering')
-                     OR json_extract(context, '$.session_read_incomplete') = 1)",
-            params![key.runner, key.harness, key.session, text],
-        );
-        match result {
-            Ok(1) => Some(context),
-            Ok(_) => self.memory_context(key),
-            Err(error) => {
-                Self::log_memory_context_write_failure(key, error);
-                None
-            }
-        }
-    }
-
     fn log_memory_context_write_failure(key: &SessionRef, error: rusqlite::Error) {
         tracing::warn!(
             session = %key.session,
@@ -1594,10 +1575,36 @@ impl Store {
         );
     }
 
+    /// Write a changed folder outcome at the end of the row order, so cold
+    /// project reads see it instead of an older chat's outcome. A repeat
+    /// with the same bytes does not update the row or run its triggers.
+    pub(crate) fn write_project_context(&self, key: &SessionRef, context: &MemoryContext) -> bool {
+        if self.fence(key).is_err() {
+            return false;
+        }
+        let text = serde_json::to_string(context).expect("memory context serializes");
+        let result = self.lock().execute(
+            "INSERT INTO memory_contexts(runner, harness, session, context)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(runner, harness, session) DO UPDATE
+                 SET context = excluded.context,
+                     rowid = (SELECT max(rowid) + 1 FROM memory_contexts)
+               WHERE memory_contexts.context IS NOT excluded.context",
+            params![key.runner, key.harness, key.session, text],
+        );
+        match result {
+            Ok(_) => true,
+            Err(error) => {
+                Self::log_memory_context_write_failure(key, error);
+                false
+            }
+        }
+    }
+
     /// Of the sessions `keys`, the one whose memory context was resolved
     /// last, among those that have one stored. A session's first context is
-    /// inserted ([`Self::keep_memory_context`]); replacing a provisional
-    /// choice also puts it last ([`Self::replace_memory_context`]). A workspace
+    /// inserted; replacing a changed outcome also puts it last
+    /// ([`Self::write_project_context`]). A workspace
     /// change keeps the rowid ([`Self::set_memory_workspace`]) and resolves
     /// nothing again. SQLite gives each new row a rowid one above the largest
     /// there. VACUUM may renumber the rowids of a table

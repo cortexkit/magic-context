@@ -58,6 +58,8 @@ use crate::summary::prompts::WorkspaceRule;
 use crate::summary::run::{self, Continuation, Model, SummaryError};
 use crate::workspace_members::Lookup;
 
+use super::pack_authority::{Expected, Live, PACK_DIGEST, PACK_NAME};
+
 pub const STAGE: &str = "turn_two";
 /// The second turn's prompt bound in UTF-16 units: whole facts and items
 /// only; the rest wait, and the prompt says how many.
@@ -77,6 +79,7 @@ const NEIGHBOUR_LIMIT: usize = 3;
 tokio::task_local! {
     static SESSION_STOPS: Arc<Sessions>;
     static STOP_JOB: Arc<MemoryJob>;
+    static LIVE_PACK: Live;
 }
 
 async fn track_stage<T, E: From<String>>(
@@ -490,6 +493,8 @@ fn select_facts(
     project: &str,
     publication: &str,
     categories: &crate::memory_categories::Categories,
+    required_digest: Option<&str>,
+    compiled: Option<&str>,
 ) -> rusqlite::Result<Vec<FactRow>> {
     let tags = Value::from(
         categories
@@ -515,14 +520,25 @@ fn select_facts(
         .prepare_cached(&format!(
             "SELECT {FACT_COLUMNS} FROM memory_pending_facts f
              JOIN memory_publications p ON p.publication_id = f.publication_id
+             LEFT JOIN memory_stage_attempts source ON source.rowid = (
+                 SELECT first.rowid FROM memory_stage_attempts first
+                  WHERE first.project_path=f.project_path AND first.publication_id=f.publication_id
+                    AND first.stage='turn_one' AND first.state='published'
+                  ORDER BY first.run_attempt DESC LIMIT 1
+             )
              WHERE f.project_path = ?1 AND f.publication_id != ?2 AND f.state = 'retryable'
                AND p.commit_order IS NOT NULL
                AND f.category IN (SELECT value FROM json_each(?4))
-               AND f.id NOT IN (SELECT value FROM json_each(?5))
+                AND f.id NOT IN (SELECT value FROM json_each(?5))
+                AND (?6 IS NULL OR json_extract({request}, '$.{PACK_DIGEST}') = ?6
+                     OR (json_type({request}, '$.{PACK_DIGEST}') IS NULL
+                         AND COALESCE(json_extract({request}, '$.{PACK_NAME}'), ?8) = ?7))
                AND NOT {closed}
              ORDER BY p.commit_order, f.id LIMIT ?3",
             // A fact of a chat a retire closed is never sent to the model.
-            closed = crate::retire::rows::closed_sql("p.source_session_id")
+            closed = crate::retire::rows::closed_sql("p.source_session_id"),
+            request =
+                "CASE WHEN json_valid(source.request_json) THEN source.request_json ELSE '{}' END"
         ))?
         .query_map(
             params![
@@ -530,7 +546,10 @@ fn select_facts(
                 publication,
                 RETRY_BACKLOG_PER_RUN as i64,
                 tags,
-                resting
+                resting,
+                required_digest,
+                compiled,
+                crate::memory_categories::Categories::bundled().pack(),
             ],
             fact_row,
         )?
@@ -1047,16 +1066,12 @@ fn revoke(conn: &mut Connection, stage: &str, items_unsent: bool) -> rusqlite::R
     Ok(true)
 }
 
-/// The member of a stage's stored request that names the memory pack the
-/// session that built it took its categories from.
-const STAGE_PACK: &str = "memoryPack";
-
 /// The memory pack a stage was built under, by name: what its request
-/// records ([`STAGE_PACK`]). A stage that records none was built before
+/// records ([`PACK_NAME`]). A stage that records none was built before
 /// stages recorded it, when the bundled coding pack was the only pack, and
 /// counts as built by it. `None` when the recorded name isn't one.
 fn stage_pack(request: &Value) -> Option<&str> {
-    match request.get(STAGE_PACK) {
+    match request.get(PACK_NAME) {
         None => crate::memory_categories::Categories::bundled().pack(),
         Some(pack) => pack.as_str(),
     }
@@ -1149,6 +1164,7 @@ struct Resolver<'a, C> {
     memory_enabled: bool,
     auto_promote: bool,
     authority: Option<crate::memory_levels::Authority>,
+    expected_pack: Expected,
     /// The git line of the summarized session's folder, read when the reply
     /// came in: the memories the reply writes record it.
     line: Option<crate::memory_line::Line>,
@@ -1183,6 +1199,69 @@ enum RevisionPreparation {
 }
 
 impl<C: RunnerClient> Resolver<'_, C> {
+    /// Hold the current authority only across the database decision. The
+    /// runner's send and any narrow checks can outlive a project pack.
+    fn admit_fact(
+        &self,
+        fact: &FactRow,
+        reservation: &Reservation,
+        key: &str,
+        apply: impl FnOnce(
+            &mut Connection,
+            Option<&crate::memory_levels::Authority>,
+        ) -> Result<applier::Receipt, applier::Error>,
+    ) -> Result<applier::Receipt, String> {
+        self.db
+            .with_connection(|conn| {
+                let live = LIVE_PACK.try_with(Clone::clone).ok();
+                let authority = live.as_ref().map(Live::read);
+                if let Some(reason) = authority
+                    .as_ref()
+                    .and_then(|current| current.refusal(&self.expected_pack))
+                {
+                    let receipt = self.reject_pack(conn, fact, reservation, key, reason)?;
+                    return Ok(receipt);
+                }
+                apply(
+                    conn,
+                    authority
+                        .as_ref()
+                        .map_or(self.authority.as_ref(), |current| {
+                            current.authority.as_ref()
+                        }),
+                )
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    fn reject_pack(
+        &self,
+        conn: &mut Connection,
+        fact: &FactRow,
+        reservation: &Reservation,
+        key: &str,
+        reason: &'static str,
+    ) -> Result<applier::Receipt, applier::Error> {
+        let receipt = applier::resolve(
+            conn,
+            key,
+            &fact.project,
+            fact.id,
+            Some(reservation),
+            "turn_two",
+            Resolution::Pending,
+            reason,
+            None,
+            None,
+        )?;
+        if receipt.reason == reason {
+            if let Some(telemetry) = &self.carrier.telemetry {
+                telemetry.pack_rejected(reason, 1);
+            }
+        }
+        Ok(receipt)
+    }
+
     fn reservation(&self, fact: &FactRow, stage: &str, attempts: i64) -> Reservation {
         Reservation {
             stage_key: stage.to_owned(),
@@ -1367,6 +1446,17 @@ impl<C: RunnerClient> Resolver<'_, C> {
         stage: &str,
         workspace: Option<&str>,
     ) -> Result<Result<(), Stopped>, String> {
+        if let Some(reason) = LIVE_PACK
+            .try_with(|live| live.read().refusal(&self.expected_pack))
+            .ok()
+            .flatten()
+        {
+            let key = decision_key(&fact.project, fact.id, attempts, None, stage);
+            self.db
+                .with_connection(|conn| self.reject_pack(conn, fact, reservation, &key, reason))
+                .map_err(|error| error.to_string())?;
+            return Ok(Ok(()));
+        }
         let decision = match entry {
             Some(Entry::Decision(decision)) => decision.as_ref(),
             other => {
@@ -1424,32 +1514,29 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 } else {
                     envelope::apply_decided_prefix(&fact.content, decision.decided)
                 };
-                let owner = self.new_owner(fact, decision, workspace);
-                let receipt = self
-                    .db
-                    .with_connection(|conn| {
-                        applier::admit(
-                            conn,
-                            &Admission {
-                                key: &key,
-                                operation: &decision.action,
-                                project: &fact.project,
-                                category: &fact.category,
-                                content: &content,
-                                source_session: &session,
-                                memory_enabled: self.memory_enabled,
-                                auto_promote: self.auto_promote,
-                                conflict_target: decision.target_id.filter(|_| conflict),
-                                fact_id: fact.id,
-                                reservation: Some(reservation),
-                                authority: self.authority.as_ref(),
-                                owner: owner.as_ref(),
-                                expires: decision.expires.as_deref().filter(|_| !conflict),
-                                line: self.line.as_ref(),
-                            },
-                        )
-                    })
-                    .map_err(|error| error.to_string())?;
+                let receipt = self.admit_fact(fact, reservation, &key, |conn, authority| {
+                    let owner = self.new_owner(fact, decision, workspace, authority);
+                    applier::admit(
+                        conn,
+                        &Admission {
+                            key: &key,
+                            operation: &decision.action,
+                            project: &fact.project,
+                            category: &fact.category,
+                            content: &content,
+                            source_session: &session,
+                            memory_enabled: self.memory_enabled,
+                            auto_promote: self.auto_promote,
+                            conflict_target: decision.target_id.filter(|_| conflict),
+                            fact_id: fact.id,
+                            reservation: Some(reservation),
+                            authority,
+                            owner: owner.as_ref(),
+                            expires: decision.expires.as_deref().filter(|_| !conflict),
+                            line: self.line.as_ref(),
+                        },
+                    )
+                })?;
                 if receipt.state == "applied" && receipt.inserted.is_some() {
                     if let Some(telemetry) = &self.carrier.telemetry {
                         telemetry.promoted(&fact.publication);
@@ -1479,6 +1566,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
         fact: &FactRow,
         decision: &Decision,
         workspace: Option<&str>,
+        authority: Option<&crate::memory_levels::Authority>,
     ) -> Option<crate::memory_levels::Owner> {
         if decision.action != "new" || decision.level.as_deref() != Some("workspace") {
             return None;
@@ -1494,7 +1582,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
         let Some(workspace) = workspace else {
             return refused("its request carried no workspace rule");
         };
-        let Some(authority) = self.authority.as_ref() else {
+        let Some(authority) = authority else {
             return refused("the session has no memory context");
         };
         if authority.workspace_id.as_deref() != Some(workspace) {
@@ -1837,20 +1925,18 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 Ok(Ok(())) => {}
             }
         }
-        self.db
-            .with_connection(|conn| {
-                applier::commit_revision(
-                    conn,
-                    &revision,
-                    &plan,
-                    fact.id,
-                    Some(reservation),
-                    self.authority.as_ref(),
-                    self.line.as_ref(),
-                )
-            })
-            .map(|_| Ok(()))
-            .map_err(|error| error.to_string())
+        self.admit_fact(fact, reservation, key, |conn, authority| {
+            applier::commit_revision(
+                conn,
+                &revision,
+                &plan,
+                fact.id,
+                Some(reservation),
+                authority,
+                self.line.as_ref(),
+            )
+        })
+        .map(|_| Ok(()))
     }
 
     /// Run one narrow check through the attempt ledger: a stored reply
@@ -2162,8 +2248,9 @@ fn reserve(
     // The memory pack (the package that declares the categories and prompts
     // a session writes memories with) this session's categories come from:
     // the stage was built from its prompts, so only a session of the same
-    // pack may recover it ([`STAGE_PACK`]).
-    request[STAGE_PACK] = json!(crate::memory_levels::categories(job.authority.as_ref()).pack());
+    // pack may recover it.
+    request[PACK_NAME] = json!(crate::memory_levels::categories(job.authority.as_ref()).pack());
+    request[PACK_DIGEST] = json!(job.continuation.prompts.digest);
     tx.execute(
         "UPDATE memory_stage_attempts SET request_json = ?2 WHERE stage_key = ?1",
         params![stage, request.to_string()],
@@ -2323,15 +2410,19 @@ async fn recover_one<C: RunnerClient>(
             "the stage's request is not a JSON object".into(),
         ));
     }
-    // A stage is built from the prompts of the memory pack (the categories
-    // and prompts a session writes memories with) its session used, and its
-    // reply can only be resolved under that pack's categories. So only a
-    // session of the same pack, whatever its version, recovers it; for any
-    // other session it is left exactly as it is: not sent again, not
-    // parsed, not charged and not given up. It waits for a session of its
-    // pack.
-    let recovering = crate::memory_levels::categories(job.authority.as_ref()).pack();
-    if recovering.is_none() || stage_pack(&row.request) != recovering {
+    // Leave another pack's stage untouched. A legacy stage without a
+    // digest can be recovered only under its compiled pack.
+    let matches = LIVE_PACK
+        .try_with(|live| {
+            live.read()
+                .refusal(&Expected::from_request(&row.request))
+                .is_none()
+        })
+        .unwrap_or_else(|_| {
+            let recovering = crate::memory_levels::categories(job.authority.as_ref()).pack();
+            recovering.is_some() && stage_pack(&row.request) == recovering
+        });
+    if !matches {
         return Ok(None);
     }
     let give_up = |reason: &str, state: &str| {
@@ -2448,6 +2539,7 @@ async fn reattach<C: RunnerClient>(
         memory_enabled: job.memory_enabled,
         auto_promote: job.auto_promote,
         authority: job.authority.clone(),
+        expected_pack: Expected::from_request(&row.request),
         line: crate::memory_line::of_folder_async(job.project_root.clone()).await,
     };
     let another_owner = resolver.carrier.owner_key() != job.owner;
@@ -2485,6 +2577,21 @@ async fn reattach<C: RunnerClient>(
 /// publication's candidates and some older ones with the project's
 /// memories in the first turn's conversation.
 pub async fn run<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Outcome {
+    let expected = Expected::from_prompts(&job.continuation.prompts);
+    if let Some(reason) = LIVE_PACK
+        .try_with(|live| live.read().refusal(&expected))
+        .ok()
+        .flatten()
+    {
+        if let Some(telemetry) = &job.continuation.telemetry {
+            let facts = db.with_connection(|conn| conn.query_row(
+                "SELECT count(*) FROM memory_pending_facts WHERE project_path=?1 AND publication_id=?2 AND state='retryable'",
+                params![job.project, job.continuation.publication_id], |row| row.get::<_, i64>(0),
+            )).unwrap_or_default();
+            telemetry.pack_rejected(reason, facts as usize);
+        }
+        return Outcome::Skipped(reason);
+    }
     if !job.memory_enabled {
         return Outcome::Skipped("memory_disabled");
     }
@@ -2518,6 +2625,18 @@ pub(crate) async fn run_tracked<C: RunnerClient>(
     let marker = Arc::new(sessions.memory_job());
     SESSION_STOPS
         .scope(sessions, STOP_JOB.scope(marker, run(client, db, job)))
+        .await
+}
+
+pub(crate) async fn run_live<C: RunnerClient>(
+    client: &C,
+    db: &ContextDb,
+    job: &Job,
+    sessions: Arc<Sessions>,
+    authority: Live,
+) -> Outcome {
+    LIVE_PACK
+        .scope(authority, run_tracked(client, db, job, sessions))
         .await
 }
 
@@ -2585,12 +2704,18 @@ async fn workspace_rule_for<C: RunnerClient>(
 }
 
 fn turn_facts(db: &ContextDb, job: &Job) -> Result<Vec<FactRow>, String> {
+    let compiled = LIVE_PACK.try_with(|live| live.read().compiled.clone());
+    let required = compiled
+        .is_ok()
+        .then_some(job.continuation.prompts.digest.as_str());
     db.with_connection(|conn| {
         select_facts(
             conn,
             &job.project,
             &job.continuation.publication_id,
             crate::memory_levels::categories(job.authority.as_ref()),
+            required,
+            compiled.ok().flatten().as_deref(),
         )
     })
     .map_err(|error| error.to_string())
@@ -2638,6 +2763,7 @@ pub(in crate::summary) fn lab_verdict<C: RunnerClient>(
         memory_enabled: job.memory_enabled,
         auto_promote: job.auto_promote,
         authority: job.authority.clone(),
+        expected_pack: Expected::from_prompts(&job.continuation.prompts),
         line: None,
     };
     let facts = reserved_facts(db, &prepared.stage)?;
@@ -2885,6 +3011,7 @@ async fn send_claimed<C: RunnerClient>(
         memory_enabled: job.memory_enabled,
         auto_promote: job.auto_promote,
         authority: job.authority.clone(),
+        expected_pack: Expected::from_prompts(&job.continuation.prompts),
         line: crate::memory_line::of_folder_async(job.project_root.clone()).await,
     };
     let done = resolver.stage(&reserved.stage).await?;

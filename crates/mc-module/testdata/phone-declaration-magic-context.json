@@ -1,4 +1,7 @@
 {
+ "operation_delivery": {
+  "context.watch": "watch"
+ },
  "provider_declarations": {
   "callosum": {
    "version": 1,

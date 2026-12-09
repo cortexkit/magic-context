@@ -56,7 +56,7 @@ pub(crate) fn result_bytes(value: Value) -> Vec<u8> {
 }
 
 pub(crate) fn memory_packs(context: Option<&crate::memory_profile::MemoryContext>) -> Value {
-    json!({"project":crate::memory_categories::pack_state(context)})
+    json!({"project":crate::memory_categories::app_pack_state(context)})
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -461,6 +461,7 @@ enum Command {
     /// as the project reads decide it.
     KnowsProject(String, oneshot::Sender<bool>),
     Changed(Change),
+    PackProjection(SessionRef, Value),
     Attach(sessions::Attachment),
 }
 
@@ -532,6 +533,7 @@ struct Replica {
     store: Option<Connection>,
     context: Option<Connection>,
     sharing: Arc<crate::replica::sharing::Sharing>,
+    packs: Arc<crate::memory_profile::Loader>,
     message_index: Option<Arc<crate::search::messages::IndexGeneration>>,
     message_coverage: std::cell::RefCell<crate::search::messages::Coverage>,
     watches: watch::Hub,
@@ -545,7 +547,7 @@ struct Replica {
 impl AppRead {
     #[cfg(test)]
     pub(crate) fn new(store: Option<PathBuf>, context: Option<PathBuf>) -> Self {
-        Self::with_message_index(store, context, None, Arc::default())
+        Self::with_message_index(store, context, None, Arc::default(), Arc::default())
     }
 
     pub(crate) fn with_message_index(
@@ -553,6 +555,7 @@ impl AppRead {
         context: Option<PathBuf>,
         message_index: Option<Arc<crate::search::messages::IndexGeneration>>,
         sharing: Arc<crate::replica::sharing::Sharing>,
+        packs: Arc<crate::memory_profile::Loader>,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
@@ -585,6 +588,7 @@ impl AppRead {
                     store,
                     context,
                     sharing,
+                    packs,
                     message_index,
                     message_coverage: Default::default(),
                     watches: watch::Hub::new(),
@@ -697,6 +701,15 @@ impl AppRead {
                             fit_lane.changed(&change);
                             replica.watches.publish(change);
                         }
+                        Command::PackProjection(key, packs) => {
+                            if let Some(snapshot) = replica.snapshots.get_mut(&key) {
+                                let value = &mut snapshot.meta["memory_packs"];
+                                if value != &packs {
+                                    *value = packs;
+                                    replica.watches.changed(key);
+                                }
+                            }
+                        }
                         Command::Attach(attachment) => replica.apps.attached = Some(attachment),
                     }
                 }
@@ -721,6 +734,10 @@ impl AppRead {
         projection: summarizer::Projection,
     ) {
         let _ = self.tx.send(Command::Update(update, Some(projection)));
+    }
+
+    pub(crate) fn pack_projection(&self, key: &SessionRef, packs: Value) {
+        let _ = self.tx.send(Command::PackProjection(key.clone(), packs));
     }
 
     #[cfg(test)]

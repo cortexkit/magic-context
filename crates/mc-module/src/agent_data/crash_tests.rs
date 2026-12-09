@@ -586,7 +586,7 @@ async fn a_restart_after_an_activated_move_keeps_what_the_next_turn_wrote() {
     assert_eq!(record.as_ref().unwrap()["state"], "done");
 
     b.setup("s1").unwrap();
-    b.module.idle(&key("s1")).await.unwrap();
+    b.assert_setup_read("s1").await;
     assert!(
         b.store().load(&key("s1")).is_some(),
         "the turn saved its state"

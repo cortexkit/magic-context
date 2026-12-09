@@ -44,6 +44,9 @@ use crate::store::Store;
 use crate::summary::run;
 use crate::summary::stretch::write::{queue, schedule};
 
+mod project_packs;
+#[cfg(test)]
+mod project_packs_tests;
 #[path = "summary/stretch/write/worker.rs"]
 mod stretch_worker;
 #[cfg(test)]
@@ -139,6 +142,9 @@ struct Inner<C> {
     /// The dreamer, which runs scheduled memory tasks for the projects this
     /// process has sessions of. `None` without `mc.db`.
     dreamer: Option<Arc<crate::dreamer::engine::Engine>>,
+    /// Once the dreamer has learned a project, its last chat can go quiet
+    /// without taking the project out of maintenance.
+    dreamer_folders: Mutex<DreamerFolders>,
     labs: Arc<crate::dreamer::lab::Registry>,
     dreamer_enabled: AtomicBool,
     sharing: Arc<crate::replica::sharing::Sharing>,
@@ -153,9 +159,9 @@ struct Inner<C> {
     /// The publisher of the attribution facts' bus events, once the process
     /// set one ([`Module::publish_attribution_with`]).
     attribution_events: std::sync::OnceLock<Arc<crate::bus::AttributionEvents>>,
-    /// Each set-up session's folder, which its workspace is read for again
-    /// when Entorhinal's registry changes ([`Module::spawn_entorhinal_follow`]).
-    session_folders: Mutex<HashMap<SessionRef, String>>,
+    /// Where each live chat's memory context was read, including chats that
+    /// only call tools. Nightly project discovery still uses the Setup map.
+    session_folders: Mutex<HashMap<SessionRef, project_packs::Folder>>,
     /// Whether the watch on Entorhinal's change markers is up.
     entorhinal_watch: Arc<crate::entorhinal_changes::WatchState>,
     /// The `mc-harness-switch/v1` service's checks and moves, by switch id.
@@ -163,6 +169,7 @@ struct Inner<C> {
     /// The memory packs read through Entorhinal and held in memory, and the
     /// loads in flight ([`crate::memory_profile::fetch`]).
     packs: Arc<crate::memory_profile::Loader>,
+    pack_follow: project_packs::Follow,
     #[cfg(test)]
     workspace_reads: Mutex<Option<Vec<oneshot::Receiver<()>>>>,
     /// Passes of every session worker's loop, so a test can show an idle
@@ -175,6 +182,21 @@ struct Inner<C> {
     wrapup_retries_run: Mutex<Vec<SessionRef>>,
     #[cfg(test)]
     worker_stretches_quiet: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct DreamerFolders {
+    learned: std::collections::BTreeMap<String, DreamerFolder>,
+    /// Do not rediscover a rejected folder from the same old Setup entry.
+    /// A new Setup can make it eligible again.
+    forgotten: HashMap<String, String>,
+}
+
+struct DreamerFolder {
+    root: String,
+    tried: bool,
+    usable: bool,
+    mismatches: u8,
 }
 
 /// Why a session's worker is stopped and what the process holds for it is
@@ -271,6 +293,7 @@ enum Job {
         project: Option<String>,
         workspace: Option<String>,
     },
+    ProjectPack(u64, Arc<crate::memory_profile::MemoryContext>),
     /// `context.recent`: the session's newest messages as the summarizer's
     /// lines, within `budget` tokens ([`Session::recent`]). A read: it
     /// changes no session state and is neither saved nor published. A worker
@@ -485,11 +508,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             journal.gate().clone(),
         );
         let sharing = Arc::default();
+        let packs = Arc::default();
         let app_read = crate::app_read::AppRead::with_message_index(
             store.as_ref().map(|s| s.path.clone()),
             db.as_ref().map(|d| d.path.clone()),
             db.as_ref().map(|d| d.message_index.clone()),
             Arc::clone(&sharing),
+            Arc::clone(&packs),
         );
         let search = db.as_ref().map(|db| {
             crate::search::background::Background::new(
@@ -559,6 +584,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 session_projects,
                 active_projects: Mutex::new(HashMap::new()),
                 dreamer,
+                dreamer_folders: Mutex::default(),
                 labs: Arc::default(),
                 dreamer_enabled: AtomicBool::new(dreamer_enabled),
                 sharing,
@@ -570,7 +596,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 session_folders: Mutex::new(HashMap::new()),
                 entorhinal_watch: Arc::default(),
                 harness_switch: Default::default(),
-                packs: Arc::default(),
+                packs,
+                pack_follow: Default::default(),
                 #[cfg(test)]
                 workspace_reads: Mutex::default(),
                 #[cfg(test)]
@@ -1329,6 +1356,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         self.inner.client.runner_setup(&route.session.runner);
         if let Some(project) = &route.project {
             self.inner
+                .dreamer_folders
+                .lock()
+                .expect("dreamer folders")
+                .forgotten
+                .remove(&project.id);
+            self.inner
                 .session_projects
                 .lock()
                 .expect("session projects")
@@ -1339,13 +1372,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             self.touch(&route.session);
             self.inner.legacy_wake.saw(&project.id);
         }
-        if let Some(folder) = &route.workdir {
-            self.inner
-                .session_folders
-                .lock()
-                .expect("session folders")
-                .insert(route.session.clone(), folder.clone());
-        }
+        project_packs::remember_folder(&self.inner, &route, true);
         let key = route.session.clone();
         let epoch = request.statement_epoch.clone();
         {
@@ -1547,6 +1574,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             }
         }
         let (reply, answer) = oneshot::channel();
+        if name == "ctx_memory" {
+            project_packs::remember_folder(&self.inner, route, false);
+        }
         {
             let key = &route.session;
             let mut workers = self.inner.workers.lock().expect("worker map");
@@ -2017,9 +2047,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     #[cfg(test)]
     pub(crate) async fn registry_marker_processed(&self) {
         self.inner.entorhinal_watch.observed.notified().await;
+        self.pack_follow_reads_finished().await;
+    }
+
+    #[cfg(test)]
+    async fn pack_follow_reads_finished(&self) {
         let reads = std::mem::take(self.inner.workspace_reads.lock().unwrap().as_mut().unwrap());
         for read in reads {
-            read.await.expect("the workspace read must finish");
+            read.await.expect("the project context read must finish");
         }
     }
 
@@ -2029,46 +2064,17 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         self.inner.db.as_ref()
     }
 
-    /// Entorhinal's registry changed: a session's project may be in another
-    /// workspace now, and a 0.49 folder may belong to a project now. Each
-    /// set-up session's folder is read again, once per folder, and a legacy
-    /// project round is woken.
+    /// One registry marker wakes both the folder reads for live sessions
+    /// and the round that finds homes for legacy project rows.
     pub(crate) fn registry_changed(&self) {
         self.inner.legacy_wake.registry_changed();
-        let folders = self
-            .inner
-            .session_folders
-            .lock()
-            .expect("session folders")
-            .clone();
-        let mut by_folder: std::collections::BTreeMap<String, Folder> =
-            std::collections::BTreeMap::new();
-        {
-            let workers = self.inner.workers.lock().expect("worker map");
-            for (session, folder) in folders {
-                // Only sessions with a live worker are read again here. A
-                // quiet session reads its folder's workspace when its worker
-                // starts again, so it gets the new registry without being
-                // woken now.
-                if !workers.contains_key(&session) {
-                    continue;
-                }
-                by_folder
-                    .entry(folder)
-                    .or_insert_with(|| (session.clone(), Vec::new()))
-                    .1
-                    .push(session);
-            }
-        }
-        read_workspaces(&self.inner, by_folder.into_iter().collect());
+        project_packs::wake(self);
     }
 
     /// Run the dreamer once a minute, the first time after upkeep's quiet
-    /// period. Each round learns the projects of the sessions set up in this
-    /// process (with the memory profile a session of each resolved, or the
-    /// bundled one, and the workspace its memory context names) and starts
-    /// the tasks that are due. The person's `dreamer.disable` stops new runs
-    /// from the next round.
+    /// period. Each round reads the pack and workspace of the projects this
+    /// process already knows about, then starts the tasks that are due. The
+    /// person's `dreamer.disable` stops new runs from the next round.
     pub async fn spawn_dreamer(
         &self,
         runtime: &tokio::runtime::Handle,
@@ -2096,40 +2102,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 let now = now_ms();
                 let recovered = engine.start(&db, now);
                 if let Some(settings) = settings.filter(|_| recovered) {
-                    engine.retain_projects(&settings);
-                    // Finding each project's folder runs git, so it runs off
-                    // the async threads.
-                    let projects = {
-                        let module = module.clone();
-                        tokio::task::spawn_blocking(move || module.projects_with_a_session())
-                            .await
-                            .expect("finding the dreamer's project folders")
-                    };
-                    for (project, root, session) in projects {
-                        if !settings.runs_for(&project) {
-                            continue;
-                        }
-                        let context = module
-                            .inner
-                            .store
-                            .as_ref()
-                            .and_then(|store| store.memory_context(&session));
-                        engine.see_project_context(
-                            &db,
-                            &project,
-                            &root,
-                            context.as_ref(),
-                            &settings,
-                            now,
-                        );
-                        engine.see_workspace(
-                            &project,
-                            context
-                                .as_ref()
-                                .and_then(|context| context.workspace_id.as_deref()),
-                        );
-                    }
-                    engine.tick(&db, &module.inner.client, &settings, now);
+                    let checked = module
+                        .learn_dreamer_projects(&db, &engine, &settings, now)
+                        .await;
+                    engine.tick_checked(&db, &module.inner.client, &settings, now, Some(&checked));
                 }
                 // Unsent proposal notices are retried every round, also
                 // after the person switched the dreamer off.
@@ -2148,23 +2124,116 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         Ok(())
     }
 
+    async fn learn_dreamer_projects(
+        &self,
+        db: &ContextDb,
+        engine: &crate::dreamer::engine::Engine,
+        settings: &crate::dreamer::engine::Settings,
+        now: i64,
+    ) -> std::collections::BTreeSet<String> {
+        engine.retain_projects(settings);
+        let due = match engine.due_packs(db, settings, now) {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::warn!(%error, "ck-mc: dreamer: reading due tasks failed");
+                return Default::default();
+            }
+        };
+        // Finding a project's checkout runs git, so keep it off the async threads.
+        let module = self.clone();
+        let projects = tokio::task::spawn_blocking(move || module.projects_with_a_session())
+            .await
+            .expect("finding the dreamer's project folders");
+        let projects: Vec<_> = {
+            let mut folders = self.inner.dreamer_folders.lock().expect("dreamer folders");
+            folders
+                .learned
+                .retain(|project, _| settings.runs_for(project));
+            for (project, root) in projects
+                .into_iter()
+                .filter(|(project, _)| settings.runs_for(project))
+            {
+                if folders.forgotten.get(&project) == Some(&root) {
+                    continue;
+                }
+                if folders
+                    .learned
+                    .get(&project)
+                    .is_none_or(|old| old.root != root)
+                {
+                    folders.learned.insert(
+                        project,
+                        DreamerFolder {
+                            root,
+                            tried: false,
+                            usable: false,
+                            mismatches: 0,
+                        },
+                    );
+                }
+            }
+            folders
+                .learned
+                .iter()
+                .filter(|(project, folder)| {
+                    !folder.tried
+                        || (!folder.usable && !due.scheduled.contains(*project))
+                        || due.projects.contains(*project)
+                })
+                .map(|(project, folder)| (project.clone(), folder.root.clone()))
+                .collect()
+        };
+        let mut checked = std::collections::BTreeSet::new();
+        for (project, root) in projects {
+            let answer = project_packs::nightly(&self.inner, &project, &root).await;
+            let wrong = matches!(&answer, project_packs::Nightly::WrongProject);
+            let usable = match answer {
+                project_packs::Nightly::Answer(context) => {
+                    engine.see_project_context(db, &project, &root, Some(&context), settings, now);
+                    engine.see_workspace(&project, context.workspace_id.as_deref());
+                    checked.insert(project.clone());
+                    crate::memory_categories::pack_state(Some(&context))
+                        .reason
+                        .is_none()
+                }
+                project_packs::Nightly::WrongProject | project_packs::Nightly::Unanswered => {
+                    engine.see_workspace(&project, None);
+                    engine.see_refused_project(
+                        &project,
+                        "Entorhinal did not answer for the project's memory pack",
+                    );
+                    false
+                }
+            };
+            let mut folders = self.inner.dreamer_folders.lock().expect("dreamer folders");
+            let Some(folder) = folders
+                .learned
+                .get_mut(&project)
+                .filter(|folder| folder.root == root)
+            else {
+                continue;
+            };
+            folder.tried = true;
+            folder.usable = usable;
+            folder.mismatches = if wrong { folder.mismatches + 1 } else { 0 };
+            if folder.mismatches == 3 {
+                folders.learned.remove(&project);
+                folders.forgotten.insert(project.clone(), root);
+                drop(folders);
+                engine.forget_pack_folder(&project);
+            }
+        }
+        checked
+    }
+
     /// Each project with a session set up in this process, with the folder
-    /// its dreamer tasks run in and the session whose memory context speaks
-    /// for it. The folder is chosen again on every call
+    /// its dreamer tasks run in. The folder is chosen again on every call
     /// from the folders of all the project's sessions
     /// ([`crate::dreamer::branches::project_folder`]): the main checkout of
     /// their repository, rather than the folder of whichever session comes
     /// first, which may be an agent's task checkout deleted since. Each call
     /// runs git once per distinct folder.
-    ///
-    /// The session is the one whose stored memory context was resolved last
-    /// ([`crate::store::Store::latest_memory_context`]), so a pack that
-    /// arrives for a new session is seen, and an old session's refusal no
-    /// longer speaks once a newer session resolved a pack; a session with no
-    /// stored context never speaks over one that has. Without any stored
-    /// context it is the first by key, so the choice is stable. Entorhinal
-    /// keeps no record of a project's pack yet; this rule stands in for one.
-    fn projects_with_a_session(&self) -> Vec<(String, String, SessionRef)> {
+    fn projects_with_a_session(&self) -> Vec<(String, String)> {
         let mut projects: std::collections::BTreeMap<String, Vec<(SessionRef, String)>> =
             std::collections::BTreeMap::new();
         for (session, project) in self
@@ -2191,16 +2260,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         roots.push(root.clone());
                     }
                 }
-                let folder = crate::dreamer::branches::project_folder(&roots)?;
-                let keys: Vec<SessionRef> =
-                    sessions.into_iter().map(|(session, _)| session).collect();
-                let session = self
-                    .inner
-                    .store
-                    .as_ref()
-                    .and_then(|store| store.latest_memory_context(&keys))
-                    .or_else(|| keys.into_iter().next())?;
-                Some((id, folder, session))
+                crate::dreamer::branches::project_folder(&roots).map(|folder| (id, folder))
             })
             .collect()
     }
@@ -2779,7 +2839,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     job => job,
                 };
-                if !matches!(job, Job::Stretch(_) | Job::WrapupRetry(..)) {
+                if !matches!(
+                    job,
+                    Job::Stretch(_) | Job::WrapupRetry(..) | Job::ProjectPack(..)
+                ) {
                     quiet_from = None;
                     stretches.wake();
                     #[cfg(test)]
@@ -2791,6 +2854,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::StretchOrdinaryEnded
                         | Job::Stretch(_)
                         | Job::WrapupRetry(..)
+                        | Job::ProjectPack(..)
                 ) {
                     idle_since = None;
                 }
@@ -2831,6 +2895,38 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     Ok(()) => job,
                 };
+                // A pack answer changes only which memory categories the chat may
+                // save and what apps show about its pack.
+                // Leave the runner's current request edits alone. Pending
+                // summaries still wait for an ordinary compaction pass.
+                if let Job::ProjectPack(read, outcome) = job {
+                    let changed = match (&mut session, &mut carry) {
+                        (Some(session), _) => session.follow_project_pack(read, &outcome),
+                        (_, Some(carry)) => carry.follow_project_pack(read, &outcome),
+                        _ => false,
+                    };
+                    if changed {
+                        let projection = match (&session, &carry) {
+                            (Some(session), _) => session.app_pack_projection(),
+                            (_, Some(carry)) => carry.app_pack_projection(),
+                            _ => None,
+                        };
+                        if let Some(projection) = projection {
+                            inner
+                                .app_read
+                                .pack_projection(&held_key, projection.clone());
+                        }
+                        if let Some(project) = &outcome.project_id {
+                            inner
+                                .app_read
+                                .notifier()
+                                .changed(crate::app_read::Change::project_memories(project));
+                        }
+                    }
+                    drop(outcome);
+                    inner.packs.trim();
+                    continue;
+                }
                 // The session's own activity after its run ended: it is in use
                 // again, and waits its whole quiet time.
                 if matches!(
@@ -2903,6 +2999,31 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         continue;
                     }
                 }
+                // Restore before resolving settings: the first job without a
+                // route uses the saved folder and project just like later jobs.
+                let mut restored_from = None;
+                if session.is_none()
+                    && matches!(
+                        &job,
+                        Job::SwitchWrapup(_) | Job::Command { .. } | Job::Recent { .. }
+                    )
+                {
+                    if let Some(durable) =
+                        inner.store.as_ref().and_then(|store| store.load(&held_key))
+                    {
+                        inner.app_read.activate(&held_key).await;
+                        if matches!(&job, Job::Command { .. }) {
+                            restored_from = Some(durable.clone());
+                        }
+                        recent_restore_pending = matches!(&job, Job::Recent { .. });
+                        session = Some(Session::restore_cold(
+                            &held_key,
+                            durable,
+                            inner.db.clone(),
+                            inner.store.clone(),
+                        ));
+                    }
+                }
                 let settings: Settings = match (&job, &session) {
                     (
                         Job::Idle(_)
@@ -2964,7 +3085,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             .await
                         {
                             if let Some(job) = session.turn_two_job(settings, continuation) {
-                                start_turn_two(&inner, own.clone(), job, &held_key);
+                                start_turn_two(&inner, own.clone(), job, session);
                             }
                         }
                         publication_settled = !session.has_pending_publication();
@@ -3041,25 +3162,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     Job::SwitchWrapup(reply) => {
                         use crate::session::wrapup_switch::{SwitchWrapup, SwitchWrapupAnswer};
-                        // As a command run does: a chat no worker held comes
-                        // back from its saved state.
-                        if session.is_none() {
-                            if let Some(durable) =
-                                inner.store.as_ref().and_then(|store| store.load(&held_key))
-                            {
-                                let route = Route {
-                                    session: held_key.clone(),
-                                    project: None,
-                                    workdir: None,
-                                    agent_id: None,
-                                };
-                                let mut restored = Session::tools_only(&route, inner.db.clone());
-                                restored.set_store(inner.store.clone());
-                                restored.load_summaries();
-                                restored.restore(durable);
-                                session = Some(restored);
-                            }
-                        }
                         let answer = match &mut session {
                             None => SwitchWrapupAnswer::Unknown,
                             Some(session) => {
@@ -3092,28 +3194,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         let _ = reply.send(answer);
                     }
                     Job::Command { request, reply } => {
-                        // The saved state a chat no worker held was restored
-                        // from in this job, for a `wrapup` run against a
-                        // preview made while it was not in memory.
-                        let mut restored_from = None;
-                        if session.is_none() {
-                            if let Some(durable) =
-                                inner.store.as_ref().and_then(|store| store.load(&held_key))
-                            {
-                                let route = Route {
-                                    session: held_key.clone(),
-                                    project: None,
-                                    workdir: None,
-                                    agent_id: None,
-                                };
-                                let mut restored = Session::tools_only(&route, inner.db.clone());
-                                restored.set_store(inner.store.clone());
-                                restored.load_summaries();
-                                restored_from = Some(durable.clone());
-                                restored.restore(durable);
-                                session = Some(restored);
-                            }
-                        }
                         let read_only =
                             matches!(&request, crate::user_commands::Request::Preview(_));
                         let starts_wrapup = match &request {
@@ -3247,7 +3327,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                             session.turn_two_job(settings, continuation)
                                         })
                                     {
-                                        start_turn_two(&inner, own.clone(), job, &held_key);
+                                        start_turn_two(&inner, own.clone(), job, session);
                                     }
                                 } else if let Some(request) =
                                     session.fire_wrapup_retry(settings, deadline, now)
@@ -3269,9 +3349,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // A session that so far only called tools starts
                         // afresh below, like any new one.
                         Some(existing) if existing.compacting() => {
-                            if !ensure_memory_context(&inner, &route, existing, true).await {
-                                read_workspace_again(&inner, &route);
-                            }
+                            project_packs::ensure(&inner, &route, existing, true, &own).await;
                             existing
                                 .setup(inner.client.as_ref(), settings, &route, &request, features)
                                 .await;
@@ -3298,6 +3376,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         _ => {
                             let mut fresh =
                                 Session::new(&route, &request, features, inner.db.clone());
+                            // A tools-only chat still has live memory authority
+                            // when it gets its first full Setup in the same project.
+                            if let Some(old) = session
+                                .as_ref()
+                                .filter(|old| old.config_project_id() == fresh.config_project_id())
+                            {
+                                fresh.inherit_memory_context(old);
+                            }
                             fresh.use_live_move_gate(Arc::clone(inner.journal.gate()));
                             fresh.set_store(inner.store.clone());
                             fresh.share_refused_reads(&inner.refused_reads);
@@ -3309,9 +3395,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             {
                                 fresh.restore(durable);
                             }
-                            if !ensure_memory_context(&inner, &route, &mut fresh, true).await {
-                                read_workspace_again(&inner, &route);
-                            }
+                            project_packs::ensure(&inner, &route, &mut fresh, true, &own).await;
                             fresh
                                 .setup(inner.client.as_ref(), settings, &route, &request, features)
                                 .await;
@@ -3362,7 +3446,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             if let Some(job) = continuation.and_then(|continuation| {
                                 session.turn_two_job(settings, continuation)
                             }) {
-                                start_turn_two(&inner, own.clone(), job, &held_key);
+                                start_turn_two(&inner, own.clone(), job, session);
                             }
                             // A run that made progress is followed at once by
                             // the next one a numbers floor or a wrap-up still
@@ -3393,6 +3477,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             carry.follow_workspace(project.as_deref(), workspace);
                         }
                     }
+                    Job::ProjectPack(..) => unreachable!("pack answers bypass work dispatch"),
                     Job::Ride(ride, reply) => {
                         // A held session checks its summaries again first,
                         // and once they pass reads the transcript here.
@@ -3489,7 +3574,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             ))
                         } else {
                             if name == "ctx_memory" {
-                                ensure_memory_context(&inner, &route, session, false).await;
+                                project_packs::ensure(&inner, &route, session, false, &own).await;
                                 timing.mark("memory_context");
                             }
                             session
@@ -3540,29 +3625,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         }
                     }
                     Job::Recent { budget, reply } => {
-                        if session.is_none() {
-                            if let Some(durable) =
-                                inner.store.as_ref().and_then(|store| store.load(&held_key))
-                            {
-                                // Restored as for a tool call that arrives
-                                // before the runner's first notice: one read
-                                // of the transcript from the cut on (the first
-                                // message the runner still sends).
-                                inner.app_read.activate(&held_key).await;
-                                let route = Route {
-                                    session: held_key.clone(),
-                                    project: None,
-                                    workdir: None,
-                                    agent_id: None,
-                                };
-                                let mut restored = Session::tools_only(&route, inner.db.clone());
-                                restored.set_store(inner.store.clone());
-                                restored.load_summaries();
-                                restored.restore(durable);
-                                session = Some(restored);
-                                recent_restore_pending = true;
-                            }
-                        }
                         let answer = match &mut session {
                             Some(session) => {
                                 if recent_restore_pending {
@@ -3916,7 +3978,8 @@ fn hold(
         | Job::WrapupRetry(..)
         | Job::WrapupStop(..)
         | Job::AccountWait(_)
-        | Job::Workspace { .. } => {
+        | Job::Workspace { .. }
+        | Job::ProjectPack(..) => {
             if held.is_empty() {
                 tracing::info!(
                     runner = %key.runner,
@@ -4007,6 +4070,7 @@ fn job_kind(job: &Job) -> &'static str {
         Job::StretchOrdinaryEnded => "history_stretch_ordinary_ended",
         Job::AccountWait(_) => "account_wait",
         Job::Workspace { .. } => "workspace",
+        Job::ProjectPack(..) => "project_pack",
         Job::Recent { .. } => "recent",
         Job::SummaryLab { .. } => "summary_lab",
     }
@@ -4231,138 +4295,6 @@ fn hold_unread(job: Job, unread: &mut VecDeque<Job>) {
     }
 }
 
-/// Read again, off the Setup's path, which workspace the session's project
-/// is in now, and hand the answer to the session's worker. A head runs for
-/// months while its project may move to another workspace; one Entorhinal
-/// read per Setup is how it notices.
-fn read_workspace_again<C: RunnerClient + Router + Send + Sync + 'static>(
-    inner: &Arc<Inner<C>>,
-    route: &Route,
-) {
-    let Some(folder) = route.workdir.clone() else {
-        return;
-    };
-    let session = route.session.clone();
-    read_workspaces(inner, vec![(folder, (session.clone(), vec![session]))]);
-}
-
-/// A folder's sessions: the one whose route Entorhinal is asked under, and
-/// all of them.
-type Folder = (SessionRef, Vec<SessionRef>);
-
-/// Read again, in the background, which project and workspace each folder is
-/// in now: one Entorhinal read per folder, in turn, asked under the named
-/// session's route. Each answer goes to the workers of that folder's
-/// sessions, started again for a session that went quiet meanwhile; a
-/// folder Entorhinal doesn't answer for changes nothing.
-fn read_workspaces<C: RunnerClient + Router + Send + Sync + 'static>(
-    inner: &Arc<Inner<C>>,
-    folders: Vec<(String, Folder)>,
-) {
-    if folders.is_empty() {
-        return;
-    }
-    let module = Module {
-        inner: Arc::clone(inner),
-        stretch_lifetime: None,
-    };
-    #[cfg(test)]
-    let done = inner.workspace_reads.lock().unwrap().as_mut().map(|reads| {
-        let (done, read) = oneshot::channel();
-        reads.push(read);
-        done
-    });
-    tokio::spawn(async move {
-        for (folder, (session, sessions)) in folders {
-            let Some((project, workspace)) = crate::memory_context::read_workspace(
-                module.inner.client.as_ref(),
-                &session,
-                &folder,
-            )
-            .await
-            else {
-                continue;
-            };
-            for session in sessions {
-                // A session a move dropped since has no worker to tell.
-                let _ = module.send(
-                    &session,
-                    Job::Workspace {
-                        project: project.clone(),
-                        workspace: workspace.clone(),
-                    },
-                );
-            }
-        }
-        #[cfg(test)]
-        if let Some(done) = done {
-            let _ = done.send(());
-        }
-    });
-}
-
-/// Give `session` its memory context: the one stored for it,
-/// or one read from Entorhinal now. An unavailable pack or incomplete read
-/// is usable as a provisional choice until a fully answered retry. Returns
-/// whether Setup should skip its separate workspace read.
-async fn ensure_memory_context<C: RunnerClient + Router + Send + Sync + 'static>(
-    inner: &Inner<C>,
-    route: &Route,
-    session: &mut Session,
-    at_setup: bool,
-) -> bool {
-    if !session.memory_context_needs_resolve() {
-        return false;
-    }
-    let Some(folder) = route.workdir.as_deref() else {
-        return false;
-    };
-    if !session.has_memory_context() {
-        if let Some(context) = inner
-            .store
-            .as_ref()
-            .and_then(|store| store.memory_context(&route.session))
-        {
-            session.set_memory_context(context);
-        }
-    }
-    if !session.memory_context_needs_resolve() {
-        return false;
-    }
-    // A provisional context built from an agent's pin (or a failed read of
-    // its pins) still needs that agent's answer. A route without an agent ID
-    // can resolve a new agentless chat, but it cannot replace this choice.
-    if route.agent_id.is_none() && session.memory_context_needs_agent_read() {
-        return true;
-    }
-    if !session.begin_memory_context_read(at_setup) {
-        return false;
-    }
-    let read = crate::memory_context::read(
-        inner.client.as_ref(),
-        &route.session,
-        folder,
-        route.agent_id.as_deref(),
-    )
-    .await;
-    let retry = session.has_memory_context();
-    if retry
-        && (!read.reads_answered()
-            || (session.memory_pack_is_unavailable() && read.profile.state == "unavailable"))
-    {
-        return true;
-    }
-    let context = match (&inner.store, retry) {
-        (Some(store), true) => store.replace_memory_context(&route.session, read),
-        (Some(store), false) => Some(store.keep_memory_context(&route.session, read)),
-        (None, _) => Some(read),
-    };
-    if let Some(context) = context {
-        session.set_memory_context(context);
-    }
-    true
-}
-
 /// Run the summarizer beside the session's worker, and hand its result back
 /// as a job. The run counts for `session` until its result is handled.
 fn start_summary<C: RunnerClient + Router + Send + Sync + 'static>(
@@ -4428,20 +4360,22 @@ fn start_turn_two<C: RunnerClient + Router + Send + Sync + 'static>(
     inner: &Arc<Inner<C>>,
     worker: mpsc::WeakUnboundedSender<Job>,
     job: crate::summary::two_pass::turn_two::Job,
-    session: &SessionRef,
+    session: &Session,
 ) {
     let Some(db) = inner.db.clone() else {
         return;
     };
     *inner.summaries_running.lock().expect("summary count") += 1;
-    let counted = inner.runs.start(session);
+    let counted = inner.runs.start(session.key());
+    let authority = session.live_pack_authority();
     let inner = Arc::clone(inner);
     tokio::spawn(async move {
-        let outcome = crate::summary::two_pass::turn_two::run_tracked(
+        let outcome = crate::summary::two_pass::turn_two::run_live(
             inner.client.as_ref(),
             &db,
             &job,
             inner.stop_sessions.clone(),
+            authority,
         )
         .await;
         // Turn two reserves and settles the project's candidate facts and

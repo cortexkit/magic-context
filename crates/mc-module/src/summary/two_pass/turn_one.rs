@@ -85,6 +85,7 @@ pub struct Shape {
     pub prompt_tokens: u64,
     /// The memory pack whose prompts the turn ran with.
     pub memory_pack: Option<String>,
+    pub memory_pack_digest: Option<String>,
     /// A digest of the chunk's messages (ordinal, id and content digest of
     /// each), so a later process can tell the same messages from changed ones.
     pub source_digest: String,
@@ -156,6 +157,9 @@ impl Shape {
         });
         if let (Some(request), Value::Object(fields)) = (request.as_object_mut(), fields) {
             request.extend(fields);
+            if let Some(digest) = &self.memory_pack_digest {
+                request.insert(super::pack_authority::PACK_DIGEST.into(), json!(digest));
+            }
         }
     }
 
@@ -178,6 +182,9 @@ impl Shape {
             system_tokens: number("systemTokens")?,
             prompt_tokens: number("promptTokens")?,
             memory_pack: text("memoryPack"),
+            memory_pack_digest: request
+                .get(super::pack_authority::PACK_DIGEST)
+                .map(|value| value.as_str().unwrap_or_default().to_owned()),
             source_digest: text("sourceDigest")?,
             until: number("until")?,
             wrapup: flag("wrapup")?,

@@ -158,6 +158,39 @@ fn a_project_gets_a_schedule_for_each_task_its_profile_declares_and_the_module_r
 }
 
 #[tokio::test]
+async fn a_new_person_task_carrier_waits_until_its_pack_is_checked() {
+    use crate::dreamer::tasks::review_user_memories::ReviewUserMemories;
+
+    let (_dir, db) = store();
+    let engine = Arc::new(Engine::new("this", vec![Box::new(ReviewUserMemories)]));
+    let settings = Settings::default();
+    let now = now_ms();
+    for project in ["first", "second"] {
+        engine.see_project(&db, project, FOLDER, profile(), &settings, now);
+    }
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE dream_schedules SET next_due_at=?1 WHERE level='global'",
+            [now],
+        )
+    })
+    .unwrap();
+    let due = engine.due_packs(&db, &settings, now).unwrap();
+    assert_eq!(due.projects, BTreeSet::from(["first".into()]));
+    engine.see_refused_project("first", "the pack is blocked");
+    let client = Arc::new(Client::new(&[], &[]));
+    engine.tick_checked(&db, &client, &settings, now, Some(&due.projects));
+    assert!(
+        !engine.running.lock().unwrap().contains(&OwnerKey::global()),
+        "the replacement has not been checked this round"
+    );
+    let next = engine.due_packs(&db, &settings, now).unwrap();
+    assert_eq!(next.projects, BTreeSet::from(["second".into()]));
+    engine.tick_checked(&db, &client, &settings, now, Some(&next.projects));
+    assert!(engine.running.lock().unwrap().contains(&OwnerKey::global()));
+}
+
+#[tokio::test]
 async fn compress_cues_sends_work_only_when_the_projects_mural_is_enabled() {
     use crate::dreamer::tasks::compress_cues::CompressCues;
 
@@ -167,7 +200,7 @@ async fn compress_cues_sends_work_only_when_the_projects_mural_is_enabled() {
             conn.execute(
                 "INSERT INTO memories(id, level, owner_id, category, origin_category, content,
                                       normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
-                 VALUES (1, 'project', ?1, 'ARCHITECTURE', 'ARCHITECTURE', 'Gate deploys on a review.', 'test', 0, 0, 0, 0)",
+                 VALUES (1, 'project', ?1, 'swe:architecture', 'ARCHITECTURE', 'Gate deploys on a review.', 'test', 0, 0, 0, 0)",
                 [PROJECT],
             )
         }).unwrap();

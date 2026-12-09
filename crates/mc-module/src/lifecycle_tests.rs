@@ -87,6 +87,9 @@ mod statement_order_tests;
 #[path = "session/pack_log_tests.rs"]
 mod pack_log_tests;
 
+#[path = "session/pack_follow_head_tests.rs"]
+mod pack_follow_head_tests;
+
 #[path = "statement_order_review_tests.rs"]
 mod statement_order_review_tests;
 
@@ -475,6 +478,49 @@ fn fixture() -> (Session, Client, Route, SetupRequest, Settings) {
         ..Settings::default()
     };
     (session, client, route, request, settings)
+}
+
+#[tokio::test]
+async fn lifecycle_only_setup_replaces_the_saved_scope_of_a_cold_chat() {
+    let (mut session, client, mut route, request, settings) = fixture();
+    let features = session.features;
+    let project = Project {
+        id: "project-id".into(),
+        root: "/project-checkout".into(),
+    };
+    route.project = Some(project.clone());
+    route.workdir = Some(project.root.clone());
+    route.agent_id = Some("setup-agent".into());
+    session
+        .setup(&client, &settings, &route, &request, features)
+        .await;
+    let saved = session.durable();
+
+    let mut tool_route = route.clone();
+    tool_route.project = None;
+    tool_route.workdir = Some("/tool-checkout".into());
+    tool_route.agent_id = None;
+    let mut tool = Session::tools_only(&tool_route, None);
+    tool.restore(saved.clone());
+    assert_eq!(tool.workdir.as_deref(), Some("/tool-checkout"));
+    assert!(tool.project.is_none());
+    assert!(tool.agent_id.is_none());
+    assert_eq!(tool.durable().setup_scope, saved.setup_scope);
+
+    let mut cold = Session::restore_cold(&route.session, saved, None, None);
+    assert_eq!(cold.workdir.as_deref(), Some("/project-checkout"));
+    assert_eq!(cold.project, Some(project));
+    assert_eq!(cold.agent_id.as_deref(), Some("setup-agent"));
+
+    // A later Setup can move the chat to a folder without a project or agent.
+    let mut later = tool_route;
+    later.workdir = Some("/new-checkout".into());
+    cold.setup(&client, &settings, &later, &request, features)
+        .await;
+    let cold = Session::restore_cold(&later.session, cold.durable(), None, None);
+    assert_eq!(cold.workdir.as_deref(), Some("/new-checkout"));
+    assert!(cold.project.is_none());
+    assert!(cold.agent_id.is_none());
 }
 
 /// A notice on the session's conditions, under the statement epoch its
