@@ -1,0 +1,429 @@
+use std::{future::ready, path::Path};
+
+use mc_module::import::{
+    list, positions, tags,
+    wire::{Destination, ListMismatchCause, ListRef, Refusal, Source},
+};
+use mc_module::move_renumber::{HostMessage, PiRow};
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+
+const SESSION: &str = "fixture-source-session";
+type ResolvedAddress<'a> = (i64, &'static str, &'a str, &'a str, Option<u64>);
+
+fn snapshot() -> Connection {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(&include_str!("../testdata/context-schema.sql").replace(":applied_at", "0"))
+        .unwrap();
+    db
+}
+
+fn source(harness: &str) -> Source {
+    Source {
+        harness: harness.into(),
+        session: SESSION.into(),
+    }
+}
+
+fn tag(
+    db: &Connection,
+    harness: &str,
+    old: i64,
+    kind: &str,
+    key: &str,
+    tool_owner: Option<&str>,
+) -> i64 {
+    db.execute(
+        "INSERT INTO tags (session_id, harness, tag_number, type, message_id, tool_owner_message_id,
+                           status, drop_mode)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'dropped', 'full')",
+        params![SESSION, harness, old, kind, key, tool_owner],
+    )
+    .unwrap();
+    db.last_insert_rowid()
+}
+
+fn list(rows: Value) -> list::ImportList {
+    let messages: Vec<HostMessage> = serde_json::from_value(rows).unwrap();
+    let newest = messages.last().map(|row| list::ListNewest {
+        ordinal: row.entry.unwrap(),
+        mid: row.mid.clone(),
+        digest: None,
+    });
+    list::ImportList {
+        messages,
+        tag_floor: None,
+        newest,
+    }
+}
+
+fn build(
+    db: &mut Connection,
+    harness: &str,
+    list: &list::ImportList,
+    floor: u64,
+    opencode1: Option<&Path>,
+) -> Result<tags::TagPlan, Refusal> {
+    let source = source(harness);
+    let positions = positions::build(db, &source, list, opencode1)?;
+    tags::build(Some(db), &source, &positions, floor)
+}
+
+fn resolved<'a>(list: &'a list::ImportList, plan: &tags::TagPlan) -> Vec<ResolvedAddress<'a>> {
+    plan.resolved
+        .iter()
+        .map(|tag| {
+            let row = &list.messages[tag.row];
+            (
+                tag.id,
+                tag.harness,
+                row.mid.as_str(),
+                row.parts[tag.part].part.as_str(),
+                tag.number,
+            )
+        })
+        .collect()
+}
+
+fn assert_numbers_mismatch(result: Result<tags::TagPlan, Refusal>, floor: u64) {
+    match result.unwrap_err() {
+        Refusal::NumbersMismatch { detail, .. } => assert_eq!(detail.floor, floor),
+        other => panic!("expected numbers_mismatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn tag_resolution_uses_owner_call_and_whole_part_positions() {
+    let mut db = snapshot();
+    let text = tag(&db, "opencode2", 7, "message", "old:a:p3", None);
+    let file = tag(&db, "opencode2", 8, "file", "old:a:file4", None);
+    let first_call = tag(&db, "opencode2", 9, "tool", "shared", Some("old:a"));
+    let second_call = tag(&db, "opencode2", 10, "tool", "b\0shared", None);
+    tag(&db, "opencode2", 11, "tool", "c\0shared", None);
+    tag(&db, "opencode2", 12, "message", "missing:p0", None);
+    tag(&db, "opencode2", 13, "file", "b:file2", None);
+    let list = list(json!([
+        {"mid":"a", "source_mid":"old:a", "entry":1, "parts":[
+            {"part":"step", "kind":"step_start"},
+            {"part":"why", "kind":"reasoning"},
+            {"part":"call-a", "kind":"tool_call", "call_id":"shared"},
+            {"part":"answer", "kind":"text"},
+            {"part":"picture", "kind":"file"}
+        ], "numbers":[{"part":2,"number":40},{"part":3,"number":43}]},
+        {"mid":"b", "entry":2, "parts":[{"part":"call-b", "kind":"tool_call", "call_id":"shared"}],
+         "numbers":[{"part":0,"number":47}]},
+        {"mid":"c", "entry":3, "parts":[{"part":"result", "kind":"tool_result", "call_id":"shared"},
+                                           {"part":"text", "kind":"text"}],
+         "numbers":[{"part":1,"number":50}]}
+    ]));
+
+    let plan = build(&mut db, "opencode2", &list, 20, None).unwrap();
+    assert_eq!((plan.floor, plan.tag_checkpoint), (20, 50));
+    assert_eq!((plan.tags_left_out, plan.tags_unresolved), (2, 2));
+    assert_eq!(
+        resolved(&list, &plan),
+        [
+            (text, "opencode2", "a", "answer", Some(43)),
+            (file, "opencode2", "a", "picture", None),
+            (first_call, "opencode2", "a", "call-a", Some(40)),
+            (second_call, "opencode2", "b", "call-b", Some(47)),
+        ],
+    );
+}
+
+#[test]
+fn mixed_open_code_prefers_v2_payload_but_floor_spans_all_harnesses() {
+    let mut db = snapshot();
+    tag(&db, "opencode", 1, "message", "m:p0", None);
+    tag(&db, "opencode", 2, "file", "m:file1", None);
+    let unique = tag(&db, "opencode", 3, "message", "m:p2", None);
+    let winner = tag(&db, "opencode2", 4, "message", "m:p0", None);
+    let unnumbered = tag(&db, "opencode2", 5, "file", "m:file1", None);
+    tag(&db, "pi", 100, "message", "m:p2", None);
+    db.execute(
+        "INSERT INTO tags (session_id, tag_number) VALUES ('other-session', 200)",
+        [],
+    )
+    .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("opencode.db");
+    let oc1 = Connection::open(&path).unwrap();
+    oc1.execute_batch("CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER)")
+        .unwrap();
+    oc1.execute("INSERT INTO message VALUES ('m', ?1, 1)", [SESSION])
+        .unwrap();
+
+    let list = list(json!([
+        {"mid":"m", "entry":1, "parts":[{"part":"a","kind":"text"},
+             {"part":"b","kind":"file"}, {"part":"c","kind":"text"}],
+         "numbers":[{"part":0,"number":101},{"part":2,"number":102}]}
+    ]));
+    let plan = build(&mut db, "opencode2", &list, 10, Some(&path)).unwrap();
+    assert_eq!((plan.floor, plan.tag_checkpoint), (100, 102));
+    assert_eq!((plan.tags_left_out, plan.tags_unresolved), (3, 0));
+    assert_eq!(
+        resolved(&list, &plan),
+        [
+            (winner, "opencode2", "m", "a", Some(101)),
+            (unnumbered, "opencode2", "m", "b", None),
+            (unique, "opencode", "m", "c", Some(102)),
+        ]
+    );
+}
+
+#[test]
+fn refuses_number_at_effective_floor_and_reports_it() {
+    let mut db = snapshot();
+    let list = list(json!([
+        {"mid":"u", "entry":1, "parts":[{"part":"a","kind":"text"}],
+         "numbers":[{"part":0,"number":41}]}
+    ]));
+    // The request floor alone permits 41 until a tag arrives after check.
+    assert_eq!(
+        build(&mut db, "opencode2", &list, 40, None)
+            .unwrap()
+            .tag_checkpoint,
+        41
+    );
+    tag(&db, "pi", 41, "message", "elsewhere:p0", None);
+    assert_numbers_mismatch(build(&mut db, "opencode2", &list, 40, None), 41);
+    assert_numbers_mismatch(build(&mut db, "opencode2", &list, 45, None), 45);
+}
+
+#[test]
+fn refuses_missing_or_ambiguous_numbers() {
+    let mut db = snapshot();
+    let valid = json!([
+        {"mid":"a", "entry":1, "parts":[{"part":"text", "kind":"text"},
+             {"part":"tool", "kind":"tool_call", "call_id":"run"}],
+         "numbers":[{"part":0,"number":41},{"part":1,"number":42}]},
+        {"mid":"b", "entry":2, "parts":[{"part":"text", "kind":"text"}],
+         "numbers":[{"part":0,"number":43}]}
+    ]);
+    for (row, field, replacement) in [
+        (0, "numbers", json!([{"part":1,"number":42}])),
+        (0, "numbers", json!([{"part":0,"number":41}])),
+        (
+            0,
+            "numbers",
+            json!([{"part":0,"number":41},{"part":1,"number":41}]),
+        ),
+        (1, "numbers", json!([{"part":0,"number":41}])),
+        (
+            1,
+            "numbers",
+            json!([{"part":0,"number":43},{"part":0,"number":44}]),
+        ),
+        (1, "numbers", json!([{"part":1,"number":43}])),
+        (0, "source_parts", json!([2, 2])),
+        (
+            0,
+            "parts",
+            json!([{"part":"same","kind":"text"},{"part":"same","kind":"text"}]),
+        ),
+    ] {
+        let mut malformed = valid.clone();
+        malformed[row][field] = replacement;
+        assert_numbers_mismatch(build(&mut db, "opencode2", &list(malformed), 40, None), 40);
+    }
+    let mut incomplete = valid;
+    incomplete[0]["source_parts"] = json!([1]);
+    assert!(matches!(
+        build(&mut db, "opencode2", &list(incomplete), 40, None).unwrap_err(),
+        Refusal::ListMismatch { detail, .. } if detail.cause == ListMismatchCause::InvalidMessages
+    ));
+}
+
+#[test]
+fn only_the_raw_tail_requires_numbers() {
+    let mut db = snapshot();
+    db.execute(
+        "INSERT INTO compartments (session_id, harness, sequence, start_message, end_message,
+           start_message_id, end_message_id, title, content, created_at)
+         VALUES (?1, 'opencode2', 1, 1, 1, 'a', 'a', 'title', 'summary', 1)",
+        [SESSION],
+    )
+    .unwrap();
+    let mut rows = json!([
+        {"mid":"a", "entry":1, "parts":[{"part":"text", "kind":"text"}]},
+        {"mid":"b", "entry":2, "parts":[{"part":"text", "kind":"text", "empty":true},
+             {"part":"picture", "kind":"file"}, {"part":"thought", "kind":"reasoning", "signed":true}]}
+    ]);
+    let plan = build(&mut db, "opencode2", &list(rows.clone()), 40, None).unwrap();
+    assert_eq!(plan.tag_checkpoint, 40);
+    rows[0]["numbers"] = json!([{"part":0,"number":39}]);
+    assert_numbers_mismatch(build(&mut db, "opencode2", &list(rows), 40, None), 40);
+}
+
+#[test]
+fn empty_list_uses_floor_and_leaves_tags_out() {
+    let mut db = snapshot();
+    tag(&db, "opencode2", 45, "message", "old:p0", None);
+    let list = list(json!([]));
+    let source = source("opencode2");
+    let positions = positions::build(&mut db, &source, &list, None).unwrap();
+    let plan = tags::build(Some(&db), &source, &positions, 40).unwrap();
+    assert_eq!((plan.floor, plan.tag_checkpoint), (45, 45));
+    assert_eq!((plan.tags_left_out, plan.tags_unresolved), (1, 0));
+    assert!(plan.resolved.is_empty());
+
+    let plan = tags::build(None, &source, &positions, 40).unwrap();
+    assert_eq!((plan.floor, plan.tag_checkpoint), (40, 40));
+    assert_eq!((plan.tags_left_out, plan.tags_unresolved), (0, 0));
+    assert!(plan.resolved.is_empty());
+}
+
+macro_rules! recording {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            "../testdata/broca-omp-import-samples-v1/move-row-numbers-v1/",
+            $name
+        ))
+    };
+}
+
+async fn decode_recording(import_reply: &[u8], pages: &[&[u8]]) -> list::ImportList {
+    let import_reply: Value = serde_json::from_slice(import_reply).unwrap();
+    let mut list_ref = import_reply["result"]["list"].clone();
+    list_ref["served_by"] = json!("destination");
+    let list_ref: ListRef = serde_json::from_value(list_ref).unwrap();
+    let destination = Destination {
+        runner: "broca".into(),
+        harness: "runner".into(),
+        session: "fixture-destination-session".into(),
+        session_ref: "fixture-ref".into(),
+    };
+    let mut pages = pages.iter();
+    let list = list::read(
+        &destination,
+        &list_ref,
+        list::ListFormat::ModelRunner,
+        |_| ready(Ok(pages.next().unwrap().to_vec())),
+    )
+    .await
+    .unwrap();
+    assert!(pages.next().is_none());
+    list
+}
+
+#[tokio::test]
+async fn recorded_lists_before_and_after_the_number_writer() {
+    let mut db = snapshot();
+    let text = tag(&db, "opencode2", 7, "message", "old_a1:p1", None);
+    let before = decode_recording(
+        recording!("before.import.reply.json"),
+        &[
+            recording!("before.page-01.reply.json"),
+            recording!("before.page-02.reply.json"),
+        ],
+    )
+    .await;
+    let before_plan = build(&mut db, "opencode2", &before, 40, None).unwrap();
+    assert_eq!((before_plan.floor, before_plan.tag_checkpoint), (40, 40));
+    assert_eq!(
+        (before_plan.tags_left_out, before_plan.tags_unresolved),
+        (0, 1)
+    );
+    assert!(before_plan.resolved.is_empty());
+
+    let after = decode_recording(
+        recording!("after.import.reply.json"),
+        &[
+            recording!("after.page-01.reply.json"),
+            recording!("after.page-02.reply.json"),
+        ],
+    )
+    .await;
+    let after_plan = build(&mut db, "opencode2", &after, 40, None).unwrap();
+    assert_eq!((after_plan.floor, after_plan.tag_checkpoint), (40, 43));
+    assert_eq!(
+        (after_plan.tags_left_out, after_plan.tags_unresolved),
+        (0, 0)
+    );
+    assert_eq!(
+        resolved(&after, &after_plan),
+        [(text, "opencode2", "msg_a1", "1", Some(42))]
+    );
+}
+
+fn supply_fixture_pi_rows(list: &mut list::ImportList, kinds: &[(&str, Option<&str>, bool)]) {
+    // The recorded pages predate Pi numbering descriptors. Supply just the
+    // journal metadata for alignment, without changing any recorded part data.
+    assert_eq!(list.messages.len(), kinds.len());
+    for (row, &(kind, role, has_tool_call_id)) in list.messages.iter_mut().zip(kinds) {
+        row.pi.get_or_insert_with(|| PiRow {
+            kind: kind.into(),
+            role: role.map(str::to_owned),
+            has_tool_call_id,
+        });
+    }
+}
+
+#[tokio::test]
+async fn recorded_omp_list_resolves_an_unnumbered_file_after_compaction() {
+    let mut db = snapshot();
+    let file = tag(&db, "omp", 13, "file", "00000003:file1", None);
+    let mut list = decode_recording(
+        recording!("omp.import.reply.json"),
+        &[
+            recording!("omp.page-01.reply.json"),
+            recording!("omp.page-02.reply.json"),
+            recording!("omp.page-03.reply.json"),
+        ],
+    )
+    .await;
+    supply_fixture_pi_rows(
+        &mut list,
+        &[
+            ("compaction", None, false),
+            ("message", Some("user"), false),
+            ("message", Some("assistant"), false),
+            ("message", Some("user"), false),
+        ],
+    );
+    let plan = build(&mut db, "oh-my-pi", &list, 40, None).unwrap();
+    assert_eq!((plan.floor, plan.tag_checkpoint), (40, 44));
+    assert_eq!((plan.tags_left_out, plan.tags_unresolved), (1, 0));
+    assert_eq!(
+        resolved(&list, &plan),
+        [(file, "omp", "00000003", "1", None)]
+    );
+}
+
+#[tokio::test]
+async fn recorded_omp_parts_keep_source_positions_and_skip_removed_thinking() {
+    let mut db = snapshot();
+    tag(&db, "omp", 7, "message", "00000002:p0", None);
+    let text = tag(&db, "omp", 8, "message", "00000002:p1", None);
+    let tool = tag(&db, "omp", 9, "tool", "answered", Some("00000002"));
+    let empty_text = tag(&db, "omp", 10, "message", "00000004:p0", None);
+    let mut list = decode_recording(
+        recording!("omp-parts.import.reply.json"),
+        &[
+            recording!("omp-parts.page-01.reply.json"),
+            recording!("omp-parts.page-02.reply.json"),
+            recording!("omp-parts.page-03.reply.json"),
+        ],
+    )
+    .await;
+    supply_fixture_pi_rows(
+        &mut list,
+        &[
+            ("message", Some("user"), false),
+            ("message", Some("assistant"), false),
+            ("message", Some("toolResult"), true),
+            ("message", Some("assistant"), false),
+        ],
+    );
+    let plan = build(&mut db, "oh-my-pi", &list, 40, None).unwrap();
+    assert_eq!((plan.floor, plan.tag_checkpoint), (40, 43));
+    assert_eq!((plan.tags_left_out, plan.tags_unresolved), (1, 1));
+    assert_eq!(
+        resolved(&list, &plan),
+        [
+            (text, "omp", "00000002", "0", Some(42)),
+            (tool, "omp", "00000002", "1", Some(43)),
+            (empty_text, "omp", "00000004", "0", None),
+        ]
+    );
+}
