@@ -13,6 +13,7 @@
 //! tests' subject.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cortexkit_role_compaction::wire;
@@ -32,10 +33,14 @@ use subc_protocol::manifest::{
     Concurrency, IdentityScope, ManagementOperation, ManagementOperationKind, ModuleManifest,
     ProviderRole,
 };
-use subc_protocol::{BindIdentity, RouteTarget, SUBC_MODULE_ID_ENV};
+use subc_protocol::scope::{ScopeKind, ScopeRecord, ScopeSelector};
+use subc_protocol::{BindIdentity, Principal, RouteTarget, SUBC_MODULE_ID_ENV};
 
 use super::{required_binary, spawn, Process, Root, COUNTER, START_TIMEOUT};
 use cortexkit_test_support::ckdev_binary;
+
+#[path = "mc_import_wire.rs"]
+mod mc_import_wire;
 
 /// Set in a copy of this binary the daemon launched: it serves as a
 /// stand-in module.
@@ -88,13 +93,17 @@ async fn serve_stand_in() {
             concurrency: Concurrency::ModuleManaged,
         }])
         .build();
+    let handle = Arc::new(tokio::sync::OnceCell::new());
     let handler = StandIn {
         connection_file: connection_file.clone(),
         consumer: tokio::sync::OnceCell::new(),
+        module_id,
+        handle: handle.clone(),
     };
-    let (_handle, serve) = subc_client_rs::serve_with_handle(&connection_file, manifest, handler)
+    let (module, serve) = subc_client_rs::serve_with_handle(&connection_file, manifest, handler)
         .await
         .unwrap();
+    assert!(handle.set(module).is_ok());
     // The daemon going away ends the connection, and with it this process.
     let _ = serve.await;
 }
@@ -103,6 +112,8 @@ struct StandIn {
     connection_file: PathBuf,
     /// The stand-in's own connection, for its calls to ck-mc.
     consumer: tokio::sync::OnceCell<SubcConsumer>,
+    module_id: String,
+    handle: Arc<tokio::sync::OnceCell<subc_client_rs::ModuleHandle>>,
 }
 
 #[async_trait]
@@ -134,14 +145,48 @@ impl ModuleHandler for StandIn {
                 }
             }
         };
-        let target = RouteTarget::InternalService {
-            module_id: PROVIDER.into(),
-            service_id: SERVICE_ID.into(),
+        let (target, identity) = if let Some(runner) = request["params"]["runner"].as_str() {
+            let harness = request["params"]["harness"].as_str().unwrap_or("runner");
+            let session = request["params"]["session"].as_str().unwrap_or("");
+            (
+                RouteTarget::ManagementSurface {
+                    module_id: runner.into(),
+                },
+                BindIdentity::new(harness, session),
+            )
+        } else {
+            let import = request["params"]["method"]
+                .as_str()
+                .is_some_and(|method| mc_module::import::OPS.contains(&method));
+            (
+                RouteTarget::InternalService {
+                    module_id: PROVIDER.into(),
+                    service_id: if import {
+                        mc_module::import::SERVICE_ID
+                    } else {
+                        SERVICE_ID
+                    }
+                    .into(),
+                },
+                BindIdentity::new(
+                    "prefrontal",
+                    if import {
+                        "legacy-import"
+                    } else {
+                        "harness-switch"
+                    },
+                ),
+            )
         };
-        let identity = BindIdentity::new("prefrontal", "harness-switch");
+        let frame = wire::encode(
+            request["params"]["method"].as_str().unwrap(),
+            &request["params"]["params"],
+        );
         let options = || CallOptions {
             timeout: Duration::from_secs(60),
             route_retry_deadline: Duration::from_secs(1),
+            role_versions: serde_json::from_value(request["params"]["role_versions"].clone())
+                .expect("a wire fixture only sends valid role versions"),
             ..CallOptions::default()
         };
         // A watch streams: open it, end it with `summarizer.unwatch` on the
@@ -194,14 +239,43 @@ impl ModuleHandler for StandIn {
                 serde_json::to_vec(&json!({"result": answer})).unwrap(),
             );
         }
-        let reply = consumer
-            .call(
-                target,
-                identity,
-                serde_json::to_vec(&request["params"]).unwrap(),
-                options(),
-            )
-            .await;
+        let reply = if let Some(folder) = request["params"]["scope_folder"].as_str() {
+            // Model Runner installs into an authorized head scope. Publish
+            // the scope as the supervised Prefrontal module, not as a field
+            // in the runner request that any caller could write.
+            let scope_ref = "wire-legacy-import";
+            let mut record = ScopeRecord::new(scope_ref, 1, ScopeKind::Head)
+                .with_workdir(Some(folder.into()))
+                .with_project_id(
+                    request["params"]["scope_project"]
+                        .as_str()
+                        .map(str::to_owned),
+                );
+            record.attributes.agent_id =
+                request["params"]["scope_agent"].as_str().map(str::to_owned);
+            self.handle
+                .get()
+                .unwrap()
+                .scope_sync(1, vec![record])
+                .await
+                .unwrap();
+            let scope = ScopeSelector::new(
+                Principal::Reserved {
+                    module_id: self.module_id.clone(),
+                },
+                scope_ref,
+                Some(1),
+            );
+            match consumer
+                .open_route_scoped(target, identity, scope, options())
+                .await
+            {
+                Ok(route) => consumer.request(&route, frame, options()).await,
+                Err(error) => Err(error),
+            }
+        } else {
+            consumer.call(target, identity, frame, options()).await
+        };
         let answer = match reply {
             Ok(bytes) => json!({"reply": String::from_utf8(bytes).unwrap()}),
             Err(error) => match (error.route_open_refusal(), error.established_refusal()) {
@@ -224,7 +298,17 @@ impl ModuleHandler for StandIn {
 struct Machine {
     connection_file: PathBuf,
     _processes: Vec<Process>,
-    _root: Root,
+    _root: Arc<Root>,
+}
+
+fn stand_in_entry(connection_file: &Path) -> Value {
+    json!({
+        "program": std::env::current_exe().unwrap(),
+        // The daemon appends its own --subc arguments after the test args.
+        "args": [STAND_IN_TEST, "--exact", "--nocapture", "--test-threads", "1", "--"],
+        "env": {STAND_IN: "1", STAND_IN_CONNECTION: connection_file},
+        "enabled": true, "reserved": true,
+    })
 }
 
 impl Machine {
@@ -263,26 +347,9 @@ impl Machine {
         let daemon = ckdev_binary(required_binary("MC_TEST_CK_SUBC_BIN"));
         let runner = ckdev_binary(required_binary("MC_TEST_MOCK_RUNNER_BIN"));
         let module = ckdev_binary(env!("CARGO_BIN_EXE_ck-mc"));
-        let stand_in = std::env::current_exe().unwrap();
         let connection_file = dir.join("runtime/subc-connection.json");
         let entry = |program: &Path, args: Value, env: Value| json!({"program": program, "args": args, "env": env, "enabled": true, "reserved": true});
         let subc_args = json!(["--subc", connection_file]);
-        let stand_in_entry = || {
-            entry(
-                &stand_in,
-                // The daemon adds `--subc <connection file>`; after `--` they
-                // name no test, so only the stand-in runs.
-                json!([
-                    STAND_IN_TEST,
-                    "--exact",
-                    "--nocapture",
-                    "--test-threads",
-                    "1",
-                    "--"
-                ]),
-                json!({STAND_IN: "1", STAND_IN_CONNECTION: connection_file}),
-            )
-        };
         std::fs::write(
             dir.join("config/cortexkit/subc.jsonc"),
             json!({
@@ -294,17 +361,33 @@ impl Machine {
                         "MC_MOCK_OBSERVE": "0",
                         mc_mock_runner::subc::MOVE_LISTS_ENV: dir.join("lists"),
                     })),
-                    "prefrontal": stand_in_entry(),
-                    "basal": stand_in_entry(),
+                    "prefrontal": stand_in_entry(&connection_file),
+                    "basal": stand_in_entry(&connection_file),
                 },
             })
             .to_string(),
         )
         .unwrap();
-        let processes = vec![spawn(
+        Self::launch(
+            Arc::new(Root(dir)),
+            connection_file,
             &daemon,
+            &[PROVIDER, RUNNER, "prefrontal", "basal"],
+        )
+        .await
+    }
+
+    async fn launch(
+        root: Arc<Root>,
+        connection_file: PathBuf,
+        daemon: &Path,
+        ready: &[&str],
+    ) -> Self {
+        let dir = &root.0;
+        let processes = vec![spawn(
+            daemon,
             &[],
-            &dir,
+            dir,
             &dir.join("data"),
             &[
                 ("SUBC_PORT", "0"),
@@ -327,11 +410,9 @@ impl Machine {
         let machine = Self {
             connection_file,
             _processes: processes,
-            _root: Root(dir),
+            _root: root,
         };
-        machine
-            .ready(&[PROVIDER, RUNNER, "prefrontal", "basal"])
-            .await;
+        machine.ready(ready).await;
         machine
     }
 
@@ -366,6 +447,11 @@ impl Machine {
 
     /// Have the stand-in `module` send one request to ck-mc's service.
     async fn drive(&self, module: &str, method: &str, params: &Value) -> Value {
+        self.forward(module, json!({"method": method, "params": params}))
+            .await
+    }
+
+    async fn forward(&self, module: &str, request: Value) -> Value {
         let reply = self
             .consumer()
             .await
@@ -374,7 +460,7 @@ impl Machine {
                     module_id: module.into(),
                 },
                 BindIdentity::new("wire", "harness-switch-test"),
-                wire::encode(DRIVE, &json!({"method": method, "params": params})),
+                wire::encode(DRIVE, &request),
                 CallOptions {
                     timeout: Duration::from_secs(120),
                     ..CallOptions::default()

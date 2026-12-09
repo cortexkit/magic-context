@@ -45,6 +45,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "context-db-timing")]
+#[path = "support/mc_import_turns.rs"]
+mod concurrent;
+
 const LONG_CHAT: u64 = 100_000;
 const CHAT: &str = "oc2-chat";
 const TARGET: &str = "destination-chat";
@@ -469,12 +473,33 @@ impl Backend for FixtureBackend {
                     })
                 },
                 move |input| {
+                    let parts = input
+                        .positions
+                        .rows
+                        .iter()
+                        .filter_map(|row| {
+                            Some((
+                                row.mid.clone(),
+                                view::ReadMessage {
+                                    ordinal: row.entry?,
+                                    parts: row
+                                        .parts
+                                        .iter()
+                                        .map(|part| view::ReadPart {
+                                            id: part.part.clone(),
+                                            digest: "".into(),
+                                        })
+                                        .collect(),
+                                },
+                            ))
+                        })
+                        .collect();
                     view::build(
                         db,
                         &Settings::default().into(),
                         &route,
                         &setup,
-                        &Default::default(),
+                        &parts,
                         input,
                     )
                 },
@@ -689,7 +714,15 @@ async fn report_import_limits_on_a_generated_100k_message_chat() {
             }
         });
         let started = Instant::now();
-        let (_, imported): (_, RunDone) = fixture.done(&fixture.run(LONG_CHAT, false)).await;
+        #[cfg(feature = "context-db-timing")]
+        let meter = mc_module::import::timing::Meter::for_path(fixture.dir.path().join("mc.db"));
+        let request = fixture.run(LONG_CHAT, false);
+        let run = fixture.done(&request);
+        #[cfg(feature = "context-db-timing")]
+        let ((_, imported), turns): ((_, RunDone), usize) =
+            concurrent::alongside(&fixture, run).await;
+        #[cfg(not(feature = "context-db-timing"))]
+        let (_, imported): (_, RunDone) = run.await;
         let run_time = started.elapsed();
         stop.send(()).unwrap();
         let longest_hold = observer.join().unwrap();
@@ -719,6 +752,17 @@ async fn report_import_limits_on_a_generated_100k_message_chat() {
             LONG_CHAT as i64
         );
         fixture.assert_snapshot_removed();
+        #[cfg(feature = "context-db-timing")]
+        {
+            let samples = meter.samples();
+            assert!(samples.len() >= 2_000, "the meter missed copy transactions");
+            let (phase, longest) = samples.iter().max_by_key(|(_, elapsed)| *elapsed).unwrap();
+            println!("schema={schema} copy_transactions={} longest_write_transaction_ms={:.3} phase={phase:?} concurrent_turns={turns}", samples.len(), longest.as_secs_f64()*1000.0);
+            assert!(
+                *longest <= Duration::from_millis(250),
+                "single import write transaction exceeded 250 ms"
+            );
+        }
         println!("schema={schema} messages={LONG_CHAT} summaries={} tag_rows={LONG_CHAT} search_rows={LONG_CHAT} \
                   longest_observed_chat_hold_ms={:.3} snapshot_ms={:.3} snapshot_bytes={snapshot_bytes} run_poll_ms={:.3}",
             imported.summaries, longest_hold.as_secs_f64()*1000.0,

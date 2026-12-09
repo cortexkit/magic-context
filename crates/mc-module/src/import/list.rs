@@ -68,6 +68,15 @@ fn decode<N: serde::de::DeserializeOwned>(
             message: "The sealed list has numbered messages but no newest cursor.".into(),
         });
     }
+    if envelope
+        .messages
+        .iter()
+        .any(|row| !row.numbers.is_empty() && row.parts.is_empty())
+    {
+        return Err(Refusal::ListUnreadable {
+            message: "A numbered row in the sealed list has no kept-part descriptors.".into(),
+        });
+    }
     Ok(ImportList {
         messages: envelope.messages,
         tag_floor: envelope.tag_floor,

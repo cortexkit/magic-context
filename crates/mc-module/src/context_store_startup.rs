@@ -28,11 +28,19 @@ fn open_with_boundary(
     path: &Path,
     boundary: impl Fn(Boundary) -> io::Result<()>,
 ) -> Result<ContextDb, String> {
+    let previous = path.with_file_name(PREVIOUS_CONTEXT_DB);
     if store_file_exists(path)? {
+        if crate::storage_paths::same_store_file(&previous, path).map_err(|error| {
+            format!("ck-mc: cannot verify the context.db and mc.db split: {error}")
+        })? {
+            return Err(
+                "ck-mc: context.db and mc.db resolve to the same file; select separate stores"
+                    .into(),
+            );
+        }
         return ContextDb::open(path);
     }
 
-    let previous = path.with_file_name(PREVIOUS_CONTEXT_DB);
     if store_file_exists(&previous)? {
         let version = read_version(&previous)
             .map_err(|error| format!("ck-mc: cannot read {}: {error}", previous.display()))?;
@@ -201,6 +209,21 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    #[test]
+    fn refuses_a_hard_link_to_context_before_a_writable_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join(PREVIOUS_CONTEXT_DB);
+        let new = dir.path().join(crate::storage_paths::CONTEXT_DB);
+        drop(ContextDb::create_for_tests(&old).unwrap());
+        fs::hard_link(&old, &new).unwrap();
+        let before = fs::read(&old).unwrap();
+
+        let error = open(&new).err().expect("an alias is not a split store");
+        assert!(error.contains("resolve to the same file"), "{error}");
+        assert_eq!(fs::read(&old).unwrap(), before);
+        assert!(!sidecar(&new, "-wal").exists());
     }
 
     #[test]

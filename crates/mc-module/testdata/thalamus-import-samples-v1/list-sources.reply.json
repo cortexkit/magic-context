@@ -1,0 +1,34 @@
+{
+  "result": {
+    "source": {"state":"ok","location":"/home/example/.pi/agent/sessions","skipped":2},
+    "sessions": [
+      {
+        "session":"b41066f2-a457-4af0-b448-84966ac0baeb",
+        "title":"Imported example",
+        "folder":"/home/example/work/sample",
+        "created_at_ms":1796723000000,
+        "updated_at_ms":1796724000000,
+        "message_count":2,
+        "subagent":"no",
+        "writer_version":null,
+        "supported":true,
+        "unsupported":null,
+        "installed":null
+      },
+      {
+        "session":"049fd751-99bd-4aba-8a6c-193f7b0a7e7d",
+        "title":"Unrecognized journal entry",
+        "folder":"/home/example/work/sample",
+        "created_at_ms":1796722000000,
+        "updated_at_ms":1796723999999,
+        "message_count":1,
+        "subagent":"maybe",
+        "writer_version":null,
+        "supported":false,
+        "unsupported":{"code":"unknown_entry","entry":"e3a9d8b7"},
+        "installed":null
+      }
+    ],
+    "next":"WzE3OTY3MjM5OTk5OTksIjA0OWZkNzUxLTk5YmQtNGFiYS04YTZjLTE5M2Y3YjBhN2U3ZCJd"
+  }
+}

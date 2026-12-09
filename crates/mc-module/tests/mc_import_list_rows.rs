@@ -15,6 +15,18 @@ macro_rules! recording {
     };
 }
 
+macro_rules! thalamus_v1 {
+    ($name:literal) => {
+        include_bytes!(concat!("../testdata/thalamus-import-samples-v1/", $name))
+    };
+}
+
+macro_rules! thalamus_v2 {
+    ($name:literal) => {
+        include_bytes!(concat!("../testdata/thalamus-import-samples-v2/", $name))
+    };
+}
+
 const SEALED: &[u8] = recording!("sealed-list.json");
 const RECORDED: [(u64, &[u8]); 3] = [
     (0, recording!("harness_move.list_page.first.reply.json")),
@@ -112,6 +124,122 @@ async fn synthetic(bytes: &[u8], messages: u64, format: ListFormat) -> Result<Im
         page_call(&list.id, bytes, &[7]),
     )
     .await
+}
+
+fn thalamus_ref(install: &[u8]) -> ListRef {
+    let response: Value = serde_json::from_slice(install).unwrap();
+    serde_json::from_value(response["result"]["installed"]["list"].clone()).unwrap()
+}
+
+async fn thalamus_page(list: &ListRef, page: &[u8]) -> Result<ImportList, Refusal> {
+    let mut page = Some(page);
+    read(
+        &destination(ListFormat::Thalamus),
+        list,
+        ListFormat::Thalamus,
+        |request| {
+            assert_eq!(
+                request,
+                json!({"list_id": list.id, "offset": 0, "limit": 1_048_576})
+            );
+            ready(Ok(page.take().expect("only one recorded page").to_vec()))
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn recorded_thalamus_v2_pi_list_matches_its_page_and_install_digest() {
+    let list = thalamus_ref(thalamus_v2!("install.reply.json"));
+    let bytes = thalamus_v2!("list.json");
+    assert_eq!(list.bytes, bytes.len() as u64);
+    assert_eq!(list.sha256, format!("{:x}", Sha256::digest(bytes)));
+    let page: Value = serde_json::from_slice(thalamus_v2!("list-page.reply.json")).unwrap();
+    assert_eq!(
+        STANDARD
+            .decode(page["data_base64"].as_str().unwrap())
+            .unwrap(),
+        bytes
+    );
+
+    let paged = thalamus_page(&list, thalamus_v2!("list-page.reply.json"))
+        .await
+        .unwrap();
+    let raw = read(
+        &destination(ListFormat::Thalamus),
+        &list,
+        ListFormat::Thalamus,
+        page_call(&list.id, bytes, &[113]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(paged.newest, raw.newest);
+    assert_eq!(paged.tag_floor, Some(100));
+    assert_eq!(
+        serde_json::to_value(&paged.messages).unwrap(),
+        serde_json::to_value(raw.messages).unwrap()
+    );
+    assert_eq!(paged.messages.len(), list.messages as usize);
+    let [user, assistant, tool_result] = paged.messages.as_slice() else {
+        panic!("expected three Pi rows")
+    };
+    assert_eq!((user.entry, user.mid.as_str()), (Some(1), "demo-user"));
+    assert_eq!(user.parts[0].part, "demo-user:0");
+    assert_eq!(assistant.source_parts, Some(vec![Some(0), Some(2)]));
+    assert!(assistant.parts[0].signed);
+    assert_eq!(assistant.parts[1].call_id.as_deref(), Some("demo-call"));
+    let pi = tool_result.pi.as_ref().unwrap();
+    assert_eq!(pi.role.as_deref(), Some("toolResult"));
+    assert!(pi.has_tool_call_id);
+    assert!(tool_result.parts.is_empty());
+    assert_eq!(
+        paged.newest,
+        Some(ListNewest {
+            ordinal: 3,
+            mid: "demo-result".into(),
+            digest: None
+        })
+    );
+}
+
+#[tokio::test]
+async fn thalamus_v2_nullable_stored_parts_keep_call_identity_but_not_positions() {
+    use mc_module::import::{positions, tags, wire::Source};
+    let mut body: Value = serde_json::from_slice(thalamus_v2!("list.json")).unwrap();
+    // The recorded Pi chat has only integer positions. Model an uncertain
+    // draft with the same envelope and native part numbering.
+    body["messages"][0]["source_parts"] = json!([null]);
+    body["messages"][0]["parts"][0]["part"] = "demo-user:stored:0".into();
+    body["messages"][1]["source_parts"] = json!([0, null]);
+    body["messages"][1]["parts"][1]["part"] = "demo-assistant:stored:1".into();
+    let bytes = serde_json::to_vec(&body).unwrap();
+    let list = synthetic(&bytes, 3, ListFormat::Thalamus).await.unwrap();
+
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(&include_str!("../testdata/context-schema.sql").replace(":applied_at", "0"))
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO tags(id, session_id, harness, tag_number, type, message_id) VALUES
+        (1,'old','pi',1,'message','demo-user:p0'),
+        (2,'old','pi',2,'tool','demo-assistant'||char(0)||'demo-call'),
+        (3,'old','pi',3,'tool','demo-user'||char(0)||'demo-call');",
+    )
+    .unwrap();
+    let source = Source {
+        harness: "pi".into(),
+        session: "old".into(),
+    };
+    let positions = positions::build(&mut db, &source, &list, None).unwrap();
+    let plan = tags::build(Some(&db), &source, &positions, 100).unwrap();
+    assert_eq!(plan.tag_checkpoint, 102);
+    assert_eq!(plan.tags_unresolved, 2);
+    assert_eq!(plan.resolved.len(), 1);
+    let resolved = &plan.resolved[0];
+    assert_eq!((resolved.id, resolved.number), (2, Some(102)));
+    assert_eq!(
+        list.messages[resolved.row].parts[resolved.part].part,
+        "demo-assistant:stored:1"
+    );
 }
 
 #[tokio::test]
@@ -224,11 +352,18 @@ async fn thalamus_uses_whole_part_positions_and_opaque_edit_keys() {
     assert_eq!(
         descriptors,
         [
-            (0, "step-id", "step_start", false, None, false),
-            (1, "text-id", "text", false, None, false),
-            (2, "empty-id", "text", true, None, false),
-            (3, "tool-id", "tool_call", false, Some("call-1"), false),
-            (4, "reason-id", "reasoning", false, None, true),
+            (Some(0), "step-id", "step_start", false, None, false),
+            (Some(1), "text-id", "text", false, None, false),
+            (Some(2), "empty-id", "text", true, None, false),
+            (
+                Some(3),
+                "tool-id",
+                "tool_call",
+                false,
+                Some("call-1"),
+                false
+            ),
+            (Some(4), "reason-id", "reasoning", false, None, true),
         ]
     );
     assert!(list.messages[1].numbers.is_empty());
@@ -255,7 +390,15 @@ async fn omp_numbers_use_destination_positions_but_tags_see_source_positions() {
         .unwrap()
         .map(|(index, part)| (index, part.part.as_str()))
         .collect();
-    assert_eq!(kept, [(0, "text-0"), (3, "reason-1"), (4, "tool-2")]);
+    assert_eq!(
+        kept,
+        [
+            (Some(0), "text-0"),
+            (Some(3), "reason-1"),
+            (Some(4), "tool-2")
+        ]
+    );
+    assert_eq!(serde_json::to_string(&row.source_parts).unwrap(), "[0,3,4]");
     assert_eq!(
         row.numbers,
         [
@@ -331,6 +474,15 @@ async fn a_disappearing_list_or_malformed_page_is_list_unreadable() {
     })
     .await;
     assert_unreadable(result, "not base64");
+}
+
+#[tokio::test]
+async fn sealed_numbers_without_kept_part_descriptors_are_refused() {
+    let list = thalamus_ref(thalamus_v1!("install.reply.json"));
+    assert_unreadable(
+        thalamus_page(&list, thalamus_v1!("list-page.reply.json")).await,
+        "no kept-part descriptors",
+    );
 }
 
 #[tokio::test]

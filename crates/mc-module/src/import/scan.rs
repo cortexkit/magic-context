@@ -52,15 +52,21 @@ pub trait ListingPages: Sync {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ThalamusPage {
     source: ThalamusSource,
     sessions: Vec<ListedChat>,
+    #[serde(deserialize_with = "Option::deserialize")]
     next: Option<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ThalamusSource {
     state: ThalamusState,
+    location: std::path::PathBuf,
+    #[serde(rename = "skipped")]
+    _skipped: u64,
 }
 
 #[derive(Deserialize)]
@@ -72,12 +78,14 @@ enum ThalamusState {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ModelRunnerPage {
-    chats: Vec<ListedChat>,
+    chats: Vec<Value>,
     next_after: Option<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListedChat {
     // The pinned providers imply the harness by the requested feed. Keep an
     // explicit harness if supplied so an unmapped one can be shown as such.
@@ -91,6 +99,16 @@ struct ListedChat {
     subagent: ListedSubagent,
     supported: bool,
     unsupported: Option<Unsupported>,
+    #[serde(rename = "writer_version")]
+    _writer_version: Option<String>,
+    #[serde(rename = "installed")]
+    _installed: Option<Value>,
+    #[serde(rename = "path")]
+    _path: Option<String>,
+    #[serde(rename = "sha256")]
+    _sha256: Option<String>,
+    #[serde(rename = "bytes")]
+    _bytes: Option<u64>,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -102,8 +120,11 @@ enum ListedSubagent {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Unsupported {
     code: String,
+    #[serde(rename = "entry")]
+    _entry: Option<String>,
 }
 
 struct Listed {
@@ -129,7 +150,13 @@ async fn fetch(pages: &dyn ListingPages, feed: Feed) -> Option<Vec<Listed>> {
         let body = pages.page(feed, after.as_deref(), 500).await.ok()?;
         let (chats, next) = if feed == Feed::OhMyPi {
             let page: ModelRunnerPage = serde_json::from_value(body).ok()?;
-            (page.chats, page.next_after)
+            let chats = page
+                .chats
+                .into_iter()
+                .filter_map(model_runner_chat)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            (chats, page.next_after)
         } else {
             let page: ThalamusPage = serde_json::from_value(body).ok()?;
             if matches!(page.source.state, ThalamusState::Unreadable) {
@@ -155,6 +182,30 @@ async fn fetch(pages: &dyn ListingPages, feed: Feed) -> Option<Vec<Listed>> {
         }
         after = Some(next);
     }
+}
+
+fn model_runner_chat(mut row: Value) -> Option<Result<ListedChat, serde_json::Error>> {
+    if row.get("supported").and_then(Value::as_bool) == Some(false)
+        && row.get("unsupported").is_some_and(Value::is_object)
+    {
+        // A broken journal may have no chat identity at all. It cannot be
+        // offered as a chat, but it does not make the entire feed unavailable.
+        row.get("session")?;
+        row.as_object_mut()?
+            .entry("message_count")
+            .or_insert(0.into());
+    }
+    Some(serde_json::from_value(row))
+}
+
+/// A converted OpenCode chat still needs the old message table's order.
+/// Only Thalamus's OpenCode feed may identify that database.
+pub(crate) async fn opencode_db(pages: &dyn ListingPages) -> Option<std::path::PathBuf> {
+    let response = pages.page(Feed::Opencode2, None, 1).await.ok()?;
+    let ThalamusPage { source, .. } = serde_json::from_value(response).ok()?;
+    matches!(source.state, ThalamusState::Ok)
+        .then_some(source.location)
+        .filter(|path| path.is_absolute())
 }
 
 // Model Runner pages in file-path order, not activity order. Fetch all pages

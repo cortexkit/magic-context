@@ -75,6 +75,15 @@ fn import_names<'a>(
 }
 
 impl Gate {
+    pub(crate) fn import_held(&self, harness: &str, session: &str) -> bool {
+        self.any.load(super::Ordering::Acquire)
+            && self
+                .index
+                .read()
+                .expect("agent-data gate")
+                .import_held(harness, session)
+    }
+
     /// Called under the journal lock, after checking durable import claims and
     /// the journal's active cuts. Both the old and new targets stay reserved
     /// until cleanup and the new record commit; a refusal leaves the old one.

@@ -118,7 +118,9 @@ fn validate_numbers(
         source_positions.clear();
         call_ids.clear();
         for (source_position, part) in parts {
-            if !part_keys.insert(part.part.as_str()) || !source_positions.insert(source_position) {
+            if !part_keys.insert(part.part.as_str())
+                || source_position.is_some_and(|position| !source_positions.insert(position))
+            {
                 return Err(numbers_mismatch(floor, "A list row repeats a part."));
             }
             if is_tool_call(&part.kind)
@@ -151,6 +153,19 @@ fn validate_numbers(
                 return Err(numbers_mismatch(floor, "The list uses a tag number twice."));
             }
             highest = highest.max(assigned.number);
+        }
+        if row.entry.is_some()
+            && row.source_parts.as_ref().is_some_and(|sources| {
+                sources
+                    .iter()
+                    .zip(&row_numbers)
+                    .any(|(source, number)| source.is_none() && number.is_none())
+            })
+        {
+            return Err(numbers_mismatch(
+                floor,
+                "A new part in the sealed list has no number.",
+            ));
         }
         if row.entry.is_some_and(|entry| entry > cut)
             && row.parts.iter().zip(&row_numbers).any(|(part, number)| {
@@ -266,13 +281,15 @@ fn address<'a>(
 
 fn find_part(row: &HostMessage, address: Option<PartAddress<'_>>) -> Option<usize> {
     match address? {
+        // The owner message and call id identify a tool even when the host
+        // cannot prove where its part sat in the old draft.
         PartAddress::Call(call) => row
             .parts
             .iter()
             .position(|part| is_tool_call(&part.kind) && part.call_id.as_deref() == Some(call)),
         PartAddress::Position(position) => row
             .parts_with_source_positions()?
-            .position(|(source_position, _)| source_position == position),
+            .position(|(source_position, _)| source_position == Some(position)),
     }
 }
 

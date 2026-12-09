@@ -1,0 +1,13 @@
+{
+  "method": "import.install_view",
+  "params": {
+    "request_key": "sample-view",
+    "session_id_new": "ses_00000000000040008000000000000022",
+    "tag_checkpoint": 102,
+    "view": {
+      "checksum": "e615510e918d655c957a3c7f89dc77177d10aba205cfa7cec43e22555c1eb27e",
+      "edits": [],
+      "version": 1
+    }
+  }
+}

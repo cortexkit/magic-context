@@ -1,5 +1,6 @@
 //! The `mc-import/v1` contract for importing a Magic Context 0.49 store.
 
+pub(crate) mod backend;
 pub mod chat_copy;
 pub mod check;
 pub mod harness_map;
@@ -17,6 +18,9 @@ pub mod service;
 pub mod snapshot;
 pub(crate) mod tables;
 pub mod tags;
+#[cfg(feature = "context-db-timing")]
+#[doc(hidden)]
+pub mod timing;
 pub mod view;
 pub mod wire;
 

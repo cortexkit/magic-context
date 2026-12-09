@@ -1,0 +1,16 @@
+[
+  {"method":"import.install","reply":{"code":"unsupported","message":"the source chat cannot be imported","detail":{"code":"unproven_version","entry":null}}},
+  {"method":"import.install","reply":{"code":"unsupported","message":"the source chat cannot be imported","detail":{"code":"unknown_entry","entry":"e3a9d8b7"}}},
+  {"method":"import.install","reply":{"code":"unsupported","message":"the source chat cannot be imported","detail":{"code":"invalid_journal","entry":"f57b9e2c"}}},
+  {"method":"import.install","reply":{"code":"unsupported","message":"the source chat cannot be imported","detail":{"code":"duplicate_session","entry":null}}},
+  {"method":"import.install","reply":{"code":"unsupported","message":"the source chat cannot be imported","detail":{"code":"unreadable","entry":null}}},
+  {"method":"import.install","reply":{"code":"already_installed","message":"the source chat has already been installed","detail":{"session_ref":"d9096c9a58cc29d9d2accdd67ab09039"}}},
+  {"method":"import.install","reply":{"code":"already_installed","message":"the destination is occupied","detail":{"session_ref":null,"reason":"destination_exists"}}},
+  {"method":"import.install_view","reply":{"code":"checkpoint_mismatch","message":"the checkpoint does not match the installed chat","detail":{"expected":4824}}},
+  {"method":"harness.host_start","reply":{"code":"view_not_installed","message":"install the import view before starting the host"}},
+  {"method":"import.install","reply":{"code":"source_changed","message":"the source changed while it was read; retry the install"}},
+  {"method":"import.install_view","reply":{"code":"view_invalid","message":"the view is invalid for this import","detail":{"reason":"invalid_view"}}},
+  {"method":"import.install_view","reply":{"code":"view_invalid","message":"a different view is already installed","detail":{"reason":"different_view_installed"}}},
+  {"method":"harness.host_start","reply":{"code":"view_invalid","message":"the start plan rejected the installed view","detail":{"reason":"rejected_at_start"}}},
+  {"method":"import.install_view","reply":{"code":"already_adopted","message":"the installed chat has already been adopted"}}
+]

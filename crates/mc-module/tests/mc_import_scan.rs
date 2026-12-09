@@ -414,7 +414,7 @@ async fn newer_activity_can_skip_an_unseen_chat_but_does_not_repeat_a_returned_c
     listing.set(
         Feed::Pi,
         None,
-        json!({"source":{"state":"none"},"sessions":[],"next":null}),
+        json!({"source":{"state":"none","location":"/listing/opencode.db","skipped":0},"sessions":[],"next":null}),
     );
     listing.set(Feed::OhMyPi, None, json!({"chats":[]}));
     let first = stores.page(&listing, None, Some(1)).await;
@@ -441,7 +441,7 @@ async fn unreadable_thalamus_feed_makes_the_provider_unavailable() {
     listing.set(
         Feed::Pi,
         None,
-        json!({"source":{"state":"unreadable"},"sessions":[],"next":null}),
+        json!({"source":{"state":"unreadable","location":"/listing/opencode.db","skipped":0},"sessions":[],"next":null}),
     );
     let outage = stores.page(&listing, None, None).await;
     assert_eq!(outage.listings.thalamus, ListingStatus::Unavailable);
@@ -486,7 +486,7 @@ async fn encoded_cursor_stays_under_one_kib_after_fifty_pages() {
     listing.set(
         Feed::Pi,
         None,
-        json!({"source":{"state":"none"},"sessions":[]}),
+        json!({"source":{"state":"none","location":"/listing/pi/sessions","skipped":0},"sessions":[],"next":null}),
     );
     let rows = |harness: &str| {
         (0..300)
@@ -500,7 +500,7 @@ async fn encoded_cursor_stays_under_one_kib_after_fifty_pages() {
     listing.set(
         Feed::Opencode2,
         None,
-        json!({"source":{"state":"ok"},"sessions":rows("opencode2")}),
+        json!({"source":{"state":"ok","location":"/listing/opencode.db","skipped":0},"sessions":rows("opencode2"),"next":null}),
     );
     listing.set(Feed::OhMyPi, None, json!({"chats":rows("oh-my-pi")}));
 
@@ -546,7 +546,7 @@ async fn default_page_on_five_thousand_chats_per_provider() {
             let page = if feed == Feed::OhMyPi {
                 json!({"chats": rows, "next_after": next})
             } else {
-                json!({"source":{"state":"ok"}, "sessions": rows, "next": next})
+                json!({"source":{"state":"ok","location":"/listing/opencode.db","skipped":0}, "sessions": rows, "next": next})
             };
             listing.set(feed, after.as_deref(), page);
         }

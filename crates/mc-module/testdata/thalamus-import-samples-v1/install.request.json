@@ -1,0 +1,9 @@
+{
+  "method": "import.install",
+  "params": {
+    "request_key": "install-example",
+    "import_id": "import-example",
+    "source": {"harness": "pi", "session": "b41066f2-a457-4af0-b448-84966ac0baeb"},
+    "tag_floor": 4821
+  }
+}

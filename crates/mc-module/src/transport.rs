@@ -730,6 +730,31 @@ impl SubcRunnerClient {
         })
     }
 
+    /// Runner discovery and Thalamus's import lists live on the management
+    /// surface before the installed chat has a serving plan.
+    pub(crate) async fn import_management(
+        &self,
+        runner: &str,
+        method: &str,
+        params: &Value,
+    ) -> Result<Vec<u8>, ClientError> {
+        let consumer = self.consumer().await.map_err(ClientError::new)?;
+        consumer
+            .call(
+                RouteTarget::ManagementSurface {
+                    module_id: runner.to_owned(),
+                },
+                BindIdentity::new(MODULE_LEVEL_HARNESS, ""),
+                wire::encode(method, params),
+                CallOptions {
+                    timeout: RUNNER_CALL_TIMEOUT,
+                    ..CallOptions::default()
+                },
+            )
+            .await
+            .map_err(|error| call_error(method, &error))
+    }
+
     async fn synapse_call_timed(
         &self,
         session: &SessionRef,
@@ -2713,6 +2738,9 @@ impl Handler {
     }
 
     pub fn new(module: Module<SubcRunnerClient>) -> Self {
+        let import_service = crate::import::service::Service::new(Arc::new(
+            crate::import::backend::Production::new(module.clone()),
+        ));
         Self {
             module,
             bus: None,
@@ -2727,7 +2755,7 @@ impl Handler {
             agent_data_bound: Mutex::default(),
             switch_bound: Mutex::default(),
             import_bound: Mutex::default(),
-            import_service: crate::import::service::Service::default(),
+            import_service,
             switch_watches: Mutex::default(),
             flow_bound: Mutex::default(),
             flow_logs: ReadLogWindows::default(),
@@ -4670,6 +4698,9 @@ mod agent_surface_tests {
 #[cfg(test)]
 #[path = "transport_app_relay_tests.rs"]
 mod app_relay_tests;
+#[cfg(test)]
+#[path = "import/transport_tests.rs"]
+mod import_transport_tests;
 
 #[cfg(test)]
 #[path = "transport_operator_app_tests.rs"]

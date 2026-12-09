@@ -4,7 +4,7 @@ use cortexkit_role_compaction::{read::SessionRef, wire::Refusal};
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde_json::json;
 
-use super::service::StoredReply;
+use super::service::{ReplyKey, StoredReply};
 use super::wire::{Destination, RunParams, Source};
 use crate::store::{Durable, MoveReplyReceipt, Store};
 
@@ -110,14 +110,35 @@ pub(super) fn reply(
     conn: &Connection,
     request: &RunParams,
 ) -> rusqlite::Result<Option<StoredReply>> {
-    conn.query_row(
-        "SELECT request_digest, reply FROM mc_import_replies WHERE op='import.run'
-        AND import_id=?1 AND key_scope=?2 AND key_session=?3",
+    read_reply(
+        conn,
         params![
+            super::IMPORT_RUN,
             request.import_id,
             request.source.harness,
             request.source.session
         ],
+    )
+}
+
+pub(super) fn project_reply(
+    conn: &Connection,
+    key: &ReplyKey,
+) -> rusqlite::Result<Option<StoredReply>> {
+    read_reply(
+        conn,
+        params![super::IMPORT_PROJECT, key.import_id, key.scope, ""],
+    )
+}
+
+fn read_reply(
+    conn: &Connection,
+    key: impl rusqlite::Params,
+) -> rusqlite::Result<Option<StoredReply>> {
+    conn.query_row(
+        "SELECT request_digest, reply FROM mc_import_replies WHERE op=?1
+        AND import_id=?2 AND key_scope=?3 AND key_session=?4",
+        key,
         |row| {
             Ok(StoredReply {
                 digest: row.get(0)?,
@@ -126,6 +147,35 @@ pub(super) fn reply(
         },
     )
     .optional()
+}
+
+pub(super) fn store_project_reply(
+    conn: &Connection,
+    key: &ReplyKey,
+    reply: &StoredReply,
+) -> rusqlite::Result<()> {
+    // Project replies contain only counts, and are not owned by a chat.
+    store_reply(
+        conn,
+        params![
+            super::IMPORT_PROJECT,
+            key.import_id,
+            key.scope,
+            "",
+            None::<&str>,
+            reply.digest,
+            reply.bytes
+        ],
+    )
+}
+
+fn store_reply(conn: &Connection, values: impl rusqlite::Params) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO mc_import_replies (op, import_id, key_scope, key_session,
+        destination_session, request_digest, reply) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        values,
+    )
+    .and_then(one)
 }
 
 pub(super) fn begin(conn: &Connection, request: &RunParams) -> rusqlite::Result<()> {
@@ -239,10 +289,10 @@ pub(super) fn complete(
     )
     .and_then(one)
     .map_err(db_error)?;
-    tx.execute(
-        "INSERT INTO mc_import_replies (op, import_id, key_scope, key_session,
-        destination_session, request_digest, reply) VALUES ('import.run',?1,?2,?3,?4,?5,?6)",
+    store_reply(
+        &tx,
         params![
+            super::IMPORT_RUN,
             record.import_id,
             record.source.harness,
             record.source.session,

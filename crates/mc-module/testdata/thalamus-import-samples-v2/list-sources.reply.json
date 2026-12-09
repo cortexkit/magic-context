@@ -1,0 +1,25 @@
+{
+  "result": {
+    "next": null,
+    "sessions": [
+      {
+        "created_at_ms": 1767225600000,
+        "folder": "/home/example/work/sample",
+        "installed": null,
+        "message_count": 2,
+        "session": "00000000-0000-4000-8000-000000000022",
+        "subagent": "no",
+        "supported": true,
+        "title": "Read the example.",
+        "unsupported": null,
+        "updated_at_ms": 1767225600000,
+        "writer_version": null
+      }
+    ],
+    "source": {
+      "location": "/home/example/.pi/agent/sessions",
+      "skipped": 0,
+      "state": "ok"
+    }
+  }
+}

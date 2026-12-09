@@ -413,6 +413,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 };
                 let (reply, answer) = oneshot::channel();
                 self.running(slot, &session)
+                    .ok()?
                     .send(Job::WrapupStop(mark, Some(reply)))
                     .ok()?;
                 (!moving).then_some(answer)
@@ -736,6 +737,26 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         ))
     }
 
+    pub(crate) fn import_context(&self) -> Option<Arc<ContextDb>> {
+        self.inner.db.clone()
+    }
+
+    /// Keep a worker from starting between the liveness check and the
+    /// journal publishing the import hold. Switch claims use this same lock
+    /// order: worker map before journal.
+    pub(crate) fn with_import_workers<T>(
+        &self,
+        admit: impl FnOnce(&dyn Fn(&crate::agent_data::gate::import_holds::ImportClaim) -> bool) -> T,
+    ) -> T {
+        let workers = self.inner.workers.lock().expect("worker map");
+        admit(&|claim| {
+            workers.iter().any(|(key, slot)| {
+                claim.names_id(&key.session)
+                    && matches!(slot, Slot::Running(worker) if !worker.is_closed())
+            })
+        })
+    }
+
     /// The module's settings, for a mover running off the request path.
     pub(crate) fn settings(&self) -> Arc<Config> {
         Arc::clone(&self.inner.config)
@@ -808,7 +829,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         }
         match workers.get_mut(key) {
             Some(slot) => {
-                if let Err(failed) = self.running(slot, key).send(Job::SwitchWrapup(reply)) {
+                let worker = match self.running(slot, key) {
+                    Ok(worker) => worker,
+                    Err(gated) => {
+                        let _ = reply.send(SwitchWrapupAnswer::Gated(gated.refusal()));
+                        return answer;
+                    }
+                };
+                if let Err(failed) = worker.send(Job::SwitchWrapup(reply)) {
                     if let Job::SwitchWrapup(reply) = failed.0 {
                         let _ = reply.send(SwitchWrapupAnswer::Unknown);
                     }
@@ -1242,7 +1270,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             let slot = self
                 .worker_slot(&mut workers, &key)
                 .map_err(|gated| gated.refusal())?;
-            self.running(slot, &key)
+            self.running(slot, &key).map_err(|gated| gated.refusal())?
         };
         let (reply, answer) = oneshot::channel();
         // A worker that stops before answering was released by a move; the
@@ -1381,6 +1409,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .worker_slot(&mut workers, &key)
                 .map_err(ModuleError::Gated)?;
             self.running(slot, &key)
+                .map_err(ModuleError::Gated)?
                 .send(Job::Setup(route, request, features))
                 .map_err(|_| ModuleError::Stopped)?;
         }
@@ -1583,7 +1612,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             let slot = self
                 .worker_slot(&mut workers, key)
                 .map_err(ModuleError::Gated)?;
-            let worker = self.running(slot, key);
+            let worker = self.running(slot, key).map_err(ModuleError::Gated)?;
             let mut timing = Box::new(crate::tool_timing::ToolTiming::new(arrived));
             timing.mark("route");
             worker
@@ -2318,6 +2347,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .get_mut(session)
             .ok_or(ModuleError::UnknownSession)?;
         self.running(slot, session)
+            .map_err(ModuleError::Gated)?
             .send(job)
             .map_err(|_| ModuleError::Stopped)
     }
@@ -2351,16 +2381,26 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
 
     /// The sender of the worker in `slot`, `key`'s, started again from what
     /// it kept when the session went quiet. Called under the `workers` lock.
-    fn running(&self, slot: &mut Slot, key: &SessionRef) -> mpsc::UnboundedSender<Job> {
+    fn running(
+        &self,
+        slot: &mut Slot,
+        key: &SessionRef,
+    ) -> Result<mpsc::UnboundedSender<Job>, crate::agent_data::Gated> {
         if let Slot::Running(worker) = slot {
-            return worker.clone();
+            return Ok(worker.clone());
+        }
+        // A quiet slot is not a live worker at claim time. Do not wake it
+        // behind an import that now owns its rows.
+        let gate = self.inner.journal.gate();
+        if gate.import_held(&key.harness, &key.session) {
+            gate.check(key)?;
         }
         let (jobs, receiver) = mpsc::unbounded_channel();
         let Slot::Quiet(quiet) = std::mem::replace(slot, Slot::Running(jobs.clone())) else {
             unreachable!("a running slot returned above");
         };
         self.run_worker(key.clone(), &jobs, receiver, Some(*quiet));
-        jobs
+        Ok(jobs)
     }
 
     pub(crate) fn lab_child(&self, route: &Route) -> Option<Arc<crate::dreamer::lab::Lab>> {
@@ -2543,6 +2583,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             match workers.get_mut(&key) {
                 Some(slot) => {
                     self.running(slot, &key)
+                        .map_err(|_| session_moving_command())?
                         .send(Job::Command { request, reply })
                         .map_err(|_| commands::invalid("subject"))?;
                     None
@@ -4576,6 +4617,10 @@ mod config_tests {
 #[cfg(test)]
 #[path = "quiet_session_tests.rs"]
 mod quiet_session_tests;
+
+#[cfg(test)]
+#[path = "import/worker_tests.rs"]
+mod import_worker_tests;
 
 /// A tool call for this chat that passed admission tells the first sender
 /// and waits for the receiver before it takes the worker-map lock. Tests

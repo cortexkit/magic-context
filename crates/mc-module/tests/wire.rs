@@ -148,10 +148,15 @@ fn spawn(
         .env("XDG_RUNTIME_DIR", root.join("runtime"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_DATA_HOME", data_home)
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("OPENCODE_DB", root.join("opencode.db"))
         .env("HOME", root.join("config"))
         .env_remove("MAGIC_CONTEXT_DB")
         .env_remove("MAGIC_CONTEXT_SESSIONS_STORE")
-        .env_remove("MAGIC_CONTEXT_STORAGE_DIR")
+        .env(
+            "MAGIC_CONTEXT_STORAGE_DIR",
+            data_home.join("cortexkit/magic-context"),
+        )
         .env_remove("MAGIC_CONTEXT_TEST_DATA_DIR")
         .env_remove("MAGIC_CONTEXT_CONFIG_PATH")
         .env_remove(SUBC_MODULE_ID_ENV)

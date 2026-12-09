@@ -4,19 +4,27 @@
 use std::{collections::HashSet, future::Future, path::PathBuf, sync::Arc};
 
 use cortexkit_role_compaction::{view::View, wire::Refusal};
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use super::records::{db_error, internal, target_exists, Record};
 use super::wire::{Destination, RunDone, RunParams, WorkReply};
-use super::{chat_copy, list::ImportList, positions, records, service, snapshot, tags};
+use super::{
+    chat_copy,
+    list::{ImportList, ListNewest},
+    positions, records, service, snapshot, tags,
+};
 use crate::{
     agent_data::{
         gate::import_holds::{chat_held, ImportClaim, ImportGuard},
         gate::Retired,
         Journal,
     },
+    client::RunnerClient,
     context_db::ContextDb,
+    module::Module,
+    routing::Router,
     store::{Durable, Store},
+    transport::SubcRunnerClient,
 };
 
 pub struct RunEngine {
@@ -34,9 +42,42 @@ pub struct RunList {
 
 pub struct ViewInputs<'a> {
     pub request: &'a RunParams,
+    pub newest: Option<&'a ListNewest>,
     pub positions: &'a positions::Positions<'a>,
     pub tags: &'a tags::TagPlan,
     pub queued: &'a HashSet<i64>,
+    pub(crate) legacy_usage: LegacyUsage,
+}
+
+#[derive(Default)]
+pub(crate) struct LegacyUsage {
+    pub model: Option<String>,
+    pub usable: Option<u64>,
+}
+
+impl LegacyUsage {
+    pub(super) fn read(
+        db: Option<&Connection>,
+        source: &super::wire::Source,
+    ) -> rusqlite::Result<Self> {
+        let Some(db) = db else {
+            return Ok(Self::default());
+        };
+        let Some((harness, model, limit)) = db.query_row(
+            "SELECT harness, last_observed_model_key, last_usage_context_limit FROM session_meta WHERE session_id=?1",
+            [&source.session],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, i64>(2)?)),
+        ).optional()? else { return Ok(Self::default()) };
+        if !super::harness_map::stored_harnesses(&source.harness)
+            .is_some_and(|mapped| mapped.contains(&harness.as_str()))
+        {
+            return Ok(Self::default());
+        }
+        Ok(Self {
+            model,
+            usable: u64::try_from(limit).ok().filter(|limit| *limit != 0),
+        })
+    }
 }
 
 pub struct FirstView {
@@ -84,10 +125,34 @@ impl RunEngine {
         Fut: Future<Output = Result<RunList, Refusal>>,
         V: FnOnce(ViewInputs<'_>) -> Result<FirstView, Refusal> + Send + 'static,
     {
+        self.run_guarded::<SubcRunnerClient, _, _, _>(None, request, digest, read_list, build_view)
+            .await
+    }
+
+    pub(crate) async fn run_guarded<C, F, Fut, V>(
+        self: &Arc<Self>,
+        module: Option<Module<C>>,
+        request: RunParams,
+        digest: String,
+        read_list: F,
+        build_view: V,
+    ) -> Result<Vec<u8>, Refusal>
+    where
+        C: RunnerClient + Router + Send + Sync + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<RunList, Refusal>>,
+        V: FnOnce(ViewInputs<'_>) -> Result<FirstView, Refusal> + Send + 'static,
+    {
         let engine = self.clone();
         let (request, digest, action, hold) = tokio::task::spawn_blocking(move || {
             let db = ContextDb::open_for_move(&engine.module.path).map_err(internal)?;
-            let (action, hold) = db.with_connection(|db| engine.admit(db, &request, &digest))?;
+            let admit = |live: &dyn Fn(&ImportClaim) -> bool| {
+                db.with_connection(|db| engine.admit(db, &request, &digest, live))
+            };
+            let (action, hold) = match module {
+                Some(module) => module.with_import_workers(admit),
+                None => admit(&|_| false),
+            }?;
             Ok::<_, Refusal>((request, digest, action, hold))
         })
         .await
@@ -156,6 +221,7 @@ impl RunEngine {
         db: &Connection,
         request: &RunParams,
         digest: &str,
+        live: &dyn Fn(&ImportClaim) -> bool,
     ) -> Result<(Action, Option<ImportGuard>), Refusal> {
         let source = &request.source;
         self.journal.admit_import(
@@ -188,7 +254,15 @@ impl RunEngine {
                 {
                     return Err(chat_held());
                 }
-                Ok((action, Some(ImportClaim { durable, requested })))
+                let claim = ImportClaim { durable, requested };
+                if live(&claim) {
+                    return Err(Refusal::new(
+                        "not_ready",
+                        "A destination worker is still running; retry after it ends.",
+                        None,
+                    ));
+                }
+                Ok((action, Some(claim)))
             },
         )
     }
@@ -203,6 +277,10 @@ impl RunEngine {
         build_view: impl FnOnce(ViewInputs<'_>) -> Result<FirstView, Refusal>,
     ) -> Result<Vec<u8>, Refusal> {
         let context = ContextDb::open_for_move(&self.module.path).map_err(internal)?;
+        #[cfg(feature = "context-db-timing")]
+        context
+            .with_connection(|db| super::timing::attach(db, &context.path))
+            .map_err(db_error)?;
         let store = Store::open_for_move(&self.session_store).map_err(internal)?;
         let mut snapshot =
             snapshot::take(&self.old_store_path, &self.module).map_err(wire_refusal)?;
@@ -226,6 +304,7 @@ impl RunEngine {
         let tags = tags::build(snapshot, &request.source, &positions, request.floor)
             .map_err(wire_refusal)?;
         let queued = chat_copy::queued_drops(snapshot, &request.source, &tags).map_err(db_error)?;
+        let legacy_usage = LegacyUsage::read(snapshot, &request.source).map_err(db_error)?;
         let now = now_ms();
         context.with_connection(|db| {
             records::retirement(db, request)?;
@@ -244,9 +323,11 @@ impl RunEngine {
             queued_drops_applied,
         } = build_view(ViewInputs {
             request,
+            newest: list.list.newest.as_ref(),
             positions: &positions,
             tags: &tags,
             queued: &queued,
+            legacy_usage,
         })?;
         let cut = positions.cut().map_or(0, |(entry, _)| entry);
         let bytes = service::encode(WorkReply::Done {

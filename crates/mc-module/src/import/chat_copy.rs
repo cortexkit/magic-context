@@ -1008,7 +1008,7 @@ fn search_winners(mut pieces: Vec<SearchPiece>) -> Vec<SearchPiece> {
 fn destination_part(row: &HostMessage, source_index: i64) -> Option<usize> {
     let index = usize::try_from(source_index).ok()?;
     row.parts_with_source_positions()?
-        .position(|(source, _)| source == index)
+        .position(|(source, _)| source == Some(index))
 }
 
 fn score_identity(db: &Connection, id: i64) -> rusqlite::Result<String> {

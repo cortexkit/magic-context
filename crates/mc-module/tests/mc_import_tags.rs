@@ -235,6 +235,40 @@ fn refuses_missing_or_ambiguous_numbers() {
 }
 
 #[test]
+fn null_source_positions_take_new_numbers_without_claiming_old_tags() {
+    let mut db = snapshot();
+    tag(&db, "opencode2", 7, "reasoning", "m:p0", None);
+    let kept = tag(&db, "opencode2", 8, "message", "m:p2", None);
+    let call = tag(&db, "opencode2", 9, "tool", "m\0rerun", None);
+    tag(&db, "opencode2", 10, "tool", "other\0rerun", None);
+    let mut rows = json!([
+        {"mid":"m", "entry":1, "parts":[{"part":"new-reasoning","kind":"reasoning","empty":true},
+             {"part":"text","kind":"text"}, {"part":"new-call","kind":"tool_call","call_id":"rerun"}],
+         "source_parts":[null,2,null], "numbers":[{"part":0,"number":51},{"part":1,"number":52},{"part":2,"number":53}]},
+        {"mid":"other", "entry":2, "parts":[{"part":"file","kind":"file"}]}
+    ]);
+    let listed = list(rows.clone());
+    let plan = build(&mut db, "opencode2", &listed, 50, None).unwrap();
+    assert_eq!((plan.floor, plan.tag_checkpoint), (50, 53));
+    assert_eq!(plan.tags_unresolved, 2);
+    assert_eq!(
+        resolved(&listed, &plan),
+        [
+            (kept, "opencode2", "m", "text", Some(52)),
+            (call, "opencode2", "m", "new-call", Some(53)),
+        ]
+    );
+
+    rows[0]["numbers"][0]["number"] = 50.into();
+    assert_numbers_mismatch(
+        build(&mut db, "opencode2", &list(rows.clone()), 50, None),
+        50,
+    );
+    rows[0]["numbers"].as_array_mut().unwrap().remove(0);
+    assert_numbers_mismatch(build(&mut db, "opencode2", &list(rows), 50, None), 50);
+}
+
+#[test]
 fn only_the_raw_tail_requires_numbers() {
     let mut db = snapshot();
     db.execute(

@@ -1,7 +1,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicU64, Ordering::SeqCst},
         Arc,
     },
     time::Duration,
@@ -140,52 +140,28 @@ async fn import_bind_admits_only_prefrontal_and_stamped_desktop_outside_flows() 
 }
 
 #[tokio::test]
-async fn unwired_production_requests_refuse_without_accessing_import_tables() {
-    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("mc.db");
-    let db = ContextDb::create(&path).unwrap();
-    let accesses = Arc::new(AtomicU64::new(0));
-    let serving = Arc::new(AtomicBool::new(false));
-    db.with_connection(|conn| {
-        let accesses = Arc::clone(&accesses);
-        let serving = Arc::clone(&serving);
-        conn.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
-            AuthAction::Read { table_name, .. }
-            | AuthAction::Insert { table_name }
-            | AuthAction::Update { table_name, .. }
-            | AuthAction::Delete { table_name }
-                if serving.load(SeqCst) && table_name.starts_with("mc_import_") =>
-            {
-                accesses.fetch_add(1, SeqCst);
-                Authorization::Deny
-            }
-            _ => Authorization::Allow,
-        }))
-        .unwrap();
-    });
-    let observer = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let version = data_version(&observer);
-    let db = std::sync::Mutex::new(Some(db));
-    let mut harness =
-        ModuleHarness::start(move |_| transport_handler(db.lock().unwrap().take()), []).await;
-    // Startup can recover interrupted runs before any request is admitted.
-    serving.store(true, SeqCst);
+async fn production_requests_fail_closed_without_an_open_module_store() {
+    let mut harness = ModuleHarness::start(|_| transport_handler(None), []).await;
     let route = harness
         .bind_route(bind(Some(reserved("prefrontal")), "prefrontal"))
         .await;
-    for body in [SCAN, CHECK, PROJECT, RUN] {
+    for body in [
+        br#"{"method":"import.scan","params":{}}"#.as_slice(),
+        CHECK,
+        PROJECT,
+        RUN,
+    ] {
         let corr = harness.send_request(route, body.to_vec()).await;
         let reply = harness.read_reply(route, corr).await;
         let body: Value = parse(&reply.body);
         assert_eq!(body["code"], "store_unavailable", "{body}");
-        assert_eq!(body["message"], "Import is not available in this build.");
+        assert_eq!(
+            body["message"],
+            "Import storage is unavailable: mc.db is not open."
+        );
         assert_eq!(body["detail"], json!({"cause": "unreadable"}));
     }
     harness.shutdown().await;
-    assert_eq!(accesses.load(SeqCst), 0);
-    assert_eq!(data_version(&observer), version);
 }
 
 fn parse<T: DeserializeOwned>(body: &[u8]) -> T {

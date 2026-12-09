@@ -1,0 +1,13 @@
+{
+  "method": "import.install_view",
+  "params": {
+    "request_key": "install-example-view",
+    "session_id_new": "ses_b41066f2a4574af0b44884966ac0baeb",
+    "view": {
+      "version": 1,
+      "checksum": "e615510e918d655c957a3c7f89dc77177d10aba205cfa7cec43e22555c1eb27e",
+      "edits": []
+    },
+    "tag_checkpoint": 4824
+  }
+}

@@ -19,9 +19,20 @@ if [ ! -x "$daemon_root/bin/ck-subc-under-test" ]; then
 		subc-core --features test-support --bin ck-subc-under-test --root "$daemon_root"
 fi
 cargo build --locked -p mc-mock-runner --bin ck-mock-runner
+# The legacy import runner gate uses real production runner binaries. The
+# ordinary wire suite can still run when they have not been staged.
+runner_gate=()
+if [ -z "${MC_TEST_THALAMUS_COMPANIONS:-}" ] || [ -z "${MC_TEST_THALAMUS_BIN:-}" ]; then
+	echo 'Skipping real Thalamus import: set MC_TEST_THALAMUS_BIN and MC_TEST_THALAMUS_COMPANIONS.'
+	runner_gate+=(--skip thalamus_v1_import_list_is_paged_but_refused_without_parts)
+fi
+if [ -z "${MC_TEST_BROCA_BIN:-}" ] || [ -z "${MC_TEST_BROCA_DAEMON_BIN:-}" ] || [ -z "${MC_TEST_BROCA_CATALOG:-}" ]; then
+	echo 'Skipping real Model Runner import: set MC_TEST_BROCA_BIN, MC_TEST_BROCA_DAEMON_BIN (0.58+) and MC_TEST_BROCA_CATALOG.'
+	runner_gate+=(--skip import_list_pages_from_real_model_runner)
+fi
 # The rehearsal needs an operator-supplied database copy and staged binaries;
 # the normal gate must remain confined to its throwaway stores.
 MC_TEST_CK_SUBC_BIN="$daemon_root/bin/ck-subc-under-test" \
 	MC_TEST_MOCK_RUNNER_BIN="$target_dir/debug/ck-mock-runner" \
 	cargo test --locked -p mc-module --test wire --no-fail-fast -- --ignored --nocapture \
-	--skip rehearsal_a_head_on_a_real_store
+	--skip rehearsal_a_head_on_a_real_store ${runner_gate[@]+"${runner_gate[@]}"}

@@ -1,8 +1,13 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 use cortexkit_role_compaction::{
+    notice::Conditions,
     part::{Part, PartBody, ToolPart, ToolStatus},
     read::{Cursor, Entry, Head, ReadPage, ReadRequest, Role, Select, SessionRef},
+    ride::{RideAnswer, RideCause, RideRequest},
     rules::{EditCost, ProviderRules, SignedParts},
     setup::{ModelRef, SetupRequest},
     view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest, EditOp, View},
@@ -24,7 +29,7 @@ use mc_module::{
     import::{
         list::{ImportList, ListNewest},
         run::{RunEngine, RunList},
-        view::{self, PartDigests},
+        view::{self, ReadMessage, ReadPart, ReadParts},
         wire::{Reply, RunDone, RunParams, RunReply, WorkReply},
     },
     module::Module,
@@ -39,6 +44,8 @@ use mc_module::{
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+type PartDigests = BTreeMap<String, BTreeMap<String, cortexkit_role_compaction::Digest>>;
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -112,7 +119,53 @@ impl Fixture {
         rows: Value,
         digests: PartDigests,
     ) -> Result<RunDone, Refusal> {
+        self.run_with_reads(config, rows, |messages| {
+            messages
+                .iter()
+                .filter_map(|row| {
+                    Some((
+                        row.mid.clone(),
+                        ReadMessage {
+                            ordinal: row.entry?,
+                            parts: row
+                                .parts
+                                .iter()
+                                .map(|part| ReadPart {
+                                    id: part.part.clone(),
+                                    digest: digests
+                                        .get(&row.mid)
+                                        .and_then(|parts| parts.get(&part.part))
+                                        .cloned()
+                                        .unwrap_or_else(|| "".into()),
+                                })
+                                .collect(),
+                        },
+                    ))
+                })
+                .collect()
+        })
+        .await
+    }
+
+    async fn run_with_reads(
+        &self,
+        config: Config,
+        rows: Value,
+        read_parts: impl FnOnce(&[HostMessage]) -> ReadParts,
+    ) -> Result<RunDone, Refusal> {
+        self.run_with_reads_at(config, rows, read_parts, 110_000)
+            .await
+    }
+
+    async fn run_with_reads_at(
+        &self,
+        config: Config,
+        rows: Value,
+        read_parts: impl FnOnce(&[HostMessage]) -> ReadParts,
+        window: u64,
+    ) -> Result<RunDone, Refusal> {
         let messages: Vec<HostMessage> = serde_json::from_value(rows).unwrap();
+        let parts = read_parts(&messages);
         let newest = messages.iter().rev().find_map(|row| {
             Some(ListNewest {
                 mid: row.mid.clone(),
@@ -120,11 +173,12 @@ impl Fixture {
                 digest: None,
             })
         });
-        let setup = setup(
+        let mut setup = setup(
             newest
                 .as_ref()
                 .map(|n| Cursor::new(n.ordinal, &n.mid, "digest")),
         );
+        setup.context_window = window;
         let request: RunParams = serde_json::from_value(json!({
             "import_id":"test", "project_id":"destination-project", "agent_id":"agent",
             "source":{"harness": self.route.session.harness, "session":"old"},
@@ -153,7 +207,7 @@ impl Fixture {
                         opencode_db: None,
                     })
                 },
-                move |input| view::build(db, &config, &route, &setup, &digests, input),
+                move |input| view::build(db, &config, &route, &setup, &parts, input),
             )
             .await?;
         let reply: Reply<RunReply> = serde_json::from_slice(&bytes).unwrap();
@@ -366,13 +420,24 @@ async fn replacement_requires_and_uses_the_installed_part_digest() {
             .load(&f.route.session)
             .is_none());
     }
-    let part = tool("call-part", "call-id", 102);
-    let digests =
-        PartDigests::from([("b".into(), [(part.id.clone(), part.digest.clone())].into())]);
+    // The sealed list describes its part at the same position, but Thalamus
+    // addresses the installed part by the id returned by session.read.
+    let part = tool("102", "call-id", 102);
+    let parts = ReadParts::from([(
+        "b".into(),
+        ReadMessage {
+            ordinal: 2,
+            parts: vec![ReadPart {
+                id: part.id.clone(),
+                digest: part.digest.clone(),
+            }],
+        },
+    )]);
     let done = fixture()
-        .run_with_digests(Settings::default().into(), rows, digests)
+        .run_with_reads(Settings::default().into(), rows, |_| parts)
         .await
         .unwrap();
+    assert_eq!(tail(&done.view), vec![replaced("b", &part, 102)]);
     let entries = [
         text(1, "a", "raw question"),
         Entry::new(2, "b", Role::Assistant, 2, vec![part]),
@@ -714,6 +779,127 @@ async fn first_setup_adopts_imported_version_and_checksum_without_rebuilding() {
         .unwrap();
     assert_eq!(stored.version, done.view.version);
     assert_eq!(stored.newest_applied, done.view.version);
+}
+
+#[tokio::test]
+async fn over_limit_ride_fits_the_imported_history_in_a_smaller_window() {
+    let f = Fixture::new("opencode2");
+    f.legacy("");
+    let old = Connection::open(&f.engine.old_store_path).unwrap();
+    let counter = mc_module::count::Counter::for_model(Some("test/fixture"));
+    let unit = "Preserve the sorted index and validate the session before publishing diagnostics. ";
+    let body = unit.repeat((8_000 / counter.count(unit)) as usize);
+    let covered = 30;
+    for n in 1..=covered {
+        old.execute(
+            "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,
+              start_message_id,end_message_id,title,content,p1,p2,p3,p4,created_at)
+              VALUES ('old','opencode2',?1,?1,?1,?2,?2,?3,?4,?4,'Brief summary','Brief summary','Brief summary',3)",
+            params![n as i64, format!("m{n}"), format!("History {n}"), body],
+        ).unwrap();
+    }
+    let settings = Settings {
+        history_budget_percentage: 0.5,
+        memory_enabled: false,
+        ..Settings::default()
+    };
+    let entries: Vec<_> = (1..=covered + 1)
+        .map(|n| text(n, &format!("m{n}"), "raw conversation"))
+        .collect();
+    let rows = Value::Array(entries.iter().map(|entry| json!({
+        "mid": entry.mid, "entry": entry.ordinal, "parts":[{"part":"text", "kind":"text"}],
+        "numbers":[{"part":0,"number":100+entry.ordinal}]
+    })).collect());
+    let imported = f
+        .run_with_reads_at(
+            settings.clone().into(),
+            rows,
+            |_| ReadParts::new(),
+            1_000_000,
+        )
+        .await
+        .unwrap();
+    let head_tokens = |view: &View| {
+        view.edits
+            .iter()
+            .filter_map(|edit| match &edit.op {
+                EditOp::Insert { message, .. } => Some(
+                    message
+                        .texts
+                        .iter()
+                        .map(|text| counter.count(text))
+                        .sum::<u64>(),
+                ),
+                _ => None,
+            })
+            .sum::<u64>()
+    };
+    let stored_rows = || {
+        f.db().query_row(
+        "SELECT json_group_array(json_array(id, sequence, start_message, end_message, start_message_id,
+            end_message_id, title, content, p1, p2, p3, p4))
+         FROM (SELECT * FROM compartments WHERE session_id='target' ORDER BY sequence)",
+        [], |row| row.get::<_, String>(0),
+    ).unwrap()
+    };
+    let before = stored_rows();
+    let large = head_tokens(&imported.view);
+    assert!(
+        large > 200_000,
+        "the installed head must be too big for the new window ({large})"
+    );
+    let mut request = setup(entries.last().map(cursor));
+    request.model = ModelRef::new("test", "smaller");
+    request.context_window = 200_000;
+    request.applied_view = Some(imported.view.applied());
+    let client = Client(Arc::new(Runner {
+        entries: entries.clone(),
+        installed: imported.view.clone(),
+        read_back: Mutex::default(),
+        offered: Mutex::default(),
+        reads: Mutex::default(),
+    }));
+    let module = Module::new(
+        client.clone(),
+        settings,
+        Some(ContextDb::open(&f.dir.path().join("mc.db")).unwrap()),
+        Some(Store::open(&f.engine.session_store).unwrap()),
+    );
+    module.setup(f.route.clone(), request.clone()).unwrap();
+    module.idle_foreground(&f.route.session).await.unwrap();
+    assert_eq!(
+        *client.0.read_back.lock().unwrap(),
+        vec![imported.view.clone()]
+    );
+    assert!(
+        client.0.offered.lock().unwrap().is_empty(),
+        "Setup adopts the installed view"
+    );
+
+    let conditions = Conditions::new(
+        request.model,
+        request.context_window,
+        request.output_reserve,
+        request.rules,
+    );
+    let mut ride = RideRequest::new(vec![RideCause::OverLimit], 10_000, conditions)
+        .with_request_tokens(large + 20);
+    ride.applied_view = Some(imported.view.applied());
+    let RideAnswer::View { view } = module.ride(&f.route.session, ride).await.unwrap() else {
+        panic!("the first over-limit request must get a fitting view");
+    };
+    assert!(view.version > imported.view.version);
+    assert_eq!(cut(&view), cut(&imported.view));
+    cortexkit_compaction_view::render::apply(&entries, &view).unwrap();
+    assert!(
+        head_tokens(&view) + 20 <= 190_000,
+        "rebuilt head must leave room for the raw tail and request framing"
+    );
+    assert_eq!(
+        stored_rows(),
+        before,
+        "rendering the smaller head must not rewrite the imported summaries"
+    );
 }
 
 #[tokio::test]

@@ -1,0 +1,29 @@
+[
+  {
+    "method": "import.install",
+    "reply": {
+      "code": "already_installed",
+      "detail": {
+        "session_ref": "b4f3f15406608d4b0e137396540fcd96"
+      },
+      "message": "the source chat has already been installed"
+    }
+  },
+  {
+    "method": "import.install",
+    "reply": {
+      "code": "not_found",
+      "message": "the source chat was not found"
+    }
+  },
+  {
+    "method": "import.install_view",
+    "reply": {
+      "code": "checkpoint_mismatch",
+      "detail": {
+        "expected": 102
+      },
+      "message": "the checkpoint does not match the installed chat"
+    }
+  }
+]

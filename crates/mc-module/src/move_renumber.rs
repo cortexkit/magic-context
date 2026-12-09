@@ -130,14 +130,14 @@ pub struct HostMessage {
     /// All destination parts in order, including parts that take no number.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<HostPart>,
-    /// The index in the whole source message for each destination part when
-    /// the converter left parts out.
+    /// The source position of each kept part. A null element has no old
+    /// position; an absent map uses the destination positions unchanged.
     #[serde(
         default,
         deserialize_with = "source_parts",
         skip_serializing_if = "Option::is_none"
     )]
-    pub source_parts: Option<Vec<usize>>,
+    pub source_parts: Option<Vec<Option<usize>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -148,7 +148,8 @@ pub struct PartNumber {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct HostPart {
-    /// The opaque key used in a view edit, not the numeric position in the row.
+    /// The list's opaque part key, not its position in the row. The runner's
+    /// live transcript supplies the id used to address an imported view edit.
     pub part: String,
     /// Unknown kinds still occupy a position in the destination parts array.
     pub kind: String,
@@ -165,23 +166,24 @@ impl HostMessage {
     /// An incomplete map cannot fall back to identity: a drop could hit a different part.
     pub fn parts_with_source_positions(
         &self,
-    ) -> Option<impl ExactSizeIterator<Item = (usize, &HostPart)>> {
+    ) -> Option<impl ExactSizeIterator<Item = (Option<usize>, &HostPart)>> {
         let positions = self.source_parts.as_deref();
         if positions.is_some_and(|indices| indices.len() != self.parts.len()) {
             return None;
         }
-        Some(
-            self.parts.iter().enumerate().map(move |(index, part)| {
-                (positions.map_or(index, |indices| indices[index]), part)
-            }),
-        )
+        Some(self.parts.iter().enumerate().map(move |(index, part)| {
+            (
+                positions.map_or(Some(index), |indices| indices[index]),
+                part,
+            )
+        }))
     }
 }
 
 fn source_parts<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<Vec<usize>>, D::Error> {
-    <Vec<usize> as serde::Deserialize>::deserialize(deserializer).map(Some)
+) -> Result<Option<Vec<Option<usize>>>, D::Error> {
+    <Vec<Option<usize>> as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
 fn source_entry<'de, D: serde::Deserializer<'de>>(
@@ -2871,7 +2873,7 @@ mod checksum_tests {
             call_id: None,
             signed: false,
         });
-        rows[0].source_parts = Some(vec![1]);
+        rows[0].source_parts = Some(vec![Some(1)]);
         assert_eq!(Numbering::runner_checksum(&rows), expected);
 
         rows[0].entry = Some(2);
