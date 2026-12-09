@@ -38,6 +38,13 @@ pub struct ResolvedTag {
     /// Index into that row's `parts`; its descriptor holds the opaque edit key.
     pub part: usize,
     pub number: Option<u64>,
+    pub(crate) drop: Option<LegacyDrop>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LegacyDrop {
+    Full,
+    Placeholder,
 }
 
 /// Resolve against positions built from the same private snapshot and source.
@@ -177,7 +184,7 @@ fn resolve(
     plan: &mut TagPlan,
 ) -> rusqlite::Result<()> {
     let mut stmt = db.prepare_cached(
-        "SELECT id, type, message_id, tool_owner_message_id FROM tags
+        "SELECT id, type, message_id, tool_owner_message_id, status, drop_mode FROM tags
          WHERE session_id = ?1 AND harness = ?2 ORDER BY id",
     )?;
     let mut claimed = HashSet::new();
@@ -206,12 +213,23 @@ fn resolve(
             if number.is_none() {
                 plan.tags_left_out += 1;
             }
+            let drop = if tag.get::<_, Option<String>>(4)?.as_deref() == Some("dropped") {
+                match tag.get::<_, Option<String>>(5)?.as_deref() {
+                    Some("truncated" | "skeleton_real" | "edit_marker") => {
+                        Some(LegacyDrop::Placeholder)
+                    }
+                    _ => Some(LegacyDrop::Full),
+                }
+            } else {
+                None
+            };
             plan.resolved.push(ResolvedTag {
                 id: tag.get(0)?,
                 harness,
                 row,
                 part,
                 number,
+                drop,
             });
         }
     }

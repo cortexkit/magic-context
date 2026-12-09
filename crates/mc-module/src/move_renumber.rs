@@ -79,6 +79,14 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+/// A detached summary covers no native entries: its range is `0..0` and
+/// both endpoint ids are empty. Import writes this for history before an Oh
+/// My Pi reset, in sequence before any summary that covers runner messages.
+/// Moves carry it unchanged; it contributes text but no coverage or cut.
+pub(crate) fn detached_summary(start: i64, end: i64, start_id: &str, end_id: &str) -> bool {
+    start == 0 && end == 0 && start_id.is_empty() && end_id.is_empty()
+}
+
 /// One message row of the session's active path, in host order, as the
 /// runner's move tool sends it.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -963,6 +971,14 @@ impl Numbering {
         &self,
         summary: &mut crate::context_db::StoredCompartment,
     ) -> Result<(), String> {
+        if detached_summary(
+            summary.start_message,
+            summary.end_message,
+            &summary.start_message_id,
+            &summary.end_message_id,
+        ) {
+            return Ok(());
+        }
         let (first, last) = self
             .range(summary.start_message, summary.end_message)
             .ok_or("history_head_unavailable: summary has no mapped range")?;
@@ -1346,7 +1362,10 @@ pub(crate) fn check_plan_endpoints(
             .map_err(|e| format!("move_progress_invalid: summary endpoints: {e}"))?
     } else {
         let (target_harness, target_session) = destination.unwrap_or((harness, session));
-        conn.prepare("SELECT sequence, COALESCE(start_message_id, ''), COALESCE(end_message_id, '') FROM compartments WHERE (session_id=?1 AND harness=?2) OR (session_id=?3 AND harness=?4)")
+        conn.prepare("SELECT sequence, COALESCE(start_message_id, ''), COALESCE(end_message_id, '') FROM compartments
+                       WHERE ((session_id=?1 AND harness=?2) OR (session_id=?3 AND harness=?4))
+                         AND NOT (start_message=0 AND end_message=0
+                           AND COALESCE(start_message_id,'')='' AND COALESCE(end_message_id,'')='')")
             .and_then(|mut stmt| stmt.query_map(params![session, harness, target_session, target_harness], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect())
             .map_err(|e| e.to_string())?
     };
@@ -1788,7 +1807,7 @@ impl Rewrite<'_> {
     /// Validate summary endpoints against the transcript before mapping the ranges.
     fn summaries(&self) -> Step {
         self.plan.phase("renumber/compartments");
-        let rows: Vec<(i64, i64, i64, i64, String, String)> = self
+        let mut rows: Vec<(i64, i64, i64, i64, String, String)> = self
             .conn
             .prepare(
                 "SELECT id, sequence, start_message, end_message, start_message_id, end_message_id
@@ -1805,6 +1824,27 @@ impl Rewrite<'_> {
                 ))
             })?
             .collect::<Result<_, _>>()?;
+        let is_detached = |row: &(i64, i64, i64, i64, String, String)| {
+            detached_summary(row.2, row.3, &row.4, &row.5)
+        };
+        let mapped_first = rows
+            .iter()
+            .filter(|row| !is_detached(row))
+            .map(|row| row.1)
+            .min();
+        for row in &rows {
+            if is_detached(row) && mapped_first.is_some_and(|first| row.1 > first) {
+                self.obstacle(
+                    "ordinal_unmapped",
+                    1,
+                    Failure(format!(
+                        "Detached summary {} follows a summary that covers messages.",
+                        row.1
+                    )),
+                )?;
+            }
+        }
+        rows.retain(|row| !is_detached(row));
         let ranges: Vec<_> = rows
             .iter()
             .map(|&(_, _, start, end, _, _)| self.numbering.range(start, end))
@@ -2062,6 +2102,22 @@ impl Rewrite<'_> {
         let rows: Vec<(i64, i64, i64)> = bound.collect::<Result<_, _>>()?;
         let mut moves = Vec::new();
         for (id, from, to) in rows {
+            if table == "compartment_chunk_embeddings" && from == 0 && to == 0 {
+                // Detached summary embeddings keep their text search evidence
+                // without claiming a window of raw messages.
+                let detached = self.conn.query_row(
+                    "SELECT c.start_message, c.end_message, c.start_message_id, c.end_message_id
+                       FROM compartment_chunk_embeddings e JOIN compartments c ON c.id=e.compartment_id
+                      WHERE e.id=?1",
+                    [id],
+                    |row| Ok(detached_summary(row.get(0)?, row.get(1)?,
+                        &row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        &row.get::<_, Option<String>>(3)?.unwrap_or_default())),
+                ).optional()?.unwrap_or(false);
+                if detached {
+                    continue;
+                }
+            }
             let (first, last) = if self.numbering.translates_ids()
                 && matches!(
                     table,

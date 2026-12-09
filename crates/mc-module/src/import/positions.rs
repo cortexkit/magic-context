@@ -14,8 +14,7 @@ use super::wire::{
 };
 use crate::move_renumber::{HostMessage, Numbering, PiSummaryRange, PluginSlot};
 
-/// A retained compartment, in destination history coordinates. For OMP those
-/// are 0.49 plugin ordinals, not the native entries used for view operations.
+/// A retained compartment in destination runner coordinates.
 #[derive(Debug)]
 pub struct SummaryPosition {
     pub id: i64,
@@ -30,10 +29,8 @@ pub struct SummaryPosition {
     pub covered_rows: Option<RangeInclusive<usize>>,
 }
 
-/// Import has two coordinate systems. `rows` keep sealed runner entries and
-/// ids, used to address cuts and edits. For OMP, `ordinal_at_row` gives the
-/// 0.49 ordinal used to copy history; rows folded into or skipped by the plugin
-/// can share their owner's ordinal. Other harnesses use their native entries.
+/// The legacy numbering validates the source and finds row spans; only
+/// native entries and ids are written to the destination.
 #[derive(Debug)]
 pub struct Positions<'a> {
     pub rows: &'a [HostMessage],
@@ -62,6 +59,7 @@ impl Positions<'_> {
         self.rows_by_id.get(source_mid).copied()
     }
 
+    /// The source position during OMP alignment, not an address for a write.
     pub fn ordinal_at_row(&self, index: usize) -> Option<i64> {
         self.logical_ordinals.get(index).copied().flatten()
     }
@@ -78,15 +76,12 @@ impl Positions<'_> {
             }
             Mapping::Plugin(numbering) => numbering.range(start, end),
             Mapping::Omp(numbering, offset) => {
-                if end > *offset {
-                    numbering.range((start - offset).max(1), end - offset)?;
-                }
-                Some((start, end))
+                numbering.range((start - offset).max(1), end - offset)
             }
         }
     }
 
-    /// The cut is addressed in native runner entries, never in OMP history ordinals.
+    /// Detached summaries have no native entry to cut through.
     pub fn cut(&self) -> Option<(u64, &str)> {
         let end = self
             .summaries
@@ -201,7 +196,7 @@ pub(super) fn plan<'a>(
         .summaries
         .sort_by_key(|summary| summary.start_message);
     for pair in positions.summaries.windows(2) {
-        if pair[0].end_message >= pair[1].start_message {
+        if pair[0].covered_rows.is_some() && pair[0].end_message >= pair[1].start_message {
             let cause = if pair[0].harness != pair[1].harness {
                 ListMismatchCause::MixedHistoryOverlap
             } else {
@@ -648,6 +643,12 @@ fn translate_summaries(
                         ),
                     ));
                 }
+                // This summary has text but no native messages (see
+                // move_renumber::detached_summary for the stored encoding).
+                mapped.start_message = 0;
+                mapped.end_message = 0;
+                mapped.start_message_id.clear();
+                mapped.end_message_id.clear();
                 return Ok(mapped);
             }
 
@@ -708,14 +709,10 @@ fn translate_summaries(
                 (first as i64, last as i64)
             };
             let rows = out.native_rows(entries.0, entries.1).ok_or_else(unmapped)?;
-            if !matches!(mapping, Mapping::Omp(_, _)) {
-                (mapped.start_message, mapped.end_message) = entries;
-            }
-            if start > offset {
-                mapped
-                    .start_message_id
-                    .clone_from(&out.rows[*rows.start()].mid);
-            }
+            (mapped.start_message, mapped.end_message) = entries;
+            mapped
+                .start_message_id
+                .clone_from(&out.rows[*rows.start()].mid);
             mapped.end_message_id.clone_from(&out.rows[*rows.end()].mid);
             mapped.covered_rows = Some(rows);
             Ok(mapped)

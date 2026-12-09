@@ -1025,9 +1025,16 @@ pub struct ChunkHit {
     pub(crate) window: (i64, i64),
     pub score: f64,
     pub match_type: &'static str,
-    /// The best message hit inside the summary's range, shown in place of
-    /// the title once message and summary results are fused.
+    /// The best message hit in the covered range, or the summary text if
+    /// there are no runner messages to recover.
     pub snippet: Option<String>,
+}
+
+impl ChunkHit {
+    pub(super) fn detached(&self) -> bool {
+        // See `move_renumber::detached_summary` for the stored encoding.
+        (self.start, self.end) == (0, 0)
+    }
 }
 
 pub(super) type ChunkTie<'a> = &'a dyn Fn(&ChunkHit, &ChunkHit) -> Ordering;
@@ -1115,11 +1122,15 @@ fn search_chunks_scoped(
         Option<i64>,
         ChunkBlob,
         (i64, i64),
+        Option<String>,
     );
     let read = || -> rusqlite::Result<BTreeMap<i64, ChunkHit>> {
         let mut statement = conn.prepare_cached(
             "SELECT e.compartment_id, c.title, c.start_message, c.end_message,
-                    start_map.message_time_ms, end_map.message_time_ms, e.vector, e.start_ordinal, e.end_ordinal
+                    start_map.message_time_ms, end_map.message_time_ms, e.vector, e.start_ordinal, e.end_ordinal,
+                    CASE WHEN c.start_message=0 AND c.end_message=0
+                               AND COALESCE(c.start_message_id,'')='' AND COALESCE(c.end_message_id,'')=''
+                         THEN COALESCE(NULLIF(trim(c.p1),''),c.content) END
                FROM compartment_chunk_embeddings e
                JOIN compartments c ON c.id = e.compartment_id
                LEFT JOIN message_fts_rowid_map start_map
@@ -1149,6 +1160,7 @@ fn search_chunks_scoped(
                     row.get(5)?,
                     row.get(6)?,
                     (row.get(7)?, row.get(8)?),
+                    row.get(9)?,
                 ))
             },
         )?;
@@ -1156,7 +1168,7 @@ fn search_chunks_scoped(
         // row as SQLite reads it and keep only the best hit for each summary.
         let mut best: BTreeMap<i64, ChunkHit> = BTreeMap::new();
         for row in rows {
-            let (id, title, start, end, start_time, end_time, blob, window) = row?;
+            let (id, title, start, end, start_time, end_time, blob, window, snippet) = row?;
             if end > cutoff {
                 continue;
             }
@@ -1185,7 +1197,7 @@ fn search_chunks_scoped(
                         window,
                         score,
                         match_type: "semantic",
-                        snippet: None,
+                        snippet,
                     },
                 );
             }

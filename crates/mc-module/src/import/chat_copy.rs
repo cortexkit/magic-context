@@ -13,7 +13,7 @@ use super::positions::Positions;
 use super::tags::TagPlan;
 use super::wire::{Destination, RunParams, Source};
 use crate::legacy_projects::IMPORT_BATCH;
-use crate::move_renumber::HostMessage;
+use crate::move_renumber::{detached_summary, HostMessage};
 
 /// Row ids of winning legacy tags that have queued drops. The plugin queues
 /// by tag number, not the unrelated SQLite primary key returned here. This
@@ -243,20 +243,6 @@ impl Chat<'_, '_> {
             .or_else(|| self.direct_rows.get(source_mid).copied().flatten())
     }
 
-    fn ordinal_at_row(&self, index: usize) -> Option<i64> {
-        self.positions.ordinal_at_row(index).or_else(|| {
-            // A chat without summaries or tags doesn't build plugin numbering.
-            // Native entries suffice for search, except when OMP must keep the
-            // old absolute ordinals, which cannot be inferred from native ones.
-            if self.request.source.harness == "oh-my-pi" {
-                return None;
-            }
-            i64::try_from(self.positions.rows[index].entry?)
-                .ok()
-                .filter(|&n| n > 0)
-        })
-    }
-
     fn table<T>(
         &self,
         db: &mut Connection,
@@ -317,6 +303,8 @@ impl Chat<'_, '_> {
                     data,
                 ))
             });
+        // Detached rows use the encoding documented by `detached_summary`.
+        // The position plan places them before every mapped summary.
         let mut ids = IdMap::new();
         batches(db, rows, |tx, (old, mapped, data)| {
             let id = insert(tx, "compartments", &format!(
@@ -334,6 +322,20 @@ impl Chat<'_, '_> {
         db: &mut Connection,
         compartments: &IdMap,
     ) -> rusqlite::Result<()> {
+        let detached: HashSet<_> = self
+            .positions
+            .summaries
+            .iter()
+            .filter(|s| {
+                detached_summary(
+                    s.start_message,
+                    s.end_message,
+                    &s.start_message_id,
+                    &s.end_message_id,
+                )
+            })
+            .map(|s| s.id)
+            .collect();
         for &harness in self.harnesses {
             self.table(db, "SELECT compartment_id,fields_json,kind,at_compartment,created_at
                           FROM compartment_events WHERE session_id=?1 AND harness=?2 ORDER BY id",
@@ -359,12 +361,13 @@ impl Chat<'_, '_> {
                 params![self.source(), harness],
                 |row| Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?, payload(row, 3)?)),
                 |tx, (parent, start, end, data)| {
-                    let Some((&parent, (start, end))) = compartments.get(&parent)
-                        .zip(self.positions.range(harness, start, end)) else { return Ok(()); };
+                    let Some(&target_parent) = compartments.get(&parent) else { return Ok(()); };
+                    let range = if detached.contains(&parent) { Some((0, 0)) } else { self.positions.range(harness, start, end) };
+                    let Some((start, end)) = range else { return Ok(()); };
                     insert(tx, "compartment_chunk_embeddings", &format!(
                         "session_id,harness,compartment_id,project_path,start_ordinal,end_ordinal,{DATA}"
                     ), self.identity().into_iter().chain([
-                        parent.into(), self.request.project_id.clone().into(), start.into(), end.into(),
+                         target_parent.into(), self.request.project_id.clone().into(), start.into(), end.into(),
                     ]), data)?;
                     Ok(())
                 },
@@ -710,7 +713,11 @@ impl Chat<'_, '_> {
             };
             let synthetic = mid.starts_with("synth-user-")
                 && mid != host.source_mid.as_deref().unwrap_or(&host.mid);
-            Some((self.ordinal_at_row(dest)?, dest, row != dest || synthetic))
+            Some((
+                self.positions.rows[dest].entry? as i64,
+                dest,
+                row != dest || synthetic,
+            ))
         };
 
         // FTS is session-keyed. When source metadata identifies its owner,
@@ -869,11 +876,15 @@ impl Chat<'_, '_> {
         indexed: &BTreeMap<i64, Indexed>,
     ) -> rusqlite::Result<()> {
         for &harness in self.harnesses {
-            let progress = self.snapshot.query_row(
-                "SELECT last_indexed_ordinal,dirty_floor_ordinal,updated_at FROM message_history_index
-                 WHERE session_id=?1 AND harness=?2", params![self.source(), harness],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
-            ).optional()?;
+            let progress = self
+                .snapshot
+                .query_row(
+                    "SELECT last_indexed_ordinal,dirty_floor_ordinal,updated_at FROM message_history_index
+                  WHERE session_id=?1 AND harness=?2",
+                    params![self.source(), harness],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+                )
+                .optional()?;
             let Some((last, dirty, updated)) = progress else {
                 continue;
             };
@@ -886,12 +897,23 @@ impl Chat<'_, '_> {
                     })
                     .unwrap_or(0)
             };
-            let last = covered(last);
-            // A translated high-water mark cannot certify a hole the source
-            // index no longer covers. Revisit from the first uncovered row.
+            let last = if harness == "omp" {
+                i64::MAX
+            } else {
+                covered(last)
+            };
+            // Only a contiguous prefix of copied native rows can certify the
+            // indexer's watermark. A plugin watermark may include removed or
+            // merged messages; it cannot certify a gap in the new chat.
             let mut progress = 0;
-            for entry in (0..self.positions.rows.len()).filter_map(|i| self.ordinal_at_row(i)) {
+            for entry in self
+                .positions
+                .rows
+                .iter()
+                .filter_map(|row| row.entry.map(|n| n as i64))
+            {
                 if entry > last
+                    || (progress != 0 && entry != progress + 1)
                     || !indexed
                         .get(&entry)
                         .is_some_and(|row| row.mapped_time.is_some())
@@ -900,10 +922,15 @@ impl Chat<'_, '_> {
                 }
                 progress = entry;
             }
+            let dirty = if harness == "omp" && dirty > 0 {
+                self.ordinal(harness, dirty).unwrap_or(1)
+            } else {
+                covered(dirty)
+            };
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute("INSERT INTO message_history_index(session_id,harness,last_indexed_ordinal,dirty_floor_ordinal,updated_at)
                         VALUES (?1,?2,?3,?4,?5)",
-                params![self.target().session, self.target().harness, progress, covered(dirty), updated])?;
+                params![self.target().session, self.target().harness, progress, dirty, updated])?;
             tx.commit()?;
             break;
         }

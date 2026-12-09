@@ -613,4 +613,10 @@ mod tests {
         assert!(mode(&json!({"start": 9, "end": 3})).is_err());
         assert!(mode(&json!({"message": -1})).is_err());
     }
+
+    #[test]
+    fn detached_summary_coordinates_are_not_raw_expand_addresses() {
+        assert!(mode(&json!({"message": 0})).is_err());
+        assert!(mode(&json!({"start": 0, "end": 0})).is_err());
+    }
 }

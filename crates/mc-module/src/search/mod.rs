@@ -418,6 +418,14 @@ fn format_hit(hit: &Hit, index: usize, session: &str, now: i64) -> String {
                 hit.content
             )
         }
+        Hit::Chunk(hit) if hit.detached() => format!(
+            "[{index}] [message] score={:.2} compartment_id={} match={} title={}\n{}\nIts messages aren't in this chat.",
+            hit.score,
+            hit.compartment_id,
+            hit.match_type,
+            hit.title,
+            hit.snippet.as_deref().unwrap_or(&hit.title),
+        ),
         Hit::Chunk(hit) => format!(
             "[{index}] [message] score={:.2} compartment_id={} range={}-{} match={} title={}\n{}",
             hit.score,
@@ -747,9 +755,9 @@ fn fuse_history(messages: Vec<MessageHit>, chunks: Vec<ChunkHit>, limit: usize) 
     }
     for (rank, message) in messages.into_iter().enumerate() {
         let contribution = 1.0 / (RRF_K + rank as f64);
-        let containing = chunks
-            .iter()
-            .find(|chunk| message.number >= chunk.start && message.number <= chunk.end);
+        let containing = chunks.iter().find(|chunk| {
+            !chunk.detached() && message.number >= chunk.start && message.number <= chunk.end
+        });
         let Some(chunk) = containing else {
             let (key, tie) = (format!("message:{}", message.message_id), message.number);
             add(&mut fused, key, Hit::Message(message), contribution, tie);
@@ -1347,6 +1355,42 @@ mod tests {
             match_type: "lexical",
             snippet: None,
         })
+    }
+
+    #[test]
+    fn detached_summary_hit_has_text_without_changing_normal_summary_bytes() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(&crate::context_db::FRESH_SCHEMA.replace(":applied_at", "0"))
+            .unwrap();
+        db.execute_batch("INSERT INTO compartments(id,session_id,harness,sequence,start_message,end_message,
+          start_message_id,end_message_id,title,content,p1,created_at) VALUES
+          (1,'chat','oh-my-pi',1,0,0,'','','Before reset','Full text','The detached summary text',1),
+          (2,'chat','oh-my-pi',2,1,2,'a','b','Regular summary','Normal text',NULL,2);").unwrap();
+        for (id, first, last) in [(1, 0, 0), (2, 1, 2)] {
+            db.execute("INSERT INTO compartment_chunk_embeddings(compartment_id,session_id,harness,project_path,
+                  window_index,start_ordinal,end_ordinal,chunk_hash,model_id,dims,vector,created_at)
+                  VALUES (?1,'chat','oh-my-pi','project',0,?2,?3,'hash','model',1,?4,1)",
+                rusqlite::params![id, first, last, crate::embedding::encode(&[1.0])]).unwrap();
+        }
+        let chunks = sources::search_chunks(
+            &db,
+            "chat",
+            "project",
+            10,
+            i64::MAX,
+            None,
+            sources::Semantic {
+                vector: &[1.0],
+                model_id: "model",
+                chunk_model_id: "model",
+            },
+        );
+        assert_eq!(chunks.len(), 2);
+        let mut chunks = chunks.into_iter();
+        assert_eq!(format_hit(&Hit::Chunk(chunks.next().unwrap()), 1, "chat", 0),
+            "[1] [message] score=0.80 compartment_id=1 match=semantic title=Before reset\nThe detached summary text\nIts messages aren't in this chat.");
+        assert_eq!(format_hit(&Hit::Chunk(chunks.next().unwrap()), 2, "chat", 0),
+            "[2] [message] score=0.80 compartment_id=2 range=1-2 match=semantic title=Regular summary\nRegular summary");
     }
 
     /// Two summaries and a message share one score. The order must not

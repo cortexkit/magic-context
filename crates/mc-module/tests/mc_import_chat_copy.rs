@@ -160,9 +160,9 @@ fn copies_omp_payload_using_destination_part_keys_and_fresh_ids() {
     );
     with_destination(|db| {
         chat_copy::copy(db, Some(&snapshot), &run, &positions, &tags, 42).unwrap();
-        assert_eq!(string(db, "SELECT sequence||':'||start_message||':'||end_message||':'||start_message_id||':'||end_message_id||':'||start_block_index||':'||ifnull(end_block_index,'NULL')||':'||rebase_status FROM compartments"), "1:20:20:a:a:0:NULL:ok");
+        assert_eq!(string(db, "SELECT sequence||':'||start_message||':'||end_message||':'||start_message_id||':'||end_message_id||':'||start_block_index||':'||ifnull(end_block_index,'NULL')||':'||rebase_status FROM compartments"), "1:4:4:a:a:0:NULL:ok");
         assert_ne!(number(db, "SELECT id FROM compartments"), 600);
-        assert_eq!(string(db, "SELECT e.kind||':'||e.at_compartment||':'||json_extract(e.fields_json,'$.message_id')||':'||json_extract(e.fields_json,'$.range.end_ordinal')||':'||json_extract(e.fields_json,'$.text') FROM compartment_events e JOIN compartments c ON e.compartment_id=c.id WHERE e.id!=601 AND json_type(e.fields_json,'$.end_message_id') IS NULL"), "incident:8:b:21:old-b");
+        assert_eq!(string(db, "SELECT e.kind||':'||e.at_compartment||':'||json_extract(e.fields_json,'$.message_id')||':'||json_extract(e.fields_json,'$.range.end_ordinal')||':'||json_extract(e.fields_json,'$.text') FROM compartment_events e JOIN compartments c ON e.compartment_id=c.id WHERE e.id!=601 AND json_type(e.fields_json,'$.end_message_id') IS NULL"), "incident:8:b:5:old-b");
         assert_eq!(
             string(
                 db,
@@ -170,7 +170,7 @@ fn copies_omp_payload_using_destination_part_keys_and_fresh_ids() {
             ),
             "{ \"text\": \"verbatim\" }"
         );
-        assert_eq!(string(db, "SELECT e.project_path||':'||e.start_ordinal||':'||e.end_ordinal||':'||hex(e.vector) FROM compartment_chunk_embeddings e JOIN compartments c ON c.id=e.compartment_id WHERE e.id!=603"), "project:20:20:001F");
+        assert_eq!(string(db, "SELECT e.project_path||':'||e.start_ordinal||':'||e.end_ordinal||':'||hex(e.vector) FROM compartment_chunk_embeddings e JOIN compartments c ON c.id=e.compartment_id WHERE e.id!=603"), "project:4:4:001F");
         assert_eq!(string(db, "SELECT version||':'||rewrite_version||':'||seeded FROM compartment_history_versions WHERE generation!='source-incarnation'"), "28:17:1");
         assert_eq!(string(db, "SELECT group_concat(message_id||':'||tag_number||':'||status||':'||drop_mode||':'||ifnull(tool_owner_message_id,'NULL')||':'||caveman_depth,';') FROM (SELECT * FROM tags WHERE entry_fingerprint IS NULL AND id NOT IN (700,701,702,703,704) ORDER BY tag_number)"), "body-b:111:dropped:full:NULL:0;tool-b:112:dropped:skeleton_real:b:0;other-b:115:active:full:NULL:0");
         assert_eq!(string(db, "SELECT counter||':'||tags_version||':'||cleared_reasoning_through_tag||':'||nudge_anchor_message_id||':'||ifnull(cached_m0_last_baseline_end_message_id,'') FROM session_meta WHERE prior_boundary_ordinal=1"), "0:0:0::");
@@ -182,13 +182,13 @@ fn copies_omp_payload_using_destination_part_keys_and_fresh_ids() {
             ),
             2
         );
-        assert_eq!(string(db, "SELECT project_path||':'||anchor_ordinal||':'||anchor_block_id||':'||policy_version FROM notes WHERE content='anchored' AND id!=604"), "project:21:b#body-b:9");
+        assert_eq!(string(db, "SELECT project_path||':'||anchor_ordinal||':'||anchor_block_id||':'||policy_version FROM notes WHERE content='anchored' AND id!=604"), "project:5:b#body-b:9");
         assert_eq!(number(db, "SELECT count(*) FROM notes WHERE anchor_ordinal IS NULL AND anchor_block_id IS NULL AND content='missing'"), 1);
         assert_eq!(number(db, "SELECT count(*) FROM notes"), 2);
         assert_eq!(string(db, "SELECT group_concat(message_id||':'||message_time_ms||':'||content,';') FROM (SELECT * FROM message_history_fts f JOIN message_fts_rowid_map m ON m.fts_rowid=f.rowid AND m.message_ordinal=f.message_ordinal AND m.session_id=f.session_id WHERE f.rowid NOT IN (810,811,812) ORDER BY m.message_ordinal)"), "a:111:original text;b:222:tail text");
-        assert_eq!(string(db, "SELECT message_id||':'||source_version||':'||normalized_content_hash||':'||role FROM message_history_source WHERE message_ordinal=21"), "b:rev2:hash2:assistant");
+        assert_eq!(string(db, "SELECT message_id||':'||source_version||':'||normalized_content_hash||':'||role FROM message_history_source WHERE message_ordinal=5"), "b:rev2:hash2:assistant");
         assert_eq!(number(db, "SELECT count(*) FROM message_history_source"), 2);
-        assert_eq!(string(db, "SELECT last_indexed_ordinal||':'||dirty_floor_ordinal||':'||updated_at FROM message_history_index"), "21:0:12");
+        assert_eq!(string(db, "SELECT last_indexed_ordinal||':'||dirty_floor_ordinal||':'||updated_at FROM message_history_index"), "5:1:12");
         assert_eq!(string(db, "SELECT session_id||':'||harness||':'||project_path||':'||updated_at FROM session_projects"), "new:oh-my-pi:project:42");
         for table in [
             "pending_ops",
@@ -482,13 +482,13 @@ fn omp_search_only_chat_is_indexed_again_and_keeps_its_note() {
     ]));
     with_destination(|db| {
         copy(db, &mut snapshot, &run("oh-my-pi", "oh-my-pi"), &list).unwrap();
-        assert_eq!(number(db, "SELECT count(*) FROM message_history_fts"), 0);
+        assert_eq!(number(db, "SELECT count(*) FROM message_history_fts"), 1);
         assert_eq!(
             string(
                 db,
                 "SELECT last_indexed_ordinal||':'||dirty_floor_ordinal FROM message_history_index"
             ),
-            "0:0"
+            "1:1"
         );
         assert_eq!(
             string(

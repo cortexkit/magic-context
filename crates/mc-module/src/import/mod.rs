@@ -17,6 +17,7 @@ pub mod service;
 pub mod snapshot;
 pub(crate) mod tables;
 pub mod tags;
+pub mod view;
 pub mod wire;
 
 pub const SERVICE_ID: &str = "mc-import/v1";

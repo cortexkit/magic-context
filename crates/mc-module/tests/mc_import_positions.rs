@@ -124,7 +124,7 @@ fn bounds(positions: &Positions<'_>) -> Vec<(i64, i64, &'static str)> {
 }
 
 #[test]
-fn omp_history_before_reset_keeps_absolute_ordinals_and_no_cut() {
+fn omp_history_before_reset_is_detached_and_has_no_cut() {
     let mut db = snapshot();
     // No alignment input should reserve a slot for each pre-reset ordinal.
     let end = 1_i64 << 40;
@@ -132,8 +132,9 @@ fn omp_history_before_reset_keeps_absolute_ordinals_and_no_cut() {
     let list = list(vec![message("u", 1, "user"), message("a", 2, "assistant")]);
     let mapped = positions(&mut db, "oh-my-pi", &list, None).unwrap();
     assert_eq!(mapped.omp_offset, Some(end));
-    assert_eq!(bounds(&mapped), [(end - 2, end, "omp")]);
-    assert_eq!(mapped.summaries[0].end_message_id, "old-a");
+    assert_eq!(bounds(&mapped), [(0, 0, "omp")]);
+    assert!(mapped.summaries[0].start_message_id.is_empty());
+    assert!(mapped.summaries[0].end_message_id.is_empty());
     assert_eq!(mapped.summaries[0].covered_rows, None);
     assert_eq!(mapped.cut(), None);
     assert_eq!(mapped.summaries_left_out, 0);
@@ -150,7 +151,7 @@ fn omp_history_before_reset_keeps_absolute_ordinals_and_no_cut() {
 }
 
 #[test]
-fn omp_keeps_both_sides_of_reset_and_separates_native_cut_from_history_ordinals() {
+fn omp_keeps_both_sides_of_reset_in_destination_coordinates() {
     let mut db = snapshot();
     summary(&db, "omp", 1, (1, "old-u"), (9, "old-a"));
     summary(&db, "omp", 2, (11, "u"), (13, "synth-user-r1"));
@@ -169,8 +170,8 @@ fn omp_keeps_both_sides_of_reset_and_separates_native_cut_from_history_ordinals(
     ]);
     let mapped = positions(&mut db, "oh-my-pi", &list, None).unwrap();
     assert_eq!(mapped.omp_offset, Some(10));
-    assert_eq!(bounds(&mapped), [(1, 9, "omp"), (11, 13, "omp")]);
-    assert_eq!(mapped.range("omp", 11, 13), Some((11, 13)));
+    assert_eq!(bounds(&mapped), [(0, 0, "omp"), (1, 5, "omp")]);
+    assert_eq!(mapped.range("omp", 11, 13), Some((1, 5)));
     assert_eq!(mapped.summaries[1].covered_rows, Some(0..=4));
     assert_eq!(mapped.row_for("synth-user-r1"), Some(2));
     assert_eq!(mapped.row_for("custom"), Some(3));
@@ -207,7 +208,7 @@ fn omp_uses_provenance_without_a_listed_summary_boundary() {
 }
 
 #[test]
-fn omp_summary_crossing_the_reset_keeps_its_stored_start_and_cuts_only_listed_rows() {
+fn omp_summary_crossing_the_reset_starts_at_the_first_listed_row() {
     let mut db = snapshot();
     summary(&db, "omp", 1, (8, "old-u"), (12, "a"));
     let list = list(vec![
@@ -217,8 +218,8 @@ fn omp_summary_crossing_the_reset_keeps_its_stored_start_and_cuts_only_listed_ro
     ]);
     let mapped = positions(&mut db, "oh-my-pi", &list, None).unwrap();
     assert_eq!(mapped.omp_offset, Some(10));
-    assert_eq!(bounds(&mapped), [(8, 12, "omp")]);
-    assert_eq!(mapped.summaries[0].start_message_id, "old-u");
+    assert_eq!(bounds(&mapped), [(1, 2, "omp")]);
+    assert_eq!(mapped.summaries[0].start_message_id, "u");
     assert_eq!(mapped.summaries[0].covered_rows, Some(0..=1));
     assert_eq!(mapped.cut(), Some((2, "a")));
 }

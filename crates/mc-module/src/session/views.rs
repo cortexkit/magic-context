@@ -259,7 +259,7 @@ impl Session {
             })
         });
         self.fold_due = true;
-        let mut ops = if stretches.is_some() {
+        let ops = if stretches.is_some() {
             self.render_head_with_stretches(settings, false, stretches)
         } else {
             self.render_head(settings)
@@ -269,11 +269,49 @@ impl Session {
                 "history_head_unavailable: cannot render the moved session's history head".into(),
             );
         }
+        Ok(self.seal_first_move_view(cut, ops, Vec::new()))
+    }
+
+    pub(crate) fn first_import_view(
+        &mut self,
+        settings: &Settings,
+        cut: Option<(u64, &str)>,
+        summaries: Vec<crate::context_db::StoredCompartment>,
+        tail: Vec<EditOp>,
+    ) -> Result<View, String> {
+        let no_summaries = summaries.is_empty();
+        self.summaries.replace(summaries);
+        self.app_projection.summaries_dirty = true;
+        self.fold_due = true;
+        let mut ops = self.render_head(settings);
+        // A successful fold can produce no head edits when there is nothing
+        // to show. A failed fold cannot authorize hiding any raw history.
+        let Some(baseline) = &self.next_baseline else {
+            return Err(
+                "history_head_unavailable: cannot render the imported session's history head"
+                    .into(),
+            );
+        };
+        if no_summaries && baseline.m0.as_ref() == head::HISTORY_EMPTY {
+            ops.clear();
+        }
+        // The import plan already validated the cut against the copied
+        // ranges. Detached summaries do not authorize a cut.
+        Ok(self.seal_first_move_view(cut, ops, tail))
+    }
+
+    fn seal_first_move_view(
+        &mut self,
+        cut: Option<(u64, &str)>,
+        mut ops: Vec<EditOp>,
+        tail: Vec<EditOp>,
+    ) -> View {
         if let Some((_, mid)) = cut {
             ops.push(EditOp::Cut {
                 through: mid.to_string(),
             });
         }
+        ops.extend(tail);
         let version = self.version + 1;
         let view = View::seal(
             version,
@@ -294,7 +332,7 @@ impl Session {
         self.marker_possible = true;
         self.index = Index::starting_at(self.cut.unwrap_or(1));
         self.latest = Some(view.clone());
-        Ok(view)
+        view
     }
 
     /// A spent emergency batch waits for another rewrite, but an over-limit
