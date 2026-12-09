@@ -185,6 +185,8 @@ async fn recorded_thalamus_v2_pi_list_matches_its_page_and_install_digest() {
     };
     assert_eq!((user.entry, user.mid.as_str()), (Some(1), "demo-user"));
     assert_eq!(user.parts[0].part, "demo-user:0");
+    assert!(user.parts[0].edit_id.is_none());
+    assert!(user.parts[0].digest.is_none());
     assert_eq!(assistant.source_parts, Some(vec![Some(0), Some(2)]));
     assert!(assistant.parts[0].signed);
     assert_eq!(assistant.parts[1].call_id.as_deref(), Some("demo-call"));
@@ -210,8 +212,12 @@ async fn thalamus_v2_nullable_stored_parts_keep_call_identity_but_not_positions(
     // draft with the same envelope and native part numbering.
     body["messages"][0]["source_parts"] = json!([null]);
     body["messages"][0]["parts"][0]["part"] = "demo-user:stored:0".into();
+    body["messages"][0]["parts"][0]["edit_id"] = "101".into();
+    body["messages"][0]["parts"][0]["digest"] = "native-text-digest".into();
     body["messages"][1]["source_parts"] = json!([0, null]);
     body["messages"][1]["parts"][1]["part"] = "demo-assistant:stored:1".into();
+    body["messages"][1]["parts"][1]["edit_id"] = "102".into();
+    body["messages"][1]["parts"][1]["digest"] = "native-tool-digest".into();
     let bytes = serde_json::to_vec(&body).unwrap();
     let list = synthetic(&bytes, 3, ListFormat::Thalamus).await.unwrap();
 
@@ -240,6 +246,13 @@ async fn thalamus_v2_nullable_stored_parts_keep_call_identity_but_not_positions(
         list.messages[resolved.row].parts[resolved.part].part,
         "demo-assistant:stored:1"
     );
+    let part = &list.messages[resolved.row].parts[resolved.part];
+    assert_eq!(part.edit_id.as_deref(), Some("102"));
+    assert!(part
+        .digest
+        .as_ref()
+        .unwrap()
+        .with_str(|digest| digest == "native-tool-digest"));
 }
 
 #[tokio::test]

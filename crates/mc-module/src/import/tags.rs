@@ -28,6 +28,28 @@ pub struct TagPlan {
     pub resolved: Vec<ResolvedTag>,
 }
 
+impl TagPlan {
+    /// Do not copy a legacy drop as applied when the runner cannot address
+    /// its part. A queued drop has the same requirement as an applied one.
+    pub(super) fn leave_unaddressable_drops(
+        &mut self,
+        positions: &Positions<'_>,
+        queued: &HashSet<i64>,
+    ) {
+        self.resolved.retain(|tag| {
+            let part = &positions.rows[tag.row].parts[tag.part];
+            let omitted =
+                part.view_id().is_none() && (tag.drop.is_some() || queued.contains(&tag.id));
+            if omitted {
+                self.tags_unresolved += 1;
+                // Unnumbered matched tags were initially counted as left out.
+                self.tags_left_out -= u64::from(tag.number.is_none());
+            }
+            !omitted
+        });
+    }
+}
+
 #[derive(Debug)]
 pub struct ResolvedTag {
     /// The original SQLite `tags.id`, not the tag number in `pending_ops.tag_id`.
@@ -35,7 +57,7 @@ pub struct ResolvedTag {
     pub harness: &'static str,
     /// Index into `Positions::rows`, not a runner or plugin ordinal.
     pub row: usize,
-    /// Index into that row's `parts`; its descriptor holds the opaque edit key.
+    /// Index into that row's `parts`.
     pub part: usize,
     pub number: Option<u64>,
     pub(crate) drop: Option<LegacyDrop>,
@@ -103,6 +125,7 @@ fn validate_numbers(
     let cut = positions.cut().map_or(0, |(through, _)| through);
     let mut seen = HashSet::new();
     let mut part_keys = HashSet::new();
+    let mut edit_ids = HashSet::new();
     let mut source_positions = HashSet::new();
     let mut call_ids = HashSet::new();
     let mut numbers = Vec::with_capacity(positions.rows.len());
@@ -115,10 +138,12 @@ fn validate_numbers(
             )
         })?;
         part_keys.clear();
+        edit_ids.clear();
         source_positions.clear();
         call_ids.clear();
         for (source_position, part) in parts {
             if !part_keys.insert(part.part.as_str())
+                || part.view_id().is_some_and(|id| !edit_ids.insert(id))
                 || source_position.is_some_and(|position| !source_positions.insert(position))
             {
                 return Err(numbers_mismatch(floor, "A list row repeats a part."));

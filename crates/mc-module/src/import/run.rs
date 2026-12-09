@@ -8,11 +8,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use super::records::{db_error, internal, target_exists, Record};
 use super::wire::{Destination, RunDone, RunParams, WorkReply};
-use super::{
-    chat_copy,
-    list::{ImportList, ListNewest},
-    positions, records, service, snapshot, tags,
-};
+use super::{chat_copy, list::ImportList, positions, records, service, snapshot, tags};
 use crate::{
     agent_data::{
         gate::import_holds::{chat_held, ImportClaim, ImportGuard},
@@ -42,7 +38,6 @@ pub struct RunList {
 
 pub struct ViewInputs<'a> {
     pub request: &'a RunParams,
-    pub newest: Option<&'a ListNewest>,
     pub positions: &'a positions::Positions<'a>,
     pub tags: &'a tags::TagPlan,
     pub queued: &'a HashSet<i64>,
@@ -301,9 +296,10 @@ impl RunEngine {
             ),
         };
         let positions = positions.map_err(wire_refusal)?;
-        let tags = tags::build(snapshot, &request.source, &positions, request.floor)
+        let mut tags = tags::build(snapshot, &request.source, &positions, request.floor)
             .map_err(wire_refusal)?;
         let queued = chat_copy::queued_drops(snapshot, &request.source, &tags).map_err(db_error)?;
+        tags.leave_unaddressable_drops(&positions, &queued);
         let legacy_usage = LegacyUsage::read(snapshot, &request.source).map_err(db_error)?;
         let now = now_ms();
         context.with_connection(|db| {
@@ -323,7 +319,6 @@ impl RunEngine {
             queued_drops_applied,
         } = build_view(ViewInputs {
             request,
-            newest: list.list.newest.as_ref(),
             positions: &positions,
             tags: &tags,
             queued: &queued,

@@ -334,7 +334,7 @@ fn sealed_list(messages: u64, floor: u64) -> Arc<[u8]> {
         .map(|i| {
             json!({
                 "mid":format!("m{i}"), "source_mid":format!("m{i}"), "entry":i,
-                "parts":[{"part":"text","kind":"text"}], "numbers":[{"part":0,"number":floor+i}],
+                "parts":[{"part":"text","kind":"text","edit_id":"text"}], "numbers":[{"part":0,"number":floor+i}],
             })
         })
         .collect();
@@ -472,37 +472,7 @@ impl Backend for FixtureBackend {
                         opencode_db: None,
                     })
                 },
-                move |input| {
-                    let parts = input
-                        .positions
-                        .rows
-                        .iter()
-                        .filter_map(|row| {
-                            Some((
-                                row.mid.clone(),
-                                view::ReadMessage {
-                                    ordinal: row.entry?,
-                                    parts: row
-                                        .parts
-                                        .iter()
-                                        .map(|part| view::ReadPart {
-                                            id: part.part.clone(),
-                                            digest: "".into(),
-                                        })
-                                        .collect(),
-                                },
-                            ))
-                        })
-                        .collect();
-                    view::build(
-                        db,
-                        &Settings::default().into(),
-                        &route,
-                        &setup,
-                        &parts,
-                        input,
-                    )
-                },
+                move |input| view::build(db, &Settings::default().into(), &route, &setup, input),
             )
             .await
     }

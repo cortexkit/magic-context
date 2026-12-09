@@ -1,9 +1,9 @@
 //! Production store and runner inputs for the legacy import service.
 
-use std::{future::Future, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use cortexkit_role_compaction::{
-    read::{Detail, ReadPage, ReadRequest, SessionRef},
+    read::SessionRef,
     rules::{EditCost, ProviderRules, SignedParts},
     setup::{ModelRef, SetupRequest},
     wire::Refusal,
@@ -14,17 +14,17 @@ use serde_json::{json, Value};
 
 use super::{
     check,
-    list::{self, ListFormat, ListNewest},
+    list::{self, ListFormat},
     project, records,
     records::{db_error, internal},
     run::{RunEngine, RunList},
     scan::{self, Feed, ListingPages},
     service::{Backend, ReplyKey, StoredReply, WriteRequest},
-    view::{self, ReadMessage, ReadPart, ReadParts},
+    view,
     wire::{CheckParams, CheckReply, ProjectDone, ProjectParams, RunParams, ScanParams, ScanReply},
 };
 use crate::{
-    client::{ClientError, RunnerClient},
+    client::RunnerClient,
     context_db::ContextDb,
     module::Module,
     route::{Project, Route},
@@ -138,9 +138,7 @@ impl Backend for Production {
         let engine = self.engine()?;
         let db = engine.module.clone();
         let settings = self.module.settings();
-        let module = self.module.clone();
         let route = import_route(request);
-        let runtime = tokio::runtime::Handle::current();
         engine
             .run_guarded(
                 Some(self.module.clone()),
@@ -148,11 +146,8 @@ impl Backend for Production {
                 digest.into(),
                 || read_list(self.module.runner_client(), request),
                 move |input| {
-                    let parts = runtime.block_on(read_parts(input.newest, |read| {
-                        module.runner_client().read(&route.session, read)
-                    }))?;
                     let setup = import_setup(&input.legacy_usage);
-                    view::build(db, &settings, &route, &setup, &parts, input)
+                    view::build(db, &settings, &route, &setup, input)
                 },
             )
             .await
@@ -287,127 +282,9 @@ fn import_setup(usage: &super::run::LegacyUsage) -> SetupRequest {
     )
 }
 
-async fn read_parts<Fut: Future<Output = Result<ReadPage, ClientError>>>(
-    newest: Option<&ListNewest>,
-    mut page_for: impl FnMut(ReadRequest) -> Fut,
-) -> Result<ReadParts, Refusal> {
-    let mut parts = ReadParts::new();
-    let Some(newest) = newest else {
-        return Ok(parts);
-    };
-    let mut after = None;
-    loop {
-        let left = newest.ordinal.saturating_sub(after.unwrap_or(0));
-        let read =
-            crate::reads::Limits::default().after(after, Some(left.min(256)), Detail::Compact);
-        let page = page_for(read).await.map_err(|error: ClientError| {
-            internal(format!(
-                "Reading destination part digests: {}",
-                error.message
-            ))
-        })?;
-        let mut last = after.unwrap_or(0);
-        for entry in page.entries {
-            if entry.ordinal <= last || entry.ordinal > newest.ordinal {
-                return Err(internal(
-                    "Destination read did not reach the sealed list's newest message in order.",
-                ));
-            }
-            last = entry.ordinal;
-            let at_end = entry.ordinal == newest.ordinal;
-            if at_end && entry.mid != newest.mid {
-                return Err(internal(
-                    "Destination newest message does not match the sealed list.",
-                ));
-            }
-            if parts
-                .insert(
-                    entry.mid,
-                    ReadMessage {
-                        ordinal: entry.ordinal,
-                        parts: entry
-                            .parts
-                            .into_iter()
-                            .map(|part| ReadPart {
-                                id: part.id,
-                                digest: part.digest,
-                            })
-                            .collect(),
-                    },
-                )
-                .is_some()
-            {
-                return Err(internal("Destination read repeats a message id."));
-            }
-            if at_end {
-                return Ok(parts);
-            }
-        }
-        let Some(next) = page
-            .next_after
-            .filter(|next| *next > after.unwrap_or(0) && *next == last)
-        else {
-            return Err(internal(
-                "Destination read ended before the sealed list's newest message.",
-            ));
-        };
-        after = Some(next);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cortexkit_role_compaction::{
-        part::{Part, PartBody},
-        read::{Entry, Head, Role, Select},
-    };
-
-    #[tokio::test]
-    async fn compact_entries_walk_uses_next_after_and_stops_at_sealed_cursor() {
-        let entry = |ordinal, mid, part| {
-            Entry::new(
-                ordinal,
-                mid,
-                Role::User,
-                0,
-                vec![Part::new(
-                    part,
-                    PartBody::Text {
-                        text: "kept native part".into(),
-                    },
-                )],
-            )
-        };
-        let first = entry(1, "first", "101");
-        let sealed = entry(4, "last-sealed", "104");
-        let expected = sealed.parts[0].digest.clone();
-        let mut page_one = ReadPage::new(vec![first], Head::new());
-        page_one.next_after = Some(1);
-        let page_two = ReadPage::new(vec![sealed, entry(5, "not-sealed", "105")], Head::new());
-        let mut pages = [page_one, page_two].into_iter();
-        let mut cursors = vec![];
-        let bound = ListNewest {
-            ordinal: 4,
-            mid: "last-sealed".into(),
-            digest: None,
-        };
-        let parts = read_parts(Some(&bound), |request| {
-            assert!(matches!(request.detail, Detail::Compact));
-            let Select::After { after_ordinal, .. } = request.select else {
-                panic!("expected a cursor walk")
-            };
-            cursors.push(after_ordinal);
-            std::future::ready(Ok(pages.next().expect("only two pages")))
-        })
-        .await
-        .unwrap();
-        assert_eq!(cursors, [None, Some(1)]);
-        assert!(!parts.contains_key("not-sealed"));
-        assert_eq!(parts["last-sealed"].ordinal, 4);
-        assert_eq!(parts["last-sealed"].parts[0].id, "104");
-        assert_eq!(parts["last-sealed"].parts[0].digest, expected);
-    }
 
     #[test]
     fn import_render_hints_use_the_matching_legacy_usage_or_the_default() {

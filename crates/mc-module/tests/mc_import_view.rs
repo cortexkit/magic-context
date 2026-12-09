@@ -29,7 +29,7 @@ use mc_module::{
     import::{
         list::{ImportList, ListNewest},
         run::{RunEngine, RunList},
-        view::{self, ReadMessage, ReadPart, ReadParts},
+        view,
         wire::{Reply, RunDone, RunParams, RunReply, WorkReply},
     },
     module::Module,
@@ -119,53 +119,29 @@ impl Fixture {
         rows: Value,
         digests: PartDigests,
     ) -> Result<RunDone, Refusal> {
-        self.run_with_reads(config, rows, |messages| {
-            messages
-                .iter()
-                .filter_map(|row| {
-                    Some((
-                        row.mid.clone(),
-                        ReadMessage {
-                            ordinal: row.entry?,
-                            parts: row
-                                .parts
-                                .iter()
-                                .map(|part| ReadPart {
-                                    id: part.part.clone(),
-                                    digest: digests
-                                        .get(&row.mid)
-                                        .and_then(|parts| parts.get(&part.part))
-                                        .cloned()
-                                        .unwrap_or_else(|| "".into()),
-                                })
-                                .collect(),
-                        },
-                    ))
-                })
-                .collect()
+        self.run_with_list(config, rows, 110_000, |messages| {
+            for row in messages {
+                for part in &mut row.parts {
+                    part.edit_id = Some(part.part.clone());
+                    part.digest = digests
+                        .get(&row.mid)
+                        .and_then(|parts| parts.get(&part.part))
+                        .cloned();
+                }
+            }
         })
         .await
     }
 
-    async fn run_with_reads(
+    async fn run_with_list(
         &self,
         config: Config,
         rows: Value,
-        read_parts: impl FnOnce(&[HostMessage]) -> ReadParts,
-    ) -> Result<RunDone, Refusal> {
-        self.run_with_reads_at(config, rows, read_parts, 110_000)
-            .await
-    }
-
-    async fn run_with_reads_at(
-        &self,
-        config: Config,
-        rows: Value,
-        read_parts: impl FnOnce(&[HostMessage]) -> ReadParts,
         window: u64,
+        prepare: impl FnOnce(&mut [HostMessage]),
     ) -> Result<RunDone, Refusal> {
-        let messages: Vec<HostMessage> = serde_json::from_value(rows).unwrap();
-        let parts = read_parts(&messages);
+        let mut messages: Vec<HostMessage> = serde_json::from_value(rows).unwrap();
+        prepare(&mut messages);
         let newest = messages.iter().rev().find_map(|row| {
             Some(ListNewest {
                 mid: row.mid.clone(),
@@ -207,7 +183,7 @@ impl Fixture {
                         opencode_db: None,
                     })
                 },
-                move |input| view::build(db, &config, &route, &setup, &parts, input),
+                move |input| view::build(db, &config, &route, &setup, input),
             )
             .await?;
         let reply: Reply<RunReply> = serde_json::from_slice(&bytes).unwrap();
@@ -420,21 +396,13 @@ async fn replacement_requires_and_uses_the_installed_part_digest() {
             .load(&f.route.session)
             .is_none());
     }
-    // The sealed list describes its part at the same position, but Thalamus
-    // addresses the installed part by the id returned by session.read.
+    // The list key used for legacy alignment is not the renderer's part id.
     let part = tool("102", "call-id", 102);
-    let parts = ReadParts::from([(
-        "b".into(),
-        ReadMessage {
-            ordinal: 2,
-            parts: vec![ReadPart {
-                id: part.id.clone(),
-                digest: part.digest.clone(),
-            }],
-        },
-    )]);
     let done = fixture()
-        .run_with_reads(Settings::default().into(), rows, |_| parts)
+        .run_with_list(Settings::default().into(), rows, 110_000, |messages| {
+            messages[1].parts[0].edit_id = Some(part.id.clone());
+            messages[1].parts[0].digest = Some(part.digest.clone());
+        })
         .await
         .unwrap();
     assert_eq!(tail(&done.view), vec![replaced("b", &part, 102)]);
@@ -443,6 +411,53 @@ async fn replacement_requires_and_uses_the_installed_part_digest() {
         Entry::new(2, "b", Role::Assistant, 2, vec![part]),
     ];
     cortexkit_compaction_view::render::apply(&entries, &done.view).unwrap();
+}
+
+#[tokio::test]
+async fn derived_thalamus_list_builds_edits_and_preserves_unaddressable_drops_as_unresolved() {
+    let f = Fixture::new("pi");
+    f.legacy("INSERT INTO tags(id, session_id, harness, tag_number, type, message_id, status, drop_mode) VALUES
+        (11,'old','pi',1,'message','demo-user:p0','dropped','full'),
+        (12,'old','pi',2,'reasoning','demo-assistant:p0','active','full'),
+        (13,'old','pi',3,'tool','demo-assistant'||char(0)||'demo-call','dropped','truncated');
+        INSERT INTO pending_ops(session_id,harness,tag_id,operation) VALUES ('old','pi',2,'drop');");
+    let recorded: Value = serde_json::from_slice(include_bytes!(
+        "../testdata/thalamus-import-samples-v2/list.json"
+    ))
+    .unwrap();
+    let part = tool("102", "demo-call", 102);
+    // The recorded v2 list predates native edit metadata. Derive a list with
+    // a nameable tool call and unaddressable text and reasoning parts.
+    let done = f
+        .run_with_list(
+            Settings::default().into(),
+            recorded["messages"].clone(),
+            110_000,
+            |messages| {
+                messages[1].parts[1].edit_id = Some(part.id.clone());
+                messages[1].parts[1].digest = Some(part.digest.clone());
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.tags_unresolved, 2);
+    assert_eq!(done.queued_drops_applied, 0);
+    assert_eq!(
+        tail(&done.view),
+        vec![replaced("demo-assistant", &part, 102)]
+    );
+    let copied: i64 = f
+        .db()
+        .query_row(
+            "SELECT count(*) FROM tags WHERE session_id='target'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        copied, 1,
+        "unaddressable drops must not be copied as applied"
+    );
 }
 
 #[tokio::test]
@@ -811,12 +826,7 @@ async fn over_limit_ride_fits_the_imported_history_in_a_smaller_window() {
         "numbers":[{"part":0,"number":100+entry.ordinal}]
     })).collect());
     let imported = f
-        .run_with_reads_at(
-            settings.clone().into(),
-            rows,
-            |_| ReadParts::new(),
-            1_000_000,
-        )
+        .run_with_list(settings.clone().into(), rows, 1_000_000, |_| {})
         .await
         .unwrap();
     let head_tokens = |view: &View| {

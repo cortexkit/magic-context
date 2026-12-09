@@ -89,7 +89,7 @@ pub fn copy(
         params![target.session, target.harness, request.project_id, now_ms],
     )?;
     tx.commit()?;
-    tracing::info!(session = %target.session, harness = %target.harness, reset_note_anchors,
+    tracing::info!(session = %target.session, harness = %target.harness, reset_note_anchors, tags_unresolved = tags.tags_unresolved,
         "imported chat rows");
     Ok(())
 }

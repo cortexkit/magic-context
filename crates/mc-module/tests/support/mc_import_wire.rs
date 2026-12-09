@@ -303,16 +303,7 @@ async fn first_setup_serves_the_imported_view_on_the_real_module_with_a_mock_run
                     opencode_db: None,
                 })
             },
-            move |input| {
-                view::build(
-                    db,
-                    &Settings::default().into(),
-                    &route,
-                    &setup,
-                    &Default::default(),
-                    input,
-                )
-            },
+            move |input| view::build(db, &Settings::default().into(), &route, &setup, input),
         )
         .await
         .unwrap();
@@ -554,27 +545,12 @@ async fn import_list_pages_from_real_model_runner() {
         installed["list"].clone(),
         0,
     );
-    let deadline = Instant::now() + START_TIMEOUT;
-    let refusal = loop {
-        let response = machine.drive("prefrontal", IMPORT_RUN, &request).await;
-        if response.get("refused").is_some() {
-            break response["refused"].clone();
-        }
-        let reply: Value =
-            serde_json::from_str(response["reply"].as_str().expect("import outcome")).unwrap();
-        assert_eq!(reply["result"]["state"], "running", "{reply}");
-        assert!(Instant::now() < deadline, "import.run kept running");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
-    // Prefrontal installs the first view before Adopt gives this chat its
-    // plan. The reader can page its sealed list, but is not yet a compaction
-    // provider for ordinary entry reads. Refusing must not finalize the run.
-    assert_eq!(refusal["code"], "internal", "{refusal}");
-    let reason = refusal["message"].as_str().unwrap();
-    assert!(
-        reason.contains("session.entries") && reason.contains("no_compaction_item"),
-        "{refusal}"
-    );
+    // Nothing here adopts the chat or gives it a compaction plan. This runner
+    // can page its sealed list, but refuses ordinary entry reads until Adopt.
+    let first = machine.settle(IMPORT_RUN, &request).await;
+    let reply: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(reply["result"]["done"]["tag_checkpoint"], 2);
+    assert_eq!(machine.settle(IMPORT_RUN, &request).await, first);
     let module = Connection::open_with_flags(
         stores.old.with_file_name("mc.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -586,6 +562,6 @@ async fn import_list_pages_from_real_model_runner() {
             FROM mc_import_records WHERE destination_session=?1",
         [DESTINATION, PROJECT], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).unwrap();
-    assert_eq!((state.as_str(), copied, done), ("in_progress", true, false));
+    assert_eq!((state.as_str(), copied, done), ("done", true, true));
     stores.unchanged();
 }

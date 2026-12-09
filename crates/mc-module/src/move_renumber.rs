@@ -148,9 +148,14 @@ pub struct PartNumber {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct HostPart {
-    /// The list's opaque part key, not its position in the row. The runner's
-    /// live transcript supplies the id used to address an imported view edit.
+    /// The list's opaque part key, not its position in the row or its edit id.
     pub part: String,
+    /// The runner's native view target, absent for parts a view cannot name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_id: Option<String>,
+    /// The runner's digest of the installed part. A replacement needs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<cortexkit_role_compaction::Digest>,
     /// Unknown kinds still occupy a position in the destination parts array.
     pub kind: String,
     #[serde(default)]
@@ -159,6 +164,12 @@ pub struct HostPart {
     pub call_id: Option<String>,
     #[serde(default)]
     pub signed: bool,
+}
+
+impl HostPart {
+    pub(crate) fn view_id(&self) -> Option<&str> {
+        self.edit_id.as_deref().filter(|id| !id.is_empty())
+    }
 }
 
 impl HostMessage {
@@ -2868,6 +2879,8 @@ mod checksum_tests {
         });
         rows[0].parts.push(HostPart {
             part: "text-key".into(),
+            edit_id: Some("41".into()),
+            digest: Some("native-digest".into()),
             kind: "text".into(),
             empty: false,
             call_id: None,

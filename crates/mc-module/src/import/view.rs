@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use cortexkit_role_compaction::{setup::SetupRequest, view::EditOp, wire::Refusal, Digest};
+use cortexkit_role_compaction::{setup::SetupRequest, view::EditOp, wire::Refusal};
 use serde_json::json;
 
 use super::{
@@ -12,28 +12,13 @@ use super::{
 };
 use crate::{config::Config, context_db::ContextDb, route::Route, session::Session};
 
-/// Native entries read from the installed destination, keeping its part order.
-pub type ReadParts = BTreeMap<String, ReadMessage>;
-
-pub struct ReadMessage {
-    pub ordinal: u64,
-    pub parts: Vec<ReadPart>,
-}
-
-pub struct ReadPart {
-    pub id: String,
-    pub digest: Digest,
-}
-
-/// Build the view under the destination's Setup conditions. The caller must
-/// use the destination's route, not the route of the import caller or the
-/// legacy chat. The run owns the destination while its rows are read here.
+/// Build from the copied summaries and the sealed destination list. Only the
+/// verified list's native edit identities authorize changes to the raw tail.
 pub fn build(
     db: Arc<ContextDb>,
     config: &Config,
     route: &Route,
     setup: &SetupRequest,
-    parts: &ReadParts,
     input: ViewInputs<'_>,
 ) -> Result<FirstView, Refusal> {
     let dest = &input.request.destination;
@@ -61,8 +46,7 @@ pub fn build(
         .map_err(internal)?;
     let mut session = Session::new(route, setup, features, Some(db));
     let cut = input.positions.cut();
-    let (tail, queued_drops_applied) =
-        tail_edits(&input, cut.map_or(0, |(entry, _)| entry), parts)?;
+    let (tail, queued_drops_applied) = tail_edits(&input, cut.map_or(0, |(entry, _)| entry))?;
     let view = session
         .first_import_view(&settings, cut, summaries, tail)
         .map_err(internal)?;
@@ -78,11 +62,7 @@ enum PartEdit {
     Replace(u64),
 }
 
-fn tail_edits(
-    input: &ViewInputs<'_>,
-    cut: u64,
-    parts: &ReadParts,
-) -> Result<(Vec<EditOp>, u64), Refusal> {
+fn tail_edits(input: &ViewInputs<'_>, cut: u64) -> Result<(Vec<EditOp>, u64), Refusal> {
     let rows = input.positions.rows;
     let mut edits = BTreeMap::new();
     let mut queued_drops_applied = 0;
@@ -91,62 +71,61 @@ fn tail_edits(
         let Some(entry) = row.entry.filter(|&entry| entry > cut) else {
             continue;
         };
-        let part = &row.parts[tag.part].part;
+        let part = &row.parts[tag.part];
+        let Some(edit_id) = part.view_id() else {
+            continue;
+        };
         let queued = input.queued.contains(&tag.id);
         let op = match (queued, tag.drop, tag.number) {
             (false, None, _) => continue,
             (false, Some(LegacyDrop::Placeholder), Some(number)) => PartEdit::Replace(number),
             _ => PartEdit::Drop,
         };
-        edits.insert((entry, part.as_str()), (row, tag.part, op));
+        edits.insert(
+            (entry, part.part.as_str()),
+            (&row.mid, edit_id, part.digest.as_ref(), op),
+        );
         queued_drops_applied += u64::from(queued);
     }
     for row in rows {
         let Some(entry) = row.entry.filter(|&entry| entry > cut) else {
             continue;
         };
-        for (index, part) in row.parts.iter().enumerate() {
+        for part in &row.parts {
             if matches!(part.kind.as_str(), "reasoning" | "thinking") && part.signed {
                 // A new history head or earlier tail edit changes the prefix
                 // the runner's stored signature was issued for.
-                edits.insert((entry, part.part.as_str()), (row, index, PartEdit::Drop));
+                if let Some(edit_id) = part.view_id() {
+                    edits.insert(
+                        (entry, part.part.as_str()),
+                        (&row.mid, edit_id, part.digest.as_ref(), PartEdit::Drop),
+                    );
+                }
             }
         }
     }
     let ops = edits
         .into_iter()
-        .map(|((ordinal, key), (row, index, op))| {
-            let mid = &row.mid;
-            // The list identifies the source part; only session.read names
-            // the part the installed runner's renderer accepts in an edit.
-            let part = parts
-                .get(mid)
-                .filter(|read| read.ordinal == ordinal && read.parts.len() == row.parts.len())
-                .and_then(|read| read.parts.get(index))
-                .filter(|part| !part.id.is_empty())
-                .ok_or_else(|| {
-                    internal(format!(
-                        "Missing destination part for message {mid}, list part {key}."
-                    ))
-                })?;
+        .map(|(_, (mid, edit_id, digest, op))| {
             Ok(match op {
                 PartEdit::Drop => EditOp::Drop {
                     mid: mid.clone(),
-                    part: Some(part.id.clone()),
+                    part: Some(edit_id.to_owned()),
                 },
                 PartEdit::Replace(number) => {
-                    if part.digest.with_str(str::is_empty) {
-                        return Err(internal(format!(
-                            "Missing destination digest for message {mid}, part {}.",
-                            part.id
-                        )));
-                    }
+                    let expect = digest
+                        .filter(|digest| !digest.with_str(str::is_empty))
+                        .ok_or_else(|| {
+                            internal(format!(
+                                "Missing destination digest for message {mid}, part {edit_id}."
+                            ))
+                        })?;
                     EditOp::Replace {
                         mid: mid.clone(),
-                        part: part.id.clone(),
+                        part: edit_id.to_owned(),
                         field: "output".into(),
                         value: json!(crate::lanes::placeholder(number)),
-                        expect: part.digest.clone(),
+                        expect: expect.clone(),
                     }
                 }
             })
