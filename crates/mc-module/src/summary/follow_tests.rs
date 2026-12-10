@@ -1656,6 +1656,68 @@ async fn a_followed_first_turn_runs_its_second_turn_to_its_end() {
     assert_eq!(sends[1].0, sends[0].0, "in the first turn's child");
 }
 
+#[tokio::test(start_paused = true)]
+async fn ordinary_coding_sends_keep_their_prompt_and_request_bytes() {
+    use sha2::{Digest, Sha256};
+
+    let (_dir, db) = store();
+    let runner = Runner::new(End::WithFact);
+    let job = job();
+    let summarized = run::run(&runner, Some(&db), &job)
+        .await
+        .unwrap()
+        .expect("an ordinary first-turn summary");
+    assert_eq!(summarized.publication.as_ref().unwrap().candidates.len(), 1);
+    publish(&db, &job, &summarized);
+    let second = turn_two::Job {
+        owner: job.session.clone(),
+        project: PROJECT.into(),
+        project_root: None,
+        continuation: summarized.continuation.expect("a second turn"),
+        memory_enabled: true,
+        auto_promote: true,
+        embedding: None,
+        authority: None,
+        agent_id: None,
+    };
+    assert_eq!(
+        turn_two::run(&runner, &db, &second).await,
+        turn_two::Outcome::Resolved
+    );
+
+    let sends = runner.sends.lock().unwrap();
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[1].0, sends[0].0);
+    let expected = [
+        (
+            "d04506845c328388ebe40afb1c5d4ee31a68202b09c70be0e342450769bc3793",
+            "61226696716dba7981bbd49c7c83cfc71400d6ea14fed6823e2d3b3581e3c6d8",
+        ),
+        (
+            "1467cea63e2197a4c674d9c2bcc7e629f6d64847a258f42f76d722e0d575a969",
+            "e841ab547cd83f0dfb0c1f15b6900f97626bcceb6682185875a72251b733f048",
+        ),
+    ];
+    for (index, ((_, request), (expected_prompt, expected_body))) in
+        sends.iter().zip(expected).enumerate()
+    {
+        let turn = index + 1;
+        let prompt = Sha256::digest(request.prompt_text().as_bytes());
+        // The second send ID contains the random publication UUID. Compare
+        // canonical JSON with only that transport field removed from both sends.
+        let mut canonical = serde_json::to_value(request).unwrap();
+        assert!(canonical
+            .as_object_mut()
+            .unwrap()
+            .remove("send_id")
+            .is_some());
+        let body = Sha256::digest(serde_json::to_vec(&canonical).unwrap());
+        eprintln!("ordinary-turn-{turn} prompt={prompt:x} request={body:x}");
+        assert_eq!(format!("{prompt:x}"), expected_prompt, "turn {turn} prompt");
+        assert_eq!(format!("{body:x}"), expected_body, "turn {turn} request");
+    }
+}
+
 /// A new build or changed settings that would ask another question give the
 /// record up unread: its answer is to the old question.
 #[tokio::test(start_paused = true)]
