@@ -115,7 +115,7 @@ function leadingInstructions(
 // OMP uses different envelopes for Messages, chat-completions and Responses.
 // Keep their instruction locations and tool encodings separate: accepting a
 // hybrid envelope would let unrelated fields establish an advisor exemption.
-function providerRequest(payload: unknown) {
+function providerRequest(payload: unknown, { inlineInputBlocks = false } = {}) {
 	const body = record(payload);
 	if (!body || !Array.isArray(body.tools)) return undefined;
 	if (Array.isArray(body.input)) {
@@ -125,15 +125,14 @@ function providerRequest(payload: unknown) {
 			(body.instructions !== undefined && typeof body.instructions !== "string")
 		)
 			return undefined;
-		// Responses puts the advisor prompt in instructions or leading input
-		// system/developer messages. Codex may also prepend extra developer
-		// prompts to input, but instructions still owns the advisor identity.
+		// Codex can move instructions into leading input messages. When the
+		// top-level field is present, it still takes precedence.
 		const leading = leadingInstructions(
 			body.input,
 			typeof body.instructions === "string"
 				? ["developer"]
 				: ["system", "developer"],
-			typeof body.instructions === "string",
+			typeof body.instructions === "string" || inlineInputBlocks,
 		);
 		if (!leading) return undefined;
 		return {
@@ -220,7 +219,7 @@ export function isOmpStockAdvisorPrompt(text: string | undefined): boolean {
  * a user can type it as the first prompt of an ordinary session.
  */
 export function isOmpAdvisorRequest(payload: unknown): boolean {
-	const request = providerRequest(payload);
+	const request = providerRequest(payload, { inlineInputBlocks: true });
 	if (!request?.tools.includes("advise")) return false;
 	if (!request.system.some(isOmpStockAdvisorPrompt)) return false;
 	const first = record(request.messages[0]);
