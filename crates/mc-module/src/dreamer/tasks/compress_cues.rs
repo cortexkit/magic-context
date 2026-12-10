@@ -400,7 +400,9 @@ impl CompressCues {
             return Err(format!("{KIND} works on a project's memories only"));
         };
         let budget = Budget::of(context.declaration)?;
-        let categories = crate::memory_categories::Categories::fact_ids_json(context.profile);
+        // A pack may let its agents read a category without sending any of
+        // its memories to the model that writes cues.
+        let categories = context.declaration["categories"].to_string();
         let needing: Vec<Memory> = context
             .db
             .with_connection(|conn| {

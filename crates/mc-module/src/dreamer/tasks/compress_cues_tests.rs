@@ -226,6 +226,34 @@ fn ids(batch: &CompressCuesBatch) -> Vec<i64> {
 }
 
 #[test]
+fn cue_input_omits_a_readable_category_the_task_did_not_declare() {
+    let store = store(&[
+        row(1),
+        Row {
+            tag: "ARCHITECTURE",
+            content: "Confidential architecture.".into(),
+            ..row(2)
+        },
+    ]);
+    with_context(&store.db, |context| {
+        let full = CompressCues.plan_batches(context).unwrap();
+        assert_eq!(ids(&full[0]), [2, 1]);
+
+        let mut declaration = context.declaration.clone();
+        declaration["categories"] = serde_json::json!(["swe:project-rules"]);
+        let filtered = CompressCues
+            .plan_batches(&TaskContext {
+                declaration: &declaration,
+                ..*context
+            })
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(ids(&filtered[0]), [1]);
+        assert!(!filtered[0].message.contains("Confidential architecture."));
+    });
+}
+
+#[test]
 fn a_memory_is_sent_until_it_has_a_cue_written_from_its_current_text() {
     let rows = [
         // No cue yet.

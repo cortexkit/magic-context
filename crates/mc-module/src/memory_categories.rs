@@ -198,14 +198,6 @@ impl Categories {
             .filter(|category| category.stream == Stream::Fact)
     }
 
-    /// Maintenance matches stored category IDs, not written tags, since
-    /// different packs can give the same tag to different categories.
-    pub(crate) fn fact_ids_json(profile: &Profile) -> String {
-        let categories = Self::of_profile(profile);
-        let ids: Vec<_> = categories.facts().map(|category| &category.id).collect();
-        serde_json::to_string(&ids).expect("category IDs are JSON")
-    }
-
     /// The older names the profile still knows, by name.
     pub fn older(&self) -> impl Iterator<Item = &str> {
         self.0.older.iter().map(String::as_str)
