@@ -313,19 +313,19 @@ pub(super) fn history(
     conn.query_row(
         "WITH RECURSIVE lineage(id, outcome, spent, predecessor, due_at) AS (
             SELECT id, outcome, input_tokens + output_tokens,
-                   CASE outcome WHEN 'waiting' THEN json_extract(batches_json, '$[#-1].resumed_run')
+                    CASE WHEN outcome IN ('waiting', 'pack_changed') THEN json_extract(batches_json, '$[#-1].resumed_run')
                        ELSE json_extract(batches_json, '$[0].scheduled_run.predecessor') END,
                    json_extract(batches_json, '$[0].scheduled_run.due_at')
               FROM dream_task_runs WHERE id = ?1 AND level = ?2 AND owner_id = ?3 AND task = ?4
-               AND outcome IN ('waiting', 'interrupted')
+                AND outcome IN ('waiting', 'interrupted', 'pack_changed')
             UNION ALL
             SELECT r.id, r.outcome, r.input_tokens + r.output_tokens,
-                   CASE r.outcome WHEN 'waiting' THEN json_extract(r.batches_json, '$[#-1].resumed_run')
+                    CASE WHEN r.outcome IN ('waiting', 'pack_changed') THEN json_extract(r.batches_json, '$[#-1].resumed_run')
                         ELSE json_extract(r.batches_json, '$[0].scheduled_run.predecessor') END,
                    json_extract(r.batches_json, '$[0].scheduled_run.due_at')
               FROM lineage l JOIN dream_task_runs r ON r.id = l.predecessor
              WHERE r.id < l.id AND r.level = ?2 AND r.owner_id = ?3 AND r.task = ?4
-               AND r.outcome IN ('waiting', 'interrupted')
+                AND r.outcome IN ('waiting', 'interrupted', 'pack_changed')
          ) SELECT COALESCE(SUM(spent), 0), COUNT(CASE WHEN outcome = 'interrupted' THEN 1 END),
                    COALESCE(MAX(CASE WHEN id = ?1 THEN outcome = 'waiting' END), 0),
                    (SELECT due_at FROM lineage WHERE due_at IS NOT NULL ORDER BY id LIMIT 1)

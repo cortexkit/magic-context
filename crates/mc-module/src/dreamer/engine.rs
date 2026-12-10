@@ -2614,10 +2614,9 @@ impl Engine {
                 }
                 Err(TaskError::PackChanged(usage)) => {
                     let (input, output) = record_usage(end, usage.as_ref());
-                    if input != 0 || output != 0 {
-                        end.batches
-                            .push(json!({"input_tokens": input, "output_tokens": output}));
-                    }
+                    end.batches.push(json!({
+                        "input_tokens": input, "output_tokens": output, "resumed_run": resumed_run,
+                    }));
                     end.outcome = "pack_changed".into();
                     end.error = Some("pack changed".into());
                     return;

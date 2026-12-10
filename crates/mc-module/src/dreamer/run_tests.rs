@@ -78,6 +78,7 @@ impl Ends {
 /// A reader catalog as the tests give it: each tool with its capabilities,
 /// or why the provider did not answer.
 pub(crate) type Catalog = Result<Vec<(&'static str, &'static [&'static str])>, &'static str>;
+type BeforeChildTemperature = Box<dyn Fn(&Child) + Send + Sync>;
 pub(crate) type LabCatalogs = BTreeMap<
     (&'static str, Option<&'static str>),
     Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, &'static str>,
@@ -153,7 +154,7 @@ pub(crate) struct Client {
     pub(crate) max_output: Option<u64>,
     pub(crate) lab_verdicts_after: Mutex<Vec<serde_json::Value>>,
     pub(crate) lab_select_delay: Option<Duration>,
-    pub(crate) before_child_temperature: Option<Box<dyn Fn(&Child) + Send + Sync>>,
+    pub(crate) before_child_temperature: Option<BeforeChildTemperature>,
 }
 
 impl Client {
