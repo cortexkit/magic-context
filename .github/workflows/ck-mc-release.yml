@@ -59,7 +59,9 @@ jobs:
     name: Build and verify ${{ matrix.target }}
     needs: verify
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 75
+    # GitHub's standard macOS runner needs well over an hour to compile and
+    # test the module natively; the other targets finish far sooner.
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:

@@ -27,24 +27,28 @@ class GateTests(unittest.TestCase):
         ci = {"id": 1, "name": "CI", "head_sha": SHA, "head_branch": branch, "event": "push",
               "status": "completed", "conclusion": "success"}
         smoke = dict(ci, id=2, name="Smoke (opencode bring-up on Linux)")
-        runs = [ci, smoke, dict(ci, id=3, event="pull_request"), dict(smoke, id=4, head_sha="b" * 40),
+        macos = dict(ci, id=6, name="CI (macOS native)")
+        runs = [ci, smoke, macos, dict(ci, id=3, event="pull_request"), dict(smoke, id=4, head_sha="b" * 40),
                 dict(ci, id=5, head_branch="master")]
         ci_jobs = [{"status": "completed", "conclusion": "success", "name": name} for name in (
             "CI (required)", "Rust (mc-module integration)", "Rust (mc-module lib 1/4)",
             "Rust (mc-module lib 2/4)", "Rust (mc-module lib 3/4)", "Rust (mc-module lib 4/4)",
-            "Rust (mc-module native macOS arm64)", "Rust (mc-module native Linux arm64)",
+            "Rust (mc-module native Linux arm64)",
         )]
+        macos_jobs = [{"status": "completed", "conclusion": "success",
+                       "name": "Rust (mc-module native macOS arm64)"}]
         smoke_jobs = [{"status": "completed", "conclusion": "success", "name": name} for name in (
             "opencode HTTP probe (127.0.0.1)", "opencode HTTP probe (0.0.0.0)",
         )]
         for route, bad_jobs, failing_job in (
             (gate.jobs_route(1), ci_jobs[:-1] + [dict(ci_jobs[-1], conclusion="skipped")], "native Linux arm64"),
+            (gate.jobs_route(6), [dict(macos_jobs[0], conclusion="cancelled")], "native macOS arm64"),
             (gate.jobs_route(2), smoke_jobs[:-1], "0.0.0.0"),
             (gate.jobs_route(2), smoke_jobs + smoke_jobs[:1], "127.0.0.1"),
             (None, [], None),
         ):
             with self.subTest(route=route, failing_job=failing_job):
-                jobs = {gate.jobs_route(1): ci_jobs, gate.jobs_route(2): smoke_jobs}
+                jobs = {gate.jobs_route(1): ci_jobs, gate.jobs_route(2): smoke_jobs, gate.jobs_route(6): macos_jobs}
                 if route:
                     jobs[route] = bad_jobs
                 with patch.object(gate, "inventory", side_effect=lambda path, key, **_: (

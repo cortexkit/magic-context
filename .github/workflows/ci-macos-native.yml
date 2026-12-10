@@ -1,0 +1,30 @@
+name: CI (macOS native)
+
+# The module's tests on a native macOS arm64 runner. They live in their own
+# workflow because GitHub's standard macOS runner (3 cores, 7 GB) needs well
+# over an hour to compile the mc-module test binaries, which would hold every
+# push's CI result for that long. The ck-mc release check requires this
+# workflow green on the released commit (scripts/ci-gate.py), and placing a
+# ck-mc build on a Mac runs the same tests on a remote macOS build server first.
+on:
+  push:
+    branches: [master, main, mode3-clean, "train/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-macos-native-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  rust-mc-module-macos-arm64:
+    name: Rust (mc-module native macOS arm64)
+    runs-on: macos-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test release features natively
+        run: bash scripts/ci/rust-mc-module-native-test.sh aarch64-apple-darwin

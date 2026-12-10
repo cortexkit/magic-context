@@ -373,7 +373,6 @@ test("split full parts partition CI, excluding Docker and missing native hosts",
         "e2e-opencode2",
         "e2e-pi",
         "rust-mc-module-linux-arm64",
-        "rust-mc-module-macos-arm64",
     ]);
     for (const lane of lanes(workflow.jobs))
         expect(["unit", "native", "host"]).toContain(area(lane.id));

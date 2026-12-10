@@ -30,13 +30,12 @@ const aggregates = new Set(["check-plugin", "check-pi-plugin", "rust-crates", "c
 const restoreDists = "./.github/actions/restore-ci-dists";
 const installWorkspace = "./.github/actions/install-workspace";
 const frozenWorkspaceInstall = "bash scripts/ci/install-workspace.sh --frozen-lockfile";
-// The build servers lack an approved Docker-compatible engine and native macOS/arm64 hosts.
+// The build servers lack an approved Docker-compatible engine and native arm64 Linux hosts.
 export const ciOnlyJobs = new Map([
     ["e2e-opencode", "OpenCode: no Docker on the build servers"],
     ["e2e-opencode2", "OpenCode 2.0.22: no Docker on the build servers"],
     ["e2e-pi", "Pi: no Docker on the build servers"],
     ["e2e-omp", "Oh My Pi: no Docker on the build servers"],
-    ["rust-mc-module-macos-arm64", "ck-mc: no native macOS arm64 host on the build servers"],
     ["rust-mc-module-linux-arm64", "ck-mc: no native Linux arm64 host on the build servers"],
 ]);
 const localActions = new Set([

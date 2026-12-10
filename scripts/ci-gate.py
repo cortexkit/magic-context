@@ -31,7 +31,8 @@ WAIT_ITEM_TYPES = {
 CK_MC_REQUIRED_JOBS = {
     "CI": ("CI (required)", "Rust (mc-module integration)",
            *(f"Rust (mc-module lib {shard}/4)" for shard in range(1, 5)),
-           "Rust (mc-module native macOS arm64)", "Rust (mc-module native Linux arm64)"),
+           "Rust (mc-module native Linux arm64)"),
+    "CI (macOS native)": ("Rust (mc-module native macOS arm64)",),
     "Smoke": ("opencode HTTP probe (127.0.0.1)", "opencode HTTP probe (0.0.0.0)"),
 }
 
