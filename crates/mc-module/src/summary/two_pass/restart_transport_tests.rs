@@ -226,7 +226,6 @@ async fn stale_delivery_uses_the_real_scoped_transport_and_child_ledger() {
     daemon.abort();
 }
 
-#[tokio::test]
 async fn hold_then_change_stamp(hold_busy: bool) {
     let dir = tempfile::tempdir().unwrap();
     let child = Child {

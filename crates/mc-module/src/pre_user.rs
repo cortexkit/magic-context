@@ -32,17 +32,14 @@ pub fn has_hint(text: &str) -> bool {
 
 /// A stored hint was rendered for the reader that received the prompt, not
 /// for a later reader of the transcript. Omit it only from derived inputs.
-pub(crate) fn without_stored_hint(text: &str) -> std::borrow::Cow<'_, str> {
-    let start = text
-        .rfind("\n\n<ctx-search-hint>")
-        .or_else(|| text.starts_with("<ctx-search-hint>").then_some(0));
-    let Some(start) = start else {
-        return std::borrow::Cow::Borrowed(text);
+pub(crate) fn without_stored_hint(text: &str) -> &str {
+    let Some(start) = text.rfind("\n\n<ctx-search-hint>") else {
+        return text;
     };
     if is_generated_hint(text[start..].trim_start()) {
-        std::borrow::Cow::Borrowed(&text[..start])
+        &text[..start]
     } else {
-        std::borrow::Cow::Borrowed(text)
+        text
     }
 }
 
@@ -75,14 +72,16 @@ pub(crate) fn without_normalized_hint(text: &str) -> std::borrow::Cow<'_, str> {
         if start < cursor || (start != 0 && !matches!(text.as_bytes()[start - 1], b' ' | b'\n')) {
             continue;
         }
-        let Some(close) = text[start..].find(CLOSE) else {
-            continue;
-        };
-        let end = start + close + CLOSE.len();
-        let rest = &text[end..];
-        if (rest.is_empty() || rest.starts_with(" / ") || rest.starts_with("\n[/!]\n"))
-            && is_generated_hint(&text[start..end])
-        {
+        // A retrieved fragment can quote the closing marker as ordinary text.
+        let end = text[start..]
+            .match_indices(CLOSE)
+            .map(|(close, _)| start + close + CLOSE.len())
+            .find(|&end| {
+                let rest = &text[end..];
+                (rest.is_empty() || rest.starts_with(" / ") || rest.starts_with("\n[/!]\n"))
+                    && is_generated_hint(&text[start..end])
+            });
+        if let Some(end) = end {
             cleaned.push_str(text[cursor..start].trim_end_matches(' '));
             cursor = end;
         }
@@ -171,5 +170,15 @@ mod tests {
         );
         assert_eq!(prompt_text("§12§ hello"), "hello");
         assert!(has_hint("x\n\n<ctx-search-hint>\n…"));
+    }
+
+    #[test]
+    fn only_a_generated_hint_at_the_end_of_the_last_text_part_is_removed() {
+        let earlier = "Words\n\n<ctx-search-hint>\nYour memory may contain 1 related fragment:\n- quotedcontrol…\n</ctx-search-hint>";
+        let last = "Last words\n\n<ctx-search-hint>\nYour memory may contain 1 related fragment:\n- modulehint…\n</ctx-search-hint>";
+        let text = text::indexable_content(true, &[earlier, last]);
+        assert!(text.contains("quotedcontrol"));
+        assert!(text.ends_with(" / Last words"));
+        assert!(!text.contains("modulehint"));
     }
 }

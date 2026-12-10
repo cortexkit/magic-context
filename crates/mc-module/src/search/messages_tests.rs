@@ -56,7 +56,7 @@ fn set_watermark(conn: &Connection, session: &str, mark: i64) {
 #[test]
 fn a_legacy_index_hit_needs_a_match_outside_the_appended_hint() {
     let conn = crate::context_db::ContextDb::fresh_in_memory();
-    let hint = "<ctx-search-hint> Your memory may contain 1 related fragment: - privateaardvark foxes… </ctx-search-hint>";
+    let hint = "<ctx-search-hint> Your memory may contain 1 related fragment: - privateaardvark </ctx-search-hint> foxes… </ctx-search-hint>";
     write(
         &conn,
         "legacy",

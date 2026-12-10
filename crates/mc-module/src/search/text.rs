@@ -211,16 +211,15 @@ pub(super) fn indexable_fragments<'a>(
         .iter()
         .enumerate()
         .filter_map(move |(position, text)| {
-            let text = text.trim();
-            if !indexable || text.is_empty() {
+            if !indexable || text.trim().is_empty() {
                 return None;
             }
-            let text = if user {
+            let text = if user && position + 1 == texts.len() {
                 crate::pre_user::without_stored_hint(text)
             } else {
-                std::borrow::Cow::Borrowed(text)
+                text
             };
-            let text = remove_task_notifications(&text);
+            let text = remove_task_notifications(text);
             let text = if user {
                 clean_user_text(&text)
             } else {

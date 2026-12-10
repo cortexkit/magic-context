@@ -1049,17 +1049,16 @@ fn render_user<'a>(
     entry: &Entry,
     parts: impl Iterator<Item = &'a cortexkit_role_compaction::part::Part>,
 ) -> Option<(char, Vec<String>)> {
-    let raw_texts: Vec<_> = parts
+    let mut raw_texts: Vec<_> = parts
         .filter_map(|part| match &part.body {
-            PartBody::Text { text } => Some(crate::pre_user::without_stored_hint(text)),
+            PartBody::Text { text } => Some(text.as_str()),
             _ => None,
         })
         .collect();
-    let whole_text = raw_texts
-        .iter()
-        .map(|text| text.as_ref())
-        .collect::<Vec<_>>()
-        .join("\n");
+    if let Some(last) = raw_texts.pop() {
+        raw_texts.push(crate::pre_user::without_stored_hint(last));
+    }
+    let whole_text = raw_texts.join("\n");
     if is_relayed_wake(&whole_text) {
         let parts = relayed_wake::lines(&whole_text);
         return (!parts.is_empty()).then_some(('R', parts));
