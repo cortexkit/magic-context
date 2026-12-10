@@ -11,6 +11,7 @@
 //! the user profile, so the fact is passed to that review as an observation.
 //! Update, archive, merge and get take ids of the project's memories and of
 //! the workspace's; any other memory is not the session's to read or change.
+//! Restore is only for the project's own archived memories.
 
 use rusqlite::Connection;
 use serde_json::Value;
@@ -332,6 +333,19 @@ pub(crate) fn call(
             Ok(Reply::read(parts.join("\n\n")))
         }
         "update" | "archive" | "merge" => mutate(conn, who, action, input),
+        "restore" => {
+            let requested = ids(input).unwrap_or_default();
+            let (id, revision) = match requested.as_slice() {
+                [id] if *id > 0 => (*id, None),
+                [id, revision] if *id > 0 && *revision > 0 => (*id, Some(*revision)),
+                _ => return Err("Error: 'ids' must contain a positive integer memory ID and optionally its positive integer archived revision when action is 'restore'.".into()),
+            };
+            memory_writes::restore::restore(conn, who.project, id, revision)?;
+            Ok(Reply {
+                text: format!("Restored memory [ID: {id}]."),
+                changed: vec![Change::project_memories(who.project)],
+            })
+        }
         other => Err(format!(
             "Error: Action '{other}' is not allowed in this context."
         )),

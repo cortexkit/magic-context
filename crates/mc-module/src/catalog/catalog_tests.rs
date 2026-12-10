@@ -950,10 +950,31 @@ fn catalog_runner_fields_match_legacy_for_every_role_and_switch_combination() {
 #[test]
 fn frozen_legacy_sources_keep_the_original_text_revision() {
     let definition = tool_catalog::definition();
+    let mut parameters = definition.parameter_descriptions.clone();
+    // The legacy hash predates restore. Keep the legacy parameter wording
+    // independent of the live tool, just like the legacy guidance texts.
+    for (surface, fields) in [
+        ("full", [
+            "write | update | archive | merge | get",
+            "Send on every call — the memory text for write, update and merge; pass an empty string for archive and get.",
+            "Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it; archive and get ignore it, so pass any valid category.",
+            "Memory ids from <project-memory> or <workspace-memory>: one for update, one or more for archive, two or more for merge, 1–20 for get. Write takes an empty list.",
+        ]),
+        ("light", [
+            "write | update | archive | merge | get",
+            "Send on every call: the fact (write, update, merge); empty string for archive/get.",
+            "Send on every call: kind for write; current category for update/merge; any category for archive/get (ignored).",
+            "Ids from <project-memory> or <workspace-memory>: one for update, 1+ for archive, 2+ for merge, 1–20 for get. Write: empty list.",
+        ]),
+    ] {
+        for (field, old) in ["action", "content", "category", "ids"].into_iter().zip(fields) {
+            parameters[surface]["ctx_memory"][field] = json!(old);
+        }
+    }
     let before = json!({
         "texts": legacy_texts(),
         "descriptions": definition.descriptions,
-        "parameters": definition.parameter_descriptions,
+        "parameters": parameters,
         "language_names": definition.language_names,
     });
     assert_eq!(

@@ -142,7 +142,12 @@ pub(crate) fn live_duplicate(
 
 /// Clause evidence is kept per revision. When a write keeps the text, the
 /// evidence for the text moves to the new revision with it.
-fn carry_evidence(tx: &Transaction, id: i64, from: i64, to: i64) -> rusqlite::Result<()> {
+pub(super) fn carry_evidence(
+    tx: &Transaction,
+    id: i64,
+    from: i64,
+    to: i64,
+) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO memory_clause_evidence(memory_id, revision, clause_ordinal, text_hash, evidence_json)
          SELECT memory_id, ?3, clause_ordinal, text_hash, evidence_json

@@ -1,6 +1,6 @@
 {
-  "generation": "c42b96b15103e2270215d65e47f000625ac0fe7907ff456e165a3a2a40939233",
-  "catalog_digest": "c42b96b15103e2270215d65e47f000625ac0fe7907ff456e165a3a2a40939233",
+  "generation": "8fa6ca654e5d4acdf8e674c0b0ad118dd0f0522b84d7cabc9fc317223adad453",
+  "catalog_digest": "8fa6ca654e5d4acdf8e674c0b0ad118dd0f0522b84d7cabc9fc317223adad453",
   "presets": [
     "head",
     "worker",
@@ -81,7 +81,7 @@
     },
     {
       "name": "ctx_memory",
-      "schema_digest": "77a200eeb4cac7125e44be6d1e34e62f91c3ebc344ec5c60f51419c15bad6dfd",
+      "schema_digest": "bef9f90f57a07e9e37d958c7c234c77da4a06008e5c47425eef987c12763012a",
       "semantics": 1,
       "result_ops": [
         "prepend",
@@ -101,24 +101,25 @@
               "update",
               "archive",
               "merge",
-              "get"
+              "get",
+              "restore"
             ],
-            "description": "write | update | archive | merge | get"
+            "description": "write | update | archive | merge | get | restore"
           },
           "content": {
             "type": "string",
-            "description": "Send on every call — the memory text for write, update and merge; pass an empty string for archive and get."
+            "description": "Send on every call — the memory text for write, update and merge; pass an empty string for archive, get and restore."
           },
           "category": {
             "type": "string",
-            "description": "Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it; archive and get ignore it, so pass any valid category."
+            "description": "Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it; archive, get and restore ignore it, so pass any valid category."
           },
           "ids": {
             "type": "array",
             "items": {
               "type": "number"
             },
-            "description": "Memory ids from <project-memory> or <workspace-memory>: one for update, one or more for archive, two or more for merge, 1–20 for get. Write takes an empty list."
+            "description": "Memory ids from <project-memory> or <workspace-memory>: one for update, one or more for archive, two or more for merge, 1–20 for get. For restore, the archived memory's id and, optionally, the revision it was archived at, as the memory keeper's daily list prints them. Write takes an empty list."
           },
           "reason": {
             "type": "string",
