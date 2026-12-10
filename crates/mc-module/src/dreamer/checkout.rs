@@ -791,6 +791,34 @@ pub(crate) fn run_git_output(
     args: &[&str],
     timeout: Duration,
 ) -> Result<GitOutput, String> {
+    let output = run_git_raw_output(root, args, timeout)?;
+    Ok(GitOutput {
+        code: output.code,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: output.stderr,
+    })
+}
+
+/// A successful git command's stdout without decoding paths as UTF-8.
+pub(crate) fn run_git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let output = run_git_raw_output(root, args, GIT_TIMEOUT)?;
+    if output.code != Some(0) {
+        return Err(output.stderr.trim().chars().take(500).collect());
+    }
+    Ok(output.stdout)
+}
+
+struct RawGitOutput {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+fn run_git_raw_output(
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<RawGitOutput, String> {
     let mut command = Command::new("git");
     command
         .args(args)
@@ -855,9 +883,9 @@ pub(crate) fn run_git_output(
             "git {} printed too much",
             args.first().unwrap_or(&"")
         )),
-        Some(status) => Ok(GitOutput {
+        Some(status) => Ok(RawGitOutput {
             code: status.code(),
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stdout,
             stderr,
         }),
     }
