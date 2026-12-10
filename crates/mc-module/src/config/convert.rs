@@ -564,6 +564,15 @@ impl Converter {
                     Some(_) => Drop("not a five-field cron expression".into()),
                     None => Drop("not text".into()),
                 }),
+                "projects" if kind == "keeper" => this.leaf(at, value, |v| {
+                    if v.as_array()
+                        .is_some_and(|ids| ids.iter().all(Value::is_string))
+                    {
+                        Keep
+                    } else {
+                        Drop("not a list of project ids".into())
+                    }
+                }),
                 _ => this.unknown(at),
             });
         });

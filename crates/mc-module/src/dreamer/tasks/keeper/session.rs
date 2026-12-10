@@ -557,6 +557,18 @@ impl Session {
                 // Read blocks and the revisions they show from the same
                 // snapshot, including the neighbours that can be survivors.
                 let snapshot = conn.unchecked_transaction().map_err(display)?;
+                // A planned row can turn protected, inactive or proposed while
+                // its cohort waits; production drops it here before it is
+                // shown. Bench cohorts are fixed and read a frozen store.
+                if !started && !self.is_bench() {
+                    let eligible = super::select::eligible_ids(
+                        &snapshot,
+                        &self.pass.project,
+                        crate::memory_writes::now_ms(),
+                        &ids,
+                    )?;
+                    ids.retain(|id| eligible.contains(id));
+                }
                 blocks(
                     &snapshot,
                     &self.pass.project,

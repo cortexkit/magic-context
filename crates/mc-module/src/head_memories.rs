@@ -16,6 +16,7 @@ use rusqlite::Connection;
 
 use crate::context_db::StoredMemory;
 use crate::count::Counter;
+use crate::dreamer::tasks::keeper::until;
 use crate::memory;
 use crate::memory_categories::Categories;
 use crate::memory_profile::Profile;
@@ -30,12 +31,15 @@ pub(crate) const HALF_LIFE_MS: i64 = 180 * DAY_MS;
 /// head is rendered at.
 pub(crate) const LIVE: &str =
     "status IN ('active', 'permanent') AND (expires_at IS NULL OR expires_at > ?1)";
-/// The columns [`Row::read`] reads, in its order.
-pub(crate) const ROW_COLUMNS: &str = "id, level, owner_id, category, origin_category, content,
+/// The columns [`Row::read`] reads, in order.
+pub(crate) const ROW_COLUMNS: &str = concat!(
+    "id, level, owner_id, category, origin_category, content,
     importance, status, authority, safety_critical, decay_class, last_seen_at, verified_at,
     expires_at, overrides_memory_id, source_project_id, superseded_by_memory_id,
     COALESCE(json_extract(metadata_json, '$.promoted_at'), created_at),
-    COALESCE(json_extract(metadata_json, '$.user_memory_id'), id)";
+    COALESCE(json_extract(metadata_json, '$.user_memory_id'), id), ",
+    until::condition_sql!()
+);
 /// The owner of the person's own global memories.
 const SELF_OWNER: &str = "self";
 const HEAD_OWNERS: &str = "((level = 'global' AND owner_id = 'self')
@@ -53,6 +57,7 @@ pub struct Row {
     /// The tag the memory was written under, which a memory block groups by.
     pub tag: String,
     pub content: String,
+    pub until: Option<String>,
     pub importance: Option<i64>,
     pub status: String,
     pub policy: bool,
@@ -80,6 +85,7 @@ impl Row {
             category: row.get(3)?,
             tag: row.get(4)?,
             content: row.get(5)?,
+            until: row.get(19)?,
             importance: row.get(6)?,
             status: row
                 .get::<_, Option<String>>(7)?
@@ -112,6 +118,7 @@ impl Row {
             category: memory.category.clone(),
             tag: memory.category.clone(),
             content: memory.content.clone(),
+            until: None,
             importance: memory.importance.map(i64::from),
             status: memory.status.clone(),
             policy: false,
@@ -165,6 +172,15 @@ impl Row {
             ..StoredMemory::default()
         }
     }
+
+    fn line(&self, level: Level) -> String {
+        let line = match level {
+            Level::Global => memory::profile_line(self.id, &self.content),
+            _ => memory::render_line(&self.stored()),
+        };
+        let condition = self.until.as_deref().map(memory::escape_content);
+        until::append(line, condition.as_deref()).into_owned()
+    }
 }
 
 /// The rows a head may show: the person's global memories, the project's
@@ -209,9 +225,13 @@ pub fn rows_by_ids(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Row>>
         return Ok(Vec::new());
     }
     conn.prepare_cached(&format!(
-        "SELECT {ROW_COLUMNS} FROM memories WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id"
+        "SELECT {ROW_COLUMNS} FROM memories
+         WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id"
     ))?
-    .query_map([serde_json::to_string(ids).expect("ids serialize")], Row::read)?
+    .query_map(
+        [serde_json::to_string(ids).expect("ids serialize")],
+        Row::read,
+    )?
     .collect()
 }
 
@@ -302,15 +322,11 @@ pub(crate) fn wrapper(level: Level) -> &'static str {
 /// workspace line with its category tags and the block's wrapper, or a
 /// user-profile line, which has no category tags.
 fn priced(row: &Row, level: Level, counter: Counter) -> Candidate {
-    let (line_tokens, category_tokens) = match level {
-        Level::Global => (
-            counter.count(&(memory::profile_line(row.id, &row.content) + "\n")),
-            0,
-        ),
-        _ => (
-            counter.count(&(memory::render_line(&row.stored()) + "\n")),
-            counter.count(&format!("<{0}>\n</{0}>\n", row.tag)),
-        ),
+    let line_tokens = counter.count(&(row.line(level) + "\n"));
+    let category_tokens = if level == Level::Global {
+        0
+    } else {
+        counter.count(&format!("<{0}>\n</{0}>\n", row.tag))
     };
     let block = wrapper(level);
     Candidate {
@@ -402,16 +418,18 @@ pub fn render(rows: &[Row], shown: &HashSet<i64>, categories: &Categories) -> Bl
         rows.sort_by_key(|row| (row.learned, row.id));
         rows
     };
-    let profile: Vec<(i64, &str)> = at(Level::Global)
+    let profile = at(Level::Global)
         .into_iter()
-        .map(|row| (row.id, row.content.as_str()))
-        .collect();
+        .map(|row| row.line(Level::Global));
     let block = |level: Level| -> String {
-        let rows: Vec<StoredMemory> = at(level).into_iter().map(Row::stored).collect();
-        memory::render_block(&rows, wrapper(level), categories)
+        let lines = at(level)
+            .into_iter()
+            .map(|row| (row.tag.clone(), row.id, row.line(level)))
+            .collect();
+        memory::render_lines(lines, wrapper(level), categories)
     };
     Blocks {
-        user_profile: memory::render_profile(&profile, wrapper(Level::Global)),
+        user_profile: memory::profile_block(profile, wrapper(Level::Global)),
         workspace: block(Level::Workspace),
         project: block(Level::Project),
     }

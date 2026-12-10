@@ -698,7 +698,12 @@ fn changes(baseline: &Baseline, inputs: &Inputs) -> Vec<Change> {
             (Some(row), Shown::Text { text, .. }) if row.content == *text => {}
             (Some(row), _) => out.push(Change {
                 id: *id,
-                line: memory::updated_line(*id, &row.level, Some(&row.tag), &row.content),
+                line: memory::updated_line(
+                    *id,
+                    &row.level,
+                    Some(&row.tag),
+                    &memory_delta_text(row),
+                ),
                 after: Shown::Text {
                     text: row.content.clone(),
                     level: shown_level(row),
@@ -735,7 +740,12 @@ fn changes(baseline: &Baseline, inputs: &Inputs) -> Vec<Change> {
         if !withheld && !baseline.shown.contains_key(&row.id) {
             out.push(Change {
                 id: row.id,
-                line: memory::added_line(row.id, &row.level, Some(&row.tag), &row.content),
+                line: memory::added_line(
+                    row.id,
+                    &row.level,
+                    Some(&row.tag),
+                    &memory_delta_text(row),
+                ),
                 after: Shown::Text {
                     text: row.content.clone(),
                     level: shown_level(row),
@@ -745,6 +755,10 @@ fn changes(baseline: &Baseline, inputs: &Inputs) -> Vec<Change> {
         }
     }
     out
+}
+
+fn memory_delta_text(row: &Row) -> std::borrow::Cow<'_, str> {
+    crate::dreamer::tasks::keeper::until::append(row.content.as_str(), row.until.as_deref())
 }
 
 /// One short line for a change whose full line does not fit: the shown

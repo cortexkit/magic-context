@@ -531,6 +531,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             // asks Entorhinal for through the module's client.
             let settings = config.clone();
             let mural_settings = config.clone();
+            let keeper_settings = config.clone();
             Arc::new(
                 crate::dreamer::engine::Engine::for_process(crate::dreamer::tasks())
                     .with_embedding(Arc::new(move |root: &str| {
@@ -541,6 +542,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             .resolve_for_project(Some(root), Some(project), "", 0)
                             .mural_enabled
                     }))
+                    .with_keeper_settings(move || keeper_settings.dreamer())
                     .with_leases(client.role_leases()),
             )
         });

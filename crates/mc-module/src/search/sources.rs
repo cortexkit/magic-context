@@ -174,7 +174,15 @@ pub struct SearchMemory {
     pub level: MemoryLevel,
     pub category: String,
     pub content: String,
+    until: Option<String>,
     pub created_at: i64,
+}
+
+impl SearchMemory {
+    pub(super) fn preview(&self) -> String {
+        crate::dreamer::tasks::keeper::until::append(preview(&self.content), self.until.as_deref())
+            .into_owned()
+    }
 }
 
 /// Every current memory `owners` own: active or permanent, not expired.
@@ -182,8 +190,10 @@ pub fn searchable_memories(
     conn: &Connection,
     owners: MemoryOwners<'_>,
 ) -> rusqlite::Result<Vec<SearchMemory>> {
+    let condition_sql = crate::dreamer::tasks::keeper::until::condition_sql!();
     let mut statement = conn.prepare_cached(&format!(
-        "SELECT m.id, m.origin_category, m.content, m.created_at, m.level FROM memories m
+        "SELECT m.id, m.origin_category, m.content, m.created_at, m.level, {condition_sql}
+           FROM memories m
           WHERE {OWNED_BY} AND m.status IN ('active', 'permanent')
             AND (m.expires_at IS NULL OR m.expires_at > ?3)"
     ))?;
@@ -198,6 +208,7 @@ pub fn searchable_memories(
             category: row.get(1)?,
             content: row.get(2)?,
             created_at: row.get(3)?,
+            until: row.get(5)?,
         })
     })?;
     rows.collect()
@@ -415,7 +426,7 @@ pub(super) fn search_memories_with_suppression(
                         id: memory.id,
                         level: memory.level,
                         category: memory.category.clone(),
-                        content: preview(&memory.content),
+                        content: memory.preview(),
                         hint_content: memory.content.clone(),
                         score,
                         match_type,
@@ -462,7 +473,7 @@ pub(super) fn search_memories_with_suppression(
             id: memory.id,
             level: memory.level,
             category: memory.category.clone(),
-            content: preview(&memory.content),
+            content: memory.preview(),
             hint_content: memory.content.clone(),
             score,
             match_type,

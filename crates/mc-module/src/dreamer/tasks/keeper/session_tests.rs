@@ -105,6 +105,64 @@ fn retire(id: i64, kind: &str, reference: &str) -> Value {
     json!({"id":id,"verdict":"retire","confidence":95,"proof":"code","evidence":[{"kind":kind,"ref":reference,"shows":"The rule is no longer true."}],"note":"The rule ended.","reasoning":"The new code directly replaces this rule."})
 }
 
+#[tokio::test]
+async fn keeper_does_not_show_or_charge_a_newly_protected_planned_memory() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let pass = pass(&root, false).await;
+    let db = store(&root);
+    memory(
+        &db,
+        1,
+        "project",
+        &pass.project,
+        "A rule now maintained by a person.",
+    );
+    memory(
+        &db,
+        2,
+        "project",
+        &pass.project,
+        "A rule the keeper may judge.",
+    );
+    let plan = reserve(
+        &db,
+        "became-protected",
+        &pass.project,
+        &pass.folder,
+        day(10),
+        [1, 2],
+    )
+    .unwrap()
+    .remove(0);
+    db.with_connection(|conn| {
+        conn.execute("UPDATE memories SET source_type='person' WHERE id=1", [])
+    })
+    .unwrap();
+
+    let client = client(&["p/a"], &[Ends::Reply("done")]);
+    let end = run_session(&client, db.clone(), pass, plan.key, "aft", options())
+        .await
+        .unwrap();
+    assert!(end.started, "{:?}", end.result);
+    end.result.unwrap().unwrap();
+    let sends = client.sends.lock().unwrap();
+    assert_eq!(sends.len(), 1);
+    let wire = serde_json::to_value(&sends[0].1).unwrap();
+    let prompt = wire["prompt"].as_str().unwrap();
+    assert!(prompt.contains("A rule the keeper may judge."));
+    assert!(!prompt.contains("A rule now maintained by a person."));
+    let charged = db.with_connection(|conn| {
+        conn.prepare("SELECT memory_id FROM keeper_daily_slots ORDER BY memory_id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    });
+    assert_eq!(charged, [2]);
+}
+
 async fn wire_fixture(two: bool) {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path().canonicalize().unwrap();

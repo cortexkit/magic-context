@@ -1606,6 +1606,43 @@
                 "user"
               ]
             },
+            "keeper": {
+              "type": "object",
+              "unevaluatedProperties": false,
+              "properties": {
+                "schedule": {
+                  "type": "string",
+                  "default": "0 2 * * *",
+                  "title": "Memory keeper schedule",
+                  "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-level": "expert",
+                  "x-ck-apply": "live",
+                  "x-ck-layers": ["user"]
+                },
+                "projects": {
+                  "type": "array",
+                  "default": [],
+                  "items": {
+                    "type": "string",
+                    "default": "",
+                    "title": "Project ID",
+                    "description": "A project id.",
+                    "x-ck-apply": "live",
+                    "x-ck-layers": ["user"]
+                  },
+                  "title": "Memory keeper projects",
+                  "description": "Projects whose keeper runs on this computer; an empty list disables it on this computer.",
+                  "x-ck-level": "expert",
+                  "x-ck-apply": "live",
+                  "x-ck-layers": ["user"]
+                }
+              },
+              "title": "Memory keeper",
+              "description": "Review eligible project memories against current evidence.",
+              "x-ck-level": "expert",
+              "x-ck-apply": "live",
+              "x-ck-layers": ["user"]
+            },
             "lift-workspace": {
               "type": "object",
               "unevaluatedProperties": false,

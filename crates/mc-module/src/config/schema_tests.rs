@@ -566,6 +566,8 @@ fn simple_and_expert_settings_are_pinned() {
         BTreeSet::from([
             "/caveman_text_compression/min_chars",
             "/commit_cluster_trigger/min_clusters",
+            "/dreamer/tasks/keeper/projects",
+            "/dreamer/tasks/keeper/schedule",
             "/embedding/dimensions",
             "/embedding/document_prefix",
             "/embedding/input_type",
@@ -884,6 +886,7 @@ fn reader_keys() -> BTreeSet<String> {
         "/dreamer/projects",
         "/dreamer/branches",
         "/dreamer/branches/*",
+        "/dreamer/tasks/keeper/projects",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -1100,6 +1103,7 @@ fn the_schema_defaults_are_the_readers_defaults() {
     let default = crate::dreamer::engine::Settings::default();
     assert_eq!(dreamer.budget_tokens, default.budget_tokens);
     assert_eq!(dreamer.projects, default.projects);
+    assert_eq!(dreamer.keeper_projects, default.keeper_projects);
     for kind in super::nightly_tasks::TASK_KINDS {
         assert_eq!(
             dreamer.schedules.get(kind).map(String::as_str),
@@ -1113,6 +1117,30 @@ fn the_schema_defaults_are_the_readers_defaults() {
     assert_eq!(view.effective, defaults);
     let tier = UserTier::from_view(&view.effective, &view.sources);
     assert_eq!(tier.value(), &json!({}));
+}
+
+#[test]
+fn keeper_projects_survive_conversion_without_changing_other_task_settings() {
+    let user = json!({"dreamer":{"tasks":{
+        "keeper":{"projects":["one", "two"], "schedule":"0 1 * * *"},
+        "curate":{"schedule":"0 4 * * 0"},
+        "verify":{"schedule":""}
+    }}});
+    assert!(super::convert::convert_0_49(&user).0.is_empty());
+    let checked = review(user).unwrap();
+    let tier = super::UserTier::from_view(&checked.effective, &checked.sources);
+    let settings = super::dreamer_settings(Some(tier.value())).unwrap();
+    assert_eq!(settings.keeper_projects, ["one", "two"]);
+    assert_eq!(settings.schedules["keeper"], "0 1 * * *");
+    assert_eq!(settings.schedules["curate"], "0 4 * * 0");
+    assert_eq!(settings.schedules["verify"], "");
+    let invalid = json!({"dreamer":{"tasks":{"keeper":{"projects":["one", 2]}}}});
+    assert!(review(invalid.clone()).is_err());
+    assert!(!super::convert::convert_0_49(&invalid).0.is_empty());
+    assert!(super::dreamer_settings(Some(&invalid))
+        .unwrap()
+        .keeper_projects
+        .is_empty());
 }
 
 /// Each ranged field's bounds against the conversion: at the bounds the

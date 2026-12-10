@@ -50,7 +50,7 @@ pub fn render_block(memories: &[StoredMemory], wrapper: &str, categories: &Categ
 
 /// Rendered lines, each with its category tag and memory id, grouped by tag
 /// inside `<wrapper>` in the order of `categories`, or nothing.
-fn render_lines(
+pub(crate) fn render_lines(
     mut lines: Vec<(String, i64, String)>,
     wrapper: &str,
     categories: &Categories,
@@ -97,17 +97,21 @@ pub(crate) fn profile_line(id: i64, content: &str) -> String {
 /// The profile's lines (id and text, in order) inside `<wrapper>`, or
 /// nothing.
 pub fn render_profile(profile: &[(i64, &str)], wrapper: &str) -> String {
-    if profile.is_empty() {
+    profile_block(
+        profile.iter().map(|(id, text)| profile_line(*id, text)),
+        wrapper,
+    )
+}
+
+pub(crate) fn profile_block(lines: impl IntoIterator<Item = String>, wrapper: &str) -> String {
+    let mut lines = lines.into_iter().peekable();
+    if lines.peek().is_none() {
         return String::new();
     }
-    let mut lines = vec![format!("<{wrapper}>")];
-    lines.extend(
-        profile
-            .iter()
-            .map(|(id, content)| profile_line(*id, content)),
-    );
-    lines.push(format!("</{wrapper}>"));
-    lines.join("\n")
+    let mut out = vec![format!("<{wrapper}>")];
+    out.extend(lines);
+    out.push(format!("</{wrapper}>"));
+    out.join("\n")
 }
 
 fn category_attribute(category: Option<&str>) -> String {

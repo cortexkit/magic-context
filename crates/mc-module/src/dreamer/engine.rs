@@ -44,6 +44,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+#[path = "engine/keeper.rs"]
+mod keeper;
 #[path = "engine/pack_round.rs"]
 mod pack_round;
 use std::path::Path;
@@ -88,6 +90,8 @@ pub struct Settings {
     /// the person's own tasks carried by one of them, and the shared tasks
     /// of their workspaces.
     pub projects: Option<BTreeSet<String>>,
+    /// Projects this computer keeps. An empty list switches the keeper off.
+    pub keeper_projects: Vec<String>,
     /// Each project's live branches besides its default branch, by project
     /// id: the other lines of the project that people run, such as a
     /// release line kept beside the main one. `verify` never rewrites or
@@ -102,6 +106,7 @@ impl Default for Settings {
             schedules: HashMap::new(),
             budget_tokens: DEFAULT_BUDGET_TOKENS,
             projects: None,
+            keeper_projects: Vec::new(),
             branches: HashMap::new(),
         }
     }
@@ -117,9 +122,9 @@ impl Default for Settings {
 /// it.
 pub const DEFAULT_BUDGET_TOKENS: u64 = 20_000_000;
 
-/// Each kind's default schedule, the same as the 0.49 dreamer's, so a person
-/// who never set one sees the same times. A kind not listed has none.
+/// Each task kind's default schedule. A kind not listed has no default.
 const DEFAULT_SCHEDULES: &[(&str, &str)] = &[
+    ("keeper", "0 2 * * *"),
     ("map-memories", "0 2 * * *"),
     ("verify", "0 3 * * *"),
     ("verify-broad", "0 4 * * 0"),
@@ -154,6 +159,11 @@ pub(crate) fn scheduled_kinds() -> impl Iterator<Item = &'static str> {
 /// task whose kind is listed here. A kind with a default schedule, or one
 /// the dreamer runs, must have an entry (a test checks both lists).
 const TASK_WORDS: &[(&str, &str, &str)] = &[
+    (
+        "keeper",
+        "Memory keeper",
+        "Reviews eligible project memories against current evidence.",
+    ),
     (
         "map-memories",
         "Map memories to files",
@@ -267,6 +277,7 @@ struct StartupRecovery {
 enum RecoveryFailure {
     Sqlite(rusqlite::ErrorCode),
     StoreRead,
+    Keeper,
 }
 
 /// The dreamer of one module process.
@@ -307,6 +318,7 @@ pub struct Engine {
     /// project's folder, when they configure one. A project's run plans
     /// with it ([`Task::plan`]); without a source no run has one.
     embedding: Option<EmbeddingSource>,
+    keeper_settings: Option<KeeperSettings>,
     /// Whether a project enables the memory mural, an image of the memories
     /// that do not fit in the text memory block. When it is off, skip
     /// `compress-cues`, the paid maintenance task that shortens those
@@ -323,6 +335,7 @@ pub struct Engine {
 /// Where a run finds the embedding provider for a project's folder.
 pub type EmbeddingSource = Arc<dyn Fn(&str) -> Option<crate::embedding::Provider> + Send + Sync>;
 type MuralEnabled = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+type KeeperSettings = Arc<dyn Fn() -> Option<Settings> + Send + Sync>;
 
 impl Engine {
     /// Two processes with the same numeric PID must still be distinct lock
@@ -353,6 +366,7 @@ impl Engine {
             routing_refusals: Mutex::default(),
             checking: Mutex::default(),
             embedding: None,
+            keeper_settings: None,
             mural_enabled: None,
             leases: Arc::new(lease::NoEntorhinal),
             clock: lease::system_clock(),
@@ -419,14 +433,25 @@ impl Engine {
         if state.ready {
             return true;
         }
-        match db.with_connection(|conn| {
-            restart::recover(
-                conn,
-                now,
-                restart::pid_namespace().as_deref(),
-                restart::probe_pid,
-            )
-        }) {
+        let recovery = db
+            .with_connection(|conn| {
+                restart::recover(
+                    conn,
+                    now,
+                    restart::pid_namespace().as_deref(),
+                    restart::probe_pid,
+                )
+            })
+            .map_err(|error| match error {
+                rusqlite::Error::SqliteFailure(code, _) => RecoveryFailure::Sqlite(code.code),
+                _ => RecoveryFailure::StoreRead,
+            })
+            .and_then(|recovery| {
+                self.recover_keeper(db, now)
+                    .map_err(|_| RecoveryFailure::Keeper)?;
+                Ok(recovery)
+            });
+        match recovery {
             Ok(recovery) => {
                 if recovery.closed > 0 {
                     tracing::info!(
@@ -457,11 +482,7 @@ impl Engine {
                 state.ready = true;
                 true
             }
-            Err(error) => {
-                let class = match error {
-                    rusqlite::Error::SqliteFailure(code, _) => RecoveryFailure::Sqlite(code.code),
-                    _ => RecoveryFailure::StoreRead,
-                };
+            Err(class) => {
                 if !state.reported.contains(&class) {
                     tracing::warn!(?class, "ck-mc: dreamer: closing interrupted runs failed");
                     state.reported.push(class);
@@ -965,7 +986,14 @@ impl Engine {
                 } else {
                     &owner
                 };
-                store::ensure_schedule(conn, owner, task, &settings.schedule(kind), now)?;
+                let schedule = if kind == keeper::KIND
+                    && !settings.keeper_projects.iter().any(|id| id == project)
+                {
+                    String::new()
+                } else {
+                    settings.schedule(kind)
+                };
+                store::ensure_schedule(conn, owner, task, &schedule, now)?;
             }
             Ok::<_, rusqlite::Error>(())
         });
@@ -1328,7 +1356,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     async fn run_once<C: RunnerClient + Router>(
         &self,
-        db: &ContextDb,
+        db: &Arc<ContextDb>,
         client: &C,
         settings: &Settings,
         project: &str,
@@ -1565,7 +1593,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     async fn run_due<C: RunnerClient + Router>(
         &self,
-        db: &ContextDb,
+        db: &Arc<ContextDb>,
         client: &C,
         settings: &Settings,
         due: store::Due,
@@ -1616,6 +1644,12 @@ impl Engine {
             return;
         };
         let kind = declaration["kind"].as_str().unwrap_or_default().to_owned();
+        if kind == keeper::KIND && !self.keeper_listed(carrier, settings) {
+            settle(Settled::Skipped {
+                reason: "the keeper is not enabled for this project".into(),
+            });
+            return;
+        }
         if let Some(missing) = folder_missing(root).or_else(|| missing_evidence(&declaration, root))
         {
             settle(Settled::Skipped { reason: missing });
@@ -1901,13 +1935,22 @@ impl Engine {
         {
             return Err(RunNowRefused::NotSeen);
         }
-        let (root, profile) = self
+        let (root, profile, settings) = self
             .projects
             .lock()
             .expect("dreamer projects")
             .get(project)
-            .map(|seen| (seen.root.clone(), Arc::clone(&seen.profile)))
+            .map(|seen| {
+                (
+                    seen.root.clone(),
+                    Arc::clone(&seen.profile),
+                    seen.settings.clone(),
+                )
+            })
             .ok_or(RunNowRefused::NotSeen)?;
+        if kind == keeper::KIND && !self.keeper_listed(project, &settings) {
+            return Err(RunNowRefused::Disabled);
+        }
         let declaration = profile.body["tasks"]
             .as_array()
             .into_iter()
@@ -2130,7 +2173,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     async fn run_task<C: RunnerClient + Router>(
         &self,
-        db: &ContextDb,
+        db: &Arc<ContextDb>,
         client: &C,
         settings: &Settings,
         due: &store::Due,
@@ -2145,6 +2188,23 @@ impl Engine {
         reader: Option<&str>,
         leases: &[Lease],
     ) -> RunEnd {
+        if kind == keeper::KIND {
+            return self
+                .run_keeper(keeper::Run {
+                    db,
+                    client,
+                    settings,
+                    due,
+                    project: carrier,
+                    root,
+                    profile,
+                    run_id,
+                    workspace,
+                    locks,
+                    leases,
+                })
+                .await;
+        }
         let mut end = RunEnd::default();
         let (task, demand) = match (self.task(kind), demand(kind)) {
             (Some(task), Some(demand)) => (task, demand),
@@ -2902,7 +2962,7 @@ async fn reader_for<C: RunnerClient>(
     kind: &str,
     root: &str,
 ) -> Result<Option<String>, String> {
-    if !demand(kind).is_some_and(|demand| demand.reads_code) {
+    if kind == keeper::KIND || !demand(kind).is_some_and(|demand| demand.reads_code) {
         return Ok(None);
     }
     super::plan::select_reader(client, root).await.map(Some)

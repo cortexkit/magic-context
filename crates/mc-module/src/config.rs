@@ -317,8 +317,9 @@ impl Config {
 /// dreamer read: `dreamer.disable`, `dreamer.maxTokens` and each task's
 /// `dreamer.tasks.<kind>.schedule`, plus `dreamer.projects`, the project ids
 /// it runs for (every project when absent), and `dreamer.branches`, each
-/// project's live branches besides its default branch. Only the user's file is read: a
-/// project's file can't make the person's machine spend more.
+/// project's live branches besides its default branch. The keeper also has
+/// its own project list. Only the user's file is read: a project's file
+/// can't start background runs or raise the token budget on this computer.
 fn dreamer_settings(user: Option<&Value>) -> Option<crate::dreamer::engine::Settings> {
     if !dreamer_enabled(user) {
         return None;
@@ -326,6 +327,16 @@ fn dreamer_settings(user: Option<&Value>) -> Option<crate::dreamer::engine::Sett
     let dreamer = user.and_then(|user| user.get("dreamer"));
     let mut settings = crate::dreamer::engine::Settings {
         projects: dreamer_projects(dreamer),
+        keeper_projects: dreamer
+            .and_then(|dreamer| dreamer.pointer("/tasks/keeper/projects"))
+            .and_then(Value::as_array)
+            .and_then(|ids| {
+                ids.iter()
+                    .map(|id| id.as_str().map(|id| id.trim().to_owned()))
+                    .filter(|id| id.as_ref().is_none_or(|id| !id.is_empty()))
+                    .collect()
+            })
+            .unwrap_or_default(),
         ..Default::default()
     };
     if let Some(budget) = dreamer
