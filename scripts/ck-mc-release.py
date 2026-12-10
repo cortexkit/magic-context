@@ -19,6 +19,8 @@ from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 BIN = "ck-mc"
 MANIFEST = "release-manifest.json"
+MODULE_PAGE = "module-magic-context.md"
+MODULE_PAGE_CHECKSUM = f"{MODULE_PAGE}.sha256"
 REQUIRES_CORE = "0.24.8"
 GLIBC_FLOOR = (2, 28)
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,6 +93,10 @@ def probe_name(target):
 def archive_names():
     archives = {filename(target) for target in TARGETS}
     return archives | {f"{name}.sha256" for name in archives}
+
+
+def release_asset_names():
+    return archive_names() | {MANIFEST, MODULE_PAGE, MODULE_PAGE_CHECKSUM}
 
 
 def require_names(actual, expected):
@@ -184,16 +190,24 @@ def assemble(directory, output, version, revision):
         if stores is not None and stores != fences:
             raise ValueError(f"{path}: store fences disagree across targets")
         reports, stores = probe["reports"], fences
+    # The assembly job checks out the same commit that produced the binaries.
+    page_source = ROOT / "docs/module/magic-context.md"
+    page_bytes = page_source.read_bytes()
+    if not page_bytes.strip():
+        raise ValueError(f"{page_source}: the module page is empty")
     output.mkdir(parents=True)
     for name in sorted(archive_names()):
         shutil.copyfile(directory / name, output / name)
+    page = output / MODULE_PAGE
+    page.write_bytes(page_bytes)
+    (output / MODULE_PAGE_CHECKSUM).write_bytes(sidecar(page, digest(page)))
     manifest = {"requires_core": REQUIRES_CORE, "binaries": {BIN: {"reports": reports}}, "stores": stores}
     (output / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"Assembled {len(TARGETS)} probed ZIPs, their checksums and the release manifest")
+    print(f"Assembled {len(TARGETS)} probed ZIPs and the module page with checksums, plus the release manifest")
 
 
 def verify_assets(built, downloaded):
-    expected = archive_names() | {MANIFEST}
+    expected = release_asset_names()
     for directory in (built, downloaded):
         require_names((path.name for path in directory.iterdir() if path.is_file()), expected)
         require_names((path.name for path in directory.iterdir()), expected)
@@ -206,7 +220,7 @@ def verify_assets(built, downloaded):
 def verify_draft(release, tag):
     if release["tagName"] != tag or release["isDraft"] is not True or release["isPrerelease"] is not True:
         raise ValueError(f"expected a draft prerelease for {tag}")
-    require_names((asset["name"] for asset in release["assets"]), archive_names() | {MANIFEST})
+    require_names((asset["name"] for asset in release["assets"]), release_asset_names())
 
 
 def verify_remote_tag(repo, tag, revision):

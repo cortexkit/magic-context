@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the module release checks without signing, publishing or using GitHub."""
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -23,6 +24,7 @@ VERSION = "1.0.0-alpha3"
 TAG = "ck-mc-v1.0.0-alpha3"
 REPORT = f"ck-mc 1.0.0-alpha3 ({SHA})"
 FENCES = "mc.db=401 sessions.db=23"
+DOC_NAMES = ("module-magic-context.md", "module-magic-context.md.sha256")
 NAMES = {
     "ck-mc-darwin-arm64.zip", "ck-mc-darwin-arm64.zip.sha256",
     "ck-mc-linux-x64.zip", "ck-mc-linux-x64.zip.sha256",
@@ -30,6 +32,7 @@ NAMES = {
     "ck-mc-windows-x64.zip", "ck-mc-windows-x64.zip.sha256",
     "ck-mc-windows-arm64.zip", "ck-mc-windows-arm64.zip.sha256",
     "release-manifest.json",
+    *DOC_NAMES,
 }
 
 
@@ -121,6 +124,18 @@ esac
             "stores": {"mc.db": 401, "sessions.db": 23},
         })
 
+    def test_assembly_attaches_the_module_page_and_its_checksum(self):
+        built = self.probe_records()
+        output = self.root / "final"
+        release.assemble(built, output, VERSION, SHA)
+        page, checksum = DOC_NAMES
+        self.assertTrue((output / page).is_file(), f"missing {page}")
+        self.assertTrue((output / checksum).is_file(), f"missing {checksum}")
+        source = (release.ROOT / "docs/module/magic-context.md").read_bytes()
+        self.assertEqual((output / page).read_bytes(), source)
+        expected = f"{hashlib.sha256(source).hexdigest()}  {page}\n".encode("ascii")
+        self.assertEqual((output / checksum).read_bytes(), expected)
+
     def test_manifest_refuses_disagreeing_fences_or_wrong_probe_digest(self):
         built = self.probe_records()
         output = self.root / "final"
@@ -139,9 +154,14 @@ esac
         assets = [{"name": name} for name in sorted(NAMES)]
         draft = {"isDraft": True, "isPrerelease": True, "tagName": TAG, "assets": assets}
         release.verify_draft(draft, TAG)
-        for bad in (assets[:-1] + [{"name": "unrelated.zip"}], assets[:-1] + assets[:1], assets[:-1]):
+        for bad in (assets + [{"name": "unrelated.zip"}], assets[:-1] + [{"name": "unrelated.zip"}],
+                    assets[:-1] + assets[:1], assets[:-1]):
             with self.assertRaisesRegex(ValueError, "wrong asset inventory"):
                 release.verify_draft(dict(draft, assets=bad), TAG)
+        for name in DOC_NAMES:
+            without = [asset for asset in assets if asset["name"] != name]
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "wrong asset inventory"):
+                release.verify_draft(dict(draft, assets=without + [{"name": f"{name}.other"}]), TAG)
         with self.assertRaisesRegex(ValueError, "draft prerelease"):
             release.verify_draft(dict(draft, isPrerelease=False), TAG)
 
@@ -153,9 +173,12 @@ esac
         downloaded = self.root / "downloaded"
         shutil.copytree(built, downloaded)
         release.verify_assets(built, downloaded)
-        (downloaded / "ck-mc-linux-x64.zip").write_bytes(b"xyz")
-        with self.assertRaisesRegex(ValueError, "downloaded ck-mc-linux-x64.zip differs"):
-            release.verify_assets(built, downloaded)
+        for name in ("ck-mc-linux-x64.zip", *DOC_NAMES):
+            path = downloaded / name
+            path.write_bytes(b"xyz")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, rf"downloaded {re.escape(name)} differs"):
+                release.verify_assets(built, downloaded)
+            path.write_bytes(b"abc")
 
     def test_remote_tag_peels_annotated_tag_and_refuses_changed_commit(self):
         ref = json.dumps({"object": {"type": "tag", "sha": "b" * 40}})
