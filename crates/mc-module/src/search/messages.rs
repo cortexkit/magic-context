@@ -1596,10 +1596,20 @@ fn count_matches(conn: &Connection, within: Within, fts: &str, visible_count: bo
     let visible = serde_json::to_string(&within.visible.cloned().unwrap_or_default())
         .expect("ordinals serialize");
     let role_filter = LabRole::filter(within.lab_role);
+    // Fetch the content of matching user messages containing the search-hint
+    // marker in the same scan that counts matches. A second scan would reload
+    // every stored match.
+    let columns = if visible_count {
+        "CASE WHEN message_history_fts.role = 'user'
+                AND instr(message_history_fts.content, '<ctx-search-hint>') > 0
+              THEN message_history_fts.content END"
+    } else {
+        "COUNT(*)"
+    };
     let (sql, mut values): (String, Vec<rusqlite::types::Value>) = match within.dates {
         Some(dates) => (
             format!(
-                "SELECT COUNT(*) FROM message_history_fts
+                "SELECT {columns} FROM message_history_fts
                    JOIN message_fts_rowid_map AS map ON map.session_id = message_history_fts.session_id
                     AND map.fts_rowid = message_history_fts.rowid
                   WHERE {} message_history_fts.session_id = ?1 AND message_history_fts MATCH ?2
@@ -1619,7 +1629,7 @@ fn count_matches(conn: &Connection, within: Within, fts: &str, visible_count: bo
         ),
         None => (
             format!(
-                "SELECT COUNT(*) FROM message_history_fts
+                "SELECT {columns} FROM message_history_fts
                   WHERE {} message_history_fts.session_id = ?1 AND message_history_fts MATCH ?2
                     AND CAST(message_history_fts.message_ordinal AS INTEGER) <= ?3
                      AND CAST(message_history_fts.message_ordinal AS INTEGER) NOT IN (SELECT value FROM json_each(?4)){role_filter}",
@@ -1634,30 +1644,32 @@ fn count_matches(conn: &Connection, within: Within, fts: &str, visible_count: bo
         ),
     };
     values.extend(unmapped_rowids(within.reach));
-    let result = conn.query_row(&sql, rusqlite::params_from_iter(&values), |row| {
-        row.get::<_, i64>(0)
-    });
-    let mut count = result.map_or(0, |count| count.max(0) as u64);
-    if visible_count && count > 0 {
-        let mut visible_matches = || -> rusqlite::Result<u64> {
-            let sql = sql.replacen("SELECT COUNT(*)", "SELECT message_history_fts.content", 1)
-                + " AND message_history_fts.role = 'user' AND instr(message_history_fts.content, '<ctx-search-hint>') > 0";
+    if visible_count {
+        let visible_matches = || -> rusqlite::Result<u64> {
             let mut statement = conn.prepare_cached(&sql)?;
             let mut recheck = None;
+            let mut count = 0;
             for content in statement.query_map(rusqlite::params_from_iter(&values), |row| {
-                row.get::<_, String>(0)
+                row.get::<_, Option<String>>(0)
             })? {
-                if let Cow::Owned(cleaned) = crate::pre_user::without_normalized_hint(&content?) {
-                    if !matches_without_hint(&mut recheck, &cleaned, fts)? {
-                        count = count.saturating_sub(1);
+                if let Some(content) = content? {
+                    if let Cow::Owned(cleaned) = crate::pre_user::without_normalized_hint(&content)
+                    {
+                        if !matches_without_hint(&mut recheck, &cleaned, fts)? {
+                            continue;
+                        }
                     }
                 }
+                count += 1;
             }
             Ok(count)
         };
         return visible_matches().unwrap_or_default();
     }
-    count
+    conn.query_row(&sql, rusqlite::params_from_iter(values), |row| {
+        row.get::<_, i64>(0)
+    })
+    .map_or(0, |count| count.max(0) as u64)
 }
 
 /// How many indexed matches are newer than the cutoff, so a result can say
