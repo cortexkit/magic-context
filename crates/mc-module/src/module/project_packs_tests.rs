@@ -10,6 +10,49 @@ use crate::memory_profile::pack_fixtures::{compiled, compiled_at, legal, Built};
 use super::memory_context_recording::{pack_identity, record, Client, Fixture, Reply, PROJECT};
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn upkeep_does_not_reuse_the_pack_of_a_folderless_setup() {
+    use crate::summary::two_pass::turn_two::UpkeepAuthority;
+
+    let fixture = Fixture::new(Reply::NoPin);
+    let module = fixture.start();
+    let owner = &fixture.route.session;
+    let authority = || {
+        project_packs::turn_two_upkeep(&module.inner, owner, PROJECT)
+            .unwrap()
+            .authority
+    };
+    assert!(matches!(authority(), UpkeepAuthority::CompiledCoding));
+    fixture.setup(&module).await;
+    assert!(matches!(authority(), UpkeepAuthority::Live(_)));
+
+    let folderless = Route {
+        project: None,
+        workdir: None,
+        ..fixture.route.clone()
+    };
+    fixture.setup_route(&module, &folderless).await;
+    assert!(matches!(authority(), UpkeepAuthority::Unavailable));
+}
+
+#[tokio::test(start_paused = true)]
+async fn upkeep_does_not_read_an_old_projects_pack_for_the_new_project() {
+    use crate::summary::two_pass::turn_two::UpkeepAuthority;
+
+    let fixture = Fixture::new(Reply::NoPin);
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let mut reassigned = fixture.route.clone();
+    reassigned.project.as_mut().unwrap().id = "other-project".into();
+    fixture.setup_route(&module, &reassigned).await;
+    assert!(matches!(
+        project_packs::turn_two_upkeep(&module.inner, &reassigned.session, "other-project")
+            .unwrap()
+            .authority,
+        UpkeepAuthority::Unavailable,
+    ));
+}
+
 /// R7: the app pack projection for each record shape, next to the v38 sample
 /// set's member names.
 #[tokio::test(start_paused = true)]

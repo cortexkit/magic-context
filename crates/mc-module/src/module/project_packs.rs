@@ -81,6 +81,14 @@ fn folder_of(route: &Route) -> Option<&str> {
 
 pub(super) fn remember_folder<C>(inner: &Inner<C>, route: &Route, setup: bool) {
     let Some(path) = folder_of(route).map(str::to_owned) else {
+        if setup {
+            let mut folders = inner.session_folders.lock().expect("session folders");
+            if let Some(folder) = folders.get_mut(&route.session) {
+                // Without a folder, the chat no longer vouches for the pack
+                // used to file memories in its previous project.
+                folder.turn_two = None;
+            }
+        }
         return;
     };
     let scope = route.project.as_ref().map_or_else(
@@ -101,12 +109,19 @@ pub(super) fn remember_folder<C>(inner: &Inner<C>, route: &Route, setup: bool) {
 }
 
 pub(super) fn remember_turn_two<C>(inner: &Inner<C>, session: &Session) {
-    let Some(project) = session
-        .config_project_id()
-        .filter(|_| session.has_memory_context())
-    else {
+    let (Some(project), Some(context)) = (
+        session.config_project_id(),
+        session.current_memory_context(),
+    ) else {
         return;
     };
+    if context
+        .project_id
+        .as_deref()
+        .is_some_and(|id| id != project)
+    {
+        return;
+    }
     let mut folders = inner.session_folders.lock().expect("session folders");
     if let Some(folder) = folders
         .get_mut(session.key())
@@ -128,10 +143,16 @@ pub(super) fn turn_two_upkeep<C>(
         .gate()
         .check_any_runner(&owner.harness, &owner.session)
         .ok()?;
+    let set_up = inner
+        .set_up
+        .lock()
+        .expect("set up sessions")
+        .contains_key(owner);
     let (authority, root) = {
         let folders = inner.session_folders.lock().expect("session folders");
         match folders.get(owner) {
-            None => (UpkeepAuthority::CompiledCoding, None),
+            None if !set_up => (UpkeepAuthority::CompiledCoding, None),
+            None => (UpkeepAuthority::Unavailable, None),
             Some(folder) => match (&folder.scope, &folder.turn_two) {
                 (Scope::Project(id), Some((live, root))) if id == project => {
                     (UpkeepAuthority::Live(live.clone()), root.clone())
