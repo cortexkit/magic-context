@@ -400,10 +400,21 @@ fn finish_pass(db: &ContextDb, run: &str, project: &str, date: NaiveDate) -> Res
     Ok(())
 }
 
-// Proposal handling supplies the nightly supersession check before planning.
-#[allow(clippy::unnecessary_wraps)]
-fn recheck_proposal_watches(_db: &ContextDb, _project: &str, _lines: &Lines) -> Result<(), String> {
-    Ok(())
+// Closes open proposals whose watched files changed since they were listed,
+// before this pass plans its cohorts, so a closed proposal's memory can be
+// selected again tonight.
+fn recheck_proposal_watches(db: &ContextDb, project: &str, lines: &Lines) -> Result<(), String> {
+    db.with_connection(|conn| -> rusqlite::Result<Result<(), String>> {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Err(error) =
+            crate::dreamer::tasks::keeper::proposals::recheck_watches(&tx, project, Some(lines))
+        {
+            return Ok(Err(error));
+        }
+        tx.commit()?;
+        Ok(Ok(()))
+    })
+    .map_err(|error| error.to_string())?
 }
 
 // The daily-list publisher supplies the sealing and delivery operation.

@@ -271,6 +271,17 @@ impl Config {
         }
     }
 
+    /// Manual memory proposal answers use the project list from the dreamer
+    /// settings even when the dreamer's automatic jobs are paused.
+    pub(crate) fn keeper_tool_settings(&self) -> crate::dreamer::engine::Settings {
+        match self {
+            Self::Fixed(_) => crate::dreamer::engine::Settings::default(),
+            Self::Files(loader) => {
+                read_dreamer_settings(loader.user_tier().as_ref().map(UserTier::value))
+            }
+        }
+    }
+
     /// Read the machine switch and project list without waiting for the user tier.
     /// Turning the dreamer off does not change which projects the list covers.
     pub(crate) fn dreamer_status(&self, project: &str) -> Option<(bool, bool)> {
@@ -313,6 +324,11 @@ impl Config {
     }
 }
 
+pub(crate) struct ToolOptions<'a> {
+    pub(crate) fork: bool,
+    pub(crate) dreamer: Option<&'a crate::dreamer::engine::Settings>,
+}
+
 /// The dreamer's settings from the user's file, the same keys the 0.49
 /// dreamer read: `dreamer.disable`, `dreamer.maxTokens` and each task's
 /// `dreamer.tasks.<kind>.schedule`, plus `dreamer.projects`, the project ids
@@ -321,9 +337,10 @@ impl Config {
 /// its own project list. Only the user's file is read: a project's file
 /// can't start background runs or raise the token budget on this computer.
 fn dreamer_settings(user: Option<&Value>) -> Option<crate::dreamer::engine::Settings> {
-    if !dreamer_enabled(user) {
-        return None;
-    }
+    dreamer_enabled(user).then(|| read_dreamer_settings(user))
+}
+
+fn read_dreamer_settings(user: Option<&Value>) -> crate::dreamer::engine::Settings {
     let dreamer = user.and_then(|user| user.get("dreamer"));
     let mut settings = crate::dreamer::engine::Settings {
         projects: dreamer_projects(dreamer),
@@ -390,7 +407,7 @@ fn dreamer_settings(user: Option<&Value>) -> Option<crate::dreamer::engine::Sett
             }
         }
     }
-    Some(settings)
+    settings
 }
 
 fn dreamer_projects(dreamer: Option<&Value>) -> Option<BTreeSet<String>> {

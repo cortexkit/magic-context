@@ -1,0 +1,694 @@
+use super::*;
+use crate::catalog::{self, Surface};
+use crate::memory_tool::{self, Reply};
+use crate::memory_writes::{get_memory, normalized_hash, person, MemoryRow, Writer};
+
+const PROJECT: &str = "keeper-project";
+const NOW: i64 = 1_796_889_600_000;
+const WRITER: Writer<'_> = Writer {
+    harness: "opencode",
+    session: "head",
+    project: PROJECT,
+    authority: None,
+    line: None,
+};
+
+fn date() -> NaiveDate {
+    "2026-12-10".parse().unwrap()
+}
+
+fn policy() -> Policy<'static> {
+    Policy {
+        today: date(),
+        now: NOW,
+        lines: None,
+    }
+}
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    conn: Connection,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("context.db");
+        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
+        Self {
+            _root: root,
+            conn: Connection::open(path).unwrap(),
+        }
+    }
+
+    fn memory(&self, id: i64, category: &str, content: &str) {
+        let tag = category
+            .split_once(':')
+            .unwrap()
+            .1
+            .replace('-', "_")
+            .to_uppercase();
+        self.conn.execute(
+            "INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,
+               first_seen_at,created_at,updated_at,last_seen_at,source_type,importance)
+             VALUES (?1,'project',?2,?3,?4,?5,?6,1,1,1,1,'historian',72)",
+            params![id, PROJECT, category, tag, content, normalized_hash(content)],
+        ).unwrap();
+    }
+
+    fn proposal(&self, id: i64, kind: &str, fields: Value, watched: &[WatchedFile]) -> i64 {
+        let mut payload = json!({"id": id,"verdict": kind,"confidence":89,"note":"Judged."});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let survivor = payload["into"].as_i64();
+        let watched = json!(watched).to_string();
+        self.conn.execute(
+            "INSERT INTO keeper_memory_state(memory_id,project_id,next_look_date,interval_days,
+                    last_verdict,last_confidence,last_revision,watched_files_json)
+               VALUES (?1,?2,'2026-12-24',14,?3,89,?4,?5)
+               ON CONFLICT(memory_id) DO UPDATE SET last_revision=excluded.last_revision,
+                   last_verdict=excluded.last_verdict,watched_files_json=excluded.watched_files_json",
+            params![id, PROJECT, kind, self.row(id).revision, watched],
+        ).unwrap();
+        self.scalar(
+            "INSERT INTO keeper_proposals(project_id,memory_id,memory_revision,survivor_id,survivor_revision,
+               verdict_kind,payload_json,evidence_json,watched_files_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+               RETURNING proposal_id",
+            params![PROJECT, id, self.row(id).revision, survivor, survivor.map(|id|self.row(id).revision),
+                kind,payload.to_string(),r#"{"proof":"file","evidence":[{"ref":"main/proof.txt"}]}"#,watched],
+        )
+    }
+
+    fn scalar<T: rusqlite::types::FromSql>(&self, sql: &str, params: impl rusqlite::Params) -> T {
+        self.conn.query_row(sql, params, |r| r.get(0)).unwrap()
+    }
+
+    fn row(&self, id: i64) -> MemoryRow {
+        get_memory(&self.conn, id).unwrap().unwrap()
+    }
+
+    fn status(&self, number: i64) -> String {
+        self.scalar(
+            "SELECT status FROM keeper_proposals WHERE proposal_id=?1",
+            [number],
+        )
+    }
+
+    fn call(&mut self, input: Value) -> Result<Reply, String> {
+        memory_tool::call_with_keeper(&mut self.conn, &WRITER, &input, None, Some(&policy()))
+    }
+}
+
+// Validate the memory tool's argument types and its allowed and required
+// properties. Refuse an unfamiliar type rather than skipping it.
+fn matches_schema(schema: &Value, value: &Value) -> bool {
+    if schema
+        .get("enum")
+        .is_some_and(|options| !options.as_array().unwrap().contains(value))
+    {
+        return false;
+    }
+    match (schema["type"].as_str(), value) {
+        (Some("object"), Value::Object(props)) => {
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|key| props.contains_key(key.as_str().unwrap()))
+                && props.iter().all(|(key, value)| {
+                    schema["properties"]
+                        .get(key)
+                        .map_or(schema["additionalProperties"] != false, |property| {
+                            matches_schema(property, value)
+                        })
+                })
+        }
+        (Some("array"), Value::Array(values)) => values
+            .iter()
+            .all(|value| matches_schema(&schema["items"], value)),
+        (Some("number"), Value::Number(_)) | (Some("string"), Value::String(_)) => true,
+        _ => false,
+    }
+}
+
+fn validate_printed(input: &Value) {
+    let tool = catalog::definition().tool("ctx_memory").unwrap();
+    for surface in [Surface::Full, Surface::Light] {
+        let schema = catalog::input_schema(tool, surface).unwrap();
+        assert!(matches_schema(&schema, input), "{surface:?}: {input}");
+        let mut missing = input.clone();
+        missing.as_object_mut().unwrap().remove("content");
+        assert!(!matches_schema(&schema, &missing));
+    }
+}
+
+#[test]
+fn printed_calls_apply_store_decline_and_restore_without_rewriting_arguments() {
+    let mut f = Fixture::new();
+    f.memory(
+        1,
+        "swe:project-rules",
+        "Always exercise all configured integration fixtures before every release.",
+    );
+    f.memory(
+        2,
+        "swe:architecture",
+        "An old boundary has several paragraphs and is missing implementation details.",
+    );
+    f.memory(3, "swe:architecture", "Decline this suggestion.");
+    f.memory(4, "swe:architecture", "Can be retired and restored.");
+    let one = f.proposal(
+        1,
+        "rewrite",
+        json!({"new_text":"Keep the release checks."}),
+        &[],
+    );
+    let two = f.proposal(2, "rewrite", json!({"new_text":"New boundary."}), &[]);
+    let three = f.proposal(3, "rewrite", json!({"new_text":"Don't write this."}), &[]);
+    let four = f.proposal(4, "retire", json!({}), &[]);
+
+    for input in [
+        accept_call(1, one),
+        accept_call(2, two),
+        keep_call(3, three),
+        accept_call(4, four),
+    ] {
+        validate_printed(&input);
+        f.call(input).unwrap();
+    }
+    assert_eq!(f.row(1).content, "Keep the release checks.");
+    assert_eq!(f.row(2).content, "New boundary.");
+    assert_eq!(f.row(3).content, "Decline this suggestion.");
+    assert_eq!(f.row(3).revision, 1);
+    assert_eq!(f.status(three), "declined");
+    assert_eq!(
+        f.scalar::<i64>("SELECT verified_at FROM memories WHERE id=3", []),
+        NOW
+    );
+    assert_eq!(
+        f.scalar::<String>(
+            "SELECT next_look_date FROM keeper_memory_state WHERE memory_id=3",
+            []
+        ),
+        "2026-12-24"
+    );
+    assert_eq!(f.row(4).status, "archived");
+    let restore = restore_call(4, f.row(4).revision);
+    validate_printed(&restore);
+    f.call(restore).unwrap();
+    assert_eq!(f.row(4).status, "active");
+
+    let history: String = f.scalar(
+        "SELECT after_json FROM memory_journal WHERE decision_key=?1",
+        [format!("keeper-accept:{one}")],
+    );
+    let history: Value = serde_json::from_str(&history).unwrap();
+    assert_eq!(history["writer"], "ctx_memory");
+    assert_eq!(history["evidence"]["proposal_id"], one);
+    assert_eq!(history["evidence"]["accepted_with_edit"], false);
+}
+
+#[test]
+fn edited_merge_checks_hard_text_rules_without_changing_either_row_on_refusal() {
+    let mut f = Fixture::new();
+    f.memory(1, "swe:architecture", "Source history.");
+    f.memory(2, "swe:architecture", "Survivor history.");
+    f.memory(3, "swe:architecture", "A duplicate fact.");
+    let number = f.proposal(
+        1,
+        "merge",
+        json!({"into":2,"new_text":"Use stored text."}),
+        &[],
+    );
+    for (text, error) in [
+        (" \t\n".to_owned(), "1 to 20,000"),
+        ("x".repeat(20_001), "1 to 20,000"),
+        ("  A DUPLICATE  FACT. ".to_owned(), "live as ID 3"),
+    ] {
+        let mut input = accept_call(1, number);
+        input["content"] = json!(text);
+        assert!(f.call(input).unwrap_err().contains(error));
+        assert_eq!(f.status(number), "open");
+        assert_eq!(f.row(1).revision, 1);
+        assert_eq!(f.row(2).revision, 1);
+        assert_eq!(f.row(1).status, "active");
+        assert_eq!(f.row(2).content, "Survivor history.");
+    }
+    let other = f.proposal(2, "rewrite", json!({"new_text":"Later text."}), &[]);
+    let mut input = accept_call(1, number);
+    input["content"] = json!("  Agent's edited survivor text.  ");
+    let reply = f.call(input).unwrap();
+    assert!(reply.text.contains("with edited text"));
+    assert_eq!(f.status(number), "accepted");
+    assert_eq!(f.status(other), "superseded");
+    assert_eq!(f.row(1).superseded_by_memory_id, Some(2));
+    assert_eq!(f.row(2).content, "Agent's edited survivor text.");
+    assert_eq!(
+        f.scalar::<i64>(
+            "SELECT json_extract(after_json,'$.evidence.accepted_with_edit') FROM memory_journal",
+            []
+        ),
+        1
+    );
+}
+
+#[test]
+fn only_the_current_proposal_number_can_be_answered() {
+    let mut f = Fixture::new();
+    f.memory(1, "swe:architecture", "Still live.");
+    let old = f.proposal(1, "retire", json!({}), &[]);
+    f.call(keep_call(1, old)).unwrap();
+    let open = f.proposal(1, "retire", json!({}), &[]);
+    for input in [
+        accept_call(1, old),
+        keep_call(1, old),
+        json!({"action":"keep","content":"","category":"","ids":[1]}),
+    ] {
+        assert!(f.call(input).is_err());
+    }
+    for ids in [
+        json!([1, 0]),
+        json!([1, -7]),
+        json!([1.5, open]),
+        json!([1, 9.223372036854776e18]),
+        json!([1, open, old]),
+    ] {
+        let mut input = accept_call(1, open);
+        input["ids"] = ids;
+        assert!(f.call(input).unwrap_err().contains("positive integer"));
+    }
+    assert_eq!(f.status(old), "declined");
+    assert_eq!(f.status(open), "open");
+    assert_eq!(f.row(1).revision, 1);
+}
+
+#[test]
+fn standalone_keep_refuses_outside_the_keepers_eligible_project_rows() {
+    let mut f = Fixture::new();
+    for id in 1..=6 {
+        let category = if id == 2 {
+            "base:preferences"
+        } else {
+            "swe:architecture"
+        };
+        f.memory(id, category, &format!("Memory {id}."));
+    }
+    f.conn
+        .execute_batch(
+            "UPDATE memories SET level='workspace',owner_id='workspace' WHERE id=1;
+         UPDATE memories SET safety_critical=1 WHERE id=3;
+         UPDATE memories SET status='archived' WHERE id=4;
+         UPDATE memories SET owner_id='another-project' WHERE id=5;",
+        )
+        .unwrap();
+    let standalone = |id| json!({"action":"keep","content":"","category":"","ids":[id]});
+    let before = f.conn.total_changes();
+    for id in 1..=5 {
+        assert!(f
+            .call(standalone(id))
+            .unwrap_err()
+            .contains("not an active, unprotected"));
+    }
+    assert_eq!(f.conn.total_changes(), before);
+    assert_eq!(
+        f.scalar::<i64>("SELECT COUNT(*) FROM keeper_memory_state", []),
+        0
+    );
+    assert_eq!(
+        f.scalar::<i64>("SELECT COUNT(verified_at) FROM memories", []),
+        0
+    );
+
+    for days in [14, 28, 56, 112, 180, 180] {
+        f.call(standalone(6)).unwrap();
+        assert_eq!(
+            f.scalar::<i64>(
+                "SELECT interval_days FROM keeper_memory_state WHERE memory_id=6",
+                []
+            ),
+            days
+        );
+    }
+    assert_eq!(f.row(6).revision, 1);
+    assert_eq!(
+        f.scalar::<i64>("SELECT COUNT(*) FROM memory_history", []),
+        0
+    );
+}
+
+#[test]
+fn get_shows_the_full_open_payload_and_other_computers_cannot_answer() {
+    let mut f = Fixture::new();
+    f.memory(1, "swe:architecture", "Old text.");
+    let number = f.proposal(
+        1,
+        "end",
+        json!({"until":"Verified by hand.","until_date":"2026-12-10"}),
+        &[],
+    );
+    let view = f.call(json!({"action":"get", "ids":[1]})).unwrap();
+    assert!(view.text.contains(&format!(
+        "Open keeper proposal #{number} for memory #1 (end)"
+    )));
+    assert!(view.text.contains("\"until\":\"Verified by hand.\""));
+    assert!(view.text.contains("\"until_date\":\"2026-12-10\""));
+    assert!(view
+        .text
+        .contains("Evidence: {\"proof\":\"file\",\"evidence\":[{\"ref\":\"main/proof.txt\"}]}"));
+    let before = f.conn.total_changes();
+    for call in [accept_call(1, number), keep_call(1, number)] {
+        assert_eq!(
+            memory_tool::run(&mut f.conn, &WRITER, &call).unwrap_err(),
+            OTHER_COMPUTER
+        );
+    }
+    assert_eq!(f.conn.total_changes(), before);
+    assert_eq!(f.status(number), "open");
+}
+
+#[test]
+fn ends_with_accepts_on_the_date_but_expires_on_its_reevaluation() {
+    let mut f = Fixture::new();
+    for id in 1..=3 {
+        f.memory(id, "swe:architecture", &format!("Condition {id}."));
+    }
+    let undated = f.proposal(1, "end", json!({"until":"When released"}), &[]);
+    let dated = f.proposal(
+        2,
+        "end",
+        json!({"until":"Until release day","until_date":date().to_string()}),
+        &[],
+    );
+    let expired = f.proposal(
+        3,
+        "end",
+        json!({"until":"Until release day","until_date":date().to_string()}),
+        &[],
+    );
+    let mut bad = accept_call(1, undated);
+    bad["content"] = json!("some edit");
+    assert!(f
+        .call(bad)
+        .unwrap_err()
+        .contains("cannot be accepted with edited text"));
+    assert_eq!(f.status(undated), "open");
+    for (id, number) in [(1, undated), (2, dated)] {
+        f.call(accept_call(id, number)).unwrap();
+        assert_eq!(f.status(number), "accepted");
+        assert_eq!(f.row(id).content, format!("Condition {id}."));
+    }
+    assert_eq!(
+        f.scalar::<String>(
+            "SELECT json_extract(metadata_json,'$.until.condition') FROM memories WHERE id=1",
+            []
+        ),
+        "When released"
+    );
+    assert_eq!(
+        f.scalar::<i64>("SELECT expires_at FROM memories WHERE id=2", []),
+        end_of_date_ms("2026-12-10").unwrap()
+    );
+    let next_week = Policy {
+        today: date() + chrono::Days::new(7),
+        now: NOW + 7 * 86_400_000,
+        lines: None,
+    };
+    let refused = memory_tool::call_with_keeper(
+        &mut f.conn,
+        &WRITER,
+        &accept_call(3, expired),
+        None,
+        Some(&next_week),
+    );
+    assert!(refused
+        .unwrap_err()
+        .contains("until_date has already passed"));
+    assert_eq!(f.status(expired), "superseded");
+    assert_eq!(f.row(3).revision, 1);
+    assert_eq!(
+        f.scalar::<i64>(
+            "SELECT last_revision FROM keeper_memory_state WHERE memory_id=3",
+            []
+        ),
+        0
+    );
+}
+
+#[test]
+fn revisions_and_status_close_source_and_survivor_proposals_for_all_writers() {
+    for (action, survivor) in [
+        ("update", false),
+        ("person", false),
+        ("archive", false),
+        ("update", true),
+        ("archive", true),
+        ("status-only", true),
+    ] {
+        let mut f = Fixture::new();
+        f.memory(1, "swe:architecture", "Source history.");
+        f.memory(2, "swe:architecture", "Survivor history.");
+        let number = f.proposal(1, "merge", json!({"into":2}), &[]);
+        let target = if survivor { 2 } else { 1 };
+        match action {
+            "person" => {
+                person::edit(
+                    &mut f.conn,
+                    &person::OwnerRef {
+                        level: "project".into(),
+                        owner_id: PROJECT.into(),
+                    },
+                    person::Target {
+                        id: target,
+                        revision: 1,
+                    },
+                    &person::Edit {
+                        content: Some("Person's edit.".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            "status-only" => {
+                f.conn
+                    .execute(
+                        "UPDATE memories SET status='archived' WHERE id=?1",
+                        [target],
+                    )
+                    .unwrap();
+            }
+            _ => {
+                f.call(json!({"action":action, "content":"Agent's change.", "category":"", "ids":[target]})).unwrap();
+            }
+        }
+        assert_eq!(
+            f.status(number),
+            "superseded",
+            "{action}, survivor={survivor}"
+        );
+        let row = gate::row(&f.conn, 1).unwrap().unwrap();
+        assert!(!row.open_proposal);
+        assert_eq!(row.protected, action == "person");
+        assert_eq!(row.active(PROJECT, NOW), action != "archive" || survivor);
+        assert_eq!(
+            f.scalar::<i64>(
+                "SELECT last_revision FROM keeper_memory_state WHERE memory_id=1",
+                []
+            ),
+            0
+        );
+    }
+}
+
+#[test]
+fn ordinary_writes_with_no_proposals_do_not_write_keeper_state() {
+    let mut f = Fixture::new();
+    f.memory(1, "swe:architecture", "First old text.");
+    f.memory(2, "swe:architecture", "Second old text.");
+    let update = |id| json!({"action":"update", "content":format!("New text for {id}."), "category":"", "ids":[id]});
+    let before = f.conn.total_changes();
+    memory_tool::run(&mut f.conn, &WRITER, &update(1)).unwrap();
+    let with_trigger = f.conn.total_changes() - before;
+    f.conn
+        .execute_batch("DROP TRIGGER memories_keeper_supersede")
+        .unwrap();
+    let before = f.conn.total_changes();
+    memory_tool::run(&mut f.conn, &WRITER, &update(2)).unwrap();
+    assert_eq!(with_trigger, f.conn.total_changes() - before);
+    assert_eq!(
+        f.scalar::<i64>("SELECT COUNT(*) FROM keeper_memory_state", []),
+        0
+    );
+}
+
+#[test]
+fn watched_file_changes_close_the_proposal_at_accept_or_at_the_nightly_check() {
+    use crate::dreamer::tasks::keeper::lines::Line;
+    for nightly in [false, true] {
+        let mut f = Fixture::new();
+        f.memory(1, "swe:architecture", "Supported by a file.");
+        let path = f._root.path().join("proof.txt");
+        std::fs::write(&path, "original bytes").unwrap();
+        let lines = Lines {
+            live: Vec::new(),
+            shown: vec![Line {
+                name: "main".into(),
+                worktree: f._root.path().canonicalize().unwrap(),
+                commit: "abc".into(),
+            }],
+        };
+        use sha2::{Digest, Sha256};
+        let watched = WatchedFile {
+            line: "main".into(),
+            path: "proof.txt".into(),
+            sha256: format!("{:x}", Sha256::digest(b"original bytes")),
+        };
+        assert!(watched.unchanged(&lines.shown));
+        let number = f.proposal(1, "retire", json!({}), &[watched]);
+        let tx = f.conn.transaction().unwrap();
+        recheck_watches(&tx, PROJECT, Some(&lines)).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(f.status(number), "open");
+        assert!(gate::row(&f.conn, 1).unwrap().unwrap().open_proposal);
+        std::fs::write(path, "changed bytes").unwrap();
+        if nightly {
+            let tx = f.conn.transaction().unwrap();
+            recheck_watches(&tx, PROJECT, Some(&lines)).unwrap();
+            tx.commit().unwrap();
+        } else {
+            let policy = Policy {
+                lines: Some(&lines),
+                ..policy()
+            };
+            let error = memory_tool::call_with_keeper(
+                &mut f.conn,
+                &WRITER,
+                &accept_call(1, number),
+                None,
+                Some(&policy),
+            )
+            .unwrap_err();
+            assert!(error.contains("watched file changed"));
+        }
+        assert_eq!(f.status(number), "superseded");
+        assert_eq!(f.row(1).revision, 1);
+        let watched: String = f.scalar(
+            "SELECT watched_files_json FROM keeper_memory_state WHERE memory_id=1",
+            [],
+        );
+        let files: Vec<WatchedFile> = serde_json::from_str(&watched).unwrap();
+        assert!(!gate::watched_unchanged(&files, Some(&lines)));
+    }
+}
+
+#[test]
+fn plain_merge_commits_the_successor_link_without_editing_the_survivor() {
+    for session in ["head", "another-session"] {
+        let mut f = Fixture::new();
+        f.memory(1, "swe:architecture", "Source history.");
+        f.memory(2, "swe:constraints", "Survivor history.");
+        let number = f.proposal(1, "merge", json!({"into":2}), &[]);
+        let input = accept_call(1, number);
+        let mut edited = input.clone();
+        edited["content"] = json!("Change survivor.");
+        assert!(f
+            .call(edited)
+            .unwrap_err()
+            .contains("cannot be accepted with edited text"));
+        let who = Writer { session, ..WRITER };
+        memory_tool::call_with_keeper(&mut f.conn, &who, &input, None, Some(&policy())).unwrap();
+        assert_eq!(f.status(number), "accepted");
+        assert_eq!(f.row(1).superseded_by_memory_id, Some(2));
+        assert_eq!(f.row(2).content, "Survivor history.");
+        assert_eq!(
+            f.scalar::<i64>("SELECT count(*) FROM memory_successor_links", []),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn project_settings_admit_the_printed_call_from_the_head_or_another_session() {
+    use crate::config::{Config, Loader, ToolOptions};
+    use crate::context_db::ContextDb;
+    use crate::route::{Project, Route};
+    use crate::session::Session;
+    use crate::tool_timing::ToolTiming;
+    use cortexkit_role_compaction::read::SessionRef;
+    use std::sync::Arc;
+
+    let f = Fixture::new();
+    let root = f._root.path();
+    let db = Arc::new(ContextDb::open(&root.join("context.db")).unwrap());
+    let client = crate::transport::SubcRunnerClient::new(
+        root.join("no-daemon.json"),
+        Arc::new(crate::child_scopes::ChildScopes::new("keeper-test")),
+    );
+    let path = root.join("user.jsonc");
+    let load = |projects: &[&str], paused: bool| {
+        std::fs::write(
+            &path,
+            json!({"dreamer":{"disable":paused,"tasks":{"keeper":{"projects":projects}}}})
+                .to_string(),
+        )
+        .unwrap();
+        let config = Config::Files(Loader::with_user_path(path.clone()));
+        assert_eq!(config.dreamer().is_none(), paused);
+        config.keeper_tool_settings()
+    };
+    let local = load(&[PROJECT], false);
+    let remote = load(&["other-project"], false);
+    let paused = load(&[PROJECT], true);
+    let pass = crate::pass::Settings::default();
+    for (id, session, settings) in [
+        (31, "head", &local),
+        (58, "another-session", &local),
+        (65, "automatic-jobs-paused", &paused),
+    ] {
+        f.memory(id, "swe:architecture", &format!("Memory {id}."));
+        let number = f.proposal(
+            id,
+            "rewrite",
+            json!({"new_text":format!("New text for {id}.")}),
+            &[],
+        );
+        let route = Route {
+            session: SessionRef::new("test", "mock", session),
+            project: Some(Project {
+                id: PROJECT.into(),
+                root: root.to_str().unwrap().into(),
+            }),
+            workdir: None,
+            agent_id: None,
+        };
+        let mut session = Session::tools_only(&route, Some(Arc::clone(&db)));
+        let mut timing = ToolTiming::new(std::time::Instant::now());
+        let input = keep_call(id, number);
+        let off = ToolOptions {
+            fork: false,
+            dreamer: Some(&remote),
+        };
+        assert_eq!(
+            session
+                .tool_timed(&client, &pass, "ctx_memory", &input, off, &mut timing)
+                .await
+                .unwrap_err(),
+            OTHER_COMPUTER
+        );
+        assert_eq!(f.status(number), "open");
+
+        let input = accept_call(id, number);
+        let on = ToolOptions {
+            fork: false,
+            dreamer: Some(settings),
+        };
+        validate_printed(&input);
+        session
+            .tool_timed(&client, &pass, "ctx_memory", &input, on, &mut timing)
+            .await
+            .unwrap();
+        assert_eq!(f.status(number), "accepted");
+        assert_eq!(f.row(id).content, format!("New text for {id}."));
+    }
+}

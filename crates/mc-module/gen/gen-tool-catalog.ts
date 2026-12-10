@@ -320,7 +320,7 @@ function renderVariant(
 
 /**
  * Parameter descriptions the module words on its own. The plugin has neither
- * the module's memory levels nor the keeper's restore action, so the parity
+ * the module's memory levels nor the keeper's actions, so the parity
  * check leaves out the parameters that describe them. All other parameters
  * of the five shared tools must still equal the plugin's strings.
  */

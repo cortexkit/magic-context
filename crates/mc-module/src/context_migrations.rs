@@ -162,7 +162,7 @@ pub fn rollback_context_116(path: &Path, give_up_keeper: bool) -> Result<(), Str
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| error.to_string())?;
     check_rollback_116(&tx, give_up_keeper)?;
-    tx.execute_batch("DROP TRIGGER memories_keeper_purge")
+    tx.execute_batch("DROP TRIGGER memories_keeper_purge; DROP TRIGGER memories_keeper_supersede;")
         .map_err(|error| error.to_string())?;
     // Dropping the keeper tables also drops their indexes and triggers.
     for table in KEEPER_TABLES {
@@ -716,6 +716,15 @@ fn keeper_116(tx: &Transaction) -> rusqlite::Result<()> {
          CREATE INDEX keeper_proposals_by_project ON keeper_proposals(project_id, status, last_listed_date);
          CREATE INDEX keeper_proposals_by_memory ON keeper_proposals(memory_id);
          CREATE INDEX keeper_proposals_by_survivor ON keeper_proposals(survivor_id);
+         CREATE TRIGGER memories_keeper_supersede AFTER UPDATE OF revision, status ON memories
+         WHEN OLD.revision IS NOT NEW.revision OR OLD.status IS NOT NEW.status BEGIN
+            UPDATE keeper_memory_state SET last_revision = 0 WHERE memory_id IN (
+                SELECT memory_id FROM keeper_proposals
+                 WHERE status = 'open' AND (memory_id = NEW.id OR survivor_id = NEW.id)
+            );
+            UPDATE keeper_proposals SET status = 'superseded'
+             WHERE status = 'open' AND (memory_id = NEW.id OR survivor_id = NEW.id);
+         END;
          CREATE TABLE keeper_daily_slot_counts (
             project_id TEXT NOT NULL,
             pass_date TEXT NOT NULL,

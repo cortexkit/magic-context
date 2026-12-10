@@ -164,7 +164,9 @@
               "archive",
               "merge",
               "get",
-              "restore"
+              "restore",
+              "accept",
+              "keep"
             ]
           },
           "content": {
@@ -313,10 +315,10 @@
         "note_ids": "Note ids: one for update, 1–50 for dismiss, or 1–50 to read those notes in full. Write and a plain read take an empty list."
       },
       "ctx_memory": {
-        "action": "write | update | archive | merge | get | restore",
-        "content": "Send on every call — the memory text for write, update and merge; pass an empty string for archive, get and restore.",
-        "category": "Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it; archive, get and restore ignore it, so pass any valid category.",
-        "ids": "Memory ids from <project-memory> or <workspace-memory>: one for update, one or more for archive, two or more for merge, 1–20 for get. For restore, the archived memory's id and, optionally, the revision it was archived at, as the memory keeper's daily list prints them. Write takes an empty list.",
+        "action": "write | update | archive | merge | get | restore | accept (apply a keeper proposal) | keep (decline one or confirm a memory)",
+        "content": "Send on every call. Write, update and merge take memory text. For accept, pass an empty string to use the proposal as written, or edited text for a proposal that changes text. Archive, get, restore and keep take an empty string.",
+        "category": "Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it. Pass an empty string for archive, get, restore, accept and keep.",
+        "ids": "One memory id for update, one or more for archive, two or more for merge, 1–20 for get. Restore takes the memory id and optional archived revision. Accept and decline take the memory id followed by its keeper proposal number. To keep a memory with no open proposal, pass only the memory id. Write takes an empty list.",
         "reason": "Why it is being archived (optional).",
         "level": "Where a write goes: project (the default) for this project; workspace for a fact that clearly holds for every project in this project's workspace, since it then appears in all their sessions; global for a fact about the person, which is passed to the review that keeps the user profile instead of being saved directly. When unsure, use project."
       },
@@ -353,10 +355,10 @@
         "note_ids": "One id for update, 1–50 for dismiss, or 1–50 to read those notes in full. Write and a plain read take an empty list."
       },
       "ctx_memory": {
-        "action": "write | update | archive | merge | get | restore",
-        "content": "Send on every call: the fact (write, update, merge); empty string for archive/get/restore.",
-        "category": "Send on every call: kind for write; current category for update/merge; any category for archive/get/restore (ignored).",
-        "ids": "Ids from <project-memory> or <workspace-memory>: one for update, 1+ for archive, 2+ for merge, 1–20 for get; for restore, the id and optional archived revision from the keeper's list. Write: empty list.",
+        "action": "write | update | archive | merge | get | restore | accept (apply a keeper proposal) | keep (decline or confirm)",
+        "content": "The fact for write/update/merge; for accept, an empty string for the stored proposal or edited text if the proposal changes text. Otherwise an empty string.",
+        "category": "Kind for write; current category for update/merge; empty string otherwise.",
+        "ids": "One id for update, 1+ for archive, 2+ for merge, 1–20 for get. Restore: id and optional archived revision. Accept/decline: memory id then proposal number. Keep without an open proposal: one memory id. Write: empty list.",
         "reason": "Why it is archived (optional).",
         "level": "project (default), workspace, or global (passed to the user-profile review, not saved directly)."
       },

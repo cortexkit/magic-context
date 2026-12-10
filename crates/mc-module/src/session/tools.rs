@@ -1,6 +1,8 @@
 //! The `ctx_*` tool calls and the `pre_user` hook.
 
 use super::*;
+use crate::config::ToolOptions;
+use crate::dreamer::tasks::keeper::{lines::Lines, proposals};
 
 impl Session {
     /// A `ctx_*` tool call.
@@ -12,8 +14,18 @@ impl Session {
         input: &Value,
     ) -> Result<String, String> {
         let mut timing = crate::tool_timing::ToolTiming::new(std::time::Instant::now());
-        self.tool_timed(client, settings, name, input, false, &mut timing)
-            .await
+        self.tool_timed(
+            client,
+            settings,
+            name,
+            input,
+            ToolOptions {
+                fork: false,
+                dreamer: None,
+            },
+            &mut timing,
+        )
+        .await
     }
 
     /// [`Session::tool`] for a call carrying the tool-provider role's
@@ -27,31 +39,41 @@ impl Session {
         input: &Value,
     ) -> Result<String, String> {
         let mut timing = crate::tool_timing::ToolTiming::new(std::time::Instant::now());
-        self.tool_timed(client, settings, name, input, true, &mut timing)
-            .await
+        self.tool_timed(
+            client,
+            settings,
+            name,
+            input,
+            ToolOptions {
+                fork: true,
+                dreamer: None,
+            },
+            &mut timing,
+        )
+        .await
     }
 
     /// [`Session::tool`], stamping in `timing` the end of each step a
     /// `ctx_search` or `ctx_memory` call takes, for a slow call's log line
     /// ([`crate::tool_timing`]).
     ///
-    /// `fork` is set for a call carrying the role's `fork_id`: a quick
+    /// `options.fork` is set for a call carrying the role's `fork_id`: a quick
     /// question a runner forked off this session. Only the tools the catalog
     /// marks read-only get one (the transport refuses the others), and such
     /// a call changes nothing the person, this session or another session
     /// can observe: `ctx_search` counts no memory retrieval. `ctx_expand`
     /// writes nothing but the cache of tag numbers the runner refused, which
     /// changes no answer (see the `ctx_expand` arm).
-    pub async fn tool_timed<C: RunnerClient>(
+    pub(crate) async fn tool_timed<C: RunnerClient>(
         &mut self,
         client: &C,
         settings: &Settings,
         name: &str,
         input: &Value,
-        fork: bool,
+        options: ToolOptions<'_>,
         timing: &mut crate::tool_timing::ToolTiming,
     ) -> Result<String, String> {
-        self.tool_unbounded(client, settings, name, input, fork, timing)
+        self.tool_unbounded(client, settings, name, input, options, timing)
             .await
             .map(crate::tool_output::bounded)
             .map_err(crate::tool_output::bounded)
@@ -63,9 +85,10 @@ impl Session {
         settings: &Settings,
         name: &str,
         input: &Value,
-        fork: bool,
+        options: ToolOptions<'_>,
         timing: &mut crate::tool_timing::ToolTiming,
     ) -> Result<String, String> {
+        let fork = options.fork;
         if !self.tools_only && !self.index_ready && matches!(name, "ctx_reduce" | "ctx_keep") {
             return Err("transcript catch-up is incomplete; retry after the next notice".into());
         }
@@ -86,6 +109,28 @@ impl Session {
                     .project
                     .as_ref()
                     .ok_or("Error: Could not resolve project identity for memory action: the session has no project.")?;
+                let keeper = options
+                    .dreamer
+                    .filter(|settings| settings.keeper_projects.contains(&project.id));
+                let lines = if let Some(keeper) = keeper.filter(|_| input["action"] == "accept") {
+                    let root = std::path::PathBuf::from(&project.root);
+                    let branches = keeper
+                        .branches
+                        .get(&project.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    on_blocking_thread(move || Lines::discover(&root, &branches).ok()).await
+                } else {
+                    None
+                };
+                let policy = keeper.map(|_| {
+                    let now = chrono::Local::now();
+                    proposals::Policy {
+                        today: now.date_naive(),
+                        now: now.timestamp_millis(),
+                        lines: lines.as_ref(),
+                    }
+                });
                 // A memory the agent saves or rewrites records the git line
                 // its session's folder is on now.
                 let writes = matches!(
@@ -114,7 +159,13 @@ impl Session {
                 // stamp inside separates waiting for it from the call itself.
                 let answer = db.with_connection(|conn| {
                     timing.mark("write_wait");
-                    crate::memory_tool::call(conn, &who, input, ordinal)
+                    crate::memory_tool::call_with_keeper(
+                        conn,
+                        &who,
+                        input,
+                        ordinal,
+                        policy.as_ref(),
+                    )
                 });
                 timing.mark("memory");
                 // A call may change the project's memories, the workspace's,

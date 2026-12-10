@@ -16,6 +16,7 @@ pub(crate) mod keeper {
     pub(crate) mod lines;
     pub(crate) mod merge;
     pub(crate) mod mirror;
+    pub(crate) mod proposals;
     pub(crate) mod select;
     pub(crate) mod session;
     pub(crate) mod tools;

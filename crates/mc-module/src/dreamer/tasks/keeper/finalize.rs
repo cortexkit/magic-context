@@ -35,11 +35,11 @@ struct Logical {
     shown: Vec<Line>,
 }
 
-struct Saved {
-    verdict: Verdict,
-    payload: Value,
-    evidence: Value,
-    watched: Vec<WatchedFile>,
+pub(crate) struct Saved {
+    pub(crate) verdict: Verdict,
+    pub(crate) payload: Value,
+    pub(crate) evidence: Value,
+    pub(crate) watched: Vec<WatchedFile>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -580,12 +580,12 @@ fn proposal(
 }
 
 #[derive(Clone, Copy)]
-enum State {
+pub(crate) enum State {
     Judged,
     Refused(Refusal),
 }
 
-fn write_state(
+pub(crate) fn write_state(
     tx: &Transaction<'_>,
     project: &str,
     row: &Row,

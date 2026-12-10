@@ -79,11 +79,20 @@ fn keeper_migration_round_trips_a_populated_store_copy() {
             .collect::<Vec<_>>(),
         TABLES
     );
+    let memory_triggers = ["memories_keeper_purge", "memories_keeper_supersede"];
+    for trigger in memory_triggers {
+        assert!(
+            after.iter().any(|(kind, table, name, _, _)| {
+                kind == "trigger" && table == "memories" && name == trigger
+            }),
+            "missing migration trigger {trigger}"
+        );
+    }
     assert_eq!(
         after
             .into_iter()
             .filter(|(_, table, name, _, _)| !table.starts_with("keeper_")
-                && name != "memories_keeper_purge")
+                && !memory_triggers.contains(&name.as_str()))
             .collect::<Vec<_>>(),
         before
     );
@@ -305,6 +314,7 @@ fn keeper_rollback_with_data_is_guarded_and_atomic() {
     let path = dir.path().join("mc.db");
     let mut conn = store_at_115(&path);
     populate_115(&conn);
+    let schema_115 = schema(&conn);
     upgrade(&mut conn, 115).unwrap();
     populate_116(&conn);
     let memories = read_rows(&conn, "SELECT * FROM memories ORDER BY id");
@@ -321,9 +331,8 @@ fn keeper_rollback_with_data_is_guarded_and_atomic() {
         .unwrap_err()
         .contains("stop the ck-mc"));
     drop(serving);
-    assert!(rollback_context_116(&path, false)
-        .unwrap_err()
-        .contains("Pass --give-up-keeper"));
+    let refusal = rollback_context_116(&path, false).unwrap_err();
+    assert!(refusal.contains("Pass --give-up-keeper"), "{refusal}");
     check_rollback_context_116(&path, true).unwrap();
     assert!(rollback_context_116(&path, true)
         .unwrap_err()
@@ -342,11 +351,7 @@ fn keeper_rollback_with_data_is_guarded_and_atomic() {
     rollback_context_116(&path, true).unwrap();
     let conn = Connection::open(&path).unwrap();
     assert_eq!(live_schema_version(&conn).unwrap(), 115);
-    assert!(read_rows(
-        &conn,
-        "SELECT * FROM sqlite_schema WHERE name LIKE 'keeper_%' OR name = 'memories_keeper_purge'"
-    )
-    .is_empty());
+    assert_eq!(schema(&conn), schema_115);
     assert_eq!(
         read_rows(&conn, "SELECT * FROM memories ORDER BY id"),
         memories

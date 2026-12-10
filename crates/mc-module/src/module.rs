@@ -3621,13 +3621,19 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 project_packs::ensure(&inner, &route, session, false, &own).await;
                                 timing.mark("memory_context");
                             }
+                            let dreamer = (name == "ctx_memory"
+                                && matches!(input["action"].as_str(), Some("accept" | "keep")))
+                            .then(|| inner.config.keeper_tool_settings());
                             session
                                 .tool_timed(
                                     inner.client.as_ref(),
                                     &settings,
                                     &name,
                                     &input,
-                                    fork,
+                                    crate::config::ToolOptions {
+                                        fork,
+                                        dreamer: dreamer.as_ref(),
+                                    },
                                     &mut timing,
                                 )
                                 .await
