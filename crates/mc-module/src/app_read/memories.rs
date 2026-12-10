@@ -148,6 +148,9 @@ fn memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
         "updated_at": updated_at,
         "revision": row.get::<_, i64>(20)?,
     });
+    if crate::memory_profile::visibility::pack_not_checked(&category) {
+        value["hidden_from_agents"] = json!("pack_not_installed");
+    }
     pages::put(&mut value, "importance", importance.map(Value::from));
     pages::put(
         &mut value,

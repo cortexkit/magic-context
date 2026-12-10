@@ -65,6 +65,13 @@ fn checked() -> Arc<Checked> {
         .clone()
 }
 
+/// A namespaced row the apps can show, whose pack has not been checked here.
+pub(crate) fn pack_not_checked(category: &str) -> bool {
+    category.split_once(':').is_some_and(|(namespace, _)| {
+        namespace != "mc" && !checked().namespaces.contains_key(namespace)
+    })
+}
+
 /// Namespaces from the reader's checked base-to-leaf chain. An unresolved
 /// reader gets only open rows; a prompt-rendering fallback grants no access.
 #[derive(Clone, Debug, Default)]

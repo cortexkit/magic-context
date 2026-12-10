@@ -1627,6 +1627,84 @@ fn dreamer_status_sample_included_unscheduled_matches_live_output() {
     );
 }
 
+#[test]
+fn samples_v39_memory_visibility() {
+    use super::fixture_tests::{Fixture, PROJECT, T};
+
+    let fixture = Fixture::new();
+    let conn = fixture.context();
+    for (id, category, sensitive, content) in [
+        (
+            601,
+            "not-installed-for-app-sample:settings",
+            false,
+            "A memory shared from another pack.",
+        ),
+        (
+            602,
+            "swe:architecture",
+            true,
+            "A sensitive memory of an installed pack.",
+        ),
+        (
+            603,
+            "swe:retired-for-app-sample",
+            false,
+            "An old category of an installed pack.",
+        ),
+        (604, "OLD_TAG", false, "A memory written before packs."),
+        (605, "mc:unmapped", false, "A memory filed by the module."),
+    ] {
+        conn.execute(
+            "INSERT INTO memories(id, level, owner_id, category, sensitive, origin_category, content,
+              normalized_hash, first_seen_at, created_at, updated_at, last_seen_at) VALUES
+              (?1, 'project', ?2, ?3, ?4, 'ARCHITECTURE', ?5, ?6, ?7, ?7, ?7, ?7)",
+            rusqlite::params![id, PROJECT, category, sensitive, content, format!("app-sample-{id}"), T],
+        ).unwrap();
+    }
+    let mut replica = fixture.replica();
+    let page_params = json!({"level":"project","owner":PROJECT});
+    let page = replica.read("memories.page", &page_params).unwrap();
+    let listed = page["memories"].as_array().unwrap();
+    for id in 601..=605 {
+        let row = listed.iter().find(|row| row["id"] == id).unwrap();
+        let get = replica.read("memories.get", &json!({"id":id})).unwrap();
+        if id == 601 {
+            assert_eq!(row["hidden_from_agents"], "pack_not_installed");
+            assert_eq!(
+                get["memory"]["hidden_from_agents"],
+                row["hidden_from_agents"]
+            );
+            assert_eq!(
+                get["memory"]["content"],
+                "A memory shared from another pack."
+            );
+        } else {
+            assert!(row.get("hidden_from_agents").is_none(), "{row}");
+            assert!(get["memory"].get("hidden_from_agents").is_none(), "{get}");
+        }
+    }
+
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut samples = tagged_json_samples(&testdata.join("mc-app-read-samples-v38"));
+    let params = json!({"level":"project","owner":PROJECT,"limit":3,"category":"not-installed-for-app-sample:settings"});
+    for (name, method, params) in [
+        ("memories-page-pack-not-installed", "memories.page", params),
+        (
+            "memories-get-pack-not-installed",
+            "memories.get",
+            json!({"id":601}),
+        ),
+    ] {
+        let mut result = replica.read(method, &params).unwrap();
+        result["as_of_ms"] = json!(T);
+        let sample = json!({"name":name,"request":{"method":method,"params":params},"response":{"result":result}});
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap()).into_bytes();
+        assert!(samples.insert(format!("{name}.json"), bytes).is_none());
+    }
+    check_tagged_samples(&testdata, "v39", samples);
+}
+
 pub(super) fn tagged_json_samples(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
     std::fs::read_to_string(root.join("SHA256SUMS"))
         .unwrap()
