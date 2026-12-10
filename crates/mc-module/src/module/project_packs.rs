@@ -11,6 +11,10 @@ use tokio::time::Instant;
 use crate::memory_context::{self, ContextAnswer, ProjectContext};
 use crate::memory_profile::project::{self, CatalogRequest};
 use crate::memory_profile::{EntorhinalPacks, MemoryContext};
+use crate::summary::two_pass::{
+    pack_authority::Live,
+    turn_two::{UpkeepAuthority, UpkeepContext},
+};
 
 use super::{Inner, Job, Module, Route, Router, RunnerClient, Session, SessionRef};
 
@@ -61,6 +65,7 @@ enum Scope {
 pub(super) struct Folder {
     path: String,
     scope: Scope,
+    turn_two: Option<(Live, Option<String>)>,
 }
 
 impl Folder {
@@ -83,12 +88,68 @@ pub(super) fn remember_folder<C>(inner: &Inner<C>, route: &Route, setup: bool) {
         |project| Scope::Project(project.id.clone()),
     );
     let mut folders = inner.session_folders.lock().expect("session folders");
-    let folder = Folder { path, scope };
+    let folder = Folder {
+        path,
+        scope,
+        turn_two: None,
+    };
     if setup {
         folders.insert(route.session.clone(), folder);
     } else {
         folders.entry(route.session.clone()).or_insert(folder);
     }
+}
+
+pub(super) fn remember_turn_two<C>(inner: &Inner<C>, session: &Session) {
+    let Some(project) = session
+        .config_project_id()
+        .filter(|_| session.has_memory_context())
+    else {
+        return;
+    };
+    let mut folders = inner.session_folders.lock().expect("session folders");
+    if let Some(folder) = folders
+        .get_mut(session.key())
+        .filter(|folder| matches!(&folder.scope, Scope::Project(id) if id == project))
+    {
+        let (root, _, _) = session.config_inputs();
+        folder.turn_two = Some((session.live_pack_authority(), root.map(str::to_owned)));
+    }
+}
+
+pub(super) fn turn_two_upkeep<C>(
+    inner: &Inner<C>,
+    owner: &SessionRef,
+    project: &str,
+) -> Option<UpkeepContext> {
+    let running = inner.runs.start(owner);
+    inner
+        .journal
+        .gate()
+        .check_any_runner(&owner.harness, &owner.session)
+        .ok()?;
+    let (authority, root) = {
+        let folders = inner.session_folders.lock().expect("session folders");
+        match folders.get(owner) {
+            None => (UpkeepAuthority::CompiledCoding, None),
+            Some(folder) => match (&folder.scope, &folder.turn_two) {
+                (Scope::Project(id), Some((live, root))) if id == project => {
+                    (UpkeepAuthority::Live(live.clone()), root.clone())
+                }
+                _ => (UpkeepAuthority::Unavailable, None),
+            },
+        }
+    };
+    let settings = inner
+        .config
+        .resolve_for_project(root.as_deref(), Some(project), "", 0);
+    Some(UpkeepContext {
+        authority,
+        root,
+        memory_enabled: settings.memory_enabled,
+        auto_promote: settings.auto_promote,
+        running,
+    })
 }
 
 #[derive(Default)]

@@ -492,6 +492,33 @@ fn row_loads_during(conn: &mut Connection, work: impl FnOnce(&Connection)) -> us
     ROW_LOADS.with(Cell::get)
 }
 
+#[test]
+fn ranked_refill_loads_each_stored_match_once() {
+    let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+    for ordinal in 1..=100 {
+        write(
+            &conn,
+            "legacy",
+            ordinal,
+            "Examined parsers <ctx-search-hint> Your memory may contain 1 related fragment: - privateaardvark… </ctx-search-hint>",
+            true,
+        );
+    }
+    let within = Within {
+        session: "legacy",
+        cutoff: 100,
+        dates: None,
+        visible: None,
+        reach: &Reach::Mapped,
+        lab_role: None,
+    };
+    let fts = sanitize_fts_query("privateaardvark");
+    let loads = row_loads_during(&mut conn, |conn| {
+        assert!(query_raw_after(conn, within, &fts, (10, 0), None).is_empty());
+    });
+    assert_eq!(loads, 100, "ranked refill reread stored FTS rows");
+}
+
 /// A session with rows the map lacks is screened like a covered one: its
 /// reads load the stored rows of its own matches only. Unscreened, a read
 /// loads the stored row of every match in the store to learn its session,

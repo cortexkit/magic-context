@@ -65,6 +65,205 @@ fn fact_states(db: &ContextDb) -> Vec<(String, i64)> {
     .unwrap()
 }
 
+fn fact_reasons(db: &ContextDb) -> Vec<String> {
+    db.with_connection(|conn| {
+        conn.prepare("SELECT reason FROM memory_pending_facts ORDER BY id")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()
+    })
+    .unwrap()
+}
+
+fn receipts(db: &ContextDb) -> i64 {
+    db.with_connection(|conn| {
+        conn.query_row("SELECT count(*) FROM memory_decision_receipts", [], |row| {
+            row.get(0)
+        })
+    })
+    .unwrap()
+}
+
+fn journal_reply(db: &ContextDb, job: &Job, stage: &str) {
+    db.with_connection(|conn| {
+        record_reply(
+            conn,
+            stage,
+            &Carrier::of(job),
+            &run::Reply {
+                text: json!({"result":{"step":"turn_two","decisions":[
+                    {"fact_id":1,"action":"new","check":"new fact"},
+                    {"fact_id":2,"action":"new","check":"new fact"},
+                ]}})
+                .to_string(),
+                length_capped: false,
+                steps: None,
+            },
+        )
+    })
+    .unwrap();
+}
+
+fn reopen_for_upkeep(db: &ContextDb) -> crate::module::Module<Client> {
+    crate::module::Module::new(
+        Client::new(vec![active()], vec![]),
+        crate::pass::Settings::default(),
+        Some(ContextDb::open(&db.path).unwrap()),
+        None,
+    )
+}
+
+fn assert_no_runner_recovery(client: &Client) {
+    assert!(client.status_ids.lock().unwrap().is_empty());
+    assert!(client.reads.lock().unwrap().is_empty());
+    assert!(client.sends.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn upkeep_applies_a_journaled_reply_once_after_reopening() {
+    let (_dir, db, job) = store_with_candidates();
+    let saved = interrupted(&db, &job, Some("replied")).await;
+    journal_reply(&db, &job, &saved.stage);
+    let upkeep = reopen_for_upkeep(&db);
+    let now = crate::memory_writes::now_ms();
+    upkeep.run_upkeep_at(now).await;
+    assert_eq!(row(&db, &saved.stage).state, "resolved");
+    assert_eq!(
+        fact_states(&db),
+        [("applied".into(), 0), ("applied".into(), 0)]
+    );
+    assert_eq!(receipts(&db), 2);
+    upkeep.run_upkeep_at(now + STATUS_ABANDON_MS).await;
+    assert_eq!(receipts(&db), 2);
+    assert_eq!(publication_session_check(&db, &job), "head");
+    assert_no_runner_recovery(upkeep.runner_client());
+}
+
+#[tokio::test]
+async fn saved_non_coding_reply_waits_for_activity_or_expires() {
+    for activity in [false, true] {
+        let (_dir, db, job) = store_with_candidates();
+        let saved = interrupted(&db, &job, Some("replied")).await;
+        update(&db, &saved.stage, |request| {
+            request[PACK_DIGEST] = json!("a different pack");
+            request["visibilityCheckAfter"] = json!(i64::MAX);
+        });
+        journal_reply(&db, &job, &saved.stage);
+        let upkeep = reopen_for_upkeep(&db);
+        let now = crate::memory_writes::now_ms();
+        upkeep.run_upkeep_at(now).await;
+        assert_eq!(row(&db, &saved.stage).state, "replied");
+        assert_eq!(receipts(&db), 0);
+        if activity {
+            let (stage, continuation) = held_at_activity(
+                &db,
+                &job.owner,
+                &job.project,
+                None,
+                None,
+                || Some(job.continuation.prompts.clone()),
+                false,
+            )
+            .unwrap()
+            .expect("a journaled reply is eligible despite the old throttle");
+            assert_eq!(stage, saved.stage);
+            run_held_live(
+                upkeep.runner_client(),
+                &db,
+                &Job {
+                    continuation,
+                    ..job
+                },
+                &stage,
+                Arc::default(),
+                Live::default(),
+            )
+            .await;
+            assert_eq!(fact_reasons(&db), [CHANGED, CHANGED]);
+        } else {
+            upkeep.run_upkeep_at(now + STATUS_ABANDON_MS).await;
+            assert_eq!(
+                fact_reasons(&db),
+                ["reply_recovery_expired", "reply_recovery_expired"]
+            );
+        }
+        assert_eq!(row(&db, &saved.stage).state, "abandoned");
+        assert_eq!(receipts(&db), 0);
+        assert_no_runner_recovery(upkeep.runner_client());
+    }
+}
+
+fn publication_session_check(db: &ContextDb, job: &Job) -> String {
+    db.with_connection(|conn| publication_session(conn, &job.continuation.publication_id))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn upkeep_bounds_unchecked_throttled_and_withdrawn_interrupted_sends() {
+    for boundary in [
+        "no lookup",
+        "throttled",
+        "before ready write",
+        "after ready write",
+    ] {
+        let (_dir, db, job) = store_with_candidates();
+        let saved = interrupted(&db, &job, Some("interrupted")).await;
+        let now = crate::memory_writes::now_ms();
+        let client = Client::new(vec![active()], vec![]);
+        match boundary {
+            "throttled" => update(&db, &saved.stage, |request| {
+                request["visibilityCheckAfter"] = json!(now + STATUS_RETRY_MS);
+            }),
+            "before ready write" | "after ready write" => {
+                client
+                    .status_script
+                    .lock()
+                    .unwrap()
+                    .push_back(Err(ClientError::refused("unknown_send", "no record")));
+                let carrier = Carrier::of(&job);
+                let row = row(&db, &saved.stage);
+                assert!(matches!(
+                    stale_delivery(&client, &db, &saved.stage, &row, &carrier)
+                        .await
+                        .unwrap(),
+                    StaleDelivery::Withdrawn
+                ));
+                if boundary == "after ready write" {
+                    ready_to_rebuild(&db, &saved.stage, &carrier).unwrap();
+                }
+            }
+            _ => {}
+        }
+        assert!(row(&db, &saved.stage).request["visibilityFirstFailure"].is_null());
+        let upkeep = reopen_for_upkeep(&db);
+        upkeep.run_upkeep_at(now).await;
+        assert_eq!(
+            row(&db, &saved.stage).request["visibilityFirstFailure"],
+            json!(now),
+            "{boundary}"
+        );
+        upkeep.run_upkeep_at(now + STATUS_ABANDON_MS - 1).await;
+        assert_eq!(
+            fact_states(&db),
+            [("in_flight".into(), 0), ("in_flight".into(), 0)],
+            "{boundary}"
+        );
+        upkeep.run_upkeep_at(now + STATUS_ABANDON_MS).await;
+        assert_eq!(row(&db, &saved.stage).state, "abandoned", "{boundary}");
+        assert_eq!(
+            fact_states(&db),
+            [("decided_pending".into(), 0), ("decided_pending".into(), 0)],
+            "{boundary}"
+        );
+        assert_eq!(
+            fact_reasons(&db),
+            ["send_status_unknown", "send_status_unknown"],
+            "{boundary}"
+        );
+        assert_eq!(publication_session_check(&db, &job), "head");
+        assert_no_runner_recovery(upkeep.runner_client());
+    }
+}
+
 #[tokio::test]
 async fn restart_before_or_after_recording_the_id_rebuilds_only_held_facts_after_another_restart() {
     for send_id in [None, Some("recorded-before-dispatch")] {
@@ -144,10 +343,27 @@ async fn failed_restart_lookups_are_throttled_and_upkeep_abandons_a_quiet_chat()
     let (_dir, db, job) = store_with_candidates();
     let saved = interrupted(&db, &job, Some("status-unavailable")).await;
     let client = Client::new(vec![active()], vec![]);
-    recover_one(&client, &db, &job, &saved.stage).await.unwrap();
+    update(&db, &saved.stage, |request| {
+        request["visibilityCheckAfter"] = json!(i64::MAX);
+    });
+    assert!(held_at_activity(
+        &db,
+        &job.owner,
+        &job.project,
+        None,
+        None,
+        || Some(job.continuation.prompts.clone()),
+        false,
+    )
+    .unwrap()
+    .is_none());
     let first = row(&db, &saved.stage).request["visibilityFirstFailure"]
         .as_i64()
         .unwrap();
+    update(&db, &saved.stage, |request| {
+        request["visibilityCheckAfter"] = json!(0);
+    });
+    recover_one(&client, &db, &job, &saved.stage).await.unwrap();
     for lookup in 1..=4 {
         recover_one(&client, &db, &job, &saved.stage).await.unwrap();
         assert_eq!(client.status_ids.lock().unwrap().len(), lookup);
@@ -164,7 +380,8 @@ async fn failed_restart_lookups_are_throttled_and_upkeep_abandons_a_quiet_chat()
         .as_i64()
         .unwrap();
     assert!(next >= first + STATUS_RETRY_MS);
-    abandon_expired_lookups(&db, first + STATUS_ABANDON_MS - 1).unwrap();
+    let upkeep = reopen_for_upkeep(&db);
+    upkeep.run_upkeep_at(first + STATUS_ABANDON_MS - 1).await;
     assert_eq!(
         fact_states(&db),
         [("in_flight".into(), 0), ("in_flight".into(), 0)]
@@ -173,12 +390,6 @@ async fn failed_restart_lookups_are_throttled_and_upkeep_abandons_a_quiet_chat()
         request["visibilityFirstFailure"] =
             json!(crate::memory_writes::now_ms() - STATUS_ABANDON_MS);
     });
-    let upkeep = crate::module::Module::new(
-        Client::new(vec![active()], vec![]),
-        crate::pass::Settings::default(),
-        Some(ContextDb::open(&db.path).unwrap()),
-        None,
-    );
     let log = crate::test_log::capture();
     upkeep.run_upkeep().await;
     upkeep.run_upkeep().await;

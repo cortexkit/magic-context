@@ -1698,16 +1698,26 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         self.inner.worker_stretches_quiet.load(Ordering::Relaxed)
     }
 
-    /// One upkeep round: workspace embedding, then each project with a Setup
-    /// or notice in the last hour. Returns only the project reports.
+    /// One upkeep round: unfinished historian memory decisions, workspace
+    /// embedding, then each project with a Setup or notice in the last hour.
+    /// Returns only the project reports.
     pub async fn run_upkeep(&self) -> Vec<(String, crate::upkeep::Report)> {
+        self.run_upkeep_at(now_ms()).await
+    }
+
+    pub(crate) async fn run_upkeep_at(&self, now: i64) -> Vec<(String, crate::upkeep::Report)> {
         let Some(db) = self.inner.db.clone() else {
             return Vec::new();
         };
-        if let Err(error) =
-            crate::summary::two_pass::turn_two::abandon_expired_lookups(&db, now_ms())
+        if let Err(error) = crate::summary::two_pass::turn_two::sweep::<C>(
+            &db,
+            now,
+            self.inner.stop_sessions.clone(),
+            |owner, project| project_packs::turn_two_upkeep(&self.inner, owner, project),
+        )
+        .await
         {
-            tracing::warn!(%error, "ck-mc: turn two: closing expired send lookups failed");
+            tracing::warn!(%error, "ck-mc: turn two: sweeping unfinished stages failed");
         }
         // Workspace facts can outlive every session in their source project.
         // Use only the user's settings; a project overlay can tune its own
@@ -3400,6 +3410,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             existing
                                 .setup(inner.client.as_ref(), settings, &route, &request, features)
                                 .await;
+                            project_packs::remember_turn_two(&inner, existing);
                             crate::retire::record_setup(
                                 inner
                                     .search
@@ -3449,6 +3460,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             fresh
                                 .setup(inner.client.as_ref(), settings, &route, &request, features)
                                 .await;
+                            project_packs::remember_turn_two(&inner, &fresh);
                             crate::retire::record_setup(
                                 inner
                                     .search
@@ -3631,6 +3643,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         } else {
                             if name == "ctx_memory" {
                                 project_packs::ensure(&inner, &route, session, false, &own).await;
+                                project_packs::remember_turn_two(&inner, session);
                                 timing.mark("memory_context");
                             }
                             session

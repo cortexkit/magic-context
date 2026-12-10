@@ -1716,7 +1716,7 @@ async fn never_ran_fact_check_forgets_its_unrun_ledger_entry() {
     for client in clients {
         let (_dir, db, job) = store_with_candidates();
         let resolver = Resolver {
-            client: &client,
+            client: Some(&client),
             db: &db,
             carrier: Carrier::of(&job),
             memory_enabled: true,
@@ -1791,7 +1791,7 @@ async fn account_wait_fact_check_stops_the_stage_and_forgets_the_check() {
         let (_dir, db, job) = store_with_candidates();
         let client = Client::new(answer);
         let resolver = Resolver {
-            client: &client,
+            client: Some(&client),
             db: &db,
             carrier: Carrier::of(&job),
             memory_enabled: true,
@@ -1813,7 +1813,7 @@ async fn account_wait_fact_check_stops_the_stage_and_forgets_the_check() {
             Err(Stopped::AccountWait(wait, false)) => assert_eq!(wait.send, SendKind::FactCheck),
             Err(Stopped::AccountWait(_, true)) => panic!("the check was not stopped"),
             Err(Stopped::Unknown { .. }) => panic!("an unknown outcome"),
-            Err(Stopped::Session) => panic!("this check was not stopped"),
+            Err(Stopped::Session | Stopped::NeedsRunner) => panic!("this check was not stopped"),
             Ok(verdict) => panic!("judged as {verdict:?}"),
         }
         let checks: i64 = db.with_connection(|conn| {

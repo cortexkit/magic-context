@@ -1368,15 +1368,15 @@ fn query_raw_after(
         Some(_) => (
             "JOIN message_fts_rowid_map AS map ON map.session_id = message_history_fts.session_id
                 AND map.fts_rowid = message_history_fts.rowid",
-            "AND map.message_time_ms BETWEEN ?5 AND ?6",
+            "AND map.message_time_ms BETWEEN ?4 AND ?5",
         ),
         None => ("", ""),
     };
     let (after_filter, screen_start) = if after.is_some() {
         ("AND (bm25(message_history_fts), CAST(message_history_fts.message_ordinal AS INTEGER), \
-          message_history_fts.rowid) > (?9, ?10, ?11)", 12)
+          message_history_fts.rowid) > (?7, ?8, ?9)", 10)
     } else {
-        ("", 9)
+        ("", 7)
     };
     let screen = screen(within.reach, screen_start);
     let role_filter = LabRole::filter(within.lab_role);
@@ -1387,11 +1387,10 @@ fn query_raw_after(
            FROM message_history_fts {join}
           WHERE {screen} message_history_fts.session_id = ?1 AND message_history_fts MATCH ?2
             AND CAST(message_history_fts.message_ordinal AS INTEGER) <= ?3 {date_filter}
-            AND CAST(message_history_fts.message_ordinal AS INTEGER) NOT IN (SELECT value FROM json_each(?7))
+             AND CAST(message_history_fts.message_ordinal AS INTEGER) NOT IN (SELECT value FROM json_each(?6))
              {after_filter}{role_filter}
           ORDER BY bm25(message_history_fts), CAST(message_history_fts.message_ordinal AS INTEGER) ASC,
-                   message_history_fts.rowid ASC
-           LIMIT ?4 OFFSET ?8"
+                    message_history_fts.rowid ASC"
     );
     let read = |conn: &Connection| -> rusqlite::Result<Vec<Row>> {
         let mut statement = conn.prepare_cached(&sql)?;
@@ -1415,13 +1414,11 @@ fn query_raw_after(
             .expect("ordinals serialize");
         let mut values: Vec<rusqlite::types::Value> = vec![
             within.session.to_owned().into(),
-            matching.clone().into(),
+            matching.into(),
             within.cutoff.into(),
-            (page.0.saturating_add(page.1).min(i64::MAX as usize) as i64).into(),
             within.dates.map(|dates| dates.from).into(),
             within.dates.map(|dates| dates.to).into(),
             visible.into(),
-            0i64.into(),
         ];
         if let Some(after) = after {
             values.extend([after.bm25.into(), after.ordinal.into(), after.rowid.into()]);
@@ -1430,37 +1427,26 @@ fn query_raw_after(
         let mut recheck = None;
         let mut rows = Vec::new();
         let mut skip = page.1;
-        let mut offset = 0;
-        let batch = page.0.saturating_add(page.1).min(i64::MAX as usize);
+        // Keep the ordered cursor open when a hint was the only match. Starting
+        // another ranked query would load and sort the same stored rows again.
+        let mut candidates = statement.query_map(rusqlite::params_from_iter(values), map)?;
         while rows.len() < page.0 {
-            values[7] = rusqlite::types::Value::Integer(offset as i64);
-            let mut scanned = 0;
-            for row in statement.query_map(rusqlite::params_from_iter(&values), map)? {
-                let mut row = row?;
-                scanned += 1;
-                if row.role == "user" {
-                    if let Cow::Owned(cleaned) =
-                        crate::pre_user::without_normalized_hint(&row.content)
-                    {
-                        if !matches_without_hint(&mut recheck, &cleaned, fts)? {
-                            continue;
-                        }
-                        row.content = cleaned;
+            let Some(row) = candidates.next() else { break };
+            let mut row = row?;
+            if row.role == "user" {
+                if let Cow::Owned(cleaned) = crate::pre_user::without_normalized_hint(&row.content)
+                {
+                    if !matches_without_hint(&mut recheck, &cleaned, fts)? {
+                        continue;
                     }
-                }
-                if skip > 0 {
-                    skip -= 1;
-                } else {
-                    rows.push(row);
-                    if rows.len() == page.0 {
-                        break;
-                    }
+                    row.content = cleaned;
                 }
             }
-            if scanned < batch {
-                break;
+            if skip > 0 {
+                skip -= 1;
+            } else {
+                rows.push(row);
             }
-            offset += scanned;
         }
         Ok(rows)
     };

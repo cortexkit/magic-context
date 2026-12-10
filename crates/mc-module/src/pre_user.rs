@@ -43,6 +43,10 @@ pub(crate) fn without_stored_hint(text: &str) -> &str {
     }
 }
 
+// This recognizes the text shape, not who wrote it. A user's own copy of
+// the exact generated block at the end of their text is stripped too. If an
+// old index row joins the hint to the next fragment with one space, the
+// fragment boundary is lost and the hint's words remain searchable.
 fn is_generated_hint(text: &str) -> bool {
     let Some(body) = text.strip_suffix("</ctx-search-hint>") else {
         return false;

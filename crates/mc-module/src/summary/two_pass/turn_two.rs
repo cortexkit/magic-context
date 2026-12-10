@@ -1327,7 +1327,7 @@ fn decision_key(
 
 /// What resolving a stage needs besides the store.
 struct Resolver<'a, C> {
-    client: &'a C,
+    client: Option<&'a C>,
     db: &'a ContextDb,
     carrier: Carrier,
     memory_enabled: bool,
@@ -1342,6 +1342,8 @@ struct Resolver<'a, C> {
 /// Why resolving a stage stopped before every fact was resolved.
 enum Stopped {
     Session,
+    /// Upkeep has no runner, and this decision needs a check with no saved reply.
+    NeedsRunner,
     /// A check's outcome could not be known: the stage keeps the rest of its
     /// facts reserved for recovery.
     Unknown {
@@ -1544,6 +1546,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
         }
         let facts = reserved_facts(self.db, stage)?;
         let mut wait = None;
+        let mut needs_runner = false;
         for fact in &facts {
             if stop_session::stopping() {
                 return Ok(Err(Stopped::Session));
@@ -1562,6 +1565,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 .await?
             {
                 Ok(()) => {}
+                Err(Stopped::NeedsRunner) => needs_runner = true,
                 Err(Stopped::AccountWait(refusal, by_stop)) => {
                     // This refusal is for a separate check, not the prompt
                     // that returned these scores. Save those before revocation.
@@ -1572,6 +1576,9 @@ impl<C: RunnerClient> Resolver<'_, C> {
                     return Ok(Err(stopped))
                 }
             }
+        }
+        if needs_runner {
+            return Ok(Err(Stopped::NeedsRunner));
         }
         self.db
             .with_connection(|conn| -> rusqlite::Result<()> {
@@ -2127,6 +2134,9 @@ impl<C: RunnerClient> Resolver<'_, C> {
         let reply: Value = match stored {
             Some(Some(json)) => serde_json::from_str(&json).unwrap_or(Value::Null),
             _ => {
+                let Some(client) = self.client else {
+                    return Ok(Err(Stopped::NeedsRunner));
+                };
                 if stop_session::stopping() {
                     return Ok(Err(Stopped::Session));
                 }
@@ -2165,7 +2175,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 match self
                     .carrier
                     .send_guarded(
-                        self.client,
+                        client,
                         self.db,
                         &child,
                         &key,
@@ -2668,7 +2678,7 @@ fn discard_stage(db: &ContextDb, stage: &str, session: &str, reason: &str) -> Re
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let changed = tx.execute(
                 "UPDATE memory_stage_attempts SET state = 'abandoned'
-             WHERE stage_key = ?1 AND state IN ('reserved', 'sending')",
+             WHERE stage_key = ?1 AND state IN ('reserved', 'sending', 'replied')",
                 [stage],
             )?;
             if changed == 0 {
@@ -2686,43 +2696,177 @@ fn discard_stage(db: &ContextDb, stage: &str, session: &str, reason: &str) -> Re
     Ok(())
 }
 
-/// Periodic upkeep can abandon a failed lookup without contacting the runner
-/// or waiting for the chat to become active. A concurrent recovery holds the
-/// stage claim while it looks up the send.
-pub(crate) fn abandon_expired_lookups(db: &ContextDb, now: i64) -> Result<(), String> {
-    let expired: Vec<(String, String)> = db
+pub(crate) enum UpkeepAuthority {
+    Live(Live),
+    CompiledCoding,
+    Unavailable,
+}
+
+pub(crate) struct UpkeepContext {
+    pub authority: UpkeepAuthority,
+    pub root: Option<String>,
+    pub memory_enabled: bool,
+    pub auto_promote: bool,
+    /// Keep a move from cutting the session while upkeep settles its stage.
+    pub running: crate::agent_data::busy::RunGuard,
+}
+
+/// Visit unfinished second turns even when none of their chats are active.
+/// Share the stage claim with activity recovery so the two cannot settle the
+/// same reservations concurrently. Upkeep has no runner to send or read with.
+pub(crate) async fn sweep<C: RunnerClient>(
+    db: &ContextDb,
+    now: i64,
+    sessions: Arc<Sessions>,
+    context: impl Fn(&SessionRef, &str) -> Option<UpkeepContext>,
+) -> Result<(), String> {
+    let stages: Vec<(String, String)> = db
         .with_connection(|conn| {
             conn.prepare_cached(
-                "SELECT stage_key, session_id FROM memory_stage_attempts
-             WHERE stage = ?1 AND carrier LIKE 'ck-mc:%' AND state IN ('reserved', 'sending')
-               AND json_extract(request_json, '$.visibilityFirstFailure') <= ?2",
+                "SELECT stage_key, project_path FROM memory_stage_attempts
+                 WHERE stage = ?1 AND carrier LIKE 'ck-mc:%' AND state IN ('reserved', 'sending', 'replied')
+                 ORDER BY started_at, stage_key",
             )?
-            .query_map(
-                params![STAGE, now.saturating_sub(STATUS_ABANDON_MS)],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?
+            .query_map([STAGE], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()
         })
         .map_err(|error| error.to_string())?;
-    for (stage, session) in expired {
-        if let Some(_working) = Working::claim(db, &stage) {
-            // A lookup may have established delivery or withdrawal since the scan.
-            let expired = db
-                .with_connection(|conn| stage_row(conn, &stage))
-                .map_err(|error| error.to_string())?
-                .is_some_and(|row| lookup_expired(&row, now));
-            if expired {
-                discard_stage(db, &stage, &session, "send_status_unknown")?;
+    SESSION_STOPS
+        .scope(sessions, async {
+            let mut first_error = None;
+            for (stage, project) in stages {
+                let Some(_working) = Working::claim(db, &stage) else {
+                    continue;
+                };
+                match sweep_stage::<C>(db, &stage, &project, now, &context).await {
+                    Ok(true) => db.changed(crate::app_read::Change::project_memories(&project)),
+                    Ok(false) => {}
+                    Err(error) => {
+                        first_error.get_or_insert_with(|| format!("{stage}: {error}"));
+                    }
+                }
             }
+            first_error.map_or(Ok(()), Err)
+        })
+        .await
+}
+
+async fn sweep_stage<C: RunnerClient>(
+    db: &ContextDb,
+    stage: &str,
+    project: &str,
+    now: i64,
+    context: &impl Fn(&SessionRef, &str) -> Option<UpkeepContext>,
+) -> Result<bool, String> {
+    let Some(mut row) = db
+        .with_connection(|conn| stage_row(conn, stage))
+        .map_err(|error| error.to_string())?
+        .filter(stage_open)
+    else {
+        return Ok(false);
+    };
+    let Some(runner) = row.carrier.strip_prefix("ck-mc:") else {
+        return Ok(false);
+    };
+    let owner = SessionRef::new(runner, &row.harness, &row.session);
+    let Some(context) = context(&owner, project) else {
+        return Ok(false);
+    };
+    let _running = context.running;
+    db.with_connection(|conn| start_interruption_clock(conn, stage, &mut row, now))
+        .map_err(|error| error.to_string())?;
+    if let Some(reason) = expiry_reason(&row, now) {
+        discard_stage(db, stage, &row.session, reason)?;
+        return Ok(true);
+    }
+    if row.state != "replied" {
+        return Ok(false);
+    }
+    let expected_pack = Expected::from_request(&row.request);
+    let authority = match context.authority {
+        UpkeepAuthority::Live(authority) => authority,
+        UpkeepAuthority::CompiledCoding => {
+            let authority = Live::default();
+            if authority.read().refusal(&expected_pack).is_some() {
+                return Ok(false);
+            }
+            authority
+        }
+        UpkeepAuthority::Unavailable => return Ok(false),
+    };
+    match authority.read().refusal(&expected_pack) {
+        Some(CHANGED) => {
+            discard_stage(db, stage, &row.session, CHANGED)?;
+            return Ok(true);
+        }
+        Some(_) => return Ok(false),
+        None => {}
+    }
+    let Some(carrier) = Carrier::from_stage(&row, context.root.clone(), false) else {
+        return Ok(false);
+    };
+    let resolver = Resolver::<C> {
+        client: None,
+        db,
+        carrier: carrier.clone(),
+        memory_enabled: context.memory_enabled,
+        auto_promote: context.auto_promote,
+        authority: None,
+        expected_pack,
+        line: crate::memory_line::of_folder_async(context.root).await,
+    };
+    LIVE_PACK
+        .scope(
+            authority,
+            track_stage(db, &carrier, stage, resolver.stage(stage)),
+        )
+        .await?;
+    Ok(true)
+}
+
+fn stage_open(row: &StageRow) -> bool {
+    matches!(row.state.as_str(), "reserved" | "sending" | "replied")
+}
+
+fn start_interruption_clock(
+    conn: &Connection,
+    stage: &str,
+    row: &mut StageRow,
+    now: i64,
+) -> rusqlite::Result<()> {
+    if row.request.is_object()
+        && row.request["visibilityFirstFailure"].as_i64().is_none()
+        && (row.state == "replied"
+            || row.request["visibilityProcess"].as_str() != Some(visibility::process_token()))
+    {
+        // Use the existing visibilityFirstFailure field so stages that already
+        // recorded a failed lookup keep their earlier deadline.
+        let first = conn.query_row(
+            "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.visibilityFirstFailure',
+                COALESCE(json_extract(request_json, '$.visibilityFirstFailure'), ?2))
+             WHERE stage_key = ?1 AND state IN ('reserved', 'sending', 'replied')
+             RETURNING json_extract(request_json, '$.visibilityFirstFailure')",
+            params![stage, now],
+            |row| row.get::<_, i64>(0),
+        ).optional()?;
+        if let Some(first) = first {
+            row.request["visibilityFirstFailure"] = json!(first);
         }
     }
     Ok(())
 }
 
-fn lookup_expired(row: &StageRow, now: i64) -> bool {
+fn expiry_reason(row: &StageRow, now: i64) -> Option<&'static str> {
     row.request["visibilityFirstFailure"]
         .as_i64()
-        .is_some_and(|first| now >= first.saturating_add(STATUS_ABANDON_MS))
+        .filter(|first| now >= first.saturating_add(STATUS_ABANDON_MS))
+        .map(|_| {
+            if row.state == "replied" {
+                "reply_recovery_expired"
+            } else {
+                "send_status_unknown"
+            }
+        })
 }
 
 /// Why recovering a stage stopped short.
@@ -2852,7 +2996,7 @@ async fn stale_delivery<C: RunnerClient>(
             rusqlite::types::Value::Integer(now),
         )),
         StaleDelivery::Delivered(run_id) => Some((
-            "json_set(json_remove(request_json, '$.visibilityFirstFailure', '$.visibilityCheckAfter'), '$.visibilityDeliveredRun', ?2)",
+            "json_set(json_remove(request_json, '$.visibilityCheckAfter'), '$.visibilityDeliveredRun', ?2)",
             rusqlite::types::Value::Text(run_id.clone()),
         )),
         StaleDelivery::Withdrawn => None,
@@ -2897,7 +3041,6 @@ fn ready_to_rebuild(db: &ContextDb, stage: &str, carrier: &Carrier) -> Result<()
                 "items",
                 "transportSendId",
                 "transportSubmissionId",
-                "visibilityFirstFailure",
                 "visibilityCheckAfter",
             ] {
                 request.remove(key);
@@ -2920,11 +3063,22 @@ async fn recover_one<C: RunnerClient>(
     job: &Job,
     stage: &str,
 ) -> Result<Option<AccountWait>, Unrecovered> {
-    let row = db
+    recover_stage(client, db, job, stage, false).await
+}
+
+async fn recover_stage<C: RunnerClient>(
+    client: &C,
+    db: &ContextDb,
+    job: &Job,
+    stage: &str,
+    at_owner_activity: bool,
+) -> Result<Option<AccountWait>, Unrecovered> {
+    let now = crate::memory_writes::now_ms();
+    let mut row = db
         .with_connection(|conn| stage_row(conn, stage))
         .map_err(|error| Unrecovered::Unverified(error.to_string()))?
         .ok_or_else(|| Unrecovered::Unverified("the stage is gone".into()))?;
-    if !matches!(row.state.as_str(), "reserved" | "sending" | "replied") {
+    if !stage_open(&row) {
         return Ok(None);
     }
     if let Some(runner) = row.carrier.strip_prefix("ck-mc:") {
@@ -2941,8 +3095,8 @@ async fn recover_one<C: RunnerClient>(
             "the stage's request is not a JSON object".into(),
         ));
     }
-    // Leave another pack's stage untouched. A legacy stage without a
-    // digest can be recovered only under its compiled pack.
+    // A stage saved without a digest can be recovered only with the matching
+    // bundled memory pack. Project-wide recovery leaves other packs alone.
     let expected = Expected::from_request(&row.request);
     let refusal = LIVE_PACK
         .try_with(|live| live.read().refusal(&expected))
@@ -2953,17 +3107,25 @@ async fn recover_one<C: RunnerClient>(
             let recovering = crate::memory_levels::categories(job.authority.as_ref()).pack();
             (recovering.is_none() || stage_pack(&row.request) != recovering).then_some(CHANGED)
         });
-    if lookup_expired(&row, crate::memory_writes::now_ms()) {
-        discard_stage(db, stage, &row.session, "send_status_unknown")?;
+    if let Some(reason) = expiry_reason(&row, now) {
+        discard_stage(db, stage, &row.session, reason)?;
+        return Ok(None);
+    }
+    let own_stage = row.session == job.owner.session
+        && row.harness == job.owner.harness
+        && row.carrier == format!("ck-mc:{}", job.owner.runner);
+    // Setup and Notice carry the owning chat's current authority. A later
+    // turn two from another chat cannot settle a reply for a different pack.
+    if at_owner_activity && own_stage && row.state == "replied" && refusal == Some(CHANGED) {
+        discard_stage(db, stage, &row.session, CHANGED)?;
         return Ok(None);
     }
     if is_ready(&row) {
-        if refusal == Some(CHANGED)
-            && row.session == job.owner.session
-            && row.harness == job.owner.harness
-            && row.carrier == format!("ck-mc:{}", job.owner.runner)
-        {
+        if refusal == Some(CHANGED) && own_stage {
             discard_stage(db, stage, &row.session, CHANGED)?;
+        } else if refusal.is_none() {
+            db.with_connection(|conn| start_interruption_clock(conn, stage, &mut row, now))
+                .map_err(|error| Unrecovered::Unverified(error.to_string()))?;
         }
         return Ok(None);
     }
@@ -2973,9 +3135,11 @@ async fn recover_one<C: RunnerClient>(
         && (row.request["visibilityProcess"].as_str() != Some(visibility::process_token())
             || row.request["visibilityGeneration"].as_u64() != Some(generation)
             || !may_send(&expected, row.request[READER_DIGEST].as_str(), generation));
-    if refusal.is_some() && !stale {
+    if refusal.is_some() && (!stale || !own_stage) {
         return Ok(None);
     }
+    db.with_connection(|conn| start_interruption_clock(conn, stage, &mut row, now))
+        .map_err(|error| Unrecovered::Unverified(error.to_string()))?;
     let give_up = |reason: &str, state: &str| {
         db.with_connection(|conn| charge_stage(conn, stage, reason, state))
             .map(|given_up| {
@@ -2996,9 +3160,6 @@ async fn recover_one<C: RunnerClient>(
     carrier.attribute_for(job);
     let mut delivered = None;
     if stale {
-        if refusal.is_some() && carrier.owner_key() != job.owner {
-            return Ok(None);
-        }
         match stale_delivery(client, db, stage, &row, &carrier).await? {
             StaleDelivery::Held => return Ok(None),
             StaleDelivery::Withdrawn => {
@@ -3152,7 +3313,7 @@ async fn reattach<C: RunnerClient>(
         }
     }
     let resolver = Resolver {
-        client,
+        client: Some(client),
         db,
         carrier,
         memory_enabled: job.memory_enabled,
@@ -3164,7 +3325,7 @@ async fn reattach<C: RunnerClient>(
     let another_owner = resolver.carrier.owner_key() != job.owner;
     match resolver.stage(stage).await? {
         Ok(()) => {}
-        Err(Stopped::Session) => {}
+        Err(Stopped::Session | Stopped::NeedsRunner) => {}
         Err(Stopped::AccountWait(wait, by_stop)) => {
             revoke_for_account(db, stage)?;
             if by_stop && another_owner {
@@ -3299,8 +3460,8 @@ pub(crate) async fn run_live<C: RunnerClient>(
         .await
 }
 
-/// A chat can resume checking a held send even if its next activity does not
-/// need another summary. Only a compatible first-turn child can be reused.
+/// A chat can finish a saved reply or resume checking a held send even if
+/// its next activity does not need another summary.
 pub(crate) fn held_at_activity(
     db: &ContextDb,
     owner: &SessionRef,
@@ -3314,20 +3475,25 @@ pub(crate) fn held_at_activity(
         let rows: Vec<(String, String)> = conn.prepare_cached(
             "SELECT stage_key, publication_id FROM memory_stage_attempts
                WHERE project_path = ?1 AND carrier = ?2 AND harness = ?3 AND session_id = ?4
-                 AND stage = ?5 AND state IN ('reserved', 'sending') ORDER BY started_at, stage_key",
+                 AND stage = ?5 AND state IN ('reserved', 'sending', 'replied') ORDER BY started_at, stage_key",
         )?.query_map(params![project, format!("ck-mc:{}", owner.runner), owner.harness, owner.session, STAGE],
             |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
         for (stage, publication_id) in rows {
-            let Some(row) = stage_row(conn, &stage)? else { continue; };
+            let Some(_working) = Working::claim(db, &stage) else { continue };
+            let Some(mut row) = stage_row(conn, &stage)?.filter(stage_open) else { continue };
             let now = crate::memory_writes::now_ms();
-            if row.reply.is_some() || row.request.get("visibilityProcess").is_none()
-                || (!lookup_expired(&row, now) && row.request["visibilityCheckAfter"].as_i64().is_some_and(|after| now < after)) {
-                continue;
-            }
-            if !is_ready(&row) && row.request["visibilityProcess"].as_str() == Some(visibility::process_token())
-                && row.request["visibilityGeneration"].as_u64() == Some(visibility::generation())
-                && row.request[READER_DIGEST].as_str() == digest {
-                continue;
+            start_interruption_clock(conn, &stage, &mut row, now)?;
+            if expiry_reason(&row, now).is_none() && row.state != "replied" {
+                // Only recovery during a later turn two may reattach a send
+                // without a recorded process token before its deadline.
+                if row.request.get("visibilityProcess").is_none()
+                    || row.request["visibilityCheckAfter"].as_i64().is_some_and(|after| now < after)
+                    || (!is_ready(&row) && row.request["visibilityProcess"].as_str() == Some(visibility::process_token())
+                        && row.request["visibilityGeneration"].as_u64() == Some(visibility::generation())
+                        && row.request[READER_DIGEST].as_str() == digest)
+                {
+                    continue;
+                }
             }
             let Some(carrier) = Carrier::from_stage(&row, root.map(str::to_owned), keep_child) else { continue; };
             let Some(prompts) = prompts() else { return Ok(None); };
@@ -3359,7 +3525,7 @@ pub(crate) async fn run_held_live<C: RunnerClient>(
                     let Some(_working) = Working::claim(db, stage) else {
                         return Outcome::InFlight;
                     };
-                    match recover_one(client, db, job, stage).await {
+                    match recover_stage(client, db, job, stage, true).await {
                         Ok(Some(wait)) => return Outcome::after_wait(wait),
                         Err(_) => return Outcome::InFlight,
                         Ok(None) => {}
@@ -3584,7 +3750,7 @@ pub(in crate::summary) fn lab_verdict<C: RunnerClient>(
     let sent = sent_attempts(&stage.request);
     let items = sent_items(&stage.request);
     let resolver = Resolver {
-        client,
+        client: Some(client),
         db,
         carrier: Carrier::of(job),
         memory_enabled: job.memory_enabled,
@@ -3918,7 +4084,7 @@ async fn send_claimed<C: RunnerClient>(
     db.with_connection(|conn| record_reply(conn, &reserved.stage, &carrier, &reply))
         .map_err(|error| error.to_string())?;
     let resolver = Resolver {
-        client,
+        client: Some(client),
         db,
         carrier,
         memory_enabled: job.memory_enabled,

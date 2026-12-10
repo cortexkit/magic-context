@@ -743,6 +743,77 @@ fn check_stage_reply(fact_one: bool) -> RunResult {
     completed(json!({"result":{"step":"turn_two","decisions":decisions}}).to_string())
 }
 
+#[tokio::test]
+async fn upkeep_keeps_only_the_reply_decision_that_needs_a_check_until_expiry() {
+    let (_dir, db, job) = check_fixture();
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "UPDATE memory_fact_block_links SET fact_id = 1;
+         UPDATE memory_pending_facts SET anchor_known = (id = 1);",
+        )
+    })
+    .unwrap();
+    let carrier = Carrier::of(&job);
+    let saved = prepare(
+        &db,
+        &job,
+        &carrier,
+        &turn_facts(&db, &job).unwrap(),
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let reply = run::Reply {
+        text: json!({"result":{"step":"turn_two","decisions":[
+            {"fact_id": 1, "action": "edit", "check": "remove an outdated rule", "target_id": 42,
+                "revision": 1, "removed": [{"memory_id": 42, "clause": 1, "block": 1, "excerpt": EVIDENCE}],
+                "kept": [{"memory_id": 42, "clause": 2}], "final_text": KEPT},
+            {"fact_id": 2, "action": "new", "check": "new fact"},
+        ]}}).to_string(),
+        length_capped: false,
+        steps: None,
+    };
+    db.with_connection(|conn| record_reply(conn, &saved.stage, &carrier, &reply))
+        .unwrap();
+    let upkeep = crate::module::Module::new(
+        Client::new(vec![active()], vec![]),
+        crate::pass::Settings::default(),
+        Some(ContextDb::open(&db.path).unwrap()),
+        None,
+    );
+    let now = crate::memory_writes::now_ms();
+    upkeep.run_upkeep_at(now).await;
+    assert_eq!(
+        ledger(&db),
+        (
+            vec![
+                ("in_flight".into(), 0, Some(saved.stage)),
+                ("applied".into(), 0, None)
+            ],
+            vec!["replied".into()],
+        )
+    );
+    upkeep.run_upkeep_at(now + STATUS_ABANDON_MS).await;
+    assert_eq!(
+        ledger(&db),
+        (
+            vec![
+                ("decided_pending".into(), 0, None),
+                ("applied".into(), 0, None)
+            ],
+            vec!["abandoned".into()],
+        )
+    );
+    assert_eq!(
+        fact_reason(&db, 1).as_deref(),
+        Some("reply_recovery_expired")
+    );
+    assert!(upkeep.runner_client().sends.lock().unwrap().is_empty());
+    assert!(upkeep.runner_client().reads.lock().unwrap().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn stop_session_memory_failure_read_from_runner_keeps_its_reason_and_warning() {
     for stop in [false, true] {
