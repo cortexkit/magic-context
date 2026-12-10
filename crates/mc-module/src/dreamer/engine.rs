@@ -1053,6 +1053,7 @@ impl Engine {
         if !self.start(db, now) {
             return;
         }
+        self.keeper_lists_on_tick(db, settings, now);
         let due = match db.with_connection(|conn| store::due(conn, now)) {
             Ok(due) => due,
             Err(error) => {

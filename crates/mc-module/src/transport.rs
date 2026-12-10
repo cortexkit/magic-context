@@ -382,6 +382,7 @@ fn build_manifest(
         // [`crate::attribution`]).
         .events(Some(vec![
             crate::docs_proposals::event_declaration(),
+            crate::dreamer::tasks::keeper::daily_list::event_declaration(),
             crate::memory_changed::event_declaration(),
             crate::attribution::event_declaration(),
         ]))
@@ -5793,6 +5794,56 @@ mod flow_tests {
     }
 
     #[tokio::test]
+    async fn a_flow_route_reads_only_a_sealed_keeper_list_with_the_right_name_key_and_version() {
+        use crate::dreamer::tasks::keeper::daily_list;
+        let dir = tempfile::tempdir().unwrap();
+        let handler = handler(dir.path());
+        let management = RouteTarget::ManagementSurface {
+            module_id: crate::MODULE_ID.into(),
+        };
+        bind(&handler, 20, management, None, basal(), flow_scope()).await;
+        let key = format!("{PROJECT}:2026-12-10");
+        let request = |name: &str, key: &str, version: u32| {
+            json!({"method":"events_get","params":{
+                "event_key":key,"event_name":name,"version":version,
+            }})
+        };
+        let get = || request("memory_keeper_list", &key, 1);
+        assert_eq!(call(&handler, 20, get()).await.0, "event_not_visible");
+        let db = crate::context_db::ContextDb::open(&dir.path().join("context.db")).unwrap();
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO keeper_list_items(project_id,pass_date,kind,payload_json)
+             VALUES (?1,'2026-12-10','undecided','{\"id\":7,\"reason\":\"unsure\"}')",
+                [PROJECT],
+            )
+        })
+        .unwrap();
+        assert_eq!(call(&handler, 20, get()).await.0, "event_not_visible");
+        daily_list::seal(&db, PROJECT, "2026-12-10".parse().unwrap(), true).unwrap();
+        let event = db
+            .with_connection(|conn| daily_list::by_key(conn, &key))
+            .unwrap()
+            .unwrap();
+        let (code, reply) = call(&handler, 20, get()).await;
+        assert_eq!(code, "ok");
+        assert_eq!(
+            reply["result"],
+            json!({
+                "body":event.body,"digest":event.digest,"event_key":key,
+                "event_name":"memory_keeper_list","publication_state":"pending",
+            })
+        );
+        for wrong in [
+            request("docs_proposal", &key, 1),
+            request("memory_keeper_list", &key, 2),
+            request("memory_keeper_list", "wrong:2026-12-10", 1),
+        ] {
+            assert_eq!(call(&handler, 20, wrong).await.0, "event_not_visible");
+        }
+    }
+
+    #[tokio::test]
     async fn every_other_call_on_a_flow_route_is_refused_on_every_surface() {
         let dir = tempfile::tempdir().unwrap();
         let handler = handler(dir.path());
@@ -6150,6 +6201,11 @@ mod flow_tests {
                 "version": 1,
                 "headers": ["agent", "event_key", "project_id"],
                 "summary": "Magic Context proposed edits to a project's ARCHITECTURE.md and STRUCTURE.md",
+            }, {
+                "name": "memory_keeper_list",
+                "version": 1,
+                "headers": ["agent", "event_key", "project_id"],
+                "summary": "Magic Context's daily list of memory keeper decisions",
             }, {
                 "name": "memory_changed",
                 "version": 1,

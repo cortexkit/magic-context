@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::dreamer::cron;
-use crate::dreamer::tasks::keeper::{finalize, lines::Lines, select, session};
+use crate::dreamer::tasks::keeper::{daily_list, finalize, lines::Lines, select, session};
 use chrono::{DateTime, Local, NaiveDate};
 use rusqlite::{params, OptionalExtension};
 
@@ -94,6 +94,14 @@ impl PassDate {
 }
 
 impl Engine {
+    pub(super) fn keeper_lists_on_tick(&self, db: &ContextDb, settings: &Settings, now: i64) {
+        if let Err(error) = daily_list::on_tick(db, local_date(now), |project| {
+            self.keeper_listed(project, settings)
+        }) {
+            tracing::warn!(%error, "ck-mc: dreamer: sealing keeper lists failed");
+        }
+    }
+
     pub(crate) fn with_keeper_settings(
         mut self,
         read: impl Fn() -> Option<Settings> + Send + Sync + 'static,
@@ -152,6 +160,9 @@ impl Engine {
         }
         let now = now_ms();
         let active = PassDate::open(work.db, work.due, work.run_id, work.root, now)?;
+        if !active.resume {
+            daily_list::seal_earlier(work.db, work.project, active.date)?;
+        }
         let branches = work
             .settings
             .branches
@@ -179,22 +190,17 @@ impl Engine {
         if !active.resume || retry {
             select::plan(work.db, &night)?;
         }
-        let previously_closed = close_older_passes(work.db, work.project, active.date)?;
-        for date in previously_closed {
-            emit_daily_list(work.db, work.project, date)?;
-        }
+        close_older_passes(work.db, work.project, active.date)?;
         if session::planned(work.db, &active.run)?.is_empty() {
-            return finish_pass(work.db, &active.run, work.project, active.date);
+            return finish_pass(work.db, &active.run);
         }
         if pass.lines.shown.is_empty() {
-            close_pass(work.db, &active.run)?;
-            return emit_daily_list(work.db, work.project, active.date);
+            return close_pass(work.db, &active.run);
         }
         let reader = match crate::dreamer::plan::select_reader(work.client, work.root).await {
             Ok(reader) => reader,
             Err(reason) => {
                 close_pass(work.db, &active.run)?;
-                emit_daily_list(work.db, work.project, active.date)?;
                 end.outcome = "skipped".into();
                 end.error = Some(reason);
                 return Ok(());
@@ -262,20 +268,18 @@ impl Engine {
                 )?;
             }
             if !self.keeper_listed(work.project, work.settings) {
-                close_pass(work.db, &active.run)?;
-                return emit_daily_list(work.db, work.project, active.date);
+                return close_pass(work.db, &active.run);
             }
             if let Some(result) = session_end.result {
                 if self.record_keeper_result(end, work.due, result) {
                     if end.outcome != "waiting" {
                         close_pass(work.db, &active.run)?;
-                        emit_daily_list(work.db, work.project, active.date)?;
                     }
                     return Ok(());
                 }
             }
         }
-        finish_pass(work.db, &active.run, work.project, active.date)
+        finish_pass(work.db, &active.run)
     }
 
     /// Return true when the scheduler, not this pass, must start the next
@@ -361,43 +365,21 @@ fn close_pass(db: &ContextDb, run: &str) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-fn close_older_passes(
-    db: &ContextDb,
-    project: &str,
-    date: NaiveDate,
-) -> Result<Vec<NaiveDate>, String> {
-    let dates = db.with_connection(|conn| -> rusqlite::Result<Vec<String>> {
-        let mut stmt = conn.prepare_cached("UPDATE keeper_passes AS p SET status='closed'
+fn close_older_passes(db: &ContextDb, project: &str, date: NaiveDate) -> Result<(), String> {
+    db.with_connection(|conn| {
+        conn.execute("UPDATE keeper_passes AS p SET status='closed'
              WHERE project_id=?1 AND pass_date<?2 AND status='open' AND NOT EXISTS
-                (SELECT 1 FROM keeper_sessions s WHERE s.run_id=p.run_id AND s.status IN ('planned','started'))
-             RETURNING pass_date")?;
-        let rows = stmt.query_map(params![project, date.to_string()], |row| row.get(0))?;
-        rows.collect()
-    }).map_err(|error| error.to_string())?;
-    let mut dates = dates
-        .into_iter()
-        .map(|date| {
-            date.parse()
-                .map_err(|error: chrono::ParseError| error.to_string())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    dates.sort_unstable();
-    dates.dedup();
-    Ok(dates)
+                (SELECT 1 FROM keeper_sessions s WHERE s.run_id=p.run_id AND s.status IN ('planned','started'))",
+            params![project, date.to_string()]).map(drop)
+    }).map_err(|error| error.to_string())
 }
 
-fn finish_pass(db: &ContextDb, run: &str, project: &str, date: NaiveDate) -> Result<(), String> {
-    let finished = db.with_connection(|conn| {
+fn finish_pass(db: &ContextDb, run: &str) -> Result<(), String> {
+    db.with_connection(|conn| {
         conn.execute("UPDATE keeper_passes AS p SET status='finalized' WHERE run_id=?1 AND status='open'
-            AND NOT EXISTS (SELECT 1 FROM keeper_sessions s WHERE s.run_id=p.run_id AND s.status IN ('planned','started'))", [run])?;
-        conn.query_row("SELECT EXISTS (SELECT 1 FROM keeper_passes WHERE run_id=?1 AND status IN ('closed','finalized'))",
-            [run], |row| row.get::<_, bool>(0))
+            AND NOT EXISTS (SELECT 1 FROM keeper_sessions s WHERE s.run_id=p.run_id AND s.status IN ('planned','started'))", [run]).map(drop)
     })
-        .map_err(|error| error.to_string())?;
-    if finished {
-        emit_daily_list(db, project, date)?;
-    }
-    Ok(())
+    .map_err(|error| error.to_string())
 }
 
 // Closes open proposals whose watched files changed since they were listed,
@@ -415,12 +397,6 @@ fn recheck_proposal_watches(db: &ContextDb, project: &str, lines: &Lines) -> Res
         Ok(Ok(()))
     })
     .map_err(|error| error.to_string())?
-}
-
-// The daily-list publisher supplies the sealing and delivery operation.
-#[allow(clippy::unnecessary_wraps)]
-fn emit_daily_list(_db: &ContextDb, _project: &str, _date: NaiveDate) -> Result<(), String> {
-    Ok(())
 }
 
 #[cfg(test)]
@@ -535,5 +511,69 @@ mod tests {
                 assert_eq!(verified, enabled.then_some(now));
             });
         }
+    }
+
+    #[tokio::test]
+    async fn an_empty_keeper_pass_yields_a_reask_on_the_next_tick_with_no_model_call() {
+        use crate::dreamer::run::tests::Client;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
+        let engine = Arc::new(Engine::new("keeper", Vec::new()));
+        let settings = Settings {
+            keeper_projects: vec!["p".into()],
+            ..Settings::default()
+        };
+        let client = Arc::new(Client::new(&[], &[]));
+        assert!(engine.start(&db, at(17, 1)));
+        db.with_connection(|conn| {
+            conn.execute_batch(
+                "INSERT INTO keeper_proposals(proposal_id,project_id,memory_id,memory_revision,
+                 verdict_kind,payload_json,evidence_json) VALUES (19,'p',1,1,'retire','{}','{}');
+             INSERT INTO keeper_list_items(project_id,pass_date,kind,payload_json)
+                 VALUES ('p','2026-12-10','proposal','{\"id\":1,\"proposal_id\":19}');",
+            )
+        })
+        .unwrap();
+        daily_list::seal(&db, "p", local_date(at(10, 2)), true).unwrap();
+        for day in [17, 18] {
+            let now = at(day, 2);
+            let date = local_date(now);
+            let run = format!("empty-{day}");
+            let lines = Lines {
+                live: Vec::new(),
+                shown: Vec::new(),
+            };
+            assert!(select::plan(
+                &db,
+                &select::Night {
+                    run: &run,
+                    project: "p",
+                    folder: dir.path(),
+                    date,
+                    now,
+                    lines: &lines,
+                }
+            )
+            .unwrap()
+            .is_empty());
+            finish_pass(&db, &run).unwrap();
+            engine.tick(&db, &client, &settings, now);
+            let event = db
+                .with_connection(|conn| daily_list::by_key(conn, &format!("p:{date}")))
+                .unwrap();
+            if day == 17 {
+                let event = event.expect("the proposal is due on its seventh day");
+                let body: serde_json::Value = serde_json::from_str(&event.body).unwrap();
+                assert_eq!(body["proposals"][0]["proposal_id"], 19);
+                assert_eq!(body["changes"], json!([]));
+                assert_eq!(body["could_not_decide"], json!([]));
+            } else {
+                assert!(event.is_none());
+            }
+        }
+        assert!(client.asked.lock().unwrap().is_empty());
+        assert!(client.selects.lock().unwrap().is_empty());
+        assert!(client.sends.lock().unwrap().is_empty());
     }
 }
