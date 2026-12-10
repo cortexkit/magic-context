@@ -1836,6 +1836,10 @@ impl Engine {
                     .unwrap_or_else(|| now_ms() + 5 * 60_000),
                 reason: end.error.clone().unwrap_or_default(),
             },
+            "pack_changed" => Settled::Waiting {
+                until: now_ms(),
+                reason: "pack changed".into(),
+            },
             "applied" => Settled::Ran { status: "applied" },
             "budget_stopped" => Settled::Ran {
                 status: "budget_stopped",
@@ -2214,6 +2218,7 @@ impl Engine {
                 .mural_enabled
                 .as_ref()
                 .is_some_and(|enabled| enabled(root, &due.owner.owner_id));
+        let visibility_generation = crate::memory_profile::visibility::generation();
         let planned = if mural_off {
             end.error = Some("mural is not enabled".into());
             Ok(RunPlan::default())
@@ -2278,8 +2283,20 @@ impl Engine {
             }
             Ok(batches) => {
                 self.send_batches(
-                    db, client, settings, due, carrier, locks, demand, run_id, root, reader,
-                    batches, leases, &mut end,
+                    db,
+                    client,
+                    settings,
+                    due,
+                    carrier,
+                    locks,
+                    demand,
+                    run_id,
+                    root,
+                    reader,
+                    (&profile.digest, visibility_generation),
+                    batches,
+                    leases,
+                    &mut end,
                 )
                 .await
             }
@@ -2316,10 +2333,20 @@ impl Engine {
         run_id: i64,
         root: &str,
         reader: Option<&str>,
+        authority: (&str, u64),
         mut batches: Vec<Box<dyn Batch>>,
         leases: &[Lease],
         end: &mut RunEnd,
     ) {
+        // The pack that built these inputs may no longer be the one checked
+        // for the project by the time routing admits a send.
+        let authorize = || {
+            self.carrier_for(due).is_some_and(|(project, current)| {
+                project == carrier
+                    && current.profile.digest == authority.0
+                    && crate::memory_profile::visibility::generation() == authority.1
+            })
+        };
         let name = run_id.to_string();
         end.outcome = "nothing_to_do".into();
         let can_defer = matches!(
@@ -2433,15 +2460,23 @@ impl Engine {
                     purpose: &purpose,
                 }),
             };
-            let result = run::run(client, &job, batch.as_ref()).await;
+            let result = run::run_guarded(
+                client,
+                &job,
+                batch.as_ref(),
+                crate::summary::run::SendFence::new(&authorize),
+            )
+            .await;
             if budget.journaled {
                 let usage = match &result {
                     Ok(reply) => reply.usage.as_ref(),
                     Err(TaskError::Skipped(skipped)) => skipped.reply.usage.as_ref(),
                     Err(TaskError::AccountWait(_, usage)) => usage.as_deref(),
-                    Err(TaskError::BudgetStopped(usage) | TaskError::Failed { usage, .. }) => {
-                        usage.as_ref()
-                    }
+                    Err(
+                        TaskError::BudgetStopped(usage)
+                        | TaskError::PackChanged(usage)
+                        | TaskError::Failed { usage, .. },
+                    ) => usage.as_ref(),
                 };
                 let (input, output) = run::usage_tokens(usage);
                 if (input != 0 || output != 0)
@@ -2575,6 +2610,16 @@ impl Engine {
                         index + 1,
                         batches.len(),
                     ));
+                    return;
+                }
+                Err(TaskError::PackChanged(usage)) => {
+                    let (input, output) = record_usage(end, usage.as_ref());
+                    if input != 0 || output != 0 {
+                        end.batches
+                            .push(json!({"input_tokens": input, "output_tokens": output}));
+                    }
+                    end.outcome = "pack_changed".into();
+                    end.error = Some("pack changed".into());
                     return;
                 }
                 Err(TaskError::Failed {

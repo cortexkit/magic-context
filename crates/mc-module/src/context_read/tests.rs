@@ -7,6 +7,7 @@ fn reader() -> Reader {
         config: Arc::new(crate::pass::Settings::default().into()),
         projects: Default::default(),
         gate: Default::default(),
+        packs: Default::default(),
     }
 }
 
@@ -97,11 +98,13 @@ impl Fixture {
         // The session's Setup recorded Entorhinal's workspace "1" for it.
         let store = dir.path().join("sessions.db");
         drop(crate::store::Store::open(&store).unwrap());
+        let mut coding = crate::memory_profile::visibility_tests::coding_context();
+        coding.workspace_id = Some("1".into());
         rusqlite::Connection::open(&store)
             .unwrap()
             .execute(
-                "INSERT INTO memory_contexts (runner, harness, session, context) VALUES ('test', 'opencode', 'plugin', '{\"workspace_id\":\"1\"}')",
-                [],
+                "INSERT INTO memory_contexts (runner, harness, session, context) VALUES ('test', 'opencode', 'plugin', ?1)",
+                [serde_json::to_string(&coding).unwrap()],
             )
             .unwrap();
         let reader = Reader {
@@ -118,6 +121,19 @@ impl Fixture {
         }
         self.reader.read(&request(method, p)).unwrap()
     }
+}
+
+#[test]
+fn bias_has_no_rows_without_a_checked_session_reader() {
+    let fixture = Fixture::new();
+    rusqlite::Connection::open(fixture.reader.store.as_ref().unwrap())
+        .unwrap()
+        .execute("DELETE FROM memory_contexts", [])
+        .unwrap();
+    assert_eq!(
+        fixture.read("context.memories", params())["memories"],
+        json!([])
+    );
 }
 
 #[test]

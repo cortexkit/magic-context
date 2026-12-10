@@ -52,14 +52,14 @@ use super::text::{
 };
 use crate::client::{Child, RunnerClient};
 use crate::context_db::ContextDb;
-use crate::memory_profile::visibility::Reader;
+use crate::memory_profile::visibility::{self, Reader};
 use crate::stop_session::{self, Kind, MemoryJob, Sessions};
 use crate::summary::account_wait::{AccountWait, SendKind};
 use crate::summary::prompts::WorkspaceRule;
 use crate::summary::run::{self, Continuation, Model, SummaryError};
 use crate::workspace_members::Lookup;
 
-use super::pack_authority::{Expected, Live, PACK_DIGEST, PACK_NAME};
+use super::pack_authority::{Expected, Live, CHANGED, PACK_DIGEST, PACK_NAME, READER_DIGEST};
 
 pub const STAGE: &str = "turn_two";
 /// The second turn's prompt bound in UTF-16 units: whole facts and items
@@ -76,6 +76,7 @@ const TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const CHECK_CHILD: &str = "mc-check";
 /// The neighbours a fact is shown at most (`TURN_TWO_NEIGHBOUR_LIMIT`).
 const NEIGHBOUR_LIMIT: usize = 3;
+const STATUS_RETRY_MS: i64 = 30 * 60 * 1000;
 
 tokio::task_local! {
     static SESSION_STOPS: Arc<Sessions>;
@@ -94,6 +95,49 @@ fn memory_reader(expected: &Expected) -> Reader {
             }
         })
         .unwrap_or_default()
+}
+
+fn reader_for_send(expected: &Expected) -> Result<(Reader, Option<String>), &'static str> {
+    LIVE_PACK
+        .try_with(|live| {
+            let current = live.read();
+            match current.refusal(expected) {
+                Some(reason) => Err(reason),
+                None => Ok((current.reader.clone(), current.reader_digest.clone())),
+            }
+        })
+        .unwrap_or_else(|_| Ok((Reader::default(), None)))
+}
+
+fn may_send(expected: &Expected, reader_digest: Option<&str>, generation: u64) -> bool {
+    if generation != visibility::generation() {
+        return false;
+    }
+    LIVE_PACK
+        .try_with(|live| {
+            let current = live.read();
+            current.refusal(expected).is_none() && current.reader_digest.as_deref() == reader_digest
+        })
+        .unwrap_or(true)
+}
+
+fn record_transport(db: &ContextDb, stage: &str, send: &str, submission: Option<&str>) -> bool {
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET request_json = json_set(request_json,
+           '$.transportSubmissionId', CASE WHEN ?3 IS NOT NULL THEN ?3
+               WHEN json_extract(request_json, '$.transportSendId') = ?2
+                 THEN json_extract(request_json, '$.transportSubmissionId') END,
+           '$.transportSendId', ?2)
+           WHERE stage_key = ?1 AND state IN ('reserved', 'sending')",
+            params![stage, send, submission],
+        )
+    })
+    .is_ok_and(|changed| changed == 1)
+}
+
+fn log_pack_drop(session: &str, facts: usize) {
+    tracing::info!(%session, fact_count = %facts, "ck-mc: turn two: dropped a held input because its memory pack changed");
 }
 
 async fn track_stage<T, E: From<String>>(
@@ -352,6 +396,7 @@ impl Carrier {
     /// Send `prompt` in `child` under `send_id` with `system`, and wait. A
     /// send that creates a check child records its attribution fact in `db`
     /// first.
+    #[cfg(test)]
     async fn send<'a, C: RunnerClient>(
         &self,
         client: &C,
@@ -360,6 +405,21 @@ impl Carrier {
         send_id: &str,
         prompt: impl Into<FollowUp<'a>> + Send,
         system: &str,
+    ) -> Result<run::Reply, SummaryError> {
+        self.send_guarded(client, db, child, send_id, prompt, system, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_guarded<'a, C: RunnerClient>(
+        &self,
+        client: &C,
+        db: &ContextDb,
+        child: &str,
+        send_id: &str,
+        prompt: impl Into<FollowUp<'a>> + Send,
+        system: &str,
+        fence: Option<run::SendFence<'_>>,
     ) -> Result<run::Reply, SummaryError> {
         use cortexkit_role_routing::report::Outcome as RouteOutcome;
         let prompt = prompt.into();
@@ -392,14 +452,15 @@ impl Carrier {
         let result = if let Some(telemetry) = &self.telemetry {
             use crate::summary::telemetry::{summary_error_class, Pass};
             let mut observed = run::ObservedSend::default();
-            let result = run::send_and_wait_recorded(
+            let result = run::send_and_wait_guarded(
                 client,
                 &self.child(child),
                 send_id,
                 prompt.text,
                 &how,
                 &mut usage,
-                &mut observed,
+                Some(&mut observed),
+                fence,
             )
             .await
             .and_then(|ended| ended.completed());
@@ -416,15 +477,23 @@ impl Carrier {
             telemetry.observed(pass, &self.model, observed, usage.is_some(), error);
             result
         } else {
-            run::send_and_wait(
+            run::send_and_wait_guarded(
                 client,
                 &self.child(child),
                 send_id,
                 prompt.text,
                 &how,
                 &mut usage,
+                None,
+                fence,
             )
             .await
+            .and_then(run::Ended::completed)
+            .map_err(|error| match error {
+                SummaryError::RunFailed(error) => SummaryError::Failed(error.to_string()),
+                SummaryError::RetryableSend { error, .. } => SummaryError::Failed(error),
+                error => error,
+            })
         };
         if let Some(usage) = usage
             .as_ref()
@@ -1081,15 +1150,23 @@ pub(crate) fn consume_check_for_tests(
 /// revocations come after the stage's reply, when the model has scored or
 /// passed over the items, and their sends still count.
 fn revoke(conn: &mut Connection, stage: &str, items_unsent: bool) -> rusqlite::Result<bool> {
+    revoke_with_unsent(conn, stage, items_unsent.then_some("$.itemsHeldForAccount"))
+}
+
+fn revoke_with_unsent(
+    conn: &mut Connection,
+    stage: &str,
+    unsent: Option<&str>,
+) -> rusqlite::Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if items_unsent {
+    if let Some(unsent) = unsent {
         tx.execute(
             "UPDATE memory_stage_attempts
              SET request_json = json_set(json_remove(request_json, '$.items'),
-                                         '$.itemsHeldForAccount', json(json_extract(request_json, '$.items')))
+                                          ?2, json(json_extract(request_json, '$.items')))
              WHERE stage_key = ?1 AND state IN ('reserved', 'sending')
                AND json_type(request_json, '$.items') = 'array'",
-            params![stage],
+            params![stage, unsent],
         )?;
     }
     let changed = tx.execute(
@@ -2031,15 +2108,22 @@ impl<C: RunnerClient> Resolver<'_, C> {
                         .map_err(|error| error.to_string())?;
                 }
                 let child = format!("{}:{CHECK_CHILD}:{}", self.carrier.owner, &key[..16]);
+                let Ok((_, reader_digest)) = reader_for_send(&self.expected_pack) else {
+                    return Ok(Err(Stopped::Session));
+                };
+                let generation = visibility::generation();
+                let authorize =
+                    || may_send(&self.expected_pack, reader_digest.as_deref(), generation);
                 match self
                     .carrier
-                    .send(
+                    .send_guarded(
                         self.client,
                         self.db,
                         &child,
                         &key,
                         gates::render_input(check).as_str(),
                         &system,
+                        Some(run::SendFence::new(&authorize)),
                     )
                     .await
                     .map_err(SummaryError::split_stop)
@@ -2067,7 +2151,9 @@ impl<C: RunnerClient> Resolver<'_, C> {
                     Err((SummaryError::Uncertain(_), by_stop)) => {
                         return Ok(Err(Stopped::Unknown { by_stop }))
                     }
-                    Err((SummaryError::StoppedBeforeSend, _)) => return Ok(Err(Stopped::Session)),
+                    Err((SummaryError::StoppedBeforeSend | SummaryError::PackChanged, _)) => {
+                        return Ok(Err(Stopped::Session));
+                    }
                     // Nothing reached a model. The ledger row only guards
                     // against sending the check twice, so it goes; the stage
                     // that asked for the check is revoked by the caller, and
@@ -2152,11 +2238,14 @@ pub(in crate::summary) struct Reserved {
     facts: Vec<i64>,
     pub(in crate::summary) prompt: String,
     scoring_only: bool,
+    reader_digest: Option<String>,
+    generation: u64,
 }
 
 /// Reserve the facts and store the stage, its classification watermark and
 /// its request in one transaction before anything is sent; a fact another
 /// send reserved meanwhile is left out. `None` when nothing is left to send.
+#[allow(clippy::too_many_arguments)]
 fn reserve(
     conn: &mut Connection,
     job: &Job,
@@ -2165,6 +2254,8 @@ fn reserve(
     prompt_facts: &BTreeMap<i64, PromptFact>,
     lexical_only: bool,
     rule: Option<&Rule>,
+    reader: &Reader,
+    stamp: (Option<String>, u64),
 ) -> rusqlite::Result<Option<Reserved>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let publication = &job.continuation.publication_id;
@@ -2180,8 +2271,7 @@ fn reserve(
         params![job.project],
         |row| row.get(0),
     )?;
-    let reader = memory_reader(&Expected::from_prompts(&job.continuation.prompts));
-    let items = due_items(&tx, &job.project, watermark, &reader)?;
+    let items = due_items(&tx, &job.project, watermark, reader)?;
     tx.execute(
         "INSERT INTO memory_stage_attempts
             (stage_key, project_path, publication_id, run_attempt, stage, session_id, harness, child_session_id,
@@ -2219,7 +2309,7 @@ fn reserve(
             available.push(fact);
         }
     }
-    let item_views = prompt_items(&tx, &items, &reader)?;
+    let item_views = prompt_items(&tx, &items, reader)?;
     let fitted = envelope::fit(
         &job.continuation.prompts,
         &available
@@ -2288,6 +2378,9 @@ fn reserve(
     // pack may recover it.
     request[PACK_NAME] = json!(crate::memory_levels::categories(job.authority.as_ref()).pack());
     request[PACK_DIGEST] = json!(job.continuation.prompts.digest);
+    request[READER_DIGEST] = json!(stamp.0);
+    request["visibilityProcess"] = json!(visibility::process_token());
+    request["visibilityGeneration"] = json!(stamp.1);
     tx.execute(
         "UPDATE memory_stage_attempts SET request_json = ?2 WHERE stage_key = ?1",
         params![stage, request.to_string()],
@@ -2298,6 +2391,8 @@ fn reserve(
         scoring_only: selected.is_empty(),
         facts: selected.into_iter().collect(),
         prompt: fitted.prompt,
+        reader_digest: stamp.0,
+        generation: stamp.1,
     }))
 }
 
@@ -2407,6 +2502,16 @@ fn revoke_for_account(db: &ContextDb, stage: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+fn revoke_for_pack(db: &ContextDb, stage: &str, session: &str, facts: usize) -> Result<(), String> {
+    let revoked = db
+        .with_connection(|conn| revoke_with_unsent(conn, stage, Some("$.itemsHeldForPackChange")))
+        .map_err(|error| error.to_string())?;
+    if revoked {
+        log_pack_drop(session, facts);
+    }
+    Ok(())
+}
+
 /// Why recovering a stage stopped short.
 enum Unrecovered {
     /// What recovery decides by could not be read: nothing is known about
@@ -2415,6 +2520,85 @@ enum Unrecovered {
     /// Recovery failed once it had decided to recover the stage: a visit
     /// is counted toward giving it up.
     Failed(String),
+}
+
+enum StaleDelivery {
+    Held,
+    Delivered,
+    Withdrawn,
+}
+
+/// A saved prompt may already be queued on the runner. Do not retry its
+/// facts or replay the prompt until the runner establishes what happened.
+async fn stale_delivery<C: RunnerClient>(
+    client: &C,
+    db: &ContextDb,
+    stage: &str,
+    row: &StageRow,
+    carrier: &Carrier,
+) -> Result<StaleDelivery, Unrecovered> {
+    use cortexkit_role_llm_runner::{errors, send::states, send_status::SendStatusRequest};
+    let Some(send_id) = row.request["transportSendId"].as_str() else {
+        // The send id is journaled before handing any request to the runner.
+        return Ok(StaleDelivery::Withdrawn);
+    };
+    let now = crate::memory_writes::now_ms();
+    if row.request["visibilityCheckAfter"]
+        .as_i64()
+        .is_some_and(|after| now < after)
+    {
+        return Ok(StaleDelivery::Held);
+    }
+    db.with_connection(|conn| conn.execute(
+        "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.visibilityCheckAfter', ?2)
+           WHERE stage_key = ?1", params![stage, now.saturating_add(STATUS_RETRY_MS)],
+    )).map_err(|error| Unrecovered::Unverified(error.to_string()))?;
+    let child = carrier.child(&carrier.child);
+    let status = tokio::time::timeout(
+        Duration::from_millis(500),
+        client.send_status(&child.session, SendStatusRequest::new(send_id.to_owned())),
+    )
+    .await;
+    let reply = match status {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(error))
+            if !error.outcome_unknown && error.code.as_deref() == Some(errors::SEND_RETRACTED) =>
+        {
+            return Ok(StaleDelivery::Withdrawn);
+        }
+        _ => return Ok(StaleDelivery::Held),
+    };
+    if reply.delivered.is_some() {
+        return Ok(StaleDelivery::Delivered);
+    }
+    Ok(match reply.state.as_str() {
+        states::PENDING => {
+            let submission = reply
+                .submission_id
+                .as_deref()
+                .or_else(|| row.request["transportSubmissionId"].as_str());
+            let Some(submission) = submission else {
+                return Ok(StaleDelivery::Held);
+            };
+            match tokio::time::timeout(
+                Duration::from_millis(500),
+                client.retract_child_send(&child, submission),
+            )
+            .await
+            {
+                Ok(Ok(true)) => StaleDelivery::Withdrawn,
+                _ => StaleDelivery::Held,
+            }
+        }
+        states::NOT_DELIVERED
+        | states::EXPIRED
+        | states::SUPERSEDED
+        | states::TEMPLATE_PART_GONE => StaleDelivery::Withdrawn,
+        states::ACTIVE | states::FINISHED | states::PAUSED if reply.run_id.is_some() => {
+            StaleDelivery::Delivered
+        }
+        _ => StaleDelivery::Held,
+    })
 }
 
 impl From<String> for Unrecovered {
@@ -2459,7 +2643,14 @@ async fn recover_one<C: RunnerClient>(
             let recovering = crate::memory_levels::categories(job.authority.as_ref()).pack();
             recovering.is_some() && stage_pack(&row.request) == recovering
         });
-    if !matches {
+    let expected = Expected::from_request(&row.request);
+    let generation = visibility::generation();
+    let stale = row.reply.is_none()
+        && row.request.get("visibilityProcess").is_some()
+        && (row.request["visibilityProcess"].as_str() != Some(visibility::process_token())
+            || row.request["visibilityGeneration"].as_u64() != Some(generation)
+            || !may_send(&expected, row.request[READER_DIGEST].as_str(), generation));
+    if !matches && !stale {
         return Ok(None);
     }
     let give_up = |reason: &str, state: &str| {
@@ -2480,16 +2671,40 @@ async fn recover_one<C: RunnerClient>(
         return Ok(None);
     };
     carrier.attribute_for(job);
+    if stale {
+        if !matches && carrier.owner_key() != job.owner {
+            return Ok(None);
+        }
+        match stale_delivery(client, db, stage, &row, &carrier).await? {
+            StaleDelivery::Held => return Ok(None),
+            StaleDelivery::Withdrawn => {
+                revoke_for_pack(db, stage, &carrier.owner, sent_attempts(&row.request).len())?;
+                return Ok(None);
+            }
+            StaleDelivery::Delivered if !matches => return Ok(None),
+            StaleDelivery::Delivered => {}
+        }
+    }
     track_stage(
         db,
         &carrier,
         stage,
-        reattach(client, db, job, stage, &row, carrier.clone(), give_up),
+        reattach(
+            client,
+            db,
+            job,
+            stage,
+            &row,
+            carrier.clone(),
+            give_up,
+            stale,
+        ),
     )
     .await
     .map(Option::flatten)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reattach<C: RunnerClient>(
     client: &C,
     db: &ContextDb,
@@ -2498,6 +2713,7 @@ async fn reattach<C: RunnerClient>(
     row: &StageRow,
     carrier: Carrier,
     give_up: impl Fn(&str, &str) -> Result<(), String>,
+    was_delivered: bool,
 ) -> Result<Option<AccountWait>, Unrecovered> {
     if stop_session::stopping() {
         return Ok(None);
@@ -2509,12 +2725,29 @@ async fn reattach<C: RunnerClient>(
             carrier.language.as_deref(),
             &job.continuation.prompts.categories,
         );
+        let expected = Expected::from_request(&row.request);
+        let legacy_digest = reader_for_send(&expected)
+            .ok()
+            .and_then(|(_, digest)| digest);
+        let digest = if was_delivered {
+            legacy_digest.as_deref()
+        } else {
+            row.request
+                .get(READER_DIGEST)
+                .map_or_else(|| legacy_digest.as_deref(), Value::as_str)
+        };
+        let generation = visibility::generation();
+        let authorize = || may_send(&expected, digest, generation);
+        let record =
+            |send: &str, submission: Option<&str>| record_transport(db, stage, send, submission);
+        let mut fence = run::SendFence::new(&authorize);
+        fence.record = Some(&record);
         match carrier
-            .send(
+            .send_guarded(
                 client,
                 db,
                 &carrier.child,
-                stage,
+                row.request["transportSendId"].as_str().unwrap_or(stage),
                 FollowUp {
                     text: &prompt,
                     scoring_only: row.request["factAttempts"]
@@ -2522,6 +2755,7 @@ async fn reattach<C: RunnerClient>(
                         .is_some_and(|facts| facts.is_empty()),
                 },
                 &system,
+                Some(fence),
             )
             .await
             .map_err(SummaryError::split_stop)
@@ -2556,6 +2790,11 @@ async fn reattach<C: RunnerClient>(
                 return Ok(None);
             }
             Err((SummaryError::StoppedBeforeSend, _)) => return Ok(None),
+            Err((SummaryError::PackChanged, _)) => {
+                // This was an existing send. Its earlier delivery may still
+                // need withdrawal; the next activity checks the receipt.
+                return Ok(None);
+            }
             Err((_, by_stop)) => {
                 give_up(
                     if by_stop {
@@ -2674,6 +2913,91 @@ pub(crate) async fn run_live<C: RunnerClient>(
 ) -> Outcome {
     LIVE_PACK
         .scope(authority, run_tracked(client, db, job, sessions))
+        .await
+}
+
+/// A chat can resume checking a held send even if its next activity does not
+/// need another summary. Only a compatible first-turn child can be reused.
+pub(crate) fn held_at_activity(
+    db: &ContextDb,
+    owner: &SessionRef,
+    project: &str,
+    root: Option<&str>,
+    digest: Option<&str>,
+    prompts: impl FnOnce() -> Option<Arc<crate::summary::prompts::SummaryPrompts>>,
+    keep_child: bool,
+) -> rusqlite::Result<Option<(String, Continuation)>> {
+    db.with_connection(|conn| {
+        let rows: Vec<(String, String)> = conn.prepare_cached(
+            "SELECT stage_key, publication_id FROM memory_stage_attempts
+               WHERE project_path = ?1 AND carrier = ?2 AND harness = ?3 AND session_id = ?4
+                 AND stage = ?5 AND state IN ('reserved', 'sending') ORDER BY started_at, stage_key",
+        )?.query_map(params![project, format!("ck-mc:{}", owner.runner), owner.harness, owner.session, STAGE],
+            |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+        for (stage, publication_id) in rows {
+            let Some(row) = stage_row(conn, &stage)? else { continue; };
+            if row.reply.is_some() || row.request.get("visibilityProcess").is_none()
+                || row.request["visibilityCheckAfter"].as_i64().is_some_and(|after| crate::memory_writes::now_ms() < after) {
+                continue;
+            }
+            if row.request["visibilityProcess"].as_str() == Some(visibility::process_token())
+                && row.request["visibilityGeneration"].as_u64() == Some(visibility::generation())
+                && row.request[READER_DIGEST].as_str() == digest {
+                continue;
+            }
+            let Some(carrier) = Carrier::from_stage(&row, root.map(str::to_owned), keep_child) else { continue; };
+            let Some(prompts) = prompts() else { return Ok(None); };
+            return Ok(Some((stage, Continuation {
+                child: carrier.child(&carrier.child), telemetry: None, model: carrier.model,
+                decision_id: carrier.decision_id, output_tokens: carrier.output_tokens,
+                history: None, language: carrier.language, publication_id, prompts, keep_child,
+            })));
+        }
+        Ok(None)
+    })
+}
+
+pub(crate) async fn run_held_live<C: RunnerClient>(
+    client: &C,
+    db: &ContextDb,
+    job: &Job,
+    stage: &str,
+    sessions: Arc<Sessions>,
+    authority: Live,
+) -> Outcome {
+    let marker = Arc::new(sessions.memory_job());
+    LIVE_PACK
+        .scope(
+            authority,
+            SESSION_STOPS.scope(
+                sessions,
+                STOP_JOB.scope(marker, async {
+                    let Some(working) = Working::claim(db, stage) else {
+                        return Outcome::InFlight;
+                    };
+                    match recover_one(client, db, job, stage).await {
+                        Ok(Some(wait)) => return Outcome::after_wait(wait),
+                        Err(_) => return Outcome::InFlight,
+                        Ok(None) => {}
+                    }
+                    let rebuilt = db
+                        .with_connection(|conn| stage_row(conn, stage))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|row| {
+                            row.request.get("itemsHeldForPackChange").is_some()
+                                && row.request[PACK_DIGEST].as_str()
+                                    == Some(job.continuation.prompts.digest.as_str())
+                        });
+                    drop(working);
+                    if rebuilt && job.memory_enabled {
+                        send(client, db, job).await.unwrap_or_else(Outcome::Failed)
+                    } else {
+                        Outcome::NothingToSend
+                    }
+                }),
+            ),
+        )
         .await
 }
 
@@ -2851,7 +3175,12 @@ async fn prepare(
     lexical_source: Option<Connection>,
 ) -> Result<Option<Reserved>, String> {
     let workspace = rule.as_ref().map(|rule| rule.workspace.as_str());
-    let reader = memory_reader(&Expected::from_prompts(&job.continuation.prompts));
+    let expected = Expected::from_prompts(&job.continuation.prompts);
+    let generation = visibility::generation();
+    let Ok((reader, reader_digest)) = reader_for_send(&expected) else {
+        log_pack_drop(&carrier.owner, facts.len());
+        return Ok(None);
+    };
     // One query embedding per fact, under the provider's current model.
     let mut prompt_facts = BTreeMap::new();
     let mut lexical_only = false;
@@ -2913,8 +3242,24 @@ async fn prepare(
     if stop_session::stopping() {
         return Ok(None);
     }
-    db.with_connection(|conn| reserve(conn, job, carrier, facts, &prompt_facts, lexical_only, rule))
-        .map_err(|error| error.to_string())
+    if !may_send(&expected, reader_digest.as_deref(), generation) {
+        log_pack_drop(&carrier.owner, facts.len());
+        return Ok(None);
+    }
+    db.with_connection(|conn| {
+        reserve(
+            conn,
+            job,
+            carrier,
+            facts,
+            &prompt_facts,
+            lexical_only,
+            rule,
+            &reader,
+            (reader_digest, generation),
+        )
+    })
+    .map_err(|error| error.to_string())
 }
 
 async fn send<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Result<Outcome, String> {
@@ -2928,6 +3273,27 @@ async fn send<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Result<
 }
 
 async fn send_preparing<C: RunnerClient>(
+    client: &C,
+    db: &ContextDb,
+    job: &Job,
+) -> Result<Outcome, String> {
+    let expected = Expected::from_prompts(&job.continuation.prompts);
+    let generation = visibility::generation();
+    let before = reader_for_send(&expected).ok().map(|(_, digest)| digest);
+    let outcome = send_preparing_once(client, db, job).await?;
+    let after = reader_for_send(&expected).ok().map(|(_, digest)| digest);
+    if matches!(outcome, Outcome::NothingToSend | Outcome::Skipped(CHANGED))
+        && after.is_some()
+        && (generation != visibility::generation() || before != after)
+    {
+        // The child's pack is still compatible. Re-read everything under
+        // the new authority instead of reusing the withdrawn prompt.
+        return send_preparing_once(client, db, job).await;
+    }
+    Ok(outcome)
+}
+
+async fn send_preparing_once<C: RunnerClient>(
     client: &C,
     db: &ContextDb,
     job: &Job,
@@ -2946,6 +3312,8 @@ async fn send_preparing<C: RunnerClient>(
     let Some(reserved) = reserved else {
         return Ok(if stop_session::stopping() {
             Outcome::Stopped
+        } else if reader_for_send(&Expected::from_prompts(&job.continuation.prompts)).is_err() {
+            Outcome::Skipped(CHANGED)
         } else {
             Outcome::NothingToSend
         });
@@ -2994,8 +3362,21 @@ async fn send_claimed<C: RunnerClient>(
         carrier.language.as_deref(),
         &job.continuation.prompts.categories,
     );
+    let expected = Expected::from_prompts(&job.continuation.prompts);
+    let authorize = || {
+        may_send(
+            &expected,
+            reserved.reader_digest.as_deref(),
+            reserved.generation,
+        )
+    };
+    let record = |send: &str, submission: Option<&str>| {
+        record_transport(db, &reserved.stage, send, submission)
+    };
+    let mut fence = run::SendFence::new(&authorize);
+    fence.record = Some(&record);
     let reply = match carrier
-        .send(
+        .send_guarded(
             client,
             db,
             &carrier.child,
@@ -3005,11 +3386,16 @@ async fn send_claimed<C: RunnerClient>(
                 scoring_only: reserved.scoring_only,
             },
             &system,
+            Some(fence),
         )
         .await
         .map_err(SummaryError::split_stop)
     {
         Ok(reply) => reply,
+        Err((SummaryError::PackChanged, _)) => {
+            revoke_for_pack(db, &reserved.stage, &carrier.owner, reserved.facts.len())?;
+            return Ok(Outcome::Skipped(CHANGED));
+        }
         Err((SummaryError::Uncertain(_) | SummaryError::StoppedBeforeSend, _)) => {
             return Ok(Outcome::InFlight)
         }

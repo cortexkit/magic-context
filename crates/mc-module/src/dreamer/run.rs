@@ -41,7 +41,7 @@ use crate::routing::{self, DreamDemand, Router, DREAM_OUTPUT_TOKENS};
 use crate::summary::account_wait::{AccountWait, Reselect, SendKind};
 use crate::summary::fit::Window;
 use crate::summary::run::{
-    now_ms, send_and_wait_recorded, send_and_wait_stepped, Ended, Model, PlanRun, Reply,
+    now_ms, send_and_wait_guarded, send_and_wait_recorded, Ended, Model, PlanRun, Reply, SendFence,
     SummaryError,
 };
 
@@ -139,6 +139,7 @@ pub enum TaskError {
     AccountWait(AccountWait, Option<Box<StepUsage>>),
     /// A send spent the balance, leaving none for a retry, fallback or finalize.
     BudgetStopped(Option<StepUsage>),
+    PackChanged(Option<StepUsage>),
     Failed {
         error: String,
         usage: Option<StepUsage>,
@@ -176,6 +177,7 @@ impl std::fmt::Display for TaskError {
                 None => write!(f, "waiting on an account: {}", wait.code),
             },
             Self::BudgetStopped(_) => f.write_str("the task's token budget is spent"),
+            Self::PackChanged(_) => f.write_str("pack changed"),
             Self::Failed { error, .. } => f.write_str(error),
             Self::Skipped(skipped) => write!(f, "skipped at the step cap: {}", skipped.reason),
         }
@@ -211,7 +213,16 @@ pub async fn run<C: RunnerClient + Router>(
     job: &TaskRun<'_>,
     task: &dyn TaskInput,
 ) -> Result<TaskReply, TaskError> {
-    run_inner(client, job, Some(task), None).await
+    run_inner(client, job, Some(task), None, None).await
+}
+
+pub(super) async fn run_guarded<C: RunnerClient + Router>(
+    client: &C,
+    job: &TaskRun<'_>,
+    task: &dyn TaskInput,
+    fence: SendFence<'_>,
+) -> Result<TaskReply, TaskError> {
+    run_inner(client, job, Some(task), None, Some(fence)).await
 }
 
 pub(super) enum LabEnd {
@@ -244,7 +255,7 @@ pub(super) async fn run_lab<C: RunnerClient + Router>(
         capped: false,
         deadline,
     };
-    let result = run_inner(client, job, None, Some(&mut lab)).await;
+    let result = run_inner(client, job, None, Some(&mut lab), None).await;
     if lab.capped {
         return Err(LabEnd::StepCap);
     }
@@ -275,6 +286,7 @@ async fn run_inner<C: RunnerClient + Router>(
     job: &TaskRun<'_>,
     task: Option<&dyn TaskInput>,
     mut lab: Option<&mut LabRun<'_>>,
+    fence: Option<SendFence<'_>>,
 ) -> Result<TaskReply, TaskError> {
     let deadline = lab.as_ref().map_or_else(
         || tokio::time::Instant::now() + RUN_TIMEOUT,
@@ -619,8 +631,10 @@ async fn run_inner<C: RunnerClient + Router>(
             // the run already started instead of starting a second one.
             let send_id = child.session.session.clone();
             let mut spent = None;
-            let sent =
-                send_and_wait_stepped(client, &child, &send_id, &prompt, &how, &mut spent).await;
+            let sent = send_and_wait_guarded(
+                client, &child, &send_id, &prompt, &how, &mut spent, None, fence,
+            )
+            .await;
             retain_usage(&mut usage, &mut reports, send_id.clone(), spent);
             let sent = match (sent, cap) {
                 // A run that reached the task's step cap answers once more in
@@ -641,6 +655,7 @@ async fn run_inner<C: RunnerClient + Router>(
                         &send_id,
                         &how,
                         &mut spent,
+                        fence,
                     )
                     .await;
                     retain_usage(
@@ -651,7 +666,11 @@ async fn run_inner<C: RunnerClient + Router>(
                     );
                     let (last, usable) = match finalized {
                         Ok(answered) => answered,
-                        Err(wait) => break Err(AttemptError::Wait(wait)),
+                        Err(AttemptError::Wait(wait)) => break Err(AttemptError::Wait(wait)),
+                        Err(_) => {
+                            report(Outcome::Cancelled, &reports).await;
+                            return Err(TaskError::PackChanged(batch_usage(usage)));
+                        }
                     };
                     let reply = TaskReply {
                         text: last.text,
@@ -738,6 +757,10 @@ async fn run_inner<C: RunnerClient + Router>(
                 },
                 Err(SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait)) => {
                     break Err(AttemptError::Wait(wait));
+                }
+                Err(SummaryError::PackChanged) => {
+                    report(Outcome::Cancelled, &reports).await;
+                    return Err(TaskError::PackChanged(batch_usage(usage)));
                 }
                 Err(SummaryError::Uncertain(error)) => {
                     report(Outcome::Failed, &reports).await;
@@ -870,6 +893,7 @@ fn waiting(
 /// same conversation and plan, with [`FINALIZE_STEPS`] steps. Its reply, and
 /// whether `task` can use it; a failed send counts as an answer it can't
 /// use. An account wait or a send that never ran is returned as the wait.
+#[allow(clippy::too_many_arguments)]
 async fn finalize<C: RunnerClient>(
     client: &C,
     task: &dyn TaskInput,
@@ -878,7 +902,8 @@ async fn finalize<C: RunnerClient>(
     send_id: &str,
     how: &Model<'_>,
     usage: &mut Option<StepUsage>,
-) -> Result<(Reply, Result<(), String>), AccountWait> {
+    fence: Option<SendFence<'_>>,
+) -> Result<(Reply, Result<(), String>), AttemptError> {
     let plan = how.plan.map(|plan| PlanRun {
         plan: plan.plan.clone(),
         max_steps: FINALIZE_STEPS,
@@ -900,7 +925,7 @@ async fn finalize<C: RunnerClient>(
         attribution: how.attribution,
     };
     let send_id = format!("{send_id}:finalize");
-    match send_and_wait_stepped(client, child, &send_id, message, &how, usage).await {
+    match send_and_wait_guarded(client, child, &send_id, message, &how, usage, None, fence).await {
         Ok(ended) if ended.step_capped => Ok((
             ended.reply,
             Err("it asked for another read instead of answering".into()),
@@ -912,7 +937,13 @@ async fn finalize<C: RunnerClient>(
             let usable = task.accepts(&reply.text);
             Ok((reply, usable))
         }
-        Err(SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait)) => Err(wait),
+        Err(SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait)) => {
+            Err(AttemptError::Wait(wait))
+        }
+        Err(SummaryError::PackChanged) => Err(AttemptError::Failed {
+            error: "pack changed".into(),
+            request_specific: false,
+        }),
         Err(error) => Ok((
             Reply {
                 text: String::new(),

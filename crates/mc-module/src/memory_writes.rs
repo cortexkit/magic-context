@@ -181,15 +181,25 @@ pub(crate) fn memory_by_hash_at(
     category_id: &str,
     hash: &str,
 ) -> rusqlite::Result<Option<MemoryRow>> {
-    conn.query_row(
-        &format!(
-            "SELECT {ROW_COLUMNS} FROM memories
-              WHERE level = ?1 AND owner_id = ?2 AND category = ?3 AND normalized_hash = ?4
-              ORDER BY COALESCE(status, 'active') NOT IN ('active', 'permanent'), id LIMIT 1"
-        ),
-        params![owner.kind, owner.id, category_id, hash],
-        row,
-    )
+    memory_by_hash_as(conn, owner, category_id, hash, None)
+}
+
+fn memory_by_hash_as(
+    conn: &Connection,
+    owner: &Owner,
+    category_id: &str,
+    hash: &str,
+    reader: Option<&crate::memory_profile::visibility::Reader>,
+) -> rusqlite::Result<Option<MemoryRow>> {
+    let visibility = reader.map_or("", |_| "AND mc_memory_visible(category, sensitive, ?5)");
+    let chain = reader.map(crate::memory_profile::visibility::Reader::sql_arg);
+    let binds: [&dyn rusqlite::ToSql; 5] = [&owner.kind, &owner.id, &category_id, &hash, &chain];
+    conn.prepare_cached(&format!(
+        "SELECT {ROW_COLUMNS} FROM memories
+          WHERE level = ?1 AND owner_id = ?2 AND category = ?3 AND normalized_hash = ?4 {visibility}
+          ORDER BY COALESCE(status, 'active') NOT IN ('active', 'permanent'), id LIMIT 1"
+    ))?
+    .query_row(&binds[..if chain.is_some() { 5 } else { 4 }], row)
     .optional()
 }
 
@@ -213,13 +223,89 @@ fn cross_category_match(
     category_id: &str,
     hash: &str,
     content: &str,
+    reader: Option<&crate::memory_profile::visibility::Reader>,
 ) -> rusqlite::Result<Option<i64>> {
+    if let Some(reader) = reader {
+        let query = CROSS_CATEGORY_LOOKUP.replace(
+            " ORDER BY m.id",
+            " AND mc_memory_visible(m.category, m.sensitive, ?6) ORDER BY m.id",
+        );
+        return tx
+            .query_row(
+                &query,
+                params![
+                    owner.kind,
+                    owner.id,
+                    category_id,
+                    hash,
+                    content,
+                    reader.sql_arg()
+                ],
+                |row| row.get(0),
+            )
+            .optional();
+    }
     tx.query_row(
         CROSS_CATEGORY_LOOKUP,
         params![owner.kind, owner.id, category_id, hash, content],
         |row| row.get(0),
     )
     .optional()
+}
+
+pub(crate) const TEXT_ALREADY_STORED: &str = "not saved: this text is already stored";
+
+fn agent_key_conflict(error: rusqlite::Error, has_reader: bool) -> rusqlite::Error {
+    if has_reader
+        && matches!(&error, rusqlite::Error::SqliteFailure(code, _) if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
+    {
+        // A readable collision has already been checked. The unique index
+        // can still refuse a collision the caller could not look up.
+        crate::memory_levels::refuse(TEXT_ALREADY_STORED)
+    } else {
+        error
+    }
+}
+
+/// A derived row keeps every source's sensitivity, including when a source
+/// survives the rewrite. Run before recording the new row in undo history.
+pub(crate) fn inherit_sensitivity(
+    tx: &Transaction<'_>,
+    target: i64,
+    sources: &[i64],
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE memories SET sensitive = 1 WHERE id = ?1 AND sensitive = 0 AND EXISTS (
+           SELECT 1 FROM memories WHERE id IN (SELECT value FROM json_each(?2)) AND sensitive = 1
+         )",
+        params![
+            target,
+            serde_json::to_string(sources).expect("ids serialize")
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn background_category_allowed(
+    tx: &Transaction<'_>,
+    sources: &[i64],
+    category: &str,
+) -> rusqlite::Result<bool> {
+    let mut statement = tx.prepare_cached(
+        "SELECT category, sensitive FROM memories WHERE id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let mut rows = statement.query([serde_json::to_string(sources).expect("ids serialize")])?;
+    while let Some(row) = rows.next()? {
+        let prior: String = row.get(0)?;
+        if !crate::memory_profile::visibility::background_move_allowed(
+            &prior,
+            row.get(1)?,
+            category,
+        ) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -674,6 +760,17 @@ pub fn save_at(
     category: &str,
     content: &str,
 ) -> rusqlite::Result<Receipt> {
+    save_at_as(conn, who, level, category, content, None)
+}
+
+pub(crate) fn save_at_as(
+    conn: &mut Connection,
+    who: &Writer,
+    level: SaveLevel,
+    category: &str,
+    content: &str,
+    reader: Option<&crate::memory_profile::visibility::Reader>,
+) -> rusqlite::Result<Receipt> {
     let key = decision_key();
     let tx = immediate(conn)?;
     let pending = |tx: &Transaction,
@@ -718,7 +815,7 @@ pub fn save_at(
             }
         },
     };
-    let matched = memory_by_hash_at(&tx, &owner, &category_id, &hash)?;
+    let matched = memory_by_hash_as(&tx, &owner, &category_id, &hash, reader)?;
     if matched
         .as_ref()
         .is_some_and(|memory| memory.status == "archived")
@@ -728,7 +825,9 @@ pub fn save_at(
         return Ok(receipt);
     }
     if matched.is_none() {
-        if let Some(cross) = cross_category_match(&tx, &owner, &category_id, &hash, content)? {
+        if let Some(cross) =
+            cross_category_match(&tx, &owner, &category_id, &hash, content, reader)?
+        {
             let receipt = pending(&tx, "cross_category_match", Some(cross))?;
             tx.commit()?;
             return Ok(receipt);
@@ -758,7 +857,8 @@ pub fn save_at(
                 who.session,
                 "agent",
                 Some(50),
-            )?;
+            )
+            .map_err(|error| agent_key_conflict(error, reader.is_some()))?;
             crate::memory_line::stamp(&tx, memory.id, who.line)?;
             memory
         }
@@ -966,7 +1066,7 @@ pub(crate) fn mutate_as(
     };
     let duplicate = match (&hash, operation) {
         (Some(hash), Operation::Update | Operation::Merge) => {
-            memory_by_hash_at(&tx, &first_owner, &category_id, hash)?
+            memory_by_hash_as(&tx, &first_owner, &category_id, hash, reader)?
                 .filter(|memory| matches!(memory.status.as_str(), "active" | "permanent"))
         }
         _ => None,
@@ -1020,7 +1120,8 @@ pub(crate) fn mutate_as(
                 content,
                 hash.as_deref().expect("checked"),
                 Some((&category_id, &category)),
-            )?;
+            )
+            .map_err(|error| agent_key_conflict(error, reader.is_some()))?;
             // The agent wrote the new text in its session, on its line.
             crate::memory_line::stamp(&tx, first.id, who.line)?;
             canonical = get_memory(&tx, first.id)?;
@@ -1069,12 +1170,19 @@ pub(crate) fn mutate_as(
                         who.session,
                         "agent",
                         None,
-                    )?
+                    )
+                    .map_err(|error| agent_key_conflict(error, reader.is_some()))?
                 }
             };
             if survivor.content != content || survivor.normalized_hash != hash {
-                update_content(&tx, survivor.id, content, hash)?;
+                update_content(&tx, survivor.id, content, hash)
+                    .map_err(|error| agent_key_conflict(error, reader.is_some()))?;
             }
+            inherit_sensitivity(
+                &tx,
+                survivor.id,
+                &sources.iter().map(|source| source.id).collect::<Vec<_>>(),
+            )?;
             let mut merged_from: std::collections::BTreeSet<i64> =
                 sources.iter().map(|source| source.id).collect();
             for source in &sources {

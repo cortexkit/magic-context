@@ -339,6 +339,8 @@ pub struct Session {
     nudges: crate::nudges::State,
     reminder_records: ReminderRecords,
     reminder_status_log: reminders::StatusLog,
+    next_held_turn_two_check_ms: i64,
+    held_turn_two_check_generation: u64,
     reduce_reminder_plan: reminders::ReduceReminderPlan,
     /// When the session last got a clock note, and whether its plan refused
     /// one ([`crate::clock_note`]).

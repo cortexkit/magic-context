@@ -133,6 +133,53 @@ fn locks(db: &ContextDb) -> i64 {
     .unwrap()
 }
 
+#[tokio::test]
+async fn pack_switch_during_second_batch_admission_replans_with_remaining_budget() {
+    let (_dir, db) = store();
+    let engine = engine(2);
+    let old = profile();
+    let context = crate::memory_profile::visibility_tests::coding_child_context().await;
+    let new = Arc::new(crate::memory_profile::prompt_profile(Some(&context)).unwrap());
+    assert_ne!(old.digest, new.digest);
+    let settings = Settings {
+        budget_tokens: 100_000,
+        ..Settings::default()
+    };
+    engine.see_project(&db, PROJECT, FOLDER, old, &settings, 1);
+    make_due(&db);
+    let mut client = Client::new(
+        &["p/a"],
+        &[Ends::Spent("ok", 45_000), Ends::Spent("ok", 55_000)],
+    );
+    let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    client.before_child_temperature = Some(Box::new({
+        let (engine, db, settings, probes) =
+            (engine.clone(), db.clone(), settings.clone(), probes.clone());
+        move |_| {
+            if probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                engine.see_project(&db, PROJECT, FOLDER, new.clone(), &settings, now_ms());
+            }
+        }
+    }));
+    let client = Arc::new(client);
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
+    assert_eq!(
+        client.sends.lock().unwrap().len(),
+        1,
+        "the held second input was sent"
+    );
+    assert_eq!(runs(&db)[0].1.as_deref(), Some("pack_changed"));
+    assert_eq!(runs(&db)[0].3, 1, "the committed first batch was lost");
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms() + 1)
+        .settled(&engine)
+        .await;
+    assert_eq!(client.sends.lock().unwrap().len(), 2);
+    assert_eq!(runs(&db)[1].1.as_deref(), Some("budget_stopped"));
+    assert_eq!(runs(&db)[1].3, 1);
+}
+
 #[test]
 fn a_project_gets_a_schedule_for_each_task_its_profile_declares_and_the_module_runs() {
     let (_dir, db) = store();
@@ -1029,6 +1076,14 @@ async fn nightly_restart_pause_is_cancelled_at_the_same_deadline_as_an_active_ru
         let mut status = RunStatus::new(state);
         status.reason = reason;
         client.status = Some(status);
+        engine.see_project(
+            &db,
+            &owner.owner_id,
+            FOLDER,
+            profile.clone(),
+            &settings,
+            now_ms(),
+        );
         let start = tokio::time::Instant::now();
         let end = engine
             .run_task(

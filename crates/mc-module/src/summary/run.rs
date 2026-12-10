@@ -675,6 +675,8 @@ pub enum SummaryError {
     Uncertain(String),
     /// A session stop reached the stage before it issued this send.
     StoppedBeforeSend,
+    /// The input was built for a memory pack the recipient no longer runs.
+    PackChanged,
     /// The stop ended this wait. The inner error carries deadline bookkeeping,
     /// not a failure read from the runner.
     SessionStopped(Box<SummaryError>),
@@ -716,6 +718,7 @@ impl std::fmt::Display for SummaryError {
             | Self::RetryableSend { error, .. } => f.write_str(error),
             Self::RunFailed(error) => error.fmt(f),
             Self::StoppedBeforeSend => f.write_str("the session stopped before the send"),
+            Self::PackChanged => f.write_str("pack changed"),
             Self::SessionStopped(_) => f.write_str("the session stopped the summary"),
         }
     }
@@ -903,7 +906,9 @@ impl From<SummaryError> for Failure {
             | SummaryError::RetryableSend { error, .. } => Self::Failed(error),
             SummaryError::RunFailed(error) => Self::Failed(error.to_string()),
             SummaryError::Uncertain(error) => Self::Uncertain(error),
-            SummaryError::StoppedBeforeSend => Self::Stopped(Box::new(error)),
+            SummaryError::StoppedBeforeSend | SummaryError::PackChanged => {
+                Self::Stopped(Box::new(error))
+            }
             SummaryError::SessionStopped(error) => Self::Stopped(error),
             SummaryError::PaidThenWait { error, wait } => Self::PaidThenWait { error, wait },
         }
@@ -1809,7 +1814,7 @@ pub(super) async fn send_reply<C: RunnerClient>(
     dispatch: Option<&turn_one::Dispatch<'_>>,
 ) -> Result<String, CallError> {
     let reply = send_and_wait_inner(
-        client, child, send_id, prompt, how, usage, observed, dispatch,
+        client, child, send_id, prompt, how, usage, observed, dispatch, None,
     )
     .await?
     .completed()?;
@@ -1997,7 +2002,7 @@ pub(crate) async fn send_and_wait_stepped<C: RunnerClient>(
     how: &Model<'_>,
     usage: &mut Option<StepUsage>,
 ) -> Result<Ended, SummaryError> {
-    send_and_wait_with_usage(client, child, send_id, prompt, how, usage, None).await
+    send_and_wait_guarded(client, child, send_id, prompt, how, usage, None, None).await
 }
 
 /// What an experiment can prove about its send, independently of whether it
@@ -2059,10 +2064,39 @@ pub(crate) async fn send_and_wait_recorded<C: RunnerClient>(
     usage: &mut Option<StepUsage>,
     reported: &mut ObservedSend,
 ) -> Result<Ended, SummaryError> {
-    send_and_wait_with_usage(client, child, send_id, prompt, how, usage, Some(reported)).await
+    send_and_wait_guarded(
+        client,
+        child,
+        send_id,
+        prompt,
+        how,
+        usage,
+        Some(reported),
+        None,
+    )
+    .await
 }
 
-async fn send_and_wait_with_usage<C: RunnerClient>(
+#[derive(Clone, Copy)]
+pub(crate) struct SendFence<'a> {
+    authorize: &'a (dyn Fn() -> bool + Sync),
+    pub(crate) record: Option<SendRecord<'a>>,
+}
+type SendRecord<'a> = &'a (dyn Fn(&str, Option<&str>) -> bool + Sync);
+
+impl<'a> SendFence<'a> {
+    pub(crate) fn new(authorize: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        Self {
+            authorize,
+            record: None,
+        }
+    }
+}
+
+/// A checked input's authority can change while the runner's capabilities
+/// are being read. Admit the input only after those reads finish.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_and_wait_guarded<C: RunnerClient>(
     client: &C,
     child: &Child,
     send_id: &str,
@@ -2070,8 +2104,13 @@ async fn send_and_wait_with_usage<C: RunnerClient>(
     how: &Model<'_>,
     usage: &mut Option<StepUsage>,
     observed: Option<&mut ObservedSend>,
+    fence: Option<SendFence<'_>>,
 ) -> Result<Ended, SummaryError> {
-    match send_and_wait_inner(client, child, send_id, prompt, how, usage, observed, None).await {
+    match send_and_wait_inner(
+        client, child, send_id, prompt, how, usage, observed, None, fence,
+    )
+    .await
+    {
         Ok(reply) => Ok(reply),
         Err(CallError::Summary(error)) => Err(error),
         Err(CallError::HostRefused(error)) => Err(error),
@@ -2091,6 +2130,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
     usage: &mut Option<StepUsage>,
     mut reported: Option<&mut ObservedSend>,
     dispatch: Option<&turn_one::Dispatch<'_>>,
+    fence: Option<SendFence<'_>>,
 ) -> Result<Ended, CallError> {
     if tokio::time::Instant::now() >= how.deadline {
         return Err(TIMED_OUT.to_owned().into());
@@ -2213,6 +2253,30 @@ async fn send_and_wait_inner<C: RunnerClient>(
             }
             return Err(SummaryError::Failed(TIMED_OUT.into()).into());
         }
+        if let Some(record) = fence.and_then(|fence| fence.record) {
+            if !record(&request.send_id, None) {
+                return Err(
+                    SummaryError::Uncertain("recording the guarded send failed".into()).into(),
+                );
+            }
+        }
+        if fence.is_some_and(|fence| !(fence.authorize)()) {
+            if pending {
+                let withdrawn = queued_timeout(
+                    client,
+                    child,
+                    submission.as_deref(),
+                    how.send,
+                    reading.as_ref(),
+                )
+                .await;
+                observe_withdrawal(reported.as_deref_mut(), &withdrawn);
+                if !matches!(withdrawn.bookkeeping(), SummaryError::NeverRan(_)) {
+                    return Err(withdrawn.into());
+                }
+            }
+            return Err(SummaryError::PackChanged.into());
+        }
         if let Some(observed) = reported.as_deref_mut() {
             observed.sent_at.get_or_insert_with(now_ms);
         }
@@ -2289,6 +2353,13 @@ async fn send_and_wait_inner<C: RunnerClient>(
             reply.state.as_str(),
             states::ACTIVE | send_states::PENDING | send_states::FINISHED
         );
+        if let Some((id, record)) = reply
+            .submission_id
+            .as_deref()
+            .zip(fence.and_then(|fence| fence.record))
+        {
+            record(&request.send_id, Some(id));
+        }
         // A re-send can find a run the runner paused on restart. That run
         // continues later, so follow its ID instead of starting another run.
         // The run reads, not the send reply, decide what the pause means.

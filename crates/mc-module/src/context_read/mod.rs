@@ -86,6 +86,7 @@ impl ContextRead {
         config: Arc<Config>,
         projects: Projects,
         gate: Arc<crate::agent_data::Gate>,
+        packs: Arc<crate::memory_profile::Loader>,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<Command>();
         #[cfg(test)]
@@ -104,6 +105,7 @@ impl ContextRead {
                     config,
                     projects,
                     gate,
+                    packs,
                 };
                 while let Ok(command) = rx.recv() {
                     match command {
@@ -194,6 +196,7 @@ struct Reader {
     projects: Projects,
     /// Sessions a move holds are refused before any store is read.
     gate: Arc<crate::agent_data::Gate>,
+    packs: Arc<crate::memory_profile::Loader>,
 }
 
 fn unavailable() -> Refusal {
@@ -452,6 +455,9 @@ impl Reader {
             .find(|(key, _)| key.harness == harness && key.session == session)
             .map(|(_, project)| project.clone());
         let mut conn = open(self.context.as_deref().ok_or_else(unavailable)?)?;
+        if purpose == Some("bias") {
+            crate::memory_profile::visibility::install_sql(&conn).map_err(|_| unavailable())?;
+        }
         let start = Instant::now();
         let tx = conn.transaction().map_err(|_| unavailable())?;
         if !known(&tx, harness, session).map_err(|_| unavailable())? {
@@ -473,7 +479,7 @@ impl Reader {
             })
         });
         let mut held = false;
-        let mut workspace_id: Option<String> = None;
+        let mut memory_context: Option<crate::memory_profile::MemoryContext> = None;
         let mut shown_summaries = None;
         let mut stretched_through = None;
         let (mut model, mut usable): (Option<String>, u64) = tx.query_row(
@@ -537,18 +543,25 @@ impl Reader {
             drop(statement);
             // The session's workspace is Entorhinal's, from the memory
             // context its Setup recorded; its workspace memories follow it.
-            let workspaces = store_tx
-                .prepare("SELECT json_extract(context,'$.workspace_id') FROM memory_contexts WHERE harness=?1 AND session=?2")
-                .and_then(|mut statement| {
-                    statement
-                        .query_map(params![harness, session], |row| row.get::<_, Option<String>>(0))?
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .map_err(|_| unavailable())?;
-            if workspaces.len() > 1 {
-                return Err(unavailable());
+            if purpose == Some("bias") {
+                let contexts = store_tx
+                    .prepare("SELECT context FROM memory_contexts WHERE harness=?1 AND session=?2")
+                    .and_then(|mut statement| {
+                        statement
+                            .query_map(params![harness, session], |row| row.get::<_, String>(0))?
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .map_err(|_| unavailable())?;
+                if contexts.len() > 1 {
+                    return Err(unavailable());
+                }
+                memory_context = contexts
+                    .first()
+                    .and_then(|json| serde_json::from_str(json).ok());
+                if let Some(context) = &mut memory_context {
+                    crate::memory_profile::project::attach_loaded(context, &self.packs);
+                }
             }
-            workspace_id = workspaces.into_iter().next().flatten();
             store_tx.rollback().map_err(|_| unavailable())?;
         }
         // A session whose state ck-mc keeps in sessions.db learns its project only
@@ -573,15 +586,22 @@ impl Reader {
         };
         match purpose {
             Some("bias") => {
-                if let Some(project) = &snapshot.project {
+                if let Some((project, reader)) = snapshot.project.as_ref().zip(
+                    crate::memory_profile::visibility::Reader::checked_for_session(
+                        memory_context.as_ref(),
+                    ),
+                ) {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |time| time.as_millis() as i64);
-                    snapshot.memories = crate::head_memories::read_rows(
+                    snapshot.memories = crate::head_memories::read_agent_rows(
                         &tx,
                         Some(&project.id),
-                        workspace_id.as_deref(),
+                        memory_context
+                            .as_ref()
+                            .and_then(|context| context.workspace_id.as_deref()),
                         now,
+                        &reader,
                     )
                     .map_err(|_| unavailable())?
                     .into_iter()

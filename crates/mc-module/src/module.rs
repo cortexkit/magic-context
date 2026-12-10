@@ -501,15 +501,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         config.link_synapse(&crate::embedding::synapse::Link::over(Arc::clone(&client)));
         let config = Arc::new(config);
         let session_projects = Arc::new(Mutex::new(HashMap::new()));
+        let packs = Arc::new(crate::memory_profile::Loader::default());
         let context_read = crate::context_read::ContextRead::new(
             db.as_ref().map(|d| d.path.clone()),
             store.as_ref().map(|s| s.path.clone()),
             config.clone(),
             session_projects.clone(),
             journal.gate().clone(),
+            packs.clone(),
         );
         let sharing = Arc::default();
-        let packs = Arc::default();
         let app_read = crate::app_read::AppRead::with_message_index(
             store.as_ref().map(|s| s.path.clone()),
             db.as_ref().map(|d| d.path.clone()),
@@ -3126,7 +3127,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             .await
                         {
                             if let Some(job) = session.turn_two_job(settings, continuation) {
-                                start_turn_two(&inner, own.clone(), job, session);
+                                start_turn_two(&inner, own.clone(), job, session, None);
                             }
                         }
                         publication_settled = !session.has_pending_publication();
@@ -3368,7 +3369,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                             session.turn_two_job(settings, continuation)
                                         })
                                     {
-                                        start_turn_two(&inner, own.clone(), job, session);
+                                        start_turn_two(&inner, own.clone(), job, session, None);
                                     }
                                 } else if let Some(request) =
                                     session.fire_wrapup_retry(settings, deadline, now)
@@ -3412,6 +3413,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 existing.restart_follow(settings, &inner.stop_sessions)
                             {
                                 start_summary(&inner, own.clone(), request, &held_key);
+                            }
+                            if let Some((stage, job)) = existing.held_turn_two_job(settings) {
+                                start_turn_two(&inner, own.clone(), job, existing, Some(stage));
                             }
                         }
                         _ => {
@@ -3460,6 +3464,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             {
                                 start_summary(&inner, own.clone(), request, &held_key);
                             }
+                            if let Some((stage, job)) = fresh.held_turn_two_job(settings) {
+                                start_turn_two(&inner, own.clone(), job, &fresh, Some(stage));
+                            }
                             session = Some(fresh);
                         }
                     },
@@ -3470,6 +3477,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 .await
                             {
                                 start_summary(&inner, own.clone(), request, &held_key);
+                            }
+                            if let Some((stage, job)) = session.held_turn_two_job(settings) {
+                                start_turn_two(&inner, own.clone(), job, session, Some(stage));
                             }
                         }
                     }
@@ -3487,7 +3497,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             if let Some(job) = continuation.and_then(|continuation| {
                                 session.turn_two_job(settings, continuation)
                             }) {
-                                start_turn_two(&inner, own.clone(), job, session);
+                                start_turn_two(&inner, own.clone(), job, session, None);
                             }
                             // A run that made progress is followed at once by
                             // the next one a numbers floor or a wrap-up still
@@ -4402,6 +4412,7 @@ fn start_turn_two<C: RunnerClient + Router + Send + Sync + 'static>(
     worker: mpsc::WeakUnboundedSender<Job>,
     job: crate::summary::two_pass::turn_two::Job,
     session: &Session,
+    held_stage: Option<String>,
 ) {
     let Some(db) = inner.db.clone() else {
         return;
@@ -4411,14 +4422,29 @@ fn start_turn_two<C: RunnerClient + Router + Send + Sync + 'static>(
     let authority = session.live_pack_authority();
     let inner = Arc::clone(inner);
     tokio::spawn(async move {
-        let outcome = crate::summary::two_pass::turn_two::run_live(
-            inner.client.as_ref(),
-            &db,
-            &job,
-            inner.stop_sessions.clone(),
-            authority,
-        )
-        .await;
+        let outcome = match held_stage {
+            Some(stage) => {
+                crate::summary::two_pass::turn_two::run_held_live(
+                    inner.client.as_ref(),
+                    &db,
+                    &job,
+                    &stage,
+                    inner.stop_sessions.clone(),
+                    authority,
+                )
+                .await
+            }
+            None => {
+                crate::summary::two_pass::turn_two::run_live(
+                    inner.client.as_ref(),
+                    &db,
+                    &job,
+                    inner.stop_sessions.clone(),
+                    authority,
+                )
+                .await
+            }
+        };
         // Turn two reserves and settles the project's candidate facts and
         // writes its memories; one notice after it covers all of them.
         db.changed(crate::app_read::Change::project_memories(&job.project));

@@ -68,6 +68,24 @@ After taking the serving lock, ck-mc uses `mc.db` if it exists. Otherwise it che
 
 Engram's `magic-context/context-db` entry keeps its ID. A backup generation can record either filename; Engram must validate that the entry is at least schema 106 and restore it to the current catalog path `mc.db`, not beside an existing `mc.db`. If an older module backup lands as `context.db` on an empty target, startup adopts it. A plugin store at schema 105 or earlier is not a valid restore for this entry.
 
+## Memory read limits
+
+Agent memory reads intersect ownership with the reader's checked memory-pack
+chain. The full-text index's relevance score (`bm25`) uses statistics from
+its whole corpus, including rows the reader cannot see. Hidden text and ids are not
+returned, but changes in term rarity can affect the order of readable rows.
+
+A same-owner, same-category write can still encounter SQLite's uniqueness
+constraint on the normalized text. For an unreadable match, the tool says
+`not saved: this text is already stored` without naming, describing or
+refreshing the other row. This is a residual signal for a caller who already
+guesses the text and filing category in the same owner.
+
+Person review checks the recorded package origin of pending observations
+before it reads them into a prompt. An observation without an origin counts
+as a base observation: no restricted pack existed before origins were
+recorded. The review's filing rules are unchanged.
+
 ## Moving a session to another machine
 
 `agent_data/` lets ck-mc take part when Entorhinal moves an agent to another machine (the `agent-data/v1` contract). Per runner session it carries, through Engram's session door (the per-session export and import that Engram runs for every module when an agent moves), the session's `mc.db` rows: summaries with their events, scores and facts, session notes, the project link, and the committed publications that still hold facts waiting for the summarizer's second turn. `sessions.db` state, search indexes and project memories stay behind; the runner carries its applied view, and ck-mc adopts it at the first Setup on the destination.

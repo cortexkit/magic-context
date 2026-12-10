@@ -1624,10 +1624,15 @@ fn hit(row: &Row, query: &str, score: f64) -> MessageHit {
         number: row.number,
         message_id: row.message_id.clone(),
         role: row.role.clone(),
-        content: excerpt::labeled_excerpt(&row.content, query).unwrap_or_else(|| {
-            let snippet = matched_snippet(&row.content, query, super::text::PREVIEW_LIMIT);
+        content: excerpt::labeled_excerpt(
+            &crate::pre_user::without_stored_hint(&row.content),
+            query,
+        )
+        .unwrap_or_else(|| {
+            let content = crate::pre_user::without_stored_hint(&row.content);
+            let snippet = matched_snippet(&content, query, super::text::PREVIEW_LIMIT);
             if snippet.is_empty() {
-                preview(&row.content)
+                preview(&content)
             } else {
                 snippet
             }

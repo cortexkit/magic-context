@@ -29,6 +29,17 @@ pub fn has_hint(text: &str) -> bool {
     text.contains("<ctx-search-hint>") || text.contains("<ctx-search-auto>")
 }
 
+/// A stored hint was rendered for the reader that received the prompt, not
+/// for a later reader of the transcript. Omit it only from derived inputs.
+pub(crate) fn without_stored_hint(text: &str) -> std::borrow::Cow<'_, str> {
+    static HINT: OnceLock<Regex> = OnceLock::new();
+    if !text.contains("<ctx-search-hint>") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    HINT.get_or_init(|| Regex::new(r"(?s)<ctx-search-hint>.*?</ctx-search-hint>").unwrap())
+        .replace_all(text, "")
+}
+
 /// What the person typed, for searching: system reminders, comments, markup
 /// and tag numbers removed, as the plugin cleans a prompt before embedding
 /// it, so plugin text never reaches the search or the embedding endpoint.

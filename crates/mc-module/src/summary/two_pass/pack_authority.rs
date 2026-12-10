@@ -10,6 +10,7 @@ use crate::memory_profile::{visibility::Reader, MemoryContext};
 
 pub(super) const PACK_DIGEST: &str = "memoryPackDigest";
 pub(super) const PACK_NAME: &str = "memoryPack";
+pub(super) const READER_DIGEST: &str = "memoryReaderDigest";
 pub(super) const REFUSED: &str = "memory_pack_refused";
 pub(super) const CHANGED: &str = "memory_pack_changed";
 
@@ -24,6 +25,8 @@ pub(crate) struct Live(Arc<RwLock<Current>>);
 impl Live {
     pub(crate) fn update(&self, context: &MemoryContext, authority: Option<&Authority>) {
         let profile = crate::memory_profile::prompt_profile(Some(context)).ok();
+        let reader = Reader::checked_for_session(Some(context));
+        let reader_digest = reader.as_ref().and(context.profile.digest.clone());
         let digest = profile.as_ref().map(|profile| profile.digest.clone());
         let compiled = profile
             .filter(|profile| profile.digest == CODING.1)
@@ -33,7 +36,8 @@ impl Live {
             compiled,
             refused: crate::memory_categories::refusal(context).is_some(),
             authority: authority.cloned(),
-            reader: Reader::for_session(Some(context)),
+            reader: reader.unwrap_or_default(),
+            reader_digest,
         };
         *self.0.write().expect("live memory authority") = next;
     }
@@ -55,6 +59,7 @@ pub(super) struct Current {
     pub compiled: Option<String>,
     pub authority: Option<Authority>,
     pub reader: Reader,
+    pub reader_digest: Option<String>,
     refused: bool,
 }
 
@@ -65,6 +70,7 @@ impl Default for Current {
             compiled: Some(CODING.0.clone()),
             authority: None,
             reader: Reader::default(),
+            reader_digest: None,
             refused: false,
         }
     }

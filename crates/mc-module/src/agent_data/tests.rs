@@ -445,6 +445,7 @@ async fn context_reads_are_refused_for_a_held_session_before_any_store_is_read()
         Arc::new(crate::pass::Settings::default().into()),
         Default::default(),
         journal.gate().clone(),
+        Default::default(),
     );
     let body = |session: &str| {
         serde_json::to_vec(&json!({"method": "context.summaries", "params": {

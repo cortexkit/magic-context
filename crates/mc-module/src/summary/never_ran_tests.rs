@@ -34,6 +34,9 @@ pub(crate) struct Client {
     pub(crate) cancels: Mutex<Vec<String>>,
     reports: Mutex<Vec<Outcome>>,
     pub(crate) report_bodies: Mutex<Vec<Value>>,
+    pub(crate) recorded_send_status: Option<SendReply>,
+    pub(crate) status_ids: Mutex<Vec<String>>,
+    pub(crate) retracted: Mutex<Vec<String>>,
 }
 
 impl Client {
@@ -68,11 +71,29 @@ impl Client {
             cancels: Mutex::new(Vec::new()),
             reports: Mutex::new(Vec::new()),
             report_bodies: Mutex::new(Vec::new()),
+            recorded_send_status: None,
+            status_ids: Mutex::new(Vec::new()),
+            retracted: Mutex::new(Vec::new()),
         }
     }
 }
 
 impl RunnerClient for Client {
+    async fn send_status(
+        &self,
+        _: &SessionRef,
+        request: cortexkit_role_llm_runner::send_status::SendStatusRequest,
+    ) -> Result<SendReply, ClientError> {
+        self.status_ids.lock().unwrap().push(request.send_id);
+        self.recorded_send_status
+            .clone()
+            .ok_or_else(|| ClientError::new("no send status"))
+    }
+
+    async fn retract_child_send(&self, _: &Child, submission: &str) -> Result<bool, ClientError> {
+        self.retracted.lock().unwrap().push(submission.into());
+        Ok(true)
+    }
     async fn entorhinal_call(
         &self,
         _: &SessionRef,

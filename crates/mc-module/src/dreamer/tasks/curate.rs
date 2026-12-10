@@ -1446,6 +1446,7 @@ impl CurateBatch {
             "dreamer",
             importance,
         )?;
+        crate::memory_writes::inherit_sensitivity(tx, written.id, replaced)?;
         if source.is_none() {
             tx.execute(
                 "UPDATE memories SET source_project_id = NULL WHERE id = ?1",
@@ -2070,6 +2071,7 @@ impl CurateBatch {
         }
         let survivor = match survivor {
             Some(id) => {
+                crate::memory_writes::inherit_sensitivity(tx, id, &ids)?;
                 if sources
                     .iter()
                     .any(|row| row.id == id && row.content != text)

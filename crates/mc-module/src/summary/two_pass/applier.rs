@@ -804,6 +804,13 @@ pub(super) fn commit_revision_as(
     };
     let survivor =
         get_memory(&tx, decision.survivor)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let source_ids: Vec<i64> = current.iter().map(|source| source.id).collect();
+    if !crate::memory_writes::background_category_allowed(&tx, &source_ids, &survivor.category_id)?
+    {
+        let receipt = failure(&tx, &request, "category_visibility_widened", false)?;
+        tx.commit()?;
+        return Ok(receipt);
+    }
     let survivor_importance: Option<i64> = tx.query_row(
         "SELECT importance FROM memories WHERE id = ?1",
         params![survivor.id],
@@ -961,6 +968,7 @@ pub(super) fn commit_revision_as(
         }
     }
     crate::memory_line::stamp(&tx, survivor_id, line.as_ref())?;
+    crate::memory_writes::inherit_sensitivity(&tx, survivor_id, &source_ids)?;
     let mut after: Vec<Option<Value>> = Vec::new();
     for source in &current {
         after.push(history_snapshot(&tx, source.id)?);

@@ -492,6 +492,7 @@ pub(crate) fn summary_error_class(error: &SummaryError) -> &'static str {
         SummaryError::NeverRan(_) => "never_ran",
         SummaryError::Uncertain(_) => "unconfirmed",
         SummaryError::StoppedBeforeSend | SummaryError::SessionStopped(_) => "stopped",
+        SummaryError::PackChanged => "pack_changed",
         SummaryError::RunFailed(_) | SummaryError::RetryableSend { .. } => "provider_error",
         SummaryError::Failed(message)
         | SummaryError::TranscriptReadWait(message)

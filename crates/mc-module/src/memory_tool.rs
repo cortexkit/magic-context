@@ -284,14 +284,21 @@ pub(crate) fn call_as(
             }
             match level {
                 Level::Project => {
-                    let receipt =
-                        memory_writes::save(conn, who, category, content).map_err(store)?;
+                    let receipt = memory_writes::save_at_as(
+                        conn,
+                        who,
+                        SaveLevel::Project,
+                        category,
+                        content,
+                        Some(reader),
+                    )
+                    .map_err(store)?;
                     Ok(Reply {
                         text: saved(&receipt, category, Level::Project),
                         changed: vec![Change::project_memories(who.project)],
                     })
                 }
-                Level::Workspace => write_workspace(conn, who, category, content),
+                Level::Workspace => write_workspace(conn, who, category, content, reader),
                 Level::Global => {
                     memory_writes::observe(conn, who, category, content, ordinal).map_err(store)?;
                     // The apps' global page counts the review's pending
@@ -385,6 +392,7 @@ fn write_workspace(
     who: &Writer,
     category: &str,
     content: &str,
+    reader: &crate::memory_profile::visibility::Reader,
 ) -> Result<Reply, String> {
     let Some(workspace) = who.workspace() else {
         return Err(
@@ -411,8 +419,15 @@ fn write_workspace(
         level: "workspace".into(),
         owner: workspace.to_owned(),
     };
-    let receipt = memory_writes::save_at(conn, who, SaveLevel::Workspace, category, content)
-        .map_err(|error| error.to_string())?;
+    let receipt = memory_writes::save_at_as(
+        conn,
+        who,
+        SaveLevel::Workspace,
+        category,
+        content,
+        Some(reader),
+    )
+    .map_err(|error| error.to_string())?;
     Ok(Reply {
         text: saved(&receipt, category, Level::Workspace),
         changed: vec![changed],

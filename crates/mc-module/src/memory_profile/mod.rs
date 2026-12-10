@@ -94,7 +94,8 @@ mod registry {
 
     /// Install `profile` for every later choice in this process.
     pub(crate) fn install(profile: Profile) {
-        super::visibility::remember_checked(&profile.packages);
+        super::visibility::remember_checked(&profile.packages)
+            .expect("distinct fixture namespaces");
         INSTALLED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

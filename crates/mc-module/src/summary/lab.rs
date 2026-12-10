@@ -377,6 +377,7 @@ impl<C: RunnerClient> Bench<'_, C> {
             &mut spent,
             Some(&mut observed),
             None,
+            None,
         )
         .await;
         if let Some(request) = observed.bench_request {

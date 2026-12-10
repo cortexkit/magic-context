@@ -18,6 +18,7 @@ use crate::child_scopes::{ChildScopes, WorkerScope};
 use crate::client::ClientError;
 use crate::routing::DREAM_DEMANDS;
 use crate::runner_capabilities::SessionRetention;
+use crate::summary::run::send_and_wait_stepped;
 use crate::summary::run::{send_and_wait, MAX_RETRIES};
 use cortexkit_role_llm_runner::tool_calls::{ToolCallsPage, ToolCallsRequest};
 
@@ -152,6 +153,7 @@ pub(crate) struct Client {
     pub(crate) max_output: Option<u64>,
     pub(crate) lab_verdicts_after: Mutex<Vec<serde_json::Value>>,
     pub(crate) lab_select_delay: Option<Duration>,
+    pub(crate) before_child_temperature: Option<Box<dyn Fn(&Child) + Send + Sync>>,
 }
 
 impl Client {
@@ -200,6 +202,7 @@ impl Client {
             max_output: None,
             lab_verdicts_after: Mutex::default(),
             lab_select_delay: None,
+            before_child_temperature: None,
         }
     }
 
@@ -213,6 +216,12 @@ impl Client {
 }
 
 impl RunnerClient for Client {
+    async fn child_temperature(&self, child: &Child) -> bool {
+        if let Some(before) = &self.before_child_temperature {
+            before(child);
+        }
+        false
+    }
     async fn child_tool_calls_available(&self, _: &Child) -> bool {
         self.tool_calls_available
     }

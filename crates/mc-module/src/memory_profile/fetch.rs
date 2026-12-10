@@ -660,7 +660,8 @@ impl Loader {
         if let Some(Entry::Chain(kept)) = state.touch(&key) {
             return Ok(kept.clone());
         }
-        super::visibility::remember_checked(&held.chain);
+        super::visibility::remember_checked(&held.chain)
+            .map_err(|refused| logged(&pack.id, Failure::refused_by(&pack.id, &refused)))?;
         state.keep(key, Entry::Chain(held.clone()));
         Ok(held)
     }

@@ -553,7 +553,7 @@ pub(super) fn resume_predecessor(
         return Ok(None);
     };
     let predecessor = match outcome.as_str() {
-        "waiting" => (status.as_deref() == Some("waiting")
+        "waiting" | "pack_changed" => (status.as_deref() == Some("waiting")
             && cron::next_due(&due.schedule, ended_at).is_none_or(|slot| due.next_due_at < slot))
         .then_some(Predecessor::Waiting(prior)),
         "interrupted" => (allow_interruptions && restart::is_retry(batches.as_deref(), due))

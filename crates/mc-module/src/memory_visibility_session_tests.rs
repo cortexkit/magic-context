@@ -213,6 +213,93 @@ async fn supplied_hidden_ids_answer_exactly_as_missing_ids() {
     }
 }
 
+fn seed_collision(session: &Session) -> &'static str {
+    let text = "Only keep this spelling in the private glossary.";
+    session.db.as_ref().unwrap().with_connection(|conn| {
+        for (id, sensitive, content) in [(301, true, text), (302, false, "A public glossary entry.")] {
+            conn.execute(
+                "INSERT INTO memories(id, level, owner_id, category, origin_category, content, sensitive,
+                   normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
+                 VALUES(?1, 'project', 'own', ?2, 'OPEN_FACTS', ?3, ?4, ?5, 1, 1, 1, 1)",
+                params![id, OPEN, content, sensitive, crate::memory_writes::normalized_hash(content)],
+            )?;
+        }
+        Ok::<_, rusqlite::Error>(())
+    }).unwrap();
+    text
+}
+
+#[tokio::test]
+async fn hidden_same_category_collision_only_returns_plain_refusal() {
+    declaring_context().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = head(dir.path());
+    let (_, client, _, _, _) = fixture();
+    session.set_memory_context(coding_context());
+    let text = seed_collision(&session);
+    let db = session.db.as_ref().unwrap().clone();
+    let stored = |id| {
+        db.with_connection(|conn| crate::memory_writes::get_memory(conn, id))
+            .unwrap()
+            .unwrap()
+    };
+    let before = (stored(301), stored(302));
+    let refusal = session
+        .tool(
+            &client,
+            &settings,
+            "ctx_memory",
+            &json!({"action":"update","ids":[302],"content":text}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal, "not saved: this text is already stored");
+    assert_eq!(before, (stored(301), stored(302)));
+}
+
+#[tokio::test]
+async fn a_reused_merge_survivor_inherits_source_sensitivity() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = head(dir.path());
+    let (_, client, _, _, _) = fixture();
+    session.set_memory_context(declaring_context().await);
+    seed_collision(&session);
+    let reply = session
+        .tool(
+            &client,
+            &settings,
+            "ctx_memory",
+            &json!({
+                "action":"merge","ids":[301,302],"content":"A public glossary entry."
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(reply.contains("canonical memory [ID: 302]"), "{reply}");
+    let sensitive = session
+        .db
+        .as_ref()
+        .unwrap()
+        .with_connection(|conn| {
+            conn.query_row("SELECT sensitive FROM memories WHERE id=302", [], |row| {
+                row.get::<_, bool>(0)
+            })
+        })
+        .unwrap();
+    assert!(sensitive);
+    session.set_memory_context(coding_context());
+    let reply = session
+        .tool(
+            &client,
+            &settings,
+            "ctx_memory",
+            &json!({"action":"get","ids":[302]}),
+        )
+        .await
+        .unwrap();
+    assert!(!reply.contains("A public glossary entry."), "{reply}");
+}
+
 #[tokio::test]
 async fn a_delta_cannot_name_a_hidden_baseline_row_or_successor() {
     declaring_context().await;

@@ -208,16 +208,29 @@ pub(crate) struct Candidate {
 /// past the cutoff is never read: the run's decay takes it out of review
 /// unreviewed, so its text is not needed, and a text that can't be decoded
 /// must not fail the run whose decay removes it.
+#[cfg(test)]
 pub(crate) fn pending_candidates(conn: &Connection, now: i64) -> rusqlite::Result<Vec<Candidate>> {
+    pending_candidates_as(conn, now, None)
+}
+
+fn pending_candidates_as(
+    conn: &Connection,
+    now: i64,
+    reader: Option<&crate::memory_profile::visibility::Reader>,
+) -> rusqlite::Result<Vec<Candidate>> {
     // An observation of a chat a retire closed is never shown to the model:
     // a parked delete may have left it stored.
+    let visibility = reader.map_or("", |_| "AND mc_observation_visible(origin_profile, ?2)");
+    let cutoff = decay_cutoff(now);
+    let chain = reader.map(crate::memory_profile::visibility::Reader::sql_arg);
+    let binds: [&dyn rusqlite::ToSql; 2] = [&cutoff, &chain];
     conn.prepare(&format!(
         "SELECT id, content, proposed_category, session_id FROM memory_observations
-          WHERE consumed_at IS NULL AND created_at >= ?1 AND NOT {}
+          WHERE consumed_at IS NULL AND created_at >= ?1 AND NOT {} {visibility}
           ORDER BY created_at, id",
         crate::retire::rows::closed_sql("memory_observations.session_id")
     ))?
-    .query_map([decay_cutoff(now)], |row| {
+    .query_map(&binds[..if chain.is_some() { 2 } else { 1 }], |row| {
         Ok(Candidate {
             id: row.get(0)?,
             content: row.get(1)?,
@@ -658,7 +671,7 @@ impl ReviewUserMemories {
             .with_connection(|conn| {
                 Ok::<_, rusqlite::Error>((
                     live_memories(conn, &context.memory_reader())?,
-                    pending_candidates(conn, now)?,
+                    pending_candidates_as(conn, now, Some(&context.memory_reader()))?,
                 ))
             })
             .map_err(|error| format!("reading the person's memories and observations: {error}"))?;
@@ -1198,6 +1211,14 @@ impl ReviewBatch {
             },
         };
         let rewritten = update.content != memory.content;
+        if let Some(category) = refile {
+            if !crate::memory_writes::background_category_allowed(tx, &[id], &category.id)? {
+                writes.drop(Kind::NotCovered.reason(format!(
+                    "{about}: the new category would widen who can read the memory"
+                )));
+                return Ok(());
+            }
+        }
         if !rewritten && refile.is_none() {
             writes.drop(Kind::NothingToDo.reason(format!("{about} changes nothing")));
             return Ok(());
@@ -1318,6 +1339,12 @@ impl ReviewBatch {
             });
             return Ok(());
         };
+        if !crate::memory_writes::background_category_allowed(tx, &[id], &category.id)? {
+            writes.drop(Kind::NotCovered.reason(format!(
+                "{about}: the new category would widen who can read the memory"
+            )));
+            return Ok(());
+        }
         let Some(before) = history_snapshot(tx, id)? else {
             writes.drop(Kind::NoUndo.reason(format!(
                 "{about}: the memory holds a row the undo history can't record"

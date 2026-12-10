@@ -605,6 +605,8 @@ async fn stop_session_reservation_rechecks_facts_selected_before_the_rest() {
                         &prompt_facts,
                         false,
                         None,
+                        &Reader::default(),
+                        (None, visibility::generation()),
                     )
                 })
                 .unwrap();

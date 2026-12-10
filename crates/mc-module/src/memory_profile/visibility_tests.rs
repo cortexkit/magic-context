@@ -76,10 +76,14 @@ async fn context(root: &Built, dependencies: &[&Built]) -> MemoryContext {
     let loader: Arc<Loader> = Arc::default();
     let mut files = vec![root];
     files.extend_from_slice(dependencies);
-    let context = request
+    request
         .unwrap()
         .finish(initial, &loader, Fake::serving(&files), far())
-        .await;
+        .await
+}
+
+pub(crate) async fn declaring_context() -> MemoryContext {
+    let context = context(&pack("read-visibility"), &[]).await;
     assert_eq!(
         context.profile.state, "resolved",
         "{:?}",
@@ -88,8 +92,43 @@ async fn context(root: &Built, dependencies: &[&Built]) -> MemoryContext {
     context
 }
 
-pub(crate) async fn declaring_context() -> MemoryContext {
-    context(&pack("read-visibility"), &[]).await
+pub(crate) async fn coding_child_context() -> MemoryContext {
+    let mut child = stacked(
+        "visibility-coding-child",
+        "1.0.0",
+        "@cortexkit/memory-swe",
+        "^1.0.0",
+    );
+    let mut env: Value = serde_json::from_slice(&child.files.remove("ck.json").unwrap()).unwrap();
+    env["body"]["role"] = json!("project");
+    let context = context(&build(env, child.files), &[]).await;
+    assert_eq!(
+        context.profile.state, "resolved",
+        "{:?}",
+        context.profile.pin
+    );
+    context
+}
+
+#[tokio::test]
+async fn namespace_collision_refuses_the_second_name_and_names_both() {
+    let first = pack("visibility-alias-refusal");
+    assert_eq!(context(&first, &[]).await.profile.state, "resolved");
+    let mut second = first.clone();
+    let mut env: Value = serde_json::from_slice(&second.files.remove("ck.json").unwrap()).unwrap();
+    env["name"] = json!("@acme/visibility-alias-refusal");
+    let result = context(&build(env, second.files), &[]).await;
+    assert_eq!(result.profile.state, "unavailable");
+    let pin = result.profile.pin.unwrap();
+    let reason = pin["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("@acme/memory-visibility-alias-refusal"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("@acme/visibility-alias-refusal"),
+        "{reason}"
+    );
 }
 
 fn allows(conn: &Connection, reader: &Reader, id: &str, sensitive: bool) -> bool {

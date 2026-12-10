@@ -753,7 +753,10 @@ fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
             runner_reads, agent_recorded, read_wait, witness, owed, refused_reads,
         ],
         by_handle: [live_move_gate, db, store],
-        not_compared: [view_validation, head_summaries, app_projection, live_pack_authority],
+        not_compared: [
+            view_validation, head_summaries, app_projection, live_pack_authority,
+            next_held_turn_two_check_ms, held_turn_two_check_generation,
+        ],
     );
     changed
 }
