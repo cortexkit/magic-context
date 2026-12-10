@@ -315,7 +315,7 @@ async fn the_consent_card_counts_what_a_chat_gets_and_nothing_a_pack_wrote() {
     };
     assert_eq!(
         compiled_card(1).await,
-        has("project ", 12, "12 background maintenance tasks")
+        has("project ", 12, "10 background maintenance tasks")
     );
     assert_eq!(
         compiled_card(0).await,
@@ -334,7 +334,7 @@ async fn the_consent_card_counts_what_a_chat_gets_and_nothing_a_pack_wrote() {
     let swe = compiled_at(1, "1.3.0");
     assert_eq!(
         card(&[&swe, &legal(|_| {})]).await,
-        "These 2 memory packs have 13 memory categories and 12 background maintenance tasks together. They build on @cortexkit/memory-base."
+        "These 2 memory packs have 13 memory categories and 10 background maintenance tasks together. They build on @cortexkit/memory-base."
     );
     // A pack's own words never reach its card.
     let wordy = legal(|env| {
@@ -437,7 +437,7 @@ async fn a_task_its_pack_turns_off_is_not_counted() {
     let off = crate::memory_profile::pack_fixtures::build(env, files);
     assert_eq!(
         card(&[&off]).await,
-        "This project memory pack has 12 memory categories and 11 background maintenance tasks. It builds on @cortexkit/memory-base, which brings 5 of the categories and 1 of the tasks."
+        "This project memory pack has 12 memory categories and 9 background maintenance tasks. It builds on @cortexkit/memory-base, which brings 5 of the categories and 1 of the tasks."
     );
 }
 

@@ -72,7 +72,7 @@ use super::tasks::verify::tests::replay_batch;
 use super::tasks::verify::{Decided, Read, Verify, VerifyBatch, VERIFY, VERIFY_BROAD};
 use crate::context_db::ContextDb;
 use crate::count::Counter;
-use crate::memory_profile::prompt_profile;
+use crate::memory_profile::legacy_swe;
 use crate::memory_writes::get_memory;
 use crate::routing::{DREAM_DEMANDS, DREAM_OUTPUT_TOKENS};
 use crate::summary::fit::Window;
@@ -259,7 +259,7 @@ fn write_requests(args: &Args) -> Value {
     let copy = out.join("store.db");
     copy_store(&args.store, &copy);
     let db = ContextDb::open(&copy).expect("open the store copy");
-    let profile = prompt_profile(None).expect("the bundled profile");
+    let profile = legacy_swe();
     let owner = Owner::Project {
         id: args.project.clone(),
         root: args.checkout.clone(),
@@ -494,7 +494,7 @@ fn checkout_at(main: &Path, commit: Option<&str>) -> Arc<Checkout> {
 fn apply_replies(args: &ApplyArgs) -> Value {
     let out = &args.out;
     refuse_live_path(out);
-    let profile = prompt_profile(None).expect("the bundled profile");
+    let profile = legacy_swe();
     let mut store = open_store_copy(&out.join("store.db"));
     let mut checkouts: HashMap<(PathBuf, Option<String>), Arc<Checkout>> = HashMap::new();
     let mut batches = Vec::new();

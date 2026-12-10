@@ -850,6 +850,25 @@ fn interface(kind: &str) -> Option<Interface> {
                 &[("user", "dreamer/verify.input")],
                 "dreamer/verify.output-contract",
             ),
+            "keeper" => (
+                &["memory-pool", "repo-files", "git"][..],
+                &[
+                    "mark-verified",
+                    "update",
+                    "archive",
+                    "merge",
+                    "shorten",
+                    "set-end-condition",
+                    "propose",
+                ][..],
+                &["system", "user"][..],
+                &[][..],
+                &[][..],
+                &["keeper.input", "keeper.output-contract"],
+                &["projectIdentity", "keeper.tools", "keeper.lines"],
+                &[("user", "dreamer/keeper.input")],
+                "dreamer/keeper.output-contract",
+            ),
             "curate" => (
                 &["memory-pool"][..],
                 &["merge", "shorten", "split", "archive"][..],
@@ -993,10 +1012,11 @@ pub(crate) fn task_fills(kind: &str) -> Option<&'static [&'static str]> {
 }
 
 /// Every task kind a profile may declare.
-pub(crate) const TASK_KINDS: [&str; 12] = [
+pub(crate) const TASK_KINDS: [&str; 13] = [
     "map-memories",
     "verify",
     "verify-broad",
+    "keeper",
     "curate",
     "curate-workspace",
     "compress-cues",
@@ -1602,3 +1622,7 @@ fn validate_markers(body: &Value, profile: Option<&Profile>) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "load_tests.rs"]
+mod tests;

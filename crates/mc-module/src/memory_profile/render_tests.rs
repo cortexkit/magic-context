@@ -353,8 +353,8 @@ fn spliced_frames(profile: &Profile) -> BTreeSet<String> {
 }
 
 #[test]
-fn bundled_coding_profile_composed_texts_match_1_2_1() {
-    let profile = swe();
+fn published_1_2_1_coding_profile_composed_texts_match_its_pin() {
+    let profile = super::legacy_swe();
     let mut texts = std::collections::BTreeMap::new();
     for document in profile.body["prompts"].as_object().unwrap().keys() {
         texts.insert(document.clone(), rendered(&profile, document));
@@ -371,8 +371,8 @@ fn bundled_coding_profile_composed_texts_match_1_2_1() {
 }
 
 #[test]
-fn bundled_coding_profile_renders_todays_texts_except_the_expected_differences() {
-    let profile = swe();
+fn published_1_2_1_coding_profile_renders_the_extracted_texts_except_the_expected_differences() {
+    let profile = super::legacy_swe();
     let mut compared: Vec<(String, String, String)> = Vec::new();
     for document in profile.body["prompts"].as_object().unwrap().keys() {
         let (_, path) = TODAY
@@ -408,8 +408,16 @@ fn bundled_coding_profile_renders_todays_texts_except_the_expected_differences()
         .into_iter()
         .chain(STANDALONE.iter().map(|(frame, _)| frame.to_string()))
         .collect();
-    let all: BTreeSet<String> = FRAMES.iter().map(|(name, _)| name.to_string()).collect();
-    assert_eq!(checked, all, "every MC frame is compared with today's text");
+    let all: BTreeSet<String> = FRAMES
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| !["dreamer/keeper.input", "dreamer/keeper.output-contract"].contains(name))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        checked, all,
+        "every 1.2.1 frame is compared with the extracted text"
+    );
 
     let expected: ExpectedFile =
         serde_json::from_str(&testdata("memory_profile/expected-differences.json")).unwrap();
@@ -463,6 +471,32 @@ fn bundled_coding_profile_renders_todays_texts_except_the_expected_differences()
     assert!(
         stale.is_empty(),
         "expected differences that no longer match the rendering: {stale:#?}"
+    );
+}
+
+#[test]
+fn the_keeper_pack_leaves_every_other_shipped_prompt_unchanged() {
+    let previous = super::legacy_swe();
+    let current = swe();
+    let previous_docs = previous.body["prompts"].as_object().unwrap();
+    let current_docs = current.body["prompts"].as_object().unwrap();
+    for doc in previous_docs.keys() {
+        let retired = ["map-memories", "verify", "verify-broad"]
+            .iter()
+            .any(|kind| doc.starts_with(&format!("dreamer/swe:{kind}/")));
+        if retired {
+            assert!(!current_docs.contains_key(doc), "{doc}");
+        } else {
+            assert_eq!(rendered(&current, doc), rendered(&previous, doc), "{doc}");
+        }
+    }
+    let added: Vec<_> = current_docs
+        .keys()
+        .filter(|doc| !previous_docs.contains_key(*doc))
+        .collect();
+    assert_eq!(
+        added,
+        ["dreamer/swe:keeper/system", "dreamer/swe:keeper/user"]
     );
 }
 
