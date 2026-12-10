@@ -711,7 +711,7 @@ fn check_fixture() -> (tempfile::TempDir, ContextDb, Job) {
         conn.execute(
             "INSERT INTO memories(id, level, owner_id, category, origin_category, content, normalized_hash,
                  first_seen_at, created_at, updated_at, last_seen_at)
-             VALUES (42, 'project', 'project', 'swe:constraint', 'CONSTRAINTS', ?1, 'old', 1, 1, 1, 1)",
+              VALUES (42, 'project', 'project', 'swe:constraints', 'CONSTRAINTS', ?1, 'old', 1, 1, 1, 1)",
             [format!("Releases need one reviewer.\n{KEPT}")],
         ).unwrap();
         conn.execute(

@@ -676,9 +676,7 @@ mod tests {
     #[test]
     fn a_get_of_several_ids_answers_with_one_table() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("context.db");
-        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-        let mut conn = Connection::open(path).unwrap();
+        let mut conn = test_store(&dir);
         let first = write_memory(&mut conn, "Retries are disabled.", "ARCHITECTURE");
         let second = write_memory(&mut conn, "Ask before every push.", "PROJECT_RULES");
 
@@ -721,9 +719,7 @@ mod tests {
         use crate::memory_writes::person::{self, Edit, OwnerRef, Target};
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("context.db");
-        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-        let mut conn = Connection::open(path).unwrap();
+        let mut conn = test_store(&dir);
         let original = "Retries are disabled.";
         let id = write_memory(&mut conn, original, "ARCHITECTURE");
         let spans = Confirmation {
@@ -794,14 +790,14 @@ mod tests {
     #[test]
     fn a_merge_without_a_category_keeps_the_stored_category_id() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("context.db");
-        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-        let mut conn = Connection::open(path).unwrap();
+        let mut conn = test_store(&dir);
         let a = write_memory(&mut conn, "The cache uses its own name.", "NAMING");
         let b = write_memory(&mut conn, "The queue uses its own name.", "NAMING");
         let collision = write_memory(&mut conn, "Names are local to each component.", "NAMING");
+        // Use a category id from before packs that differs from the written
+        // tag, so the merge must keep the stored id rather than resolve the tag.
         conn.execute(
-            "UPDATE memories SET category = 'domain:terminology' WHERE id IN (?1, ?2, ?3)",
+            "UPDATE memories SET category = 'legacy-terminology' WHERE id IN (?1, ?2, ?3)",
             [a, b, collision],
         )
         .unwrap();
@@ -827,7 +823,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(category, "domain:terminology");
+        assert_eq!(category, "legacy-terminology");
     }
 
     #[test]
@@ -835,9 +831,7 @@ mod tests {
         use crate::memory_writes::person::{self, Edit, OwnerRef, Target};
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("context.db");
-        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-        let mut conn = Connection::open(path).unwrap();
+        let mut conn = test_store(&dir);
         let before = "Text before the edit.";
         let after = "Text after the edit.";
         let id = write_memory(&mut conn, before, "NAMING");
@@ -920,9 +914,7 @@ mod tests {
     #[test]
     fn archived_text_does_not_prevent_updating_or_merging_live_memories() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("context.db");
-        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-        let mut conn = Connection::open(path).unwrap();
+        let mut conn = test_store(&dir);
         let archived_text = "The queue drains at the end of a turn.";
         let archived = write_memory(&mut conn, archived_text, "ARCHITECTURE");
         let a = write_memory(&mut conn, "The queue drains eagerly.", "ARCHITECTURE");
@@ -966,9 +958,7 @@ mod tests {
     #[test]
     fn accepts_required_placeholder_arguments_for_write_get_and_archive() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("context.db");
-        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-        let mut conn = Connection::open(path).unwrap();
+        let mut conn = test_store(&dir);
         let who = Writer {
             harness: "mode3",
             session: "placeholder-session",
@@ -1234,9 +1224,7 @@ mod tests {
         use crate::dreamer::tasks::verify::spans::{Cited, Confirmation};
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("context.db");
-        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-        let mut conn = Connection::open(path).unwrap();
+        let mut conn = test_store(&dir);
         let who = Writer {
             harness: "mode3",
             session: "verify-session",

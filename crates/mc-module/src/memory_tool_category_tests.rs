@@ -17,6 +17,7 @@ fn database() -> (tempfile::TempDir, Connection) {
     let path = dir.path().join("context.db");
     drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
     let conn = Connection::open(path).unwrap();
+    crate::memory_profile::visibility::install_sql(&conn).unwrap();
     (dir, conn)
 }
 

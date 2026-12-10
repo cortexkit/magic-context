@@ -1454,7 +1454,7 @@ async fn send_reply_contract_recovered_fact_check_applies_the_paused_runs_verdic
         conn.execute(
             "INSERT INTO memories(id, level, owner_id, category, origin_category, content, normalized_hash,
                  first_seen_at, created_at, updated_at, last_seen_at)
-             VALUES (42, 'project', 'project', 'swe:constraint', 'CONSTRAINTS', ?1, 'old', 1, 1, 1, 1)",
+              VALUES (42, 'project', 'project', 'swe:constraints', 'CONSTRAINTS', ?1, 'old', 1, 1, 1, 1)",
             [format!("Releases need one reviewer.\n{kept}")],
         ).unwrap();
         conn.execute(
