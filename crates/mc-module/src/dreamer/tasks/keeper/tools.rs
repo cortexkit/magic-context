@@ -10,6 +10,7 @@ use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
+use super::bench::Settings as BenchSettings;
 use super::lines::Lines;
 use super::session::{display, record_revision, Key, Pass, Session};
 use crate::catalog::{self, Preset};
@@ -134,6 +135,7 @@ pub(crate) struct Attempt {
     history: History,
     memories: frozen::Memories,
     embedding: Option<Provider>,
+    bench: Option<Arc<BenchSettings>>,
     deadline: Instant,
     active: Mutex<bool>,
     called_tool: AtomicBool,
@@ -161,6 +163,7 @@ impl Attempt {
             history,
             memories,
             embedding: session.embedding(),
+            bench: session.bench.clone(),
             deadline: session.deadline,
             active: Mutex::new(false),
             called_tool: AtomicBool::new(false),
@@ -241,9 +244,18 @@ impl Attempt {
                 .iter()
                 .find(|line| line.name == checkout)
                 .ok_or("git_read requires a shown checkout")?;
-            let reply = tokio::time::timeout_at(deadline, request.read(&line.worktree))
-                .await
-                .map_err(display)??;
+            let reply = tokio::time::timeout_at(deadline, async {
+                match &self.bench {
+                    Some(bench) => {
+                        request
+                            .read_excluding(&line.worktree, &bench.excluded_paths)
+                            .await
+                    }
+                    None => request.read(&line.worktree).await,
+                }
+            })
+            .await
+            .map_err(display)??;
             drop(self.admit()?);
             return Ok(reply);
         }
@@ -473,16 +485,18 @@ impl Attempt {
                 let reference = evidence["ref"]
                     .as_str()
                     .expect("validated keeper reference");
-                if current.is_none() {
-                    *current = Some(
-                        Lines::discover(&self.pass.folder, &self.pass.branches)
-                            .map_err(|error| format!("file ref {reference:?}: {error}"))?,
-                    );
-                }
-                let file = self.pass.mirror.watch(
-                    &current.as_ref().expect("discovered lines").shown,
-                    reference,
-                )?;
+                let shown = if self.bench.is_some() {
+                    &self.pass.lines.shown
+                } else {
+                    if current.is_none() {
+                        *current = Some(
+                            Lines::discover(&self.pass.folder, &self.pass.branches)
+                                .map_err(|error| format!("file ref {reference:?}: {error}"))?,
+                        );
+                    }
+                    &current.as_ref().expect("discovered lines").shown
+                };
+                let file = self.pass.mirror.watch(shown, reference)?;
                 if !watched.contains(&file) {
                     watched.push(file);
                 }

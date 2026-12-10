@@ -2029,11 +2029,16 @@ struct LabSend {
 }
 
 impl ObservedSend {
-    pub(crate) fn for_keeper() -> Self {
-        Self {
-            stop_on_restart: true,
-            ..Self::default()
-        }
+    pub(crate) fn for_keeper(
+        tier: Option<cortexkit_role_llm_runner::service_tier::ServiceTier>,
+    ) -> Self {
+        let mut send = if tier.is_some() {
+            Self::for_dreamer_lab(tier)
+        } else {
+            Self::default()
+        };
+        send.stop_on_restart = true;
+        send
     }
 
     pub(crate) fn for_dreamer_lab(

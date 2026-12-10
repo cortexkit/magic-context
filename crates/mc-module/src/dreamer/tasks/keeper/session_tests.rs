@@ -195,6 +195,7 @@ async fn wire_fixture(two: bool) {
     );
     let wire = serde_json::to_value(request).unwrap();
     assert_eq!(wire["stop_when"]["max_steps"], 100_000);
+    assert!(wire.get("service_tier").is_none());
     assert!(wire.get("on_restart").is_none());
     assert_eq!(wire["generation"]["max_output_tokens"], 49_000);
     let prompt = wire["prompt"].as_str().unwrap();
@@ -578,8 +579,16 @@ async fn backfill_uses_configured_vectors_and_only_the_projects_workspace() {
     .await
     .unwrap();
     let load = || {
-        db.with_connection(|conn| candidates(conn, "p", Some("ours"), Some("model")))
-            .unwrap()
+        db.with_connection(|conn| {
+            candidates(
+                conn,
+                "p",
+                Some("ours"),
+                Some("model"),
+                crate::memory_writes::now_ms(),
+            )
+        })
+        .unwrap()
     };
     let rows = load();
     assert!(rows[&1].vector.is_none());

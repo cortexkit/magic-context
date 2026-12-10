@@ -303,7 +303,8 @@ async fn run_inner<C: RunnerClient + Router>(
     let mut only_request_failures = true;
     let mut reselect = Reselect::default();
     let mut next = None;
-    let mut selections_left = 1 + MAX_FALLBACKS;
+    let keeper_bench = keeper.is_some_and(KeeperSession::is_bench);
+    let mut selections_left = if keeper_bench { 1 } else { 1 + MAX_FALLBACKS };
     let mut decisions = 0;
     while next.is_some() || selections_left > 0 {
         if keeper.is_some() && tokio::time::Instant::now() >= deadline {
@@ -318,6 +319,8 @@ async fn run_inner<C: RunnerClient + Router>(
         let mut select = reselect.exclusions(routing::dream_select(job.demand, &tried));
         if let Some(lab) = lab.as_deref() {
             lab.lab.route_select(&mut select);
+        } else if keeper_bench {
+            select.pin = Some(super::tasks::keeper::bench::ROUTE.into());
         }
         let answer = if let Some(answer) = next.take() {
             answer
@@ -368,6 +371,16 @@ async fn run_inner<C: RunnerClient + Router>(
         let report = async |outcome, runs: &[(String, StepUsage)]| {
             routing::report_runs(client, &answer.decision_id, outcome, runs).await;
         };
+        if keeper_bench && answer.route.route_key() != super::tasks::keeper::bench::ROUTE {
+            report(Outcome::Cancelled, &[]).await;
+            return Err(keeper_failure(
+                format!(
+                    "routing did not honor the keeper bench pin: {}",
+                    answer.route.route_key()
+                ),
+                total,
+            ));
+        }
         // A runner session can only be bound on an answer that names the
         // harness to run it in.
         let Some(harness) = answer.runner.harness.clone() else {
@@ -468,7 +481,8 @@ async fn run_inner<C: RunnerClient + Router>(
             let first = keeper
                 .show(&prepared)
                 .map_err(|error| keeper_failure(error, total))?;
-            let mut observed = ObservedSend::for_keeper();
+            let tier = keeper_bench.then(super::tasks::keeper::bench::tier);
+            let mut observed = ObservedSend::for_keeper(tier);
             let mut spent = None;
             let child_id = &first_child.session.session;
             let sent = tokio::time::timeout_at(
@@ -537,6 +551,17 @@ async fn run_inner<C: RunnerClient + Router>(
             }
             match sent {
                 Ok(Ok(ended)) if !ended.step_capped && !ended.reply.length_capped => {
+                    if keeper_bench
+                        && observed
+                            .lab_service_tier_applied()
+                            .is_some_and(|tier| tier != "ultrafast")
+                    {
+                        report(Outcome::Failed, &reports).await;
+                        return Err(keeper_failure(
+                            "the runner did not apply the ultrafast bench tier".into(),
+                            total,
+                        ));
+                    }
                     report(Outcome::Completed, &reports).await;
                     return Ok(TaskReply {
                         text: ended.reply.text,

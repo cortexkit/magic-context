@@ -2415,9 +2415,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 "the dreamer runtime is unavailable",
             ));
         };
-        let start = crate::dreamer::lab::Start::load(&path, &live.path, self.inner.labs.clone())
-            .await
-            .map_err(|error| subc_protocol::ErrorBody::new("invalid_params", error))?;
+        let start =
+            crate::dreamer::lab::CommandStart::load(&path, &live.path, self.inner.labs.clone())
+                .await
+                .map_err(|error| subc_protocol::ErrorBody::new("invalid_params", error))?;
         let config = self.inner.config.clone();
         let reply = serde_json::json!({"outcome": "started", "out_dir": start.out_dir()});
         engine.spawn(start.execute_with(

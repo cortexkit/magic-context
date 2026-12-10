@@ -45,6 +45,7 @@ use crate::search::lab::{History, HistoryScope, PersonSnapshot, ORDER_REMOVED};
 use crate::summary::fit::Window;
 use crate::summary::run::{ObservedSend, PlanRun};
 
+use super::tasks::keeper::bench;
 use super::{plan, run};
 use spec::{Route, Spec, Tool};
 
@@ -147,6 +148,92 @@ pub(crate) struct Lab {
     second_look: bool,
     called_tool: AtomicBool,
     stopped: AtomicBool,
+}
+
+pub(crate) enum CommandStart {
+    Lab(Box<Start>),
+    KeeperBench(Box<bench::Start>),
+}
+
+impl CommandStart {
+    pub(crate) async fn load(
+        path: &Path,
+        live: &Path,
+        registry: Arc<Registry>,
+    ) -> Result<Self, String> {
+        let (input, db) = (path.to_owned(), live.to_owned());
+        let value = validate_with_limit(Duration::from_secs(15), move |_| {
+            bench_json::<Value>(&input, &db)
+        })
+        .await;
+        if let Some(value) = value
+            .ok()
+            .filter(|value| value.get("keeper_bench").is_some())
+        {
+            let request = serde_json::from_value(value).map_err(|error| error.to_string())?;
+            return bench::Start::load(request, live)
+                .await
+                .map(Box::new)
+                .map(Self::KeeperBench);
+        }
+        Start::load(path, live, registry)
+            .await
+            .map(Box::new)
+            .map(Self::Lab)
+    }
+
+    pub(crate) fn out_dir(&self) -> &Path {
+        match self {
+            Self::Lab(lab) => lab.out_dir(),
+            Self::KeeperBench(bench) => bench.out_dir(),
+        }
+    }
+
+    pub(crate) async fn execute_with<C: RunnerClient + Router>(
+        self,
+        client: Arc<C>,
+        registry: Arc<Registry>,
+        attribution_db: Arc<ContextDb>,
+        search_settings: impl FnOnce(
+                &Path,
+                &str,
+            ) -> (
+                Option<crate::embedding::Provider>,
+                crate::search::rerank::Reranker,
+            ) + Send
+            + 'static,
+    ) {
+        match self {
+            Self::Lab(lab) => {
+                lab.execute_with(client, registry, attribution_db, search_settings)
+                    .await
+            }
+            Self::KeeperBench(bench) => bench.execute(client.as_ref()).await,
+        }
+    }
+}
+
+pub(crate) fn bench_input(path: &Path, live: &Path) -> Result<PathBuf, String> {
+    let path = path
+        .canonicalize()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    spec::reject_live(&path, live)?;
+    Ok(path)
+}
+
+pub(crate) fn bench_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    live: &Path,
+) -> Result<T, String> {
+    if !path.is_absolute() {
+        return Err(format!("expected an absolute path: {}", path.display()));
+    }
+    let path = bench_input(path, live)?;
+    if !path.is_file() {
+        return Err(format!("expected a regular file: {}", path.display()));
+    }
+    let text = spec::read_text(&path, 1024 * 1024)?;
+    serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 pub(crate) struct Start {

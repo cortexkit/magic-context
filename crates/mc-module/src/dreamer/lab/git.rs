@@ -28,6 +28,43 @@ impl Request {
         git(root, &args).await
     }
 
+    pub(crate) async fn read_excluding(
+        self,
+        root: &Path,
+        excluded: &[String],
+    ) -> Result<String, String> {
+        if excluded.is_empty() {
+            return self.read(root).await;
+        }
+        let is_excluded = |path: &str| {
+            excluded
+                .iter()
+                .any(|entry| Path::new(path).starts_with(entry))
+        };
+        // Validate the literal paths and the command before adding any pathspecs
+        // of our own. Blame takes a single literal file, not a pathspec list.
+        let mut args = self.arguments(root).await?;
+        if self.paths.iter().any(|path| is_excluded(path)) {
+            return Err("git_read cannot open an excluded bench path".into());
+        }
+        if self.command != "blame" {
+            let first_path = args.len() - self.paths.len();
+            for path in &mut args[first_path..] {
+                *path = format!(":(top,literal){path}");
+            }
+            args.extend(
+                excluded
+                    .iter()
+                    .map(|path| format!(":(top,literal,exclude){path}")),
+            );
+            if self.command != "ls-files" {
+                args.insert(1, "--no-renames".into());
+            }
+            args.insert(0, "--no-literal-pathspecs".into());
+        }
+        git(root, &args).await
+    }
+
     async fn arguments(&self, root: &Path) -> Result<Vec<String>, String> {
         let CommandSpec {
             name,
@@ -208,6 +245,66 @@ pub(super) async fn check_worktree(root: &Path) -> Result<(), String> {
             "{} is not the root of a git worktree",
             root.display()
         ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn check_pin(
+    root: &Path,
+    commit: &str,
+    excluded: &[String],
+) -> Result<(), String> {
+    check_worktree(root).await?;
+    if git(root, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .await?
+        .trim()
+        != commit
+    {
+        return Err(format!(
+            "{} is not at pinned commit {commit}",
+            root.display()
+        ));
+    }
+    for path in excluded {
+        validate_path(root, path)?;
+        if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Err(format!(
+                "excluded bench path {path:?} must be a literal relative path"
+            ));
+        }
+        match root.join(path).symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(format!(
+                    "excluded bench path {path:?} is accessible or could not be checked under {}",
+                    root.display()
+                ))
+            }
+        }
+    }
+    let status = git(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--ignore-submodules=none",
+        ],
+    )
+    .await?;
+    for change in status.split_terminator('\0') {
+        let deleted = change
+            .strip_prefix(" D ")
+            .or_else(|| change.strip_prefix("D  "));
+        if !deleted.is_some_and(|path| excluded.iter().any(|entry| entry == path)) {
+            return Err(format!(
+                "{} has a change outside the bench exclusions: {change:?}",
+                root.display()
+            ));
+        }
     }
     Ok(())
 }

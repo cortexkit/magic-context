@@ -12,7 +12,8 @@ use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use super::lines::Lines;
+use super::bench::Settings as BenchSettings;
+use super::lines::{Line, Lines};
 use super::mirror::Mirror;
 use crate::client::{Child, RunnerClient};
 use crate::context_db::ContextDb;
@@ -87,6 +88,35 @@ type ProjectLocks = HashMap<String, Weak<AsyncMutex<()>>>;
 static PROJECTS: LazyLock<Mutex<ProjectLocks>> = LazyLock::new(Mutex::default);
 
 impl Pass {
+    pub(super) async fn bench(
+        project: String,
+        folder: PathBuf,
+        shown: Vec<Line>,
+        cache: PathBuf,
+    ) -> Result<Self, String> {
+        let lock = Arc::new(AsyncMutex::new(())).lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let mirror = Mirror::refresh_under(&cache, &project, &shown)?;
+            let live = shown
+                .iter()
+                .map(|line| crate::dreamer::branches::LiveBranch {
+                    name: line.name.clone(),
+                    commit: line.commit.clone(),
+                })
+                .collect();
+            Ok(Self {
+                project,
+                folder,
+                branches: Vec::new(),
+                lines: Lines { live, shown },
+                mirror,
+                _lock: lock,
+            })
+        })
+        .await
+        .map_err(display)?
+    }
+
     pub(crate) async fn refresh(
         project: String,
         folder: PathBuf,
@@ -236,7 +266,7 @@ pub(crate) fn reserve(
     })
 }
 
-fn add_plan(tx: &Transaction<'_>, run: &str, ids: &[i64]) -> Result<Planned, String> {
+pub(super) fn add_plan(tx: &Transaction<'_>, run: &str, ids: &[i64]) -> Result<Planned, String> {
     let index: i64 = tx
         .query_row(
             "SELECT COALESCE(MAX(session_index)+1,0) FROM keeper_sessions WHERE run_id=?1",
@@ -357,6 +387,18 @@ pub(crate) async fn run_session<C: RunnerClient + Router>(
     reader: &str,
     options: SessionOptions,
 ) -> Result<SessionEnd, String> {
+    run_session_with(client, db, pass, key, reader, options, None).await
+}
+
+pub(super) async fn run_session_with<C: RunnerClient + Router>(
+    client: &C,
+    db: Arc<ContextDb>,
+    pass: Arc<Pass>,
+    key: Key,
+    reader: &str,
+    options: SessionOptions,
+    bench: Option<Arc<BenchSettings>>,
+) -> Result<SessionEnd, String> {
     if pass.lines.shown.is_empty() {
         close_plan(&db, &key)?;
         return Ok(SessionEnd {
@@ -366,9 +408,9 @@ pub(crate) async fn run_session<C: RunnerClient + Router>(
     }
     let deadline = tokio::time::Instant::now() + DEADLINE;
     let deadline_ms = crate::memory_writes::now_ms() + DEADLINE.as_millis() as i64;
-    let project_root = pass
-        .mirror
-        .root()
+    let project_root = bench
+        .as_ref()
+        .map_or_else(|| pass.mirror.root(), |_| pass.folder.as_path())
         .to_str()
         .ok_or("keeper mirror path is not UTF-8")?
         .to_owned();
@@ -377,6 +419,7 @@ pub(crate) async fn run_session<C: RunnerClient + Router>(
         pass,
         key,
         options,
+        bench,
         deadline,
         deadline_ms,
     };
@@ -424,6 +467,7 @@ pub(crate) struct Session {
     pub(super) pass: Arc<Pass>,
     pub(super) key: Key,
     options: SessionOptions,
+    pub(super) bench: Option<Arc<BenchSettings>>,
     pub(crate) deadline: tokio::time::Instant,
     deadline_ms: i64,
 }
@@ -438,8 +482,16 @@ pub(crate) struct Prepared {
 }
 
 impl Session {
+    pub(crate) fn is_bench(&self) -> bool {
+        self.bench.is_some()
+    }
+
     pub(super) fn embedding(&self) -> Option<Provider> {
-        self.options.embedding.clone()
+        if self.is_bench() {
+            None
+        } else {
+            self.options.embedding.clone()
+        }
     }
 
     fn started(&self) -> Result<bool, String> {
@@ -464,19 +516,21 @@ impl Session {
         output: u64,
     ) -> Result<Option<Prepared>, String> {
         let started = self.started()?;
-        let model = self.options.embedding.as_ref().map(Provider::model_id);
-        backfill(
-            &self.db,
-            &self.pass.project,
-            self.options.workspace.as_deref(),
-            self.options.embedding.as_ref(),
-            self.deadline,
-        )
-        .await?;
+        if self.bench.is_none() {
+            backfill(
+                &self.db,
+                &self.pass.project,
+                self.options.workspace.as_deref(),
+                self.options.embedding.as_ref(),
+                self.deadline,
+            )
+            .await?;
+        }
         let handoff = tools::reader_handoff(client, child, reader).await?;
-        let history = self
-            .db
-            .with_connection(|conn| History::for_keeper(conn, &self.pass.project))?;
+        let history = self.db.with_connection(|conn| match &self.bench {
+            Some(bench) => bench.history(conn, &self.pass.project),
+            None => History::for_keeper(conn, &self.pass.project),
+        })?;
         let names = self
             .pass
             .lines
@@ -493,59 +547,44 @@ impl Session {
             }
             let mut context = context.clone();
             facts::append_context(&mut context, &carried);
-            let mut shown = BTreeMap::new();
-            let (memories, missing) = self.db.with_connection(|conn| {
+            let proposed = ids.len();
+            let Blocks {
+                memories,
+                shown,
+                missing,
+                ..
+            } = self.db.with_connection(|conn| {
                 // Read blocks and the revisions they show from the same
                 // snapshot, including the neighbours that can be survivors.
                 let snapshot = conn.unchecked_transaction().map_err(display)?;
-                let conn = &snapshot;
-                let rows = candidates(
-                    conn,
+                blocks(
+                    &snapshot,
                     &self.pass.project,
-                    self.options.workspace.as_deref(),
-                    model.as_deref(),
-                )?;
-                ids.retain(|id| rows.contains_key(id));
-                ids.sort_by_key(|id| (rows[id].text.created, *id));
-                let lists = neighbours(&ids, &rows);
-                for id in ids
-                    .iter()
-                    .chain(lists.twins.values().flatten())
-                    .chain(lists.related.values().flatten())
-                {
-                    shown.insert(*id, rows[id].revision);
-                }
-                let missing = ids.iter().filter(|id| rows[id].vector.is_none()).count();
-                let related = frozen::Related(
-                    rows.iter()
-                        .map(|(id, row)| (*id, row.text.clone()))
-                        .collect(),
-                );
-                let headers = headers(conn, &ids)?;
-                let memories = frozen::keeper_memories(
-                    conn,
-                    &history.scope,
-                    &related,
-                    frozen::KeeperBlocks {
-                        project: &self.pass.project,
-                        ids: &ids,
-                        related: &lists.related,
-                        twins: &lists.twins,
-                        headers: &headers,
-                    },
-                )?;
-                Ok::<_, String>((memories, missing))
+                    &self.options,
+                    self.bench.as_deref(),
+                    &history,
+                    &mut ids,
+                )
             })?;
+            if self.is_bench() && ids.len() != proposed {
+                return Err(
+                    "the frozen store does not contain every eligible cohort memory".into(),
+                );
+            }
             if ids.is_empty() {
                 return Ok(None);
             }
-            let (system, prompt) = render(
+            let (system, mut prompt) = render(
                 &self.options,
                 &self.pass,
                 &handoff.guidance,
                 &context,
                 &memories.text,
             )?;
+            if let Some(legend) = history.scope.legend() {
+                prompt.push_str("\n\n");
+                prompt.push_str(&legend);
+            }
             if window.admits(output, &system, &prompt) {
                 let plan = handoff.plan(&system, &definitions)?;
                 let attempt = Arc::new(Attempt::new(
@@ -570,6 +609,9 @@ impl Session {
                 return Err(
                     "the keeper's remaining request does not fit the fallback model".into(),
                 );
+            }
+            if self.is_bench() {
+                return Err("the frozen cohort does not fit the pinned model".into());
             }
             if self.halve(&shown)? {
                 continue;
@@ -731,29 +773,27 @@ fn candidates(
     project: &str,
     workspace: Option<&str>,
     model: Option<&str>,
+    now: i64,
 ) -> Result<BTreeMap<i64, Candidate>, String> {
     let mut statement = conn.prepare_cached(&format!("SELECT m.id,m.category,m.content,m.created_at,m.level='workspace',m.source_session_id,m.revision,e.embedding {CANDIDATES}")).map_err(display)?;
     let rows = statement
-        .query_map(
-            params![model, project, workspace, crate::memory_writes::now_ms()],
-            |row| {
-                let vector: Option<Vec<u8>> = row.get(7)?;
-                Ok((
-                    row.get(0)?,
-                    Candidate {
-                        text: frozen::RelatedMemory {
-                            category: row.get(1)?,
-                            content: row.get(2)?,
-                            created: row.get(3)?,
-                            workspace: row.get(4)?,
-                        },
-                        session: row.get(5)?,
-                        revision: row.get(6)?,
-                        vector: vector.as_deref().and_then(embedding::decode),
+        .query_map(params![model, project, workspace, now], |row| {
+            let vector: Option<Vec<u8>> = row.get(7)?;
+            Ok((
+                row.get(0)?,
+                Candidate {
+                    text: frozen::RelatedMemory {
+                        category: row.get(1)?,
+                        content: row.get(2)?,
+                        created: row.get(3)?,
+                        workspace: row.get(4)?,
                     },
-                ))
-            },
-        )
+                    session: row.get(5)?,
+                    revision: row.get(6)?,
+                    vector: vector.as_deref().and_then(embedding::decode),
+                },
+            ))
+        })
         .map_err(display)?;
     rows.collect::<rusqlite::Result<_>>().map_err(display)
 }
@@ -854,9 +894,62 @@ async fn backfill_with<F: Future<Output = Option<Vec<Option<Vec<f32>>>>>>(
 }
 
 #[derive(Default)]
-struct Lists {
-    twins: BTreeMap<i64, Vec<i64>>,
-    related: BTreeMap<i64, Vec<i64>>,
+pub(super) struct Lists {
+    pub(super) twins: BTreeMap<i64, Vec<i64>>,
+    pub(super) related: BTreeMap<i64, Vec<i64>>,
+}
+
+pub(super) struct Blocks {
+    pub(super) memories: frozen::Memories,
+    pub(super) lists: Lists,
+    shown: BTreeMap<i64, i64>,
+    missing: usize,
+}
+
+pub(super) fn blocks(
+    conn: &Connection,
+    project: &str,
+    options: &SessionOptions,
+    bench: Option<&BenchSettings>,
+    history: &History,
+    ids: &mut Vec<i64>,
+) -> Result<Blocks, String> {
+    let active_model = options.embedding.as_ref().map(Provider::model_id);
+    let model = bench.map_or(active_model.as_deref(), |bench| {
+        Some(bench.embedding_model.as_str())
+    });
+    let now = bench.map_or_else(crate::memory_writes::now_ms, |bench| bench.as_of_ms);
+    let rows = candidates(conn, project, options.workspace.as_deref(), model, now)?;
+    ids.retain(|id| rows.contains_key(id));
+    ids.sort_by_key(|id| (rows[id].text.created, *id));
+    let lists = neighbours(ids, &rows);
+    let shown = ids
+        .iter()
+        .chain(lists.twins.values().flatten())
+        .chain(lists.related.values().flatten())
+        .map(|&id| (id, rows[&id].revision))
+        .collect();
+    let missing = ids.iter().filter(|id| rows[id].vector.is_none()).count();
+    let related = frozen::Related(rows.into_iter().map(|(id, row)| (id, row.text)).collect());
+    let headers = headers(conn, ids)?;
+    let memories = frozen::keeper_memories(
+        conn,
+        &history.scope,
+        &related,
+        frozen::KeeperBlocks {
+            project,
+            ids,
+            related: &lists.related,
+            twins: &lists.twins,
+            headers: &headers,
+        },
+    )?;
+    Ok(Blocks {
+        memories,
+        lists,
+        shown,
+        missing,
+    })
 }
 
 fn neighbours(ids: &[i64], rows: &BTreeMap<i64, Candidate>) -> Lists {

@@ -10,6 +10,7 @@ mod directive;
 // Scheduling and finalization call the keeper's pass and recovery entry points.
 #[allow(dead_code)]
 pub(crate) mod keeper {
+    pub(crate) mod bench;
     pub(crate) mod finalize;
     pub(crate) mod gate;
     pub(crate) mod lines;
