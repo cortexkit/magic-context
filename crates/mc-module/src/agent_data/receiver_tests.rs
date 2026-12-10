@@ -1330,8 +1330,9 @@ async fn a_restart_finishes_an_install_the_last_run_started() {
 
 /// Right after `activate`, with no Setup between, a context read takes the
 /// session's project from the installed project link, not from a project
-/// this process cached for the session before: the changed link's
-/// memories, or none once the link is gone.
+/// this process cached for the session before. Once the installed session
+/// has a checked reader, the speech-bias context read uses that link without
+/// another Setup.
 #[tokio::test]
 async fn context_reads_take_the_installed_project_link_right_after_activate() {
     for link in [Some(OTHER_PROJECT), None] {
@@ -1364,6 +1365,18 @@ async fn context_reads_take_the_installed_project_link_right_after_activate() {
             },
         );
         move_session(&a, &b, CUT, "machine-b").await;
+        assert!(b.context_memories("s1").await.unwrap().is_empty());
+        // Supply a checked reader without Setup, which would replace the
+        // installed project link and mask the case this test checks.
+        let mut reader = crate::memory_profile::visibility_tests::coding_context();
+        reader.project_id = link.map(str::to_owned);
+        reader.workspace_id = None;
+        b.module
+            .inner
+            .store
+            .as_ref()
+            .unwrap()
+            .keep_memory_context(&key("s1"), reader);
         let expected: Vec<String> = link
             .map(|_| vec!["new project fact".to_owned()])
             .unwrap_or_default();
