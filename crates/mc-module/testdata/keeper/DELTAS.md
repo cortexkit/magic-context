@@ -17,7 +17,7 @@ The keeper's prompt (`profiles/memory-swe/prompts/dreamer/keeper/` and the frame
 4. **Lines.** The bench's paragraph naming `master/` and `module/` is reworded for any number of lines, with the fill `⟦keeper.lines⟧` (the line folders, for example "`master/` and `module/`"). The "Answering" sentence on `ref` and the confidence question and `note` example that named the bench's lines say "a line" and "another line" instead.
 5. **Tracked files.** The bench's paragraph about folders git ignores is replaced by a paragraph saying the folders hold the files git tracks, submodules included, and that a document or script that is not found may be outside git (`unsure`, not `retire`). The "Not found is only as wide as the search" rule is reworded to match.
 6. **Sidekick's checkouts** are named by line. This is in the tool guidance at run time, not in the pack text.
-7. **History scope.** Production history is unlabelled (no `session` field, no legend). The bench's prompt text never named either, so no sentence changed for this.
+7. **History scope.** Production history is unlabelled (no `session` field, no legend); history refs stay opaque (`sN:range`, or `range` when the scope holds one session). The bench's prompt text never named either, so no sentence changed for this.
 
 ## Text that the module renders around the prompt
 
@@ -26,4 +26,4 @@ The memory blocks are rendered by the lab's renderer. Production adds two lines 
 - `Until: <condition>` and, when a date is stored, `Until date: <YYYY-MM-DD>`;
 - `Restored: <YYYY-MM-DD>, by the project's main agent`.
 
-A block without either renders as in the bench.
+A block without either renders as in the bench, except one line: production omits the bench's `Linked files:` line, because the keeper does not read the old mapping data (mapping no longer runs, so links would go stale). Bench mode keeps it.
