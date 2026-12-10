@@ -7,11 +7,11 @@ use serde_json::{json, Value};
 
 use super::spec;
 
-pub(super) const MAX_CARRIED: usize = 60;
+pub(crate) const MAX_CARRIED: usize = 60;
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Fact {
+pub(crate) struct Fact {
     pub subject: String,
     pub change: String,
     pub when: String,
@@ -25,7 +25,7 @@ const WHEN: &str = "when must be a date written as YYYY-MM-DD";
 const REF: &str = "ref must not be blank";
 
 impl Fact {
-    pub(super) fn parse(item: &Value) -> Result<Self, String> {
+    pub(crate) fn parse(item: &Value) -> Result<Self, String> {
         for (field, error) in [
             ("subject", SUBJECT),
             ("change", CHANGE),
@@ -37,7 +37,7 @@ impl Fact {
         serde_json::from_value(item.clone()).map_err(|e| e.to_string())
     }
 
-    pub(super) fn check(&self, newest: Option<NaiveDate>) -> Result<(), String> {
+    pub(crate) fn check(&self, newest: Option<NaiveDate>) -> Result<(), String> {
         one_line(&self.subject, 120).then_some(()).ok_or(SUBJECT)?;
         one_line(&self.change, 300).then_some(()).ok_or(CHANGE)?;
         let when = date(&self.when).ok_or(WHEN)?;
@@ -71,7 +71,7 @@ fn one_line(text: &str, max: usize) -> bool {
     !text.trim().is_empty() && !text.contains(['\n', '\r']) && text.chars().count() <= max
 }
 
-fn date(value: &str) -> Option<NaiveDate> {
+pub(crate) fn date(value: &str) -> Option<NaiveDate> {
     let bytes = value.as_bytes();
     if bytes.len() != 10
         || !bytes.iter().enumerate().all(|(i, &byte)| {
@@ -100,7 +100,7 @@ pub(super) fn newest_message(conn: &rusqlite::Connection) -> Result<Option<Naive
         .map(|at| at.date_naive()))
 }
 
-pub(super) fn replace(list: &mut Vec<Fact>, fact: Fact) {
+pub(crate) fn replace(list: &mut Vec<Fact>, fact: Fact) {
     let subject = fact.subject.trim().to_lowercase();
     if let Some(existing) = list
         .iter_mut()
@@ -127,7 +127,7 @@ pub(super) fn load(paths: &[PathBuf], root: &Path, live: &Path) -> Result<Vec<Fa
     Ok(facts)
 }
 
-pub(super) fn append_context(context: &mut String, facts: &[Fact]) {
+pub(crate) fn append_context(context: &mut String, facts: &[Fact]) {
     if facts.is_empty() {
         return;
     }

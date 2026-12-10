@@ -176,6 +176,13 @@ pub const DREAM_DEMANDS: &[DreamDemand] = &[
         max_steps: 60,
     },
     DreamDemand {
+        kind: "keeper",
+        iq: 60,
+        context_window: 200_000,
+        reads_code: true,
+        max_steps: crate::dreamer::lab::UNCAPPED_STEPS,
+    },
+    DreamDemand {
         kind: "refresh-primers",
         iq: 50,
         context_window: 128_000,

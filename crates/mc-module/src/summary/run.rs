@@ -2018,6 +2018,7 @@ pub(crate) struct ObservedSend {
     pub not_sent: usize,
     pub error_class: Option<&'static str>,
     lab: Option<LabSend>,
+    stop_on_restart: bool,
 }
 
 #[derive(Default)]
@@ -2028,6 +2029,13 @@ struct LabSend {
 }
 
 impl ObservedSend {
+    pub(crate) fn for_keeper() -> Self {
+        Self {
+            stop_on_restart: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn for_dreamer_lab(
         requested: Option<cortexkit_role_llm_runner::service_tier::ServiceTier>,
     ) -> Self {
@@ -2150,11 +2158,10 @@ async fn send_and_wait_inner<C: RunnerClient>(
     request.cache = cache;
     request.retention_policy = retention_policy;
     request.runner_params = run_params(how, with_temperature);
-    if how.send == SendKind::Dream {
+    if how.send == SendKind::Dream && !reported.as_ref().is_some_and(|send| send.stop_on_restart) {
         // Nightly tasks and lab runs can resume in the runner. Leave the key
-        // absent on summaries: recovery resends unanswered turns and checks
-        // under their original send IDs, even across builds. The runner treats
-        // this key as part of that identity.
+        // absent on summaries (recovery resends under their original send IDs)
+        // and the keeper (recovery finalizes its saved verdicts, not its child).
         request
             .runner_params
             .insert("on_restart".into(), serde_json::json!("resume"));

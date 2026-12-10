@@ -344,7 +344,7 @@ where
     saved
 }
 
-fn save_memory_vectors(
+pub(crate) fn save_memory_vectors(
     conn: &mut Connection,
     project: Option<&str>,
     model_id: &str,

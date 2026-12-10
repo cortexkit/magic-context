@@ -3117,6 +3117,15 @@ impl Handler {
             // catalog produced, never re-serialized.
             RouteRole::Tools => {
                 if bound.lab_scope {
+                    if let Some(keeper) =
+                        crate::dreamer::tasks::keeper::tools::current(&bound.route)
+                    {
+                        let call = tool_call(body)?;
+                        if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
+                            return self.stop_session(Some(&bound.route), &call).await;
+                        }
+                        return keeper_tool(body, keeper, &bound.route, false).await;
+                    }
                     if let Some(lab) = self.module.lab_child(&bound.route) {
                         let call = tool_call(body)?;
                         if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
@@ -3135,6 +3144,15 @@ impl Handler {
             }
             RouteRole::Discovery => {
                 if bound.lab_scope {
+                    if let Some(keeper) =
+                        crate::dreamer::tasks::keeper::tools::current(&bound.route)
+                    {
+                        let call = tool_call(body)?;
+                        if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
+                            return self.stop_session(None, &call).await;
+                        }
+                        return keeper_tool(body, keeper, &bound.route, true).await;
+                    }
                     if let Some(lab) = self.module.lab_child(&bound.route) {
                         let call = tool_call(body)?;
                         if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
@@ -3495,6 +3513,41 @@ pub(crate) async fn lab_tool(
     lab: Arc<crate::dreamer::lab::Lab>,
     discovery: bool,
 ) -> Result<Vec<u8>, Refusal> {
+    let task = lab.clone();
+    dreamer_tool(
+        body,
+        lab.tools(),
+        discovery,
+        || lab.note_tool_call(),
+        move |name, args| async move { task.tool(&name, args).await },
+    )
+    .await
+}
+
+pub(crate) async fn keeper_tool(
+    body: &[u8],
+    keeper: Arc<crate::dreamer::tasks::keeper::tools::Attempt>,
+    route: &Route,
+    discovery: bool,
+) -> Result<Vec<u8>, Refusal> {
+    let task = keeper.clone();
+    dreamer_tool(
+        body,
+        keeper.definitions(),
+        discovery,
+        || {},
+        move |name, args| async move { task.tool(&route.session, &name, args).await },
+    )
+    .await
+}
+
+async fn dreamer_tool<F: std::future::Future<Output = Result<String, String>>>(
+    body: &[u8],
+    definitions: &[Value],
+    discovery: bool,
+    called: impl FnOnce(),
+    dispatch: impl FnOnce(String, Value) -> F,
+) -> Result<Vec<u8>, Refusal> {
     use cortexkit_role_tool_provider::{call, errors, ops};
     let request = tool_call(body)?;
     match request.name.as_str() {
@@ -3503,7 +3556,7 @@ pub(crate) async fn lab_tool(
                 .map_err(crate::catalog::CatalogError::into_refusal)
         }
         ops::TOOL_CATALOG => {
-            return crate::catalog::lab_answer_bytes(&request.arguments, lab.tools())
+            return crate::catalog::lab_answer_bytes(&request.arguments, definitions)
                 .map_err(crate::catalog::CatalogError::into_refusal)
         }
         name if discovery => {
@@ -3515,7 +3568,7 @@ pub(crate) async fn lab_tool(
         }
         _ => {}
     }
-    lab.note_tool_call();
+    called();
     if fork_call(body, &request.name)? {
         return Err(Refusal::new(
             "not_permitted",
@@ -3523,8 +3576,7 @@ pub(crate) async fn lab_tool(
             None,
         ));
     }
-    let definition = lab
-        .tools()
+    let definition = definitions
         .iter()
         .find(|definition| definition["name"].as_str() == Some(&request.name))
         .ok_or_else(|| {
@@ -3549,7 +3601,7 @@ pub(crate) async fn lab_tool(
             ));
         }
     }
-    let (text, is_error) = match lab.tool(&request.name, request.arguments).await {
+    let (text, is_error) = match dispatch(request.name, request.arguments).await {
         Ok(text) => (text, false),
         Err(error) => (error, true),
     };

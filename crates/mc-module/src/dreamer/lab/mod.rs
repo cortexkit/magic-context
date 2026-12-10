@@ -3,9 +3,9 @@
 //! the record that says which task and project that session's model cost
 //! belongs to ([`crate::attribution`]).
 
-mod facts;
-mod frozen;
-mod git;
+pub(crate) mod facts;
+pub(crate) mod frozen;
+pub(crate) mod git;
 mod history_record;
 mod persona;
 mod ranking;
@@ -14,7 +14,8 @@ mod spec;
 #[cfg(test)]
 #[path = "lab_tests.rs"]
 mod tests;
-mod verdicts;
+pub(crate) mod verdicts;
+pub(crate) use spec::UNCAPPED_STEPS;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
@@ -48,7 +49,7 @@ use super::{plan, run};
 use spec::{Route, Spec, Tool};
 
 static RUNS: AtomicU64 = AtomicU64::new(0);
-const AFT_PROVIDER: &str = "aft";
+pub(crate) const AFT_PROVIDER: &str = "aft";
 const HISTORY_SEARCH_TIMEOUT: &str = "history_search timed out; narrow the query";
 type Snapshot = Arc<Mutex<PersonSnapshot>>;
 type SnapshotReady = tokio::sync::watch::Receiver<Option<Result<Snapshot, String>>>;
@@ -1055,7 +1056,7 @@ impl Lab {
     }
 }
 
-async fn embed(
+pub(crate) async fn embed(
     provider: Option<&crate::embedding::Provider>,
     query: &str,
 ) -> Option<(Vec<f32>, String, String)> {
@@ -1069,7 +1070,7 @@ async fn embed(
     }
 }
 
-fn query_text(input: &Value) -> &str {
+pub(crate) fn query_text(input: &Value) -> &str {
     input["query"].as_str().unwrap_or("").trim()
 }
 
@@ -1078,7 +1079,7 @@ fn sidekick_checkout(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("sidekick checkout path must be UTF-8: {}", path.display()))
 }
 
-fn semantic(
+pub(crate) fn semantic(
     embedded: &Option<(Vec<f32>, String, String)>,
 ) -> Option<crate::search::sources::Semantic<'_>> {
     embedded
@@ -1217,7 +1218,7 @@ impl Observed {
     }
 }
 
-fn reader_guidance<'a>(
+pub(crate) fn reader_guidance<'a>(
     provider: &str,
     preset: &str,
     answer: &'a CatalogAnswer,
@@ -1255,7 +1256,7 @@ fn reader_guidance<'a>(
     ))
 }
 
-fn composition_tools(mut tools: Vec<plan::ReaderTool>) -> Vec<Value> {
+pub(crate) fn composition_tools(mut tools: Vec<plan::ReaderTool>) -> Vec<Value> {
     tools.sort_by(|a, b| a.name.cmp(&b.name));
     tools
         .into_iter()
@@ -1281,6 +1282,28 @@ fn searches_history(spec: &Spec) -> bool {
 }
 
 fn tool_definitions(spec: &Spec, scope: &HistoryScope) -> Result<Vec<Value>, String> {
+    tool_schema(
+        |tool| spec.tools.contains(&tool),
+        spec.single_checkout()
+            .is_none()
+            .then(|| spec.checkouts.keys().map(String::as_str).collect()),
+        scope,
+        spec.confirm_record_removals,
+        false,
+    )
+}
+
+pub(crate) fn keeper_tools(names: Vec<&str>, scope: &HistoryScope) -> Result<Vec<Value>, String> {
+    tool_schema(|_| true, Some(names), scope, false, true)
+}
+
+fn tool_schema(
+    offers: impl Fn(Tool) -> bool,
+    checkouts: Option<Vec<&str>>,
+    scope: &HistoryScope,
+    confirm_record_removals: bool,
+    keeper: bool,
+) -> Result<Vec<Value>, String> {
     let mut tools = Vec::new();
     let mut add = |name, description: &str, schema, read_only| -> Result<(), String> {
         let digest = catalog::schema_digest(&schema).map_err(|e| e.to_string())?;
@@ -1292,23 +1315,23 @@ fn tool_definitions(spec: &Spec, scope: &HistoryScope) -> Result<Vec<Value>, Str
         tools.push(tool);
         Ok(())
     };
-    if spec.tools.contains(&Tool::GitRead) {
+    if offers(Tool::GitRead) {
         let mut schema = json!({"type":"object","additionalProperties":false,"required":["command"],"properties":{
             "command":{"type":"string","enum":git::commands().collect::<Vec<_>>(),"description":"Git subcommand to run, from the listed choices."},
             "refs":{"type":"array","items":{"type":"string"},"description":"List of local commit refs, such as branch names, tags or commit IDs."},
             "paths":{"type":"array","items":{"type":"string"},"description":"Literal paths relative to the checkout; blame takes one path."},
             "options":{"type":"array","items":{"type":"string","enum":git::options()},"description":"List of literal Git flags allowed for the chosen subcommand."}
         }});
-        let description = if spec.single_checkout().is_some() {
-            "Read local Git history in the session's project. Omitted refs default to HEAD except diff (two refs) and ls-files (none)."
-        } else {
+        let description = if let Some(checkouts) = checkouts {
             schema["required"] = json!(["checkout", "command"]);
-            schema["properties"]["checkout"] = json!({"type":"string","enum":spec.checkouts.keys().collect::<Vec<_>>(),"description":"Name of the lab checkout to read, from the listed choices."});
+            schema["properties"]["checkout"] = json!({"type":"string","enum":checkouts,"description":"Name of the lab checkout to read, from the listed choices."});
             "Read local Git history in a named lab checkout. Omitted refs default to HEAD except diff (two refs) and ls-files (none)."
+        } else {
+            "Read local Git history in the session's project. Omitted refs default to HEAD except diff (two refs) and ls-files (none)."
         };
         add("git_read", description, schema, true)?;
     }
-    if spec.tools.contains(&Tool::MemorySearch) {
+    if offers(Tool::MemorySearch) {
         add(
             "memory_search",
             r##"Find other project memories about the same subject, or look memories up by id.
@@ -1326,7 +1349,7 @@ Returns active matches first, then archived matches marked as archived, with eac
             true,
         )?;
     }
-    if spec.tools.contains(&Tool::HistorySearch) {
+    if offers(Tool::HistorySearch) {
         add(
             "history_search",
             r#"Search the project's history: summaries of past work, the person's own messages, and commits, each in its own group with dates.
@@ -1349,7 +1372,7 @@ Each group lists the most relevant hits first, and under them the newest hits th
             true,
         )?;
     }
-    if spec.tools.contains(&Tool::HistoryRead) {
+    if offers(Tool::HistoryRead) {
         let mut schema = json!({"type":"object","additionalProperties":false,"properties":{
                 "ref":{"type":"string","description":format!("Reference to one summary, in the form {}.", scope.reference_form())},
                 "from":{"type":"string","description":"Inclusive start date (YYYY-MM-DD in UTC, or a full ISO datetime)."},
@@ -1371,8 +1394,13 @@ Each group lists the most relevant hits first, and under them the newest hits th
         let description = format!("Read summaries of past work in full. Give the `ref` of a `history_search` summary or of a memory's `origin`, or {dates}. The ref of a person's message from a search result also works as `ref`: you get that message and the summary of the work it belongs to.");
         add("history_read", description.as_str(), schema, true)?;
     }
-    if spec.tools.contains(&Tool::Submit) {
-        add("submit", "Record verdicts for some lab memories. Every keep says in `checked` what you looked at; every other verdict gives its reasoning. You can send a verdict again; it replaces the earlier verdict for that id, and the reply lists the ids that were replaced. Use `facts` to report what you found out that other sessions should know.", verdicts::schema(spec.confirm_record_removals, scope.labels().is_some()), false)?;
+    if offers(Tool::Submit) {
+        let schema = if keeper {
+            verdicts::keeper_schema(scope.labels().is_some())
+        } else {
+            verdicts::schema(confirm_record_removals, scope.labels().is_some())
+        };
+        add("submit", "Record verdicts for some lab memories. Every keep says in `checked` what you looked at; every other verdict gives its reasoning. You can send a verdict again; it replaces the earlier verdict for that id, and the reply lists the ids that were replaced. Use `facts` to report what you found out that other sessions should know.", schema, false)?;
     }
     Ok(tools)
 }

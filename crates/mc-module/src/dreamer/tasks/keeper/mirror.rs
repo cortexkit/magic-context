@@ -29,7 +29,11 @@ impl Mirror {
         Self::refresh_under(&cache, project, shown)
     }
 
-    fn refresh_under(cache: &Path, project: &str, shown: &[Line]) -> Result<Self, String> {
+    pub(super) fn refresh_under(
+        cache: &Path,
+        project: &str,
+        shown: &[Line],
+    ) -> Result<Self, String> {
         let root = project_root(cache, project)?;
         fs::create_dir_all(cache).map_err(|error| at(cache, error))?;
         for parent in [

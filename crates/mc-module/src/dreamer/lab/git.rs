@@ -11,7 +11,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Request {
+pub(crate) struct Request {
     pub checkout: Option<String>,
     command: String,
     #[serde(default)]
@@ -23,7 +23,7 @@ pub(super) struct Request {
 }
 
 impl Request {
-    pub(super) async fn read(self, root: &Path) -> Result<String, String> {
+    pub(crate) async fn read(self, root: &Path) -> Result<String, String> {
         let args = self.arguments(root).await?;
         git(root, &args).await
     }

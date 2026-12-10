@@ -37,7 +37,7 @@ pub(super) fn open(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-pub(super) struct Memories {
+pub(crate) struct Memories {
     pub text: String,
     pub origins: BTreeMap<i64, (String, Origin)>,
     pub created: BTreeMap<i64, i64>,
@@ -45,13 +45,14 @@ pub(super) struct Memories {
 }
 
 #[derive(Default)]
-pub(super) struct Related(BTreeMap<i64, RelatedMemory>);
+pub(crate) struct Related(pub(crate) BTreeMap<i64, RelatedMemory>);
 
-struct RelatedMemory {
-    category: String,
-    created: i64,
-    content: String,
-    workspace: bool,
+#[derive(Clone)]
+pub(crate) struct RelatedMemory {
+    pub(crate) category: String,
+    pub(crate) created: i64,
+    pub(crate) content: String,
+    pub(crate) workspace: bool,
 }
 
 #[derive(Default)]
@@ -384,7 +385,72 @@ pub(super) fn memories(
     related: &Related,
     reasons: Option<&super::second_look::Reasons<'_>>,
 ) -> Result<Memories, String> {
-    let project = &spec.project;
+    render_memories(
+        conn,
+        scope,
+        related,
+        MemoryBlocks {
+            project: &spec.project,
+            ids: &spec.memory_ids,
+            related: &spec.related,
+            twins: spec.twins.as_ref(),
+            findings: spec.findings.as_ref(),
+            newer: spec.newer.as_ref(),
+            reasons,
+            keeper_headers: None,
+        },
+    )
+}
+
+pub(crate) fn keeper_memories(
+    conn: &Connection,
+    scope: &HistoryScope,
+    related: &Related,
+    blocks: KeeperBlocks<'_>,
+) -> Result<Memories, String> {
+    render_memories(
+        conn,
+        scope,
+        related,
+        MemoryBlocks {
+            project: blocks.project,
+            ids: blocks.ids,
+            related: blocks.related,
+            twins: Some(blocks.twins),
+            findings: None,
+            newer: None,
+            reasons: None,
+            keeper_headers: Some(blocks.headers),
+        },
+    )
+}
+
+pub(crate) struct KeeperBlocks<'a> {
+    pub(crate) project: &'a str,
+    pub(crate) ids: &'a [i64],
+    pub(crate) related: &'a BTreeMap<i64, Vec<i64>>,
+    pub(crate) twins: &'a BTreeMap<i64, Vec<i64>>,
+    pub(crate) headers: &'a BTreeMap<i64, String>,
+}
+
+struct MemoryBlocks<'a> {
+    project: &'a str,
+    ids: &'a [i64],
+    related: &'a BTreeMap<i64, Vec<i64>>,
+    twins: Option<&'a BTreeMap<i64, Vec<i64>>>,
+    findings: Option<&'a BTreeMap<i64, Vec<Finding>>>,
+    newer: Option<&'a BTreeMap<i64, Vec<i64>>>,
+    reasons: Option<&'a super::second_look::Reasons<'a>>,
+    keeper_headers: Option<&'a BTreeMap<i64, String>>,
+}
+
+fn render_memories(
+    conn: &Connection,
+    scope: &HistoryScope,
+    related: &Related,
+    blocks: MemoryBlocks<'_>,
+) -> Result<Memories, String> {
+    let project = blocks.project;
     let mut memory = conn
         .prepare(
             "SELECT category, created_at, source_type, importance, verified_at, content,
@@ -392,17 +458,17 @@ pub(super) fn memories(
            FROM memories WHERE id = ?1 AND level = 'project' AND owner_id = ?2",
         )
         .map_err(|e| format!("reading frozen memories: {e}"))?;
-    let mut links = conn.prepare(
+    let mut links = blocks.keeper_headers.is_none().then(|| conn.prepare(
         "SELECT DISTINCT file_path FROM memory_verifications WHERE memory_id = ?1 ORDER BY file_path",
-    ).map_err(|e| format!("reading frozen file links: {e}"))?;
+    )).transpose().map_err(|e| format!("reading frozen file links: {e}"))?;
     let mut text = String::new();
     let mut timelines = HashMap::new();
     let mut origins = BTreeMap::new();
     let mut creation_times = BTreeMap::new();
     let mut origins_outside_scope = 0;
     let mut shown = Shown::default();
-    let set = spec.memory_ids.iter().copied().collect::<BTreeSet<_>>();
-    for &id in &spec.memory_ids {
+    let set = blocks.ids.iter().copied().collect::<BTreeSet<_>>();
+    for &id in blocks.ids {
         let row = memory
             .query_row(params![id, project], |row| {
                 Ok((
@@ -423,10 +489,6 @@ pub(super) fn memories(
             row.ok_or_else(|| {
                 format!("the frozen store contains no memory {id} of project {project:?}")
             })?;
-        let files = links
-            .query_map([id], |row| row.get::<_, String>(0))
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
-            .map_err(|e| format!("reading files for memory {id}: {e}"))?;
         let writer = match writer.as_deref() {
             Some("historian") => "summarizer",
             Some(writer) => writer,
@@ -438,11 +500,25 @@ pub(super) fn memories(
         } else {
             date(created)
         };
-        writeln!(text, "### Memory {id}\nCategory: {category}\nCreated: {created_label}\nWriter: {writer}\nImportance: {}\nLast confirmed: {}\nLinked files: {}",
+        writeln!(text, "### Memory {id}\nCategory: {category}\nCreated: {created_label}\nWriter: {writer}\nImportance: {}\nLast confirmed: {}",
             importance.map_or_else(|| "unset".into(), |n| n.to_string()),
             confirmed.map_or_else(|| "none".into(), date),
-            if files.is_empty() { "none".into() } else { files.join(", ") },
         ).expect("a string is writable");
+        if let Some(header) = blocks.keeper_headers.and_then(|headers| headers.get(&id)) {
+            text.push_str(header);
+        }
+        if let Some(links) = &mut links {
+            let files = links
+                .query_map([id], |row| row.get::<_, String>(0))
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+                .map_err(|e| format!("reading files for memory {id}: {e}"))?;
+            let files = if files.is_empty() {
+                "none".into()
+            } else {
+                files.join(", ")
+            };
+            writeln!(text, "Linked files: {files}").expect("a string is writable");
+        }
         if let Some(session) = session {
             let timeline = match timelines.entry(session.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -468,29 +544,25 @@ pub(super) fn memories(
                 }
             }
         }
-        if let Some(reasons) = reasons {
+        if let Some(reasons) = blocks.reasons {
             reasons.render_memory(&mut text, id);
         }
         writeln!(text, "\n{content}\n").expect("a string is writable");
-        match &spec.twins {
+        match blocks.twins {
             None => {
-                if let Some(ids) = spec.related.get(&id) {
+                if let Some(ids) = blocks.related.get(&id) {
                     related.render(&mut text, id, ids, &mut shown.lists);
                 }
             }
             Some(twins) => {
                 shown.findings_under_parent.clear();
-                if let Some(findings) = spec
-                    .findings
-                    .as_ref()
-                    .and_then(|findings| findings.get(&id))
-                {
+                if let Some(findings) = blocks.findings.and_then(|findings| findings.get(&id)) {
                     related.render_findings(&mut text, id, findings, &set, &mut shown);
                 }
                 if let Some(ids) = twins.get(&id) {
                     related.render_twins(&mut text, ids, &set, &shown);
                 }
-                if let Some(ids) = spec.related.get(&id) {
+                if let Some(ids) = blocks.related.get(&id) {
                     related.render_dated_list(
                         &mut text,
                         "Related memories:",
@@ -500,7 +572,7 @@ pub(super) fn memories(
                         &mut shown,
                     );
                 }
-                if let Some(ids) = spec.newer.as_ref().and_then(|newer| newer.get(&id)) {
+                if let Some(ids) = blocks.newer.and_then(|newer| newer.get(&id)) {
                     related.render_dated_list(
                         &mut text,
                         "Newer memories on the same subject:",
@@ -525,9 +597,9 @@ fn date(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms).map_or_else(|| ms.to_string(), |dt| dt.to_rfc3339())
 }
 
-pub(super) const SEARCH_LIMIT: Duration = Duration::from_secs(20);
+pub(crate) const SEARCH_LIMIT: Duration = Duration::from_secs(20);
 
-pub(super) fn search_with_limit<T>(
+pub(crate) fn search_with_limit<T>(
     conn: &mut Connection,
     limit: Duration,
     timed_out: &str,

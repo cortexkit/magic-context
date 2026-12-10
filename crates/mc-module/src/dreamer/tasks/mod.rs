@@ -7,11 +7,13 @@ pub mod compress_cues;
 pub mod curate;
 pub mod curate_workspace;
 mod directive;
-// Remove this allowance once the keeper calls these helpers.
+// Scheduling and finalization call the keeper's pass and recovery entry points.
 #[allow(dead_code)]
 pub(crate) mod keeper {
     pub(crate) mod lines;
     pub(crate) mod mirror;
+    pub(crate) mod session;
+    pub(crate) mod tools;
 }
 pub mod lift_workspace;
 pub mod maintain_docs;

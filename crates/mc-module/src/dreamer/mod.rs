@@ -54,6 +54,7 @@ pub(crate) fn tasks() -> Vec<Box<dyn task::Task>> {
         Box::new(tasks::compress_cues::CompressCues),
         Box::new(tasks::curate::Curate),
         Box::new(tasks::curate_workspace::CurateWorkspace),
+        Box::new(tasks::keeper::session::Keeper),
         Box::new(tasks::lift_workspace::LiftWorkspace),
         Box::new(tasks::maintain_docs::MaintainDocs::default()),
         Box::new(tasks::map_memories::MapMemories),

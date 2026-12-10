@@ -68,8 +68,10 @@ fn service_tier<'de, D: Deserializer<'de>>(
 }
 
 /// The runner's plan needs a number, so this is one no session reaches.
+pub(crate) const UNCAPPED_STEPS: u64 = 100_000;
+
 fn no_step_limit() -> u64 {
-    100_000
+    UNCAPPED_STEPS
 }
 
 fn rerank_by_default() -> bool {

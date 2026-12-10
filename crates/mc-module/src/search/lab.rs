@@ -26,6 +26,15 @@ pub(crate) fn memory_search(
     input: &Value,
     semantic: Option<sources::Semantic<'_>>,
 ) -> Result<String, String> {
+    memory_search_served(conn, project, input, semantic).map(|(text, _)| text)
+}
+
+pub(crate) fn memory_search_served(
+    conn: &Connection,
+    project: &str,
+    input: &Value,
+    semantic: Option<sources::Semantic<'_>>,
+) -> Result<(String, Vec<i64>), String> {
     let query = checked_query("memory_search", input, &[])?;
     let limit = limit(input, MEMORY_SEARCH_DEFAULT_LIMIT, 20);
     let mut by_id = conn
@@ -51,7 +60,8 @@ pub(crate) fn memory_search(
         if !hits.is_empty() {
             hits.sort_by_key(|hit| hit.archived);
             hits.truncate(limit);
-            return Ok(render_memories(hits, query));
+            let ids = hits.iter().map(|hit| hit.id).collect();
+            return Ok((render_memories(hits, query), ids));
         }
     }
 
@@ -63,7 +73,8 @@ pub(crate) fn memory_search(
     if remaining > 0 {
         hits.extend(archived_matches(conn, project, query, remaining)?);
     }
-    Ok(render_memories(hits, query))
+    let ids = hits.iter().map(|hit| hit.id).collect();
+    Ok((render_memories(hits, query), ids))
 }
 
 /// The live relevance-ranked lane shared with the lab's memory_search tool.
@@ -195,6 +206,7 @@ pub(crate) struct History {
 pub(crate) struct HistoryScope {
     sessions: BTreeMap<String, ScopeEntry>,
     labelled: bool,
+    whole_project: bool,
     skipped: usize,
 }
 
@@ -204,7 +216,12 @@ struct ScopeEntry {
 }
 
 impl HistoryScope {
-    fn load(conn: &Connection, project: &str, selected: Option<&[String]>) -> Result<Self, String> {
+    fn load(
+        conn: &Connection,
+        project: &str,
+        selected: Option<&[String]>,
+        whole_project: bool,
+    ) -> Result<Self, String> {
         let mut query = conn
             .prepare(
                 "SELECT p.session_id, COUNT(DISTINCT p.harness), MIN(p.harness), MIN(c.created_at)
@@ -240,6 +257,13 @@ impl HistoryScope {
                 }
             }
             selected.iter().collect::<Vec<_>>()
+        } else if whole_project {
+            let mut sessions = all
+                .iter()
+                .map(|(id, (_, _, first))| (first.is_none(), first, id))
+                .collect::<Vec<_>>();
+            sessions.sort_unstable();
+            sessions.into_iter().map(|(_, _, id)| id).collect()
         } else {
             let mut summarised = all
                 .iter()
@@ -275,6 +299,7 @@ impl HistoryScope {
         Ok(Self {
             sessions,
             labelled,
+            whole_project,
             skipped,
         })
     }
@@ -300,7 +325,7 @@ impl HistoryScope {
     }
 
     pub(crate) fn labels(&self) -> Option<Vec<String>> {
-        self.labelled.then(|| {
+        self.has_session_field().then(|| {
             self.ordered()
                 .iter()
                 .map(|(_, entry)| format!("s{}", entry.number))
@@ -309,7 +334,7 @@ impl HistoryScope {
     }
 
     pub(crate) fn legend(&self) -> Option<String> {
-        (self.labelled && !self.sessions.is_empty()).then(|| {
+        (self.has_session_field() && !self.sessions.is_empty()).then(|| {
             let mut legend = vec!["History session labels:".to_owned()];
             for (_, entry) in self.ordered() {
                 let label = format!("s{}", entry.number);
@@ -325,10 +350,18 @@ impl HistoryScope {
 
     pub(crate) fn reference_form(&self) -> &'static str {
         if self.labelled {
-            "<label>:<start>-<end>"
+            if self.whole_project {
+                "<search ref>"
+            } else {
+                "<label>:<start>-<end>"
+            }
         } else {
             "<start>-<end>"
         }
+    }
+
+    fn has_session_field(&self) -> bool {
+        self.labelled && !self.whole_project
     }
 
     fn lookup(&self, label: Option<&str>) -> Option<&str> {
@@ -351,6 +384,9 @@ impl HistoryScope {
     }
 
     fn label_error(&self) -> String {
+        if self.whole_project {
+            return String::new();
+        }
         match self.labels() {
             Some(labels) if !labels.is_empty() => format!("; valid labels: {}", labels.join(", ")),
             Some(_) => "; no history session labels are available".into(),
@@ -414,7 +450,21 @@ impl History {
         selected: Option<&[String]>,
         searchable: bool,
     ) -> Result<Self, String> {
-        let scope = HistoryScope::load(conn, project, selected)?;
+        let scope = HistoryScope::load(conn, project, selected, false)?;
+        Self::with_scope(conn, project, searchable, scope)
+    }
+
+    pub(crate) fn for_keeper(conn: &Connection, project: &str) -> Result<Self, String> {
+        let scope = HistoryScope::load(conn, project, None, true)?;
+        Self::with_scope(conn, project, true, scope)
+    }
+
+    fn with_scope(
+        conn: &Connection,
+        project: &str,
+        searchable: bool,
+        scope: HistoryScope,
+    ) -> Result<Self, String> {
         let mut coverage = messages::Coverage::default();
         let sessions = if searchable {
             // A lab run reads a copy of the store that nothing writes to, so
@@ -1306,7 +1356,11 @@ pub(crate) fn history_read(
         format!(
             "history_read needs ref {} (optionally with offset), or {}from and to{}",
             scope.reference_form(),
-            if scope.labelled { "session, " } else { "" },
+            if scope.has_session_field() {
+                "session, "
+            } else {
+                ""
+            },
             scope.label_error()
         )
     };
@@ -1330,16 +1384,47 @@ pub(crate) fn history_read(
         };
         (session, Some(position), offset, None)
     } else {
-        if object.len() != 2 + usize::from(scope.labelled)
+        if object.len() != 2 + usize::from(scope.has_session_field())
             || !input["from"].is_string()
             || !input["to"].is_string()
         {
             return Err(shape_error());
         }
+        let dates = super::date_range(input)?;
+        if scope.whole_project {
+            let timelines = scope
+                .sessions
+                .keys()
+                .map(|session| {
+                    Ok((
+                        session,
+                        Timeline::load_mapped(conn, project, session, false)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let mut matches: Vec<_> = timelines
+                .iter()
+                .flat_map(|(session, timeline)| {
+                    timeline
+                        .iter()
+                        .flat_map(|timeline| &timeline.summaries)
+                        .filter(|s| dates.is_none_or(|range| s.dates_match(range)))
+                        .map(|summary| (session.as_str(), summary))
+                })
+                .collect();
+            matches.sort_by_key(|(session, summary)| {
+                (
+                    summary.message_times.map(|(start, _)| start),
+                    *session,
+                    summary.start,
+                )
+            });
+            return render_read(conn, scope, &matches, 0, String::new());
+        }
         let session = scope
             .lookup(input["session"].as_str())
             .ok_or_else(shape_error)?;
-        (session, None, 0, super::date_range(input)?)
+        (session, None, 0, dates)
     };
     let timeline = Timeline::load_mapped(conn, project, session, false)?
         .ok_or("history_read could not resolve the session in the frozen store")?;
@@ -1376,6 +1461,7 @@ pub(crate) fn history_read(
                 Position::Person(number) => s.start <= number && number <= s.end,
             }) && dates.is_none_or(|range| s.dates_match(range))
         })
+        .map(|summary| (session, summary))
         .collect::<Vec<_>>();
     if exact.is_some() {
         match matches.len() {
@@ -1394,7 +1480,7 @@ pub(crate) fn history_read(
     if !prefix.is_empty() {
         prefix.push_str("The summary of the work it belongs to follows.\n");
     }
-    let mut result = render_read(conn, scope, session, &matches, offset, prefix)?;
+    let mut result = render_read(conn, scope, &matches, offset, prefix)?;
     result.opened_person = opened_person;
     Ok(result)
 }
@@ -1402,23 +1488,24 @@ pub(crate) fn history_read(
 fn render_read(
     conn: &Connection,
     scope: &HistoryScope,
-    session: &str,
-    matches: &[&Summary],
+    matches: &[(&str, &Summary)],
     offset: usize,
     mut answer: String,
 ) -> Result<ReadHistory, String> {
     const CAP: usize = 16_000;
     let more = |shown: usize| {
-        matches.get(shown).map_or_else(String::new, |next| {
-            format!(
-                "\n\n{} more summaries match. Next: history_read {}",
-                matches.len() - shown,
-                serde_json::json!({"ref":next.reference(scope, session)})
-            )
-        })
+        matches
+            .get(shown)
+            .map_or_else(String::new, |(session, next)| {
+                format!(
+                    "\n\n{} more summaries match. Next: history_read {}",
+                    matches.len() - shown,
+                    serde_json::json!({"ref":next.reference(scope, session)})
+                )
+            })
     };
     let mut opened = Vec::new();
-    for (index, summary) in matches.iter().take(3).enumerate() {
+    for (index, &(session, summary)) in matches.iter().take(3).enumerate() {
         let header = format!(
             "{}{}\n",
             if index == 0 { "" } else { "\n\n" },
@@ -1882,7 +1969,7 @@ mod tests {
     fn search_floor_applies_across_groups_and_keeps_boundary_ties() {
         let conn = crate::context_db::ContextDb::fresh_in_memory();
         conn.execute("INSERT INTO session_projects (session_id,harness,project_path,updated_at) VALUES ('lab','mock','p',1)", []).unwrap();
-        let scope = HistoryScope::load(&conn, "p", Some(&["lab".into()])).unwrap();
+        let scope = HistoryScope::load(&conn, "p", Some(&["lab".into()]), false).unwrap();
         let search = |commit: f64, floor: Option<f64>, count: usize| {
             let mut summaries = Group::new(
                 "summaries",

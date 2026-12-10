@@ -1,0 +1,924 @@
+use super::*;
+use crate::dreamer::run::tests::{Client, Ends};
+
+fn store(scratch: &Path) -> Arc<ContextDb> {
+    Arc::new(ContextDb::create_for_tests(&scratch.join("context.db")).unwrap())
+}
+
+fn day(day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
+}
+
+fn memory(db: &ContextDb, id: i64, level: &str, project: &str, text: &str) {
+    db.with_connection(|conn| {
+        conn.execute(
+        "INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,
+              first_seen_at,created_at,updated_at,last_seen_at,source_type,importance,verified_at)
+         VALUES (?1,?2,?3,'swe:architecture','ARCHITECTURE',?4,?4,1,1000,1,1,'historian',72,2000)",
+        params![id,level,project,text],
+    )
+    })
+    .unwrap();
+}
+
+fn git(path: &Path, args: &[&str]) -> String {
+    crate::dreamer::checkout::run_git_within(path, args, crate::dreamer::checkout::GIT_TIMEOUT)
+        .unwrap()
+}
+
+async fn pass(scratch: &Path, two_lines: bool) -> Arc<Pass> {
+    let folder = scratch.join("repo");
+    std::fs::create_dir(&folder).unwrap();
+    git(&folder, &["init", "-b", "main"]);
+    git(&folder, &["config", "user.name", "Keeper test"]);
+    git(&folder, &["config", "user.email", "keeper@example.invalid"]);
+    git(&folder, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(folder.join("ARCHITECTURE.md"), "Current architecture").unwrap();
+    std::fs::write(folder.join("STRUCTURE.md"), "Project structure").unwrap();
+    std::fs::write(folder.join("same.txt"), "main content").unwrap();
+    std::fs::write(folder.join(".gitignore"), "ignored.txt\n").unwrap();
+    std::fs::write(folder.join("ignored.txt"), "not evidence").unwrap();
+    git(&folder, &["add", "--all"]);
+    git(&folder, &["commit", "-m", "main evidence"]);
+    let branches = if two_lines {
+        let release = scratch.join("release");
+        git(
+            &folder,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "release/v1",
+                release.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(release.join("same.txt"), "release content").unwrap();
+        std::fs::write(
+            release.join("ARCHITECTURE.md"),
+            "Current architecture\nRelease difference",
+        )
+        .unwrap();
+        git(&release, &["commit", "-am", "release evidence"]);
+        vec!["release/v1".into()]
+    } else {
+        Vec::new()
+    };
+    let lines = Lines::discover(&folder, &branches).unwrap();
+    let mirror =
+        Mirror::refresh_under(&scratch.join("cache"), "fixture-project", &lines.shown).unwrap();
+    Arc::new(Pass {
+        project: "fixture-project".into(),
+        folder,
+        branches,
+        lines,
+        mirror,
+        _lock: Arc::new(AsyncMutex::new(())).lock_owned().await,
+    })
+}
+
+fn options() -> SessionOptions {
+    SessionOptions {
+        profile: Arc::new(crate::memory_profile::bundled_swe().unwrap()),
+        task_id: "swe:keeper".into(),
+        workspace: None,
+        workspace_rules: Some("Only local rules.".into()),
+        embedding: None,
+    }
+}
+
+fn client(routes: &[&'static str], ends: &[Ends]) -> Client {
+    let mut client = Client::new(routes, ends);
+    client.plans = vec!["ra", "rb"];
+    client.catalog = Ok(vec![
+        ("read", &["code.read/v1"]),
+        ("search", &["code.read/v1"]),
+    ]);
+    client.max_output = Some(49_000);
+    client
+}
+
+fn submit(verdict: Value) -> Value {
+    json!({"name":"submit","arguments":{"verdicts":[verdict]}})
+}
+
+fn retire(id: i64, kind: &str, reference: &str) -> Value {
+    json!({"id":id,"verdict":"retire","confidence":95,"proof":"code","evidence":[{"kind":kind,"ref":reference,"shows":"The rule is no longer true."}],"note":"The rule ended.","reasoning":"The new code directly replaces this rule."})
+}
+
+async fn wire_fixture(two: bool) {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let pass = pass(&root, two).await;
+    let db = store(&root);
+    memory(
+        &db,
+        1,
+        "project",
+        &pass.project,
+        "The rule is only useful for main.",
+    );
+    memory(
+        &db,
+        2,
+        "project",
+        &pass.project,
+        "Related detail from this project.",
+    );
+    memory(
+        &db,
+        3,
+        "project",
+        "other-project",
+        "PRIVATE from another project.",
+    );
+    db.with_connection(|conn| -> rusqlite::Result<()> {
+        conn.execute("UPDATE memories SET metadata_json=?1 WHERE id=1",[json!({"until":{"condition":"legacy jobs stop","date":"2026-12-10"}}).to_string()])?;
+        conn.execute("INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES ('source','mock',?1,1)",[&pass.project])?;
+        conn.execute("INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,title,content,created_at)
+          VALUES ('source','mock',1,1,4,'The legacy ruling','The legacy jobs ended this week.',2000)",[])?;
+        Ok(())
+    }).unwrap();
+    let run = if two { "wire-two" } else { "wire-one" };
+    let plan = reserve(&db, run, &pass.project, &pass.folder, day(10), [1])
+        .unwrap()
+        .remove(0);
+    let line = if two { "release/v1" } else { "main" };
+    let mut verdict = retire(1, "file", &format!("{line}/same.txt"));
+    verdict["evidence"].as_array_mut().unwrap().push(json!({"kind":"file","ref":format!("{line}/same.txt:42"),"shows":"The replacement is shown here."}));
+    let calls = vec![
+        json!({"name":"tool.catalog","arguments":{"preset":"dreamer","params":{}}}),
+        json!({"name":"git_read","arguments":{"checkout":line,"command":"log","options":["--oneline"]}}),
+        json!({"name":"history_search","arguments":{"query":"legacy jobs"}}),
+        json!({"name":"history_read","arguments":{"ref":"1-4"}}),
+        json!({"name":"memory_search","arguments":{"query":"2, 3"}}),
+        submit(retire(2, "memory", "1")),
+        submit(retire(1, "file", "main/ignored.txt")),
+        submit(verdict),
+        json!({"name":"read","arguments":{"path":"main/same.txt"}}),
+        json!({"name":"read","arguments":{"path":format!("{line}/same.txt")}}),
+        json!({"name":"search","arguments":{"path":format!("{line}/same.txt"),"query":"content"}}),
+    ];
+    let client = client(
+        &["p/a"],
+        &[Ends::KeeperTools(calls, Box::new(Ends::Reply("done")))],
+    );
+    let end = run_session(
+        &client,
+        db.clone(),
+        pass.clone(),
+        plan.key.clone(),
+        "aft",
+        options(),
+    )
+    .await
+    .unwrap();
+    assert!(end.started, "{:?}", end.result);
+    end.result.unwrap().unwrap();
+    let sends = client.sends.lock().unwrap();
+    assert_eq!(sends.len(), 1);
+    let (child, request) = &sends[0];
+    let root = Path::new(child.project_root.as_deref().unwrap());
+    assert_eq!(root, pass.mirror.root());
+    assert_eq!(
+        std::fs::read_to_string(root.join("main/same.txt")).unwrap(),
+        "main content"
+    );
+    if two {
+        assert_eq!(
+            std::fs::read_to_string(root.join("release/v1/same.txt")).unwrap(),
+            "release content"
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(&client.selects.lock().unwrap()[0]).unwrap()["consumer"],
+        "magic-context.dream.keeper"
+    );
+    let wire = serde_json::to_value(request).unwrap();
+    assert_eq!(wire["stop_when"]["max_steps"], 100_000);
+    assert!(wire.get("on_restart").is_none());
+    assert_eq!(wire["generation"]["max_output_tokens"], 49_000);
+    let prompt = wire["prompt"].as_str().unwrap();
+    assert!(prompt.contains("Last confirmed: 1970-01-01T00:00:02+00:00\nUntil: legacy jobs stop\nUntil date: 2026-12-10"));
+    assert!(!prompt.contains("Linked files:"));
+    assert!(prompt.contains("## Workspace rules\n\nOnly local rules."));
+    assert_eq!(prompt.contains("Release difference"), two);
+    assert!(prompt
+        .trim_end()
+        .ends_with("Give every memory above one verdict with `submit`."));
+    let system = request.plan.as_ref().unwrap()["system_text_items"][0]["params"]
+        [crate::catalog::DREAMER_TEXT_PARAM]
+        .as_str()
+        .unwrap();
+    assert!(system.contains(if two {
+        "`main/` and `release/v1/`"
+    } else {
+        "`main/`"
+    }));
+    check_persona(system, prompt, two);
+    assert!(!system.contains(root.to_str().unwrap()));
+    assert!(!request.plan.as_ref().unwrap()["tool_items"]
+        .to_string()
+        .contains("sidekick"));
+    let route = crate::route::Route {
+        session: child.session.clone(),
+        project: None,
+        workdir: child.project_root.clone(),
+        agent_id: None,
+    };
+    assert!(tools::current(&route).is_none());
+    let output = client.lab_tool_results.lock().unwrap();
+    let text = |index: usize| output[index]["content"][0]["text"].as_str().unwrap();
+    assert!(text(1).contains(if two {
+        "release evidence"
+    } else {
+        "main evidence"
+    }));
+    assert!(text(2).contains("The legacy ruling"), "{}", text(2));
+    assert!(text(3).contains("The legacy jobs ended"), "{}", text(3));
+    assert!(text(4).contains("Related detail"));
+    assert!(!text(4).contains("PRIVATE"));
+    assert!(text(5).contains("outside the shown set"));
+    assert!(text(6).contains("not in the keeper mirror"));
+    assert_eq!(
+        serde_json::from_str::<Value>(text(7)).unwrap()["remaining"],
+        0
+    );
+    assert_eq!(text(8), "main content");
+    let expected = if two {
+        "release content"
+    } else {
+        "main content"
+    };
+    assert_eq!(text(9), expected);
+    assert_eq!(text(10), format!("{line}/same.txt: {expected}"));
+    db.with_connection(|conn| {
+        let (saved, watch, revision): (String, String, i64) = conn
+            .query_row(
+                "SELECT verdict_json,watched_files_json,revision FROM keeper_verdicts
+            JOIN keeper_session_memories USING(run_id,session_index,memory_id)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert!(saved.contains(":42"));
+        let watch: Vec<super::super::mirror::WatchedFile> = serde_json::from_str(&watch).unwrap();
+        assert_eq!(watch.len(), 1);
+        assert_eq!(watch[0].line, line);
+        assert_eq!(watch[0].path, Path::new("same.txt"));
+        assert_eq!(revision, 1);
+    });
+}
+
+fn check_persona(system: &str, user: &str, two: bool) {
+    const PERSONA: &str = include_str!("../../../../testdata/keeper/persona-26/PERSONA.md");
+    const FIRST: &str = include_str!("../../../../testdata/keeper/persona-26/first-message.md");
+    const OWNER_SYSTEM: &str =
+        include_str!("../../../../profiles/memory-swe/prompts/dreamer/keeper/system.md");
+    let names = if two {
+        "`main/` and `release/v1/`"
+    } else {
+        "`main/`"
+    };
+    assert_eq!(
+        system.trim_end(),
+        OWNER_SYSTEM
+            .trim_end()
+            .replace("⟦keeper.lines⟧", names)
+            .replace("⟦keeper.tools⟧", "Reader guidance from the fixture.")
+    );
+    let deltas = [
+        "A memory that shows `Until:`",
+        "A memory that shows `Restored:`",
+        "- `end`:",
+        "## Two more facts about each memory",
+        "## One more fact about each memory",
+        "- `life`:",
+        "The project has 2 live lines of code.",
+        "The project's code is shown as one folder",
+        "The code tools do not look into folders that git ignores",
+        "Each folder holds the files that git tracks",
+        "Reader guidance from the fixture.",
+        "- **\"Not found\" is only as wide as the search.**",
+        "Each verdict has `id`",
+        "A `keep` also has `checked`",
+        "- **What could still prove you wrong?**",
+        "Whenever the number is not near the top",
+        "{%",
+        "{{",
+    ];
+    let unchanged = |text: &str| {
+        text.lines()
+            .filter(|line| {
+                !line.is_empty() && !deltas.iter().any(|prefix| line.starts_with(prefix))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let bench = PERSONA.split("---\n").nth(2).unwrap();
+    assert_eq!(unchanged(system), unchanged(bench));
+
+    let context = if two {
+        "## Architecture\n\nCurrent architecture\n\n## Structure\n\nProject structure\n\n## Architecture (release/v1/)\n\nRelease difference\n\n## Workspace rules\n\nOnly local rules."
+    } else {
+        "## Architecture\n\nCurrent architecture\n\n## Structure\n\nProject structure\n\n## Workspace rules\n\nOnly local rules."
+    };
+    let block = "### Memory 1\nCategory: swe:architecture\nCreated: 1970-01-01T00:00:01+00:00\nWriter: summarizer\nImportance: 72\nLast confirmed: 1970-01-01T00:00:02+00:00\nUntil: legacy jobs stop\nUntil date: 2026-12-10\n\nThe rule is only useful for main.\n\n";
+    let expected = FIRST
+        .replace("{{ context_text }}", context)
+        .replace("{{ memories_text }}", block);
+    assert_eq!(user.trim_end(), expected.trim_end());
+}
+
+#[tokio::test]
+async fn scheduled_wire_one_line() {
+    wire_fixture(false).await;
+}
+
+#[tokio::test]
+async fn scheduled_wire_two_lines() {
+    wire_fixture(true).await;
+}
+
+#[tokio::test]
+async fn fallback_that_cannot_fit_does_not_split_or_lose_the_saved_merge() {
+    let scratch = tempfile::tempdir().unwrap();
+    let pass = pass(scratch.path(), false).await;
+    let db = store(scratch.path());
+    memory(&db, 1, "project", &pass.project, "The old rule.");
+    memory(&db, 2, "project", &pass.project, "The surviving rule.");
+    let plan = reserve(
+        &db,
+        "fallback",
+        &pass.project,
+        &pass.folder,
+        day(10),
+        [1, 2],
+    )
+    .unwrap()
+    .remove(0);
+    let mut verdict = retire(1, "memory", "2");
+    verdict["verdict"] = json!("merge");
+    verdict["into"] = json!(2);
+    let calls = vec![submit(verdict)];
+    let mut client = client(
+        &["p/a", "p/b"],
+        &[Ends::KeeperTools(
+            calls,
+            Box::new(Ends::Error("lost model")),
+        )],
+    );
+    client.route_windows.insert("p/b", 1_000);
+    let end = run_session(
+        &client,
+        db.clone(),
+        pass.clone(),
+        plan.key.clone(),
+        "aft",
+        options(),
+    )
+    .await
+    .unwrap();
+    assert!(end.started);
+    assert!(end
+        .result
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .contains("remaining request does not fit"));
+    assert_eq!(client.sends.lock().unwrap().len(), 1);
+    assert_eq!(client.selects.lock().unwrap().len(), 2);
+    assert!(planned(&db, "fallback").unwrap().is_empty());
+    assert_eq!(recover_started(&db).unwrap()[0].key, plan.key);
+    db.with_connection(|conn| {
+        let pair: (i64, i64) = conn
+            .query_row(
+                "SELECT memory_id,survivor_id FROM keeper_verdicts",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pair, (1, 2));
+        assert_eq!(
+            conn.query_row(
+                "SELECT charged_count FROM keeper_daily_slot_counts",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+    });
+}
+
+#[tokio::test]
+async fn first_route_halves_before_charging_and_retains_the_other_half() {
+    let scratch = tempfile::tempdir().unwrap();
+    let pass = pass(scratch.path(), false).await;
+    let db = store(scratch.path());
+    let body = "Very large mechanical fixtures occupy space. ".repeat(1_200);
+    memory(&db, 1, "project", &pass.project, &format!("One: {body}"));
+    memory(&db, 2, "project", &pass.project, &format!("Two: {body}"));
+    let plan = reserve(&db, "split", &pass.project, &pass.folder, day(10), [1, 2])
+        .unwrap()
+        .remove(0);
+    let mut client = client(&["p/a"], &[Ends::Reply("noted")]);
+    // Choose a window between the one-block and two-block sizes, with room
+    // for the small headers and context of the fixture.
+    let system = include_str!("../../../../profiles/memory-swe/prompts/dreamer/keeper/system.md");
+    let double = body.repeat(2);
+    let counter = crate::count::Counter::for_model(Some("p/a"));
+    let chosen = (5_000..200_000)
+        .step_by(2_000)
+        .find(|&context_window| {
+            let window = Window {
+                counter,
+                context_window,
+            };
+            let with_headers = format!("{}{}", body, " small headers ".repeat(200));
+            window.admits(1_000, system, &with_headers) && !window.admits(1_000, system, &double)
+        })
+        .unwrap();
+    client.max_output = Some(1_000);
+    client.route_windows.insert("p/a", chosen);
+    let end = run_session(
+        &client,
+        db.clone(),
+        pass.clone(),
+        plan.key.clone(),
+        "aft",
+        options(),
+    )
+    .await
+    .unwrap();
+    assert!(end.started, "{:?}", end.result);
+    end.result.unwrap().unwrap();
+    let second = planned(&db, "split").unwrap();
+    assert_eq!(
+        second,
+        vec![Planned {
+            key: Key {
+                run: "split".into(),
+                index: 1
+            },
+            ids: vec![2]
+        }]
+    );
+    assert_eq!(
+        reserve(
+            &db,
+            "next",
+            "fixture-project",
+            &pass.folder,
+            day(11),
+            [1, 2, 3]
+        )
+        .unwrap()[0]
+            .ids,
+        [3]
+    );
+    assert_eq!(
+        db.with_connection(|conn| conn.query_row(
+            "SELECT charged_count FROM keeper_daily_slot_counts",
+            [],
+            |r| r.get::<_, i64>(0)
+        ))
+        .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn too_large_is_listed_once_until_the_revision_or_deferral_changes() {
+    let scratch = tempfile::tempdir().unwrap();
+    let pass = pass(scratch.path(), false).await;
+    let db = store(scratch.path());
+    memory(
+        &db,
+        1,
+        "project",
+        &pass.project,
+        "A memory that cannot fit on this route.",
+    );
+    let plan = reserve(&db, "large", &pass.project, &pass.folder, day(10), [1])
+        .unwrap()
+        .remove(0);
+    let mut client = client(&["p/a"], &[]);
+    client.route_windows.insert("p/a", 1_000);
+    let end = run_session(
+        &client,
+        db.clone(),
+        pass.clone(),
+        plan.key,
+        "aft",
+        options(),
+    )
+    .await
+    .unwrap();
+    assert!(!end.started);
+    assert!(client.sends.lock().unwrap().is_empty());
+    drop(db);
+    let db = ContextDb::open(&scratch.path().join("context.db")).unwrap();
+    assert!(
+        reserve(&db, "tomorrow", &pass.project, &pass.folder, day(11), [1])
+            .unwrap()
+            .is_empty()
+    );
+    db.with_connection(|conn| {
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM keeper_list_items", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT next_look_date FROM keeper_memory_state", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            "2026-12-24"
+        );
+        conn.execute(
+            "UPDATE memories SET content='short',revision=revision+1 WHERE id=1",
+            [],
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        reserve(&db, "tomorrow", &pass.project, &pass.folder, day(11), [1]).unwrap()[0].ids,
+        [1]
+    );
+}
+
+#[tokio::test]
+async fn backfill_uses_configured_vectors_and_only_the_projects_workspace() {
+    let scratch = tempfile::tempdir().unwrap();
+    let db = store(scratch.path());
+    memory(&db, 1, "project", "p", "rewritten without a vector");
+    memory(&db, 2, "project", "p", "right-model candidate");
+    memory(&db, 3, "project", "p", "wrong-model candidate");
+    memory(&db, 4, "workspace", "elsewhere", "another workspace");
+    memory(&db, 5, "workspace", "ours", "our workspace");
+    db.with_connection(|conn| {
+        for (id, model) in [(2, "model"), (3, "other-model"), (4, "model"), (5, "model")] {
+            conn.execute(
+                "INSERT INTO memory_embeddings(memory_id,model_id,embedding) VALUES(?1,?2,?3)",
+                params![id, model, embedding::encode(&[1., 0.])],
+            )
+            .unwrap();
+        }
+    });
+    let stop = tokio::time::Instant::now() + DEADLINE;
+    backfill_with(&db, "p", Some("ours"), "model", stop, |texts| {
+        assert_eq!(
+            texts,
+            ["rewritten without a vector", "wrong-model candidate"]
+        );
+        std::future::ready(None)
+    })
+    .await
+    .unwrap();
+    let load = || {
+        db.with_connection(|conn| candidates(conn, "p", Some("ours"), Some("model")))
+            .unwrap()
+    };
+    let rows = load();
+    assert!(rows[&1].vector.is_none());
+    assert!(rows[&3].vector.is_none());
+    assert!(!rows.contains_key(&4));
+    assert!(neighbours(&[1], &rows).related.is_empty());
+    backfill_with(&db, "p", Some("ours"), "model", stop, |texts| {
+        assert_eq!(
+            texts,
+            ["rewritten without a vector", "wrong-model candidate"]
+        );
+        std::future::ready(Some(vec![Some(vec![1., 0.]), None]))
+    })
+    .await
+    .unwrap();
+    let rows = load();
+    assert_eq!(neighbours(&[1], &rows).related[&1], [2, 5]);
+}
+
+#[tokio::test]
+async fn account_wait_releases_an_unsent_plan_but_leaves_a_paid_submit_for_finalization() {
+    let scratch = tempfile::tempdir().unwrap();
+    let pass = pass(scratch.path(), false).await;
+    let db = store(scratch.path());
+    memory(&db, 1, "project", &pass.project, "Current rule.");
+    memory(&db, 2, "project", &pass.project, "Another current rule.");
+    let plan = reserve(&db, "wait", &pass.project, &pass.folder, day(10), [1, 2])
+        .unwrap()
+        .remove(0);
+    let before = client(&["p/a"], &[]);
+    before
+        .send_errors
+        .lock()
+        .unwrap()
+        .push_back(crate::dreamer::run::tests::long_account_limit());
+    let result = run_session(
+        &before,
+        db.clone(),
+        pass.clone(),
+        plan.key,
+        "aft",
+        options(),
+    )
+    .await
+    .unwrap();
+    assert!(!result.started);
+    assert!(matches!(
+        result.result,
+        Some(Err(TaskError::AccountWait(..)))
+    ));
+    assert!(recover_started(&db).unwrap().is_empty());
+    let retry = reserve(&db, "wait", &pass.project, &pass.folder, day(10), [1, 2])
+        .unwrap()
+        .remove(0);
+    assert_eq!(retry.ids, [1, 2]);
+    let calls = vec![submit(retire(1, "memory", "2"))];
+    let reset = crate::memory_writes::now_ms() as u64 + 3_600_000;
+    let after = client(
+        &["p/a"],
+        &[Ends::KeeperTools(
+            calls,
+            Box::new(Ends::SpentFull(reset, 50)),
+        )],
+    );
+    let result = run_session(
+        &after,
+        db.clone(),
+        pass.clone(),
+        retry.key.clone(),
+        "aft",
+        options(),
+    )
+    .await
+    .unwrap();
+    assert!(result.started);
+    assert!(matches!(
+        result.result,
+        Some(Err(TaskError::AccountWait(..)))
+    ));
+    assert_eq!(recover_started(&db).unwrap()[0].key, retry.key);
+    assert_eq!(
+        db.with_connection(|conn| conn.query_row(
+            "SELECT memory_id FROM keeper_verdicts",
+            [],
+            |r| r.get::<_, i64>(0)
+        ))
+        .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn fallback_sees_only_unjudged_memories_and_carried_facts() {
+    let scratch = tempfile::tempdir().unwrap();
+    let pass = pass(scratch.path(), false).await;
+    let db = store(scratch.path());
+    memory(&db, 1, "project", &pass.project, "First memory.");
+    memory(&db, 2, "project", &pass.project, "Second memory.");
+    let plan = reserve(&db, "facts", &pass.project, &pass.folder, day(10), [1, 2])
+        .unwrap()
+        .remove(0);
+    let calls = vec![
+        json!({"name":"submit","arguments":{"verdicts":[retire(1,"memory","2")],"facts":[{
+            "subject":"Nightly jobs","change":"They moved off legacy hosts.","when":"2026-01-01","ref":"main/same.txt:1"
+        }]}}),
+    ];
+    let client = client(
+        &["p/a", "p/b"],
+        &[
+            Ends::KeeperTools(calls, Box::new(Ends::Error("broken route"))),
+            Ends::Reply("done"),
+        ],
+    );
+    let result = run_session(
+        &client,
+        db.clone(),
+        pass.clone(),
+        plan.key.clone(),
+        "aft",
+        options(),
+    )
+    .await
+    .unwrap();
+    assert!(result.started);
+    assert_eq!(result.result.unwrap().unwrap().model.model, "b");
+    let request = serde_json::to_value(&client.sends.lock().unwrap()[1].1).unwrap();
+    let prompt = request["prompt"].as_str().unwrap();
+    assert!(!prompt.contains("### Memory 1"));
+    assert!(prompt.contains("### Memory 2"));
+    assert!(prompt.contains("Nightly jobs: They moved off legacy hosts."));
+    assert_eq!(
+        db.with_connection(|conn| conn.query_row(
+            "SELECT charged_count FROM keeper_daily_slot_counts",
+            [],
+            |r| r.get::<_, i64>(0)
+        ))
+        .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn opaque_history_refs_do_not_need_a_separate_session_field() {
+    use crate::search::lab::{history_read, History};
+    let scratch = tempfile::tempdir().unwrap();
+    let db = store(scratch.path());
+    db.with_connection(|conn| -> rusqlite::Result<()> {
+        for (session,title) in [("first","First stored ruling"),("second","Second stored ruling")] {
+            conn.execute("INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES (?1,'mock','p',1)",[session])?;
+            conn.execute("INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,title,content,created_at)
+              VALUES (?1,'mock',1,1,4,?2,?2,2000)",params![session,title])?;
+        }
+        Ok(())
+    }).unwrap();
+    db.with_connection(|conn| {
+        let history = History::for_keeper(conn, "p").unwrap();
+        let scope = &history.scope;
+        assert!(scope.labels().is_none() && scope.legend().is_none());
+        let first = history_read(conn, "p", scope, &json!({"ref":"s1:1-4"})).unwrap();
+        let second = history_read(conn, "p", scope, &json!({"ref":"s2:1-4"})).unwrap();
+        assert!(first.text.contains("First stored ruling"));
+        assert!(second.text.contains("Second stored ruling"));
+        assert_eq!(
+            scope.citation(conn, "p", "history:s2:1-4").unwrap(),
+            "s2:1-4"
+        );
+        assert!(history_read(conn, "p", scope, &json!({"ref":"1-4"})).is_err());
+        assert!(history_read(
+            conn,
+            "p",
+            scope,
+            &json!({"session":"s2","from":"1970-01-01","to":"1970-01-02"})
+        )
+        .is_err());
+    });
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deadline_cancels_the_child_and_keeps_its_last_submit() {
+    let scratch = tempfile::tempdir().unwrap();
+    let pass = pass(scratch.path(), false).await;
+    let db = store(scratch.path());
+    memory(&db, 1, "project", &pass.project, "Current rule.");
+    let plan = reserve(&db, "deadline", &pass.project, &pass.folder, day(10), [1])
+        .unwrap()
+        .remove(0);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let mut client = client(
+        &["p/a"],
+        &[Ends::KeeperTools(
+            vec![submit(retire(1, "memory", "2"))],
+            Box::new(Ends::HeldResult(entered.clone())),
+        )],
+    );
+    client.status = Some(cortexkit_role_llm_runner::run::RunStatus::new("active"));
+    let submitted = async {
+        entered.notified().await;
+        let child = client.sends.lock().unwrap()[0].0.clone();
+        let route = crate::route::Route {
+            session: child.session.clone(),
+            project: None,
+            workdir: child.project_root.clone(),
+            agent_id: None,
+        };
+        let attempt = tools::current(&route).expect("the child is still current");
+        let other = cortexkit_role_compaction::read::SessionRef::new(
+            child.session.runner,
+            child.session.harness,
+            "another-child",
+        );
+        assert!(attempt
+            .clone()
+            .tool(
+                &other,
+                "submit",
+                json!({"verdicts":[retire(1,"memory","2")]})
+            )
+            .await
+            .unwrap_err()
+            .contains("no longer current"));
+        tokio::time::pause();
+        tokio::time::advance(DEADLINE + Duration::from_secs(1)).await;
+        assert!(attempt
+            .tool(
+                &route.session,
+                "submit",
+                json!({"verdicts":[retire(1,"memory","2")]})
+            )
+            .await
+            .unwrap_err()
+            .contains("no longer current"));
+    };
+    let (end, ()) = tokio::join!(
+        run_session(
+            &client,
+            db.clone(),
+            pass.clone(),
+            plan.key,
+            "aft",
+            options()
+        ),
+        submitted
+    );
+    let end = end.unwrap();
+    assert!(end.started);
+    assert!(end
+        .result
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .contains("deadline"));
+    assert_eq!(client.sends.lock().unwrap().len(), 1);
+    assert!(!client.cancels.lock().unwrap().is_empty());
+    let saved: String = db
+        .with_connection(|conn| {
+            conn.query_row("SELECT verdict_json FROM keeper_verdicts", [], |row| {
+                row.get(0)
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&saved).unwrap()["verdict"],
+        "retire"
+    );
+}
+
+#[test]
+fn plans_reserve_daily_capacity_and_older_cohorts_survive_reopen_until_next_date() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = store(tmp.path());
+    let day_one = reserve(&db, "first", "p", tmp.path(), day(10), 1..=240).unwrap();
+    assert_eq!(
+        day_one
+            .iter()
+            .map(|plan| plan.ids.len())
+            .collect::<Vec<_>>(),
+        [60; 4]
+    );
+    close_plan(&db, &day_one[0].key).unwrap();
+    let retry = reserve(&db, "first", "p", tmp.path(), day(10), 1..=300).unwrap();
+    assert_eq!(retry[0].ids, (1..=60).collect::<Vec<_>>());
+    assert_eq!(retry[0].key.index, 4);
+    drop(db);
+    let reopened = ContextDb::open(&tmp.path().join("context.db")).unwrap();
+    assert_eq!(planned(&reopened, "first").unwrap().len(), 4);
+    let next = reserve(&reopened, "next", "p", tmp.path(), day(11), 1..=300).unwrap();
+    assert_eq!(next[0].ids, (241..=300).collect::<Vec<_>>());
+    assert!(planned(&reopened, "first").unwrap().is_empty());
+    assert!(
+        reserve(&reopened, "first", "p", tmp.path(), day(10), 1..=300)
+            .unwrap()
+            .is_empty()
+    );
+    let balanced = reserve(&reopened, "another", "p2", tmp.path(), day(11), 1..=130).unwrap();
+    assert_eq!(
+        balanced.iter().map(|p| p.ids.len()).collect::<Vec<_>>(),
+        [44, 43, 43]
+    );
+}
+
+fn candidate(created: i64, session: Option<&str>, workspace: bool, vector: &[f32]) -> Candidate {
+    Candidate {
+        text: frozen::RelatedMemory {
+            category: "swe:architecture".into(),
+            created,
+            content: "A memory".into(),
+            workspace,
+        },
+        session: session.map(str::to_owned),
+        revision: 1,
+        vector: Some(vector.to_vec()),
+    }
+}
+
+#[test]
+fn neighbours_use_distinct_matching_vectors_and_workspace_rules() {
+    let rows = BTreeMap::from([
+        (1, candidate(5_000, Some("source"), false, &[1., 0.])),
+        (2, candidate(7_000, Some("source"), false, &[0.6, 0.8])),
+        (3, candidate(7_001, Some("source"), false, &[0.9, 0.1])),
+        (4, candidate(5_000, Some("source"), true, &[1., 0.])),
+        (5, candidate(5_000, Some("source"), false, &[0.4, 0.9])),
+        (6, candidate(5_000, Some("source"), false, &[1., 0.])),
+    ]);
+    let lists = neighbours(&[1, 6], &rows);
+    assert_eq!(lists.twins[&1], [6, 2]);
+    assert_eq!(lists.related[&1], [4, 3]);
+    let sparse = BTreeMap::from([
+        (1, candidate(1, None, false, &[1., 0.])),
+        (
+            7,
+            Candidate {
+                vector: None,
+                ..candidate(1, None, false, &[1., 0.])
+            },
+        ),
+    ]);
+    let lists = neighbours(&[1, 7], &sparse);
+    assert!(lists.twins[&1].is_empty() && lists.related[&1].is_empty());
+    assert!(!lists.twins.contains_key(&7) && !lists.related.contains_key(&7));
+}

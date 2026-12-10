@@ -43,6 +43,7 @@ pub(crate) enum Ends {
     Full(u64),
     SpentFull(u64, u64),
     LabTools(Vec<serde_json::Value>),
+    KeeperTools(Vec<serde_json::Value>, Box<Ends>),
     Restart {
         before: Box<Ends>,
         after: Vec<Ends>,
@@ -150,6 +151,7 @@ pub(crate) struct Client {
     /// The most output tokens the selected model allows per reply, when a
     /// test needs one other than the default 32,000.
     pub(crate) max_output: Option<u64>,
+    pub(crate) route_windows: BTreeMap<&'static str, u64>,
     pub(crate) lab_verdicts_after: Mutex<Vec<serde_json::Value>>,
     pub(crate) lab_select_delay: Option<Duration>,
 }
@@ -198,6 +200,7 @@ impl Client {
             lab_result: None,
             lab_verdicts_path: None,
             max_output: None,
+            route_windows: BTreeMap::new(),
             lab_verdicts_after: Mutex::default(),
             lab_select_delay: None,
         }
@@ -424,11 +427,59 @@ impl RunnerClient for Client {
             .unwrap()
             .pop_front()
             .expect("a scripted run end");
+        let ends = if let Ends::KeeperTools(calls, then) = ends {
+            let route = crate::route::Route {
+                session: child.session.clone(),
+                workdir: child.project_root.clone(),
+                project: None,
+                agent_id: None,
+            };
+            let keeper =
+                crate::dreamer::tasks::keeper::tools::current(&route).expect("active keeper child");
+            for call in calls {
+                let bytes = serde_json::to_vec(&call).unwrap();
+                let reply = if matches!(call["name"].as_str(), Some("read" | "search")) {
+                    let sends = self.sends.lock().unwrap();
+                    let send = &sends.last().unwrap().1;
+                    assert!(send.plan.as_ref().unwrap()["tool_items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|item| item["provider"] == "aft" && item["preset"] == "reader"));
+                    let root = std::path::Path::new(child.project_root.as_deref().unwrap());
+                    let args = &call["arguments"];
+                    let path = args["path"].as_str().unwrap();
+                    let text = std::fs::read_to_string(root.join(path)).unwrap();
+                    let text = if let Some(query) = args["query"].as_str() {
+                        if text.contains(query) {
+                            format!("{path}: {text}")
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        text
+                    };
+                    serde_json::to_vec(&json!({"content":[{"type":"text","text":text}]})).unwrap()
+                } else {
+                    crate::transport::keeper_tool(&bytes, keeper.clone(), &route, false)
+                        .await
+                        .unwrap()
+                };
+                self.lab_tool_results
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&reply).unwrap());
+            }
+            *then
+        } else {
+            ends
+        };
         let (ends, restart) = match ends {
             Ends::Restart { before, after } => (*before, Some(after)),
             ends => (ends, None),
         };
         let result = match ends {
+            Ends::KeeperTools(..) => unreachable!("nested keeper tool script"),
             Ends::Restart { .. } => unreachable!("nested restart"),
             Ends::Active => RunResult::new("run", states::ACTIVE),
             Ends::NoResult => std::future::pending().await,
@@ -611,7 +662,7 @@ impl Router for Client {
             format!("decision-{model}"),
             reference,
             runner,
-            200_000,
+            self.route_windows.get(route).copied().unwrap_or(200_000),
             self.max_output.unwrap_or(32_000),
             u64::MAX,
             "test",
