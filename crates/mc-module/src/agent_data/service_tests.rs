@@ -579,10 +579,11 @@ async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_re
         "mc-agent-data-session/1+context.db/{}",
         crate::context_db::SCHEMA_VERSION
     );
-    // Both earlier archive formats still install: migrations 114 and 115
+    // Earlier archive formats still install: migrations 114 through 116
     // changed no table a move carries.
     let read_113 = "mc-agent-data-session/1+context.db/113";
     let read_114 = "mc-agent-data-session/1+context.db/114";
+    let read_115 = "mc-agent-data-session/1+context.db/115";
     assert_eq!(
         String::from_utf8(
             service
@@ -592,7 +593,7 @@ async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_re
         )
         .unwrap(),
         format!(
-            r#"{{"archive":true,"external":false,"formats":{{"reads":["{read_113}","{read_114}","{written}"],"writes":{{"broca-session":"{written}"}}}},"ref_kinds":["broca-session"],"stores":[{{"name":"session-history","sync_class":"agent"}},{{"name":"session-state","sync_class":"machine_local"}},{{"name":"project-memory","sync_class":"shared_merged"}},{{"name":"indexes","sync_class":"machine_local"}}]}}"#
+            r#"{{"archive":true,"external":false,"formats":{{"reads":["{read_113}","{read_114}","{read_115}","{written}"],"writes":{{"broca-session":"{written}"}}}},"ref_kinds":["broca-session"],"stores":[{{"name":"session-history","sync_class":"agent"}},{{"name":"session-state","sync_class":"machine_local"}},{{"name":"project-memory","sync_class":"shared_merged"}},{{"name":"indexes","sync_class":"machine_local"}}]}}"#
         ),
     );
     // Computed on every call: the catalog is read again, and what it lists
@@ -666,7 +667,7 @@ async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_re
                 .collect::<serde_json::Map<_, _>>();
             assert_eq!(
                 reply["formats"],
-                json!({"writes": writes, "reads": [read_113, read_114, written]}),
+                json!({"writes": writes, "reads": [read_113, read_114, read_115, written]}),
                 "{case}"
             );
         }

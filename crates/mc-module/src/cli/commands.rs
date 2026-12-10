@@ -149,6 +149,18 @@ commands! {
         usage_exit: 1,
         ..Spec::level("rollback-context-115", Command::Root, "Prepare a context store for a build from before legacy import.")
     },
+    Rollback116 => Spec {
+        synopsis: "--db PATH [--check] [--give-up-keeper]",
+        writes: "Downgrades mc.db from schema 116 to 115, dropping only local keeper records. Memories and their history stay. Stop every program using the store first.",
+        options: &[
+            ("--db PATH", "Select the mc.db to downgrade."),
+            ("--check", "Verify the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it."),
+            ("--give-up-keeper", "Accept losing keeper state, including pending verdicts, proposals and lists."),
+        ],
+        notes: "Run it before rollback-context-115 when going back further. It does not undo changes the keeper already made to memories.",
+        usage_exit: 1,
+        ..Spec::level("rollback-context-116", Command::Root, "Prepare a context store for a build from before the memory keeper.")
+    },
     TagFloor => Spec {
         synopsis: "--harness <harness> --session <session id> [--json]",
         options: &[

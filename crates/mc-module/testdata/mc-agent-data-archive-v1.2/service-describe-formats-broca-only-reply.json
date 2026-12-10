@@ -5,10 +5,11 @@
     "reads": [
       "mc-agent-data-session/1+context.db/113",
       "mc-agent-data-session/1+context.db/114",
-      "mc-agent-data-session/1+context.db/115"
+      "mc-agent-data-session/1+context.db/115",
+      "mc-agent-data-session/1+context.db/116"
     ],
     "writes": {
-      "broca-session": "mc-agent-data-session/1+context.db/115"
+      "broca-session": "mc-agent-data-session/1+context.db/116"
     }
   },
   "ref_kinds": [

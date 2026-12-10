@@ -25,6 +25,10 @@ mod catch_up;
 #[path = "context_catch_up_tests.rs"]
 pub(crate) mod catch_up_tests;
 
+#[cfg(test)]
+#[path = "context_migrations_keeper_tests.rs"]
+mod keeper_tests;
+
 /// The last schema version the plugin's migrations produced.
 pub const PLUGIN_SCHEMA_VERSION: u32 = crate::context_db::PLUGIN_SCHEMA_VERSION;
 pub(crate) use catch_up::RELEASED_PLUGIN_VERSION as OLDEST_PLUGIN_SCHEMA;
@@ -33,16 +37,32 @@ pub(crate) use catch_up::RELEASED_PLUGIN_VERSION as OLDEST_PLUGIN_SCHEMA;
 pub(crate) const FIRST_MODULE_VERSION: u32 = 106;
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 115;
+pub const SCHEMA_VERSION: u32 = KEEPER_VERSION as u32;
 
 const HISTORY_STRETCHES_VERSION: i64 = 113;
 const SESSION_AGENT_VERSION: i64 = 114;
 const IMPORT_BOOKKEEPING_VERSION: i64 = 115;
+const KEEPER_VERSION: i64 = 116;
 const IMPORT_TABLES_115: [&str; 4] = [
     "mc_import_decisions",
     "mc_import_origins",
     "mc_import_records",
     "mc_import_replies",
+];
+// Children precede their parents so the downgrade also works with foreign keys on.
+pub(crate) const KEEPER_TABLES: [&str; 12] = [
+    "keeper_list_item_memories",
+    "keeper_list_items",
+    "keeper_daily_lists",
+    "keeper_daily_slots",
+    "keeper_daily_slot_counts",
+    "keeper_proposals",
+    "keeper_receipts",
+    "keeper_verdicts",
+    "keeper_session_memories",
+    "keeper_sessions",
+    "keeper_passes",
+    "keeper_memory_state",
 ];
 
 struct Migration {
@@ -117,7 +137,92 @@ const MIGRATIONS: &[Migration] = &[
         rebuilds_referenced_table: false,
         up: crate::import::tables::create,
     },
+    Migration {
+        version: KEEPER_VERSION as u32,
+        description: "local memory keeper state",
+        rebuilds_referenced_table: false,
+        up: keeper_116,
+    },
 ];
+
+/// Verify that the offline downgrade to schema 115 can run without dropping
+/// keeper records, unless `give_up_keeper` explicitly permits that loss.
+pub fn check_rollback_context_116(path: &Path, give_up_keeper: bool) -> Result<(), String> {
+    let mut conn = open_rollback_store(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    check_rollback_116(&tx, give_up_keeper)
+}
+
+/// Downgrade to schema 115. Stop every program using the store first. The
+/// downgrade drops local keeper records, not changes already made to memories.
+pub fn rollback_context_116(path: &Path, give_up_keeper: bool) -> Result<(), String> {
+    let _serving = crate::serving_lock::try_acquire(path)?;
+    let mut conn = open_rollback_store(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    check_rollback_116(&tx, give_up_keeper)?;
+    tx.execute_batch("DROP TRIGGER memories_keeper_purge")
+        .map_err(|error| error.to_string())?;
+    // Dropping the keeper tables also drops their indexes and triggers.
+    for table in KEEPER_TABLES {
+        tx.execute_batch(&format!("DROP TABLE {table}"))
+            .map_err(|error| error.to_string())?;
+    }
+    let removed = tx
+        .execute(
+            "DELETE FROM schema_migrations WHERE version = ?1",
+            [KEEPER_VERSION],
+        )
+        .map_err(|error| error.to_string())?;
+    if removed != 1 {
+        return Err("could not remove schema migration 116".into());
+    }
+    tx.commit().map_err(|error| error.to_string())
+}
+
+fn check_rollback_116(conn: &Connection, give_up_keeper: bool) -> Result<(), String> {
+    let check = |sql: &str, value: &dyn rusqlite::ToSql| -> Result<bool, String> {
+        conn.query_row(sql, [value], |row| row.get(0))
+            .map_err(|error| error.to_string())
+    };
+    let found = live_schema_version(conn).map_err(|error| error.to_string())?;
+    if found != KEEPER_VERSION {
+        return Err(format!("expected schema version 116, found {found}"));
+    }
+    if !check(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+        &IMPORT_BOOKKEEPING_VERSION,
+    )? {
+        return Err("schema migration 115 is missing".into());
+    }
+    if !check(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type = 'trigger' AND name = ?1)",
+        &"memories_keeper_purge",
+    )? {
+        return Err("memories_keeper_purge is missing".into());
+    }
+    for table in KEEPER_TABLES {
+        if !check(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?1)",
+            &table,
+        )? {
+            return Err(format!("{table} is missing"));
+        }
+        if !give_up_keeper
+            && conn
+                .query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|error| error.to_string())?
+        {
+            return Err("rolling back loses local keeper state, including pending verdicts, proposals and lists; changes already made to memories stay. Pass --give-up-keeper to roll back anyway".into());
+        }
+    }
+    Ok(())
+}
 
 /// Check whether the offline rollback from schema 115 to 114 can run.
 pub fn check_rollback_context_115(path: &Path) -> Result<(), String> {
@@ -510,6 +615,186 @@ fn apply(connection: &mut Connection, migration: &Migration) -> rusqlite::Result
         connection.execute_batch("PRAGMA foreign_keys=ON")?;
     }
     outcome
+}
+
+fn keeper_116(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE keeper_memory_state (
+            memory_id INTEGER PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            next_look_date TEXT NOT NULL,
+            interval_days INTEGER NOT NULL CHECK (interval_days > 0),
+            last_verdict TEXT,
+            last_confidence INTEGER CHECK (last_confidence BETWEEN 0 AND 100),
+            last_revision INTEGER,
+            too_large_revision INTEGER,
+            watched_files_json TEXT NOT NULL DEFAULT '[]'
+         );
+         CREATE INDEX keeper_state_by_project ON keeper_memory_state(project_id, next_look_date);
+
+         CREATE TABLE keeper_passes (
+            run_id TEXT PRIMARY KEY NOT NULL,
+            project_id TEXT NOT NULL,
+            pass_date TEXT NOT NULL,
+            project_folder TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'finalized', 'closed'))
+         );
+         CREATE INDEX keeper_passes_by_project ON keeper_passes(project_id, pass_date);
+
+         CREATE TABLE keeper_sessions (
+            run_id TEXT NOT NULL REFERENCES keeper_passes(run_id),
+            session_index INTEGER NOT NULL CHECK (session_index >= 0),
+            status TEXT NOT NULL DEFAULT 'planned'
+                CHECK (status IN ('planned', 'started', 'finalized', 'closed')),
+            deadline_at_ms INTEGER,
+            shown_lines_json TEXT NOT NULL DEFAULT '[]',
+            facts_json TEXT NOT NULL DEFAULT '[]',
+            missing_vector_count INTEGER NOT NULL DEFAULT 0 CHECK (missing_vector_count >= 0),
+            PRIMARY KEY (run_id, session_index)
+         );
+         CREATE TABLE keeper_session_memories (
+            run_id TEXT NOT NULL,
+            session_index INTEGER NOT NULL,
+            memory_id INTEGER NOT NULL,
+            position INTEGER CHECK (position >= 0),
+            reserved INTEGER NOT NULL DEFAULT 0 CHECK (reserved IN (0, 1)),
+            shown INTEGER NOT NULL DEFAULT 0 CHECK (shown IN (0, 1)),
+            revision INTEGER,
+            conflicting INTEGER NOT NULL DEFAULT 0 CHECK (conflicting IN (0, 1)),
+            CHECK (reserved = 0 OR (position IS NOT NULL AND shown = 0)),
+            CHECK (shown = 0 OR (position IS NOT NULL AND revision IS NOT NULL)),
+            CHECK (conflicting = 0 OR revision IS NOT NULL),
+            PRIMARY KEY (run_id, session_index, memory_id),
+            UNIQUE (run_id, session_index, position),
+            FOREIGN KEY (run_id, session_index) REFERENCES keeper_sessions(run_id, session_index)
+         );
+         CREATE INDEX keeper_session_memories_by_memory ON keeper_session_memories(memory_id);
+
+         CREATE TABLE keeper_verdicts (
+            run_id TEXT NOT NULL,
+            session_index INTEGER NOT NULL,
+            memory_id INTEGER NOT NULL,
+            survivor_id INTEGER,
+            verdict_json TEXT NOT NULL,
+            route_json TEXT NOT NULL,
+            watched_files_json TEXT NOT NULL DEFAULT '[]',
+            PRIMARY KEY (run_id, session_index, memory_id),
+            FOREIGN KEY (run_id, session_index, memory_id)
+                REFERENCES keeper_session_memories(run_id, session_index, memory_id)
+         );
+         CREATE INDEX keeper_verdicts_by_memory ON keeper_verdicts(memory_id);
+         CREATE INDEX keeper_verdicts_by_survivor ON keeper_verdicts(survivor_id);
+         CREATE TABLE keeper_receipts (
+            run_id TEXT NOT NULL,
+            session_index INTEGER NOT NULL,
+            memory_id INTEGER NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('applied', 'proposed', 'refused')),
+            PRIMARY KEY (run_id, session_index, memory_id),
+            FOREIGN KEY (run_id, session_index, memory_id)
+                REFERENCES keeper_session_memories(run_id, session_index, memory_id)
+         );
+         CREATE INDEX keeper_receipts_by_memory ON keeper_receipts(memory_id);
+
+         CREATE TABLE keeper_proposals (
+            proposal_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL,
+            memory_id INTEGER NOT NULL,
+            memory_revision INTEGER NOT NULL,
+            survivor_id INTEGER,
+            survivor_revision INTEGER,
+            verdict_kind TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            evidence_json TEXT NOT NULL,
+            watched_files_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'open'
+                CHECK (status IN ('open', 'accepted', 'declined', 'superseded')),
+            last_listed_date TEXT,
+            CHECK ((survivor_id IS NULL) = (survivor_revision IS NULL))
+         );
+         CREATE UNIQUE INDEX keeper_one_open_proposal ON keeper_proposals(memory_id)
+            WHERE status = 'open';
+         CREATE INDEX keeper_proposals_by_project ON keeper_proposals(project_id, status, last_listed_date);
+         CREATE INDEX keeper_proposals_by_memory ON keeper_proposals(memory_id);
+         CREATE INDEX keeper_proposals_by_survivor ON keeper_proposals(survivor_id);
+         CREATE TABLE keeper_daily_slot_counts (
+            project_id TEXT NOT NULL,
+            pass_date TEXT NOT NULL,
+            charged_count INTEGER NOT NULL CHECK (charged_count BETWEEN 1 AND 240),
+            PRIMARY KEY (project_id, pass_date)
+         );
+         CREATE TABLE keeper_daily_slots (
+            project_id TEXT NOT NULL,
+            pass_date TEXT NOT NULL,
+            memory_id INTEGER NOT NULL,
+            PRIMARY KEY (project_id, pass_date, memory_id)
+         );
+         CREATE INDEX keeper_daily_slots_by_memory ON keeper_daily_slots(memory_id);
+         CREATE TRIGGER keeper_count_slot AFTER INSERT ON keeper_daily_slots BEGIN
+            SELECT RAISE(ABORT, 'keeper daily slot limit reached') WHERE EXISTS (
+                SELECT 1 FROM keeper_daily_slot_counts
+                 WHERE project_id = NEW.project_id AND pass_date = NEW.pass_date AND charged_count = 240
+            );
+            INSERT INTO keeper_daily_slot_counts (project_id, pass_date, charged_count)
+                VALUES (NEW.project_id, NEW.pass_date, 1)
+                ON CONFLICT (project_id, pass_date) DO UPDATE SET charged_count = charged_count + 1;
+         END;",
+    )?;
+    keeper_lists_116(tx)
+}
+
+fn keeper_lists_116(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE keeper_daily_lists (
+            project_id TEXT NOT NULL,
+            list_date TEXT NOT NULL,
+            sealed INTEGER NOT NULL DEFAULT 0 CHECK (sealed IN (0, 1)),
+            body TEXT,
+            body_digest TEXT,
+            publication_state TEXT CHECK (publication_state IN ('pending', 'published', 'removed')),
+            CHECK (sealed = 1 OR publication_state IS NULL),
+            CHECK ((body IS NOT NULL) = (publication_state IS 'pending' OR publication_state IS 'published')),
+            CHECK ((body IS NULL) = (body_digest IS NULL)),
+            PRIMARY KEY (project_id, list_date)
+         );
+         CREATE TABLE keeper_list_items (
+            item_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL,
+            pass_date TEXT NOT NULL,
+            list_date TEXT,
+            kind TEXT NOT NULL CHECK (kind IN ('proposal', 'change', 'undecided')),
+            payload_json TEXT NOT NULL,
+            FOREIGN KEY (project_id, list_date) REFERENCES keeper_daily_lists(project_id, list_date)
+         );
+         CREATE INDEX keeper_list_items_by_project ON keeper_list_items(project_id, list_date, item_id);
+         CREATE TABLE keeper_list_item_memories (
+            item_id INTEGER NOT NULL REFERENCES keeper_list_items(item_id) ON DELETE CASCADE,
+            memory_id INTEGER NOT NULL,
+            PRIMARY KEY (item_id, memory_id)
+         );
+         CREATE INDEX keeper_list_members_by_memory ON keeper_list_item_memories(memory_id);
+         CREATE TRIGGER keeper_purge_list_members AFTER DELETE ON keeper_list_items BEGIN
+            DELETE FROM keeper_list_item_memories WHERE item_id = OLD.item_id;
+         END;
+
+         CREATE TRIGGER memories_keeper_purge AFTER DELETE ON memories BEGIN
+            UPDATE keeper_daily_lists SET body = NULL, body_digest = NULL, publication_state = 'removed'
+             WHERE (project_id, list_date) IN (
+                SELECT item.project_id, item.list_date
+                  FROM keeper_list_item_memories AS member
+                  JOIN keeper_list_items AS item USING (item_id)
+                 WHERE member.memory_id = OLD.id AND item.list_date IS NOT NULL
+             ) AND body IS NOT NULL;
+            DELETE FROM keeper_list_items WHERE item_id IN (
+                SELECT item_id FROM keeper_list_item_memories WHERE memory_id = OLD.id
+            );
+            DELETE FROM keeper_proposals WHERE memory_id = OLD.id OR survivor_id = OLD.id;
+            DELETE FROM keeper_receipts WHERE memory_id = OLD.id;
+            DELETE FROM keeper_verdicts WHERE memory_id = OLD.id OR survivor_id = OLD.id;
+            DELETE FROM keeper_session_memories WHERE memory_id = OLD.id;
+            DELETE FROM keeper_daily_slots WHERE memory_id = OLD.id;
+            DELETE FROM keeper_memory_state WHERE memory_id = OLD.id;
+         END;",
+    )
 }
 
 fn now_ms() -> i64 {

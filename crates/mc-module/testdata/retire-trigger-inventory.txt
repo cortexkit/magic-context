@@ -8,9 +8,12 @@ context compartment_score_selections_no_update compartment_score_selections
 context git_commits_fts_delete git_commits
 context git_commits_fts_insert git_commits
 context git_commits_fts_update git_commits
+context keeper_count_slot keeper_daily_slots
+context keeper_purge_list_members keeper_list_items
 context memories_ad memories
 context memories_ai memories
 context memories_au memories
+context memories_keeper_purge memories
 context memories_replica_ad memories
 context memories_replica_ai memories
 context memories_replica_au memories

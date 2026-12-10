@@ -101,7 +101,7 @@ fn runner_name_change_with_same_ids_matches_base_except_the_reply_receipt() {
 fn canonical_context(path: &std::path::Path, only_113: bool) -> Vec<u8> {
     use rusqlite::types::Value::Text;
 
-    use crate::context_migrations::{retire_114, tests_115};
+    use crate::context_migrations::{retire_114, tests_115, KEEPER_TABLES};
     use crate::move_batches::GUARD;
     use crate::retire::rows::PLAN_EPOCH_KEY;
 
@@ -115,8 +115,11 @@ fn canonical_context(path: &std::path::Path, only_113: bool) -> Vec<u8> {
         .collect::<Result<_, _>>()
         .unwrap();
     let mut image = Vec::new();
-    let newer_table =
-        |name: &str| retire_114::TABLES.contains(&name) || tests_115::TABLES.contains(&name);
+    let newer_table = |name: &str| {
+        retire_114::TABLES.contains(&name)
+            || tests_115::TABLES.contains(&name)
+            || KEEPER_TABLES.contains(&name)
+    };
     for table in tables {
         if only_113 && newer_table(table.as_str()) {
             continue;
@@ -141,8 +144,8 @@ fn canonical_context(path: &std::path::Path, only_113: bool) -> Vec<u8> {
             .filter_map(|mut row| {
                 if only_113 {
                     match (table.as_str(), row.as_mut_slice()) {
-                        ("sqlite_schema", [_, _, Text(owner), ..])
-                            if newer_table(owner.as_str()) =>
+                        ("sqlite_schema", [_, Text(name), Text(owner), ..])
+                            if newer_table(owner.as_str()) || name == "memories_keeper_purge" =>
                         {
                             return None
                         }
@@ -151,7 +154,7 @@ fn canonical_context(path: &std::path::Path, only_113: bool) -> Vec<u8> {
                             // page without changing its catalog definition.
                             *page = rusqlite::types::Value::Integer(0);
                         }
-                        ("schema_migrations", [rusqlite::types::Value::Integer(114 | 115), ..]) => {
+                        ("schema_migrations", [rusqlite::types::Value::Integer(114..=116), ..]) => {
                             return None
                         }
                         ("schema_migrations_meta", [Text(key), Text(value)]) => {

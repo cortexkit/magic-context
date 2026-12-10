@@ -37,6 +37,18 @@ context host_runner_ids deleted harness,lineage_id,message_id,ordinal,session_id
 context host_runner_state deleted ancestry_json,bootstrap_cursor,bootstrap_refused_json,cursor,harness,issued_newest,issued_request_id,last_not_applied_json,lineage_id,next_ordinal,ordinal_divergence,pipeline_exit_json,plan_json,rebuild_generation_seen,record_version,served_through_ordinal,session_id,setup_json,unserved_json,wait_json a standalone plugin host's per-session transform state
 context host_runner_views deleted applied_at,compaction_id,coverage_json,harness,lineage_id,range_from,range_to,replacement_json,session_id,state,version a standalone plugin host's per-session transform state
 context identity_merge_log unrelated action,from_identity,id,merged_at,row_id,table_name,target_row_id,to_identity holds nothing of a chat
+context keeper_daily_lists kept body,body_digest,list_date,project_id,publication_state,sealed the keeper's sealed lists belong to the project
+context keeper_daily_slot_counts kept charged_count,pass_date,project_id the keeper's charged capacity belongs to the project
+context keeper_daily_slots kept memory_id,pass_date,project_id the keeper's charged memory slots belong to the project
+context keeper_list_item_memories kept item_id,memory_id these links refer to project memories, not chats
+context keeper_list_items kept item_id,kind,list_date,pass_date,payload_json,project_id the keeper's list entries belong to the project
+context keeper_memory_state kept interval_days,last_confidence,last_revision,last_verdict,memory_id,next_look_date,project_id,too_large_revision,watched_files_json the keeper's review state belongs to the project memory
+context keeper_passes kept pass_date,project_folder,project_id,run_id,status the keeper's pass belongs to the project
+context keeper_proposals kept evidence_json,last_listed_date,memory_id,memory_revision,payload_json,project_id,proposal_id,status,survivor_id,survivor_revision,verdict_kind,watched_files_json the keeper opens these proposals for project memories, not for individual chats
+context keeper_receipts kept memory_id,run_id,session_index,status receipts record the keeper's decisions about project memories
+context keeper_session_memories kept conflicting,memory_id,position,reserved,revision,run_id,session_index,shown these rows identify project memories selected or seen during a keeper run
+context keeper_sessions kept deadline_at_ms,facts_json,missing_vector_count,run_id,session_index,shown_lines_json,status sessions here are part of a keeper pass, not retired chats
+context keeper_verdicts kept memory_id,route_json,run_id,session_index,survivor_id,verdict_json,watched_files_json the keeper's submitted verdicts concern project memories
 context lkg_served_markers deleted full_coverage,served_capture_id,served_digest,session_id,slot_state a standalone plugin host's per-session transform state
 context lkg_slot_chunks deleted body,chunk,hash,session_id a standalone plugin host's per-session transform state
 context lkg_slots deleted capture_sequence,captured_at,input_content_digests,input_content_signatures,input_id_seq,input_move_digests,json_prefix_chars,json_prefix_chunks,json_prefix_hash,last_input_message_id,model_key,provider_key,row_version,served_capture_id,session_id a standalone plugin host's per-session transform state

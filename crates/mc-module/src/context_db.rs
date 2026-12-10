@@ -21,9 +21,9 @@ use crate::summary::validate::ValidatedCompartment;
 pub use crate::context_migrations::retire_114::Fence as RetireFence;
 pub use crate::context_migrations::{
     check_rollback_context_113, check_rollback_context_114, check_rollback_context_114_with,
-    check_rollback_context_115, check_rollback_context_115_with, rollback_context_113,
-    rollback_context_114, rollback_context_114_with, rollback_context_115,
-    rollback_context_115_with,
+    check_rollback_context_115, check_rollback_context_115_with, check_rollback_context_116,
+    rollback_context_113, rollback_context_114, rollback_context_114_with, rollback_context_115,
+    rollback_context_115_with, rollback_context_116,
 };
 
 pub(crate) const STORAGE_SOURCE: &str =

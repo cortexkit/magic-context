@@ -68,6 +68,28 @@ After taking the serving lock, ck-mc uses `mc.db` if it exists. Otherwise it che
 
 Engram's `magic-context/context-db` entry keeps its ID. A backup generation can record either filename; Engram must validate that the entry is at least schema 106 and restore it to the current catalog path `mc.db`, not beside an existing `mc.db`. If an older module backup lands as `context.db` on an empty target, startup adopts it. A plugin store at schema 105 or earlier is not a valid restore for this entry.
 
+### Memory keeper storage
+
+Schema 116 adds these tables to `mc.db`. They stay on the keeper's computer: chat moves, agent-data archives and memory sharing do not carry them. Dates are the keeper host's local `YYYY-MM-DD`; deadlines are Unix milliseconds. A pass keeps its start date even if a session resumes after midnight.
+
+A legacy project rekey leaves keeper records under the original key, and the keeper judges memories under the new key afresh.
+
+| Table | Key and state |
+| --- | --- |
+| `keeper_memory_state` | `memory_id`. Next look, interval, the last verdict, confidence and revision, a revision-specific too-large deferral, and watched files. |
+| `keeper_passes` | `run_id`. Stores the project, start date and project folder (for recovery before Setup). `open` can run sessions; `finalized` finished normally, including an empty pass; `closed` will start no more sessions. |
+| `keeper_sessions` | `(run_id, session_index)`. `planned` has not shown its group of memories; `started` has shown it and can be recovered; `finalized` finished processing saved verdicts; `closed` does not run or finalize further work. Stores the deadline, shown lines (name, worktree path and commit), facts submitted for later sessions of the pass, and the number of memories judged without an embedding vector from the configured model. |
+| `keeper_session_memories` | `(run_id, session_index, memory_id)`. A position identifies a memory selected for judgement, with a slot reserved until shown or released. A null position is search-only. `shown` means the keeper sent that memory to its model session for judgement; `revision` is the recorded revision, and `conflicting` marks a different revision observed later. |
+| `keeper_verdicts`, `keeper_receipts` | Both keyed by `(run_id, session_index, memory_id)`. Resubmission replaces the saved verdict, route and watched files. A receipt is `applied` for a committed change or keep/unsure state, `proposed` for an opened proposal, and `refused` for a verdict that will not be retried. |
+| `keeper_proposals` | `proposal_id`, a never-reused number. Stores the subject and optional survivor revisions, payload, evidence, watched files and date last listed. At most one `open` proposal per memory; `accepted`, `declined` and `superseded` are closed. |
+| `keeper_daily_slots`, `keeper_daily_slot_counts` | `(project_id, pass_date, memory_id)` for charged slots; `(project_id, pass_date)` for their count. Inserting a new slot increments the count, capped at 240. A repeated show inserts nothing. The count survives a permanent deletion of the charged memory. |
+| `keeper_list_items`, `keeper_list_item_memories` | `item_id` and `(item_id, memory_id)`. Items are `proposal`, `change` or `undecided`, ordered by insertion. Null `list_date` means queued. Keep links to every memory the item names or quotes, including a merge survivor or a member of a refused group, even after assigning the item to a list. |
+| `keeper_daily_lists` | `(project_id, list_date)`. Unsealed rows can collect items. A sealed row without publication state emitted nothing. `pending` has an immutable body and digest awaiting acknowledgement, `published` was acknowledged, and `removed` is a sealed date whose body was purged. |
+
+Watched files record a line name, line-relative path and SHA-256. End conditions and their prior expiries remain on the memory, not in these tables. Permanent memory deletion, including a replica tombstone, removes the matching keeper rows in the same transaction. If an assigned item contains that memory, the sealed list keeps its date but loses its body and digest; an event read reports that a permanent memory delete removed the list, and no replacement is published.
+
+To rehearse on a copy, first make a separate schema-115 database with SQLite `VACUUM INTO`. Open the copy with the schema-116 module to migrate it, then stop the module. Run `ck-mc rollback-context-116 --db PATH --check` and `ck-mc rollback-context-116 --db PATH` against that copy. If the copy contains keeper state, both commands require `--give-up-keeper`. The downgrade discards local keeper records, not changes already written to memories or their history. To check the result with a schema-115 binary, run its `rollback-context-115 --db PATH --check --give-up-imports`; the check opens the store at exactly schema 115 without performing another downgrade.
+
 ## Moving a session to another machine
 
 `agent_data/` lets ck-mc take part when Entorhinal moves an agent to another machine (the `agent-data/v1` contract). Per runner session it carries, through Engram's session door (the per-session export and import that Engram runs for every module when an agent moves), the session's `mc.db` rows: summaries with their events, scores and facts, session notes, the project link, and the committed publications that still hold facts waiting for the summarizer's second turn. `sessions.db` state, search indexes and project memories stay behind; the runner carries its applied view, and ck-mc adopts it at the first Setup on the destination.

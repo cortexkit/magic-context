@@ -210,6 +210,33 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 }
             }
         }
+        Command::Rollback116 => {
+            let (path, check, give_up_keeper) =
+                match rollback_with_args(args.iter().cloned(), "--give-up-keeper") {
+                    Ok(parsed) => parsed,
+                    Err(error) => return Ok(usage_error(command, error)),
+                };
+            use mc_module::context_db;
+            let result = if check {
+                context_db::check_rollback_context_116(&path, give_up_keeper)
+            } else {
+                context_db::rollback_context_116(&path, give_up_keeper)
+            };
+            match result {
+                Ok(()) if check => println!(
+                    "{}: would downgrade schema 116 to 115 and drop keeper records",
+                    path.display()
+                ),
+                Ok(()) => println!(
+                    "{}: downgraded schema 116 to 115; dropped keeper records",
+                    path.display()
+                ),
+                Err(error) => {
+                    eprintln!("ck-mc rollback-context-116: {}: {error}", path.display());
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+        }
         Command::Doctor | Command::DoctorManifest | Command::DoctorCheck | Command::DoctorFix => {
             return Ok(mc_module::doctor::run(&original_args[1..]))
         }
@@ -1016,6 +1043,7 @@ mod tests {
             "run",
             "summary",
             "history",
+            "rollback-context-116",
             "rollback-context-115",
             "rollback-context-114",
             "rollback-context-113",

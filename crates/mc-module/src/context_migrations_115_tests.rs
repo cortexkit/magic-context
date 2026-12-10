@@ -7,9 +7,9 @@ pub(crate) const TABLES: [&str; 4] = [
     "mc_import_replies",
 ];
 
-type SchemaRow = (String, String, String, Option<String>, i64);
+pub(super) type SchemaRow = (String, String, String, Option<String>, i64);
 
-fn schema(conn: &Connection) -> Vec<SchemaRow> {
+pub(super) fn schema(conn: &Connection) -> Vec<SchemaRow> {
     conn.prepare("SELECT type, tbl_name, name, sql, rootpage FROM sqlite_schema ORDER BY name")
         .unwrap()
         .query_map([], |row| {
@@ -26,7 +26,7 @@ fn schema(conn: &Connection) -> Vec<SchemaRow> {
         .unwrap()
 }
 
-fn read_rows(conn: &Connection, sql: &str) -> Vec<Vec<rusqlite::types::Value>> {
+pub(super) fn read_rows(conn: &Connection, sql: &str) -> Vec<Vec<rusqlite::types::Value>> {
     let mut statement = conn.prepare(sql).unwrap();
     let columns = statement.column_count();
     statement
@@ -68,7 +68,7 @@ fn migration_115_only_adds_import_tables_and_its_ledger_row() {
         })
         .collect();
 
-    assert_eq!(upgrade(&mut conn, 114).unwrap(), 115);
+    upgrade_114_to_115(&mut conn).unwrap();
     assert_eq!(live_schema_version(&conn).unwrap(), 115);
     let after = schema(&conn);
     let untouched = after
@@ -92,7 +92,7 @@ fn migration_115_only_adds_import_tables_and_its_ledger_row() {
 fn import_keys_are_unique_and_the_replica_does_not_capture_import_rows() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = tests_114::store_at_114(&dir.path().join("mc.db"));
-    upgrade(&mut conn, 114).unwrap();
+    upgrade_114_to_115(&mut conn).unwrap();
     conn.execute_batch(
         "INSERT INTO mc_import_decisions VALUES ('project-a', 'project_key_files', 'first', 'copy');
          INSERT INTO mc_import_decisions VALUES ('project-a', 'project_key_files', 'second', 'skip');
@@ -143,7 +143,7 @@ fn import_keys_are_unique_and_the_replica_does_not_capture_import_rows() {
 fn import_completion_time_is_set_with_done() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = tests_114::store_at_114(&dir.path().join("mc.db"));
-    upgrade(&mut conn, 114).unwrap();
+    upgrade_114_to_115(&mut conn).unwrap();
     let insert = "INSERT INTO mc_import_records (source_harness, source_session,
         destination_harness, destination_session, state, completed_at_ms)
         VALUES ('pi', 'old', 'pi', 'new', ?1, ?2)";
@@ -175,9 +175,14 @@ fn import_completion_time_is_set_with_done() {
     );
 }
 
-fn store_at_115(path: &Path) -> Connection {
+pub(crate) fn upgrade_114_to_115(conn: &mut Connection) -> Result<(), String> {
+    assert_eq!(upgrade_through(conn, 114, 115)?, 115);
+    Ok(())
+}
+
+pub(super) fn store_at_115(path: &Path) -> Connection {
     let mut conn = tests_114::store_at_114(path);
-    assert_eq!(upgrade(&mut conn, 114).unwrap(), 115);
+    upgrade_114_to_115(&mut conn).unwrap();
     conn
 }
 
@@ -194,7 +199,7 @@ fn rollback_115_restores_the_114_schema_and_keeps_imported_rows() {
         )
         .unwrap();
         let ledger = read_rows(&conn, "SELECT * FROM schema_migrations ORDER BY version");
-        assert_eq!(upgrade(&mut conn, 114).unwrap(), 115);
+        upgrade_114_to_115(&mut conn).unwrap();
         if imported {
             conn.execute_batch(
                 "INSERT INTO session_agent (runner, harness, session, agent_id, role, first_seen_at)
@@ -365,7 +370,7 @@ fn rollback_115_refuses_the_wrong_version_or_an_incomplete_schema() {
     let mut conn = tests_114::store_at_114(&path);
     let error = check_rollback_context_115(&path).unwrap_err();
     assert!(error.contains("found 114"), "{error}");
-    upgrade(&mut conn, 114).unwrap();
+    upgrade_114_to_115(&mut conn).unwrap();
 
     conn.execute_batch("DELETE FROM schema_migrations WHERE version = 114")
         .unwrap();

@@ -603,6 +603,16 @@ const SECOND_TURN: &str =
     "second-turn records; the move carries only the facts still waiting for a second turn";
 pub(super) const NO_MOVED_ROWS: &str = "it names no row the move carries";
 const RESCORE: &str = "rescore job state; a rescore on the receiver starts from its own summaries";
+const KEEPER: &str =
+    "the memory keeper runs on one computer per project; its records are never carried";
+
+const fn keeper_local(name: &'static str) -> NotMoved {
+    NotMoved {
+        name,
+        reason: KEEPER,
+        install: Install::Untouched(NO_MOVED_ROWS),
+    }
+}
 
 /// The tables a move leaves behind. Each holds a column named for a
 /// session or for a moved row, or a foreign key to a moved table.
@@ -689,6 +699,18 @@ pub const NOT_MOVED: &[NotMoved] = &[
         reason: HOST_STATE,
         install: Install::DeletedOnOtherLineage(HarnessAndId, "old views are not views of the restored transcript"),
     },
+    keeper_local("keeper_daily_lists"),
+    keeper_local("keeper_daily_slot_counts"),
+    keeper_local("keeper_daily_slots"),
+    keeper_local("keeper_list_item_memories"),
+    keeper_local("keeper_list_items"),
+    keeper_local("keeper_memory_state"),
+    keeper_local("keeper_passes"),
+    keeper_local("keeper_proposals"),
+    keeper_local("keeper_receipts"),
+    keeper_local("keeper_session_memories"),
+    keeper_local("keeper_sessions"),
+    keeper_local("keeper_verdicts"),
     NotMoved {
         name: "lkg_served_markers",
         reason: HOST_STATE,

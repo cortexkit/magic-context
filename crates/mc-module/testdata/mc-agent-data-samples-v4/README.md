@@ -1,8 +1,9 @@
 # mc-agent-data-samples-v4
 
 Same wire format as v3, from a ck-mc whose `mc.db` is at schema version
-115. Migration 115 adds local import bookkeeping, which is not part of a
-moved session. The tables version 114 adds for deleting a retired agent's chats
+116. Migration 116 adds local memory keeper records, and migration 115 adds
+local import bookkeeping; neither is part of a moved session. The tables
+version 114 adds for deleting a retired agent's chats
 (`session_agent`, `retire_chats`) are not part of a moved
 session; the receiver records a chat for its agent at its first Setup there.
 A chat whose data a retire is deleting or deleted is not moved: prepare
