@@ -438,7 +438,7 @@ async fn a_queued_run_of_the_persons_tasks_whose_carrier_is_refused_runs_nothing
 /// or once that write is committed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum At {
-    Send(usize),
+    Prompt(usize),
     Apply(usize),
     Committed(usize),
 }
@@ -477,7 +477,7 @@ impl run::TaskInput for HookedBatch {
         "system"
     }
     fn prompt(&self, _: Window, _: u64) -> Option<String> {
-        (self.hook)(At::Send(self.index));
+        (self.hook)(At::Prompt(self.index));
         Some(format!("batch {}", self.index))
     }
     fn accepts(&self, reply: &str) -> Result<(), String> {
@@ -561,7 +561,7 @@ fn run_end(db: &ContextDb) -> (Option<String>, Option<String>) {
 /// slot end skipped with the reason.
 #[tokio::test]
 async fn a_running_task_whose_project_is_refused_writes_nothing_more() {
-    for (at, sent) in [(At::Committed(0), 1), (At::Send(1), 2)] {
+    for at in [At::Committed(0), At::Prompt(1)] {
         let (_dir, db) = store();
         let engine = hooked(at, |engine| engine.see_refused_project(PROJECT, refusal()));
         let settings = Settings::default();
@@ -575,7 +575,7 @@ async fn a_running_task_whose_project_is_refused_writes_nothing_more() {
             .settled(&engine)
             .await;
 
-        assert_eq!(client.children().len(), sent, "{at:?}");
+        assert_eq!(client.children().len(), 1, "{at:?}");
         assert_eq!(applied_batches(&db), [0], "{at:?}");
         let (outcome, error) = run_end(&db);
         assert_eq!(outcome.as_deref(), Some("skipped"), "{at:?}");
@@ -612,7 +612,7 @@ async fn a_run_that_ends_after_its_slot_was_skipped_leaves_the_skip() {
     ));
     let engine = {
         let (db, client, settings) = (Arc::clone(&db), Arc::clone(&client), settings.clone());
-        hooked(At::Send(1), move |engine| {
+        hooked(At::Prompt(1), move |engine| {
             engine.see_project_context(&db, PROJECT, FOLDER, Some(&refused()), &settings, 1);
             engine.tick(&db, &client, &settings, now_ms());
             engine.see_project_context(&db, PROJECT, FOLDER, Some(&coding()), &settings, 1);

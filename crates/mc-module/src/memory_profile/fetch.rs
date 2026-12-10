@@ -660,8 +660,10 @@ impl Loader {
         if let Some(Entry::Chain(kept)) = state.touch(&key) {
             return Ok(kept.clone());
         }
+        // A namespace refusal names two checked package identities, not
+        // arbitrary diagnostic text from a pack's manifest.
         super::visibility::remember_checked(&held.chain)
-            .map_err(|refused| logged(&pack.id, Failure::refused_by(&pack.id, &refused)))?;
+            .map_err(|refused| logged(&pack.id, Failure::check(&refused.code, refused.detail)))?;
         state.keep(key, Entry::Chain(held.clone()));
         Ok(held)
     }

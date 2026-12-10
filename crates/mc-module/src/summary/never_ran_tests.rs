@@ -91,8 +91,12 @@ impl RunnerClient for Client {
     }
 
     async fn retract_child_send(&self, _: &Child, submission: &str) -> Result<bool, ClientError> {
-        self.retracted.lock().unwrap().push(submission.into());
-        Ok(true)
+        if self.recorded_send_status.is_some() {
+            self.retracted.lock().unwrap().push(submission.into());
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
     async fn entorhinal_call(
         &self,

@@ -514,6 +514,10 @@ async fn context_read_held_runner_head_uses_its_live_project_and_persisted_condi
     db.with_connection(|conn| conn.execute_batch("INSERT INTO session_meta(session_id,harness) VALUES('held','opencode2'); INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,title,content,p1,p2,p3,p4,importance,created_at) VALUES('held','opencode2',0,1,10,'Held summary','flat','held fact','short','anchor','tiny',50,0);").unwrap());
     let key = SessionRef::new("runner", "opencode2", "held");
     let store = Store::open(&fixture._dir.path().join("sessions.db")).unwrap();
+    store.keep_memory_context(
+        &key,
+        crate::memory_profile::visibility_tests::coding_context(),
+    );
     let setup = SetupRequest::new(
         crate::catalog::Preset::Worker.as_str(),
         ModelRef::new("anthropic", "claude-opus-5-5"),
