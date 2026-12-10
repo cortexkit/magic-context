@@ -157,39 +157,49 @@ fn content_sha256(content: &str) -> String {
 }
 
 /// `project`'s live memories with their mappings, by id.
-pub(crate) fn live_memories(conn: &Connection, project: &str) -> rusqlite::Result<Vec<Memory>> {
+pub(crate) fn live_memories(
+    conn: &Connection,
+    project: &str,
+    reader: &crate::memory_profile::visibility::Reader,
+) -> rusqlite::Result<Vec<Memory>> {
     let now = now_ms();
     let mut memories: Vec<Memory> = conn
         .prepare(&format!(
             "SELECT id, origin_category, category, content, revision, metadata_json FROM memories
               WHERE level = 'project' AND owner_id = :project AND {LIVE_MEMORY}
+                AND mc_memory_visible(category, sensitive, :reader)
               ORDER BY id"
         ))?
-        .query_map(named_params! {":project": project, ":now": now}, |row| {
-            let metadata: Option<String> = row.get(5)?;
-            Ok(Memory {
-                id: row.get(0)?,
-                tag: row.get(1)?,
-                category: row.get(2)?,
-                content: row.get(3)?,
-                revision: row.get(4)?,
-                mapping: Vec::new(),
-                attempt: metadata
-                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                    .and_then(|value| Attempt::deserialize(value.get(ATTEMPT_KEY)?).ok()),
-            })
-        })?
+        .query_map(
+            named_params! {":project": project, ":now": now, ":reader": reader.sql_arg()},
+            |row| {
+                let metadata: Option<String> = row.get(5)?;
+                Ok(Memory {
+                    id: row.get(0)?,
+                    tag: row.get(1)?,
+                    category: row.get(2)?,
+                    content: row.get(3)?,
+                    revision: row.get(4)?,
+                    mapping: Vec::new(),
+                    attempt: metadata
+                        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                        .and_then(|value| Attempt::deserialize(value.get(ATTEMPT_KEY)?).ok()),
+                })
+            },
+        )?
         .collect::<rusqlite::Result<_>>()?;
     let mut mappings: HashMap<i64, Vec<(String, String)>> = HashMap::new();
     let mut statement = conn.prepare(&format!(
         "SELECT v.memory_id, v.file_path, v.mapping_origin FROM memory_verifications v
            JOIN memories m ON m.id = v.memory_id
           WHERE m.level = 'project' AND m.owner_id = :project AND {LIVE_MEMORY}
+            AND mc_memory_visible(m.category, m.sensitive, :reader)
           ORDER BY v.memory_id, v.file_path"
     ))?;
-    let rows = statement.query_map(named_params! {":project": project, ":now": now}, |row| {
-        Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?))
-    })?;
+    let rows = statement.query_map(
+        named_params! {":project": project, ":now": now, ":reader": reader.sql_arg()},
+        |row| Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?)),
+    )?;
     for row in rows {
         let (id, path, origin) = row?;
         mappings.entry(id).or_default().push((path, origin));
@@ -812,7 +822,7 @@ impl MapMemories {
         };
         let mut live = context
             .db
-            .with_connection(|conn| live_memories(conn, project))
+            .with_connection(|conn| live_memories(conn, project, &context.memory_reader()))
             .map_err(|error| format!("reading the memories of {project}: {error}"))?;
         let categories = crate::memory_categories::Categories::of_profile(context.profile);
         live.retain(|memory| {

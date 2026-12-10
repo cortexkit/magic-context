@@ -1657,6 +1657,7 @@ mod tests {
                     session: "ses-shared",
                     project: Some(project),
                     workspace: None,
+                    memory_reader: Default::default(),
                     cutoff: i64::MAX,
                     visible_messages: None,
                     seen: &seen,

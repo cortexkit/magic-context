@@ -167,15 +167,19 @@ impl Memory {
 }
 
 /// The person's live global memories, by id.
-pub(crate) fn live_memories(conn: &Connection) -> rusqlite::Result<Vec<Memory>> {
+pub(crate) fn live_memories(
+    conn: &Connection,
+    reader: &crate::memory_profile::visibility::Reader,
+) -> rusqlite::Result<Vec<Memory>> {
     conn.prepare(&format!(
         "SELECT m.id, m.category, m.origin_category, m.content, m.revision, {PERSON_WRITTEN}
            FROM memories m
           WHERE m.level = ?1 AND m.owner_id = ?2 AND (m.status IS NULL OR m.status IN ('active', 'permanent'))
             AND m.superseded_by_memory_id IS NULL
+            AND mc_memory_visible(m.category, m.sensitive, ?3)
           ORDER BY m.id"
     ))?
-    .query_map(params![LEVEL, OWNER], |row| {
+    .query_map(params![LEVEL, OWNER, reader.sql_arg()], |row| {
         Ok(Memory {
             id: row.get(0)?,
             category_id: row.get(1)?,
@@ -652,7 +656,10 @@ impl ReviewUserMemories {
         let (memories, candidates) = context
             .db
             .with_connection(|conn| {
-                Ok::<_, rusqlite::Error>((live_memories(conn)?, pending_candidates(conn, now)?))
+                Ok::<_, rusqlite::Error>((
+                    live_memories(conn, &context.memory_reader())?,
+                    pending_candidates(conn, now)?,
+                ))
             })
             .map_err(|error| format!("reading the person's memories and observations: {error}"))?;
         if candidates.len() < threshold && !memories.iter().any(Memory::unsorted) {

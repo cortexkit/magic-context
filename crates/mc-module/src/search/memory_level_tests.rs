@@ -75,6 +75,7 @@ fn scope<'a>(
         session: "level-session",
         project: Some("pj-a"),
         workspace,
+        memory_reader: Default::default(),
         cutoff: i64::MAX,
         visible_messages: None,
         seen,
@@ -322,6 +323,7 @@ fn a_search_finds_its_project_and_its_workspace_by_words_and_by_meaning() {
     let owners = sources::MemoryOwners {
         project: Some("pj-a"),
         workspace: Some("team"),
+        reader: &Default::default(),
     };
     let visible = BTreeSet::new();
     sources::search_memories(
@@ -387,6 +389,7 @@ fn visible_word_matches_do_not_use_up_the_hidden_candidate_limit() {
     let owners = sources::MemoryOwners {
         project: Some("pj-a"),
         workspace: None,
+        reader: &Default::default(),
     };
     let visible = (1..=50).collect();
     let mut halves = sources::Halves::default();
@@ -420,7 +423,7 @@ fn turn_two_reads_only_live_unexpired_memory_vectors() {
         ).unwrap();
         conn.execute("INSERT INTO memory_embeddings SELECT ?1, embedding, model_id FROM memory_embeddings WHERE memory_id = 1", [id]).unwrap();
     }
-    let ids: Vec<_> = sources::memory_vectors(&conn, "pj-a", "test")
+    let ids: Vec<_> = sources::memory_vectors(&conn, "pj-a", "test", &Default::default())
         .into_keys()
         .collect();
     assert_eq!(ids, [PROJECT, 8]);

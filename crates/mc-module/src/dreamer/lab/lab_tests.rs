@@ -1476,6 +1476,24 @@ async fn memory_search_does_not_use_history_session_selection() {
 }
 
 #[tokio::test]
+async fn frozen_memory_search_keeps_the_operators_unchecked_pack_rows() {
+    let fixture = Fixture::new();
+    rusqlite::Connection::open(&fixture.frozen)
+        .unwrap()
+        .execute(
+            "UPDATE memories SET category='unknown-lab-pack:invariant', sensitive=1 WHERE id=7",
+            [],
+        )
+        .unwrap();
+    let lab = fixture.search_lab(None).await;
+    let answer = lab
+        .tool("memory_search", json!({"query":"sharedterm"}))
+        .await
+        .unwrap();
+    assert!(answer.contains("id=7"), "{answer}");
+}
+
+#[tokio::test]
 async fn frozen_search_memory_only_even_when_messages_outranked_it() {
     let fixture = Fixture::new();
     let lab = fixture.search_lab(None).await;

@@ -494,6 +494,8 @@ impl ContextDb {
     }
 
     fn from_connection(path: &Path, connection: Connection) -> Result<Self, String> {
+        crate::memory_profile::visibility::install_sql(&connection)
+            .map_err(|error| error.to_string())?;
         #[cfg(feature = "context-db-timing")]
         let (connection, timing) = {
             let mut connection = connection;
@@ -526,6 +528,7 @@ impl ContextDb {
     #[cfg(test)]
     pub(crate) fn fresh_in_memory() -> Connection {
         let connection = Self::in_memory_connection().expect("in-memory store");
+        crate::memory_profile::visibility::install_sql(&connection).expect("memory visibility");
         crate::retire::metadata::test_guard::install(&connection);
         connection
     }

@@ -21,11 +21,12 @@ pub(crate) const MEMORY_SEARCH_DEFAULT_LIMIT: usize = 10;
 pub(crate) const ORDER_REMOVED: &str = "order was removed; every result now lists the most relevant hits and, under them, the newest hits that are about the subject";
 
 pub(crate) fn memory_search(
-    conn: &Connection,
+    frozen: crate::dreamer::lab::FrozenMemoryRead<'_>,
     project: &str,
     input: &Value,
     semantic: Option<sources::Semantic<'_>>,
 ) -> Result<String, String> {
+    let conn = frozen.connection();
     let query = checked_query("memory_search", input, &[])?;
     let limit = limit(input, MEMORY_SEARCH_DEFAULT_LIMIT, 20);
     let mut by_id = conn
@@ -56,7 +57,7 @@ pub(crate) fn memory_search(
     }
 
     let mut hits = Vec::new();
-    for id in ranked_memory_ids(conn, project, query, limit, semantic) {
+    for id in ranked_memory_ids(frozen, project, query, limit, semantic) {
         hits.extend(lookup(id)?);
     }
     let remaining = limit - hits.len();
@@ -69,28 +70,15 @@ pub(crate) fn memory_search(
 /// The live relevance-ranked lane shared with the lab's memory_search tool.
 /// The tool additionally formats records and fills spare slots with archived hits.
 pub(crate) fn ranked_memory_ids(
-    conn: &Connection,
+    frozen: crate::dreamer::lab::FrozenMemoryRead<'_>,
     project: &str,
     query: &str,
     limit: usize,
     semantic: Option<sources::Semantic<'_>>,
 ) -> impl Iterator<Item = i64> {
-    sources::search_memories(
-        conn,
-        sources::MemoryOwners {
-            project: Some(project),
-            workspace: None,
-        },
-        query,
-        limit,
-        &BTreeSet::new(),
-        None,
-        semantic,
-        None,
-    )
-    .0
-    .into_iter()
-    .map(|hit| hit.id)
+    sources::search_frozen_memories(frozen, project, query, limit, semantic)
+        .into_iter()
+        .map(|hit| hit.id)
 }
 
 struct Memory {
@@ -1746,13 +1734,16 @@ impl Evidence {
                     body,
                 ))
             }
-            Hit::Commit(_) => {
-                Ok(
-                    rerank::candidate_texts(conn, "", project, std::slice::from_ref(&self.hit))
-                        .pop()
-                        .expect("one hit yields one document"),
-                )
-            }
+            Hit::Commit(_) => Ok(rerank::candidate_texts(
+                conn,
+                "",
+                project,
+                &Default::default(),
+                std::slice::from_ref(&self.hit),
+            )
+            .pop()
+            .flatten()
+            .expect("one hit yields one document")),
             _ => unreachable!("only history sources were collected"),
         }
     }

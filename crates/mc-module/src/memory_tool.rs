@@ -251,6 +251,16 @@ pub(crate) fn call(
     input: &Value,
     ordinal: Option<u64>,
 ) -> Result<Reply, String> {
+    call_as(conn, who, input, ordinal, &Default::default())
+}
+
+pub(crate) fn call_as(
+    conn: &mut Connection,
+    who: &Writer,
+    input: &Value,
+    ordinal: Option<u64>,
+    reader: &crate::memory_profile::visibility::Reader,
+) -> Result<Reply, String> {
     let store = |error: rusqlite::Error| error.to_string();
     let action = input.get("action").and_then(Value::as_str).unwrap_or("");
     match action {
@@ -311,7 +321,7 @@ pub(crate) fn call(
             let mut found = Vec::new();
             let mut missing = Vec::new();
             for id in requested.into_iter().filter(|id| seen.insert(*id)) {
-                match memory_writes::get_memory(&tx, id).map_err(store)? {
+                match memory_writes::get_agent_memory(&tx, id, reader).map_err(store)? {
                     Some(memory) if who.owns(&memory) => found.push(memory),
                     _ => missing.push(format!(
                         "id {id}: not found or not visible from this project"
@@ -331,7 +341,7 @@ pub(crate) fn call(
             }
             Ok(Reply::read(parts.join("\n\n")))
         }
-        "update" | "archive" | "merge" => mutate(conn, who, action, input),
+        "update" | "archive" | "merge" => mutate(conn, who, action, input, reader),
         other => Err(format!(
             "Error: Action '{other}' is not allowed in this context."
         )),
@@ -409,11 +419,20 @@ fn write_workspace(
     })
 }
 
+fn missing_target(operation: Operation, id: i64) -> String {
+    if operation == Operation::Merge {
+        "Error: One or more source memories were not found.".into()
+    } else {
+        format!("Error: Memory with ID {id} was not found.")
+    }
+}
+
 fn mutate(
     conn: &mut Connection,
     who: &Writer,
     action: &str,
     input: &Value,
+    reader: &crate::memory_profile::visibility::Reader,
 ) -> Result<Reply, String> {
     let store = |error: rusqlite::Error| error.to_string();
     let content = text(input, "content");
@@ -470,7 +489,7 @@ fn mutate(
     let mut categories = std::collections::BTreeSet::new();
     let mut changed = Vec::new();
     for id in &ids {
-        let memory = memory_writes::get_memory(conn, *id).map_err(store)?;
+        let memory = memory_writes::get_agent_memory(conn, *id, reader).map_err(store)?;
         if memory
             .as_ref()
             .is_some_and(|memory| memory.level == "global")
@@ -480,11 +499,7 @@ fn mutate(
             ));
         }
         let Some(memory) = memory.filter(|memory| who.owns(memory)) else {
-            return Err(if operation == Operation::Merge {
-                "Error: One or more source memories were not found.".into()
-            } else {
-                format!("Error: Memory with ID {id} was not found.")
-            });
+            return Err(missing_target(operation, *id));
         };
         if !memory.is_mutable() {
             return Err(inactive(*id, verb));
@@ -534,7 +549,7 @@ fn mutate(
         category,
         reason,
     };
-    match memory_writes::mutate(conn, who, &change) {
+    match memory_writes::mutate_as(conn, who, &change, Some(reader)) {
         Ok(receipt) => Ok(Reply {
             text: match operation {
                 Operation::Update => {
@@ -561,6 +576,7 @@ fn mutate(
             ),
             _ => format!("Error: Memory content already exists as ID {id}; merge or archive duplicates instead."),
         }),
+        Err(MutationError::Refused(Refused::MissingTarget(id))) => Err(missing_target(operation, id)),
         Err(MutationError::Refused(Refused::Pending(reason))) => Err(match operation {
             Operation::Update => format!("Error: {reason}; memory [ID: {}] is unchanged.", ids[0]),
             _ => format!("Error: {reason}; memories [{joined}] are unchanged."),
@@ -596,7 +612,9 @@ mod tests {
     fn test_store(dir: &tempfile::TempDir) -> Connection {
         let path = dir.path().join("context.db");
         drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-        Connection::open(path).unwrap()
+        let conn = Connection::open(path).unwrap();
+        crate::memory_profile::visibility::install_sql(&conn).unwrap();
+        conn
     }
 
     fn set_created(conn: &Connection, id: i64, at: i64) {

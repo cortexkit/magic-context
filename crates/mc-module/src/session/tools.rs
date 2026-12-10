@@ -114,7 +114,10 @@ impl Session {
                 // stamp inside separates waiting for it from the call itself.
                 let answer = db.with_connection(|conn| {
                     timing.mark("write_wait");
-                    crate::memory_tool::call(conn, &who, input, ordinal)
+                    let reader = crate::memory_profile::visibility::Reader::for_session(
+                        self.memory_context.as_ref(),
+                    );
+                    crate::memory_tool::call_as(conn, &who, input, ordinal, &reader)
                 });
                 timing.mark("memory");
                 // A call may change the project's memories, the workspace's,
@@ -438,6 +441,9 @@ impl Session {
                 .memory_context
                 .as_ref()
                 .and_then(|context| context.workspace_id.as_deref()),
+            memory_reader: crate::memory_profile::visibility::Reader::for_session(
+                self.memory_context.as_ref(),
+            ),
             cutoff: self
                 .summaries
                 .last()

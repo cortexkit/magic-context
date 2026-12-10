@@ -85,7 +85,11 @@ const ITEM_SENDS: &str = "(SELECT COUNT(*) FROM memory_stage_attempts s,
     WHERE s.project_path = i.project_path AND s.stage = 'turn_two' AND j.value = i.enqueue_sequence)";
 
 /// `project`'s live memories, by id.
-pub(crate) fn live_memories(conn: &Connection, project: &str) -> rusqlite::Result<Vec<Memory>> {
+pub(crate) fn live_memories(
+    conn: &Connection,
+    project: &str,
+    reader: &crate::memory_profile::visibility::Reader,
+) -> rusqlite::Result<Vec<Memory>> {
     conn.prepare(&format!(
         "SELECT m.id, m.origin_category, m.content, m.importance, m.scope, m.shareable, m.revision,
                 m.classified_at IS NOT NULL,
@@ -94,21 +98,25 @@ pub(crate) fn live_memories(conn: &Connection, project: &str) -> rusqlite::Resul
                           AND i.state = 'pending' AND {ITEM_SENDS} < ?2)
            FROM memories m
           WHERE m.level = 'project' AND m.owner_id = ?1 AND m.status IN ('active', 'permanent')
+            AND mc_memory_visible(m.category, m.sensitive, ?3)
           ORDER BY m.id"
     ))?
-    .query_map(params![project, MAX_STAGE2_ATTEMPTS], |row| {
-        Ok(Memory {
-            id: row.get(0)?,
-            category: row.get(1)?,
-            content: row.get(2)?,
-            importance: row.get(3)?,
-            scope: row.get(4)?,
-            shareable: row.get::<_, i64>(5)? != 0,
-            revision: row.get(6)?,
-            classified: row.get(7)?,
-            open_item: row.get(8)?,
-        })
-    })?
+    .query_map(
+        params![project, MAX_STAGE2_ATTEMPTS, reader.sql_arg()],
+        |row| {
+            Ok(Memory {
+                id: row.get(0)?,
+                category: row.get(1)?,
+                content: row.get(2)?,
+                importance: row.get(3)?,
+                scope: row.get(4)?,
+                shareable: row.get::<_, i64>(5)? != 0,
+                revision: row.get(6)?,
+                classified: row.get(7)?,
+                open_item: row.get(8)?,
+            })
+        },
+    )?
     .collect()
 }
 
@@ -376,7 +384,7 @@ impl Classify {
         // declared by its memory pack. It doesn't rewrite memory content.
         let live = context
             .db
-            .with_connection(|conn| live_memories(conn, project))
+            .with_connection(|conn| live_memories(conn, project, &context.memory_reader()))
             .map_err(|error| format!("reading the memories of {project}: {error}"))?;
         let plan = plan(&live);
         let by_id: HashMap<i64, &Memory> = live.iter().map(|memory| (memory.id, memory)).collect();

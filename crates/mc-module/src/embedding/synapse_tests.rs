@@ -1078,6 +1078,7 @@ async fn user_provider_upkeep_refreshes_workspace_vectors_for_each_model_identit
                     MemoryOwners {
                         project: None,
                         workspace: Some("team"),
+                        reader: &Default::default(),
                     },
                     paraphrase,
                     10,

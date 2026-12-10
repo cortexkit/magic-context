@@ -133,7 +133,7 @@ impl Store {
 
     fn live(&self) -> Vec<Memory> {
         self.db
-            .with_connection(|conn| live_memories(conn, PROJECT))
+            .with_connection(|conn| live_memories(conn, PROJECT, &Default::default()))
             .unwrap()
     }
 

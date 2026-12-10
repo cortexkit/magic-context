@@ -143,7 +143,7 @@ pub(super) async fn select(
                         SEARCH_TIMEOUT,
                         |conn| {
                             Ok(ranked_memory_ids(
-                                conn,
+                                super::FrozenMemoryRead(conn),
                                 &project,
                                 &query,
                                 limit,

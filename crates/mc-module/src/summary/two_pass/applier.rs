@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use super::constants::MAX_STAGE2_ATTEMPTS;
 use super::gates::{in_scope, mixed_levels, Plan, Revision, Source};
 use super::text::{lifecycle_text_hash, split_memory_clauses};
+use crate::memory_profile::visibility::Reader;
 use crate::memory_writes::{
     archive, get_memory, history_json, history_snapshot, insert_memory, memory_by_hash_at,
     normalized_hash, now_ms, record_history, update_content, History,
@@ -369,6 +370,14 @@ fn carry_evidence(tx: &Transaction, snapshot: &Value) -> rusqlite::Result<()> {
 /// conflict links the two memories and advances the other one's revision.
 /// Admission changes no existing text, so it writes no mutation-log row.
 pub fn admit(conn: &mut Connection, admission: &Admission<'_>) -> Result<Receipt, Error> {
+    admit_as(conn, admission, None)
+}
+
+pub(super) fn admit_as(
+    conn: &mut Connection,
+    admission: &Admission<'_>,
+    reader: Option<&Reader>,
+) -> Result<Receipt, Error> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(existing) = read_receipt(&tx, admission.key)? {
         return Ok(existing);
@@ -409,9 +418,10 @@ pub fn admit(conn: &mut Connection, admission: &Admission<'_>) -> Result<Receipt
         if admission.content.trim().is_empty() {
             break 'decide pending(&tx, "empty_content", None)?;
         }
-        let target = match admission.conflict_target.filter(|_| conflict) {
-            Some(id) => get_memory(&tx, id)?,
-            None => None,
+        let target = match (admission.conflict_target.filter(|_| conflict), reader) {
+            (Some(id), Some(reader)) => crate::memory_writes::get_agent_memory(&tx, id, reader)?,
+            (Some(id), None) => get_memory(&tx, id)?,
+            (None, _) => None,
         };
         if conflict
             && target.as_ref().is_none_or(|target| {
@@ -583,25 +593,35 @@ pub fn admit(conn: &mut Connection, admission: &Admission<'_>) -> Result<Receipt
 }
 
 /// The sources of a revision as the store holds them now.
-pub fn sources(conn: &Connection, expected: &[(i64, i64)]) -> rusqlite::Result<Vec<Source>> {
+pub(super) fn sources(
+    conn: &Connection,
+    expected: &[(i64, i64)],
+    reader: Option<&Reader>,
+) -> rusqlite::Result<Vec<Source>> {
     let mut found = Vec::new();
+    let visibility = if reader.is_some() {
+        " AND mc_memory_visible(category, sensitive, ?2)"
+    } else {
+        ""
+    };
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT id, revision, level, owner_id, COALESCE(status, 'active'), content
+           FROM memories WHERE id = ?1{visibility}"
+    ))?;
     for (id, _) in expected {
-        let row = conn
-            .query_row(
-                "SELECT id, revision, level, owner_id, COALESCE(status, 'active'), content
-                   FROM memories WHERE id = ?1",
-                params![id],
-                |row| {
-                    Ok(Source {
-                        id: row.get(0)?,
-                        revision: row.get(1)?,
-                        level: row.get(2)?,
-                        owner: row.get(3)?,
-                        status: row.get(4)?,
-                        content: row.get(5)?,
-                    })
-                },
-            )
+        let chain = reader.map(Reader::sql_arg);
+        let params: [&dyn rusqlite::ToSql; 2] = [id, &chain];
+        let row = statement
+            .query_row(&params[..if chain.is_some() { 2 } else { 1 }], |row| {
+                Ok(Source {
+                    id: row.get(0)?,
+                    revision: row.get(1)?,
+                    level: row.get(2)?,
+                    owner: row.get(3)?,
+                    status: row.get(4)?,
+                    content: row.get(5)?,
+                })
+            })
             .optional()?;
         found.extend(row);
     }
@@ -696,6 +716,29 @@ pub fn commit_revision(
     authority: Option<&crate::memory_levels::Authority>,
     line: Option<&crate::memory_line::Line>,
 ) -> Result<Receipt, Error> {
+    commit_revision_as(
+        conn,
+        decision,
+        plan,
+        fact_id,
+        reservation,
+        authority,
+        line,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_revision_as(
+    conn: &mut Connection,
+    decision: &Revision,
+    plan: &Plan,
+    fact_id: i64,
+    reservation: Option<&Reservation>,
+    authority: Option<&crate::memory_levels::Authority>,
+    line: Option<&crate::memory_line::Line>,
+    reader: Option<&Reader>,
+) -> Result<Receipt, Error> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(existing) = read_receipt(&tx, &decision.key)? {
         return Ok(existing);
@@ -707,7 +750,7 @@ pub fn commit_revision(
         fact_id: Some(fact_id),
         operation: &decision.action,
     };
-    let current = sources(&tx, &decision.expected)?;
+    let current = sources(&tx, &decision.expected, reader)?;
     let moved = current.len() != decision.expected.len()
         || decision.expected.iter().any(|(id, revision)| {
             !current.iter().any(|source| {

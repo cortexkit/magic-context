@@ -684,7 +684,7 @@ struct Change {
 /// shown memories whose text changed, that were archived or merged away,
 /// then memories newer than the fold that the head does not show yet. In
 /// memory-id order, so the same rows always give the same changes.
-fn changes(baseline: &Baseline, inputs: &Inputs) -> Vec<Change> {
+fn changes(baseline: &Baseline, inputs: &Inputs, hidden: &BTreeSet<i64>) -> Vec<Change> {
     // A baseline in an older memory format doesn't record every level its
     // m[0] shows, so it can't say what changed; its fold comes first.
     if baseline.memory_format != MEMORY_FORMAT {
@@ -694,6 +694,9 @@ fn changes(baseline: &Baseline, inputs: &Inputs) -> Vec<Change> {
     let gone: BTreeMap<i64, &Row> = inputs.gone.iter().map(|row| (row.id, row)).collect();
     let mut out = Vec::new();
     for (id, shown) in &baseline.shown {
+        if hidden.contains(id) {
+            continue;
+        }
         match (current.get(id), shown) {
             (Some(row), Shown::Text { text, .. }) if row.content == *text => {}
             (Some(row), _) => out.push(Change {
@@ -979,6 +982,15 @@ pub fn delta_with(
     inputs: &Inputs,
     newer: &NewerSummaries,
 ) -> (String, Baseline, u64) {
+    delta_with_visibility(baseline, inputs, newer, &BTreeSet::new())
+}
+
+pub(crate) fn delta_with_visibility(
+    baseline: &Baseline,
+    inputs: &Inputs,
+    newer: &NewerSummaries,
+    hidden: &BTreeSet<i64>,
+) -> (String, Baseline, u64) {
     let _timing = crate::notice_cost_timing::span("head.delta");
     let tokens = |text: &str| inputs.counter.count(text);
     let line_tokens = |lines: &[String]| line_tokens(lines, inputs.counter);
@@ -1001,7 +1013,7 @@ pub fn delta_with(
         .iter()
         .find(|entry| entry.form == Form::Overflow)
         .cloned();
-    let pending = changes(baseline, inputs);
+    let pending = changes(baseline, inputs, hidden);
     if !pending.is_empty() {
         let lines_of = |form: Form, entries: &[Committed]| -> Vec<String> {
             entries

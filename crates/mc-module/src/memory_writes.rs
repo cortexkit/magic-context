@@ -125,6 +125,20 @@ pub fn get_memory(conn: &Connection, id: i64) -> rusqlite::Result<Option<MemoryR
     .optional()
 }
 
+/// A tool lookup sees a private id in the same way it sees a missing id.
+pub(crate) fn get_agent_memory(
+    conn: &Connection,
+    id: i64,
+    reader: &crate::memory_profile::visibility::Reader,
+) -> rusqlite::Result<Option<MemoryRow>> {
+    conn.prepare_cached(&format!(
+        "SELECT {ROW_COLUMNS} FROM memories WHERE id = ?1
+           AND mc_memory_visible(category, sensitive, ?2)"
+    ))?
+    .query_row(params![id, reader.sql_arg()], row)
+    .optional()
+}
+
 /// The lowest importance a safety-critical memory may hold. These are rules
 /// whose violation can't be taken back, and they work only while they stay
 /// in the memory block, which drops low importance first when it is over
@@ -836,6 +850,8 @@ impl Operation {
 pub enum Refused {
     /// The new text already exists as this memory.
     Duplicate(i64),
+    /// An agent-supplied target is no longer readable when the write is checked.
+    MissingTarget(i64),
     /// A recorded reason, as the receipt holds it.
     Pending(String),
 }
@@ -855,6 +871,15 @@ pub fn mutate(
     conn: &mut Connection,
     who: &Writer,
     change: &Change,
+) -> Result<Receipt, MutationError> {
+    mutate_as(conn, who, change, None)
+}
+
+pub(crate) fn mutate_as(
+    conn: &mut Connection,
+    who: &Writer,
+    change: &Change,
+    reader: Option<&crate::memory_profile::visibility::Reader>,
 ) -> Result<Receipt, MutationError> {
     let Change {
         operation,
@@ -888,8 +913,16 @@ pub fn mutate(
     }
     let mut sources = Vec::new();
     for (id, revision) in targets {
-        let Some(memory) = get_memory(&tx, *id)? else {
-            return refuse(tx, "target_not_owned");
+        let memory = match reader {
+            Some(reader) => get_agent_memory(&tx, *id, reader)?,
+            None => get_memory(&tx, *id)?,
+        };
+        let Some(memory) = memory else {
+            return if reader.is_some() {
+                Err(MutationError::Refused(Refused::MissingTarget(*id)))
+            } else {
+                refuse(tx, "target_not_owned")
+            };
         };
         if !who.owns(&memory) {
             return refuse(tx, "target_not_owned");

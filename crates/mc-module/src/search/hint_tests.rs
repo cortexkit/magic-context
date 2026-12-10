@@ -106,6 +106,7 @@ fn memory_hint_scores_use_full_text_but_search_output_keeps_the_preview() {
             session: "hint-session",
             project: Some("hint-project"),
             workspace: None,
+            memory_reader: Default::default(),
             cutoff: i64::MAX,
             visible_messages: None,
             seen: &seen,

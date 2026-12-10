@@ -211,7 +211,13 @@ pub(crate) fn live_memories(
     category: &str,
     now: i64,
 ) -> rusqlite::Result<Vec<Memory>> {
-    pool(conn, &Scope::project(project), category, now)
+    pool(
+        conn,
+        &Scope::project(project),
+        category,
+        now,
+        &Default::default(),
+    )
 }
 
 /// The live memories `scope`'s owner keeps in `category` at `now`, by id:
@@ -221,6 +227,7 @@ pub(crate) fn pool(
     scope: &Scope,
     category: &str,
     now: i64,
+    reader: &crate::memory_profile::visibility::Reader,
 ) -> rusqlite::Result<Vec<Memory>> {
     conn.prepare(&format!(
         "SELECT m.id, m.content, m.revision, {PROTECTED}
@@ -229,16 +236,20 @@ pub(crate) fn pool(
             AND COALESCE(m.status, 'active') IN ('active', 'permanent')
             AND m.superseded_by_memory_id IS NULL
             AND (m.expires_at IS NULL OR m.expires_at > ?4)
+            AND mc_memory_visible(m.category, m.sensitive, ?5)
           ORDER BY m.id"
     ))?
-    .query_map(params![scope.level, scope.owner, category, now], |row| {
-        Ok(Memory {
-            id: row.get(0)?,
-            content: row.get(1)?,
-            revision: row.get(2)?,
-            protected: row.get(3)?,
-        })
-    })?
+    .query_map(
+        params![scope.level, scope.owner, category, now, reader.sql_arg()],
+        |row| {
+            Ok(Memory {
+                id: row.get(0)?,
+                content: row.get(1)?,
+                revision: row.get(2)?,
+                protected: row.get(3)?,
+            })
+        },
+    )?
     .collect()
 }
 
@@ -267,7 +278,8 @@ pub(crate) fn shown_memories(
     profile: &Profile,
     now: i64,
 ) -> rusqlite::Result<Vec<Shown>> {
-    let rows = crate::head_memories::read_rows(conn, Some(project), workspace, now)?;
+    let reader = crate::memory_profile::visibility::Reader::for_profile(profile);
+    let rows = crate::head_memories::read_agent_rows(conn, Some(project), workspace, now, &reader)?;
     Ok(head_choice(
         rows,
         |row| row.level == "project" || row.level == "workspace",
@@ -286,7 +298,8 @@ pub(crate) fn shown_global(
     profile: &Profile,
     now: i64,
 ) -> rusqlite::Result<Vec<Shown>> {
-    let rows = crate::head_memories::read_rows(conn, None, Some(workspace), now)?;
+    let reader = crate::memory_profile::visibility::Reader::for_profile(profile);
+    let rows = crate::head_memories::read_agent_rows(conn, None, Some(workspace), now, &reader)?;
     Ok(head_choice(rows, |row| row.level == "global", profile, now))
 }
 
@@ -965,12 +978,13 @@ pub(crate) fn plan(
             .unwrap_or(0)
     });
     let categories = &categories[start..];
+    let reader = context.memory_reader();
     let pools = context
         .db
         .with_connection(|conn| {
             categories
                 .iter()
-                .map(|category| pool(conn, scope, &category.id, now))
+                .map(|category| pool(conn, scope, &category.id, now, &reader))
                 .collect::<rusqlite::Result<Vec<_>>>()
         })
         .map_err(|error| {

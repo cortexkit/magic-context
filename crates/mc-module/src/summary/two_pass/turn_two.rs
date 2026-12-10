@@ -52,6 +52,7 @@ use super::text::{
 };
 use crate::client::{Child, RunnerClient};
 use crate::context_db::ContextDb;
+use crate::memory_profile::visibility::Reader;
 use crate::stop_session::{self, Kind, MemoryJob, Sessions};
 use crate::summary::account_wait::{AccountWait, SendKind};
 use crate::summary::prompts::WorkspaceRule;
@@ -80,6 +81,19 @@ tokio::task_local! {
     static SESSION_STOPS: Arc<Sessions>;
     static STOP_JOB: Arc<MemoryJob>;
     static LIVE_PACK: Live;
+}
+
+fn memory_reader(expected: &Expected) -> Reader {
+    LIVE_PACK
+        .try_with(|live| {
+            let current = live.read();
+            if current.refusal(expected).is_none() {
+                current.reader.clone()
+            } else {
+                Reader::default()
+            }
+        })
+        .unwrap_or_default()
 }
 
 async fn track_stage<T, E: From<String>>(
@@ -601,12 +615,14 @@ fn neighbour_of(
     project: &str,
     workspace: Option<&str>,
     id: i64,
+    reader: &Reader,
 ) -> rusqlite::Result<Option<Neighbour>> {
     conn.query_row(
         "SELECT id, revision, origin_category, content, level FROM memories
          WHERE id = ?1 AND ((level = 'project' AND owner_id = ?2) OR (level = 'workspace' AND owner_id = ?3))
-           AND COALESCE(status, 'active') != 'archived'",
-        params![id, project, workspace],
+           AND COALESCE(status, 'active') != 'archived'
+           AND mc_memory_visible(category, sensitive, ?4)",
+        params![id, project, workspace, reader.sql_arg()],
         |row| {
             Ok(Neighbour {
                 id: row.get(0)?,
@@ -622,7 +638,13 @@ fn neighbour_of(
 
 /// The workspace's live memories whose words match `fact`, best first, as
 /// [`crate::search::sources::memory_words`] finds a project's.
-fn workspace_words(conn: &Connection, workspace: &str, fact: &str, limit: usize) -> Vec<i64> {
+fn workspace_words(
+    conn: &Connection,
+    workspace: &str,
+    fact: &str,
+    limit: usize,
+    reader: &Reader,
+) -> Vec<i64> {
     let query = fact.trim();
     if query.is_empty() || limit == 0 {
         return Vec::new();
@@ -638,10 +660,11 @@ fn workspace_words(conn: &Connection, workspace: &str, fact: &str, limit: usize)
                     AND memories.status IN ('active', 'permanent')
                     AND (memories.expires_at IS NULL OR memories.expires_at > ?2)
                     AND memories_fts MATCH ?3
+                    AND mc_memory_visible(memories.category, memories.sensitive, ?5)
                   ORDER BY bm25(memories_fts), memories.updated_at DESC, memories.id ASC LIMIT ?4",
             )?
             .query_map(
-                params![workspace, crate::memory_writes::now_ms(), fts, limit as i64],
+                 params![workspace, crate::memory_writes::now_ms(), fts, limit as i64, reader.sql_arg()],
                 |row| row.get(0),
             )?
             .collect()
@@ -657,14 +680,20 @@ fn workspace_words(conn: &Connection, workspace: &str, fact: &str, limit: usize)
 }
 
 /// Every vector the workspace's memories have under `model`.
-fn workspace_vectors(conn: &Connection, workspace: &str, model: &str) -> Vec<(i64, Vec<f32>)> {
+fn workspace_vectors(
+    conn: &Connection,
+    workspace: &str,
+    model: &str,
+    reader: &Reader,
+) -> Vec<(i64, Vec<f32>)> {
     let found = || -> rusqlite::Result<Vec<(i64, Vec<u8>)>> {
         conn.prepare_cached(
             "SELECT e.memory_id, e.embedding FROM memory_embeddings e
                JOIN memories m ON m.id = e.memory_id
-              WHERE m.level = 'workspace' AND m.owner_id = ?1 AND e.model_id = ?2",
+              WHERE m.level = 'workspace' AND m.owner_id = ?1 AND e.model_id = ?2
+                AND mc_memory_visible(m.category, m.sensitive, ?3)",
         )?
-        .query_map(params![workspace, model], |row| {
+        .query_map(params![workspace, model, reader.sql_arg()], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?
         .collect()
@@ -728,12 +757,14 @@ fn neighbours(
     workspace: Option<&str>,
     fact: &str,
     query: Option<(&[f32], &str)>,
+    reader: &Reader,
 ) -> rusqlite::Result<(Vec<Neighbour>, bool)> {
     let mut lexical = crate::search::sources::memory_words(
         lexical_source,
         project,
         fact,
         NEIGHBOUR_SHORTLIST_CAP,
+        reader,
     );
     if let Some(workspace) = workspace {
         lexical.extend(workspace_words(
@@ -741,17 +772,18 @@ fn neighbours(
             workspace,
             fact,
             NEIGHBOUR_SHORTLIST_CAP,
+            reader,
         ));
     }
     let mut semantic: Vec<i64> = Vec::new();
     let mut scores = BTreeMap::new();
     if let Some((vector, model)) = query {
         let mut stored: Vec<(i64, Vec<f32>)> =
-            crate::search::sources::memory_vectors(conn, project, model)
+            crate::search::sources::memory_vectors(conn, project, model, reader)
                 .into_iter()
                 .collect();
         if let Some(workspace) = workspace {
-            stored.extend(workspace_vectors(conn, workspace, model));
+            stored.extend(workspace_vectors(conn, workspace, model, reader));
         }
         let mut scored: Vec<(i64, f64)> = stored
             .iter()
@@ -775,13 +807,13 @@ fn neighbours(
         if ordered.len() >= cap {
             break;
         }
-        if !ordered.contains(id) && neighbour_of(conn, project, workspace, *id)?.is_some() {
+        if !ordered.contains(id) && neighbour_of(conn, project, workspace, *id, reader)?.is_some() {
             ordered.push(*id);
         }
     }
     let mut candidates = Vec::new();
     for id in ordered {
-        candidates.extend(neighbour_of(conn, project, workspace, id)?);
+        candidates.extend(neighbour_of(conn, project, workspace, id, reader)?);
     }
     Ok((
         rank_neighbours(fact, candidates, &scores),
@@ -804,22 +836,33 @@ const ITEM_SENDS: &str = "(SELECT COUNT(*) FROM memory_stage_attempts s,
 /// below the stage's watermark, sent fewer than three times, and still owned
 /// by the item's project at the project level. The owner predicate keeps a
 /// stranded item from starting a scoring-only turn with nothing to send.
-fn due_items(conn: &Connection, project: &str, watermark: i64) -> rusqlite::Result<Vec<i64>> {
+fn due_items(
+    conn: &Connection,
+    project: &str,
+    watermark: i64,
+    reader: &Reader,
+) -> rusqlite::Result<Vec<i64>> {
     conn.prepare_cached(&format!(
         "SELECT i.enqueue_sequence FROM memory_classification_items i
          JOIN memories m ON m.id = i.memory_id
             AND m.level = 'project' AND m.owner_id = i.project_path
          WHERE i.project_path = ?1 AND i.state = 'pending' AND i.excerpt IS NOT NULL
-           AND i.enqueue_sequence <= ?2 AND {ITEM_SENDS} < ?3
+            AND i.enqueue_sequence <= ?2 AND {ITEM_SENDS} < ?3
+            AND mc_memory_visible(m.category, m.sensitive, ?4)
          ORDER BY i.enqueue_sequence"
     ))?
-    .query_map(params![project, watermark, MAX_STAGE2_ATTEMPTS], |row| {
-        row.get(0)
-    })?
+    .query_map(
+        params![project, watermark, MAX_STAGE2_ATTEMPTS, reader.sql_arg()],
+        |row| row.get(0),
+    )?
     .collect()
 }
 
-fn prompt_items(conn: &Connection, items: &[i64]) -> rusqlite::Result<Vec<PromptItem>> {
+fn prompt_items(
+    conn: &Connection,
+    items: &[i64],
+    reader: &Reader,
+) -> rusqlite::Result<Vec<PromptItem>> {
     let mut found = Vec::new();
     for item in items {
         let row = conn
@@ -827,8 +870,9 @@ fn prompt_items(conn: &Connection, items: &[i64]) -> rusqlite::Result<Vec<Prompt
                 "SELECT i.enqueue_sequence, i.memory_id, m.content, i.excerpt
                  FROM memory_classification_items i JOIN memories m ON m.id = i.memory_id
                  WHERE i.enqueue_sequence = ?1 AND i.state = 'pending' AND i.excerpt IS NOT NULL
-                   AND m.level = 'project' AND m.owner_id = i.project_path",
-                params![item],
+                   AND m.level = 'project' AND m.owner_id = i.project_path
+                   AND mc_memory_visible(m.category, m.sensitive, ?2)",
+                params![item, reader.sql_arg()],
                 |row| {
                     Ok(PromptItem {
                         item: row.get(0)?,
@@ -1209,6 +1253,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
         apply: impl FnOnce(
             &mut Connection,
             Option<&crate::memory_levels::Authority>,
+            &Reader,
         ) -> Result<applier::Receipt, applier::Error>,
     ) -> Result<applier::Receipt, String> {
         self.db
@@ -1222,6 +1267,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                     let receipt = self.reject_pack(conn, fact, reservation, key, reason)?;
                     return Ok(receipt);
                 }
+                let fallback = Reader::default();
                 apply(
                     conn,
                     authority
@@ -1229,6 +1275,9 @@ impl<C: RunnerClient> Resolver<'_, C> {
                         .map_or(self.authority.as_ref(), |current| {
                             current.authority.as_ref()
                         }),
+                    authority
+                        .as_ref()
+                        .map_or(&fallback, |current| &current.reader),
                 )
             })
             .map_err(|error| error.to_string())
@@ -1494,13 +1543,13 @@ impl<C: RunnerClient> Resolver<'_, C> {
                         None => {
                             self.pending(fact, reservation, &key, "conflict_target", None, None)
                         }
-                        Some((target, _)) => self.pending(
+                        Some(target) => self.pending(
                             fact,
                             reservation,
                             &key,
                             "auto_promote_disabled",
-                            Some(target),
-                            Some(json!({"conflictWith": target})),
+                            Some(target.id),
+                            Some(json!({"conflictWith": target.id})),
                         ),
                     }
                     .map(Ok);
@@ -1514,29 +1563,31 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 } else {
                     envelope::apply_decided_prefix(&fact.content, decision.decided)
                 };
-                let receipt = self.admit_fact(fact, reservation, &key, |conn, authority| {
-                    let owner = self.new_owner(fact, decision, workspace, authority);
-                    applier::admit(
-                        conn,
-                        &Admission {
-                            key: &key,
-                            operation: &decision.action,
-                            project: &fact.project,
-                            category: &fact.category,
-                            content: &content,
-                            source_session: &session,
-                            memory_enabled: self.memory_enabled,
-                            auto_promote: self.auto_promote,
-                            conflict_target: decision.target_id.filter(|_| conflict),
-                            fact_id: fact.id,
-                            reservation: Some(reservation),
-                            authority,
-                            owner: owner.as_ref(),
-                            expires: decision.expires.as_deref().filter(|_| !conflict),
-                            line: self.line.as_ref(),
-                        },
-                    )
-                })?;
+                let receipt =
+                    self.admit_fact(fact, reservation, &key, |conn, authority, reader| {
+                        let owner = self.new_owner(fact, decision, workspace, authority);
+                        applier::admit_as(
+                            conn,
+                            &Admission {
+                                key: &key,
+                                operation: &decision.action,
+                                project: &fact.project,
+                                category: &fact.category,
+                                content: &content,
+                                source_session: &session,
+                                memory_enabled: self.memory_enabled,
+                                auto_promote: self.auto_promote,
+                                conflict_target: decision.target_id.filter(|_| conflict),
+                                fact_id: fact.id,
+                                reservation: Some(reservation),
+                                authority,
+                                owner: owner.as_ref(),
+                                expires: decision.expires.as_deref().filter(|_| !conflict),
+                                line: self.line.as_ref(),
+                            },
+                            Some(reader),
+                        )
+                    })?;
                 if receipt.state == "applied" && receipt.inserted.is_some() {
                     if let Some(telemetry) = &self.carrier.telemetry {
                         telemetry.promoted(&fact.publication);
@@ -1619,20 +1670,19 @@ impl<C: RunnerClient> Resolver<'_, C> {
         project: &str,
         workspace: Option<&str>,
         id: Option<i64>,
-    ) -> Result<Option<(i64, i64)>, String> {
+    ) -> Result<Option<Neighbour>, String> {
         let Some(id) = id else {
             return Ok(None);
         };
         self.db
             .with_connection(|conn| {
-                conn.query_row(
-                    "SELECT id, revision FROM memories
-                     WHERE id = ?1 AND ((level = 'project' AND owner_id = ?2) OR (level = 'workspace' AND owner_id = ?3))
-                       AND COALESCE(status, 'active') != 'archived'",
-                    params![id, project, workspace],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                neighbour_of(
+                    conn,
+                    project,
+                    workspace,
+                    id,
+                    &memory_reader(&self.expected_pack),
                 )
-                .optional()
             })
             .map_err(|error| error.to_string())
     }
@@ -1649,11 +1699,11 @@ impl<C: RunnerClient> Resolver<'_, C> {
         decision: &Decision,
         workspace: Option<&str>,
     ) -> Result<(), String> {
-        let Some((target, revision)) =
-            self.live_target(&fact.project, workspace, decision.target_id)?
+        let Some(neighbour) = self.live_target(&fact.project, workspace, decision.target_id)?
         else {
             return self.pending(fact, reservation, key, "covered_target", None, None);
         };
+        let (target, revision, content) = (neighbour.id, neighbour.revision, neighbour.content);
         if Some(revision) != decision.revision {
             return self
                 .db
@@ -1674,16 +1724,6 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 .map(|_| ())
                 .map_err(|error| error.to_string());
         }
-        let content: String = self
-            .db
-            .with_connection(|conn| {
-                conn.query_row(
-                    "SELECT content FROM memories WHERE id = ?1",
-                    params![target],
-                    |row| row.get(0),
-                )
-            })
-            .map_err(|error| error.to_string())?;
         let clauses = split_memory_clauses(&content);
         let ordinals = decision.clauses.clone().unwrap_or_default();
         let distinct: BTreeSet<i64> = ordinals.iter().copied().collect();
@@ -1774,28 +1814,27 @@ impl<C: RunnerClient> Resolver<'_, C> {
         // The kept clauses must be exactly the clauses the decision doesn't
         // change, read at the revisions it cites. A source that moved since
         // is left to the commit, which retries it as a compare-and-swap loss.
-        let mut current = Vec::new();
-        for (id, _) in &expected {
-            current.push(self.live_target(&fact.project, workspace, Some(*id))?);
-        }
-        if current
+        let reader = memory_reader(&self.expected_pack);
+        let sources = self
+            .db
+            .with_connection(|conn| applier::sources(conn, &expected, Some(&reader)))
+            .map_err(|error| error.to_string())?;
+        let current = |id, rev| {
+            sources.iter().find(|source| {
+                source.id == id
+                    && source.revision == rev
+                    && source.status != "archived"
+                    && gates::in_scope(source, &fact.project, workspace)
+            })
+        };
+        if expected
             .iter()
-            .zip(&expected)
-            .all(|(live, (_, revision))| live.is_some_and(|(_, live)| live == *revision))
+            .all(|(id, rev)| current(*id, *rev).is_some())
         {
             let mut expected_kept = BTreeSet::new();
-            for (id, _) in &expected {
-                let content: String = self
-                    .db
-                    .with_connection(|conn| {
-                        conn.query_row(
-                            "SELECT content FROM memories WHERE id = ?1",
-                            params![id],
-                            |row| row.get(0),
-                        )
-                    })
-                    .map_err(|error| error.to_string())?;
-                for clause in split_memory_clauses(&content) {
+            for (id, rev) in &expected {
+                let source = current(*id, *rev).expect("all targets are current");
+                for clause in split_memory_clauses(&source.content) {
                     if !changes.iter().any(|change| {
                         change.memory_id == *id && change.ordinal == clause.ordinal as i64
                     }) {
@@ -1835,10 +1874,6 @@ impl<C: RunnerClient> Resolver<'_, C> {
         if existing.is_some() {
             return Ok(RevisionPreparation::AlreadyResolved);
         }
-        let sources = self
-            .db
-            .with_connection(|conn| applier::sources(conn, &expected))
-            .map_err(|error| error.to_string())?;
         // A source of the project (or of the workspace the request showed)
         // archived or revised since the decision read it: the decision is
         // stale, not wrong, so it is retried.
@@ -1925,8 +1960,8 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 Ok(Ok(())) => {}
             }
         }
-        self.admit_fact(fact, reservation, key, |conn, authority| {
-            applier::commit_revision(
+        self.admit_fact(fact, reservation, key, |conn, authority, reader| {
+            applier::commit_revision_as(
                 conn,
                 &revision,
                 &plan,
@@ -1934,6 +1969,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 Some(reservation),
                 authority,
                 self.line.as_ref(),
+                Some(reader),
             )
         })
         .map(|_| Ok(()))
@@ -2144,7 +2180,8 @@ fn reserve(
         params![job.project],
         |row| row.get(0),
     )?;
-    let items = due_items(&tx, &job.project, watermark)?;
+    let reader = memory_reader(&Expected::from_prompts(&job.continuation.prompts));
+    let items = due_items(&tx, &job.project, watermark, &reader)?;
     tx.execute(
         "INSERT INTO memory_stage_attempts
             (stage_key, project_path, publication_id, run_attempt, stage, session_id, harness, child_session_id,
@@ -2182,7 +2219,7 @@ fn reserve(
             available.push(fact);
         }
     }
-    let item_views = prompt_items(&tx, &items)?;
+    let item_views = prompt_items(&tx, &items, &reader)?;
     let fitted = envelope::fit(
         &job.continuation.prompts,
         &available
@@ -2814,6 +2851,7 @@ async fn prepare(
     lexical_source: Option<Connection>,
 ) -> Result<Option<Reserved>, String> {
     let workspace = rule.as_ref().map(|rule| rule.workspace.as_str());
+    let reader = memory_reader(&Expected::from_prompts(&job.continuation.prompts));
     // One query embedding per fact, under the provider's current model.
     let mut prompt_facts = BTreeMap::new();
     let mut lexical_only = false;
@@ -2842,6 +2880,7 @@ async fn prepare(
                         workspace,
                         &fact.content,
                         query,
+                        &reader,
                     )?,
                 ))
             })

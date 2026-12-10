@@ -111,6 +111,9 @@ pub(super) fn head_fixture(dir: &std::path::Path) -> (Session, Settings) {
 #[path = "memory_desk_head_tests.rs"]
 mod memory_desk_head_tests;
 
+#[path = "memory_visibility_session_tests.rs"]
+mod memory_visibility_session_tests;
+
 #[path = "memory_fit_head_tests.rs"]
 mod memory_fit_head_tests;
 

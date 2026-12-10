@@ -141,6 +141,7 @@ pub struct MemoryOwners<'a> {
     /// The session's current workspace, from its memory context; `None`
     /// when it is in none.
     pub workspace: Option<&'a str>,
+    pub reader: &'a super::MemoryReader,
 }
 
 impl MemoryOwners<'_> {
@@ -182,12 +183,24 @@ pub fn searchable_memories(
     conn: &Connection,
     owners: MemoryOwners<'_>,
 ) -> rusqlite::Result<Vec<SearchMemory>> {
+    searchable_memories_inner(conn, owners, Some(owners.reader))
+}
+
+fn searchable_memories_inner(
+    conn: &Connection,
+    owners: MemoryOwners<'_>,
+    reader: Option<&super::MemoryReader>,
+) -> rusqlite::Result<Vec<SearchMemory>> {
+    let visibility = reader.map_or("", |_| "AND mc_memory_visible(m.category, m.sensitive, ?4)");
     let mut statement = conn.prepare_cached(&format!(
         "SELECT m.id, m.origin_category, m.content, m.created_at, m.level FROM memories m
           WHERE {OWNED_BY} AND m.status IN ('active', 'permanent')
-            AND (m.expires_at IS NULL OR m.expires_at > ?3)"
+            AND (m.expires_at IS NULL OR m.expires_at > ?3)
+            {visibility}"
     ))?;
-    let rows = statement.query_map(params![owners.project, owners.workspace, now_ms()], |row| {
+    let chain = reader.map(super::MemoryReader::sql_arg);
+    let binds: [&dyn rusqlite::ToSql; 4] = [&owners.project, &owners.workspace, &now_ms(), &chain];
+    let rows = statement.query_map(&binds[..if chain.is_some() { 4 } else { 3 }], |row| {
         Ok(SearchMemory {
             id: row.get(0)?,
             level: if row.get::<_, String>(4)? == "workspace" {
@@ -211,14 +224,29 @@ pub(crate) fn memory_words(
     project: &str,
     query: &str,
     limit: usize,
+    reader: &crate::memory_profile::visibility::Reader,
 ) -> Vec<i64> {
     let trimmed = query.trim();
     if trimmed.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let mut ids = memory_fts_ids_limited(conn, project, &sanitize_fts_query(trimmed), None, limit);
+    let mut ids = memory_fts_ids_limited(
+        conn,
+        project,
+        &sanitize_fts_query(trimmed),
+        None,
+        limit,
+        reader,
+    );
     if ids.is_empty() {
-        ids = memory_fts_ids_limited(conn, project, &relaxed_fts_query(trimmed), None, limit);
+        ids = memory_fts_ids_limited(
+            conn,
+            project,
+            &relaxed_fts_query(trimmed),
+            None,
+            limit,
+            reader,
+        );
     }
     ids
 }
@@ -228,6 +256,7 @@ pub(crate) fn memory_vectors(
     conn: &Connection,
     project: &str,
     model_id: &str,
+    reader: &crate::memory_profile::visibility::Reader,
 ) -> BTreeMap<i64, Vec<f32>> {
     vectors(
         conn,
@@ -235,8 +264,9 @@ pub(crate) fn memory_vectors(
            JOIN memories m ON m.id = e.memory_id
           WHERE m.level = 'project' AND m.owner_id = ?1 AND e.model_id = ?2
             AND m.status IN ('active', 'permanent')
-            AND (m.expires_at IS NULL OR m.expires_at > ?3)",
-        params![project, model_id, now_ms()],
+            AND (m.expires_at IS NULL OR m.expires_at > ?3)
+            AND mc_memory_visible(m.category, m.sensitive, ?4)",
+        params![project, model_id, now_ms(), reader.sql_arg()],
     )
 }
 
@@ -246,28 +276,34 @@ fn memory_fts_ids(
     fts: &str,
     dates: Option<DateRange>,
     limit: usize,
+    reader: Option<&super::MemoryReader>,
 ) -> Vec<i64> {
     let read = || -> rusqlite::Result<Vec<i64>> {
+        let visibility =
+            reader.map_or("", |_| "AND mc_memory_visible(m.category, m.sensitive, ?8)");
         let mut statement = conn.prepare_cached(&format!(
             "SELECT m.id FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid
               WHERE {OWNED_BY} AND m.status IN ('active','permanent')
                 AND (m.expires_at IS NULL OR m.expires_at > ?3)
                 AND m.created_at BETWEEN ?4 AND ?5 AND memories_fts MATCH ?6
+                {visibility}
               ORDER BY bm25(memories_fts), m.updated_at DESC, m.id ASC LIMIT ?7"
         ))?;
         let (from, to) = dates.map_or((i64::MIN, i64::MAX), |dates| (dates.from, dates.to));
-        let rows = statement.query_map(
-            params![
-                owners.project,
-                owners.workspace,
-                now_ms(),
-                from,
-                to,
-                fts,
-                limit as i64
-            ],
-            |row| row.get(0),
-        )?;
+        let chain = reader.map(super::MemoryReader::sql_arg);
+        let binds: [&dyn rusqlite::ToSql; 8] = [
+            &owners.project,
+            &owners.workspace,
+            &now_ms(),
+            &from,
+            &to,
+            &fts,
+            &(limit as i64),
+            &chain,
+        ];
+        let rows = statement.query_map(&binds[..if chain.is_some() { 8 } else { 7 }], |row| {
+            row.get(0)
+        })?;
         rows.collect()
     };
     if fts.is_empty() {
@@ -283,6 +319,7 @@ fn memory_fts_ids_limited(
     fts: &str,
     dates: Option<DateRange>,
     limit: usize,
+    reader: &crate::memory_profile::visibility::Reader,
 ) -> Vec<i64> {
     if fts.is_empty() {
         return Vec::new();
@@ -295,10 +332,19 @@ fn memory_fts_ids_limited(
                 AND memories.status IN ('active', 'permanent')
                 AND (memories.expires_at IS NULL OR memories.expires_at > ?2)
                 AND memories.created_at BETWEEN ?3 AND ?4 AND memories_fts MATCH ?5
+                AND mc_memory_visible(memories.category, memories.sensitive, ?7)
               ORDER BY bm25(memories_fts), memories.updated_at DESC, memories.id ASC LIMIT ?6",
         )?;
         let rows = statement.query_map(
-            params![project, now_ms(), from, to, fts, limit as i64],
+            params![
+                project,
+                now_ms(),
+                from,
+                to,
+                fts,
+                limit as i64,
+                reader.sql_arg()
+            ],
             |row| row.get(0),
         )?;
         rows.collect()
@@ -342,7 +388,62 @@ pub(super) fn search_memories_with_suppression(
     semantic: Option<Semantic<'_>>,
     halves: Option<&mut Halves<MemoryHit>>,
 ) -> (Vec<MemoryHit>, Vec<(i64, MemoryLevel)>) {
-    let memories: Vec<SearchMemory> = searchable_memories(conn, owners)
+    search_memories_inner(
+        conn,
+        owners,
+        query,
+        limit,
+        suppression_limit,
+        visible,
+        dates,
+        semantic,
+        halves,
+        Some(owners.reader),
+    )
+}
+
+/// The lab's operator chose the frozen copy. It uses the same ranking as
+/// an agent without changing which of the operator's rows the lab can read.
+pub(super) fn search_frozen_memories(
+    frozen: crate::dreamer::lab::FrozenMemoryRead<'_>,
+    project: &str,
+    query: &str,
+    limit: usize,
+    semantic: Option<Semantic<'_>>,
+) -> Vec<MemoryHit> {
+    search_memories_inner(
+        frozen.connection(),
+        MemoryOwners {
+            project: Some(project),
+            workspace: None,
+            reader: &Default::default(),
+        },
+        query,
+        limit,
+        limit,
+        &BTreeSet::new(),
+        None,
+        semantic,
+        None,
+        None,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_memories_inner(
+    conn: &Connection,
+    owners: MemoryOwners<'_>,
+    query: &str,
+    limit: usize,
+    suppression_limit: usize,
+    visible: &BTreeSet<i64>,
+    dates: Option<DateRange>,
+    semantic: Option<Semantic<'_>>,
+    halves: Option<&mut Halves<MemoryHit>>,
+    reader: Option<&super::MemoryReader>,
+) -> (Vec<MemoryHit>, Vec<(i64, MemoryLevel)>) {
+    let memories: Vec<SearchMemory> = searchable_memories_inner(conn, owners, reader)
         .unwrap_or_default()
         .into_iter()
         .filter(|memory| dates.is_none_or(|dates| dates.contains(memory.created_at)))
@@ -362,6 +463,7 @@ pub(super) fn search_memories_with_suppression(
             fts,
             dates,
             MEMORY_FTS_CANDIDATES + visible.len(),
+            reader,
         )
         .into_iter()
         .enumerate()

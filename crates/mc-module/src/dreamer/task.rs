@@ -91,6 +91,10 @@ pub(crate) struct TaskContext<'a> {
 }
 
 impl TaskContext<'_> {
+    pub(crate) fn memory_reader(&self) -> crate::memory_profile::visibility::Reader {
+        crate::memory_profile::visibility::Reader::for_profile(self.profile)
+    }
+
     /// The task's id in the profile (`swe:classify-memories`).
     pub fn task_id(&self) -> &str {
         self.declaration["id"].as_str().unwrap_or_default()

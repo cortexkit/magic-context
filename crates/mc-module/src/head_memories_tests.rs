@@ -199,7 +199,9 @@ fn a_head_reads_its_project_its_workspace_and_the_person() {
     );
     // A memory the head stopped seeing is read back with its status.
     let gone = db
-        .with_connection(|conn| rows_by_ids(conn, &[archived]))
+        .with_connection(|conn| {
+            rows_for_delta(conn, &[archived], &Default::default()).map(|r| r.gone)
+        })
         .expect("read a gone row");
     assert_eq!(gone[0].status, "archived");
     let _ = std::fs::remove_dir_all(&dir);

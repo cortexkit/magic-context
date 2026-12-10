@@ -351,7 +351,7 @@ fn write_requests(
         })
         .map(|category| {
             let memories = db
-                .with_connection(|conn| pool(conn, &scope, &category.id, now))
+                .with_connection(|conn| pool(conn, &scope, &category.id, now, &Default::default()))
                 .expect("reading the workspace's memories");
             json!({
                 "category": category.id,

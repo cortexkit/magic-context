@@ -339,6 +339,30 @@ pub(crate) fn prompt_profile(context: Option<&MemoryContext>) -> super::Result<P
     }
 }
 
+/// A checked reader chain, without the fallback used for rendering prompts.
+pub(super) fn checked_packages(context: &MemoryContext) -> Option<&[Package]> {
+    if let Some(profile) = context.loaded.as_ref().and_then(|loaded| loaded.profile()) {
+        return Some(&profile.packages);
+    }
+    let pin = &context.profile;
+    if !matches!(pin.state.as_str(), "resolved" | "entorhinal_not_answering") {
+        return None;
+    }
+    let at = bundled_position(pin.name.as_deref()?)?;
+    static DIGESTS: std::sync::LazyLock<Vec<Option<String>>> = std::sync::LazyLock::new(|| {
+        let packages = bundled::packages();
+        (0..packages.len())
+            .map(|at| {
+                bundled::kept_chain(&packages[..=at])
+                    .ok()
+                    .map(|profile| profile.digest)
+            })
+            .collect()
+    });
+    let checked = DIGESTS[at].as_deref()?;
+    (pin.digest.as_deref() == Some(checked)).then(|| &bundled::packages()[..=at])
+}
+
 /// Where the bundled package named `name` is among the bundled packages.
 /// Bundled names are distinct, so its chain is the packages up to it.
 fn bundled_position(name: &str) -> Option<usize> {
@@ -363,7 +387,7 @@ pub(crate) fn bundled_identity(name: Option<&str>) -> Option<(&'static str, &'st
 
 /// The installed profile with exactly the name, version and digest `pin`
 /// names.
-fn installed_pack(pin: &ProfilePin) -> Option<Profile> {
+pub(super) fn installed_pack(pin: &ProfilePin) -> Option<Profile> {
     let (name, version, digest) = (
         pin.name.as_ref()?,
         pin.version.as_ref()?,

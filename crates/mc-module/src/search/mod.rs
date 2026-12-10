@@ -31,6 +31,8 @@ use serde_json::Value;
 use messages::{DateRange, MessageHit};
 use sources::{ChunkHit, CommitHit, MemoryHit, MemoryLevel, MemoryOwners, NoteHit, PrimerHit};
 
+pub use crate::memory_profile::visibility::Reader as MemoryReader;
+
 const DEFAULT_LIMIT: usize = 10;
 const MAX_LIMIT: usize = 25;
 /// A query of at most this many id-shaped tokens looks memories up by id.
@@ -57,6 +59,7 @@ pub struct Scope<'a> {
     /// the project's: the session's current one, from its memory context.
     /// `None` when the session is in no workspace.
     pub workspace: Option<&'a str>,
+    pub memory_reader: MemoryReader,
     /// Messages after this number are in the model's view already and are
     /// not returned.
     pub cutoff: i64,
@@ -77,10 +80,11 @@ pub struct Scope<'a> {
 
 impl<'a> Scope<'a> {
     /// Whose memories the search reads: the project's and the workspace's.
-    fn memory_owners(&self) -> MemoryOwners<'a> {
+    fn memory_owners(&self) -> MemoryOwners<'_> {
         MemoryOwners {
             project: self.project,
             workspace: self.workspace,
+            reader: &self.memory_reader,
         }
     }
 }
@@ -93,6 +97,7 @@ pub struct OwnedScope {
     pub session: String,
     pub project: Option<String>,
     pub workspace: Option<String>,
+    memory_reader: MemoryReader,
     pub cutoff: i64,
     pub visible_messages: Option<BTreeSet<i64>>,
     pub seen: BTreeMap<i64, String>,
@@ -109,6 +114,7 @@ impl OwnedScope {
             session: scope.session.to_owned(),
             project: scope.project.map(str::to_owned),
             workspace: scope.workspace.map(str::to_owned),
+            memory_reader: scope.memory_reader.clone(),
             cutoff: scope.cutoff,
             visible_messages: scope.visible_messages.clone(),
             seen: scope.seen.clone(),
@@ -125,6 +131,7 @@ impl OwnedScope {
             session: &self.session,
             project: self.project.as_deref(),
             workspace: self.workspace.as_deref(),
+            memory_reader: self.memory_reader.clone(),
             cutoff: self.cutoff,
             visible_messages: self.visible_messages.clone(),
             seen: &self.seen,
@@ -1109,13 +1116,22 @@ pub fn prepare_stamped(
         lanes.as_mut(),
         stamps,
     )?;
-    let candidates: Vec<Hit> = match (&lanes, pool) {
+    let mut candidates: Vec<Hit> = match (&lanes, pool) {
         (Some(lanes), Some(size)) => rerank::fuse(lanes).into_iter().take(size).collect(),
         _ => Vec::new(),
     };
     let texts = match scope.project {
         Some(project) if !candidates.is_empty() => {
-            rerank::candidate_texts(conn, scope.session, project, &candidates)
+            let texts = rerank::candidate_texts(
+                conn,
+                scope.session,
+                project,
+                &scope.memory_reader,
+                &candidates,
+            );
+            let mut docs = texts.iter();
+            candidates.retain(|_| docs.next().is_some_and(Option::is_some));
+            texts.into_iter().flatten().collect()
         }
         _ => Vec::new(),
     };

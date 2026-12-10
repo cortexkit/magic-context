@@ -476,7 +476,15 @@ fn an_old_confirmation_without_cited_lines_counts_as_never_made() {
     }]);
     let pool = fixture
         .db
-        .with_connection(|conn| live_memories(conn, PROJECT, &["swe:architecture".to_owned()], 0))
+        .with_connection(|conn| {
+            live_memories(
+                conn,
+                PROJECT,
+                &["swe:architecture".to_owned()],
+                0,
+                &Default::default(),
+            )
+        })
         .unwrap();
     let state: Vec<(i64, i64, bool)> = pool
         .iter()
@@ -592,7 +600,15 @@ fn a_memory_citing_nothing_never_goes_first() {
     }
     let pool = fixture
         .db
-        .with_connection(|conn| live_memories(conn, PROJECT, &["swe:project-rules".to_owned()], 0))
+        .with_connection(|conn| {
+            live_memories(
+                conn,
+                PROJECT,
+                &["swe:project-rules".to_owned()],
+                0,
+                &Default::default(),
+            )
+        })
         .unwrap();
     let lookup = look_up(
         &fixture.repo.checkout(),

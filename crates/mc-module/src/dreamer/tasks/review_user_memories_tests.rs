@@ -373,6 +373,56 @@ fn fixture() -> Store {
     store
 }
 
+#[tokio::test]
+async fn person_review_uses_the_carriers_checked_namespaces() {
+    use crate::memory_profile::visibility_tests::{
+        coding_context, declaring_context, OPEN, PRIVATE,
+    };
+    let store = fixture();
+    store.global(91, PRIVATE, "MATTER_RULES", "Private mangosteen memory");
+    store.global(92, OPEN, "OPEN_FACTS", "Sensitive nectarine memory");
+    store.execute("UPDATE memories SET sensitive=1 WHERE id=92");
+    let declaring = declaring_context().await;
+    for (context, allowed) in [(coding_context(), false), (declaring, true)] {
+        let profile = prompt_profile(Some(&context)).unwrap();
+        let declaration = profile.body["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["kind"] == KIND)
+            .unwrap();
+        let batches = ReviewUserMemories
+            .plan_at(
+                &TaskContext {
+                    db: (&store.db).into(),
+                    owner: &Owner::Global,
+                    profile: &profile,
+                    declaration,
+                    workspace: None,
+                    guidance: None,
+                    branches: &[],
+                },
+                now_ms(),
+            )
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert_eq!(batch.message.contains("Private mangosteen memory"), allowed);
+        assert_eq!(
+            batch.message.contains("Sensitive nectarine memory"),
+            allowed
+        );
+        assert_eq!(
+            batch
+                .memories
+                .iter()
+                .filter(|(id, _)| [91, 92].contains(id))
+                .count(),
+            if allowed { 2 } else { 0 }
+        );
+    }
+}
+
 #[test]
 fn the_input_follows_its_frame_line_for_line() {
     let memory = Memory {
@@ -767,7 +817,7 @@ fn a_message_holds_the_unsorted_lines_then_the_oldest_observations_within_its_bu
         .db
         .with_connection(|conn| {
             Ok::<_, rusqlite::Error>(
-                live_memories(conn)?
+                live_memories(conn, &Default::default())?
                     .iter()
                     .map(|memory| counter.count(&memory.content))
                     .sum::<u64>()

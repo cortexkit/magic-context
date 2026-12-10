@@ -171,6 +171,7 @@ pub(crate) fn live_memories(
     project: &str,
     categories: &[String],
     now: i64,
+    reader: &crate::memory_profile::visibility::Reader,
 ) -> rusqlite::Result<Vec<Memory>> {
     let mut mappings: HashMap<i64, Vec<(String, i64)>> = HashMap::new();
     if table_exists(conn, "memory_verifications")? {
@@ -178,9 +179,10 @@ pub(crate) fn live_memories(
             "SELECT v.memory_id, v.file_path, v.verified_at
                FROM memory_verifications v JOIN memories m ON m.id = v.memory_id
               WHERE m.level = 'project' AND m.owner_id = ?1
+                AND mc_memory_visible(m.category, m.sensitive, ?2)
               ORDER BY v.memory_id, v.file_path",
         )?;
-        let rows = statement.query_map(params![project], |row| {
+        let rows = statement.query_map(params![project, reader.sql_arg()], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
@@ -197,10 +199,11 @@ pub(crate) fn live_memories(
                 source_branch, verify_commit
            FROM memories
           WHERE level = 'project' AND owner_id = :project AND {LIVE_MEMORY}
+            AND mc_memory_visible(category, sensitive, :reader)
           ORDER BY origin_category, updated_at DESC, id"
     ))?;
     let rows = statement.query_map(
-        rusqlite::named_params! {":project": project, ":now": now},
+        rusqlite::named_params! {":project": project, ":now": now, ":reader": reader.sql_arg()},
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -752,6 +755,7 @@ impl Verify {
                     project,
                     &declared.categories,
                     crate::memory_writes::now_ms(),
+                    &context.memory_reader(),
                 )
             })
             .map_err(|error| format!("reading the memories of {project}: {error}"))?;

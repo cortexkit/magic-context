@@ -200,6 +200,8 @@ impl Session {
         // With memory off, the history head shows no memories and no user
         // profile, as the standalone plugin's does. The user profile is the
         // person's, read whatever the session's project.
+        let reader =
+            crate::memory_profile::visibility::Reader::for_session(self.memory_context.as_ref());
         let mut rows = Vec::new();
         if let Some(db) = self.db.clone() {
             let project = self.project.as_ref().map(|project| project.id.as_str());
@@ -218,8 +220,14 @@ impl Session {
                         Err(hold) => Ok::<_, String>(Err(hold)),
                         Ok(()) => {
                             let rows = if shape.memory_enabled {
-                                crate::head_memories::read_rows(&tx, project, workspace_id, now)
-                                    .map_err(|error| error.to_string())?
+                                crate::head_memories::read_agent_rows(
+                                    &tx,
+                                    project,
+                                    workspace_id,
+                                    now,
+                                    &reader,
+                                )
+                                .map_err(|error| error.to_string())?
                             } else {
                                 Vec::new()
                             };
@@ -245,7 +253,7 @@ impl Session {
                     .for_each(|hook| hook());
             } else if shape.memory_enabled {
                 match db.with_connection(|conn| {
-                    crate::head_memories::read_rows(conn, project, workspace_id, now)
+                    crate::head_memories::read_agent_rows(conn, project, workspace_id, now, &reader)
                 }) {
                     Ok(read) => rows = read,
                     Err(error) => return self.head_as_shown(&format!("reading memories: {error}")),
@@ -284,7 +292,7 @@ impl Session {
         let active: std::collections::HashSet<i64> = rows.iter().map(|row| row.id).collect();
         // Shown memories that left the active set get their rows, which say
         // whether they were archived or merged.
-        let gone_from = |base: &Baseline| -> Result<Vec<crate::head_memories::Row>, String> {
+        let gone_from = |base: &Baseline| -> Result<crate::head_memories::DeltaRows, String> {
             let missing: Vec<i64> = base
                 .shown_ids()
                 .into_iter()
@@ -292,9 +300,11 @@ impl Session {
                 .collect();
             match &self.db {
                 Some(db) => db
-                    .with_connection(|conn| crate::head_memories::rows_by_ids(conn, &missing))
+                    .with_connection(|conn| {
+                        crate::head_memories::rows_for_delta(conn, &missing, &reader)
+                    })
                     .map_err(|error| error.to_string()),
-                None => Ok(Vec::new()),
+                None => Ok(Default::default()),
             }
         };
         // A fold draws the mural afresh; between folds `m[0]` keeps the one
@@ -400,13 +410,14 @@ impl Session {
             Ok(newer) => newer,
             Err(unread) => return self.head_as_shown_for(unread),
         };
-        let (mut m1, mut next, pressure) = head::delta_with(
+        let (mut m1, mut next, pressure) = head::delta_with_visibility(
             &base,
             &head::Inputs {
-                gone: &gone,
+                gone: &gone.gone,
                 ..fold_inputs
             },
             &newer,
+            &gone.hidden,
         );
         if !flush
             && self.baseline.is_some()

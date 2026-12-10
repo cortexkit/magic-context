@@ -427,6 +427,7 @@ fn live_memories(
     project: &str,
     workspace: Option<&str>,
     now: i64,
+    reader: &crate::memory_profile::visibility::Reader,
 ) -> rusqlite::Result<Vec<(i64, String, String, String)>> {
     conn.prepare(
         "SELECT m.id, m.category, m.origin_category, m.content FROM memories m
@@ -435,9 +436,10 @@ fn live_memories(
             AND COALESCE(m.status, 'active') IN ('active', 'permanent')
             AND m.superseded_by_memory_id IS NULL
             AND (m.expires_at IS NULL OR m.expires_at > ?3)
+            AND mc_memory_visible(m.category, m.sensitive, ?4)
           ORDER BY m.id",
     )?
-    .query_map(params![project, workspace, now], |row| {
+    .query_map(params![project, workspace, now, reader.sql_arg()], |row| {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
     })?
     .collect()
@@ -767,7 +769,13 @@ impl ReflectEvents {
         let (live, closest_ids) = context
             .db
             .with_connection(|conn| {
-                let live = live_memories(conn, project, prepared.workspace.as_deref(), now)?;
+                let live = live_memories(
+                    conn,
+                    project,
+                    prepared.workspace.as_deref(),
+                    now,
+                    &context.memory_reader(),
+                )?;
                 let ids: Vec<i64> = live.iter().map(|(id, ..)| *id).collect();
                 let closest_ids = prepared
                     .groups
@@ -1357,14 +1365,19 @@ impl ReflectBatch {
     }
 }
 
-/// A live memory of the person (global level) whose text has `hash`.
+/// A live, open person memory whose text has `hash`. A reflect task must
+/// not announce a private duplicate even when its own pack can read it.
 fn live_global_with_hash(tx: &Transaction<'_>, hash: &str) -> rusqlite::Result<Option<i64>> {
     tx.query_row(
         "SELECT id FROM memories
           WHERE level = 'global' AND normalized_hash = ?1
             AND COALESCE(status, 'active') IN ('active', 'permanent')
+            AND mc_memory_visible(category, sensitive, ?2)
           ORDER BY id LIMIT 1",
-        [hash],
+        params![
+            hash,
+            crate::memory_profile::visibility::Reader::default().sql_arg()
+        ],
         |row| row.get(0),
     )
     .optional()

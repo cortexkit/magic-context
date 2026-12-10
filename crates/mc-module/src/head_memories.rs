@@ -186,6 +186,26 @@ pub fn read_rows(
     .collect()
 }
 
+/// Same owners and liveness as the app's read, narrowed to the agent's pack.
+pub(crate) fn read_agent_rows(
+    conn: &Connection,
+    project: Option<&str>,
+    workspace: Option<&str>,
+    now: i64,
+    reader: &crate::memory_profile::visibility::Reader,
+) -> rusqlite::Result<Vec<Row>> {
+    conn.prepare_cached(&format!(
+        "SELECT {ROW_COLUMNS} FROM memories
+          WHERE {LIVE} AND {HEAD_OWNERS} AND mc_memory_visible(category, sensitive, ?4)
+          ORDER BY id"
+    ))?
+    .query_map(
+        rusqlite::params![now, project, workspace, reader.sql_arg()],
+        Row::read,
+    )?
+    .collect()
+}
+
 /// Scoped rows excluded before selection. Read alongside `read_rows` so a
 /// concurrent edit cannot count the same row as both visible and hidden.
 pub(crate) fn count_not_live(
@@ -201,18 +221,45 @@ pub(crate) fn count_not_live(
     )
 }
 
-/// These memories' rows, whatever their status: the head reads them for
-/// memories it shows that are no longer live, to say they were archived or
-/// merged away.
-pub fn rows_by_ids(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Row>> {
+/// A shown row that is now private is not a deletion. Do not generate any
+/// update for it, or name a private successor of a visible row.
+#[derive(Default)]
+pub(crate) struct DeltaRows {
+    pub gone: Vec<Row>,
+    pub hidden: std::collections::BTreeSet<i64>,
+}
+
+pub(crate) fn rows_for_delta(
+    conn: &Connection,
+    ids: &[i64],
+    reader: &crate::memory_profile::visibility::Reader,
+) -> rusqlite::Result<DeltaRows> {
+    let mut result = DeltaRows::default();
     if ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok(result);
     }
-    conn.prepare_cached(&format!(
-        "SELECT {ROW_COLUMNS} FROM memories WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id"
-    ))?
-    .query_map([serde_json::to_string(ids).expect("ids serialize")], Row::read)?
-    .collect()
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {ROW_COLUMNS}, mc_memory_visible(category, sensitive, ?2),
+            (SELECT mc_memory_visible(s.category, s.sensitive, ?2)
+               FROM memories s WHERE s.id = m.superseded_by_memory_id)
+           FROM memories m WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id"
+    ))?;
+    let mut rows = statement.query(rusqlite::params![
+        serde_json::to_string(ids).expect("ids serialize"),
+        reader.sql_arg()
+    ])?;
+    while let Some(row) = rows.next()? {
+        if !row.get::<_, bool>(19)? {
+            result.hidden.insert(row.get(0)?);
+            continue;
+        }
+        let mut gone = Row::read(row)?;
+        if row.get::<_, Option<bool>>(20)? == Some(false) {
+            gone.superseded_by = None;
+        }
+        result.gone.push(gone);
+    }
+    Ok(result)
 }
 
 /// Each category id's decay class in the profile a session with `context`

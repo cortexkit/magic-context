@@ -405,7 +405,7 @@ struct Planned {
 /// check that the two agree.
 fn plan_run(db: &ContextDb, project: &str) -> (Plan, Vec<Planned>) {
     let live = db
-        .with_connection(|conn| live_memories(conn, project))
+        .with_connection(|conn| live_memories(conn, project, &Default::default()))
         .expect("reading the project's live memories");
     let plan = plan(&live);
     let revisions: HashMap<i64, i64> = live
@@ -496,7 +496,7 @@ fn classify_requests() {
     // order. A memory the summarizer still owes a score is left out, as the
     // task leaves it out of its run.
     let live = db
-        .with_connection(|conn| live_memories(conn, &project))
+        .with_connection(|conn| live_memories(conn, &project, &Default::default()))
         .expect("reading the project's live memories");
     let classified: Vec<_> = live
         .iter()

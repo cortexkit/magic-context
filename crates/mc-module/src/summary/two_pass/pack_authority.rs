@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, RwLock, RwLockReadGuard};
 use serde_json::Value;
 
 use crate::memory_levels::Authority;
-use crate::memory_profile::MemoryContext;
+use crate::memory_profile::{visibility::Reader, MemoryContext};
 
 pub(super) const PACK_DIGEST: &str = "memoryPackDigest";
 pub(super) const PACK_NAME: &str = "memoryPack";
@@ -33,6 +33,7 @@ impl Live {
             compiled,
             refused: crate::memory_categories::refusal(context).is_some(),
             authority: authority.cloned(),
+            reader: Reader::for_session(Some(context)),
         };
         *self.0.write().expect("live memory authority") = next;
     }
@@ -53,6 +54,7 @@ pub(super) struct Current {
     pub digest: Option<String>,
     pub compiled: Option<String>,
     pub authority: Option<Authority>,
+    pub reader: Reader,
     refused: bool,
 }
 
@@ -62,6 +64,7 @@ impl Default for Current {
             digest: Some(CODING.1.clone()),
             compiled: Some(CODING.0.clone()),
             authority: None,
+            reader: Reader::default(),
             refused: false,
         }
     }

@@ -272,16 +272,18 @@ fn pack_memories(
     project: &str,
     now: i64,
     categories: &str,
+    reader: &crate::memory_profile::visibility::Reader,
 ) -> rusqlite::Result<Vec<Memory>> {
     conn.prepare(&format!(
         "SELECT id, origin_category, content, importance, mural_cue, mural_cue_hash
            FROM memories
            WHERE level = 'project' AND owner_id = :project AND {LIVE_MEMORY}
-             AND category IN (SELECT value FROM json_each(:categories))
+              AND category IN (SELECT value FROM json_each(:categories))
+              AND mc_memory_visible(category, sensitive, :reader)
           ORDER BY origin_category ASC, updated_at DESC, id ASC"
     ))?
     .query_map(
-        named_params! {":project": project, ":now": now, ":categories": categories},
+         named_params! {":project": project, ":now": now, ":categories": categories, ":reader": reader.sql_arg()},
         |row| {
             Ok(Memory {
                 id: row.get(0)?,
@@ -401,7 +403,15 @@ impl CompressCues {
         let categories = crate::memory_categories::Categories::fact_ids_json(context.profile);
         let needing: Vec<Memory> = context
             .db
-            .with_connection(|conn| pack_memories(conn, project, now_ms(), &categories))
+            .with_connection(|conn| {
+                pack_memories(
+                    conn,
+                    project,
+                    now_ms(),
+                    &categories,
+                    &context.memory_reader(),
+                )
+            })
             .map_err(|error| format!("reading the memories of {project}: {error}"))?
             .into_iter()
             .filter(Memory::needs_cue)

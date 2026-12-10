@@ -92,6 +92,7 @@ fn a_verified_memory_records_time_commit_and_the_named_files_as_its_mapping() {
                 super::super::tests::PROJECT,
                 &["swe:architecture".to_owned()],
                 0,
+                &Default::default(),
             )
         })
         .unwrap();
@@ -178,6 +179,7 @@ fn an_update_drops_the_lines_an_earlier_confirmation_cited() {
                 super::super::tests::PROJECT,
                 &["swe:architecture".to_owned()],
                 0,
+                &Default::default(),
             )
         })
         .unwrap();

@@ -24,6 +24,7 @@ pub(in crate::summary) fn open(path: &Path) -> Result<Connection, String> {
         .map_err(|error| error.to_string())?;
     conn.busy_timeout(CONTEXT_BUSY_TIMEOUT)
         .map_err(|error| error.to_string())?;
+    crate::memory_profile::visibility::install_sql(&conn).map_err(|error| error.to_string())?;
     Ok(conn)
 }
 

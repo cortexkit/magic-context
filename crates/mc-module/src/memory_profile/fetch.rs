@@ -660,6 +660,7 @@ impl Loader {
         if let Some(Entry::Chain(kept)) = state.touch(&key) {
             return Ok(kept.clone());
         }
+        super::visibility::remember_checked(&held.chain);
         state.keep(key, Entry::Chain(held.clone()));
         Ok(held)
     }

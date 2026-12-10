@@ -47,6 +47,17 @@ use crate::summary::run::{ObservedSend, PlanRun};
 use super::{plan, run};
 use spec::{Route, Spec, Tool};
 
+/// Only the lab can authorize searching the operator's frozen store without
+/// excluding rows that a memory pack keeps private from other packs.
+#[derive(Clone, Copy)]
+pub(crate) struct FrozenMemoryRead<'a>(&'a rusqlite::Connection);
+
+impl<'a> FrozenMemoryRead<'a> {
+    pub(crate) fn connection(self) -> &'a rusqlite::Connection {
+        self.0
+    }
+}
+
 static RUNS: AtomicU64 = AtomicU64::new(0);
 const AFT_PROVIDER: &str = "aft";
 const HISTORY_SEARCH_TIMEOUT: &str = "history_search timed out; narrow the query";
@@ -779,7 +790,12 @@ impl Lab {
         .await
         .map_err(|_| TIMEOUT.to_owned())?;
         self.read_frozen(deadline, TIMEOUT, move |lab, conn| {
-            crate::search::lab::memory_search(conn, &lab.spec.project, &input, semantic(&embedded))
+            crate::search::lab::memory_search(
+                FrozenMemoryRead(conn),
+                &lab.spec.project,
+                &input,
+                semantic(&embedded),
+            )
         })
         .await
     }

@@ -391,18 +391,13 @@ fn first_line(text: &str) -> &str {
 
 /// `candidateTexts`: each candidate's document, from its stored text rather
 /// than the shortened preview the hit carries.
-pub fn candidate_texts(
+pub(super) fn candidate_texts(
     conn: &Connection,
     session: &str,
     project: &str,
+    reader: &super::MemoryReader,
     pool: &[Hit],
-) -> Vec<String> {
-    let one = |sql: &str, id: &dyn rusqlite::ToSql| -> Option<String> {
-        conn.query_row(sql, [id], |row| row.get(0))
-            .optional()
-            .ok()
-            .flatten()
-    };
+) -> Vec<Option<String>> {
     pool.iter()
         .map(|hit| {
             let id = key(hit);
@@ -410,8 +405,14 @@ pub fn candidate_texts(
             let mut location = format!("{} {id} {project}", source_name(hit));
             let (title, body) = match hit {
                 Hit::Memory(memory) => {
-                    let body = one("SELECT content FROM memories WHERE id = ?1", &memory.id)
-                        .unwrap_or_else(|| memory.content.clone());
+                    // A missing or restricted row contributes no document,
+                    // including when a candidate still holds its old preview.
+                    let body: String = conn.query_row(
+                        "SELECT content FROM memories WHERE id = ?1
+                           AND mc_memory_visible(category, sensitive, ?2)",
+                        params![memory.id, reader.sql_arg()],
+                        |row| row.get(0),
+                    ).ok()?;
                     (first_line(&body).to_owned(), body)
                 }
                 Hit::Primer(primer) => {
@@ -495,7 +496,7 @@ pub fn candidate_texts(
                     )
                 }
             };
-            candidate_text(&location, &title, &body)
+            Some(candidate_text(&location, &title, &body))
         })
         .collect()
 }
@@ -1453,10 +1454,45 @@ mod tests {
             .into_iter()
             .map(Hit::Chunk)
             .collect::<Vec<_>>();
-        let docs = candidate_texts(&conn, "s", "p", &chunks);
+        let docs = candidate_texts(&conn, "s", "p", &Default::default(), &chunks);
         assert_eq!(docs.len(), 1);
-        assert!(docs[0].contains("uniquemariner"), "{}", docs[0]);
-        assert!(!docs[0].contains("boilerplate"), "{}", docs[0]);
+        let doc = docs[0].as_deref().unwrap();
+        assert!(doc.contains("uniquemariner"), "{doc}");
+        assert!(!doc.contains("boilerplate"), "{doc}");
+    }
+
+    #[test]
+    fn rerank_text_fetch_does_not_send_a_candidate_that_is_now_hidden() {
+        use super::super::sources::{MemoryHit, MemoryLevel};
+        let conn = crate::context_db::ContextDb::fresh_in_memory();
+        conn.execute_batch("INSERT INTO memories(id, level, owner_id, category, origin_category, content,
+              normalized_hash, first_seen_at, created_at, updated_at, last_seen_at) VALUES
+              (1, 'project', 'p', 'mc:unmapped', 'ARCHITECTURE', 'Original lantern text.', 'rerank', 1, 1, 1, 1)").unwrap();
+        let hit = Hit::Memory(MemoryHit {
+            id: 1,
+            level: MemoryLevel::Project,
+            category: "ARCHITECTURE".into(),
+            content: "Old preview".into(),
+            hint_content: "Old preview".into(),
+            score: 1.0,
+            match_type: "fts",
+        });
+        let docs = || {
+            candidate_texts(
+                &conn,
+                "s",
+                "p",
+                &Default::default(),
+                std::slice::from_ref(&hit),
+            )
+        };
+        assert!(docs()[0]
+            .as_ref()
+            .unwrap()
+            .contains("Original lantern text"));
+        conn.execute_batch("UPDATE memories SET sensitive=1 WHERE id=1")
+            .unwrap();
+        assert_eq!(docs(), [None]);
     }
 
     #[test]

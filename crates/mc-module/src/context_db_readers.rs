@@ -164,5 +164,6 @@ fn open(path: &Path) -> Result<Connection, String> {
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(format!("the store is in {mode} mode, not WAL"));
     }
+    crate::memory_profile::visibility::install_sql(&conn).map_err(|error| error.to_string())?;
     Ok(conn)
 }

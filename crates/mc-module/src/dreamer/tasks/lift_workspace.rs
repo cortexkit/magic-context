@@ -73,15 +73,17 @@ pub(crate) fn live_memories(
     conn: &Connection,
     project: &str,
     now: i64,
+    reader: &crate::memory_profile::visibility::Reader,
 ) -> rusqlite::Result<Vec<Memory>> {
     conn.prepare(&format!(
         "SELECT m.id, m.origin_category, m.content, m.revision, {PERSON_WRITTEN}
            FROM memories m
           WHERE m.level = 'project' AND m.owner_id = ?1 AND m.status IN ('active', 'permanent')
             AND (m.expires_at IS NULL OR m.expires_at > ?2)
+            AND mc_memory_visible(m.category, m.sensitive, ?3)
           ORDER BY m.id"
     ))?
-    .query_map(params![project, now], |row| {
+    .query_map(params![project, now, reader.sql_arg()], |row| {
         Ok(Memory {
             id: row.get(0)?,
             category: row.get(1)?,
@@ -270,7 +272,9 @@ impl LiftWorkspace {
         }
         let live = context
             .db
-            .with_connection(|conn| live_memories(conn, project, now_ms()))
+            .with_connection(|conn| {
+                live_memories(conn, project, now_ms(), &context.memory_reader())
+            })
             .map_err(|error| format!("reading the memories of {project}: {error}"))?;
         let pool = Pool::of(live);
         let allowed = workspace_categories(context.profile);

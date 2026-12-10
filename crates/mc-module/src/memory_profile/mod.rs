@@ -1,10 +1,8 @@
 //! Memory profiles: the bundled profile packages, and the choice of one
 //! profile for a session. A profile names the memory
 //! categories, with an id for each, that a session's new memories are
-//! recorded under. It also says which of its categories a session under
-//! another profile may see, which matters only to memories placed at
-//! workspace level: the history head doesn't show those yet. Ported from the memory-levels card
-//! (`crates/mc-module/src/memory_profile/` at `75adf757`).
+//! recorded under, and which of its categories a session under another
+//! profile can read regardless of the memory's level.
 
 mod bundled;
 pub(crate) mod consumer;
@@ -19,6 +17,7 @@ mod render;
 mod resolve;
 mod schema;
 mod stretch_prompts;
+pub(crate) mod visibility;
 
 #[cfg(test)]
 pub(crate) use self::{
@@ -95,6 +94,7 @@ mod registry {
 
     /// Install `profile` for every later choice in this process.
     pub(crate) fn install(profile: Profile) {
+        super::visibility::remember_checked(&profile.packages);
         INSTALLED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -168,3 +168,5 @@ mod preview_tests;
 mod render_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod visibility_tests;

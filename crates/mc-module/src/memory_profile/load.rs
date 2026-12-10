@@ -515,18 +515,21 @@ fn stamp(body: &mut Value, name: &str) {
     }
 }
 
-fn namespaces(manifest: &Value, parent: Option<&Value>) -> Result<()> {
-    let name = text(manifest, "name");
+pub(super) fn namespace(name: &str) -> String {
     let short = name
         .split('/')
         .nth(1)
         .unwrap()
         .trim_start_matches("memory-");
-    let namespace = if scope(name) == "cortexkit" {
+    if scope(name) == "cortexkit" {
         short.to_owned()
     } else {
         format!("{}.{short}", scope(name))
-    };
+    }
+}
+
+fn namespaces(manifest: &Value, parent: Option<&Value>) -> Result<()> {
+    let namespace = namespace(text(manifest, "name"));
     let entries = |b: &Value| -> Vec<Value> {
         ["categories", "tasks", "decay_classes", "render_slots"]
             .iter()

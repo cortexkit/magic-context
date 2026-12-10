@@ -120,6 +120,7 @@ fn ordinary_message_lane_and_fused_history_keep_their_fixture_output() {
         session: "session-p",
         project: Some("p"),
         workspace: None,
+        memory_reader: Default::default(),
         cutoff: 4,
         visible_messages: None,
         seen: &BTreeMap::new(),

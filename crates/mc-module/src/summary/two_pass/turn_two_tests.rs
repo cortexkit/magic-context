@@ -705,7 +705,10 @@ fn due_scoring_items_exclude_memories_the_item_project_no_longer_owns() {
     let (_dir, db, _job) = store_with_candidates();
     scoring_items_with_moved_memories(&db);
     db.with_connection(|conn| {
-        assert_eq!(due_items(conn, "project", 4).unwrap(), [1]);
+        assert_eq!(
+            due_items(conn, "project", 4, &Reader::default()).unwrap(),
+            [1]
+        );
     });
 }
 
@@ -714,7 +717,7 @@ fn prompt_scoring_items_exclude_memories_the_item_project_no_longer_owns() {
     let (_dir, db, _job) = store_with_candidates();
     scoring_items_with_moved_memories(&db);
     db.with_connection(|conn| {
-        let items = prompt_items(conn, &[1, 2, 3, 4]).unwrap();
+        let items = prompt_items(conn, &[1, 2, 3, 4], &Reader::default()).unwrap();
         assert_eq!(
             items
                 .iter()
@@ -986,11 +989,11 @@ fn scoring_selection_benchmark_5000_memories_500_pending_items() {
         }
         tx.commit().unwrap();
         for _ in 0..20 {
-            assert_eq!(due_items(conn, "project", 500).unwrap().len(), 500);
+            assert_eq!(due_items(conn, "project", 500, &Reader::default()).unwrap().len(), 500);
         }
         let started = std::time::Instant::now();
         for _ in 0..200 {
-            std::hint::black_box(due_items(conn, "project", 500).unwrap());
+            std::hint::black_box(due_items(conn, "project", 500, &Reader::default()).unwrap());
         }
         let elapsed = started.elapsed();
         println!(
