@@ -24,6 +24,7 @@ mod stretch_prompts;
 pub(crate) use self::{
     bundled::embedded_packages,
     history::BUNDLED,
+    render::DEFAULT_DECISION_CHECKS,
     schema::SCHEMA_JSON,
     stretch_prompts::{FIRST, SHORTEN, SYSTEM},
 };
@@ -46,7 +47,7 @@ pub(crate) use load::{
 };
 pub use preview::pack_change_preview;
 pub(crate) use preview::PACK_CHANGE_PREVIEW;
-pub(crate) use render::render;
+pub(crate) use render::{render, render_with_decisions_end};
 #[cfg(test)]
 pub(crate) use resolve::resolve;
 pub(crate) use resolve::{

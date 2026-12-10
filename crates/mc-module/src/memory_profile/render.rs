@@ -67,26 +67,47 @@ pub(super) const GENERATORS: &[&str] = &[
 const MC_MARKER: &str = "⟦mc:";
 const PROFILE_MARKER: &str = "⟦profile:";
 const IF_MARKER: &str = "⟦if ";
+const TURN_TWO: &str = "historian/turn-two";
+const DECISIONS_FRAME: &str = "historian/turn-two.decisions";
+const DECISION_CHECKS: &str = "decision-checks";
+pub(crate) const DEFAULT_DECISION_CHECKS: &str = include_str!("decision-checks.default.md");
 
 /// Render `document` of `profile`, splicing MC frames from `frames` (name and
 /// file text, as in [`super::frames::FRAMES`]).
 pub(crate) fn render(profile: &Profile, document: &str, frames: &[(&str, &str)]) -> Result<String> {
+    render_with_decisions_end(profile, document, frames).map(|(text, _)| text)
+}
+
+/// Also report where the decisions frame ends, before its trailing newline,
+/// so the summarizer can insert the workspace rule there.
+pub(crate) fn render_with_decisions_end(
+    profile: &Profile,
+    document: &str,
+    frames: &[(&str, &str)],
+) -> Result<(String, Option<usize>)> {
     let doc = profile.body["prompts"]
         .get(document)
         .ok_or_else(|| refuse("prompt_invalid", format!("document {document} missing")))?;
     let mut parts = Vec::new();
+    let mut decision_checks = None;
     for section in list(doc, "sections") {
         if let Some(stream) = section["requires"].as_str() {
             if !has_stream(profile, stream)? {
                 continue;
             }
         }
+        // The decision-checks section fills the slot inside the MC frame,
+        // regardless of the anchor used to add the section to the document.
+        if document == TURN_TWO && section["id"] == DECISION_CHECKS {
+            decision_checks = Some(file_text(profile, section, "file")?);
+            continue;
+        }
         match section["mc"].as_str() {
             Some(frame) => parts.push(format!("{MC_MARKER}{frame}⟧")),
             None => parts.push(file_text(profile, section, "file")?.to_owned()),
         }
     }
-    let rendered = expand(profile, &parts.join("\n"), Some(frames))?;
+    let (rendered, decisions_end) = expand(profile, &parts.join("\n"), frames, decision_checks)?;
     if let Some(line) = rendered.lines().find(|line| {
         [MC_MARKER, PROFILE_MARKER, IF_MARKER]
             .iter()
@@ -97,7 +118,54 @@ pub(crate) fn render(profile: &Profile, document: &str, frames: &[(&str, &str)])
             format!("{document}: marker left unexpanded: {line}"),
         ));
     }
-    Ok(rendered)
+    if decision_checks.is_some() && decisions_end.is_none() {
+        return Err(refuse(
+            "prompt_invalid",
+            format!("{TURN_TWO}: {DECISION_CHECKS} needs the MC frame {DECISIONS_FRAME}"),
+        ));
+    }
+    Ok((rendered, decisions_end))
+}
+
+fn fill_decision_checks(frame: &str, checks: Option<&str>) -> Result<String> {
+    // The fallback is interleaved with two fixed instructions. An override
+    // replaces all three fragments with one block after the generic checks.
+    let defaults: Vec<_> = DEFAULT_DECISION_CHECKS
+        .trim_end_matches('\n')
+        .split("\n\n")
+        .collect();
+    let [early, middle, late] = defaults.as_slice() else {
+        return Err(refuse("prompt_invalid", "invalid default decision checks"));
+    };
+    let fragments = match checks {
+        Some(checks) => [None, Some(checks), None],
+        None => [Some(*early), Some(*middle), Some(*late)],
+    };
+    let mut out = String::new();
+    let mut rest = frame;
+    for (marker, fragment) in [
+        "⟦decision-checks.before-correction⟧\n",
+        "⟦decision-checks⟧\n",
+        "⟦decision-checks.after-abstain⟧\n",
+    ]
+    .into_iter()
+    .zip(fragments)
+    {
+        let (before, after) = rest.split_once(marker).ok_or_else(|| {
+            refuse(
+                "prompt_invalid",
+                format!("{DECISIONS_FRAME}: missing slot {}", marker.trim_end()),
+            )
+        })?;
+        out.push_str(before);
+        if let Some(fragment) = fragment {
+            out.push_str(fragment);
+            out.push('\n');
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// A member file's text without its final newline.
@@ -137,34 +205,57 @@ fn categories<'a>(profile: &'a Profile, stream: &str) -> Vec<&'a Value> {
     out
 }
 
-/// Expand the markers of `source`. Frames are spliced only when `frames` is
-/// given: a category or event definition is expanded without them, and an MC
-/// marker inside one is left to the caller's unexpanded-marker check.
-fn expand(profile: &Profile, source: &str, frames: Option<&[(&str, &str)]>) -> Result<String> {
-    let mut spliced = Vec::new();
+fn expand(
+    profile: &Profile,
+    source: &str,
+    frames: &[(&str, &str)],
+    decision_checks: Option<&str>,
+) -> Result<(String, Option<usize>)> {
+    let mut out = Vec::new();
+    let mut decisions_end = None;
     for line in source.split('\n') {
         let frame = line
             .strip_prefix(MC_MARKER)
             .and_then(|rest| rest.strip_suffix('⟧'))
             .filter(|name| !name.contains('⟧'));
-        match (frame, frames) {
-            (Some(name), Some(frames)) => {
-                let (_, text) = super::frames::resolve(frames, name).ok_or_else(|| {
-                    refuse("prompt_invalid", format!("MC frame {name} not found"))
-                })?;
-                let text = text.strip_suffix('\n').ok_or_else(|| {
-                    refuse(
-                        "prompt_invalid",
-                        format!("MC frame {name} does not end with a newline"),
-                    )
-                })?;
-                spliced.extend(text.split('\n'));
+        if let Some(name) = frame {
+            let (full, text) = super::frames::resolve(frames, name)
+                .ok_or_else(|| refuse("prompt_invalid", format!("MC frame {name} not found")))?;
+            let text = text.strip_suffix('\n').ok_or_else(|| {
+                refuse(
+                    "prompt_invalid",
+                    format!("MC frame {name} does not end with a newline"),
+                )
+            })?;
+            if *full == DECISIONS_FRAME {
+                let filled = fill_decision_checks(text, decision_checks)?;
+                expand_lines(profile, filled.split('\n'), &mut out)?;
+                // Leave the frame's empty trailing line after the workspace rule.
+                decisions_end = Some(
+                    out.iter()
+                        .rev()
+                        .skip_while(|line| line.is_empty())
+                        .map(|line| line.len() + 1)
+                        .sum::<usize>()
+                        .saturating_sub(1),
+                );
+            } else {
+                expand_lines(profile, text.split('\n'), &mut out)?;
             }
-            _ => spliced.push(line),
+        } else {
+            expand_lines(profile, [line], &mut out)?;
         }
     }
-    let mut out: Vec<String> = Vec::new();
-    for line in spliced {
+    Ok((out.join("\n"), decisions_end))
+}
+
+/// Expand conditions and profile markers, without splicing nested MC frames.
+fn expand_lines<'a>(
+    profile: &Profile,
+    lines: impl IntoIterator<Item = &'a str>,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    for line in lines {
         let mut line = line;
         if let Some(rest) = line.strip_prefix(IF_MARKER) {
             let (stream, after) = rest
@@ -209,7 +300,7 @@ fn expand(profile: &Profile, source: &str, frames: Option<&[(&str, &str)]>) -> R
         expanded.push_str(rest);
         out.push(expanded);
     }
-    Ok(out.join("\n"))
+    Ok(())
 }
 
 /// The text a `⟦profile:<name>⟧` marker stands for, or `None` when the profile
@@ -223,11 +314,13 @@ fn generate(profile: &Profile, name: &str) -> Result<Option<String>> {
     let definitions = |entries: &[&Value]| -> Result<String> {
         let mut texts = Vec::new();
         for entry in entries {
-            texts.push(expand(
+            let mut lines = Vec::new();
+            expand_lines(
                 profile,
-                file_text(profile, entry, "definition_file")?,
-                None,
-            )?);
+                file_text(profile, entry, "definition_file")?.split('\n'),
+                &mut lines,
+            )?;
+            texts.push(lines.join("\n"));
         }
         Ok(texts.join("\n"))
     };

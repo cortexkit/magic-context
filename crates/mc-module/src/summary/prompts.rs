@@ -3,8 +3,8 @@
 //! first turn's instruction asking for anchored facts (`historian/turn-one`),
 //! the second turn's instruction (`historian/turn-two`), and the profile's
 //! calibration examples. The output contracts inside them are Magic Context's
-//! own frames, spliced in by the renderer; the rest of the first turn's user
-//! prompt and the second turn's checks are the module's own text.
+//! own frames, spliced in by the renderer. The second turn's decisions frame
+//! can take its domain-specific checks from the profile.
 //!
 //! Rendering a profile happens once per profile digest per process; every
 //! later run shares the result.
@@ -13,7 +13,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::prompt::ReferenceSeed;
-use crate::memory_profile::{prompt_profile, render, MemoryContext, FRAMES};
+use crate::memory_profile::{
+    prompt_profile, render, render_with_decisions_end, MemoryContext, FRAMES,
+};
 
 /// The runtime value the second turn's instruction names: the fact ids the
 /// reply must decide, as a JSON array.
@@ -173,14 +175,16 @@ impl SummaryPrompts {
             render(profile, document, &frames)
                 .map_err(|refusal| format!("{} {document}: {refusal:?}", profile.name))
         };
-        let turn_two = render("historian/turn-two")?;
+        let (turn_two, decisions_end) =
+            render_with_decisions_end(profile, "historian/turn-two", &frames)
+                .map_err(|refusal| format!("{} historian/turn-two: {refusal:?}", profile.name))?;
         if !turn_two.contains(ALLOWED_FACT_IDS) {
             return Err(format!(
                 "{} historian/turn-two names no {ALLOWED_FACT_IDS}",
                 profile.name
             ));
         }
-        let decisions_end = decisions_end(&turn_two).ok_or_else(|| {
+        let decisions_end = decisions_end.ok_or_else(|| {
             format!(
                 "{} historian/turn-two does not carry {DECISIONS_FRAME}",
                 profile.name
@@ -233,7 +237,7 @@ impl SummaryPrompts {
             digest: "plugin".into(),
             system: include_str!("../../testdata/two-pass/system.md").into(),
             turn_one: include_str!("../../testdata/two-pass/turn-one.md").into(),
-            decisions_end: decisions_end(&turn_two).unwrap_or(turn_two.len()),
+            decisions_end: turn_two.len(),
             turn_two,
             seeds: serde_json::from_str(include_str!("../../testdata/reference-seeds.json"))
                 .expect("parse reference-seeds.json"),
@@ -264,16 +268,6 @@ impl SummaryPrompts {
             1,
         )
     }
-}
-
-/// Where the decisions frame's last line ends in a rendered second-turn
-/// instruction, if it carries the frame. The frame's text ends with an empty
-/// line, which stays after the workspace rule.
-fn decisions_end(turn_two: &str) -> Option<usize> {
-    let decisions = frame(DECISIONS_FRAME).trim_end_matches('\n');
-    turn_two
-        .rfind(decisions)
-        .map(|start| start + decisions.len())
 }
 
 #[cfg(test)]
@@ -308,16 +302,9 @@ mod tests {
         };
         let plain = prompts.turn_two(&[4, 9]);
         let with = prompts.turn_two_in(&[4, 9], Some(&rule));
-        let decisions =
-            frame(DECISIONS_FRAME)
-                .trim_end_matches('\n')
-                .replacen(ALLOWED_FACT_IDS, "[4,9]", 1);
-        assert!(
-            with.contains(&format!(
-                "{decisions}\n6. This project belongs to the workspace CortexKit, which holds 3 projects: entorhinal, magic-context, subc. A memory stored for the workspace appears in every one of those projects' sessions."
-            )),
-            "{with}"
-        );
+        assert!(with.contains(
+            "eligible targets.\n6. This project belongs to the workspace CortexKit, which holds 3 projects: entorhinal, magic-context, subc. A memory stored for the workspace appears in every one of those projects' sessions."
+        ), "{with}");
         // The instruction still ends as it did: with the decisions frame's
         // empty last line, now after the rule.
         assert!(with

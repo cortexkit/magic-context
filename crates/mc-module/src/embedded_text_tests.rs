@@ -68,6 +68,10 @@ fn visit_embedded_text(mut visit: impl FnMut(&str, &str, &[u8])) {
     entry!("src/health-summary/snapshot.txt", summaries::SNAPSHOT);
     entry!("src/memory_profile/history.json", memory_profile::BUNDLED);
     entry!(
+        "src/memory_profile/decision-checks.default.md",
+        memory_profile::DEFAULT_DECISION_CHECKS
+    );
+    entry!(
         "profiles/schema/mc-memory-profile-v1.schema.json",
         memory_profile::SCHEMA_JSON
     );

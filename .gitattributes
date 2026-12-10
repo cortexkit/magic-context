@@ -29,6 +29,8 @@ crates/mc-module/assets/catalog_tools_only*.txt text eol=lf
 # The module embeds these prompt files as written and a test pins their bytes.
 # A CRLF checkout on Windows would send different prompts and fail that test.
 crates/mc-module/src/memory_profile/stretch-prompts/* text eol=lf
+crates/mc-module/src/memory_profile/decision-checks.default.md text eol=lf
+crates/mc-module/testdata/two-pass/turn-two-default.md text eol=lf
 
 # Bundled profiles and frames feed model prompts. Profile manifests and their
 # members are also verified against digests of the original bytes.

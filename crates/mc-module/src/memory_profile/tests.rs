@@ -31,6 +31,106 @@ fn legal() -> Profile {
 }
 
 #[test]
+fn compiled_packs_keep_their_turn_two_prompt_bytes() {
+    use crate::summary::prompts::SummaryPrompts;
+
+    let before = include_bytes!("../../testdata/two-pass/turn-two-default.md");
+    // memory-base is abstract, so render its inherited turn-two document
+    // through a project pack that supplies no turn-two sections.
+    for (name, profile) in [
+        ("memory-base", legal()),
+        ("memory-swe", bundled::swe().unwrap()),
+    ] {
+        let rendered = SummaryPrompts::from_profile(&profile)
+            .unwrap()
+            .turn_two(&[4, 9]);
+        assert_eq!(rendered.as_bytes(), before, "{name}");
+    }
+}
+
+const CHECKS: &str = "   - Is this a commitment the user has not completed?\n   - Is this an appointment with a date?\n";
+
+fn legal_with_decision_checks(id: &str, position: Value) -> Result<Profile> {
+    let mut package = legal_package();
+    let path = "prompts/historian/turn-two/decision-checks.md";
+    package.files.insert(path.into(), CHECKS.as_bytes().into());
+    package.env["files"].as_array_mut().unwrap().push(json!({
+        "path": path, "bytes": CHECKS.len(), "sha256": sha256(CHECKS.as_bytes()),
+    }));
+    let mut section = json!({"id": id, "file": path});
+    section
+        .as_object_mut()
+        .unwrap()
+        .extend(position.as_object().unwrap().clone());
+    package.env["body"]["prompts"]["historian/turn-two"] = json!({"sections": [section]});
+    let package = Package::decode(&serde_json::to_vec(&package.env).unwrap(), package.files)?;
+    load_chain(&[bundled::packages()[0].clone(), package])
+}
+
+#[test]
+fn decision_checks_replace_only_the_domain_checks() {
+    use crate::summary::prompts::{SummaryPrompts, WorkspaceRule};
+
+    let default = SummaryPrompts::from_profile(&legal()).unwrap();
+    let expected = |prompt: String| {
+        let mut edited = prompt;
+        for prefix in [
+            "   - What settles it:",
+            "   - Is it a hypothesis,",
+            "   - Would it still apply to the next, different task?",
+            "   If it is an accepted decision",
+        ] {
+            let start = edited.find(prefix).expect(prefix);
+            let end = start + edited[start..].find('\n').unwrap() + 1;
+            edited.replace_range(start..end, "");
+        }
+        let abstain = "   If any check fails, the action is `abstain`.";
+        let at = edited.find(abstain).unwrap();
+        edited.insert_str(at, CHECKS);
+        edited
+    };
+    let workspace = WorkspaceRule {
+        name: "Household".into(),
+        projects: vec!["Calendar".into(), "Errands".into()],
+    };
+    for position in [json!({"after": "decisions"}), json!({"before": "task"})] {
+        let profile = legal_with_decision_checks("decision-checks", position).unwrap();
+        let prompts = SummaryPrompts::from_profile(&profile).unwrap();
+        for rule in [None, Some(&workspace)] {
+            assert_eq!(
+                prompts.turn_two_in(&[4, 9], rule),
+                expected(default.turn_two_in(&[4, 9], rule)),
+            );
+        }
+        assert_eq!(prompts.system, default.system);
+        assert_eq!(prompts.turn_one, default.turn_one);
+    }
+}
+
+#[test]
+fn the_loader_still_refuses_an_unknown_section_override() {
+    let refusal =
+        legal_with_decision_checks("unknown-checks", json!({"override": true})).unwrap_err();
+    assert_eq!(refusal.code, "override_not_allowed");
+    assert_eq!(refusal.detail, "unknown section override");
+}
+
+#[test]
+fn decision_checks_are_refused_if_the_frame_slot_is_missing() {
+    let profile =
+        legal_with_decision_checks("decision-checks", json!({"after": "decisions"})).unwrap();
+    let name = "historian/turn-two.decisions";
+    let slot = "⟦decision-checks⟧";
+    let (_, frame) = frames::resolve(FRAMES, name).unwrap();
+    let marker = format!("{slot}\n");
+    assert_eq!(frame.matches(&marker).count(), 1);
+    let incomplete = frame.replace(&marker, "");
+    let refusal = render(&profile, "historian/turn-two", &[(name, &incomplete)]).unwrap_err();
+    assert_eq!(refusal.code, "prompt_invalid");
+    assert_eq!(refusal.detail, format!("{name}: missing slot {slot}"));
+}
+
+#[test]
 fn historian_system_has_one_own_messages_rule_after_boundary_rules() {
     use crate::summary::prompts::SummaryPrompts;
 
