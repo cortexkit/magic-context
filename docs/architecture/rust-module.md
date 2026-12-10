@@ -86,6 +86,8 @@ before it reads them into a prompt. An observation without an origin counts
 as a base observation: no restricted pack existed before origins were
 recorded. The review's filing rules are unchanged.
 
+On upgrade, an unanswered historian first turn whose old prompt included an appended search hint may be sent once more: the new render omits the hint, and restart recovery still requires an exact prompt identity.
+
 ## Moving a session to another machine
 
 `agent_data/` lets ck-mc take part when Entorhinal moves an agent to another machine (the `agent-data/v1` contract). Per runner session it carries, through Engram's session door (the per-session export and import that Engram runs for every module when an agent moves), the session's `mc.db` rows: summaries with their events, scores and facts, session notes, the project link, and the committed publications that still hold facts waiting for the summarizer's second turn. `sessions.db` state, search indexes and project memories stay behind; the runner carries its applied view, and ck-mc adopts it at the first Setup on the destination.

@@ -155,6 +155,7 @@ pub(crate) struct Client {
     pub(crate) lab_verdicts_after: Mutex<Vec<serde_json::Value>>,
     pub(crate) lab_select_delay: Option<Duration>,
     pub(crate) before_child_temperature: Option<BeforeChildTemperature>,
+    pub(crate) before_child_result: Option<BeforeChildTemperature>,
 }
 
 impl Client {
@@ -204,6 +205,7 @@ impl Client {
             lab_verdicts_after: Mutex::default(),
             lab_select_delay: None,
             before_child_temperature: None,
+            before_child_result: None,
         }
     }
 
@@ -427,6 +429,9 @@ impl RunnerClient for Client {
         child: &Child,
         request: RunResultRequest,
     ) -> Result<RunResult, ClientError> {
+        if let Some(hook) = &self.before_child_result {
+            hook(child);
+        }
         self.run_reads.lock().unwrap().push(request.run_id);
         let ends = self
             .ends

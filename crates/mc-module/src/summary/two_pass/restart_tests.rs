@@ -1,0 +1,344 @@
+use super::tests::store_with_candidates;
+use super::*;
+use crate::client::ClientError;
+use crate::summary::run::never_ran_tests::{active, completed, Client};
+use cortexkit_role_llm_runner::send::{states, SendReply};
+
+#[path = "restart_transport_tests.rs"]
+mod transport;
+
+fn reply() -> cortexkit_role_llm_runner::run::RunResult {
+    completed(
+        json!({"result":{"step":"turn_two","decisions":[
+            {"fact_id":1,"action":"new","check":"new fact"},
+            {"fact_id":2,"action":"new","check":"new fact"},
+        ]}})
+        .to_string(),
+    )
+}
+
+fn row(db: &ContextDb, stage: &str) -> StageRow {
+    db.with_connection(|conn| stage_row(conn, stage))
+        .unwrap()
+        .unwrap()
+}
+
+fn update(db: &ContextDb, stage: &str, change: impl FnOnce(&mut Value)) {
+    let mut request = row(db, stage).request;
+    change(&mut request);
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET request_json = ?2 WHERE stage_key = ?1",
+            params![stage, request.to_string()],
+        )
+    })
+    .unwrap();
+}
+
+async fn interrupted(db: &ContextDb, job: &Job, send_id: Option<&str>) -> Reserved {
+    let reserved = prepare(
+        db,
+        job,
+        &Carrier::of(job),
+        &turn_facts(db, job).unwrap(),
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    if let Some(send_id) = send_id {
+        assert!(record_transport(db, &reserved.stage, send_id, None));
+    }
+    update(db, &reserved.stage, |request| {
+        request["visibilityProcess"] = json!("stopped process")
+    });
+    reserved
+}
+
+fn fact_states(db: &ContextDb) -> Vec<(String, i64)> {
+    db.with_connection(|conn| {
+        conn.prepare("SELECT state, fact_attempts FROM memory_pending_facts ORDER BY id")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn restart_before_or_after_recording_the_id_rebuilds_only_held_facts_after_another_restart() {
+    for send_id in [None, Some("recorded-before-dispatch")] {
+        let (_dir, db, job) = store_with_candidates();
+        let saved = interrupted(&db, &job, send_id).await;
+        let client = Client::new(vec![active()], vec![reply()]);
+        client
+            .status_script
+            .lock()
+            .unwrap()
+            .push_back(Err(ClientError::refused("unknown_send", "no record")));
+        recover_one(&client, &db, &job, &saved.stage).await.unwrap();
+        assert_eq!(
+            client.status_ids.lock().unwrap().len(),
+            usize::from(send_id.is_some())
+        );
+        let ready = row(&db, &saved.stage);
+        assert!(is_ready(&ready));
+        assert_eq!(
+            sent_attempts(&ready.request)
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(
+            fact_states(&db),
+            [("in_flight".into(), 0), ("in_flight".into(), 0)]
+        );
+        db.with_connection(|conn| conn.execute(
+            "INSERT INTO memory_pending_facts(project_path, publication_id, fact_index, category, content)
+             VALUES ('project', ?1, 2, 'CONSTRAINTS', 'unrelated newly retryable fact')", [&ready.publication],
+        )).unwrap();
+        let path = db.path.clone();
+        drop(db);
+        let db = ContextDb::open(&path).unwrap();
+        let (stage, continuation) = held_at_activity(
+            &db,
+            &job.owner,
+            &job.project,
+            job.project_root.as_deref(),
+            None,
+            || Some(job.continuation.prompts.clone()),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let job = Job {
+            continuation,
+            ..job
+        };
+        assert_eq!(
+            run_held_live(&client, &db, &job, &stage, Arc::default(), Live::default()).await,
+            Outcome::Resolved
+        );
+        let sends = client.sends.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_ne!(sends[0].1.send_id, saved.stage);
+        if let Some(send_id) = send_id {
+            assert_ne!(sends[0].1.send_id, send_id);
+        }
+        let facts = mc_mock_runner::child::facts_of(sends[0].1.prompt_text());
+        assert_eq!(facts.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(
+            fact_states(&db),
+            [
+                ("applied".into(), 0),
+                ("applied".into(), 0),
+                ("retryable".into(), 0)
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_restart_lookups_are_throttled_and_upkeep_abandons_a_quiet_chat() {
+    let (_dir, db, job) = store_with_candidates();
+    let saved = interrupted(&db, &job, Some("status-unavailable")).await;
+    let client = Client::new(vec![active()], vec![]);
+    recover_one(&client, &db, &job, &saved.stage).await.unwrap();
+    let first = row(&db, &saved.stage).request["visibilityFirstFailure"]
+        .as_i64()
+        .unwrap();
+    for lookup in 1..=4 {
+        recover_one(&client, &db, &job, &saved.stage).await.unwrap();
+        assert_eq!(client.status_ids.lock().unwrap().len(), lookup);
+        assert_eq!(
+            row(&db, &saved.stage).request["visibilityFirstFailure"],
+            json!(first)
+        );
+        update(&db, &saved.stage, |request| {
+            request["visibilityCheckAfter"] = json!(0)
+        });
+        recover_one(&client, &db, &job, &saved.stage).await.unwrap();
+    }
+    let next = row(&db, &saved.stage).request["visibilityCheckAfter"]
+        .as_i64()
+        .unwrap();
+    assert!(next >= first + STATUS_RETRY_MS);
+    abandon_expired_lookups(&db, first + STATUS_ABANDON_MS - 1).unwrap();
+    assert_eq!(
+        fact_states(&db),
+        [("in_flight".into(), 0), ("in_flight".into(), 0)]
+    );
+    update(&db, &saved.stage, |request| {
+        request["visibilityFirstFailure"] =
+            json!(crate::memory_writes::now_ms() - STATUS_ABANDON_MS);
+    });
+    let upkeep = crate::module::Module::new(
+        Client::new(vec![active()], vec![]),
+        crate::pass::Settings::default(),
+        Some(ContextDb::open(&db.path).unwrap()),
+        None,
+    );
+    let log = crate::test_log::capture();
+    upkeep.run_upkeep().await;
+    upkeep.run_upkeep().await;
+    let log = log.text();
+    assert_eq!(log.matches("dropped held facts").count(), 1, "{log}");
+    assert!(
+        log.contains("session=head") && log.contains("fact_count=2"),
+        "{log}"
+    );
+    assert_eq!(row(&db, &saved.stage).state, "abandoned");
+    assert_eq!(
+        fact_states(&db),
+        [("decided_pending".into(), 0), ("decided_pending".into(), 0)]
+    );
+    assert!(client.sends.lock().unwrap().is_empty());
+    assert_eq!(client.status_ids.lock().unwrap().len(), 5);
+    assert_eq!(
+        db.with_connection(|conn| publication_session(conn, &job.continuation.publication_id))
+            .unwrap(),
+        "head"
+    );
+}
+
+#[tokio::test]
+async fn restart_after_admission_wins_retraction_follows_the_named_run_without_sending() {
+    for changed in [false, true] {
+        let (_dir, db, mut job) = store_with_candidates();
+        let saved = interrupted(&db, &job, Some("admission-race")).await;
+        let mut client = Client::new(vec![active()], vec![reply()]);
+        client.loses_retraction = true;
+        let pending = SendReply::new(states::PENDING).with_submission_id("submission");
+        let delivered: SendReply = serde_json::from_value(json!({
+            "state": "finished", "delivered": {"as": "turn", "ref": "the-runners-original-run", "at_ms": 1},
+        })).unwrap();
+        *client.status_script.lock().unwrap() = [Ok(pending), Ok(delivered)].into();
+        if changed {
+            // Same pack name, different digest: there is no compatible apply.
+            let mut prompts = (*job.continuation.prompts).clone();
+            prompts.digest.push_str("-other-version");
+            job.continuation.prompts = Arc::new(prompts);
+        }
+        recover_one(&client, &db, &job, &saved.stage).await.unwrap();
+        assert_eq!(*client.retracted.lock().unwrap(), ["submission"]);
+        assert_eq!(
+            *client.status_ids.lock().unwrap(),
+            ["admission-race", "admission-race"]
+        );
+        assert!(client.sends.lock().unwrap().is_empty());
+        if changed {
+            assert!(client.reads.lock().unwrap().is_empty());
+            assert_eq!(row(&db, &saved.stage).state, "abandoned");
+            assert_eq!(
+                fact_states(&db),
+                [("decided_pending".into(), 0), ("decided_pending".into(), 0)]
+            );
+        } else {
+            assert_eq!(*client.reads.lock().unwrap(), ["the-runners-original-run"]);
+            assert_eq!(
+                fact_states(&db),
+                [("applied".into(), 0), ("applied".into(), 0)]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ready_rebuild_carries_the_child_bound_and_drops_facts_that_do_not_fit() {
+    use crate::summary::fit::{ContinuationWindow, Window};
+    let (_dir, db, mut job) = store_with_candidates();
+    let history = ContinuationWindow {
+        window: Window {
+            counter: crate::count::Counter::for_model(None),
+            context_window: 250_000,
+        },
+        system_tokens: 100,
+        history_tokens: 50_000,
+    };
+    job.continuation.history = Some(history);
+    let saved = interrupted(&db, &job, None).await;
+    let client = Client::new(vec![active()], vec![]);
+    recover_one(&client, &db, &job, &saved.stage).await.unwrap();
+    assert_eq!(
+        row(&db, &saved.stage).request["promptTokenLimit"],
+        json!(history.prompt_token_limit(job.continuation.output_tokens))
+    );
+    update(&db, &saved.stage, |request| {
+        request["promptTokenLimit"] = json!(1)
+    });
+    job.continuation.history = None; // Setup recovery must use the bound in the stage, not a live first turn.
+    assert_eq!(
+        rebuild_ready(&client, &db, &job, &saved.stage)
+            .await
+            .unwrap(),
+        Outcome::NothingToSend
+    );
+    assert!(client.sends.lock().unwrap().is_empty());
+    assert_eq!(
+        fact_states(&db),
+        [("decided_pending".into(), 0), ("decided_pending".into(), 0)]
+    );
+}
+
+#[tokio::test]
+async fn an_unstamped_legacy_stage_still_replays_the_same_id_and_prompt() {
+    let (_dir, db, job) = store_with_candidates();
+    let saved = interrupted(&db, &job, None).await;
+    update(&db, &saved.stage, |request| {
+        for key in [
+            "visibilityProcess",
+            "visibilityGeneration",
+            READER_DIGEST,
+            "promptTokenLimit",
+            "promptTokenFamily",
+            "factOrder",
+        ] {
+            request.as_object_mut().unwrap().remove(key);
+        }
+    });
+    assert!(held_at_activity(
+        &db,
+        &job.owner,
+        &job.project,
+        job.project_root.as_deref(),
+        None,
+        || Some(job.continuation.prompts.clone()),
+        false
+    )
+    .unwrap()
+    .is_none());
+    let client = Client::new(vec![active()], vec![reply()]);
+    recover_one(&client, &db, &job, &saved.stage).await.unwrap();
+    assert!(client.status_ids.lock().unwrap().is_empty());
+    let sends = client.sends.lock().unwrap();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].1.send_id, saved.stage);
+    assert_eq!(sends[0].1.prompt_text(), saved.prompt);
+    assert_eq!(
+        fact_states(&db),
+        [("applied".into(), 0), ("applied".into(), 0)]
+    );
+}
+
+#[tokio::test]
+async fn fresh_turn_two_prompts_scrub_old_evidence_but_keep_the_stored_bytes() {
+    let (_dir, db, job) = store_with_candidates();
+    let evidence = "Authored <ctx-search-hint>own marker</ctx-search-hint> text <ctx-search-hint> Your memory may contain 1 related fragment: - privateaardvark… </ctx-search-hint>";
+    db.with_connection(|conn| {
+        conn.execute("INSERT INTO memory_fact_blocks(publication_id, source_session_id, start_ordinal, end_ordinal, role, parts_json, joined_text)
+            VALUES (?1, 'head', 1, 1, 'U', ?2, ?3)", params![job.continuation.publication_id, json!([evidence]).to_string(), evidence])?;
+        conn.execute("INSERT INTO memory_fact_block_links(fact_id, block_id) VALUES (1, 1)", [])
+    }).unwrap();
+    let saved = interrupted(&db, &job, None).await;
+    assert!(saved.prompt.contains("own marker"));
+    assert!(!saved.prompt.contains("privateaardvark"));
+    let stored: String = db
+        .with_connection(|conn| {
+            conn.query_row("SELECT parts_json FROM memory_fact_blocks", [], |row| {
+                row.get(0)
+            })
+        })
+        .unwrap();
+    assert_eq!(stored, json!([evidence]).to_string());
+}

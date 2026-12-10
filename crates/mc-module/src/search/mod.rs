@@ -1314,10 +1314,9 @@ pub fn build_hint(hits: Vec<(Hit, f64)>, threshold: f64, prompt: &str, now: i64)
     } else {
         format!("Your memory may contain {} related fragments:", lines.len())
     };
-    let footer = "If the fragments above seem relevant to the current request, you may run ctx_search to retrieve full context. Otherwise ignore.";
     let body = std::iter::once(header)
         .chain(lines)
-        .chain(std::iter::once(footer.to_owned()))
+        .chain(std::iter::once(crate::pre_user::HINT_FOOTER.to_owned()))
         .collect::<Vec<_>>()
         .join("\n");
     let wrapped = format!("<ctx-search-hint>\n{body}\n</ctx-search-hint>");

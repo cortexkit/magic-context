@@ -1,6 +1,6 @@
 use super::*;
 
-fn coding_choice() -> crate::memory_profile::MemoryContext {
+pub(super) fn coding_choice() -> crate::memory_profile::MemoryContext {
     let reply = crate::memory_profile::desk_tests::project_reply("@cortexkit/domain-software");
     crate::memory_profile::resolve(
         &crate::memory_context::ContextAnswer::Answer(
@@ -222,6 +222,8 @@ fn stored(carrier: &Carrier) -> StageRow {
         started_at: 0,
         request: json!({"model": carrier.stage_model_json()}),
         reply: None,
+        state: "reserved".into(),
+        publication: "publication".into(),
     }
 }
 
@@ -521,7 +523,7 @@ async fn check_children_are_kept_as_the_first_turn_chose() {
 
 /// A store holding one committed publication with two candidate facts, as a
 /// first turn leaves it for its second turn.
-fn store_with_candidates() -> (tempfile::TempDir, ContextDb, Job) {
+pub(super) fn store_with_candidates() -> (tempfile::TempDir, ContextDb, Job) {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
     let mut job = job("pi");

@@ -479,7 +479,11 @@ pub(super) fn candidate_texts(
                         .ok()
                         .flatten();
                     let body = body.unwrap_or_else(|| message.content.clone());
-                    let body = crate::pre_user::without_stored_hint(&body).into_owned();
+                    let body = if message.role == "user" {
+                        crate::pre_user::without_normalized_hint(&body).into_owned()
+                    } else {
+                        body
+                    };
                     location = format!(
                         "message {} {session} @{}",
                         message.message_id, message.number

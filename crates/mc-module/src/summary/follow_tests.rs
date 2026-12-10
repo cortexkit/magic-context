@@ -1693,6 +1693,51 @@ async fn an_answer_to_other_prompt_texts_is_given_up() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn upgrade_does_not_follow_a_turn_one_answer_to_a_prompt_with_an_old_hint() {
+    let (_old_dir, old_db) = store();
+    let (_dir, db) = store();
+    let job = job();
+    let runner = Runner::new(End::Completed);
+    let hint = "<ctx-search-hint>\nYour memory may contain 1 related fragment:\n- legacyaardvark…\n</ctx-search-hint>";
+    let transcript = |separator| {
+        let mut entries = entries("about the build");
+        entries[0].parts[0].body = PartBody::Text {
+            text: format!("message 1 about the build{separator}{hint}").into(),
+        };
+        entries
+    };
+    // The unappended control renders the same words the old normalizer
+    // sent, without making this test depend on production hint stripping.
+    *runner.entries.lock().unwrap() = transcript(" ");
+    send_and_stop(&runner, &old_db, &job).await;
+    let old = records(&old_db)[0].2["sendDigest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let runner = Runner::new(End::Completed);
+    *runner.entries.lock().unwrap() = transcript("\n\n");
+    send_and_stop(&runner, &db, &job).await;
+    assert_ne!(records(&db)[0].2["sendDigest"], old);
+    db.with_connection(|conn| conn.execute(
+        "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.sendDigest', ?1)", [&old],
+    )).unwrap();
+    let request = following(&db, &job).unwrap();
+    let log = crate::test_log::capture();
+    assert!(run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(runner.sends(), 1);
+    assert!(log.text().contains("reason=prompts_changed"));
+    assert!(run::run(&runner, Some(&db), &job).await.unwrap().is_some());
+    assert_eq!(runner.sends(), 2);
+    assert!(!runner.sends.lock().unwrap()[1]
+        .1
+        .prompt_text()
+        .contains("legacyaardvark"));
+}
+
 /// Setup looks its chat up in the list read when the process started: a
 /// record that list does not name is not searched for in the store.
 #[tokio::test(start_paused = true)]

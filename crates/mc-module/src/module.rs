@@ -1704,6 +1704,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let Some(db) = self.inner.db.clone() else {
             return Vec::new();
         };
+        if let Err(error) =
+            crate::summary::two_pass::turn_two::abandon_expired_lookups(&db, now_ms())
+        {
+            tracing::warn!(%error, "ck-mc: turn two: closing expired send lookups failed");
+        }
         // Workspace facts can outlive every session in their source project.
         // Use only the user's settings; a project overlay can tune its own
         // embedding requests, but must not apply to other projects' facts.

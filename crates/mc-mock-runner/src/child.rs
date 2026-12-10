@@ -195,6 +195,23 @@ impl Runs {
         Some(result)
     }
 
+    pub fn send_status(
+        &self,
+        child: &str,
+        send_id: &str,
+    ) -> Option<cortexkit_role_llm_runner::send::SendReply> {
+        use cortexkit_role_llm_runner::send::{states as send, SendReply};
+        let run_id = self.by_send_id.get(&format!("{child}\u{0}{send_id}"))?;
+        let state = match self.result(run_id)?.state.as_str() {
+            states::ACTIVE => send::ACTIVE,
+            states::PAUSED => send::PAUSED,
+            _ => send::FINISHED,
+        };
+        let mut reply = SendReply::new(state);
+        reply.run_id = Some(run_id.clone());
+        Some(reply)
+    }
+
     /// Hold every run started from now on `active` when read.
     pub fn hold(&mut self) {
         self.holding = true;

@@ -53,21 +53,37 @@ pub struct ContinuationWindow {
 
 impl ContinuationWindow {
     pub fn admits(self, output: u64, prompt: &str) -> bool {
+        self.admits_tokens(output, self.window.counter.count(prompt))
+    }
+
+    fn admits_tokens(self, output: u64, prompt_tokens: u64) -> bool {
         let Some(limit) = self.window.input_limit(output) else {
             return self.window.context_window == 0;
         };
         let tokens = self.window.counter.calibration().provider_mass(
             LocalMass {
                 system: self.system_tokens as f64,
-                prose: self
-                    .history_tokens
-                    .saturating_add(self.window.counter.count(prompt))
-                    as f64,
+                prose: self.history_tokens.saturating_add(prompt_tokens) as f64,
                 tools: 0.0,
             },
             true,
         );
         tokens.is_finite() && tokens <= limit as f64
+    }
+
+    /// Save the available local tokens rather than recalculating the first
+    /// turn's calibration or reading its transcript after a restart.
+    pub(super) fn prompt_token_limit(self, output: u64) -> u64 {
+        let (mut low, mut high) = (0, u64::MAX);
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if self.admits_tokens(output, mid) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        low
     }
 }
 

@@ -45,6 +45,11 @@ pub struct ClientError {
     pub outcome_unknown: bool,
 }
 
+/// A checked input's authority, revalidated where the transport dispatches it.
+pub type DispatchCheck = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+pub(crate) const INPUT_NOT_ADMITTED: &str = "local_input_not_admitted";
+
 impl ClientError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
@@ -289,6 +294,34 @@ pub trait RunnerClient: Send + Sync + 'static {
         child: &Child,
         request: SendRequest,
     ) -> impl Future<Output = Result<SendReply, ClientError>> + Send;
+    fn send_child_guarded(
+        &self,
+        child: &Child,
+        request: SendRequest,
+        check: DispatchCheck,
+    ) -> impl Future<Output = Result<SendReply, ClientError>> + Send {
+        async move {
+            if !check() {
+                return Err(ClientError::refused(
+                    INPUT_NOT_ADMITTED,
+                    "input authority changed",
+                ));
+            }
+            self.send_child(child, request).await
+        }
+    }
+    /// Read the send ledger on the same scoped route that accepted the send.
+    fn child_send_status(
+        &self,
+        _child: &Child,
+        _request: SendStatusRequest,
+    ) -> impl Future<Output = Result<SendStatusReply, ClientError>> + Send {
+        async {
+            Err(ClientError::new(
+                "child session.send_status is not served here",
+            ))
+        }
+    }
     /// `run.result` on the child's route the run started on.
     fn child_result(
         &self,

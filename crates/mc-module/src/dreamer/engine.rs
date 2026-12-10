@@ -852,14 +852,14 @@ impl Engine {
     /// its schedules that comes due is skipped with the reason. Its
     /// schedules stay in the store and run again once it has a pack.
     pub fn see_refused_project(&self, project: &str, reason: &str) {
-        self.projects
-            .lock()
-            .expect("dreamer projects")
-            .remove(project);
         self.refused
             .lock()
             .expect("dreamer refused projects")
             .insert(project.to_owned(), reason.to_owned());
+        self.projects
+            .lock()
+            .expect("dreamer projects")
+            .remove(project);
         let carries = self
             .global
             .lock()
@@ -903,6 +903,17 @@ impl Engine {
             format!(
                 "{reason}; {carrier}, the project this task runs with, runs no nightly task without its memory pack"
             )
+        })
+    }
+
+    fn carrier_unavailable(&self, owner: &OwnerKey, carrier: &str) -> Option<String> {
+        self.carrier_refused(owner, carrier).or_else(|| {
+            (!self
+                .projects
+                .lock()
+                .expect("dreamer projects")
+                .contains_key(carrier))
+            .then(|| format!("{carrier}, the project this task runs with, is unavailable"))
         })
     }
 
@@ -1327,7 +1338,7 @@ impl Engine {
     /// recorded, so a later round asks again.
     #[allow(clippy::too_many_arguments)]
     async fn run_once<C: RunnerClient + Router>(
-        &self,
+        self: &Arc<Self>,
         db: &ContextDb,
         client: &C,
         settings: &Settings,
@@ -1564,7 +1575,7 @@ impl Engine {
     /// project that carries the person's or a workspace's task otherwise.
     #[allow(clippy::too_many_arguments)]
     async fn run_due<C: RunnerClient + Router>(
-        &self,
+        self: &Arc<Self>,
         db: &ContextDb,
         client: &C,
         settings: &Settings,
@@ -2133,7 +2144,7 @@ impl Engine {
     /// checked and journaled before each batch ([`Self::fence`]).
     #[allow(clippy::too_many_arguments)]
     async fn run_task<C: RunnerClient + Router>(
-        &self,
+        self: &Arc<Self>,
         db: &ContextDb,
         client: &C,
         settings: &Settings,
@@ -2322,7 +2333,7 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments)]
     async fn send_batches<C: RunnerClient + Router>(
-        &self,
+        self: &Arc<Self>,
         db: &ContextDb,
         client: &C,
         settings: &Settings,
@@ -2340,13 +2351,22 @@ impl Engine {
     ) {
         // The pack that built these inputs may no longer be the one checked
         // for the project by the time routing admits a send.
-        let authorize = || {
-            self.carrier_for(due).is_some_and(|(project, current)| {
-                project == carrier
-                    && current.profile.digest == authority.0
-                    && crate::memory_profile::visibility::generation() == authority.1
-            })
-        };
+        let engine = self.clone();
+        let scheduled = due.clone();
+        let carrier_id = carrier.to_owned();
+        let (digest, generation) = (authority.0.to_owned(), authority.1);
+        let authorize: crate::client::DispatchCheck = Arc::new(move || {
+            engine
+                .carrier_refused(&scheduled.owner, &carrier_id)
+                .is_none()
+                && engine
+                    .carrier_for(&scheduled)
+                    .is_some_and(|(project, current)| {
+                        project == carrier_id
+                            && current.profile.digest == digest
+                            && crate::memory_profile::visibility::generation() == generation
+                    })
+        });
         let name = run_id.to_string();
         end.outcome = "nothing_to_do".into();
         let can_defer = matches!(
@@ -2400,7 +2420,7 @@ impl Engine {
         for (index, batch) in batches.iter().enumerate() {
             // A later round may have learned that the project the run runs
             // with lost its pack: no further batch is sent.
-            if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
+            if let Some(reason) = self.carrier_unavailable(&due.owner, carrier) {
                 end.outcome = "skipped".into();
                 end.error = Some(format!(
                     "{reason}; {} of {} batches left unsent",
@@ -2464,45 +2484,47 @@ impl Engine {
                 client,
                 &job,
                 batch.as_ref(),
-                crate::summary::run::SendFence::new(&authorize),
+                crate::summary::run::SendFence::new(authorize.clone()),
             )
             .await;
-            if budget.journaled {
-                let usage = match &result {
-                    Ok(reply) => reply.usage.as_ref(),
-                    Err(TaskError::Skipped(skipped)) => skipped.reply.usage.as_ref(),
-                    Err(TaskError::AccountWait(_, usage)) => usage.as_deref(),
-                    Err(
-                        TaskError::BudgetStopped(usage)
-                        | TaskError::PackChanged(usage)
-                        | TaskError::Failed { usage, .. },
-                    ) => usage.as_ref(),
-                };
-                let (input, output) = run::usage_tokens(usage);
-                if (input != 0 || output != 0)
-                    && db
-                        .with_connection(|conn| {
-                            restart::checkpoint(
-                                conn,
-                                run_id,
-                                &self.holder,
-                                end.input_tokens.saturating_add(input),
-                                end.output_tokens.saturating_add(output),
-                                now_ms(),
-                            )
-                        })
-                        .is_err()
-                {
-                    tracing::warn!("ck-mc: dreamer: checkpointing a batch's token spend failed");
-                }
+            let usage = match &result {
+                Ok(reply) => reply.usage.as_ref(),
+                Err(TaskError::Skipped(skipped)) => skipped.reply.usage.as_ref(),
+                Err(TaskError::AccountWait(_, usage)) => usage.as_deref(),
+                Err(
+                    TaskError::BudgetStopped(usage)
+                    | TaskError::PackChanged(usage)
+                    | TaskError::Failed { usage, .. },
+                ) => usage.as_ref(),
+            };
+            let (input, output) = run::usage_tokens(usage);
+            if budget.journaled
+                && (input != 0 || output != 0)
+                && db
+                    .with_connection(|conn| {
+                        restart::checkpoint(
+                            conn,
+                            run_id,
+                            &self.holder,
+                            end.input_tokens.saturating_add(input),
+                            end.output_tokens.saturating_add(output),
+                            now_ms(),
+                        )
+                    })
+                    .is_err()
+            {
+                tracing::warn!("ck-mc: dreamer: checkpointing a batch's token spend failed");
             }
             // Nor is an answer written once that is learned while the batch
             // ran; what it cost is still counted.
-            if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
+            if let Some(reason) = self.carrier_unavailable(&due.owner, carrier) {
                 match &result {
                     Ok(reply) => record_batch(end, reply),
                     Err(TaskError::Skipped(skipped)) => record_batch(end, &skipped.reply),
-                    _ => {}
+                    _ => {
+                        end.input_tokens = end.input_tokens.saturating_add(input);
+                        end.output_tokens = end.output_tokens.saturating_add(output);
+                    }
                 }
                 end.outcome = "skipped".into();
                 end.error = Some(format!(

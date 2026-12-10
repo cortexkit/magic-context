@@ -2079,15 +2079,15 @@ pub(crate) async fn send_and_wait_recorded<C: RunnerClient>(
     .await
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct SendFence<'a> {
-    authorize: &'a (dyn Fn() -> bool + Sync),
+    authorize: crate::client::DispatchCheck,
     pub(crate) record: Option<SendRecord<'a>>,
 }
 type SendRecord<'a> = &'a (dyn Fn(&str, Option<&str>) -> bool + Sync);
 
 impl<'a> SendFence<'a> {
-    pub(crate) fn new(authorize: &'a (dyn Fn() -> bool + Sync)) -> Self {
+    pub(crate) fn new(authorize: crate::client::DispatchCheck) -> Self {
         Self {
             authorize,
             record: None,
@@ -2255,14 +2255,14 @@ async fn send_and_wait_inner<C: RunnerClient>(
             }
             return Err(SummaryError::Failed(TIMED_OUT.into()).into());
         }
-        if let Some(record) = fence.and_then(|fence| fence.record) {
+        if let Some(record) = fence.as_ref().and_then(|fence| fence.record) {
             if !record(&request.send_id, None) {
                 return Err(
                     SummaryError::Uncertain("recording the guarded send failed".into()).into(),
                 );
             }
         }
-        if fence.is_some_and(|fence| !(fence.authorize)()) {
+        if fence.as_ref().is_some_and(|fence| !(fence.authorize)()) {
             if pending {
                 let withdrawn = queued_timeout(
                     client,
@@ -2284,11 +2284,34 @@ async fn send_and_wait_inner<C: RunnerClient>(
         }
         let sent = tokio::select! {
             biased;
-            sent = tokio::time::timeout_at(how.deadline, client.send_child(child, request.clone())) => sent,
+            sent = tokio::time::timeout_at(how.deadline, async {
+                if let Some(fence) = &fence {
+                    client.send_child_guarded(child, request.clone(), fence.authorize.clone()).await
+                } else {
+                    client.send_child(child, request.clone()).await
+                }
+            }) => sent,
             _ = crate::stop_session::Reading::requested(reading.as_ref()), if pending => continue,
         };
         let reply = match sent {
             Ok(Ok(reply)) => reply,
+            Ok(Err(error)) if error.code.as_deref() == Some(crate::client::INPUT_NOT_ADMITTED) => {
+                if pending {
+                    let withdrawn = queued_timeout(
+                        client,
+                        child,
+                        submission.as_deref(),
+                        how.send,
+                        reading.as_ref(),
+                    )
+                    .await;
+                    observe_withdrawal(reported.as_deref_mut(), &withdrawn);
+                    if !matches!(withdrawn.bookkeeping(), SummaryError::NeverRan(_)) {
+                        return Err(withdrawn.into());
+                    }
+                }
+                return Err(SummaryError::PackChanged.into());
+            }
             // A tiered experiment must report the refusal, not reselect a
             // route or repeat a send the runner has explicitly rejected.
             Ok(Err(error))
@@ -2358,7 +2381,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
         if let Some((id, record)) = reply
             .submission_id
             .as_deref()
-            .zip(fence.and_then(|fence| fence.record))
+            .zip(fence.as_ref().and_then(|fence| fence.record))
         {
             record(&request.send_id, Some(id));
         }

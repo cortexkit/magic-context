@@ -54,6 +54,64 @@ fn set_watermark(conn: &Connection, session: &str, mark: i64) {
 }
 
 #[test]
+fn a_legacy_index_hit_needs_a_match_outside_the_appended_hint() {
+    let conn = crate::context_db::ContextDb::fresh_in_memory();
+    let hint = "<ctx-search-hint> Your memory may contain 1 related fragment: - privateaardvark foxes… </ctx-search-hint>";
+    write(
+        &conn,
+        "legacy",
+        1,
+        &format!("Examined parsers {hint}"),
+        true,
+    );
+    write(
+        &conn,
+        "legacy",
+        2,
+        "Examined <ctx-search-hint>foxes</ctx-search-hint> by hand",
+        true,
+    );
+    let find = |text| {
+        search(
+            &conn,
+            "legacy",
+            &Query {
+                text,
+                limit: 10,
+                probes: &[],
+                dates: None,
+                visible: None,
+            },
+            i64::MAX,
+            false,
+            &Reach::Mapped,
+        )
+    };
+    assert!(find("privateaardvark").is_empty());
+    assert_eq!(
+        count_live_matches(
+            &conn,
+            "legacy",
+            "privateaardvark",
+            0,
+            None,
+            None,
+            &Reach::Mapped
+        ),
+        0
+    );
+    assert!(find("parsers foxes").is_empty());
+    assert_eq!(
+        find("foxes")
+            .into_iter()
+            .map(|hit| hit.message_id)
+            .collect::<Vec<_>>(),
+        ["legacy-2"]
+    );
+    assert_eq!(find("parser")[0].message_id, "legacy-1");
+}
+
+#[test]
 fn person_facing_new_message_is_searchable_under_the_assistant_role() {
     use cortexkit_role_compaction::part::{Part, ToolPart, ToolStatus};
     use serde_json::json;

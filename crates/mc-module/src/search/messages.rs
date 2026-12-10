@@ -1417,23 +1417,80 @@ fn query_raw_after(
             within.session.to_owned().into(),
             matching.clone().into(),
             within.cutoff.into(),
-            (page.0 as i64).into(),
+            (page.0.saturating_add(page.1).min(i64::MAX as usize) as i64).into(),
             within.dates.map(|dates| dates.from).into(),
             within.dates.map(|dates| dates.to).into(),
             visible.into(),
-            (page.1 as i64).into(),
+            0i64.into(),
         ];
         if let Some(after) = after {
             values.extend([after.bm25.into(), after.ordinal.into(), after.rowid.into()]);
         }
         values.extend(unmapped_rowids(within.reach));
-        let rows = statement
-            .query_map(rusqlite::params_from_iter(values), map)?
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut recheck = None;
+        let mut rows = Vec::new();
+        let mut skip = page.1;
+        let mut offset = 0;
+        let batch = page.0.saturating_add(page.1).min(i64::MAX as usize);
+        while rows.len() < page.0 {
+            values[7] = rusqlite::types::Value::Integer(offset as i64);
+            let mut scanned = 0;
+            for row in statement.query_map(rusqlite::params_from_iter(&values), map)? {
+                let mut row = row?;
+                scanned += 1;
+                if row.role == "user" {
+                    if let Cow::Owned(cleaned) =
+                        crate::pre_user::without_normalized_hint(&row.content)
+                    {
+                        if !matches_without_hint(&mut recheck, &cleaned, fts)? {
+                            continue;
+                        }
+                        row.content = cleaned;
+                    }
+                }
+                if skip > 0 {
+                    skip -= 1;
+                } else {
+                    rows.push(row);
+                    if rows.len() == page.0 {
+                        break;
+                    }
+                }
+            }
+            if scanned < batch {
+                break;
+            }
+            offset += scanned;
+        }
         Ok(rows)
     };
     // Malformed FTS syntax that survived quoting finds nothing.
     read(conn).unwrap_or_default()
+}
+
+/// Only candidates with old hints need a second MATCH. Use the same FTS
+/// tokenizer and query syntax; approximating with substrings would keep
+/// false phrase matches or lose real stemmed/Unicode matches.
+fn matches_without_hint(
+    index: &mut Option<Connection>,
+    content: &str,
+    fts: &str,
+) -> rusqlite::Result<bool> {
+    if index.is_none() {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE candidate USING fts5(content, tokenize='porter unicode61')",
+        )?;
+        *index = Some(conn);
+    }
+    let conn = index.as_ref().expect("candidate index");
+    conn.execute("DELETE FROM candidate", [])?;
+    conn.execute("INSERT INTO candidate(content) VALUES (?1)", [content])?;
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM candidate WHERE candidate MATCH ?1)",
+        [fts],
+        |row| row.get(0),
+    )
 }
 
 /// The rows a read of at most `fetch` rows keeps, taken from the start of a
@@ -1531,7 +1588,7 @@ fn app_rows(
 }
 
 /// How many messages up to the cutoff match `fts`, for one probe's weight.
-fn count_matches(conn: &Connection, within: Within, fts: &str) -> u64 {
+fn count_matches(conn: &Connection, within: Within, fts: &str, visible_count: bool) -> u64 {
     if fts.is_empty() || *within.reach == Reach::Nothing {
         return 0;
     }
@@ -1577,10 +1634,30 @@ fn count_matches(conn: &Connection, within: Within, fts: &str) -> u64 {
         ),
     };
     values.extend(unmapped_rowids(within.reach));
-    let result = conn.query_row(&sql, rusqlite::params_from_iter(values), |row| {
+    let result = conn.query_row(&sql, rusqlite::params_from_iter(&values), |row| {
         row.get::<_, i64>(0)
     });
-    result.map_or(0, |count| count.max(0) as u64)
+    let mut count = result.map_or(0, |count| count.max(0) as u64);
+    if visible_count && count > 0 {
+        let mut visible_matches = || -> rusqlite::Result<u64> {
+            let sql = sql.replacen("SELECT COUNT(*)", "SELECT message_history_fts.content", 1)
+                + " AND message_history_fts.role = 'user' AND instr(message_history_fts.content, '<ctx-search-hint>') > 0";
+            let mut statement = conn.prepare_cached(&sql)?;
+            let mut recheck = None;
+            for content in statement.query_map(rusqlite::params_from_iter(&values), |row| {
+                row.get::<_, String>(0)
+            })? {
+                if let Cow::Owned(cleaned) = crate::pre_user::without_normalized_hint(&content?) {
+                    if !matches_without_hint(&mut recheck, &cleaned, fts)? {
+                        count = count.saturating_sub(1);
+                    }
+                }
+            }
+            Ok(count)
+        };
+        return visible_matches().unwrap_or_default();
+    }
+    count
 }
 
 /// How many indexed matches are newer than the cutoff, so a result can say
@@ -1608,8 +1685,8 @@ pub fn count_live_matches(
         visible: None,
         ..eligible
     };
-    let total = count_matches(conn, everything, &fts);
-    total.saturating_sub(count_matches(conn, eligible, &fts))
+    let total = count_matches(conn, everything, &fts, true);
+    total.saturating_sub(count_matches(conn, eligible, &fts, true))
 }
 
 fn linear_decay(rank: usize, total: usize) -> f64 {
@@ -1624,15 +1701,11 @@ fn hit(row: &Row, query: &str, score: f64) -> MessageHit {
         number: row.number,
         message_id: row.message_id.clone(),
         role: row.role.clone(),
-        content: excerpt::labeled_excerpt(
-            &crate::pre_user::without_stored_hint(&row.content),
-            query,
-        )
-        .unwrap_or_else(|| {
-            let content = crate::pre_user::without_stored_hint(&row.content);
-            let snippet = matched_snippet(&content, query, super::text::PREVIEW_LIMIT);
+        content: excerpt::labeled_excerpt(&row.content, query).unwrap_or_else(|| {
+            let content = &row.content;
+            let snippet = matched_snippet(content, query, super::text::PREVIEW_LIMIT);
             if snippet.is_empty() {
-                preview(&content)
+                preview(content)
             } else {
                 snippet
             }
@@ -1748,7 +1821,7 @@ pub(super) fn search_at_with_role(
         if fts.is_empty() {
             continue;
         }
-        let df = count_matches(conn, within, &fts) as f64;
+        let df = count_matches(conn, within, &fts, false) as f64;
         let weight = if corpus <= 0.0 || df <= 0.0 {
             1.0
         } else {

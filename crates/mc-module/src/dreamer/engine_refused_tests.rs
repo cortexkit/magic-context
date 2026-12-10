@@ -695,6 +695,40 @@ fn refuse_through(cell: &EngineCell) -> Arc<dyn Fn() + Send + Sync> {
     })
 }
 
+#[tokio::test]
+async fn project_refusal_after_dispatch_keeps_the_failed_batch_spend() {
+    let (_dir, db) = store();
+    let engine = hooked(At::Apply(0), |_| {});
+    let settings = Settings::default();
+    engine.see_project_context(&db, PROJECT, FOLDER, Some(&coding()), &settings, 1);
+    make_due(&db, "project");
+    let mut client = Client::new(
+        &["p/a"],
+        &[Ends::SpentFull(now_ms() as u64 + 600_000, 45_000)],
+    );
+    let weak = Arc::downgrade(&engine);
+    client.before_child_result = Some(Box::new(move |_| {
+        weak.upgrade()
+            .unwrap()
+            .see_refused_project(PROJECT, refusal());
+    }));
+    let client = Arc::new(client);
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
+    assert_eq!(client.children().len(), 1);
+    assert_eq!(run_end(&db).0.as_deref(), Some("skipped"));
+    assert_eq!(written(&db), (false, 0));
+    let spent: i64 = db
+        .with_connection(|conn| {
+            conn.query_row("SELECT input_tokens FROM dream_task_runs", [], |row| {
+                row.get(0)
+            })
+        })
+        .unwrap();
+    assert_eq!(spent, 45_000);
+}
+
 /// Every durable effect of a run goes through one write gate, which checks
 /// the project the run runs with inside the write's transaction, just before
 /// the commit. A refusal learned after the engine's earlier checks but

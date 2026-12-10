@@ -151,7 +151,7 @@ pub fn remove_task_notifications(text: &str) -> String {
 /// Text with injected notifications removed, for scoring and rendering.
 pub fn clean_search_text(text: &str) -> String {
     collapse_whitespace(&remove_nested_blocks(
-        &crate::pre_user::without_stored_hint(text),
+        &crate::pre_user::without_normalized_hint(text),
         &["system-reminder", "task", "task_cohort"],
     ))
 }
@@ -169,12 +169,11 @@ fn steering_wrapper() -> &'static Regex {
 /// A user message's text with injected reminders removed, keeping the
 /// user's own mid-turn messages.
 pub fn clean_user_text(text: &str) -> String {
-    let text = crate::pre_user::without_stored_hint(text);
     let strip =
         |segment: &str| remove_system_reminders(segment).replace(OMO_INTERNAL_INITIATOR_MARKER, "");
     let mut result = String::new();
     let mut cursor = 0;
-    for found in steering_wrapper().find_iter(&text) {
+    for found in steering_wrapper().find_iter(text) {
         result.push_str(&strip(&text[cursor..found.start()]));
         result.push_str(found.as_str());
         cursor = found.end();
@@ -216,7 +215,12 @@ pub(super) fn indexable_fragments<'a>(
             if !indexable || text.is_empty() {
                 return None;
             }
-            let text = remove_task_notifications(&crate::pre_user::without_stored_hint(text));
+            let text = if user {
+                crate::pre_user::without_stored_hint(text)
+            } else {
+                std::borrow::Cow::Borrowed(text)
+            };
+            let text = remove_task_notifications(&text);
             let text = if user {
                 clean_user_text(&text)
             } else {

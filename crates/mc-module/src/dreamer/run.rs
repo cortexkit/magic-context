@@ -633,7 +633,14 @@ async fn run_inner<C: RunnerClient + Router>(
             let send_id = child.session.session.clone();
             let mut spent = None;
             let sent = send_and_wait_guarded(
-                client, &child, &send_id, &prompt, &how, &mut spent, None, fence,
+                client,
+                &child,
+                &send_id,
+                &prompt,
+                &how,
+                &mut spent,
+                None,
+                fence.clone(),
             )
             .await;
             retain_usage(&mut usage, &mut reports, send_id.clone(), spent);
@@ -656,7 +663,7 @@ async fn run_inner<C: RunnerClient + Router>(
                         &send_id,
                         &how,
                         &mut spent,
-                        fence,
+                        fence.clone(),
                     )
                     .await;
                     retain_usage(

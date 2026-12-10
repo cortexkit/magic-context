@@ -22,6 +22,7 @@ pub struct Addition {
 /// included. A slower search gives the message no hint; the message is never
 /// held up for it.
 pub const AUTO_SEARCH_TIMEOUT_MS: u64 = 1_000;
+pub(crate) const HINT_FOOTER: &str = "If the fragments above seem relevant to the current request, you may run ctx_search to retrieve full context. Otherwise ignore.";
 
 /// Whether the message already carries a memory hint, which a second one
 /// would only repeat.
@@ -32,12 +33,66 @@ pub fn has_hint(text: &str) -> bool {
 /// A stored hint was rendered for the reader that received the prompt, not
 /// for a later reader of the transcript. Omit it only from derived inputs.
 pub(crate) fn without_stored_hint(text: &str) -> std::borrow::Cow<'_, str> {
-    static HINT: OnceLock<Regex> = OnceLock::new();
-    if !text.contains("<ctx-search-hint>") {
+    let start = text
+        .rfind("\n\n<ctx-search-hint>")
+        .or_else(|| text.starts_with("<ctx-search-hint>").then_some(0));
+    let Some(start) = start else {
         return std::borrow::Cow::Borrowed(text);
+    };
+    if is_generated_hint(text[start..].trim_start()) {
+        std::borrow::Cow::Borrowed(&text[..start])
+    } else {
+        std::borrow::Cow::Borrowed(text)
     }
-    HINT.get_or_init(|| Regex::new(r"(?s)<ctx-search-hint>.*?</ctx-search-hint>").unwrap())
-        .replace_all(text, "")
+}
+
+fn is_generated_hint(text: &str) -> bool {
+    let Some(body) = text.strip_suffix("</ctx-search-hint>") else {
+        return false;
+    };
+    let body = body.trim_end();
+    if !body.ends_with(HINT_FOOTER) && !body.ends_with('…') {
+        return false;
+    }
+    static HINT: OnceLock<Regex> = OnceLock::new();
+    HINT.get_or_init(|| {
+        Regex::new(
+            r"\A<ctx-search-hint>\s+Your memory may contain [1-9][0-9]* related fragments?:\s+- ",
+        )
+        .unwrap()
+    })
+    .is_match(body)
+}
+
+/// Old evidence and index rows collapsed whitespace after the hint was appended. Only
+/// recognize the module's rendering at the end of a fragment, not arbitrary
+/// paired markup. Index fragments can end before a join or omission marker.
+pub(crate) fn without_normalized_hint(text: &str) -> std::borrow::Cow<'_, str> {
+    const CLOSE: &str = "</ctx-search-hint>";
+    let mut cleaned = String::new();
+    let mut cursor = 0;
+    for (start, _) in text.match_indices("<ctx-search-hint>") {
+        if start < cursor || (start != 0 && !matches!(text.as_bytes()[start - 1], b' ' | b'\n')) {
+            continue;
+        }
+        let Some(close) = text[start..].find(CLOSE) else {
+            continue;
+        };
+        let end = start + close + CLOSE.len();
+        let rest = &text[end..];
+        if (rest.is_empty() || rest.starts_with(" / ") || rest.starts_with("\n[/!]\n"))
+            && is_generated_hint(&text[start..end])
+        {
+            cleaned.push_str(text[cursor..start].trim_end_matches(' '));
+            cursor = end;
+        }
+    }
+    if cursor == 0 {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        cleaned.push_str(&text[cursor..]);
+        std::borrow::Cow::Owned(cleaned)
+    }
 }
 
 /// What the person typed, for searching: system reminders, comments, markup

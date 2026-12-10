@@ -561,6 +561,16 @@ impl SubcRunnerClient {
         method: &str,
         params: &P,
     ) -> Result<A, ClientError> {
+        self.child_call_guarded(child, method, params, None).await
+    }
+
+    async fn child_call_guarded<P: Serialize, A: DeserializeOwned>(
+        &self,
+        child: &Child,
+        method: &str,
+        params: &P,
+        check: Option<crate::client::DispatchCheck>,
+    ) -> Result<A, ClientError> {
         let root = child.project_root.as_deref().ok_or_else(|| {
             ClientError::new(format!(
                 "{method}: the session has no project folder, so its summarizer has no child scope"
@@ -575,11 +585,20 @@ impl SubcRunnerClient {
                 .map_err(|error| ClientError::new(format!("{method}: child scope: {error}")))?;
             #[cfg(test)]
             if let Some(reply) = self.child_call_replies.get(method) {
+                check_dispatch(check.as_ref())?;
                 return serde_json::from_value(reply.clone())
                     .map_err(|error| ClientError::new(format!("{method} test answer: {error}")));
             }
             match self
-                .call_raw(&child.session, LLM_RUNNER_ROLE, method, params, Some(scope))
+                .call_raw_with_error(
+                    &child.session,
+                    LLM_RUNNER_ROLE,
+                    method,
+                    params,
+                    Some(scope),
+                    call_error,
+                    check.clone(),
+                )
                 .await
             {
                 Err(error) if !synced_again && error.message.contains("scope_not_synced") => {
@@ -628,10 +647,11 @@ impl SubcRunnerClient {
         params: &P,
         scope: Option<ScopeSelector>,
     ) -> Result<Vec<u8>, ClientError> {
-        self.call_raw_with_error(session, role, method, params, scope, call_error)
+        self.call_raw_with_error(session, role, method, params, scope, call_error, None)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn call_raw_with_error<P: Serialize>(
         &self,
         session: &SessionRef,
@@ -640,6 +660,7 @@ impl SubcRunnerClient {
         params: &P,
         scope: Option<ScopeSelector>,
         map_error: fn(&str, &subc_client_rs::CallError) -> ClientError,
+        check: Option<crate::client::DispatchCheck>,
     ) -> Result<Vec<u8>, ClientError> {
         #[cfg(test)]
         if let Some(catalogs) = self
@@ -671,19 +692,55 @@ impl SubcRunnerClient {
         let reply = match scope {
             None => consumer.call(target, identity, body, options).await,
             Some(scope) => {
-                consumer
+                return consumer
                     .on_wire(|consumer| async move {
                         let route = consumer
                             .open_route_scoped(target, identity, scope, options.clone())
                             .await?;
-                        consumer.request(&route, body, options).await
+                        let Some(check) = check else {
+                            return consumer.request(&route, body, options).await.map(Ok);
+                        };
+                        let deadline = tokio::time::Instant::now() + options.timeout;
+                        let mut delay = Duration::from_millis(25);
+                        loop {
+                            if let Err(refusal) = check_dispatch(Some(&check)) {
+                                return Ok(Err(refusal));
+                            }
+                            // The ordinary SDK request retries busy refusals
+                            // internally. Keep those retries here so each
+                            // dispatch rechecks the prepared input's authority.
+                            let mut options = options.clone();
+                            options.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+                            let (_, reply) = consumer.request_cancellable_with_reply(&route, body.clone(), false, options);
+                            match reply.await {
+                                Err(error) if matches!(error.not_sent_cause(),
+                                    Some(subc_client_rs::NotSentCause::DaemonRefusedBeforeForward { code }) if code == "route_busy")
+                                    && tokio::time::Instant::now() + delay < deadline =>
+                                {
+                                    tokio::time::sleep(delay).await;
+                                    delay = (delay * 2).min(Duration::from_secs(1));
+                                }
+                                reply => return reply.map(|answer| Ok(answer.into_body())),
+                            }
+                        }
                     })
                     .await
+                    .map_err(|error| map_error(method, &error))?;
             }
         }
         .map_err(|error| map_error(method, &error))?;
         Ok(reply)
     }
+}
+
+fn check_dispatch(check: Option<&crate::client::DispatchCheck>) -> Result<(), ClientError> {
+    if check.is_some_and(|check| !check()) {
+        return Err(ClientError::refused(
+            crate::client::INPUT_NOT_ADMITTED,
+            "input authority changed",
+        ));
+    }
+    Ok(())
 }
 
 /// The host family a tool provider's bind identity names for a session a
@@ -1167,6 +1224,7 @@ impl RunnerClient for SubcRunnerClient {
                 request,
                 Some(scope),
                 map_error,
+                None,
             )
             .await?;
         decode_tool_catalog(&reply)
@@ -1263,6 +1321,29 @@ impl RunnerClient for SubcRunnerClient {
         request: SendRequest,
     ) -> Result<SendReply, ClientError> {
         self.child_call(child, ops::SESSION_SEND, &request).await
+    }
+
+    async fn send_child_guarded(
+        &self,
+        child: &Child,
+        request: SendRequest,
+        check: crate::client::DispatchCheck,
+    ) -> Result<SendReply, ClientError> {
+        self.child_call_guarded(child, ops::SESSION_SEND, &request, Some(check))
+            .await
+    }
+
+    async fn child_send_status(
+        &self,
+        child: &Child,
+        request: SendStatusRequest,
+    ) -> Result<SendStatusReply, ClientError> {
+        self.child_call(
+            child,
+            cortexkit_role_llm_runner::ops::SESSION_SEND_STATUS,
+            &request,
+        )
+        .await
     }
 
     async fn child_result(

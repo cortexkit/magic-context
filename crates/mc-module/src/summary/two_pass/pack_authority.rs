@@ -92,7 +92,7 @@ impl Current {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Expected {
     pub name: Option<String>,
     pub digest: Option<String>,
