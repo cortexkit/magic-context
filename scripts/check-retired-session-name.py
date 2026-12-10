@@ -72,6 +72,8 @@ def allow_list():
            ("src/memory_changed_tests.rs", 1))
     module("The verification fixture names the historical branch literally.",
            f"{OLD}-clean", ("src/dreamer/tasks/verify/lines_tests.rs", 5))
+    allow("The release script must match the literal branch accepted by the tag workflow.",
+          f"{OLD}-clean", ("scripts/cut-ck-mc-release.sh", 1))
 
     # Only the reply lines that carried the old member are frozen by these tags.
     for version in range(5, 23):

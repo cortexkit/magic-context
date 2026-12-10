@@ -35,6 +35,7 @@ check opencode-docker-lane-tests python3 tests/docker/test-opencode-lane.test.py
 check pi-tokenizer-docker-lane-tests python3 tests/docker/test-pi-tokenizer-lane.test.py -v
 check ci-evidence-tests timeout 180s python3 scripts/ci-gate.test.py -v
 check release-tests timeout 180s python3 scripts/release.test.py -v
+check ck-mc-release-tests timeout 180s python3 scripts/ck-mc-release.test.py -v
 check placement-script-tests timeout 180s python3 scripts/place-ck-mc.test.py -v
 check cargo-path-dependencies timeout 180s python3 scripts/check-cargo-path-dependencies.py
 check cargo-path-self-test timeout 180s python3 scripts/check-cargo-path-dependencies.py --self-test

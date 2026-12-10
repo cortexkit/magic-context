@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Check release source, probe the shipped ZIPs, and verify draft assets."""
+
+import argparse
+from collections import Counter
+import filecmp
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
+
+
+TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+BIN = "ck-mc"
+MANIFEST = "release-manifest.json"
+REQUIRES_CORE = "0.24.8"
+GLIBC_FLOOR = (2, 28)
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def release_tag(version):
+    if not re.fullmatch(r"1\.0\.0-alpha(?:0|[1-9][0-9]*)", version):
+        raise ValueError(f"expected Cargo version 1.0.0-alphaN, got {version!r}")
+    return f"ck-mc-v{version}"
+
+
+def check_tag(version, tag):
+    expected = release_tag(version)
+    if tag != expected:
+        raise ValueError(f"tag {tag!r} does not match Cargo version {version} (expected {expected})")
+
+
+def cargo_versions(root):
+    import tomllib
+
+    manifest = root / "crates/mc-module/Cargo.toml"
+    lock = root / "Cargo.lock"
+    with manifest.open("rb") as source:
+        package = tomllib.load(source)["package"]
+    with lock.open("rb") as source:
+        packages = tomllib.load(source)["package"]
+    locked = [entry["version"] for entry in packages if entry["name"] == "mc-module"]
+    if package["name"] != "mc-module" or locked != [package["version"]]:
+        raise ValueError("mc-module Cargo.toml and Cargo.lock do not agree")
+    return manifest, lock, package["version"]
+
+
+def set_version(root, version):
+    release_tag(version)
+    manifest, lock, previous = cargo_versions(root)
+    if previous == version:
+        return
+    old = re.escape(previous)
+    edits = []
+    for path, section in ((manifest, r"\[package\]\n(?:(?!\[)[^\n]*\n)*?"),
+                          (lock, r'\[\[package\]\]\nname = "mc-module"\n')):
+        text, changes = re.subn(rf'(?m)^({section}version = "){old}("$)',
+                                rf'\g<1>{version}\2', path.read_text(encoding="utf-8"))
+        if changes != 1:
+            raise ValueError(f"expected exactly one mc-module version to update in {path}")
+        edits.append((path, text))
+    for path, text in edits:
+        path.write_text(text, encoding="utf-8")
+
+
+def version_line(version, revision):
+    release_tag(version)
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("expected a full 40-character Git commit SHA")
+    return f"{BIN} {version} ({revision})"
+
+
+def filename(target):
+    return f"{BIN}-{target}.zip"
+
+
+def executable_name(target):
+    return f"{BIN}.exe" if target.startswith("windows-") else BIN
+
+
+def probe_name(target):
+    return f"{BIN}-{target}.probe.json"
+
+
+def archive_names():
+    archives = {filename(target) for target in TARGETS}
+    return archives | {f"{name}.sha256" for name in archives}
+
+
+def require_names(actual, expected):
+    counts = Counter(actual)
+    missing = expected - counts.keys()
+    extra = counts.keys() - expected
+    duplicates = sorted(name for name, count in counts.items() if count > 1)
+    if missing or extra or duplicates:
+        raise ValueError(f"wrong asset inventory: missing {sorted(missing)}; unexpected {sorted(extra)}; "
+                         f"duplicates {duplicates}")
+
+
+def pack(source, directory, target):
+    directory.mkdir(parents=True, exist_ok=True)
+    member = executable_name(target)
+    with ZipFile(directory / filename(target), "x", ZIP_DEFLATED) as archive:
+        archive.write(source / member, arcname=member)
+
+
+def digest(path):
+    with path.open("rb") as source:
+        sha = hashlib.sha256()
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def sidecar(path, sha):
+    return f"{sha}  {path.name}\n".encode("ascii")
+
+
+def probe_line(program, flag):
+    text = subprocess.check_output([str(program), flag], text=True, timeout=15)
+    if text.count("\n") != 1 or not text.endswith("\n"):
+        raise ValueError(f"{flag} must print exactly one line, got {text!r}")
+    return text[:-1]
+
+
+def parse_fences(fences):
+    match = re.fullmatch(r"mc\.db=([1-9][0-9]*) sessions\.db=([1-9][0-9]*)", fences)
+    if not match:
+        raise ValueError(f"unexpected --print-fences: {fences!r}")
+    return {"mc.db": int(match[1]), "sessions.db": int(match[2])}
+
+
+def verify_target(directory, target, version, revision):
+    expected = version_line(version, revision)
+    path = directory / filename(target)
+    with ZipFile(path) as archive, tempfile.TemporaryDirectory() as scratch:
+        name = executable_name(target)
+        entries = archive.infolist()
+        if len(entries) != 1 or entries[0].filename != name or not entries[0].file_size:
+            raise ValueError(f"{path}: expected only a nonempty {name} at the ZIP root")
+        mode = entries[0].external_attr >> 16
+        if not target.startswith("windows-") and (not stat.S_ISREG(mode) or not mode & stat.S_IXUSR):
+            raise ValueError(f"{path}: expected a regular executable")
+        program = Path(scratch) / name
+        with archive.open(entries[0]) as source, program.open("xb") as destination:
+            shutil.copyfileobj(source, destination)
+        program.chmod(0o755)
+        if target == "darwin-arm64":
+            subprocess.run(["codesign", "--verify", "--strict", str(program)], check=True)
+        reports = probe_line(program, "--version")
+        if reports != expected:
+            raise ValueError(f"{path}: --version reported {reports!r}, expected {expected!r}")
+        fences = probe_line(program, "--print-fences")
+        parse_fences(fences)
+    sha = digest(path)
+    path.with_suffix(".zip.sha256").write_bytes(sidecar(path, sha))
+    (directory / probe_name(target)).write_text(json.dumps({
+        "sha256": sha, "reports": reports, "fences": fences,
+    }) + "\n", encoding="utf-8")
+    print(f"{path.name}: {reports}; {fences}")
+
+
+def assemble(directory, output, version, revision):
+    expected = version_line(version, revision)
+    require_names((path.name for path in directory.iterdir()),
+                  archive_names() | {probe_name(target) for target in TARGETS})
+    reports = stores = None
+    for target in TARGETS:
+        path = directory / filename(target)
+        sha = digest(path)
+        with (directory / probe_name(target)).open(encoding="utf-8") as source:
+            probe = json.load(source)
+        if path.with_suffix(".zip.sha256").read_bytes() != sidecar(path, sha) or probe["sha256"] != sha:
+            raise ValueError(f"{path}: ZIP does not match its checksum and probe record")
+        if probe["reports"] != expected:
+            raise ValueError(f"{path}: probe version does not match {expected!r}")
+        fences = parse_fences(probe["fences"])
+        if stores is not None and stores != fences:
+            raise ValueError(f"{path}: store fences disagree across targets")
+        reports, stores = probe["reports"], fences
+    output.mkdir(parents=True)
+    for name in sorted(archive_names()):
+        shutil.copyfile(directory / name, output / name)
+    manifest = {"requires_core": REQUIRES_CORE, "binaries": {BIN: {"reports": reports}}, "stores": stores}
+    (output / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"Assembled {len(TARGETS)} probed ZIPs, their checksums and the release manifest")
+
+
+def verify_assets(built, downloaded):
+    expected = archive_names() | {MANIFEST}
+    for directory in (built, downloaded):
+        require_names((path.name for path in directory.iterdir() if path.is_file()), expected)
+        require_names((path.name for path in directory.iterdir()), expected)
+    for name in sorted(expected):
+        if not filecmp.cmp(built / name, downloaded / name, shallow=False):
+            raise ValueError(f"downloaded {name} differs from built bytes")
+    print(f"Verified all {len(expected)} downloaded release files by name and content")
+
+
+def verify_draft(release, tag):
+    if release["tagName"] != tag or release["isDraft"] is not True or release["isPrerelease"] is not True:
+        raise ValueError(f"expected a draft prerelease for {tag}")
+    require_names((asset["name"] for asset in release["assets"]), archive_names() | {MANIFEST})
+
+
+def verify_remote_tag(repo, tag, revision):
+    def api(route):
+        return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/{route}"], timeout=30))
+
+    target = api(f"git/ref/tags/{tag}")["object"]
+    # The cut script creates annotated tags, but GitHub also permits lightweight and nested tags.
+    seen = set()
+    while target["type"] == "tag" and target["sha"] not in seen:
+        seen.add(target["sha"])
+        target = api(f"git/tags/{target['sha']}")["object"]
+    if target["type"] != "commit" or target["sha"] != revision:
+        raise ValueError(f"tag {tag} no longer points at {revision}; leaving the release as a draft")
+    print(f"Verified {tag} still points at {revision}")
+
+
+def glibc_requirements(output):
+    # readelf prints Name before Flags for requirements; definitions (exports)
+    # have a different layout and do not determine the runnable glibc floor.
+    names = re.findall(r"^\s*0x[0-9a-f]+:\s+Name: (GLIBC_\S+)\s+Flags:", output, re.M)
+    for name in names:
+        version = re.fullmatch(r"GLIBC_([0-9]+(?:\.[0-9]+)+)", name)
+        if not version or tuple(map(int, version[1].split("."))) > GLIBC_FLOOR:
+            raise ValueError(f"{name} exceeds the GLIBC_{'.'.join(map(str, GLIBC_FLOOR))} floor")
+    return names
+
+
+def check_glibc(binary):
+    output = subprocess.check_output(["readelf", "--wide", "--version-info", "--", str(binary)],
+                                     env=dict(os.environ, LC_ALL="C"), text=True, timeout=30)
+    print(f"{binary}: checked glibc requirements: {', '.join(sorted(set(glibc_requirements(output)))) or 'none'}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    source = commands.add_parser("source")
+    source.add_argument("--tag")
+    bump = commands.add_parser("set-version")
+    bump.add_argument("version")
+    pack_args = commands.add_parser("pack")
+    pack_args.add_argument("source", type=Path)
+    pack_args.add_argument("directory", type=Path)
+    pack_args.add_argument("target", choices=TARGETS)
+    probe_args = commands.add_parser("verify-target")
+    probe_args.add_argument("directory", type=Path)
+    probe_args.add_argument("target", choices=TARGETS)
+    assembly = commands.add_parser("assemble")
+    assembly.add_argument("directory", type=Path)
+    assembly.add_argument("output", type=Path)
+    for command in (probe_args, assembly):
+        command.add_argument("version")
+        command.add_argument("revision")
+    compare = commands.add_parser("verify-assets")
+    compare.add_argument("built", type=Path)
+    compare.add_argument("downloaded", type=Path)
+    draft = commands.add_parser("verify-draft")
+    draft.add_argument("release", type=Path)
+    draft.add_argument("tag")
+    tag = commands.add_parser("verify-remote-tag")
+    tag.add_argument("repo")
+    tag.add_argument("tag")
+    tag.add_argument("revision")
+    glibc = commands.add_parser("check-glibc")
+    glibc.add_argument("binary", type=Path)
+
+    args = parser.parse_args()
+    try:
+        if args.command == "source":
+            _, _, version = cargo_versions(ROOT)
+            release_tag(version)
+            if args.tag is not None:
+                check_tag(version, args.tag)
+            print(version)
+        elif args.command == "set-version":
+            set_version(ROOT, args.version)
+        elif args.command == "pack":
+            pack(args.source, args.directory, args.target)
+        elif args.command == "verify-target":
+            verify_target(args.directory, args.target, args.version, args.revision)
+        elif args.command == "assemble":
+            assemble(args.directory, args.output, args.version, args.revision)
+        elif args.command == "verify-assets":
+            verify_assets(args.built, args.downloaded)
+        elif args.command == "verify-draft":
+            verify_draft(json.loads(args.release.read_text(encoding="utf-8")), args.tag)
+        elif args.command == "verify-remote-tag":
+            verify_remote_tag(args.repo, args.tag, args.revision)
+        elif args.command == "check-glibc":
+            check_glibc(args.binary)
+    except (BadZipFile, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"ck-mc release: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

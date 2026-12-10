@@ -24,7 +24,7 @@ name: Smoke (opencode bring-up on Linux)
 
 on:
   push:
-    branches: [master, main, "train/**"]
+    branches: [master, main, mode3-clean, "train/**"]
   pull_request:
   workflow_dispatch:
 

@@ -207,6 +207,8 @@ test("same-run artifact downloads retry transient failures and guard consumers",
         "ci-rust-windows.yml:rust-windows-lib-probes",
         "ci-rust-windows.yml:rust-windows-lib-timing",
         "ci.yml:rust-mc-module-lib",
+        "ck-mc-release.yml:assemble",
+        "ck-mc-release.yml:publish",
     ]);
     for (const { workflow: current } of allWorkflowDocuments) {
         expect(Object.values(current.jobs).flatMap((job) => job.steps ?? []).filter((step) => step.uses?.startsWith("actions/download-artifact@"))).toEqual([]);

@@ -4,7 +4,7 @@ on:
   push:
     # train/** runs the same checks on a train branch before it is fast-forwarded
     # onto master; required status checks on master are satisfied by that run.
-    branches: [master, main, "train/**"]
+    branches: [master, main, mode3-clean, "train/**"]
   # The nightly run rechecks the Cargo graph pinned by Cargo.lock;
   # workflow_dispatch remains available for an operator-triggered run.
   schedule:
@@ -679,6 +679,30 @@ jobs:
       - name: Test module wire protocol with daemon and mock runner
         run: bash scripts/wire-gate.sh
 
+  rust-mc-module-macos-arm64:
+    name: Rust (mc-module native macOS arm64)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test release features natively
+        run: bash scripts/ci/rust-mc-module-native-test.sh aarch64-apple-darwin
+
+  rust-mc-module-linux-arm64:
+    name: Rust (mc-module native Linux arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned nats-server
+        run: bash scripts/ci/install-nats-server.sh
+      - name: Test release features natively
+        env:
+          MC_REQUIRE_NATS_SERVER: "1"
+        run: bash scripts/ci/rust-mc-module-native-test.sh aarch64-unknown-linux-gnu
+
   rust-clippy:
     name: Rust (clippy)
     runs-on: ubuntu-latest
@@ -841,7 +865,7 @@ jobs:
     name: Rust (crates)
     runs-on: ubuntu-latest
     if: ${{ always() }}
-    needs: [preflight, rust-clippy, rust-lib-archive, rust-mc-module-lib, rust-mc-module-integration, rust-workspace-crates, rust-dashboard]
+    needs: [preflight, rust-clippy, rust-lib-archive, rust-mc-module-lib, rust-mc-module-integration, rust-mc-module-macos-arm64, rust-mc-module-linux-arm64, rust-workspace-crates, rust-dashboard]
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
@@ -859,7 +883,7 @@ jobs:
     name: CI (required)
     runs-on: ubuntu-latest
     if: ${{ always() }}
-    needs: [preflight, check-docs-layout, check-plugin, check-pi-plugin, check-plugin-compat, unit-plugin, unit-pi-plugin, slow-unit, check-dashboard, e2e-opencode, e2e-opencode2, e2e-pi, e2e-omp, e2e-host-opencode, e2e-host-opencode2, e2e-host-opencode2-230-notifications, e2e-host-pi, e2e-host-omp, rust-clippy, rust-lib-archive, rust-mc-module-lib, rust-mc-module-integration, rust-workspace-crates, rust-dashboard, rust-crates]
+    needs: [preflight, check-docs-layout, check-plugin, check-pi-plugin, check-plugin-compat, unit-plugin, unit-pi-plugin, slow-unit, check-dashboard, e2e-opencode, e2e-opencode2, e2e-pi, e2e-omp, e2e-host-opencode, e2e-host-opencode2, e2e-host-opencode2-230-notifications, e2e-host-pi, e2e-host-omp, rust-clippy, rust-lib-archive, rust-mc-module-lib, rust-mc-module-integration, rust-mc-module-macos-arm64, rust-mc-module-linux-arm64, rust-workspace-crates, rust-dashboard, rust-crates]
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun

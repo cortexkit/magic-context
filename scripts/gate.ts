@@ -30,12 +30,14 @@ const aggregates = new Set(["check-plugin", "check-pi-plugin", "rust-crates", "c
 const restoreDists = "./.github/actions/restore-ci-dists";
 const installWorkspace = "./.github/actions/install-workspace";
 const frozenWorkspaceInstall = "bash scripts/ci/install-workspace.sh --frozen-lockfile";
-// Remove these exclusions when build jobs have an approved Docker-compatible engine with Linux/amd64 support.
+// The build servers lack an approved Docker-compatible engine and native macOS/arm64 hosts.
 export const ciOnlyJobs = new Map([
-    ["e2e-opencode", "OpenCode Docker"],
-    ["e2e-opencode2", "OpenCode 2.0.22 Docker"],
-    ["e2e-pi", "Pi Docker"],
-    ["e2e-omp", "Oh My Pi real Docker"],
+    ["e2e-opencode", "OpenCode: no Docker on the build servers"],
+    ["e2e-opencode2", "OpenCode 2.0.22: no Docker on the build servers"],
+    ["e2e-pi", "Pi: no Docker on the build servers"],
+    ["e2e-omp", "Oh My Pi: no Docker on the build servers"],
+    ["rust-mc-module-macos-arm64", "ck-mc: no native macOS arm64 host on the build servers"],
+    ["rust-mc-module-linux-arm64", "ck-mc: no native Linux arm64 host on the build servers"],
 ]);
 const localActions = new Set([
     "actions/checkout@v5",
@@ -358,8 +360,7 @@ async function main() {
     let selected = lanes(mode === "smoke" ? smoke.jobs : workflow.jobs);
     if (mode === "preflight") selected = selected.filter((lane) => lane.id === "preflight");
     for (const [id, label] of ciOnlyJobs) {
-        if (selected.some((lane) => lane.id === id))
-            console.log(`${label}: runs on GitHub CI only: no Docker on the build servers`);
+        if (selected.some((lane) => lane.id === id)) console.log(`${label} (GitHub CI only)`);
     }
     selected = selected.filter((lane) => !ciOnlyJobs.has(lane.id));
     if (part !== "all")
@@ -725,7 +726,7 @@ async function main() {
         `Gate ${mode}: ${results.size - failed.length}/${results.size} lanes passed; ${summary.passed}/${records.length} checks passed; ${summary.seconds.toFixed(1)}s. Results: ${run}/results.json`,
     );
     console.log(
-        "GitHub-only: the Docker lanes listed above, artifact upload/download/wait, cache service, status aggregation, and scheduled upstream-HEAD drift. Local runs use same-checkout producer outputs and the Cargo.lock daemon revision. Slow units run in both modes even on a fast-push checkout. Smoke uses HTTP, not Docker, and runs locally via the smoke target.",
+        "GitHub-only: the lanes listed above, artifact upload/download/wait, cache service, status aggregation, and scheduled upstream-HEAD drift. Local runs use same-checkout producer outputs and the Cargo.lock daemon revision. Slow units run in both modes even on a fast-push checkout. Smoke uses HTTP, not Docker, and runs locally via the smoke target.",
     );
     process.exitCode = failed.length ? 1 : 0;
 }

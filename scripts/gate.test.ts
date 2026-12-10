@@ -366,12 +366,14 @@ test("preflight and CI run the placement tests with their historical Git fixture
     );
 });
 
-test("split full parts partition the CI graph and only the four Docker lanes are CI-only", () => {
+test("split full parts partition CI, excluding Docker and missing native hosts", () => {
     expect([...ciOnlyJobs.keys()].sort()).toEqual([
         "e2e-omp",
         "e2e-opencode",
         "e2e-opencode2",
         "e2e-pi",
+        "rust-mc-module-linux-arm64",
+        "rust-mc-module-macos-arm64",
     ]);
     for (const lane of lanes(workflow.jobs))
         expect(["unit", "native", "host"]).toContain(area(lane.id));

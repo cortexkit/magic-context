@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Exercise the module release checks without signing, publishing or using GitHub."""
+
+import importlib.util
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("ck_mc_release", Path(__file__).with_name("ck-mc-release.py"))
+assert spec and spec.loader
+release = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(release)
+
+SHA = "0123456789abcdef0123456789abcdef01234567"
+VERSION = "1.0.0-alpha3"
+TAG = "ck-mc-v1.0.0-alpha3"
+REPORT = f"ck-mc 1.0.0-alpha3 ({SHA})"
+FENCES = "mc.db=401 sessions.db=23"
+NAMES = {
+    "ck-mc-darwin-arm64.zip", "ck-mc-darwin-arm64.zip.sha256",
+    "ck-mc-linux-x64.zip", "ck-mc-linux-x64.zip.sha256",
+    "ck-mc-linux-arm64.zip", "ck-mc-linux-arm64.zip.sha256",
+    "ck-mc-windows-x64.zip", "ck-mc-windows-x64.zip.sha256",
+    "ck-mc-windows-arm64.zip", "ck-mc-windows-arm64.zip.sha256",
+    "release-manifest.json",
+}
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+
+    def test_version_bump_keeps_cargo_and_lock_in_sync(self):
+        manifest = self.root / "crates/mc-module/Cargo.toml"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('[package]\nname = "mc-module"\nversion = "1.0.0-alpha2"\n', encoding="utf-8")
+        lock = self.root / "Cargo.lock"
+        other = '[[package]]\nname = "other"\nversion = "1.0.0-alpha2"\n'
+        lock.write_text(f'[[package]]\nname = "mc-module"\nversion = "1.0.0-alpha2"\n\n{other}', encoding="utf-8")
+        release.set_version(self.root, VERSION)
+        self.assertIn('version = "1.0.0-alpha3"', manifest.read_text(encoding="utf-8"))
+        self.assertEqual(lock.read_text(encoding="utf-8"),
+                         f'[[package]]\nname = "mc-module"\nversion = "1.0.0-alpha3"\n\n{other}')
+        self.assertEqual(release.cargo_versions(self.root)[2], VERSION)
+
+    def test_tag_equals_cargo_version_not_version_prefix(self):
+        release.check_tag(VERSION, TAG)
+        with self.assertRaisesRegex(ValueError, "does not match Cargo version"):
+            release.check_tag(VERSION, f"{TAG}0")
+        with self.assertRaisesRegex(ValueError, "expected Cargo version"):
+            release.check_tag("0.1.0", "ck-mc-v0.1.0")
+
+    def test_cut_and_tag_workflow_require_the_same_branch(self):
+        script = release.ROOT / "scripts/cut-ck-mc-release.sh"
+        workflow = release.ROOT / ".github/workflows/ck-mc-release.yml"
+        cut_branch = re.search(r"(?m)^release_branch=([^\s]+)$", script.read_text(encoding="utf-8"))
+        tag_branch = re.search(r"RELEASE_BRANCH: \$\{\{ inputs\.release_branch \|\| '([^']+)' \}\}",
+                               workflow.read_text(encoding="utf-8"))
+        assert cut_branch, "missing cut script release branch"
+        assert tag_branch, "missing tag workflow release branch"
+        self.assertEqual(cut_branch[1], tag_branch[1])
+        result = subprocess.run(["bash", str(script), VERSION, "rehearsal-only"], cwd=self.root,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"tag pushes require the release branch {tag_branch[1]}", result.stderr)
+
+    def test_zip_probe_runs_both_flags_and_refuses_wrong_full_version(self):
+        source = self.root / "ck-mc"
+        source.write_text(f'''#!/bin/sh
+case "$1" in
+  --version) printf '%s\\n' '{REPORT}' ;;
+  --print-fences) printf '%s\\n' '{FENCES}' ;;
+  *) exit 99 ;;
+esac
+''', encoding="utf-8")
+        source.chmod(0o755)
+        built = self.root / "built"
+        release.pack(self.root, built, "linux-x64")
+        archive = built / "ck-mc-linux-x64.zip"
+        sidecar = archive.with_suffix(".zip.sha256")
+        source.unlink()  # The probe can only succeed using the extracted member.
+        with self.assertRaisesRegex(ValueError, "--version reported"):
+            release.verify_target(built, "linux-x64", "1.0.0-alpha30", SHA)
+        self.assertFalse(sidecar.exists())
+        release.verify_target(built, "linux-x64", VERSION, SHA)
+        probe = json.loads((built / "ck-mc-linux-x64.probe.json").read_text(encoding="utf-8"))
+        self.assertEqual(probe["reports"], REPORT)
+        self.assertEqual(probe["fences"], FENCES)
+        self.assertTrue(sidecar.is_file())
+
+    def probe_records(self):
+        built = self.root / "built"
+        built.mkdir()
+        for name in sorted(name for name in NAMES if name.endswith(".zip")):
+            path = built / name
+            path.write_bytes(name.encode("ascii"))
+            sha = release.digest(path)
+            path.with_suffix(".zip.sha256").write_bytes(f"{sha}  {name}\n".encode("ascii"))
+            path.with_suffix(".probe.json").write_text(json.dumps({
+                "sha256": sha, "reports": REPORT, "fences": FENCES,
+            }), encoding="utf-8")
+        return built
+
+    def test_manifest_uses_full_probe_and_store_formats(self):
+        built = self.probe_records()
+        output = self.root / "final"
+        release.assemble(built, output, VERSION, SHA)
+        self.assertEqual({path.name for path in output.iterdir()}, NAMES)
+        self.assertEqual(json.loads((output / "release-manifest.json").read_text(encoding="utf-8")), {
+            "requires_core": "0.24.8",
+            "binaries": {"ck-mc": {"reports": REPORT}},
+            "stores": {"mc.db": 401, "sessions.db": 23},
+        })
+
+    def test_manifest_refuses_disagreeing_fences_or_wrong_probe_digest(self):
+        built = self.probe_records()
+        output = self.root / "final"
+        path = built / "ck-mc-windows-arm64.probe.json"
+        probe = json.loads(path.read_text(encoding="utf-8"))
+        for field, value, message in (("fences", "mc.db=401 sessions.db=24", "store fences disagree"),
+                                      ("sha256", "a" * 64, "does not match"),
+                                      ("reports", REPORT.replace(SHA, "b" * 40), "probe version does not match")):
+            with self.subTest(field=field):
+                path.write_text(json.dumps(dict(probe, **{field: value})), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, message):
+                    release.assemble(built, output, VERSION, SHA)
+                self.assertFalse(output.exists())
+
+    def test_draft_requires_exact_asset_names_not_just_a_count(self):
+        assets = [{"name": name} for name in sorted(NAMES)]
+        draft = {"isDraft": True, "isPrerelease": True, "tagName": TAG, "assets": assets}
+        release.verify_draft(draft, TAG)
+        for bad in (assets[:-1] + [{"name": "unrelated.zip"}], assets[:-1] + assets[:1], assets[:-1]):
+            with self.assertRaisesRegex(ValueError, "wrong asset inventory"):
+                release.verify_draft(dict(draft, assets=bad), TAG)
+        with self.assertRaisesRegex(ValueError, "draft prerelease"):
+            release.verify_draft(dict(draft, isPrerelease=False), TAG)
+
+    def test_verify_assets_detects_byte_changes_with_same_length(self):
+        built = self.root / "built"
+        built.mkdir()
+        for name in NAMES:
+            (built / name).write_bytes(b"abc")
+        downloaded = self.root / "downloaded"
+        shutil.copytree(built, downloaded)
+        release.verify_assets(built, downloaded)
+        (downloaded / "ck-mc-linux-x64.zip").write_bytes(b"xyz")
+        with self.assertRaisesRegex(ValueError, "downloaded ck-mc-linux-x64.zip differs"):
+            release.verify_assets(built, downloaded)
+
+    def test_remote_tag_peels_annotated_tag_and_refuses_changed_commit(self):
+        ref = json.dumps({"object": {"type": "tag", "sha": "b" * 40}})
+        for revision in (SHA, "c" * 40):
+            commit = json.dumps({"object": {"type": "commit", "sha": revision}})
+            with patch.object(release.subprocess, "check_output", side_effect=[ref, commit]) as api:
+                if revision == SHA:
+                    release.verify_remote_tag("cortexkit/magic-context", TAG, SHA)
+                else:
+                    with self.assertRaisesRegex(ValueError, "no longer points"):
+                        release.verify_remote_tag("cortexkit/magic-context", TAG, SHA)
+                self.assertEqual(api.call_args_list[0].args[0][-1], f"repos/cortexkit/magic-context/git/ref/tags/{TAG}")
+                self.assertEqual(api.call_args_list[1].args[0][-1], f"repos/cortexkit/magic-context/git/tags/{'b' * 40}")
+
+    def test_glibc_floor_checks_requirements_not_definitions(self):
+        defined = "  0x0010: Rev: 1  Flags: none  Index: 3  Cnt: 1  Name: GLIBC_2.38\n"
+        needs = "  0x0020:   Name: GLIBC_2.28  Flags: none  Version: 2\n"
+        self.assertEqual(release.glibc_requirements(defined + needs), ["GLIBC_2.28"])
+        for version in ("2.28.1", "2.29", "2.38", "ABI_DT_RELR"):
+            with self.assertRaisesRegex(ValueError, "exceeds the GLIBC_2.28 floor"):
+                release.glibc_requirements(defined + needs.replace("2.28", version))
+
+
+if __name__ == "__main__":
+    unittest.main()

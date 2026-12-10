@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Compare database schema versions before replacement, and render-format epoch
 # constants (versions of cached prompt formats) when both revisions declare them.
+# For unreleased commits, build the input with `bash scripts/ck-mc-build.sh` and
+# sign it before staging. For a released version, stage the verified release binary.
 set -euo pipefail
 finished=0
 umask 077
@@ -66,11 +68,8 @@ require_hardened() {
         die "$1 carries the get-task-allow entitlement"
 }
 require_hardened "$staged"
-# A release build strips its debug info with rust-objcopy. When that step fails,
-# cargo only prints a warning and the build still succeeds, so a binary still
-# carrying debug-map (STABS) entries means the strip silently failed: the binary
-# works, but it's larger and carries this machine's build paths. Count before
-# matching, so an nm failure can't read as zero.
+# Debug information can expose build-machine paths. Count debug-map entries
+# before checking the count, so an nm failure can't read as zero.
 require_stripped() {
     local symbols debug_entries
     symbols=$(nm -a "$1" 2>/dev/null) || die "cannot list symbols of $1"

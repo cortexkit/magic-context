@@ -1,0 +1,318 @@
+name: Release ck-mc
+
+on:
+  push:
+    tags: ['ck-mc-v*']
+  workflow_dispatch:
+    inputs:
+      release_branch:
+        description: Branch with exact-commit CI and Smoke results (blank uses the release branch)
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ck-mc-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify release version, source, CI and Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      revision: ${{ steps.source.outputs.revision }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require Cargo tag equality and a tested commit on the release branch
+        id: source
+        shell: bash
+        env:
+          RELEASE_BRANCH: ${{ inputs.release_branch || 'mode3-clean' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          revision=$(git rev-parse --verify HEAD)
+          test "$revision" = "$(git rev-parse --verify "${GITHUB_SHA}^{commit}")"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$GITHUB_REF_TYPE" = tag
+            version=$(python3 scripts/ck-mc-release.py source --tag "$GITHUB_REF_NAME")
+          else
+            version=$(python3 scripts/ck-mc-release.py source)
+          fi
+          git check-ref-format "refs/heads/$RELEASE_BRANCH"
+          if ! git merge-base --is-ancestor "$revision" "refs/remotes/origin/$RELEASE_BRANCH"; then
+            echo "::error::$revision has not landed on $RELEASE_BRANCH"
+            exit 1
+          fi
+          python3 scripts/ci-gate.py --branch "$RELEASE_BRANCH" verify-ck-mc "$revision"
+          printf 'revision=%s\nversion=%s\n' "$revision" "$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build and verify ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-latest
+            host: aarch64-apple-darwin
+          - target: linux-x64
+            runner: ubuntu-latest
+            host: x86_64-unknown-linux-gnu
+            zig_sha256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+            zigbuild_sha256: c636e4f72b6f40a40ddf0414c8c6056f78b87eea3be0edf01f08d65fa028a373
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            host: aarch64-unknown-linux-gnu
+            zig_sha256: 958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f
+            zigbuild_sha256: 5917d5416884cba0f23c2653016f7f2df2ec04e74eb6b259598fecc066f8c429
+          - target: windows-x64
+            runner: windows-latest
+            host: x86_64-pc-windows-msvc
+          - target: windows-arm64
+            runner: windows-11-arm
+            host: aarch64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_TARGET: ${{ matrix.target }}
+      RELEASE_HOST: ${{ matrix.host }}
+      RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+      RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+      RELEASE_DIR: ${{ startsWith(matrix.target, 'linux-') && format('target/{0}/release', matrix.host) || 'target/release' }}
+      RUSTUP_PERMIT_COPY_RENAME: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-${{ matrix.host }}
+      - uses: actions/setup-python@v5
+        if: runner.os == 'macOS'
+        with:
+          python-version: '3.12'
+      - name: Verify native runner and Rust host
+        run: |
+          case "${RELEASE_TARGET##*-}:$RUNNER_ARCH" in
+            arm64:ARM64|x64:X64) ;;
+            *) echo "::error::$RELEASE_TARGET cannot be built natively on $RUNNER_ARCH"; exit 1 ;;
+          esac
+          host=$(rustc --print host-tuple | tr -d '\r')
+          if [[ "$host" != "$RELEASE_HOST" ]]; then
+            echo "::error::$RELEASE_TARGET requires $RELEASE_HOST, found $host"
+            exit 1
+          fi
+          test "$(git rev-parse --verify HEAD)" = "$RELEASE_REVISION"
+          python --version
+
+      - name: Install checksum-pinned Zig and cargo-zigbuild
+        if: runner.os == 'Linux'
+        env:
+          ZIG_VERSION: '0.15.2'
+          CARGO_ZIGBUILD_VERSION: '0.23.0'
+          ZIG_SHA256: ${{ matrix.zig_sha256 }}
+          ZIGBUILD_SHA256: ${{ matrix.zigbuild_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP"
+          zig="zig-${RELEASE_HOST%%-*}-linux-$ZIG_VERSION"
+          zigbuild="cargo-zigbuild-$RELEASE_HOST"
+          curl --proto '=https' --fail --silent --show-error --location --retry 3 -o "$zig.tar.xz" \
+            "https://ziglang.org/download/$ZIG_VERSION/$zig.tar.xz"
+          curl --proto '=https' --fail --silent --show-error --location --retry 3 -o "$zigbuild.tar.xz" \
+            "https://github.com/rust-cross/cargo-zigbuild/releases/download/v$CARGO_ZIGBUILD_VERSION/$zigbuild.tar.xz"
+          sha256sum --check <<EOF
+          $ZIG_SHA256  $zig.tar.xz
+          $ZIGBUILD_SHA256  $zigbuild.tar.xz
+          EOF
+          tar -xJf "$zig.tar.xz"
+          tar -xJf "$zigbuild.tar.xz"
+          printf '%s\n' "$RUNNER_TEMP/$zig" "$RUNNER_TEMP/$zigbuild" >> "$GITHUB_PATH"
+
+      - name: Build the release binary
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            bash scripts/ck-mc-build.sh build "$RELEASE_HOST"
+            python scripts/ck-mc-release.py check-glibc "$RELEASE_DIR/ck-mc"
+          else
+            bash scripts/ck-mc-build.sh build
+          fi
+      - name: Install pinned nats-server
+        if: matrix.target == 'linux-arm64'
+        run: bash scripts/ci/install-nats-server.sh
+      # Preflight already checked every Linux x64 library shard and the
+      # integration job on this exact revision, including in a rehearsal.
+      - name: Test release features natively
+        if: matrix.target != 'linux-x64'
+        env:
+          MC_REQUIRE_NATS_SERVER: ${{ matrix.target == 'linux-arm64' && '1' || '' }}
+        run: |
+          if [[ "$RELEASE_TARGET" != linux-arm64 ]]; then unset MC_REQUIRE_NATS_SERVER; fi
+          bash scripts/ck-mc-build.sh test
+
+      - name: Import Developer ID certificate
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          : "${APPLE_CERTIFICATE:?missing Developer ID certificate}"
+          : "${APPLE_CERTIFICATE_PASSWORD:?missing Developer ID certificate password}"
+          umask 077
+          keychain="$RUNNER_TEMP/ck-mc-release.keychain-db"
+          password=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/ck-mc-release.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/ck-mc-release.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          rm -f "$RUNNER_TEMP/ck-mc-release.p12"
+
+      - name: Sign, package and notarize the exact macOS ZIP
+        if: runner.os == 'macOS'
+        env:
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+        run: |
+          : "${APPLE_API_ISSUER:?missing notary issuer}"
+          : "${APPLE_API_KEY:?missing notary key ID}"
+          : "${APPLE_API_KEY_CONTENT:?missing notary key}"
+          keychain="$RUNNER_TEMP/ck-mc-release.keychain-db"
+          identities=$(security find-identity -v -p codesigning "$keychain")
+          identity=$(awk -F'"' '$2 ~ /^Developer ID Application:/ {print $2}' <<< "$identities")
+          if [[ -z "$identity" || "$identity" == *$'\n'* ]]; then
+            echo '::error::expected exactly one Developer ID Application identity'
+            exit 1
+          fi
+          codesign --force --options runtime --timestamp --identifier ck-mc --keychain "$keychain" \
+            --sign "$identity" "$RELEASE_DIR/ck-mc"
+          codesign --verify --strict "$RELEASE_DIR/ck-mc"
+          python scripts/ck-mc-release.py pack "$RELEASE_DIR" target/release-assets "$RELEASE_TARGET"
+          umask 077
+          key="$RUNNER_TEMP/ck-mc-release.p8"
+          printf '%s\n' "$APPLE_API_KEY_CONTENT" > "$key"
+          unset APPLE_API_KEY_CONTENT
+          result=$(xcrun notarytool submit "target/release-assets/ck-mc-$RELEASE_TARGET.zip" \
+            --key "$key" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" \
+            --output-format json --wait --timeout 30m)
+          status=$(python -c 'import json,sys; print(json.load(sys.stdin)["status"])' <<< "$result")
+          if [[ "$status" != Accepted ]]; then
+            echo "::error::notarization did not accept the macOS ZIP: $status"
+            exit 1
+          fi
+          # A bare Mach-O cannot staple a ticket. Gatekeeper can look it up online.
+
+      - name: Remove signing credentials
+        if: always() && runner.os == 'macOS'
+        run: |
+          rm -f "$RUNNER_TEMP/ck-mc-release.p12" "$RUNNER_TEMP/ck-mc-release.p8"
+          keychain="$RUNNER_TEMP/ck-mc-release.keychain-db"
+          if [[ -f "$keychain" ]]; then security delete-keychain "$keychain"; fi
+
+      - name: Package Linux and Windows ZIPs
+        if: runner.os != 'macOS'
+        run: python scripts/ck-mc-release.py pack "$RELEASE_DIR" target/release-assets "$RELEASE_TARGET"
+      - name: Probe the unpacked binary before checksumming the final ZIP
+        run: python scripts/ck-mc-release.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ck-mc-build-${{ matrix.target }}
+          path: target/release-assets/
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+
+  assemble:
+    name: Generate the release manifest from all five probes
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+      - name: Download the five build artifacts and verify their transport digests
+        shell: bash
+        run: |
+          for target in darwin-arm64 linux-x64 linux-arm64 windows-x64 windows-arm64; do
+            python3 scripts/download-ci-artifact.py --artifact-name "ck-mc-build-$target" --path built-assets --max-wait-minutes 2
+          done
+      - name: Verify the build inventory and checksums, and generate the manifest
+        env:
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: python3 scripts/ck-mc-release.py assemble built-assets release-assets "$RELEASE_VERSION" "$RELEASE_REVISION"
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: ck-mc-release-assets
+          path: release-assets/
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+      # Rehearsals check a round trip through Actions artifact storage. Only a
+      # tag push can create a GitHub Release and exercise its upload API.
+      - name: Download the assembled artifact by immutable ID
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: python3 scripts/download-ci-artifact.py --artifact-id "$ARTIFACT_ID" --path downloaded-assets --max-wait-minutes 2
+      - name: Verify the assembled artifact round trip
+        run: python3 scripts/ck-mc-release.py verify-assets release-assets downloaded-assets
+
+  publish:
+    name: Verify the uploaded draft and publish the prerelease
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [verify, assemble]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+      - name: Download the verified artifact by immutable ID
+        env:
+          ARTIFACT_ID: ${{ needs.assemble.outputs.artifact-id }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/download-ci-artifact.py --artifact-id "$ARTIFACT_ID" --path release-assets --max-wait-minutes 2
+      - name: Create a draft, verify remote bytes and tag, then publish
+        shell: bash
+        env:
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release-assets/* --draft --prerelease --latest=false --verify-tag \
+            --title "ck-mc ${GITHUB_REF_NAME#ck-mc-v}"
+          gh release download "$GITHUB_REF_NAME" --pattern '*' --dir draft-assets
+          python3 scripts/ck-mc-release.py verify-assets release-assets draft-assets
+          gh release view "$GITHUB_REF_NAME" --json tagName,isDraft,isPrerelease,assets > draft.json
+          python3 scripts/ck-mc-release.py verify-draft draft.json "$GITHUB_REF_NAME"
+          python3 scripts/ck-mc-release.py verify-remote-tag "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$RELEASE_REVISION"
+          gh release edit "$GITHUB_REF_NAME" --draft=false --prerelease --latest=false

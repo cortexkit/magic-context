@@ -28,6 +28,12 @@ WAIT_ITEM_TYPES = {
                       "event": (str,), "status": (str,), "conclusion": (str, type(None))},
     "jobs": {"name": (str,), "status": (str,), "conclusion": (str, type(None))},
 }
+CK_MC_REQUIRED_JOBS = {
+    "CI": ("CI (required)", "Rust (mc-module integration)",
+           *(f"Rust (mc-module lib {shard}/4)" for shard in range(1, 5)),
+           "Rust (mc-module native macOS arm64)", "Rust (mc-module native Linux arm64)"),
+    "Smoke": ("opencode HTTP probe (127.0.0.1)", "opencode HTTP probe (0.0.0.0)"),
+}
 
 
 class Undetermined(RuntimeError):
@@ -182,14 +188,31 @@ def verify_release(sha, sleep=time.sleep):
     print(f"Slow unit: completed/success for {sha} (run {slow['id']})", flush=True)
 
 
-def wait_ci(sha, branch, timeout, interval):
+def verify_ck_mc_jobs(workflow, run, jobs):
+    for name in CK_MC_REQUIRED_JOBS[workflow]:
+        outcomes = [(job.get("status"), job.get("conclusion")) for job in jobs if job.get("name") == name]
+        if outcomes != [("completed", "success")]:
+            raise RuntimeError(f"{workflow} job {name}: expected one completed/success, "
+                               f"got {outcomes} (run {run['id']}, {run['head_sha']})")
+
+
+def verify_ck_mc(sha, branch):
+    for workflow in CK_MC_REQUIRED_JOBS:
+        run = latest_run(sha, workflow, branch)
+        if run is None or run.get("status") != "completed":
+            raise RuntimeError(f"{workflow} push for {sha} on {branch} is missing or not completed")
+        verify_ck_mc_jobs(workflow, run, inventory(jobs_route(run["id"]), "jobs"))
+        print(f"{workflow}: required release jobs succeeded for {sha} (run {run['id']})", flush=True)
+
+
+def wait_ci(sha, branch, timeout, interval, workflow="CI"):
     deadline = time.monotonic() + timeout
     retry_delay = READ_RETRY_SECONDS
     client_errors = 0
     last_error = None
     while time.monotonic() < deadline:
         try:
-            run = latest_run(sha, "CI", branch, deadline=deadline)
+            run = latest_run(sha, workflow, branch, deadline=deadline)
             jobs = []
             if run:
                 jobs = inventory(jobs_route(run["id"]), "jobs", deadline=deadline)
@@ -197,7 +220,7 @@ def wait_ci(sha, branch, timeout, interval):
             last_error = error
             client_errors += error.bounded
             if client_errors > HTTP_CLIENT_RETRIES:
-                raise Undetermined(f"CI for {sha}: could not determine the result after "
+                raise Undetermined(f"{workflow} for {sha}: could not determine the result after "
                                    f"{client_errors} GitHub client errors; last read: {error}") from error
             delay = max(interval, retry_delay)
             remaining = deadline - time.monotonic()
@@ -216,22 +239,24 @@ def wait_ci(sha, branch, timeout, interval):
         if run:
             for job in jobs:
                 if job.get("conclusion") not in (None, "success", "skipped", "neutral"):
-                    raise RuntimeError(f"CI job {job['name']}: {job['conclusion']} (run {run['id']}, {sha})")
+                    raise RuntimeError(f"{workflow} job {job['name']}: {job['conclusion']} (run {run['id']}, {sha})")
             if run.get("status") == "completed":
                 if run.get("conclusion") != "success":
-                    raise RuntimeError(f"CI run {run['id']}: {run.get('conclusion')} ({sha})")
-                if branch.startswith("train/check-"):
+                    raise RuntimeError(f"{workflow} run {run['id']}: {run.get('conclusion')} ({sha})")
+                if workflow == "Smoke":
+                    verify_ck_mc_jobs(workflow, run, jobs)
+                elif branch.startswith("train/check-"):
                     verify_slow_jobs(jobs)
-                print(f"CI: completed/success for {sha} (run {run['id']})", flush=True)
+                print(f"{workflow}: completed/success for {sha} (run {run['id']})", flush=True)
                 return
         time.sleep(min(interval, max(0, deadline - time.monotonic())))
     detail = f"; last GitHub read: {last_error}" if last_error else ""
-    raise Undetermined(f"CI for {sha}: could not determine the result (timed out after {timeout:g}s){detail}")
+    raise Undetermined(f"{workflow} for {sha}: could not determine the result (timed out after {timeout:g}s){detail}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("release", "wait"))
+    parser.add_argument("mode", choices=("release", "wait", "wait-smoke", "verify-ck-mc"))
     parser.add_argument("sha")
     parser.add_argument("--branch")
     parser.add_argument("--timeout", type=float, default=7200)
@@ -245,8 +270,12 @@ def main():
         verify_release(args.sha)
     else:
         if not args.branch:
-            parser.error("wait requires --branch")
-        wait_ci(args.sha, args.branch, args.timeout, args.interval)
+            parser.error(f"{args.mode} requires --branch")
+        if args.mode == "verify-ck-mc":
+            verify_ck_mc(args.sha, args.branch)
+        else:
+            wait_ci(args.sha, args.branch, args.timeout, args.interval,
+                    workflow="Smoke" if args.mode == "wait-smoke" else "CI")
 
 
 if __name__ == "__main__":

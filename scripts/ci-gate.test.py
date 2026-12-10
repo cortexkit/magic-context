@@ -22,6 +22,40 @@ SLOW_JOBS = [{"name": f"Slow unit ({mode})", "status": "completed", "conclusion"
 
 
 class GateTests(unittest.TestCase):
+    def test_ck_mc_verifies_named_jobs_on_exact_branch_push(self):
+        branch = "release-line"
+        ci = {"id": 1, "name": "CI", "head_sha": SHA, "head_branch": branch, "event": "push",
+              "status": "completed", "conclusion": "success"}
+        smoke = dict(ci, id=2, name="Smoke (opencode bring-up on Linux)")
+        runs = [ci, smoke, dict(ci, id=3, event="pull_request"), dict(smoke, id=4, head_sha="b" * 40),
+                dict(ci, id=5, head_branch="master")]
+        ci_jobs = [{"status": "completed", "conclusion": "success", "name": name} for name in (
+            "CI (required)", "Rust (mc-module integration)", "Rust (mc-module lib 1/4)",
+            "Rust (mc-module lib 2/4)", "Rust (mc-module lib 3/4)", "Rust (mc-module lib 4/4)",
+            "Rust (mc-module native macOS arm64)", "Rust (mc-module native Linux arm64)",
+        )]
+        smoke_jobs = [{"status": "completed", "conclusion": "success", "name": name} for name in (
+            "opencode HTTP probe (127.0.0.1)", "opencode HTTP probe (0.0.0.0)",
+        )]
+        for route, bad_jobs, failing_job in (
+            (gate.jobs_route(1), ci_jobs[:-1] + [dict(ci_jobs[-1], conclusion="skipped")], "native Linux arm64"),
+            (gate.jobs_route(2), smoke_jobs[:-1], "0.0.0.0"),
+            (gate.jobs_route(2), smoke_jobs + smoke_jobs[:1], "127.0.0.1"),
+            (None, [], None),
+        ):
+            with self.subTest(route=route, failing_job=failing_job):
+                jobs = {gate.jobs_route(1): ci_jobs, gate.jobs_route(2): smoke_jobs}
+                if route:
+                    jobs[route] = bad_jobs
+                with patch.object(gate, "inventory", side_effect=lambda path, key, **_: (
+                        runs if key == "workflow_runs" else jobs[path])):
+                    if failing_job:
+                        with self.assertRaises(RuntimeError) as error:
+                            gate.verify_ck_mc(SHA, branch)
+                        self.assertIn(failing_job, str(error.exception))
+                    else:
+                        gate.verify_ck_mc(SHA, branch)
+
     def test_latest_run_excludes_wrong_sha_branch_event_and_name(self):
         good = {"id": 1, "name": "CI", "head_sha": SHA, "head_branch": "train/check-pr-123", "event": "push"}
         runs = [good, dict(good, id=2), dict(good, id=3, head_sha="b" * 40),
