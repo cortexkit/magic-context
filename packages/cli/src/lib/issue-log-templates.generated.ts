@@ -1771,6 +1771,7 @@ const TEMPLATE_DATA = [
 "ck-mc: session: reading its move fence failed; no move floor is known",
 "ck-mc: session: summaries wait because the runner held back a request",
 "ck-mc: the user file was not converted to the managed settings' shape",
+"ck-mc: turn two: dropped a held input because its memory pack changed",
 "flushed drops under a signed-thinking hold: stripping signed thinking",
 "latest-turn thinking recovery: cleared a rejection that names no turn",
 "message FTS reconciliation using the serving thread: request-deadline",
