@@ -73,7 +73,7 @@ async fn live_turn_two_rechecks_the_pack_after_its_reply_and_counts_skips() {
         let live = Live::default();
         let mut run = tokio::spawn({
             let (client, db, live) = (client.clone(), db.clone(), live.clone());
-            async move { run_live(client.as_ref(), &db, &job, Arc::default(), live).await }
+            async move { run_live(client.as_ref(), &db, &job, Arc::default(), live, None).await }
         });
         tokio::select! {
             _ = client.read_started.notified() => {},
@@ -118,7 +118,7 @@ async fn a_new_second_turn_cannot_send_facts_from_the_previous_pack() {
         crate::memory_levels::Authority::from_context(&context).as_ref(),
     );
     assert_eq!(
-        run_live(&client, &db, &job, Arc::default(), live).await,
+        run_live(&client, &db, &job, Arc::default(), live, None).await,
         Outcome::Skipped("memory_pack_changed")
     );
     assert!(client.sends.lock().unwrap().is_empty());
@@ -215,6 +215,7 @@ fn job(child_harness: &str) -> Job {
 
 fn stored(carrier: &Carrier) -> StageRow {
     StageRow {
+        project: carrier.project.clone().unwrap_or_default(),
         session: carrier.owner.clone(),
         harness: carrier.harness.clone(),
         carrier: carrier.name(),
@@ -1735,8 +1736,8 @@ async fn never_ran_fact_check_forgets_its_unrun_ledger_entry() {
             input: "Releases need two reviewers.".into(),
         };
         assert!(matches!(
-            resolver.check("decision", &check).await.unwrap(),
-            Err(Stopped::AccountWait(_, false))
+            resolver.check("decision", &check, true).await.unwrap(),
+            Err(Stopped::AccountWait(_))
         ));
         let checks: i64 = db.with_connection(|conn| {
             conn.query_row("SELECT COUNT(*) FROM memory_check_attempts", [], |row| {
@@ -1809,9 +1810,8 @@ async fn account_wait_fact_check_stops_the_stage_and_forgets_the_check() {
             pairs: Vec::new(),
             input: "Releases need two reviewers.".into(),
         };
-        match resolver.check("decision", &check).await.unwrap() {
-            Err(Stopped::AccountWait(wait, false)) => assert_eq!(wait.send, SendKind::FactCheck),
-            Err(Stopped::AccountWait(_, true)) => panic!("the check was not stopped"),
+        match resolver.check("decision", &check, true).await.unwrap() {
+            Err(Stopped::AccountWait(wait)) => assert_eq!(wait.send, SendKind::FactCheck),
             Err(Stopped::Unknown { .. }) => panic!("an unknown outcome"),
             Err(Stopped::Session | Stopped::NeedsRunner) => panic!("this check was not stopped"),
             Ok(verdict) => panic!("judged as {verdict:?}"),

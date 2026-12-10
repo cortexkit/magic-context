@@ -246,7 +246,7 @@ pub enum Resolution {
 /// receipt already under `key` wins.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve(
-    conn: &mut Connection,
+    tx: &Transaction<'_>,
     key: &str,
     project: &str,
     fact_id: i64,
@@ -257,11 +257,10 @@ pub fn resolve(
     memory_id: Option<i64>,
     mapping: Option<Value>,
 ) -> Result<Receipt, Error> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(existing) = read_receipt(&tx, key)? {
+    if let Some(existing) = read_receipt(tx, key)? {
         return Ok(existing);
     }
-    check_reservation(&tx, reservation)?;
+    check_reservation(tx, reservation)?;
     let request = Request {
         key,
         project,
@@ -269,14 +268,14 @@ pub fn resolve(
         operation,
     };
     let receipt = match resolution {
-        Resolution::Retryable => failure(&tx, &request, reason, true)?,
+        Resolution::Retryable => failure(tx, &request, reason, true)?,
         Resolution::Covered | Resolution::Pending => {
             let state = if resolution == Resolution::Covered {
                 "covered"
             } else {
                 "decided_pending"
             };
-            let receipt = record(&tx, &request, Receipt::new(state, reason, memory_id, None))?;
+            let receipt = record(tx, &request, Receipt::new(state, reason, memory_id, None))?;
             if let Some(mapping) = mapping {
                 tx.execute(
                     "UPDATE memory_pending_facts SET mapping_json = ?1 WHERE id = ?2",
@@ -286,7 +285,6 @@ pub fn resolve(
             receipt
         }
     };
-    tx.commit()?;
     Ok(receipt)
 }
 
@@ -370,19 +368,21 @@ fn carry_evidence(tx: &Transaction, snapshot: &Value) -> rusqlite::Result<()> {
 /// conflict links the two memories and advances the other one's revision.
 /// Admission changes no existing text, so it writes no mutation-log row.
 pub fn admit(conn: &mut Connection, admission: &Admission<'_>) -> Result<Receipt, Error> {
-    admit_as(conn, admission, None)
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let receipt = admit_as(&tx, admission, None)?;
+    tx.commit()?;
+    Ok(receipt)
 }
 
 pub(super) fn admit_as(
-    conn: &mut Connection,
+    tx: &Transaction<'_>,
     admission: &Admission<'_>,
     reader: Option<&Reader>,
 ) -> Result<Receipt, Error> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(existing) = read_receipt(&tx, admission.key)? {
+    if let Some(existing) = read_receipt(tx, admission.key)? {
         return Ok(existing);
     }
-    check_reservation(&tx, admission.reservation)?;
+    check_reservation(tx, admission.reservation)?;
     let request = Request {
         key: admission.key,
         project: admission.project,
@@ -407,20 +407,20 @@ pub(super) fn admit_as(
             crate::memory_levels::new_row_id(admission.category, admission.authority)
         else {
             break 'decide record(
-                &tx,
+                tx,
                 &request,
                 Receipt::new("retryable", NOT_IN_PROFILE, None, None),
             )?;
         };
         if !admission.memory_enabled {
-            break 'decide pending(&tx, "memory_disabled", None)?;
+            break 'decide pending(tx, "memory_disabled", None)?;
         }
         if admission.content.trim().is_empty() {
-            break 'decide pending(&tx, "empty_content", None)?;
+            break 'decide pending(tx, "empty_content", None)?;
         }
         let target = match (admission.conflict_target.filter(|_| conflict), reader) {
-            (Some(id), Some(reader)) => crate::memory_writes::get_agent_memory(&tx, id, reader)?,
-            (Some(id), None) => get_memory(&tx, id)?,
+            (Some(id), Some(reader)) => crate::memory_writes::get_agent_memory(tx, id, reader)?,
+            (Some(id), None) => get_memory(tx, id)?,
             (None, _) => None,
         };
         if conflict
@@ -430,11 +430,11 @@ pub(super) fn admit_as(
                     || target.status == "archived"
             })
         {
-            break 'decide pending(&tx, "conflict_target", None)?;
+            break 'decide pending(tx, "conflict_target", None)?;
         }
         if !admission.auto_promote {
             break 'decide pending(
-                &tx,
+                tx,
                 "auto_promote_disabled",
                 target.as_ref().map(|target| target.id),
             )?;
@@ -450,12 +450,12 @@ pub(super) fn admit_as(
                 kind: "project".into(),
                 id: admission.project.to_owned(),
             });
-        let matched = memory_by_hash_at(&tx, &owner, &category_id, &hash)?;
+        let matched = memory_by_hash_at(tx, &owner, &category_id, &hash)?;
         if let Some(archived) = matched
             .as_ref()
             .filter(|matched| matched.status == "archived")
         {
-            break 'decide pending(&tx, "archived_match", Some(archived.id))?;
+            break 'decide pending(tx, "archived_match", Some(archived.id))?;
         }
         if matched.is_none() {
             let cross: Option<i64> = tx
@@ -468,20 +468,20 @@ pub(super) fn admit_as(
                 )
                 .optional()?;
             if let Some(cross) = cross {
-                break 'decide pending(&tx, "cross_category_match", Some(cross))?;
+                break 'decide pending(tx, "cross_category_match", Some(cross))?;
             }
         }
         if let (Some(target), Some(matched)) = (&target, &matched) {
             if target.id == matched.id {
-                break 'decide pending(&tx, "self_conflict", Some(target.id))?;
+                break 'decide pending(tx, "self_conflict", Some(target.id))?;
             }
         }
         let before = match &matched {
-            Some(matched) => history_snapshot(&tx, matched.id)?,
+            Some(matched) => history_snapshot(tx, matched.id)?,
             None => None,
         };
         let conflict_before = match &target {
-            Some(target) => history_snapshot(&tx, target.id)?,
+            Some(target) => history_snapshot(tx, target.id)?,
             None => None,
         };
         let memory_id = match &matched {
@@ -500,7 +500,7 @@ pub(super) fn admit_as(
                 // A workspace memory is owned by the workspace, with this
                 // project recorded as its source project, as a workspace
                 // memory the agent writes with its memory tool is.
-                let ordinals = fact_ordinals(&tx, admission.fact_id)?;
+                let ordinals = fact_ordinals(tx, admission.fact_id)?;
                 let placer = crate::memory_levels::Placer {
                     authority: admission.authority,
                     ordinals: &ordinals,
@@ -512,7 +512,7 @@ pub(super) fn admit_as(
                     admission.category,
                 )?;
                 let memory = insert_memory(
-                    &tx,
+                    tx,
                     &new_row,
                     admission.project,
                     admission.category,
@@ -523,9 +523,9 @@ pub(super) fn admit_as(
                 )?;
                 // The text's own end date wins over its category's default.
                 if let Some(date) = admission.expires {
-                    set_end_date(&tx, memory.id, date)?;
+                    set_end_date(tx, memory.id, date)?;
                 }
-                crate::memory_line::stamp(&tx, memory.id, admission.line)?;
+                crate::memory_line::stamp(tx, memory.id, admission.line)?;
                 memory.id
             }
         };
@@ -554,20 +554,20 @@ pub(super) fn admit_as(
             None,
         );
         receipt.inserted = Some(matched.is_none());
-        let receipt = record(&tx, &request, receipt)?;
+        let receipt = record(tx, &request, receipt)?;
         for snapshot in [&before, &conflict_before].into_iter().flatten() {
-            carry_evidence(&tx, snapshot)?;
+            carry_evidence(tx, snapshot)?;
         }
         let mut befores = vec![before];
-        let mut afters = vec![history_snapshot(&tx, memory_id)?];
+        let mut afters = vec![history_snapshot(tx, memory_id)?];
         if let Some(target) = &target {
             befores.push(conflict_before);
-            afters.push(history_snapshot(&tx, target.id)?);
+            afters.push(history_snapshot(tx, target.id)?);
         }
         let mut sources: Vec<i64> = matched.iter().map(|matched| matched.id).collect();
         sources.extend(target.iter().map(|target| target.id));
         let decision = record_history(
-            &tx,
+            tx,
             &History {
                 key: admission.key,
                 project: admission.project,
@@ -588,7 +588,6 @@ pub(super) fn admit_as(
         )?;
         receipt
     };
-    tx.commit()?;
     Ok(receipt)
 }
 
@@ -632,27 +631,24 @@ pub(super) fn sources(
 /// spends an attempt (a compare-and-swap loss, a check transport failure),
 /// otherwise the fact stays pending (a gate or check refusal).
 pub fn revision_failed(
-    conn: &mut Connection,
+    tx: &Transaction<'_>,
     decision: &Revision,
     fact_id: i64,
     reservation: Option<&Reservation>,
     reason: &str,
     retryable: bool,
 ) -> Result<Receipt, Error> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(existing) = read_receipt(&tx, &decision.key)? {
+    if let Some(existing) = read_receipt(tx, &decision.key)? {
         return Ok(existing);
     }
-    check_reservation(&tx, reservation)?;
+    check_reservation(tx, reservation)?;
     let request = Request {
         key: &decision.key,
         project: &decision.project,
         fact_id: Some(fact_id),
         operation: &decision.action,
     };
-    let receipt = failure(&tx, &request, reason, retryable)?;
-    tx.commit()?;
-    Ok(receipt)
+    Ok(failure(tx, &request, reason, retryable)?)
 }
 
 /// The safety assessment a survivor inherits: true when any source is, false
@@ -716,8 +712,9 @@ pub fn commit_revision(
     authority: Option<&crate::memory_levels::Authority>,
     line: Option<&crate::memory_line::Line>,
 ) -> Result<Receipt, Error> {
-    commit_revision_as(
-        conn,
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let receipt = commit_revision_as(
+        &tx,
         decision,
         plan,
         fact_id,
@@ -725,12 +722,14 @@ pub fn commit_revision(
         authority,
         line,
         None,
-    )
+    )?;
+    tx.commit()?;
+    Ok(receipt)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn commit_revision_as(
-    conn: &mut Connection,
+    tx: &Transaction<'_>,
     decision: &Revision,
     plan: &Plan,
     fact_id: i64,
@@ -739,18 +738,17 @@ pub(super) fn commit_revision_as(
     line: Option<&crate::memory_line::Line>,
     reader: Option<&Reader>,
 ) -> Result<Receipt, Error> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(existing) = read_receipt(&tx, &decision.key)? {
+    if let Some(existing) = read_receipt(tx, &decision.key)? {
         return Ok(existing);
     }
-    check_reservation(&tx, reservation)?;
+    check_reservation(tx, reservation)?;
     let request = Request {
         key: &decision.key,
         project: &decision.project,
         fact_id: Some(fact_id),
         operation: &decision.action,
     };
-    let current = sources(&tx, &decision.expected, reader)?;
+    let current = sources(tx, &decision.expected, reader)?;
     let moved = current.len() != decision.expected.len()
         || decision.expected.iter().any(|(id, revision)| {
             !current.iter().any(|source| {
@@ -761,29 +759,23 @@ pub(super) fn commit_revision_as(
             })
         });
     if moved {
-        let receipt = failure(&tx, &request, "cas_loss", true)?;
-        tx.commit()?;
-        return Ok(receipt);
+        return Ok(failure(tx, &request, "cas_loss", true)?);
     }
     // The gates refuse this before any check is sent; a merge never joins
     // memories filed at different levels.
     if decision.action == "merge" && mixed_levels(&current) {
-        let receipt = failure(&tx, &request, "merge_mixed_levels", false)?;
-        tx.commit()?;
-        return Ok(receipt);
+        return Ok(failure(tx, &request, "merge_mixed_levels", false)?);
     }
     // A replacement's sources must share one owner, which the new row takes.
     let owner = if decision.action == "replaces" {
         let ids: Vec<i64> = current.iter().map(|source| source.id).collect();
-        match crate::memory_levels::merge_owner(&tx, &ids) {
+        match crate::memory_levels::merge_owner(tx, &ids) {
             Ok(owner) => owner,
             Err(error)
                 if crate::memory_levels::refusal_code(&error).as_deref()
                     == Some("merge_owner_mismatch") =>
             {
-                let receipt = failure(&tx, &request, "merge_owner_mismatch", false)?;
-                tx.commit()?;
-                return Ok(receipt);
+                return Ok(failure(tx, &request, "merge_owner_mismatch", false)?);
             }
             Err(error) => return Err(error.into()),
         }
@@ -792,24 +784,21 @@ pub(super) fn commit_revision_as(
     };
     let mut before: Vec<Option<Value>> = Vec::new();
     for source in &current {
-        before.push(history_snapshot(&tx, source.id)?);
+        before.push(history_snapshot(tx, source.id)?);
     }
     let line = if decision.action == "merge" {
         crate::memory_line::shared(
-            &tx,
+            tx,
             &current.iter().map(|source| source.id).collect::<Vec<_>>(),
         )?
     } else {
         line.cloned()
     };
     let survivor =
-        get_memory(&tx, decision.survivor)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        get_memory(tx, decision.survivor)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     let source_ids: Vec<i64> = current.iter().map(|source| source.id).collect();
-    if !crate::memory_writes::background_category_allowed(&tx, &source_ids, &survivor.category_id)?
-    {
-        let receipt = failure(&tx, &request, "category_visibility_widened", false)?;
-        tx.commit()?;
-        return Ok(receipt);
+    if !crate::memory_writes::background_category_allowed(tx, &source_ids, &survivor.category_id)? {
+        return Ok(failure(tx, &request, "category_visibility_widened", false)?);
     }
     let survivor_importance: Option<i64> = tx.query_row(
         "SELECT importance FROM memories WHERE id = ?1",
@@ -817,7 +806,7 @@ pub(super) fn commit_revision_as(
         |row| row.get(0),
     )?;
     let safety = inherited_safety(
-        &tx,
+        tx,
         &current.iter().map(|source| source.id).collect::<Vec<_>>(),
         if decision.action == "replaces" {
             Some(50)
@@ -848,7 +837,7 @@ pub(super) fn commit_revision_as(
             ),
         )?;
         let inserted = insert_memory(
-            &tx,
+            tx,
             &new_row,
             &decision.project,
             &survivor.category,
@@ -862,7 +851,7 @@ pub(super) fn commit_revision_as(
             params![inserted.id, expires],
         )?;
         if let Some(date) = &decision.expires {
-            set_end_date(&tx, inserted.id, date)?;
+            set_end_date(tx, inserted.id, date)?;
         }
         inserted.id
     } else {
@@ -904,21 +893,21 @@ pub(super) fn commit_revision_as(
                 params![source.id],
             )?;
             update_content(
-                &tx,
+                tx,
                 source.id,
                 &decision.final_text,
                 &normalized_hash(&decision.final_text),
             )?;
             if let Some(date) = &decision.expires {
-                set_end_date(&tx, source.id, date)?;
+                set_end_date(tx, source.id, date)?;
             }
         } else {
-            let row = get_memory(&tx, source.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let row = get_memory(tx, source.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             tx.execute(
                 "UPDATE memories SET revision = revision + 1 WHERE id = ?1",
                 params![source.id],
             )?;
-            archive(&tx, &row, Some(&decision.action))?;
+            archive(tx, &row, Some(&decision.action))?;
             tx.execute(
                 "DELETE FROM memory_embeddings WHERE memory_id = ?1",
                 params![source.id],
@@ -967,23 +956,23 @@ pub(super) fn commit_revision_as(
             }
         }
     }
-    crate::memory_line::stamp(&tx, survivor_id, line.as_ref())?;
-    crate::memory_writes::inherit_sensitivity(&tx, survivor_id, &source_ids)?;
+    crate::memory_line::stamp(tx, survivor_id, line.as_ref())?;
+    crate::memory_writes::inherit_sensitivity(tx, survivor_id, &source_ids)?;
     let mut after: Vec<Option<Value>> = Vec::new();
     for source in &current {
-        after.push(history_snapshot(&tx, source.id)?);
+        after.push(history_snapshot(tx, source.id)?);
     }
     if !current.iter().any(|source| source.id == survivor_id) {
         before.push(None);
-        after.push(history_snapshot(&tx, survivor_id)?);
+        after.push(history_snapshot(tx, survivor_id)?);
     }
     let receipt = record(
-        &tx,
+        tx,
         &request,
         Receipt::new("applied", &decision.action, Some(survivor_id), Some("live")),
     )?;
     let history = record_history(
-        &tx,
+        tx,
         &History {
             key: &decision.key,
             project: &decision.project,
@@ -1002,7 +991,6 @@ pub(super) fn commit_revision_as(
         "UPDATE memory_journal SET before_json = ?2, after_json = ?2 WHERE decision_key = ?1",
         params![decision.key, history_json(&history)],
     )?;
-    tx.commit()?;
     Ok(receipt)
 }
 

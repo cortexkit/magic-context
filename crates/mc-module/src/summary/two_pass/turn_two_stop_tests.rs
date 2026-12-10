@@ -110,43 +110,63 @@ async fn reserve_for_recovery(db: &ContextDb, job: &Job, order: i64) -> String {
 }
 
 #[tokio::test(start_paused = true)]
-async fn stop_session_suppresses_b_fresh_send_while_b_recovers_a_without_touching_a() {
+async fn stop_session_stops_b_without_settling_a_saved_reply() {
     let (_dir, db, a) = store_with_candidates();
-    let db = Arc::new(db);
     let staged = reserve_for_recovery(&db, &a, 1).await;
-    let b = other_publication(&db, &a);
+    let reply = run::Reply {
+        text: json!({"result":{"step":"turn_two","decisions":[
+            {"fact_id":1,"action":"new","check":"new fact"},
+            {"fact_id":2,"action":"new","check":"new fact"}
+        ]}})
+        .to_string(),
+        length_capped: false,
+        steps: None,
+    };
+    db.with_connection(|conn| record_reply(conn, &staged, &Carrier::of(&a), &reply))
+        .unwrap();
+    let mut b = other_publication(&db, &a);
     let b_fact = candidate(
         &db,
         &b,
         "The other chat's candidate waits for its own turn.",
     );
-    let mut runner = Client::new(
-        vec![active()],
-        vec![new_reply(&[1, 2]), new_reply(&[b_fact])],
+    // Stop B during preparation, before it dispatches a fresh send.
+    b.authority = Some(super::super::workspace_tests::authority(Some("stop-b")));
+    let mut runner = Client::new(vec![active()], vec![new_reply(&[b_fact])]);
+    runner.hold_workspace = true;
+    let (db, runner, sessions) = (
+        Arc::new(db),
+        Arc::new(runner),
+        Arc::new(Sessions::default()),
     );
-    runner.hold_result = true;
-    let (runner, sessions) = (Arc::new(runner), Arc::new(Sessions::default()));
     let mut work = tokio::spawn({
         let (db, runner, sessions, b) = (db.clone(), runner.clone(), sessions.clone(), b.clone());
         async move { run_tracked(runner.as_ref(), &db, &b, sessions).await }
     });
     tokio::select! {
-        () = runner.read_started.notified() => {},
-        result = &mut work => panic!("expected reattachment, got {result:?}"),
+        () = runner.workspace_started.notified() => {},
+        result = &mut work => panic!("expected preparation, got {result:?}"),
     }
-    assert_eq!(runner.sends.lock().unwrap()[0].1.send_id, staged);
-    assert!(sessions
-        .stop(b.owner.clone(), "stop-b".into())
-        .await
-        .items
-        .is_empty());
-    runner.result_release.notify_one();
-    tokio::select! {
-        outcome = &mut work => assert_eq!(outcome.unwrap(), Outcome::Stopped),
-        () = runner.read_started.notified() => panic!("the stopped job started another send"),
-    }
-    assert_eq!(runner.sends.lock().unwrap().len(), 1);
+    assert_eq!(
+        sessions
+            .stop(b.owner.clone(), "stop-b".into())
+            .await
+            .items
+            .len(),
+        1
+    );
+    runner.workspace_release.notify_one();
+    assert_eq!(work.await.unwrap(), Outcome::Stopped);
+    assert!(runner.sends.lock().unwrap().is_empty());
     assert!(runner.cancels.lock().unwrap().is_empty());
+    assert_eq!(ledger(&db).0[0], ("in_flight".into(), 0, Some(staged)));
+    let upkeep = crate::module::Module::new(
+        Client::new(vec![active()], vec![]),
+        crate::pass::Settings::default(),
+        Some(ContextDb::open(&db.path).unwrap()),
+        None,
+    );
+    upkeep.run_upkeep_at(crate::memory_writes::now_ms()).await;
     assert_eq!(
         ledger(&db).0,
         [
@@ -192,7 +212,7 @@ async fn stop_session_lists_b_when_its_fresh_memory_step_is_preparing() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn stop_session_stops_later_a_stages_in_b_job_but_b_can_still_send() {
+async fn stop_session_stops_later_a_stages_but_b_can_still_send() {
     let (_dir, db, a) = store_with_candidates();
     let db = Arc::new(db);
     let first = reserve_for_recovery(&db, &a, 1).await;
@@ -203,23 +223,29 @@ async fn stop_session_stops_later_a_stages_in_b_job_but_b_can_still_send() {
     let b = other_publication(&db, &later_a);
     let b_fact = candidate(&db, &b, "The other chat still files this fact.");
     let (runner, sessions) = (
-        cancellable(vec![active_run(), new_reply(&[b_fact])]),
+        cancellable(vec![active_run()]),
         Arc::new(Sessions::default()),
     );
     let mut work = tokio::spawn({
         let (db, runner, sessions) = (db.clone(), runner.clone(), sessions.clone());
-        async move { run_tracked(runner.as_ref(), &db, &b, sessions).await }
+        async move { run_tracked(runner.as_ref(), &db, &a, sessions).await }
     });
     waiting_for(&runner, 1, &mut work).await;
     assert_eq!(runner.sends.lock().unwrap()[0].1.send_id, first);
-    let reply = sessions.stop(a.owner.clone(), "stop-a".into()).await;
+    let reply = sessions.stop(later_a.owner.clone(), "stop-a".into()).await;
     assert_eq!(reply.items.len(), 1);
     assert_eq!(reply.items[0].outcome, "stopped");
-    assert_eq!(work.await.unwrap(), Outcome::Resolved);
-    let sends = runner.sends.lock().unwrap();
-    assert_eq!(sends.len(), 2);
-    assert_ne!(sends[1].1.send_id, second);
-    assert_eq!(sends[1].0.session.session, "other-summary");
+    assert_eq!(work.await.unwrap(), Outcome::Stopped);
+    assert_eq!(runner.sends.lock().unwrap().len(), 1);
+    let next = Client::new(vec![active()], vec![new_reply(&[b_fact])]);
+    assert_eq!(
+        run_tracked(&next, &db, &b, sessions).await,
+        Outcome::Resolved
+    );
+    assert_eq!(
+        next.sends.lock().unwrap()[0].0.session.session,
+        "other-summary"
+    );
     assert_eq!(
         ledger(&db).0[(next_a - 1) as usize],
         ("in_flight".into(), 0, Some(second))
@@ -282,7 +308,7 @@ async fn stop_session_memory_deadline_three_times_is_pinned_without_a_stop() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn stop_session_one_job_three_chats_two_stops() {
+async fn stop_session_three_chats_stop_only_the_active_owner() {
     for reached_b in [false, true] {
         let (_dir, db, a) = store_with_candidates();
         let db = Arc::new(db);
@@ -294,20 +320,23 @@ async fn stop_session_one_job_three_chats_two_stops() {
         c.owner.session = "third".into();
         c.continuation.child.session.session = "third-summary".into();
         let c_fact = candidate(&db, &c, "Chat C files this fact.");
-        let mut results = if reached_b {
-            vec![new_reply(&[1, 2]), active_run()]
-        } else {
-            vec![active_run()]
-        };
-        results.push(new_reply(&[c_fact]));
-        let runner = cancellable(results);
         let sessions = Arc::new(Sessions::default());
+        if reached_b {
+            let earlier = Client::new(vec![active()], vec![new_reply(&[1, 2])]);
+            assert_eq!(recover(&earlier, &db, &a).await.unwrap(), None);
+            assert_eq!(earlier.sends.lock().unwrap()[0].1.send_id, stage_a);
+        }
+        let owner = if reached_b { b.clone() } else { a.clone() };
+        let runner = cancellable(vec![active_run()]);
         let (db_run, runner_run, sessions_run) = (db.clone(), runner.clone(), sessions.clone());
         let mut work = tokio::spawn(async move {
-            run_tracked(runner_run.as_ref(), &db_run, &c, sessions_run).await
+            run_tracked(runner_run.as_ref(), &db_run, &owner, sessions_run).await
         });
-        waiting_for(&runner, if reached_b { 2 } else { 1 }, &mut work).await;
-        assert_eq!(runner.sends.lock().unwrap()[0].1.send_id, stage_a);
+        waiting_for(&runner, 1, &mut work).await;
+        assert_eq!(
+            runner.sends.lock().unwrap()[0].1.send_id,
+            if reached_b { &stage_b } else { &stage_a }.as_str()
+        );
         let (reply_a, reply_b) = tokio::join!(biased;
             sessions.stop(a.owner.clone(), "stop-a".into()),
             sessions.stop(b.owner.clone(), "stop-b".into()),
@@ -321,24 +350,19 @@ async fn stop_session_one_job_three_chats_two_stops() {
         assert_eq!(active_reply.items.len(), 1);
         assert_eq!(active_reply.items[0].outcome, "stopped");
         assert_eq!(active_reply.items[0].id.as_deref(), Some("run"));
-        let outcome = work.await.unwrap();
-        let triggered: Vec<_> = runner
-            .sends
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(child, request)| (child.session.session.clone(), request.send_id.clone()))
-            .collect();
-        assert_eq!(
-            triggered.iter().any(|(_, id)| id == &stage_b),
-            reached_b,
-            "B's stage must not start after B's stop"
-        );
-        assert_eq!(triggered.len(), if reached_b { 3 } else { 2 });
-        assert_eq!(triggered.last().unwrap().0, "third-summary");
-        assert_eq!(outcome, Outcome::Resolved);
+        assert_eq!(work.await.unwrap(), Outcome::Stopped);
+        assert_eq!(runner.sends.lock().unwrap().len(), 1);
         assert_eq!(*runner.cancels.lock().unwrap(), ["run"]);
         assert_eq!(sessions.stage_resting(&stage_b), reached_b);
+        let fresh = Client::new(vec![active()], vec![new_reply(&[c_fact])]);
+        assert_eq!(
+            run_tracked(&fresh, &db, &c, sessions.clone()).await,
+            Outcome::Resolved
+        );
+        assert_eq!(
+            fresh.sends.lock().unwrap()[0].0.session.session,
+            "third-summary"
+        );
         let facts = ledger(&db).0;
         assert_eq!(facts[c_fact as usize - 1], ("applied".into(), 0, None));
         if reached_b {
@@ -382,13 +406,13 @@ async fn stop_session_recovered_stage_belongs_to_stored_chat_and_released_facts_
         let sessions = Arc::new(Sessions::default());
         let active_client = cancellable(vec![active_run()]);
         let mut work = tokio::spawn({
-            let (sessions, db, active, recovery) = (
+            let (sessions, db, active, original) = (
                 sessions.clone(),
                 db.clone(),
                 active_client.clone(),
-                recovery.clone(),
+                original.clone(),
             );
-            async move { run_tracked(active.as_ref(), &db, &recovery, sessions).await }
+            async move { run_tracked(active.as_ref(), &db, &original, sessions).await }
         });
         waiting_for(&active_client, 1, &mut work).await;
         assert_eq!(active_client.sends.lock().unwrap()[0].1.send_id, stage);
@@ -480,6 +504,12 @@ async fn stop_session_open_stage_is_not_replayed_during_its_rest() {
     tokio::time::advance(Duration::from_secs(300)).await;
     assert_eq!(
         run_tracked(&next, &db, &other, sessions.clone()).await,
+        Outcome::NothingToSend
+    );
+    assert!(next.sends.lock().unwrap().is_empty());
+    assert_eq!(ledger(&db).1, ["sending"]);
+    assert_eq!(
+        run_tracked(&next, &db, &original, sessions.clone()).await,
         Outcome::NothingToSend
     );
     assert_eq!(
@@ -598,7 +628,7 @@ async fn stop_session_reservation_rechecks_facts_selected_before_the_rest() {
             let reserved = db
                 .with_connection(|conn| {
                     reserve(
-                        conn,
+                        conn.transaction_with_behavior(TransactionBehavior::Immediate)?,
                         &job,
                         &Carrier::of(&job),
                         &selected,
@@ -745,11 +775,23 @@ fn check_stage_reply(fact_one: bool) -> RunResult {
 
 #[tokio::test]
 async fn upkeep_keeps_only_the_reply_decision_that_needs_a_check_until_expiry() {
+    for first_visit_expired in [false, true] {
+        check_upkeep_mixed_reply(first_visit_expired).await;
+    }
+}
+
+async fn check_upkeep_mixed_reply(first_visit_expired: bool) {
     let (_dir, db, job) = check_fixture();
     db.with_connection(|conn| {
         conn.execute_batch(
             "UPDATE memory_fact_block_links SET fact_id = 1;
-         UPDATE memory_pending_facts SET anchor_known = (id = 1);",
+             UPDATE memory_pending_facts SET anchor_known = (id = 1);
+             INSERT INTO memories(id, level, owner_id, category, origin_category, content, normalized_hash,
+                 importance, first_seen_at, created_at, updated_at, last_seen_at)
+             VALUES (43, 'project', 'project', 'swe:constraints', 'CONSTRAINTS', 'Score this memory.', 'score', 25, 1, 1, 1, 1);
+             INSERT INTO memory_classification_items(enqueue_sequence, project_path, memory_id, saved_revision,
+                 source_session_id, tool_call_part_id, save_ordinal, excerpt)
+             VALUES (1, 'project', 43, 1, 'head', 'part', 1, 'Score this memory.');",
         )
     })
     .unwrap();
@@ -771,7 +813,7 @@ async fn upkeep_keeps_only_the_reply_decision_that_needs_a_check_until_expiry() 
                 "revision": 1, "removed": [{"memory_id": 42, "clause": 1, "block": 1, "excerpt": EVIDENCE}],
                 "kept": [{"memory_id": 42, "clause": 2}], "final_text": KEPT},
             {"fact_id": 2, "action": "new", "check": "new fact"},
-        ]}}).to_string(),
+         ], "scores":[{"item":1,"importance":71,"class":"durable"}]}}).to_string(),
         length_capped: false,
         steps: None,
     };
@@ -784,17 +826,32 @@ async fn upkeep_keeps_only_the_reply_decision_that_needs_a_check_until_expiry() 
         None,
     );
     let now = crate::memory_writes::now_ms();
-    upkeep.run_upkeep_at(now).await;
-    assert_eq!(
-        ledger(&db),
-        (
-            vec![
-                ("in_flight".into(), 0, Some(saved.stage)),
-                ("applied".into(), 0, None)
-            ],
-            vec!["replied".into()],
-        )
-    );
+    let scores = || {
+        db.with_connection(|conn| {
+        conn.query_row("SELECT i.state, i.importance, m.importance FROM memory_classification_items i JOIN memories m ON m.id=i.memory_id",
+            [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, i64>(2)?)))
+    }).unwrap()
+    };
+    assert_eq!(scores(), ("pending".into(), None, 25));
+    if first_visit_expired {
+        db.with_connection(|conn| conn.execute(
+            "UPDATE memory_stage_attempts SET request_json=json_set(request_json, '$.visibilityFirstFailure', ?1) WHERE stage_key=?2",
+            params![now, saved.stage],
+        )).unwrap();
+    } else {
+        upkeep.run_upkeep_at(now).await;
+        assert_eq!(
+            ledger(&db),
+            (
+                vec![
+                    ("in_flight".into(), 0, Some(saved.stage)),
+                    ("applied".into(), 0, None)
+                ],
+                vec!["replied".into()],
+            )
+        );
+        assert_eq!(scores(), ("scored".into(), Some(71), 71));
+    }
     upkeep.run_upkeep_at(now + STATUS_ABANDON_MS).await;
     assert_eq!(
         ledger(&db),
@@ -810,6 +867,7 @@ async fn upkeep_keeps_only_the_reply_decision_that_needs_a_check_until_expiry() 
         fact_reason(&db, 1).as_deref(),
         Some("reply_recovery_expired")
     );
+    assert_eq!(scores(), ("scored".into(), Some(71), 71));
     assert!(upkeep.runner_client().sends.lock().unwrap().is_empty());
     assert!(upkeep.runner_client().reads.lock().unwrap().is_empty());
 }
@@ -1022,7 +1080,7 @@ async fn stop_session_stopped_memory_send_uses_the_same_last_attempt_limit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn stop_session_resolver_leaves_later_facts_reserved_after_cancelling_a_check() {
+async fn stop_session_cancelling_a_check_keeps_the_independent_fact_applied() {
     let (_dir, db, job) = check_fixture();
     db.with_connection(|conn| {
         conn.execute_batch(
@@ -1054,16 +1112,12 @@ async fn stop_session_resolver_leaves_later_facts_reserved_after_cancelling_a_ch
     waiting_for(&runner, 2, &mut task).await;
     let answer = sessions.stop(key, "stop-first-check".into()).await;
     assert_eq!(answer.items[0].outcome, "stopped");
-    assert_eq!(task.await.unwrap(), Outcome::InFlight);
-    let stage = runner.sends.lock().unwrap()[0].1.send_id.clone();
+    assert_eq!(task.await.unwrap(), Outcome::Resolved);
     assert_eq!(
         ledger(&db),
         (
-            vec![
-                ("retryable".into(), 1, None),
-                ("in_flight".into(), 0, Some(stage))
-            ],
-            vec!["replied".into()]
+            vec![("retryable".into(), 1, None), ("applied".into(), 0, None)],
+            vec!["resolved".into()]
         )
     );
 }

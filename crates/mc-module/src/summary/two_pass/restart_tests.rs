@@ -119,6 +119,88 @@ fn assert_no_runner_recovery(client: &Client) {
 }
 
 #[tokio::test]
+async fn upkeep_does_not_claim_a_fresh_reserved_send() {
+    use futures_util::FutureExt;
+    use std::cell::Cell;
+
+    let (_dir, db, job) = store_with_candidates();
+    let carrier = Carrier::of(&job);
+    let saved = prepare(
+        &db,
+        &job,
+        &carrier,
+        &turn_facts(&db, &job).unwrap(),
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let client = Client::new(vec![active()], vec![reply()]);
+    let during_upkeep = Cell::new(None);
+    sweep::<Client>(
+        &db,
+        crate::memory_writes::now_ms(),
+        Arc::default(),
+        |_, _| {
+            // If upkeep takes this stage's claim, resume the sender while it
+            // still holds the claim. Losing the claim returns before any I/O.
+            during_upkeep
+                .set(send_reserved(&client, &db, &job, &saved, carrier.clone()).now_or_never());
+            None
+        },
+    )
+    .await
+    .unwrap();
+    let outcome = match during_upkeep.into_inner() {
+        Some(outcome) => outcome,
+        None => send_reserved(&client, &db, &job, &saved, carrier).await,
+    }
+    .unwrap();
+    assert_eq!(outcome, Outcome::Resolved);
+    assert_eq!(client.sends.lock().unwrap().len(), 1);
+    assert_eq!(row(&db, &saved.stage).state, "resolved");
+    assert_eq!(receipts(&db), 2);
+}
+
+#[tokio::test]
+async fn only_upkeep_enforces_the_six_hour_deadline() {
+    for own_reply in [false, true] {
+        let (_dir, db, mut job) = store_with_candidates();
+        let saved = interrupted(&db, &job, Some("replied")).await;
+        journal_reply(&db, &job, &saved.stage);
+        let now = crate::memory_writes::now_ms();
+        update(&db, &saved.stage, |request| {
+            request["visibilityFirstFailure"] = json!(now - STATUS_ABANDON_MS);
+            if !own_reply {
+                request[PACK_DIGEST] = json!("a foreign pack");
+            }
+        });
+        if !own_reply {
+            job.owner.session = "other-coding-chat".into();
+        }
+        let upkeep = reopen_for_upkeep(&db);
+        let client = upkeep.runner_client();
+        assert_eq!(run(client, &db, &job).await, Outcome::NothingToSend);
+        if own_reply {
+            assert_eq!(row(&db, &saved.stage).state, "resolved");
+            assert_eq!(receipts(&db), 2);
+        } else {
+            assert_eq!(row(&db, &saved.stage).state, "replied");
+            assert_eq!(
+                fact_states(&db),
+                [("in_flight".into(), 0), ("in_flight".into(), 0)]
+            );
+            assert_eq!(receipts(&db), 0);
+            upkeep.run_upkeep_at(now).await;
+            assert_eq!(row(&db, &saved.stage).state, "abandoned");
+            assert_eq!(fact_reasons(&db), ["reply_recovery_expired"; 2]);
+        }
+        assert_no_runner_recovery(client);
+    }
+}
+
+#[tokio::test]
 async fn upkeep_applies_a_journaled_reply_once_after_reopening() {
     let (_dir, db, job) = store_with_candidates();
     let saved = interrupted(&db, &job, Some("replied")).await;
@@ -135,6 +217,76 @@ async fn upkeep_applies_a_journaled_reply_once_after_reopening() {
     upkeep.run_upkeep_at(now + STATUS_ABANDON_MS).await;
     assert_eq!(receipts(&db), 2);
     assert_eq!(publication_session_check(&db, &job), "head");
+    assert_no_runner_recovery(upkeep.runner_client());
+}
+
+#[tokio::test(start_paused = true)]
+async fn upkeep_defers_expiry_when_stop_interrupts_local_settlement() {
+    use futures_util::FutureExt;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let (_dir, db, job) = store_with_candidates();
+    let saved = interrupted(&db, &job, Some("replied")).await;
+    journal_reply(&db, &job, &saved.stage);
+    let now = crate::memory_writes::now_ms();
+    update(&db, &saved.stage, |request| {
+        request["visibilityFirstFailure"] = json!(now - STATUS_ABANDON_MS);
+    });
+    let upkeep = reopen_for_upkeep(&db);
+    let upkeep_db = upkeep.context_store().unwrap();
+    let stopped = Arc::new(AtomicBool::new(false));
+    upkeep_db.with_connection(|conn| {
+        let reads = AtomicUsize::new(0);
+        let (stopped, sessions, owner) = (
+            stopped.clone(),
+            upkeep.stop_sessions().clone(),
+            job.owner.clone(),
+        );
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            // The first two reads screen the stage and confirm its state
+            // under the claim. The resolver's read is inside its stop scope.
+            if matches!(
+                ctx.action,
+                AuthAction::Read {
+                    table_name: "memory_stage_attempts",
+                    column_name: "reply_json",
+                }
+            ) && reads.fetch_add(1, Ordering::Relaxed) == 2
+            {
+                let _ = sessions
+                    .stop(owner.clone(), "stop-upkeep".into())
+                    .now_or_never();
+                stopped.store(stop_session::stopping(), Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+    });
+    upkeep.run_upkeep_at(now).await;
+    upkeep_db
+        .with_connection(|conn| conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>))
+        .unwrap();
+    assert!(
+        stopped.load(Ordering::Relaxed),
+        "the stop was admitted during local settlement"
+    );
+    assert_eq!(row(&db, &saved.stage).state, "replied");
+    assert_eq!(
+        fact_states(&db),
+        [("in_flight".into(), 0), ("in_flight".into(), 0)]
+    );
+    assert_eq!(receipts(&db), 0);
+
+    assert!(upkeep.stop_sessions().stage_resting(&saved.stage));
+    tokio::time::advance(Duration::from_secs(300)).await;
+    upkeep.run_upkeep_at(now + 15 * 60 * 1000).await;
+    assert_eq!(row(&db, &saved.stage).state, "resolved");
+    assert_eq!(
+        fact_states(&db),
+        [("applied".into(), 0), ("applied".into(), 0)]
+    );
+    assert_eq!(receipts(&db), 2);
     assert_no_runner_recovery(upkeep.runner_client());
 }
 
@@ -176,6 +328,7 @@ async fn saved_non_coding_reply_waits_for_activity_or_expires() {
                 &stage,
                 Arc::default(),
                 Live::default(),
+                None,
             )
             .await;
             assert_eq!(fact_reasons(&db), [CHANGED, CHANGED]);
@@ -316,7 +469,16 @@ async fn restart_before_or_after_recording_the_id_rebuilds_only_held_facts_after
             ..job
         };
         assert_eq!(
-            run_held_live(&client, &db, &job, &stage, Arc::default(), Live::default()).await,
+            run_held_live(
+                &client,
+                &db,
+                &job,
+                &stage,
+                Arc::default(),
+                Live::default(),
+                None
+            )
+            .await,
             Outcome::Resolved
         );
         let sends = client.sends.lock().unwrap();

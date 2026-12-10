@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,7 @@ use crate::memory_profile::project::{self, CatalogRequest};
 use crate::memory_profile::{EntorhinalPacks, MemoryContext};
 use crate::summary::two_pass::{
     pack_authority::Live,
-    turn_two::{UpkeepAuthority, UpkeepContext},
+    turn_two::{RecoveryFence, UpkeepAuthority, UpkeepContext},
 };
 
 use super::{Inner, Job, Module, Route, Router, RunnerClient, Session, SessionRef};
@@ -53,6 +53,7 @@ impl Follow {
 /// still follows its workspace on its own route.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Scope {
+    Unseen,
     Project(String),
     Folder(String),
     /// The runner said the chat belongs to a project, but Entorhinal no
@@ -66,6 +67,8 @@ pub(super) struct Folder {
     path: String,
     scope: Scope,
     turn_two: Option<(Live, Option<String>)>,
+    stamp: u64,
+    setup: Option<u64>,
 }
 
 impl Folder {
@@ -79,39 +82,59 @@ fn folder_of(route: &Route) -> Option<&str> {
     crate::route::memory_folder(route.project.as_ref(), route.workdir.as_deref())
 }
 
-pub(super) fn remember_folder<C>(inner: &Inner<C>, route: &Route, setup: bool) {
+pub(super) fn remember_folder<C>(inner: &Inner<C>, route: &Route, setup: bool) -> Option<u64> {
+    let mut folders = inner.session_folders.lock().expect("session folders");
     let Some(path) = folder_of(route).map(str::to_owned) else {
-        if setup {
-            let mut folders = inner.session_folders.lock().expect("session folders");
-            if let Some(folder) = folders.get_mut(&route.session) {
-                // Without a folder, the chat no longer vouches for the pack
-                // used to file memories in its previous project.
-                folder.turn_two = None;
-            }
+        if !setup {
+            return None;
         }
-        return;
+        let stamp = inner.pack_follow.read();
+        // Without a folder, the chat no longer vouches for the pack used
+        // to file memories in its previous project.
+        let folder = folders
+            .entry(route.session.clone())
+            .or_insert_with(|| Folder {
+                path: String::new(),
+                scope: Scope::Detached,
+                turn_two: None,
+                stamp,
+                setup: Some(stamp),
+            });
+        folder.turn_two = None;
+        if folder.scope == Scope::Unseen {
+            folder.scope = Scope::Detached;
+        }
+        folder.stamp = stamp;
+        folder.setup = Some(stamp);
+        return Some(stamp);
     };
     let scope = route.project.as_ref().map_or_else(
         || Scope::Folder(path.clone()),
         |project| Scope::Project(project.id.clone()),
     );
-    let mut folders = inner.session_folders.lock().expect("session folders");
+    let stamp = inner.pack_follow.read();
     let folder = Folder {
         path,
         scope,
         turn_two: None,
+        stamp,
+        setup: setup.then_some(stamp),
     };
-    if setup {
+    if setup
+        || folders
+            .get(&route.session)
+            .is_none_or(|old| old.scope == Scope::Unseen)
+    {
         folders.insert(route.session.clone(), folder);
-    } else {
-        folders.entry(route.session.clone()).or_insert(folder);
     }
+    setup.then_some(stamp)
 }
 
-pub(super) fn remember_turn_two<C>(inner: &Inner<C>, session: &Session) {
-    let (Some(project), Some(context)) = (
+pub(super) fn remember_turn_two<C>(inner: &Inner<C>, session: &Session, setup: Option<u64>) {
+    let (Some(project), Some(context), Some(path)) = (
         session.config_project_id(),
         session.current_memory_context(),
+        session.memory_folder(),
     ) else {
         return;
     };
@@ -123,13 +146,68 @@ pub(super) fn remember_turn_two<C>(inner: &Inner<C>, session: &Session) {
         return;
     }
     let mut folders = inner.session_folders.lock().expect("session folders");
-    if let Some(folder) = folders
-        .get_mut(session.key())
-        .filter(|folder| matches!(&folder.scope, Scope::Project(id) if id == project))
-    {
+    if let Some(folder) = folders.get_mut(session.key()).filter(|folder| {
+        folder.setup == setup
+            && folder.path == path
+            && matches!(&folder.scope, Scope::Project(id) if id == project)
+    }) {
         let (root, _, _) = session.config_inputs();
-        folder.turn_two = Some((session.live_pack_authority(), root.map(str::to_owned)));
+        let live = session.live_pack_authority();
+        if folder
+            .turn_two
+            .as_ref()
+            .is_none_or(|(old, old_root)| !live.same_handle(old) || old_root.as_deref() != root)
+        {
+            folder.stamp = inner.pack_follow.read();
+            folder.turn_two = Some((live, root.map(str::to_owned)));
+        }
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct ProjectStamp {
+    folders: Arc<Mutex<HashMap<SessionRef, Folder>>>,
+    owner: SessionRef,
+    stamp: Option<u64>,
+}
+
+impl ProjectStamp {
+    pub(crate) fn while_locked<T>(&self, apply: impl FnOnce(&dyn Fn() -> bool) -> T) -> T {
+        let folders = self.folders.lock().expect("session folders");
+        apply(&|| {
+            folders
+                .get(&self.owner)
+                .is_some_and(|folder| Some(folder.stamp) == self.stamp)
+        })
+    }
+}
+
+pub(super) fn turn_two_recovery<C>(
+    inner: &Inner<C>,
+    session: &Session,
+    project: &str,
+    setup: Option<u64>,
+    live: &Live,
+) -> RecoveryFence {
+    let owner = session.key();
+    let path = session.memory_folder();
+    let folders = inner.session_folders.lock().expect("session folders");
+    let stamp = folders
+        .get(owner)
+        .filter(|folder| {
+            folder.setup == setup
+                && Some(folder.path.as_str()) == path
+                && matches!(&folder.scope, Scope::Project(id) if id == project)
+        })
+        .map(|folder| folder.stamp);
+    RecoveryFence::new(
+        ProjectStamp {
+            folders: inner.session_folders.clone(),
+            owner: owner.clone(),
+            stamp,
+        },
+        Some(live),
+    )
 }
 
 pub(super) fn turn_two_upkeep<C>(
@@ -143,23 +221,38 @@ pub(super) fn turn_two_upkeep<C>(
         .gate()
         .check_any_runner(&owner.harness, &owner.session)
         .ok()?;
-    let set_up = inner
-        .set_up
-        .lock()
-        .expect("set up sessions")
-        .contains_key(owner);
-    let (authority, root) = {
-        let folders = inner.session_folders.lock().expect("session folders");
-        match folders.get(owner) {
-            None if !set_up => (UpkeepAuthority::CompiledCoding, None),
-            None => (UpkeepAuthority::Unavailable, None),
-            Some(folder) => match (&folder.scope, &folder.turn_two) {
-                (Scope::Project(id), Some((live, root))) if id == project => {
-                    (UpkeepAuthority::Live(live.clone()), root.clone())
-                }
-                _ => (UpkeepAuthority::Unavailable, None),
+    let (authority, root, fence) = {
+        let mut folders = inner.session_folders.lock().expect("session folders");
+        // Give an owner with no folder entry a stamp too. Its first Setup
+        // invalidates a write based on the built-in coding pack even if the
+        // module later forgets that Setup.
+        let folder = folders.entry(owner.clone()).or_insert_with(|| Folder {
+            path: String::new(),
+            scope: Scope::Unseen,
+            turn_two: None,
+            stamp: inner.pack_follow.read(),
+            setup: None,
+        });
+        let (authority, root) = match (&folder.scope, &folder.turn_two) {
+            (Scope::Unseen, _) => (UpkeepAuthority::CompiledCoding, None),
+            (Scope::Project(id), Some((live, root))) if id == project => {
+                (UpkeepAuthority::Live(live.clone()), root.clone())
+            }
+            _ => (UpkeepAuthority::Unavailable, None),
+        };
+        let live = match &authority {
+            UpkeepAuthority::Live(live) => Some(live),
+            _ => None,
+        };
+        let fence = RecoveryFence::new(
+            ProjectStamp {
+                folders: inner.session_folders.clone(),
+                owner: owner.clone(),
+                stamp: Some(folder.stamp),
             },
-        }
+            live,
+        );
+        (authority, root, fence)
     };
     let settings = inner
         .config
@@ -170,6 +263,7 @@ pub(super) fn turn_two_upkeep<C>(
         memory_enabled: settings.memory_enabled,
         auto_promote: settings.auto_promote,
         running,
+        fence,
     })
 }
 
@@ -261,7 +355,9 @@ async fn refresh_live<C: RunnerClient + Router + Send + Sync + 'static>(module: 
         let workers = inner.workers.lock().expect("worker map");
         let mut scopes = BTreeMap::<Scope, BTreeMap<String, Vec<SessionRef>>>::new();
         for (session, folder) in folders {
-            if folder.scope == Scope::Detached || !workers.contains_key(&session) {
+            if matches!(folder.scope, Scope::Detached | Scope::Unseen)
+                || !workers.contains_key(&session)
+            {
                 continue;
             }
             scopes
@@ -373,6 +469,7 @@ fn detach<C>(inner: &Inner<C>, key: &SessionRef, scope: &Scope, path: &str) -> b
         return false;
     };
     folder.scope = Scope::Detached;
+    folder.stamp = inner.pack_follow.read();
     true
 }
 

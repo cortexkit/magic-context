@@ -552,8 +552,8 @@ async fn a_scoring_only_stage_of_another_pack_is_left_as_it_is() {
 }
 
 /// A stage that records no pack was built before stages recorded one, when
-/// the bundled coding pack was the only pack: a coding session recovers it
-/// as before, and a session of another pack leaves it as it is.
+/// the bundled coding pack was the only pack: its owner can reattach it
+/// using that pack, not a different one.
 #[tokio::test]
 async fn a_stage_that_records_no_pack_counts_as_the_coding_packs() {
     let legacy = || {
@@ -579,13 +579,31 @@ async fn a_stage_that_records_no_pack_counts_as_the_coding_packs() {
     let (_dir, db, stage) = legacy();
     let before = stage_snapshot(&db, &stage);
     let desk = client(None, Some(new_for(1)));
-    run(&desk, &db, &desk_job()).await;
+    let owner = SessionRef::new("runner", "pi", "desk-head");
+    let desk_owner = Job {
+        owner: owner.clone(),
+        ..desk_job()
+    };
+    run(&desk, &db, &desk_owner).await;
     assert!(desk.sends.lock().unwrap().is_empty());
     assert_eq!(stage_snapshot(&db, &stage), before);
 
     let (_dir, db, stage) = legacy();
     let coding = client(None, Some(new_for(1)));
-    run(&coding, &db, &job(Some(authority(None)))).await;
+    let coding_job = job(Some(authority(None)));
+    let before = stage_snapshot(&db, &stage);
+    run(&coding, &db, &coding_job).await;
+    assert!(coding.sends.lock().unwrap().is_empty());
+    assert_eq!(stage_snapshot(&db, &stage), before);
+    run(
+        &coding,
+        &db,
+        &Job {
+            owner,
+            ..coding_job
+        },
+    )
+    .await;
     let children: Vec<String> = coding
         .sends
         .lock()

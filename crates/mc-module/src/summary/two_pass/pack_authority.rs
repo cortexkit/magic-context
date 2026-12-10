@@ -31,7 +31,9 @@ impl Live {
         let compiled = profile
             .filter(|profile| profile.digest == CODING.1)
             .map(|profile| profile.name);
-        let next = Current {
+        let mut current = self.0.write().expect("live memory authority");
+        *current = Current {
+            revision: current.revision + 1,
             digest,
             compiled,
             refused: crate::memory_categories::refusal(context).is_some(),
@@ -39,7 +41,10 @@ impl Live {
             reader: reader.unwrap_or_default(),
             reader_digest,
         };
-        *self.0.write().expect("live memory authority") = next;
+    }
+
+    pub(crate) fn same_handle(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     pub(super) fn read(&self) -> RwLockReadGuard<'_, Current> {
@@ -55,6 +60,7 @@ impl Live {
 }
 
 pub(super) struct Current {
+    pub revision: u64,
     pub digest: Option<String>,
     pub compiled: Option<String>,
     pub authority: Option<Authority>,
@@ -66,6 +72,7 @@ pub(super) struct Current {
 impl Default for Current {
     fn default() -> Self {
         Self {
+            revision: 0,
             digest: Some(CODING.1.clone()),
             compiled: Some(CODING.0.clone()),
             authority: None,
