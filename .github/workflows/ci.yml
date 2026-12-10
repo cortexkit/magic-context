@@ -499,7 +499,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [0.87.1, 1.8.0, 1.9.0]
+        version: [0.87.1, 1.8.0, 1.9.0, 1.9.1]
     env:
       MC_E2E_PI_VERSION: ${{ matrix.version }}
     timeout-minutes: 40
