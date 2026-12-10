@@ -2513,6 +2513,7 @@ fn revoke_for_pack(db: &ContextDb, stage: &str, session: &str, facts: usize) -> 
 }
 
 /// Why recovering a stage stopped short.
+#[derive(Debug)]
 enum Unrecovered {
     /// What recovery decides by could not be read: nothing is known about
     /// the stage, so it is left for a later pass and no visit is counted.

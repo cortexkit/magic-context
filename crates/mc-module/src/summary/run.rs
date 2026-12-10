@@ -1973,6 +1973,7 @@ impl From<String> for CallError {
 /// run that ends other than `completed` is an error naming its state. A
 /// wait for an account or a person is [`SummaryError::AccountWait`], as is
 /// a caller-owned retry floor when this direct send cannot retry itself.
+#[cfg(test)]
 pub(crate) async fn send_and_wait<C: RunnerClient>(
     client: &C,
     child: &Child,
@@ -1994,6 +1995,7 @@ pub(crate) async fn send_and_wait<C: RunnerClient>(
 /// [`send_and_wait`], with a run stopped at its step limit returned as
 /// such ([`Ended::step_capped`]) instead of as a failure, for a dreamer
 /// child with tools that is asked to answer once more when stopped.
+#[cfg(test)]
 pub(crate) async fn send_and_wait_stepped<C: RunnerClient>(
     client: &C,
     child: &Child,

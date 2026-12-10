@@ -208,6 +208,7 @@ enum AttemptError {
 }
 
 /// Run `task` once.
+#[cfg(test)]
 pub async fn run<C: RunnerClient + Router>(
     client: &C,
     job: &TaskRun<'_>,
