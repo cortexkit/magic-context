@@ -461,7 +461,15 @@ export async function scanRunnerFeed(args: {
                 continue;
             }
             if (head.last && row.occurred_at_ms <= head.last.at) continue;
-            head.pending[id] = { row, firstRun: head.pending[id]?.firstRun ?? state.run };
+            const prior = head.pending[id];
+            // Astrocyte later replaces a step's runner row with the row it records
+            // from the harness's file, and file rows never carry `cache_chain`
+            // (the fact lives only in the 24-hour feed). Keep the chain fact the
+            // runner row reported so the replacement doesn't erase it.
+            const carried = row.cache_chain === undefined && prior?.row.cache_chain !== undefined
+                ? { ...row, cache_chain: prior.row.cache_chain }
+                : row;
+            head.pending[id] = { row: carried, firstRun: prior?.firstRun ?? state.run };
         }
         if (page.next !== null && page.next === state.cursor)
             throw new Error("usage feed cursor did not advance");

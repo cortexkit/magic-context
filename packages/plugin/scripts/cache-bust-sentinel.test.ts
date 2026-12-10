@@ -1745,6 +1745,19 @@ describe("runner cache chain", () => {
         expect(small.observations).toEqual([]);
     });
 
+    test("a file row that replaces the runner row keeps the runner row's chain fact", async () => {
+        const fact = fullRequest("expired");
+        const runnerRow = { ...shortRead(), cache_chain: fact };
+        const fileRow = { ...shortRead(), cursor: "rewrite-file", source: "file" };
+        const replaced = await runChainRows([chainBaseline(), runnerRow, fileRow]);
+        expect(replaced.deliveries).toEqual([]);
+        expect(replaced.observations).toEqual([expect.objectContaining({
+            step: "rewrite", chain_rule: 3, cache_chain: fact,
+        })]);
+        // Without the runner row's fact the same file row alerts.
+        expect((await runChainRows([chainBaseline(), fileRow])).deliveries).toHaveLength(1);
+    });
+
     test("rule 4: history_changed wakes for small and large unexplained rewrites", async () => {
         const fact = fullRequest("history_changed");
         for (const [read, rewritten, oldAlerts] of [[99_935, 65, 0], [50_000, 50_000, 1]] as const) {
