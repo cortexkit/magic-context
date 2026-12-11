@@ -93,6 +93,7 @@
 		"pi-coding-agent-180": "npm:@earendil-works/pi-coding-agent@1.8.0",
 		"pi-coding-agent-190": "npm:@earendil-works/pi-coding-agent@1.9.0",
 		"pi-coding-agent-191": "npm:@earendil-works/pi-coding-agent@1.9.1",
+		"pi-coding-agent-1100": "npm:@earendil-works/pi-coding-agent@1.10.0",
 		"typebox": "^1.3.1",
 		"typescript": "^5.8.0"
 	},
