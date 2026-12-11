@@ -143,9 +143,11 @@ async fn keeper_bench_supplies_ordinary_worktree_paths_to_git() {
     let start = Start::load(spec, &fixture.live).await.unwrap();
     let reader = fixture.scratch.path().join("reader");
     for line in &start.lines {
-        let expected = reader.join(&line.name);
+        // The runner's temp folder can be spelled with an 8.3 short name
+        // (RUNNER~1), so compare against the long canonical spelling.
+        let expected = canonicalize_for_git(&reader.join(&line.name)).unwrap();
         assert_eq!(line.worktree, expected);
-        assert_ne!(line.worktree, expected.canonicalize().unwrap());
+        assert!(!line.worktree.to_string_lossy().starts_with(r"\\?\"));
     }
 }
 
@@ -153,7 +155,7 @@ async fn keeper_bench_supplies_ordinary_worktree_paths_to_git() {
 #[tokio::test]
 async fn keeper_git_accepts_an_ordinary_worktree_root_but_not_its_subdirectory() {
     let fixture = Fixture::new();
-    let root = fixture.scratch.path().join("reader/master");
+    let root = canonicalize_for_git(&fixture.scratch.path().join("reader/master")).unwrap();
     let commit = fixture.spec["keeper_bench"]["commits"]["master"]
         .as_str()
         .unwrap();
@@ -173,7 +175,7 @@ async fn keeper_git_accepts_an_ordinary_worktree_root_but_not_its_subdirectory()
 #[tokio::test]
 async fn keeper_git_reads_existing_paths_under_an_ordinary_worktree_root() {
     let fixture = Fixture::new();
-    let root = fixture.scratch.path().join("reader/master");
+    let root = canonicalize_for_git(&fixture.scratch.path().join("reader/master")).unwrap();
     let request: lab::git::Request = serde_json::from_value(json!({
         "command": "blame", "paths": ["same.txt"],
     }))
