@@ -112,7 +112,6 @@ import {
 } from "./shared/opencode-db-path";
 import { createPromptSurfaceRuntime } from "./shared/prompt-surface-runtime";
 import { MagicContextRpcServer } from "./shared/rpc-server";
-import { inRootAsyncContext } from "./shared/sqlite";
 import { closeQuietly } from "./shared/sqlite-helpers";
 import { importPluginModule } from "./shared/stale-plugin-build";
 import { setStoragePrivatePermissionEnforcement } from "./shared/storage-permissions";
@@ -674,21 +673,19 @@ const server: Plugin = async (ctx) => {
         // MagicContextRpcServer.start() is async but its Bun.serve + discovery-file
         // prefix is synchronous. Invoke it in the next task so those filesystem
         // calls are not part of the host's deadline-bound plugin construction.
-        inRootAsyncContext(() =>
-            setTimeout(() => {
-                const rpcStartedAt = performance.now();
-                rpcServer
-                    ?.start()
-                    .then(() => {
-                        log(
-                            `[magic-context] boot deferred phase: rpc=${Math.round(performance.now() - rpcStartedAt)}ms`,
-                        );
-                    })
-                    .catch((err) => {
-                        log(`[magic-context] RPC server failed to start: ${err}`);
-                    });
-            }, 0),
-        );
+        setTimeout(() => {
+            const rpcStartedAt = performance.now();
+            rpcServer
+                ?.start()
+                .then(() => {
+                    log(
+                        `[magic-context] boot deferred phase: rpc=${Math.round(performance.now() - rpcStartedAt)}ms`,
+                    );
+                })
+                .catch((err) => {
+                    log(`[magic-context] RPC server failed to start: ${err}`);
+                });
+        }, 0);
         rpcMs = performance.now() - rpcScheduledAt;
 
         // Warm the model-context-limit cache from OpenCode's SDK once at startup.
@@ -728,13 +725,11 @@ const server: Plugin = async (ctx) => {
             rustModeModuleClient,
             storageDir,
         });
-        inRootAsyncContext(() =>
-            setTimeout(() => {
-                rpcServer?.start().catch((err) => {
-                    log(`[magic-context] debug-only RPC server failed to start: ${err}`);
-                });
-            }, 0),
-        );
+        setTimeout(() => {
+            rpcServer?.start().catch((err) => {
+                log(`[magic-context] debug-only RPC server failed to start: ${err}`);
+            });
+        }, 0);
     }
 
     // Schema-fence warning for Desktop mode. If openDatabase() fail-closed
