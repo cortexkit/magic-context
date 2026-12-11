@@ -1,5 +1,7 @@
 //! Recheck the rows and evidence observed by a keeper session before writing.
 
+use std::sync::LazyLock;
+
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Deserializer};
@@ -8,17 +10,36 @@ use serde_json::Value;
 use super::lines::{Line, Lines};
 use super::mirror::WatchedFile;
 use crate::dreamer::tasks::{directive::directive_shaped_rule, verify::manifest::js_trim};
+use crate::memory_profile::{self, Profile};
 use crate::memory_writes::{get_memory, normalized_hash, MemoryRow};
 
-pub(crate) const CATEGORIES: [&str; 7] = [
-    "swe:project-rules",
-    "swe:architecture",
-    "swe:constraints",
-    "swe:config-values",
-    "swe:naming",
-    "swe:engineering-practice",
-    "swe:dev-environment",
-];
+pub(crate) fn declaration(profile: &Profile) -> Option<&Value> {
+    profile.body["tasks"].as_array()?.iter().find(|task| {
+        task["kind"].as_str() == Some(super::session::KIND)
+            && task["enabled"].as_bool().unwrap_or(true)
+    })
+}
+
+/// Keeper runs, restart recovery, and proposal decisions all use the same
+/// bundled software-engineering pack's categories, even before a project's
+/// profile has been loaded.
+pub(super) fn categories() -> &'static [String] {
+    static CATEGORIES: LazyLock<Vec<String>> = LazyLock::new(|| {
+        memory_profile::bundled_swe()
+            .ok()
+            .and_then(|profile| {
+                Some(
+                    declaration(&profile)?["categories"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|category| category.as_str().map(str::to_owned))
+                        .collect(),
+                )
+            })
+            .unwrap_or_default()
+    });
+    &CATEGORIES
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -156,7 +177,7 @@ impl Row {
     }
 
     pub(crate) fn in_categories(&self) -> bool {
-        CATEGORIES.contains(&self.memory.category_id.as_str())
+        categories().contains(&self.memory.category_id)
     }
 }
 

@@ -6,7 +6,7 @@ use std::{collections::HashSet, path::Path};
 use chrono::NaiveDate;
 use rusqlite::{params, Connection};
 
-use super::gate::{self, CATEGORIES};
+use super::gate;
 use super::lines::Lines;
 use super::mirror::WatchedFile;
 use super::session::{self, display, Planned};
@@ -61,7 +61,7 @@ pub(super) fn eligible_ids(
 ) -> Result<HashSet<i64>, String> {
     let eligibility = eligible_sql();
     let ids = serde_json::to_string(ids).map_err(display)?;
-    let categories = serde_json::to_string(&CATEGORIES).map_err(display)?;
+    let categories = serde_json::to_string(gate::categories()).map_err(display)?;
     let mut stmt = conn
         .prepare_cached(&format!(
             "SELECT m.id FROM memories m
@@ -85,7 +85,7 @@ struct Candidate {
 
 fn read_candidates(conn: &Connection, night: &Night<'_>) -> Result<Vec<Candidate>, String> {
     let date = night.date.to_string();
-    let categories = serde_json::to_string(&CATEGORIES).map_err(display)?;
+    let categories = serde_json::to_string(gate::categories()).map_err(display)?;
     let eligibility = eligible_sql();
     // History records the revision before each change. To rule out a foreign
     // change, every intervening revision must have a recorded keeper write.

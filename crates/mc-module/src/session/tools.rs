@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::config::ToolOptions;
-use crate::dreamer::tasks::keeper::{lines::Lines, proposals};
+use crate::dreamer::tasks::keeper::{gate, lines::Lines, proposals};
 
 impl Session {
     /// A `ctx_*` tool call.
@@ -112,6 +112,19 @@ impl Session {
                 let keeper = options
                     .dreamer
                     .filter(|settings| settings.keeper_projects.contains(&project.id));
+                if keeper.is_some() && matches!(input["action"].as_str(), Some("accept" | "keep")) {
+                    let context = self.memory_context.as_ref();
+                    if let Some(reason) = crate::memory_categories::pack_state(context).reason {
+                        return Err(format!("Cannot use the keeper: {reason}."));
+                    }
+                    let profile = crate::memory_profile::prompt_profile(context)
+                        .map_err(|error| error.detail)?;
+                    if gate::declaration(&profile).is_none() {
+                        return Err(
+                            "The project's memory pack does not enable a keeper task.".into()
+                        );
+                    }
+                }
                 let lines = if let Some(keeper) = keeper.filter(|_| input["action"] == "accept") {
                     let root = std::path::PathBuf::from(&project.root);
                     let branches = keeper

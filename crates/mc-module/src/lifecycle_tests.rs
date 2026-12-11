@@ -90,6 +90,9 @@ mod pack_log_tests;
 #[path = "session/pack_follow_head_tests.rs"]
 mod pack_follow_head_tests;
 
+#[path = "session/keeper_tool_tests.rs"]
+mod keeper_tool_tests;
+
 #[path = "statement_order_review_tests.rs"]
 mod statement_order_review_tests;
 

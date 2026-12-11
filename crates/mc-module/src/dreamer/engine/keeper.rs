@@ -443,6 +443,42 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_project_without_a_keeper_task_gets_no_keeper_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let engine = Engine::new("keeper", crate::dreamer::tasks());
+        let settings = Settings {
+            keeper_projects: vec!["coding".into(), "older-pack".into()],
+            ..Settings::default()
+        };
+        let now = at(10, 0);
+        for (project, profile) in [
+            ("coding", crate::memory_profile::bundled_swe().unwrap()),
+            ("older-pack", crate::memory_profile::legacy_swe()),
+        ] {
+            engine.see_project(
+                &db,
+                project,
+                dir.path().to_str().unwrap(),
+                Arc::new(profile),
+                &settings,
+                now,
+            );
+        }
+        db.with_connection(|conn| {
+            let mut query = conn
+                .prepare("SELECT owner_id FROM dream_schedules WHERE task = 'swe:keeper'")
+                .unwrap();
+            let projects: Vec<String> = query
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(projects, ["coding"]);
+        });
+    }
+
+    #[test]
     fn a_wake_after_midnight_uses_the_stored_date_until_the_next_cron_slot() {
         let dir = tempfile::tempdir().unwrap();
         let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
