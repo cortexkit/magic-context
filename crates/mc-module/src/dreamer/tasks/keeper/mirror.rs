@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::lines::{collides, relative, split_ref, Line};
 use crate::dreamer::checkout::run_git_bytes;
+use crate::dreamer::git_path::git_compatible;
 
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -171,8 +172,11 @@ fn at(path: &Path, error: impl std::fmt::Display) -> String {
 }
 
 fn refresh_line(target: &Path, worktree: &Path) -> Result<BTreeSet<PathBuf>, String> {
-    let listed = run_git_bytes(worktree, &["ls-files", "--recurse-submodules", "-z"])
-        .map_err(|error| at(worktree, error))?;
+    let listed = run_git_bytes(
+        &git_compatible(worktree),
+        &["ls-files", "--recurse-submodules", "-z"],
+    )
+    .map_err(|error| at(worktree, error))?;
     let mut layout = Layout::default();
     for path in listed
         .split(|byte| *byte == 0)

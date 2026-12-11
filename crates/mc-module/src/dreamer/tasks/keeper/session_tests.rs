@@ -1,4 +1,5 @@
 use super::*;
+use crate::dreamer::git_path::canonicalize_for_git;
 use crate::dreamer::run::tests::{Client, Ends};
 
 fn store(scratch: &Path) -> Arc<ContextDb> {
@@ -108,7 +109,7 @@ fn retire(id: i64, kind: &str, reference: &str) -> Value {
 #[tokio::test]
 async fn keeper_does_not_show_or_charge_a_newly_protected_planned_memory() {
     let scratch = tempfile::tempdir().unwrap();
-    let root = scratch.path().canonicalize().unwrap();
+    let root = canonicalize_for_git(scratch.path()).unwrap();
     let pass = pass(&root, false).await;
     let db = store(&root);
     memory(
@@ -165,7 +166,7 @@ async fn keeper_does_not_show_or_charge_a_newly_protected_planned_memory() {
 
 async fn wire_fixture(two: bool) {
     let scratch = tempfile::tempdir().unwrap();
-    let root = scratch.path().canonicalize().unwrap();
+    let root = canonicalize_for_git(scratch.path()).unwrap();
     let pass = pass(&root, two).await;
     let db = store(&root);
     memory(

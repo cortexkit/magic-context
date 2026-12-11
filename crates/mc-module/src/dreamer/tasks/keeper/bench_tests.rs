@@ -100,6 +100,88 @@ fn checkout(path: &Path, contents: &str) -> String {
     git(path, &["rev-parse", "HEAD"]).trim().to_owned()
 }
 
+#[cfg(unix)]
+#[test]
+fn git_paths_have_native_canonical_form_on_unix() {
+    let temp = tempfile::tempdir().unwrap();
+    let alias = temp.path().join("alias");
+    std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
+    let real = canonicalize_for_git(&alias).unwrap();
+    assert_eq!(real, temp.path().canonicalize().unwrap());
+    assert_eq!(git_compatible(&real), real.as_path());
+}
+
+#[cfg(windows)]
+#[test]
+fn git_paths_strip_only_ordinary_drive_and_unc_prefixes() {
+    for (verbatim, ordinary) in [
+        (r"\\?\C:\root\mémoire", r"C:\root\mémoire"),
+        (r"\\?\UNC\server\share\root", r"\\server\share\root"),
+    ] {
+        assert_eq!(git_compatible(Path::new(verbatim)), Path::new(ordinary));
+    }
+    let long = format!(r"\\?\C:\{}\{}", "a".repeat(130), "b".repeat(130));
+    for special in [
+        r"\\.\PhysicalDrive0",
+        r"\\?\GLOBALROOT\Device\HarddiskVolume1\root",
+        r"\\?\Volume{f1410219-acba-11eb-b201-806e6f6e6963}\root",
+        r"\\?\C:\root\NUL.txt",
+        r"\\?\C:\root\trailing.",
+        r"\\?\UNC\server\share\foo ",
+        r"\\?\C:\root\..\elsewhere",
+        &long,
+    ] {
+        assert_eq!(git_compatible(Path::new(special)), Path::new(special));
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn keeper_bench_supplies_ordinary_worktree_paths_to_git() {
+    let fixture = Fixture::new();
+    let spec = serde_json::from_value(fixture.request("ordinary-paths")).unwrap();
+    let start = Start::load(spec, &fixture.live).await.unwrap();
+    let reader = fixture.scratch.path().join("reader");
+    for line in &start.lines {
+        let expected = reader.join(&line.name);
+        assert_eq!(line.worktree, expected);
+        assert_ne!(line.worktree, expected.canonicalize().unwrap());
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn keeper_git_accepts_an_ordinary_worktree_root_but_not_its_subdirectory() {
+    let fixture = Fixture::new();
+    let root = fixture.scratch.path().join("reader/master");
+    let commit = fixture.spec["keeper_bench"]["commits"]["master"]
+        .as_str()
+        .unwrap();
+    lab::git::check_pin(&root, commit, &[KEY_FILE.into()])
+        .await
+        .unwrap();
+    let error = lab::git::check_pin(&root.join("trial"), commit, &[])
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("is not the root of a git worktree"),
+        "{error}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn keeper_git_reads_existing_paths_under_an_ordinary_worktree_root() {
+    let fixture = Fixture::new();
+    let root = fixture.scratch.path().join("reader/master");
+    let request: lab::git::Request = serde_json::from_value(json!({
+        "command": "blame", "paths": ["same.txt"],
+    }))
+    .unwrap();
+    let output = request.read(&root).await.unwrap();
+    assert!(output.contains("master evidence"), "{output}");
+}
+
 fn make_pin(path: &Path) {
     let staging = path.with_file_name("staging.db");
     let db = ContextDb::create_for_tests(&staging).unwrap();

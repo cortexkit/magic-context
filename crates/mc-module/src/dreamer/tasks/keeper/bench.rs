@@ -15,6 +15,7 @@ use super::lines::Line;
 use super::session::{self, display, Pass, SessionOptions};
 use crate::client::RunnerClient;
 use crate::context_db::ContextDb;
+use crate::dreamer::git_path::{canonicalize_for_git, git_compatible};
 use crate::dreamer::{lab, plan};
 use crate::routing::Router;
 use crate::search::lab::History;
@@ -129,14 +130,17 @@ impl Start {
         .into_iter()
         .map(|(name, commit)| {
             let worktree = root.join(name);
-            if worktree.canonicalize().as_ref().ok() != Some(&worktree) || !worktree.is_dir() {
+            let git_path = git_compatible(&worktree);
+            if canonicalize_for_git(&worktree).as_deref().ok() != Some(git_path.as_ref())
+                || !worktree.is_dir()
+            {
                 return Err(format!(
                     "{name} must be a real checkout directly under root"
                 ));
             }
             Ok(Line {
                 name: name.into(),
-                worktree,
+                worktree: git_path.into_owned(),
                 commit,
             })
         })

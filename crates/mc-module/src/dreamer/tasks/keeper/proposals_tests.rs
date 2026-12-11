@@ -1,5 +1,6 @@
 use super::*;
 use crate::catalog::{self, Surface};
+use crate::dreamer::git_path::canonicalize_for_git;
 use crate::memory_tool::{self, Reply};
 use crate::memory_writes::{get_memory, normalized_hash, person, MemoryRow, Writer};
 
@@ -567,7 +568,7 @@ fn watched_file_changes_close_the_proposal_at_accept_or_at_the_nightly_check() {
             live: Vec::new(),
             shown: vec![Line {
                 name: "main".into(),
-                worktree: f._root.path().canonicalize().unwrap(),
+                worktree: canonicalize_for_git(f._root.path()).unwrap(),
                 commit: "abc".into(),
             }],
         };

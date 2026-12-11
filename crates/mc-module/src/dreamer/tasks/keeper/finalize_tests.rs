@@ -1,5 +1,6 @@
 use super::*;
 use crate::dreamer::checkout::{run_git_within, GIT_TIMEOUT};
+use crate::dreamer::git_path::canonicalize_for_git;
 use crate::dreamer::tasks::keeper::session::{record_revision, recover_started};
 use crate::memory_writes::person::{self, Edit, OwnerRef, Target};
 use std::cell::Cell;
@@ -25,7 +26,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let folder = root.path().canonicalize().unwrap().join("project");
+        let folder = canonicalize_for_git(root.path()).unwrap().join("project");
         std::fs::create_dir(&folder).unwrap();
         git(&folder, &["init", "-b", "main"]);
         git(&folder, &["config", "user.name", "Keeper test"]);

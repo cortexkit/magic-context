@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::dreamer::git_path::{canonicalize_for_git, git_compatible};
+
 const MAX_OUTPUT: usize = 32 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -175,6 +177,7 @@ fn validate_path(root: &Path, path: &str) -> Result<(), String> {
     if path.is_empty() || path.len() > 4096 || path.contains(['\\', ':', '\0']) {
         return Err(refused());
     }
+    let real_root = root.canonicalize().map_err(|_| refused())?;
     let mut inside = root.to_owned();
     for part in Path::new(path).components() {
         let Component::Normal(part) = part else {
@@ -191,7 +194,7 @@ fn validate_path(root: &Path, path: &str) -> Result<(), String> {
             Ok(_) => {
                 if !inside
                     .canonicalize()
-                    .is_ok_and(|real| real.starts_with(root))
+                    .is_ok_and(|real| real.starts_with(&real_root))
                 {
                     return Err(refused());
                 }
@@ -240,7 +243,7 @@ async fn resolve_commit(root: &Path, reference: &str) -> Result<String, String> 
 pub(super) async fn check_worktree(root: &Path) -> Result<(), String> {
     let top = git(root, &["rev-parse", "--show-toplevel"]).await?;
     let top = Path::new(top.trim_end_matches(['\r', '\n']));
-    if top.canonicalize().as_deref().ok() != Some(root) {
+    if canonicalize_for_git(top).as_deref().ok() != Some(git_compatible(root).as_ref()) {
         return Err(format!(
             "{} is not the root of a git worktree",
             root.display()
@@ -324,7 +327,7 @@ fn command_for(program: &str, root: &Path, args: &[impl AsRef<std::ffi::OsStr>])
             "color.ui=false",
         ])
         .args(args)
-        .current_dir(root)
+        .current_dir(git_compatible(root))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

@@ -12,6 +12,7 @@ pub mod checkout;
 pub mod cron;
 pub mod dropped;
 pub mod engine;
+mod git_path;
 pub mod guidance;
 pub(crate) mod lab;
 pub mod lease;

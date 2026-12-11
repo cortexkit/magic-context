@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::dreamer::branches::{LiveBranch, Refs};
+use crate::dreamer::git_path::git_compatible;
 
 /// A shown line. The session can store this record without storing the cache.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,8 +23,9 @@ pub(crate) struct Lines {
 
 impl Lines {
     pub(crate) fn discover(project: &Path, branches: &[String]) -> Result<Self, String> {
-        let refs = Refs::read(project)?;
-        let live = refs.lines(project, branches)?;
+        let project = git_compatible(project);
+        let refs = Refs::read(&project)?;
+        let live = refs.lines(&project, branches)?;
         let mut shown: Vec<Line> = Vec::new();
         for (index, line) in live.iter().enumerate() {
             if !relative(Path::new(&line.name))
