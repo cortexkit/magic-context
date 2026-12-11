@@ -17,7 +17,7 @@ import {
 } from "./inject-compartments-pi";
 import { createTestDb, textOf, userMessage } from "./test-utils.test";
 
-const FIVE = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"];
+const FIVE = ["ALPHA", "BETA", "GAMMA", "DELTA", "EPSILON"];
 const PROJECT = "/repo/worklines";
 
 /**

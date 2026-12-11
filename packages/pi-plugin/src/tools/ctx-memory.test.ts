@@ -1803,3 +1803,64 @@ describe("createCtxMemoryTool — dreamer merge keeps lane ownership", () => {
 		}
 	});
 });
+
+describe("createCtxMemoryTool — workline categories", () => {
+	const lane = ["FRONTEND_ROUTES", "UI_RULES", "PORTS", "TOOLING", "TESTS"];
+
+	it("a bound session writes with one of its lane's categories; an unbound session cannot", async () => {
+		const storeFile = join(
+			tmpdir(),
+			`ctx-memory-lane-cat-${process.pid}-${Date.now()}`,
+			"worklines.json",
+		);
+		setWorklineStorePathForTests(storeFile);
+		const db = createTestDb();
+		try {
+			const cwd = process.cwd();
+			applyWorkline({
+				directory: cwd,
+				sessionId: "ses-lane",
+				name: "front",
+				categories: lane,
+			});
+			const tool = createCtxMemoryTool({
+				db,
+				memoryEnabled: true,
+				embeddingEnabled: false,
+			});
+			const write = (sessionId: string, category: string) =>
+				tool.execute(
+					"w",
+					{
+						action: "write",
+						ids: [],
+						content: `fact in ${category}`,
+						category,
+					},
+					new AbortController().signal,
+					undefined,
+					fakeContext(sessionId, cwd) as never,
+				);
+			const bound = await write("ses-lane", "PORTS");
+			expect(bound.isError).toBeUndefined();
+			expect(bound.content[0]?.text).toMatch(
+				/Saved memory \[ID: \d+\] in PORTS/,
+			);
+			const defaultToo = await write("ses-lane", "CONSTRAINTS");
+			expect(defaultToo.isError).toBeUndefined();
+			const unbound = await write("ses-unbound", "PORTS");
+			expect(unbound.isError).toBe(true);
+			expect(unbound.content[0]?.text).toContain("Unknown category 'PORTS'");
+			expect(unbound.content[0]?.text).toContain(
+				"PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING",
+			);
+			expect(unbound.content[0]?.text).not.toContain("FRONTEND_ROUTES");
+			const nonsense = await write("ses-lane", "NOT_A_CATEGORY");
+			expect(nonsense.isError).toBe(true);
+			expect(nonsense.content[0]?.text).toContain("FRONTEND_ROUTES");
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
+	});
+});

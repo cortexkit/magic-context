@@ -429,10 +429,13 @@ const ctxMemoryArgsShape = {
     content: tool.schema
         .string()
         .describe("Send on every call — the memory text for write and update."),
+    // A string, not an enum: a session may name its own categories through a
+    // workline. The accepted set (default five plus the caller's lane) is enforced
+    // when the action runs, so one schema serves every session.
     category: tool.schema
-        .enum([...V2_MEMORY_CATEGORIES])
+        .string()
         .describe(
-            "Send on every call — the fact's kind for write; on update, the memory's current category to keep or a new one to recategorize.",
+            "Send on every call — the fact's kind for write; on update, the memory's current category to keep or a new one to recategorize. One of the five default categories (PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING) or one of the session's workline categories.",
         ),
     ids: tool.schema
         .array(tool.schema.number())
@@ -444,7 +447,7 @@ const ctxMemoryArgsShape = {
 };
 const ctxMemoryListArgsShape = {
     category: tool.schema
-        .enum([...V2_MEMORY_CATEGORIES])
+        .string()
         .optional()
         .describe("Filter listed memories to this category (optional)."),
     limit: tool.schema.number().optional().describe("Max results for list (default 10)."),

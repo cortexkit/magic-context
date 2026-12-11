@@ -9,7 +9,7 @@ import { Value } from "typebox/value";
 import { createTestDb, fakeContext } from "../test-utils.test";
 import { createCtxWorklineTool } from "./ctx-workline";
 
-const FIVE = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"];
+const FIVE = ["ALPHA", "BETA", "GAMMA", "DELTA", "EPSILON"];
 
 function textOf(result: { content: Array<{ type: string; text?: string }> }) {
 	return result.content.map((part) => part.text ?? "").join("\n");

@@ -10,7 +10,7 @@ import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import { createTestDb, fakeContext } from "../test-utils.test";
 import { createCtxSearchTool } from "./ctx-search";
 
-const FIVE = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"];
+const FIVE = ["ALPHA", "BETA", "GAMMA", "DELTA", "EPSILON"];
 const IDENTITY = "git:workline-search";
 
 /**

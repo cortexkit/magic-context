@@ -138,13 +138,13 @@ function paramsShapeFor(actions: readonly string[]) {
 		content: Type.String({
 			description: "Send on every call — the memory text for write and update.",
 		}),
-		category: Type.Union(
-			V2_MEMORY_CATEGORIES.map((c) => Type.Literal(c)),
-			{
-				description:
-					"Send on every call — the fact's kind for write; on update, the memory's current category to keep it or a new one to recategorize.",
-			},
-		),
+		// A string, not an enum: a session bound to a workline may use that
+		// lane's own five category names. The accepted set is enforced in execute
+		// (default five plus the caller's lane), so one schema serves every session.
+		category: Type.String({
+			description:
+				"Send on every call — the fact's kind for write; on update, the memory's current category to keep it or a new one to recategorize. One of the five default categories (PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING) or, for a session bound to a workline, one of that workline's categories.",
+		}),
 		ids: Type.Array(Type.Number(), {
 			description:
 				"Send on every call — one id for update; write takes an empty list.",
@@ -457,7 +457,7 @@ export function createCtxMemoryTool(
 			params = unwrapImitatedReducedArgs(params, ["action"], {
 				action: { type: "enum", values: ALL_ACTIONS },
 				content: "string",
-				category: { type: "enum", values: V2_MEMORY_CATEGORIES },
+				category: "string",
 				ids: { type: "array", items: "number", maxItems: 100 },
 				limit: "number",
 				reason: "string",
@@ -582,6 +582,19 @@ export function createCtxMemoryTool(
 				);
 			}
 			const sessionId = ctx.sessionManager.getSessionId();
+			// The categories this session may write: the default five, plus its own
+			// lane's five when it is bound to a workline.
+			const boundWorklineForCategories = dreamerAllowed
+				? null
+				: resolveBoundWorkline(ctx.cwd, sessionId);
+			const acceptedCategories = new Set<string>([
+				...V2_MEMORY_CATEGORIES,
+				...(boundWorklineForCategories?.workline.categories ?? []),
+			]);
+			const categoryRefusal = (category: string): string | null =>
+				acceptedCategories.has(category)
+					? null
+					: `Error: Unknown category '${category}'. Use one of: ${[...acceptedCategories].join(", ")}.`;
 			let curateSuccessor: Memory | null = null;
 			if (
 				dreamerAllowed &&
@@ -645,6 +658,8 @@ export function createCtxMemoryTool(
 				if (!rawCategory) {
 					return err("Error: 'category' is required when action is 'write'.");
 				}
+				const writeCategoryRefusal = categoryRefusal(rawCategory);
+				if (writeCategoryRefusal) return err(writeCategoryRefusal);
 
 				const existing = getMemoryByHash(
 					deps.db,
@@ -773,6 +788,8 @@ export function createCtxMemoryTool(
 
 				const normalizedHash = computeNormalizedHash(content);
 				const targetCategory = params.category ?? memory.category;
+				const updateCategoryRefusal = categoryRefusal(targetCategory);
+				if (updateCategoryRefusal) return err(updateCategoryRefusal);
 				const targetIdentity = targetIdentityForStoredPath(memory.projectPath);
 				const duplicate = getMemoryByHash(
 					deps.db,

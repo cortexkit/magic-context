@@ -21,7 +21,7 @@ import {
 } from "./session-worklines";
 
 const PROJECT = "/repo/project";
-const FIVE = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"];
+const FIVE = ["ALPHA", "BETA", "GAMMA", "DELTA", "EPSILON"];
 
 /**
  * The store location is one process-wide pointer, so every case that touches
@@ -185,13 +185,13 @@ describe.serial("session-worklines", () => {
                 directory: PROJECT,
                 sessionId: "s2",
                 name: "two",
-                categories: ["a", "b", "c", "d", "e"],
+                categories: ["A", "B", "C", "D", "E"],
             });
             claimMemories({ directory: PROJECT, sessionId: "s1", ids: [10, 11] });
             const text = listWorklines(join(PROJECT, "sub"), "s2");
             expect(text).toContain("Worklines in this project (2)");
             expect(text).toContain(`- one: ${lanes(FIVE)} (2 claimed)`);
-            expect(text).toContain(`- two: a / b / c / d / e (0 claimed)  <- this session`);
+            expect(text).toContain(`- two: A / B / C / D / E (0 claimed)  <- this session`);
             expect(listWorklines(PROJECT, "s3")).toContain("not bound to a workline");
             expect(listWorklines("/nowhere", "s1")).toContain("no worklines yet");
         }),

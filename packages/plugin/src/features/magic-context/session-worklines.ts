@@ -242,6 +242,8 @@ export function validateWorklineCategories(categories: unknown): string[] | stri
         const trimmed = category.trim();
         if (trimmed.length === 0) return "Error: category names must not be empty.";
         if (trimmed.length > 48) return "Error: category names must be at most 48 characters.";
+        if (!/^[A-Z][A-Z0-9_]*$/.test(trimmed))
+            return `Error: category name '${trimmed}' must be UPPER_SNAKE_CASE (letters, digits, underscores), like the default categories.`;
         if (names.includes(trimmed)) return `Error: category name '${trimmed}' is repeated.`;
         names.push(trimmed);
     }
