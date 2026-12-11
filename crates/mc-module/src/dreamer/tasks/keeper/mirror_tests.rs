@@ -387,7 +387,9 @@ fn symlinks_and_special_files_are_neither_read_nor_cited() {
     assert_eq!(bytes(&outside, "leaf"), b"outside data");
 }
 
-#[cfg(unix)]
+// macOS file systems refuse names that are not valid UTF-8 (EILSEQ), so such a
+// name can't be checked out there and the case can't arise.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn tracked_names_use_the_original_git_path_bytes() {
     use std::os::unix::ffi::OsStrExt;
