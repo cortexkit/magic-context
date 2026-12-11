@@ -22,7 +22,7 @@ import { createPromptSurfaceRuntime } from "../shared/prompt-surface-runtime";
 import type { Database } from "../shared/sqlite";
 import { createCtxExpandTools } from "../tools/ctx-expand";
 import {
-    CTX_MEMORY_ACTIONS,
+    CTX_MEMORY_PRIMARY_ACTIONS,
     createCtxMemoryTools,
     createDreamerMemoryTools,
 } from "../tools/ctx-memory";
@@ -183,11 +183,12 @@ export function createToolRegistry(args: {
                   db,
                   resolveProjectPath,
                   ensureProjectRegistered: ensureProjectRegisteredFromOpenCodeDirectory,
-                  // Primary agents get the full mutation surface (write/archive/
-                  // update/merge) on memories they can already see (with ids) in
-                  // the injected <project-memory> block. Bulk enumeration and
-                  // Curate's successor argument stay on dreamer-only tools.
-                  allowedActions: [...CTX_MEMORY_ACTIONS],
+                  // Primary agents write and rewrite the memories they can
+                  // already see (with ids) in the injected <project-memory>
+                  // block. Retiring and merging is the dreamer's job; bulk
+                  // enumeration and Curate's successor argument stay on
+                  // dreamer-only tools.
+                  allowedActions: [...CTX_MEMORY_PRIMARY_ACTIONS],
                   rustToolBackends,
               })
             : {}),

@@ -729,6 +729,7 @@ describe("unifiedSearch", () => {
         };
         const diagnostics = {
             suppressedVisibleMemoryIds: [],
+            withheldWorklineMemoryIds: [],
             suppressedLiveMessageMatches: 0,
             gitCommitUnavailable: null,
         };

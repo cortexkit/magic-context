@@ -24,6 +24,7 @@ import { createPromptSurfaceRuntime } from "@magic-context/core/shared/prompt-su
 import { withoutSmartNoteText } from "@magic-context/core/tools/ctx-note/constants";
 import { CTX_NOTE_LIGHT_DESCRIPTION } from "@magic-context/core/tools/light-descriptions";
 import { applyJsonSchemaParameterDescriptions } from "@magic-context/core/tools/parameter-descriptions";
+import { clearM0M1PiCache } from "../inject-compartments-pi";
 import { restoreOmpMentions } from "../omp-mentions";
 import { resolvePiHarnessKind } from "../pi-harness-kind";
 import type { TodoOverlayUpdater } from "../todo-capture-pi";
@@ -32,6 +33,7 @@ import { createCtxMemoryListTool, createCtxMemoryTool } from "./ctx-memory";
 import { createCtxNoteTool } from "./ctx-note";
 import { createCtxReduceTool } from "./ctx-reduce";
 import { createCtxSearchTool } from "./ctx-search";
+import { createCtxWorklineTool } from "./ctx-workline";
 import { throwReturnedToolErrors } from "./pi-tool-errors";
 import { registerTodosCommand } from "./todo-view-pi";
 import { createTodowriteTool } from "./todowrite";
@@ -209,6 +211,25 @@ export function registerMagicContextTools(
 			resolveProjectIdentity,
 		};
 		pi.registerTool(surfaceTool(createCtxMemoryTool(memoryDeps)));
+		// Worklines are session-scoped like ctx_note (they bind the CURRENT session
+		// id), and only meaningful when memory is on: a lane with no memories to
+		// hide is just a label. Primary sessions only; dreamer children manage
+		// every lane's memories and must see them all.
+		if (!opts.sessionScopedToolsDisabled && !opts.allowDreamerActions) {
+			pi.registerTool(
+				surfaceTool(
+					createCtxWorklineTool({
+						db: opts.db,
+						// A binding change alters which memories the bound sessions may
+						// see, so their cached m[0]/m[1] must be re-rendered, not replayed.
+						invalidateSessions: (sessionIds, reason) => {
+							for (const sessionId of sessionIds)
+								clearM0M1PiCache(opts.db, sessionId, reason);
+						},
+					}),
+				),
+			);
+		}
 		if (opts.allowDreamerActions === true) {
 			pi.registerTool(
 				setOmpEssentialLoadMode(

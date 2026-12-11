@@ -40,6 +40,11 @@ import { resolveMuralWire } from "@magic-context/core/features/magic-context/mur
 import type { MuralWireOptions } from "@magic-context/core/features/magic-context/mural/resolve-mural";
 import { isNoContentCompartment } from "@magic-context/core/features/magic-context/no-content-compartment";
 import {
+	createWorklineVisibility,
+	renderWorklineAddendum,
+	resolveBoundWorkline,
+} from "@magic-context/core/features/magic-context/session-worklines";
+import {
 	type ContextDatabase,
 	clearCachedM0M1,
 	escapeXmlAttr,
@@ -490,6 +495,8 @@ interface FrozenM0Inputs {
 	markers: PiM0SnapshotMarkers;
 	compartments: PiCompartment[];
 	memories: Memory[];
+	/** How many memories the workline filter removed from `memories`, for the addendum count. */
+	worklineHiddenCount: number;
 	userProfile: UserMemory[];
 	workspace: WorkspaceRenderContext;
 }
@@ -625,6 +632,17 @@ function readProjectDocsForPiM0(state: PiM0M1State): PiProjectDocsRender {
  */
 function memoryProjectPath(state: PiM0M1State): string | undefined {
 	return state.memoryEnabled === false ? undefined : state.projectIdentity;
+}
+
+/** Hide the memories that belong to other worklines for a workline-bound session. */
+function filterMemoriesForWorklinePi(
+	state: PiM0M1State,
+	memories: Memory[],
+): Memory[] {
+	const bound = resolveBoundWorkline(state.projectDirectory, state.sessionId);
+	if (!bound) return memories;
+	const visible = createWorklineVisibility(bound);
+	return memories.filter(visible);
 }
 
 function resolveWorkspaceRenderContextPi(
@@ -1476,11 +1494,13 @@ export function renderM0Pi(
 	/** Optional mural wire options (HARD fold only). When vision-capable, emits
 	 *  the `<memory-mural>` marker block; the PNG rides as a separate image part. */
 	mural?: { enabled: boolean; supportsVision: boolean; dataUrl?: string },
+	/** Hidden count from the caller, when its override is already workline-filtered. */
+	worklineHiddenCountOverride?: number,
 ): string {
 	const memPath = memoryProjectPath(state);
 	const workspace =
 		workspaceOverride ?? resolveWorkspaceRenderContextPi(state, db);
-	const allMemories =
+	const allMemoriesUnfiltered =
 		memoriesOverride ??
 		(memPath
 			? workspace.isWorkspaced
@@ -1494,6 +1514,17 @@ export function renderM0Pi(
 					)
 				: getMemoriesByProject(db, memPath, ["active", "permanent"])
 			: []);
+	// Worklines: a session bound to one of the project's independent lines of
+	// work is shown only that line's memories plus the shared ones. Filtering
+	// happens BEFORE the budget trim so a hidden memory never spends budget.
+	const boundWorkline = resolveBoundWorkline(
+		state.projectDirectory,
+		state.sessionId,
+	);
+	const allMemories = filterMemoriesForWorklinePi(state, allMemoriesUnfiltered);
+	const worklineHiddenCount =
+		worklineHiddenCountOverride ??
+		allMemoriesUnfiltered.length - allMemories.length;
 	// Use the V2 trim + render helpers (shared with OpenCode) so both harnesses
 	// emit the same category-grouped `#id: fact` bytes and use the same
 	// permanent-first / importance-DESC selection. A divergent shape here would
@@ -1582,6 +1613,8 @@ export function renderM0Pi(
 		);
 	}
 	if (memoryBlock) sections.push(memoryBlock);
+	if (boundWorkline)
+		sections.push(renderWorklineAddendum(boundWorkline, worklineHiddenCount));
 	// Sibling layout parity with OpenCode renderM0: mural marker after memories.
 	if (mural?.enabled && mural.supportsVision && mural.dataUrl) {
 		sections.push(MEMORY_MURAL_BLOCK);
@@ -1667,7 +1700,7 @@ function readFrozenM0InputsPi(
 		const compartments = compartmentsOverride
 			? [...compartmentsOverride]
 			: getRenderableCompartmentsPi(db, state);
-		const memories = memPath
+		const memoriesUnfiltered = memPath
 			? workspace.isWorkspaced
 				? getMemoriesByProjects(
 						db,
@@ -1684,6 +1717,10 @@ function readFrozenM0InputsPi(
 						memoryCutoff,
 					)
 			: [];
+		// Same workline filter as renderM0Pi: the frozen baseline must not carry a
+		// memory the bound session is not supposed to see.
+		const memories = filterMemoriesForWorklinePi(state, memoriesUnfiltered);
+		const worklineHiddenCount = memoriesUnfiltered.length - memories.length;
 		const userProfile =
 			state.memoryEnabled === false ? [] : safeGetActiveUserMemoriesPi(db);
 		const projectState = memPath ? getProjectState(db, memPath) : undefined;
@@ -1744,7 +1781,15 @@ function readFrozenM0InputsPi(
 				state.historyBudgetTokens ?? DEFAULT_HISTORY_BUDGET_TOKENS,
 			),
 		};
-		return { docs, markers, compartments, memories, userProfile, workspace };
+		return {
+			docs,
+			markers,
+			compartments,
+			memories,
+			worklineHiddenCount,
+			userProfile,
+			workspace,
+		};
 	});
 	return read.deferred();
 }
@@ -1792,7 +1837,10 @@ function renderFreshM0PiNonPersisted(
 		frozen.compartments,
 		frozen.userProfile,
 		frozen.workspace,
+
 		mural,
+
+		frozen.worklineHiddenCount,
 	);
 	let attempts = 0;
 	while (
@@ -1810,7 +1858,10 @@ function renderFreshM0PiNonPersisted(
 			frozen.compartments,
 			frozen.userProfile,
 			frozen.workspace,
+
 			mural,
+
+			frozen.worklineHiddenCount,
 		);
 		attempts += 1;
 	}
@@ -1891,6 +1942,7 @@ export function materializeM0Pi(
 		snapshotUserProfile,
 		frozen.workspace,
 		mural,
+		frozen.worklineHiddenCount,
 	);
 	const historyBudget = historyLocalBudget(
 		state.historyBudgetTokens ?? DEFAULT_HISTORY_BUDGET_TOKENS,
@@ -1912,7 +1964,10 @@ export function materializeM0Pi(
 			snapshotCompartments,
 			snapshotUserProfile,
 			frozen.workspace,
+
 			mural,
+
+			frozen.worklineHiddenCount,
 		);
 		attempts += 1;
 	}
@@ -2233,7 +2288,7 @@ function renderM1PiWithMetadata(
 	const workspace = resolveWorkspaceRenderContextPi(state, db);
 
 	const memPath = memoryProjectPath(state);
-	const eligibleMemories = memPath
+	const eligibleMemoriesUnfiltered = memPath
 		? workspace.isWorkspaced
 			? getMemoriesByProjects(
 					db,
@@ -2250,6 +2305,12 @@ function renderM1PiWithMetadata(
 					markers.materializedAt,
 				)
 		: [];
+	// Same workline filter as renderM0Pi: a memory another workline added since
+	// the baseline must not surface through the m[1] delta.
+	const eligibleMemories = filterMemoriesForWorklinePi(
+		state,
+		eligibleMemoriesUnfiltered,
+	);
 	const eligibleMemoryIds = new Set(
 		eligibleMemories.map((memory) => memory.id),
 	);
@@ -3308,18 +3369,22 @@ export function injectM0M1Pi(
 			: null;
 	const memPath = memoryProjectPath(state);
 	const workspace = resolveWorkspaceRenderContextPi(state, db);
-	const memoryCount = memPath
-		? workspace.isWorkspaced
-			? getMemoriesByProjects(
-					db,
-					workspace.expandedIdentities,
-					["active", "permanent"],
-					Date.now(),
-					workspace.ownIdentities,
-					workspace.shareCategories,
-				).length
-			: getMemoriesByProject(db, memPath, ["active", "permanent"]).length
-		: 0;
+	// The reported count is what this session can see, matching the rendered block.
+	const memoryCount = filterMemoriesForWorklinePi(
+		state,
+		memPath
+			? workspace.isWorkspaced
+				? getMemoriesByProjects(
+						db,
+						workspace.expandedIdentities,
+						["active", "permanent"],
+						Date.now(),
+						workspace.ownIdentities,
+						workspace.shareCategories,
+					)
+				: getMemoriesByProject(db, memPath, ["active", "permanent"])
+			: [],
+	).length;
 	const result: PiM0M1InjectionResult = {
 		injected: true,
 		compartmentCount: currentCompartments.length,
