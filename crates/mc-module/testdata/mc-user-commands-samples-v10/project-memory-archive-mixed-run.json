@@ -1,0 +1,19 @@
+{
+  "facts": [
+    {
+      "label": "Memories archived",
+      "noun": "memories",
+      "unit": "count",
+      "value": 1.0
+    },
+    {
+      "label": "Memory 2: already archived",
+      "state": "off"
+    },
+    {
+      "label": "Memory 3: history can't record",
+      "state": "unavailable"
+    }
+  ],
+  "outcome": "applied"
+}

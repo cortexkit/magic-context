@@ -210,6 +210,28 @@ fn printed_calls_apply_store_decline_and_restore_without_rewriting_arguments() {
     assert_eq!(history["evidence"]["accepted_with_edit"], false);
 }
 
+pub(crate) fn answer_samples() -> [(&'static str, Value); 2] {
+    let mut f = Fixture::new();
+    f.memory(1, "swe:architecture", "An old boundary has moved.");
+    f.memory(2, "swe:architecture", "This boundary still applies.");
+    let accept = f.proposal(
+        1,
+        "rewrite",
+        json!({"new_text":"Use the new boundary."}),
+        &[],
+    );
+    let decline = f.proposal(2, "retire", json!({}), &[]);
+    [
+        ("keeper-accept.json", accept_call(1, accept)),
+        ("keeper-keep.json", keep_call(2, decline)),
+    ]
+    .map(|(name, input)| {
+        validate_printed(&input);
+        let reply = f.call(input.clone()).unwrap();
+        (name, json!({"arguments": input, "reply": reply.text}))
+    })
+}
+
 #[test]
 fn edited_merge_checks_hard_text_rules_without_changing_either_row_on_refusal() {
     let mut f = Fixture::new();

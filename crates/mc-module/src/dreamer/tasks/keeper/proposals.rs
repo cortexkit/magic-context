@@ -316,4 +316,4 @@ pub(crate) fn recheck_watches(
 
 #[cfg(test)]
 #[path = "proposals_tests.rs"]
-mod tests;
+pub(crate) mod tests;
