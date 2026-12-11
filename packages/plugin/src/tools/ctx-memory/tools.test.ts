@@ -38,6 +38,10 @@ import { resolveProjectIdentityForSession } from "../../features/magic-context/m
 import { getMemoriesForList } from "../../features/magic-context/memory/storage-memory";
 import * as memoryEmbeddings from "../../features/magic-context/memory/storage-memory-embeddings";
 import { unifiedSearch } from "../../features/magic-context/search";
+import {
+    applyWorkline,
+    setWorklineStorePathForTests,
+} from "../../features/magic-context/session-worklines";
 import { handleUntrustedLoad } from "../../plugin/embedding-bootstrap-helpers";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
@@ -3568,5 +3572,46 @@ describe("createCtxMemoryTools", () => {
             );
             expect(emptyContent).toBe("Error: 'content' is required when action is 'merge'.");
         });
+    });
+});
+
+describe("createCtxMemoryTools — workline categories", () => {
+    it("a bound session writes with a category of its lane; an unbound session is refused and told what it may use", async () => {
+        _resetProjectEmbeddingRegistryForTests();
+        const db = createTestDb();
+        const storeFile = join(
+            tmpdir(),
+            `opencode-lane-category-${process.pid}-${Date.now()}`,
+            "worklines.json",
+        );
+        setWorklineStorePathForTests(storeFile);
+        try {
+            applyWorkline({
+                directory: "/repo/project",
+                sessionId: "ses-lane",
+                name: "front",
+                categories: ["FRONTEND_ROUTES", "UI_RULES", "PORTS", "TOOLING", "TESTS"],
+            });
+            const tools = createCtxMemoryTools({
+                db,
+                resolveProjectPath: () => "/repo/project",
+                memoryEnabled: true,
+                embeddingEnabled: false,
+            });
+            const write = (sessionID: string, category: string) =>
+                tools.ctx_memory.execute(
+                    { action: "write", ids: [], content: `fact about ${category}`, category },
+                    { sessionID, agent: "general", directory: "/repo/project" } as never,
+                );
+            expect(await write("ses-lane", "PORTS")).toContain("Saved memory");
+            expect(await write("ses-lane", "CONSTRAINTS")).toContain("Saved memory");
+            const unbound = await write("ses-unbound", "PORTS");
+            expect(unbound).toContain("Unknown memory category 'PORTS'. Use one of:");
+            expect(unbound).toContain("CONSTRAINTS");
+            expect(unbound).not.toContain("FRONTEND_ROUTES");
+        } finally {
+            setWorklineStorePathForTests(null);
+            closeQuietly(db);
+        }
     });
 });

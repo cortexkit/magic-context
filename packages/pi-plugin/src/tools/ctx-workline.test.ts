@@ -1,9 +1,13 @@
 import { describe, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import { insertMemory } from "@magic-context/core/features/magic-context/memory/storage-memory";
-import { setWorklineStorePathForTests } from "@magic-context/core/features/magic-context/session-worklines";
+import {
+	setWorklineStorePathForTests,
+	worklineProjectKey,
+} from "@magic-context/core/features/magic-context/session-worklines";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import { Value } from "typebox/value";
 import { createTestDb, fakeContext } from "../test-utils.test";
@@ -203,8 +207,14 @@ describe("ctx_workline", () => {
 					categories: [],
 				}),
 			);
-			expect(claimed).toContain(`Assigned 2 memories to workline 'lane'`);
-			expect(claimed).toContain("999001 is not in the memory store");
+			// A missing id refuses the whole call: no partial claim, no record for
+			// an id that does not exist.
+			expect(claimed).toContain("999001 is not in the memory store; nothing was claimed");
+			expect(
+				textOf(
+					await call({ action: "claim", ids: [memory.id], name: "", categories: [] }),
+				),
+			).toContain(`Assigned 1 memor`);
 			expect(
 				textOf(
 					await call({
@@ -299,6 +309,388 @@ describe("ctx_workline — cache invalidation", () => {
 				invalidated.every((entry) => entry.reason === "workline changed"),
 			).toBe(true);
 			closeQuietly(db);
+		} finally {
+			setWorklineStorePathForTests(null);
+		}
+	});
+});
+
+/**
+ * Adversarial argument cases on the tool surface: the exact refusal text for
+ * every kind of bad name / category list, unknown-lane join, and leave on an
+ * unbound session. Each case gets its own store file so the process-wide
+ * pointer never leaks between them.
+ */
+describe("ctx_workline — validation refusals", () => {
+	const FIVE = ["ALPHA", "BETA", "GAMMA", "DELTA", "EPSILON"];
+	let caseIndex = 0;
+	const fresh = () =>
+		join(
+			tmpdir(),
+			`ctx-workline-validation-${process.pid}-${Date.now()}`,
+			String(++caseIndex),
+			"worklines.json",
+		);
+	const textOf = (r: { content: Array<{ type: string; text?: string }> }) =>
+		r.content.map((p) => p.text ?? "").join("\n");
+	const apply = (
+		tool: ReturnType<typeof createCtxWorklineTool>,
+		categories: unknown,
+	) =>
+		tool.execute(
+			"call",
+			{ action: "apply", name: "lane", categories, ids: [] } as never,
+			new AbortController().signal,
+			undefined,
+			fakeContext("ses-validate", "/repo/project") as never,
+		);
+
+	it("apply refuses a lower-case category name and quotes it with the UPPER_SNAKE_CASE rule", async () => {
+		setWorklineStorePathForTests(fresh());
+		try {
+			const tool = createCtxWorklineTool({
+				db: undefined as never,
+				invalidateSessions: () => {},
+			});
+			const result = await apply(tool, [
+				"frontend_routes",
+				"UI_RULES",
+				"PORTS",
+				"TOOLING",
+				"TESTS",
+			]);
+			expect(result.isError).toBe(true);
+			expect(textOf(result)).toBe(
+				"Error: category name 'frontend_routes' must be UPPER_SNAKE_CASE (letters, digits, underscores), like the default categories.",
+			);
+		} finally {
+			setWorklineStorePathForTests(null);
+		}
+	});
+
+	it("apply refuses a category name containing a space", async () => {
+		setWorklineStorePathForTests(fresh());
+		try {
+			const tool = createCtxWorklineTool({
+				db: undefined as never,
+				invalidateSessions: () => {},
+			});
+			const result = await apply(tool, [
+				"FRONTEND ROUTES",
+				"UI_RULES",
+				"PORTS",
+				"TOOLING",
+				"TESTS",
+			]);
+			expect(result.isError).toBe(true);
+			expect(textOf(result)).toBe(
+				"Error: category name 'FRONTEND ROUTES' must be UPPER_SNAKE_CASE (letters, digits, underscores), like the default categories.",
+			);
+		} finally {
+			setWorklineStorePathForTests(null);
+		}
+	});
+
+	it("apply refuses a non-ASCII (Chinese) category name", async () => {
+		setWorklineStorePathForTests(fresh());
+		try {
+			const tool = createCtxWorklineTool({
+				db: undefined as never,
+				invalidateSessions: () => {},
+			});
+			const result = await apply(tool, [
+				"前端路由",
+				"UI_RULES",
+				"PORTS",
+				"TOOLING",
+				"TESTS",
+			]);
+			expect(result.isError).toBe(true);
+			expect(textOf(result)).toBe(
+				"Error: category name '前端路由' must be UPPER_SNAKE_CASE (letters, digits, underscores), like the default categories.",
+			);
+		} finally {
+			setWorklineStorePathForTests(null);
+		}
+	});
+
+	it("apply refuses a category name longer than 48 characters and accepts exactly 48", async () => {
+		const file = fresh();
+		setWorklineStorePathForTests(file);
+		try {
+			const tool = createCtxWorklineTool({
+				db: undefined as never,
+				invalidateSessions: () => {},
+			});
+			const tooLong = await apply(tool, [
+				"A".repeat(49),
+				"UI_RULES",
+				"PORTS",
+				"TOOLING",
+				"TESTS",
+			]);
+			expect(tooLong.isError).toBe(true);
+			expect(textOf(tooLong)).toBe(
+				"Error: category names must be at most 48 characters.",
+			);
+			const justFits = await apply(tool, [
+				"A".repeat(48),
+				"UI_RULES",
+				"PORTS",
+				"TOOLING",
+				"TESTS",
+			]);
+			expect(justFits.isError).toBeUndefined();
+			expect(textOf(justFits)).toContain(
+				`Its categories: ${"A".repeat(48)} / UI_RULES / PORTS / TOOLING / TESTS`,
+			);
+		} finally {
+			setWorklineStorePathForTests(null);
+		}
+	});
+
+	it("apply refuses a repeated category name", async () => {
+		setWorklineStorePathForTests(fresh());
+		try {
+			const tool = createCtxWorklineTool({
+				db: undefined as never,
+				invalidateSessions: () => {},
+			});
+			const result = await apply(tool, [
+				"PORTS",
+				"UI_RULES",
+				"PORTS",
+				"TOOLING",
+				"TESTS",
+			]);
+			expect(result.isError).toBe(true);
+			expect(textOf(result)).toBe("Error: category name 'PORTS' is repeated.");
+		} finally {
+			setWorklineStorePathForTests(null);
+		}
+	});
+
+	it("apply refuses four and six category names with the exact count", async () => {
+		setWorklineStorePathForTests(fresh());
+		try {
+			const tool = createCtxWorklineTool({
+				db: undefined as never,
+				invalidateSessions: () => {},
+			});
+			const four = await apply(tool, FIVE.slice(0, 4));
+			expect(four.isError).toBe(true);
+			expect(textOf(four)).toBe(
+				"Error: 'categories' must list exactly 5 names.",
+			);
+			const six = await apply(tool, [...FIVE, "SIX"]);
+			expect(six.isError).toBe(true);
+			expect(textOf(six)).toBe(
+				"Error: 'categories' must list exactly 5 names.",
+			);
+		} finally {
+			setWorklineStorePathForTests(null);
+		}
+	});
+
+	it("apply refuses a name longer than 64 characters, whitespace-only, and non-string", async () => {
+		setWorklineStorePathForTests(fresh());
+		try {
+			const tool = createCtxWorklineTool({
+				db: undefined as never,
+				invalidateSessions: () => {},
+			});
+			const run = (name: unknown) =>
+				tool.execute(
+					"call",
+					{ action: "apply", name, categories: FIVE, ids: [] } as never,
+					new AbortController().signal,
+					undefined,
+					fakeContext("ses-validate", "/repo/project") as never,
+				);
+			const tooLong = await run("x".repeat(65));
+			expect(tooLong.isError).toBe(true);
+			expect(textOf(tooLong)).toBe(
+				"Error: 'name' must be at most 64 characters.",
+			);
+			const blank = await run("   ");
+			expect(blank.isError).toBe(true);
+			expect(textOf(blank)).toBe("Error: 'name' must not be empty.");
+			// Non-string names are stopped in prepareArguments, before execute runs.
+			expect(() =>
+				tool.prepareArguments?.({
+					name: 7,
+					categories: FIVE,
+					ids: [],
+				} as never),
+			).toThrow("Error: 'name' must be a string.");
+			expect(() =>
+				tool.prepareArguments?.({
+					name: null,
+					categories: FIVE,
+					ids: [],
+				} as never),
+			).toThrow("Error: 'name' must be a string.");
+		} finally {
+			setWorklineStorePathForTests(null);
+		}
+	});
+
+	it("join of a lane that does not exist is refused, names the lane, and points at list; a later join marks the session in list", async () => {
+		const file = fresh();
+		setWorklineStorePathForTests(file);
+		try {
+			const tool = createCtxWorklineTool({
+				db: undefined as never,
+				invalidateSessions: () => {},
+			});
+			const call = (sessionId: string, params: Record<string, unknown>) =>
+				tool.execute(
+					"call",
+					params as never,
+					new AbortController().signal,
+					undefined,
+					fakeContext(sessionId, "/repo/project") as never,
+				);
+			await call("s1", {
+				action: "apply",
+				name: "one",
+				categories: FIVE,
+				ids: [],
+			});
+			await call("s2", {
+				action: "apply",
+				name: "two",
+				categories: FIVE,
+				ids: [],
+			});
+			const missing = await call("s3", {
+				action: "join",
+				name: "three",
+				categories: [],
+				ids: [],
+			});
+			expect(missing.isError).toBe(true);
+			expect(textOf(missing)).toBe(
+				"Error: no workline named 'three' in this project. Use action=\"list\" to see the lanes.",
+			);
+			// Not bound by the refused join.
+			expect(
+				textOf(
+					await call("s3", {
+						action: "list",
+						name: "",
+						categories: [],
+						ids: [],
+					}),
+				),
+			).toContain(
+				"This session is not bound to a workline and sees every memory.",
+			);
+			// The refusal names the lane that WAS asked for; list names the ones that exist.
+			expect(
+				textOf(
+					await call("s3", {
+						action: "list",
+						name: "",
+						categories: [],
+						ids: [],
+					}),
+				),
+			).toContain("- one: ALPHA / BETA / GAMMA / DELTA / EPSILON (0 claimed)");
+			expect(
+				textOf(
+					await call("s3", {
+						action: "list",
+						name: "",
+						categories: [],
+						ids: [],
+					}),
+				),
+			).toContain("- two: ALPHA / BETA / GAMMA / DELTA / EPSILON (0 claimed)");
+			const joined = await call("s3", {
+				action: "join",
+				name: "two",
+				categories: [],
+				ids: [],
+			});
+			expect(textOf(joined)).toBe("Bound this session to workline 'two'.");
+			const listed = textOf(
+				await call("s3", { action: "list", name: "", categories: [], ids: [] }),
+			);
+			expect(listed).toContain(
+				"- two: ALPHA / BETA / GAMMA / DELTA / EPSILON (0 claimed)  <- this session",
+			);
+			expect(listed).not.toContain(
+				"- one: ALPHA / BETA / GAMMA / DELTA / EPSILON (0 claimed)  <- this session",
+			);
+			expect(listed).not.toContain("not bound to a workline");
+		} finally {
+			setWorklineStorePathForTests(null);
+		}
+	});
+
+	it("leave on an unbound session is a clear message (not an Error), leaves the lanes intact, and a real leave removes only that binding", async () => {
+		const file = fresh();
+		setWorklineStorePathForTests(file);
+		try {
+			const tool = createCtxWorklineTool({
+				db: undefined as never,
+				invalidateSessions: () => {},
+			});
+			const call = (sessionId: string, params: Record<string, unknown>) =>
+				tool.execute(
+					"call",
+					params as never,
+					new AbortController().signal,
+					undefined,
+					fakeContext(sessionId, "/repo/project") as never,
+				);
+			await call("s1", {
+				action: "apply",
+				name: "one",
+				categories: FIVE,
+				ids: [],
+			});
+			await call("s2", {
+				action: "apply",
+				name: "two",
+				categories: FIVE,
+				ids: [],
+			});
+			const unbound = await call("s3", {
+				action: "leave",
+				name: "",
+				categories: [],
+				ids: [],
+			});
+			// Not an isError: leaving when unbound is a no-op with an explanation.
+			expect(unbound.isError).toBeUndefined();
+			expect(textOf(unbound)).toBe("This session is not bound to a workline.");
+			const left = await call("s1", {
+				action: "leave",
+				name: "",
+				categories: [],
+				ids: [],
+			});
+			expect(textOf(left)).toBe(
+				"Left workline 'one'. This session sees every memory in the project again.",
+			);
+			const saved = JSON.parse(readFileSync(file, "utf8"));
+			const entry = saved.projects[worklineProjectKey("/repo/project")];
+			expect(entry.bindings).toEqual({ s2: "two" });
+			expect(Object.keys(entry.worklines).sort()).toEqual(["one", "two"]);
+			expect(entry.worklines.one.categories).toEqual(FIVE);
+			// A second leave is back to the "not bound" message.
+			expect(
+				textOf(
+					await call("s1", {
+						action: "leave",
+						name: "",
+						categories: [],
+						ids: [],
+					}),
+				),
+			).toBe("This session is not bound to a workline.");
 		} finally {
 			setWorklineStorePathForTests(null);
 		}

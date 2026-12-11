@@ -2217,6 +2217,9 @@ function renderMemoryUpdatesBlockPi(args: {
 				forcedIds.add(replacementId);
 			}
 			if (!renderedIds.has(mutation.targetMemoryId)) continue;
+			// Name the replacement only when this session may see it: a snapshot
+			// rendered before binding, or another lane's merge, must not reveal
+			// which memory took over.
 			if (replacementId !== null && args.eligibleMemoryIds.has(replacementId)) {
 				lines.push(
 					`  <superseded id="${mutation.targetMemoryId}" by="${replacementId}"/>`,
@@ -2236,6 +2239,9 @@ function renderMemoryUpdatesBlockPi(args: {
 			}
 			continue;
 		}
+		// Rendered before this session bound a workline, or since archived: either
+		// way the snapshot below still lists it, so name it as gone. Never carry
+		// another lane's content forward even if an older cache rendered it.
 		if (!args.eligibleMemoryIds.has(mutation.targetMemoryId)) {
 			lines.push(`  <removed id="${mutation.targetMemoryId}"/>`);
 			continue;

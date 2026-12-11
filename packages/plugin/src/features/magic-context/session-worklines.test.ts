@@ -18,6 +18,7 @@ import {
     WORKLINE_CATEGORY_COUNT,
     worklineOwningMemory,
     worklineProjectKey,
+    worklineStoreHooks,
 } from "./session-worklines";
 
 const PROJECT = "/repo/project";
@@ -302,6 +303,78 @@ describe.serial("session-worklines", () => {
             }),
         );
     });
+    describe("concurrent writers", () => {
+        it(
+            "a lane another process adds inside the read-write window survives this call's write",
+            store((file) => {
+                applyWorkline({
+                    directory: PROJECT,
+                    sessionId: "s1",
+                    name: "one",
+                    categories: FIVE,
+                });
+                const key = worklineProjectKey(PROJECT);
+                // Act as a second Pi process that binds s3 to a new lane after this
+                // call read the store and before it writes.
+                worklineStoreHooks.betweenReadAndWrite = () => {
+                    worklineStoreHooks.betweenReadAndWrite = undefined;
+                    const fresh = JSON.parse(readFileSync(file, "utf8"));
+                    fresh.projects[key].worklines.OTHER = {
+                        name: "OTHER",
+                        categories: FIVE,
+                        createdAt: 1,
+                    };
+                    fresh.projects[key].bindings.s3 = "OTHER";
+                    writeFileSync(file, JSON.stringify(fresh), "utf8");
+                };
+                expect(
+                    applyWorkline({
+                        directory: PROJECT,
+                        sessionId: "s2",
+                        name: "two",
+                        categories: FIVE,
+                    }),
+                ).toContain("Created and bound workline 'two'");
+                const saved = JSON.parse(readFileSync(file, "utf8")).projects[key];
+                expect(Object.keys(saved.worklines).sort()).toEqual(["OTHER", "one", "two"]);
+                expect(saved.bindings).toEqual({ s1: "one", s2: "two", s3: "OTHER" });
+            }),
+        );
+
+        it(
+            "gives up with an error instead of overwriting when the store changes on every attempt",
+            store((file) => {
+                let raced = 0;
+                worklineStoreHooks.betweenReadAndWrite = () => {
+                    raced += 1;
+                    mkdirSync(dirname(file), { recursive: true });
+                    writeFileSync(
+                        file,
+                        `${existsSync(file) ? readFileSync(file, "utf8") : ""} `,
+                        "utf8",
+                    );
+                };
+                try {
+                    const result = applyWorkline({
+                        directory: PROJECT,
+                        sessionId: "s9",
+                        name: "nine",
+                        categories: FIVE,
+                    });
+                    // Either refusal is right: the file changed under us, or the
+                    // siblingu0027s write made it unreadable. What matters is that
+                    // this call never replaced it.
+                    expect(result).toMatch(/kept changing|unreadable/);
+                    expect(result).toContain("nothing was changed");
+                    expect(raced).toBeGreaterThanOrEqual(1);
+                } finally {
+                    worklineStoreHooks.betweenReadAndWrite = undefined;
+                }
+                expect(listWorklines(PROJECT, "s9")).toContain("no worklines yet");
+            }),
+        );
+    });
+
     describe("ownership changes and helper", () => {
         it(
             "when the author joins another lane its earlier memories follow it",
@@ -350,6 +423,371 @@ describe.serial("session-worklines", () => {
                 expect(
                     worklineOwningMemory(join(PROJECT, "sub"), { id: 5, sourceSessionId: null }),
                 ).toBe("one");
+            }),
+        );
+    });
+
+    /**
+     * Adversarial edge cases. Ownership is derived from the CURRENT bindings, so
+     * these pin what actually happens when a session moves between lanes, when
+     * a claim names an id that does not exist, and when the store file is valid
+     * JSON but not a workline store.
+     */
+    describe("ownership across lane changes", () => {
+        it(
+            "a memory written in lane A moves to lane B when its author leaves A and joins B (ownership follows the author's current lane, not the lane at write time)",
+            store(() => {
+                applyWorkline({ directory: PROJECT, sessionId: "s1", name: "A", categories: FIVE });
+                // Written while s1 is in A: owned by A.
+                const written = memory(1, "s1");
+                expect(worklineOwningMemory(PROJECT, written)).toBe("A");
+                leaveWorkline({ directory: PROJECT, sessionId: "s1" });
+                // After leave the author is unbound: the memory is shared, not "still A".
+                expect(worklineOwningMemory(PROJECT, written)).toBeNull();
+                expect(createWorklineVisibility(resolveBoundWorkline(PROJECT, "s2"))(written)).toBe(
+                    true,
+                );
+                applyWorkline({ directory: PROJECT, sessionId: "s2", name: "B", categories: FIVE });
+                joinWorkline({ directory: PROJECT, sessionId: "s1", name: "B" });
+                // After joining B the same memory is owned by B: lane A no longer sees it.
+                expect(worklineOwningMemory(PROJECT, written)).toBe("B");
+                joinWorkline({ directory: PROJECT, sessionId: "s3", name: "A" });
+                const seenFromA = createWorklineVisibility(resolveBoundWorkline(PROJECT, "s3"));
+                expect(seenFromA(written)).toBe(false);
+                expect(worklineOwningMemory(PROJECT, written)).toBe("B");
+                expect(createWorklineVisibility(resolveBoundWorkline(PROJECT, "s1"))(written)).toBe(
+                    true,
+                );
+            }),
+        );
+
+        it(
+            "two sessions in different lanes each own their writes; a third unbound session sees both",
+            store(() => {
+                applyWorkline({
+                    directory: PROJECT,
+                    sessionId: "s1",
+                    name: "one",
+                    categories: FIVE,
+                });
+                applyWorkline({
+                    directory: PROJECT,
+                    sessionId: "s2",
+                    name: "two",
+                    categories: FIVE,
+                });
+                const fromOne = memory(11, "s1");
+                const fromTwo = memory(12, "s2");
+                const oneSees = createWorklineVisibility(resolveBoundWorkline(PROJECT, "s1"));
+                const twoSees = createWorklineVisibility(resolveBoundWorkline(PROJECT, "s2"));
+                expect(oneSees(fromOne)).toBe(true);
+                expect(oneSees(fromTwo)).toBe(false);
+                expect(twoSees(fromOne)).toBe(false);
+                expect(twoSees(fromTwo)).toBe(true);
+                const unboundSees = createWorklineVisibility(resolveBoundWorkline(PROJECT, "s3"));
+                expect(unboundSees(fromOne)).toBe(true);
+                expect(unboundSees(fromTwo)).toBe(true);
+                expect(resolveBoundWorkline(PROJECT, "s3")).toBeNull();
+            }),
+        );
+
+        it(
+            "an explicit claim overrides the author's lane, and releasing it falls back to the author's lane",
+            store(() => {
+                applyWorkline({
+                    directory: PROJECT,
+                    sessionId: "s1",
+                    name: "one",
+                    categories: FIVE,
+                });
+                applyWorkline({
+                    directory: PROJECT,
+                    sessionId: "s2",
+                    name: "two",
+                    categories: FIVE,
+                });
+                const written = memory(21, "s1");
+                expect(worklineOwningMemory(PROJECT, written)).toBe("one");
+                expect(claimMemories({ directory: PROJECT, sessionId: "s2", ids: [21] })).toContain(
+                    "Assigned 1 memory to workline 'two'",
+                );
+                expect(worklineOwningMemory(PROJECT, written)).toBe("two");
+                expect(createWorklineVisibility(resolveBoundWorkline(PROJECT, "s1"))(written)).toBe(
+                    false,
+                );
+                expect(createWorklineVisibility(resolveBoundWorkline(PROJECT, "s2"))(written)).toBe(
+                    true,
+                );
+                expect(releaseMemories({ directory: PROJECT, ids: [21] })).toContain(
+                    "Released 1 of 1",
+                );
+                expect(worklineOwningMemory(PROJECT, written)).toBe("one");
+                expect(createWorklineVisibility(resolveBoundWorkline(PROJECT, "s1"))(written)).toBe(
+                    true,
+                );
+            }),
+        );
+
+        it(
+            "claiming a memory id that does not exist records the claim but changes no visibility or list count for real memories",
+            store((file) => {
+                applyWorkline({
+                    directory: PROJECT,
+                    sessionId: "s1",
+                    name: "one",
+                    categories: FIVE,
+                });
+                applyWorkline({
+                    directory: PROJECT,
+                    sessionId: "s2",
+                    name: "two",
+                    categories: FIVE,
+                });
+                const real = memory(31, null); // shared
+                const seenFromTwoBefore = createWorklineVisibility(
+                    resolveBoundWorkline(PROJECT, "s2"),
+                )(real);
+                expect(
+                    claimMemories({ directory: PROJECT, sessionId: "s1", ids: [999999] }),
+                ).toContain("Assigned 1 memory to workline 'one': 999999");
+                const saved = JSON.parse(readFileSync(file, "utf8"));
+                const entry = saved.projects[worklineProjectKey(PROJECT)];
+                expect(entry.claims["999999"]).toBe("one");
+                expect(Object.keys(entry.claims)).toEqual(["999999"]);
+                expect(createWorklineVisibility(resolveBoundWorkline(PROJECT, "s2"))(real)).toBe(
+                    seenFromTwoBefore,
+                );
+                expect(seenFromTwoBefore).toBe(true);
+                const listed = listWorklines(PROJECT, "s2");
+                expect(listed).toContain("- one: " + lanes(FIVE) + " (1 claimed)");
+                expect(listed).toContain("- two: " + lanes(FIVE) + " (0 claimed)");
+            }),
+        );
+    });
+
+    describe("directory inheritance", () => {
+        it(
+            "a session in a subdirectory joins the parent project's lane and the binding is stored under the parent key",
+            store((file) => {
+                applyWorkline({
+                    directory: PROJECT,
+                    sessionId: "s1",
+                    name: "lane",
+                    categories: FIVE,
+                });
+                const sub = join(PROJECT, "sub");
+                expect(
+                    joinWorkline({ directory: sub, sessionId: "s-sub", name: "lane" }),
+                ).toContain("Bound this session to workline 'lane'");
+                const saved = JSON.parse(readFileSync(file, "utf8"));
+                const keys = Object.keys(saved.projects);
+                expect(keys).toEqual([worklineProjectKey(PROJECT)]);
+                expect(saved.projects[worklineProjectKey(PROJECT)].bindings["s-sub"]).toBe("lane");
+                expect(resolveBoundWorkline(sub, "s-sub")?.projectKey).toBe(
+                    worklineProjectKey(PROJECT),
+                );
+            }),
+        );
+
+        it(
+            "a session in a directory unrelated to the project cannot join its lane",
+            store((file) => {
+                applyWorkline({
+                    directory: PROJECT,
+                    sessionId: "s1",
+                    name: "lane",
+                    categories: FIVE,
+                });
+                const other = join(tmpdir(), "mc-worklines-other", "xxx");
+                expect(
+                    joinWorkline({ directory: other, sessionId: "s-other", name: "lane" }),
+                ).toContain("no workline named 'lane'");
+                expect(resolveBoundWorkline(other, "s-other")).toBeNull();
+                expect(resolveBoundWorkline(other, "s1")).toBeNull();
+                // The lane itself is untouched: still exactly one lane under the project key.
+                const saved = JSON.parse(readFileSync(file, "utf8"));
+                expect(Object.keys(saved.projects[worklineProjectKey(PROJECT)].worklines)).toEqual([
+                    "lane",
+                ]);
+            }),
+        );
+
+        it(
+            "a refused join from an unrelated directory does not create an empty entry for it",
+            store((file) => {
+                applyWorkline({
+                    directory: PROJECT,
+                    sessionId: "s1",
+                    name: "lane",
+                    categories: FIVE,
+                });
+                const other = join(tmpdir(), "mc-worklines-other-skip", "xxx");
+                joinWorkline({ directory: other, sessionId: "s-other", name: "lane" });
+                expect(Object.keys(JSON.parse(readFileSync(file, "utf8")).projects)).toEqual([
+                    worklineProjectKey(PROJECT),
+                ]);
+                expect(listWorklines(other, "s-other")).toContain("no worklines yet");
+            }),
+        );
+    });
+
+    describe("store creation", () => {
+        it(
+            "apply creates the store file when it does not exist, including parent directories",
+            store((file) => {
+                expect(existsSync(dirname(file))).toBe(false);
+                expect(existsSync(file)).toBe(false);
+                expect(
+                    applyWorkline({
+                        directory: PROJECT,
+                        sessionId: "s1",
+                        name: "lane",
+                        categories: FIVE,
+                    }),
+                ).toContain("Created and bound");
+                expect(existsSync(file)).toBe(true);
+                const saved = JSON.parse(readFileSync(file, "utf8"));
+                expect(saved.version).toBe(1);
+                expect(Object.keys(saved.projects)).toEqual([worklineProjectKey(PROJECT)]);
+            }),
+        );
+    });
+
+    describe("well-formed JSON that is not a workline store", () => {
+        const assertTreatedAsAbsent = (file: string) => {
+            const before = readFileSync(file, "utf8");
+            expect(resolveBoundWorkline(PROJECT, "s1")).toBeNull();
+            expect(listWorklines(PROJECT, "s1")).toContain("no worklines yet");
+            const refused = applyWorkline({
+                directory: PROJECT,
+                sessionId: "s1",
+                name: "lane",
+                categories: FIVE,
+            });
+            expect(refused).toContain("unreadable");
+            expect(refused).toContain("nothing was changed");
+            expect(joinWorkline({ directory: PROJECT, sessionId: "s1", name: "lane" })).toContain(
+                "unreadable",
+            );
+            expect(leaveWorkline({ directory: PROJECT, sessionId: "s1" })).toContain("unreadable");
+            expect(claimMemories({ directory: PROJECT, sessionId: "s1", ids: [1] })).toContain(
+                "unreadable",
+            );
+            expect(releaseMemories({ directory: PROJECT, ids: [1] })).toContain("unreadable");
+            expect(readFileSync(file, "utf8")).toBe(before);
+        };
+
+        it(
+            "a store with version 2 is unreadable: reads see no lanes, writes refuse, file untouched",
+            store((file) => {
+                mkdirSync(dirname(file), { recursive: true });
+                writeFileSync(file, JSON.stringify({ version: 2, projects: {} }), "utf8");
+                assertTreatedAsAbsent(file);
+            }),
+        );
+
+        it(
+            "a store whose projects is an array is unreadable and refuses writes",
+            store((file) => {
+                mkdirSync(dirname(file), { recursive: true });
+                writeFileSync(file, JSON.stringify({ version: 1, projects: [] }), "utf8");
+                assertTreatedAsAbsent(file);
+            }),
+        );
+
+        it(
+            "a store with no version field is unreadable",
+            store((file) => {
+                mkdirSync(dirname(file), { recursive: true });
+                writeFileSync(file, JSON.stringify({ projects: {} }), "utf8");
+                assertTreatedAsAbsent(file);
+            }),
+        );
+    });
+
+    describe("name and category validation messages", () => {
+        it("validateWorklineName: over 64, whitespace-only and non-string each give a specific reason", () => {
+            expect(validateWorklineName("x".repeat(64))).toBeNull();
+            expect(validateWorklineName("x".repeat(65))).toBe(
+                "Error: 'name' must be at most 64 characters.",
+            );
+            expect(validateWorklineName("\t\n ")).toBe("Error: 'name' must not be empty.");
+            expect(validateWorklineName(123)).toBe("Error: 'name' must be a string.");
+            expect(validateWorklineName(null)).toBe("Error: 'name' must be a string.");
+            expect(validateWorklineName(undefined)).toBe("Error: 'name' must be a string.");
+            expect(validateWorklineName(["lane"])).toBe("Error: 'name' must be a string.");
+        });
+
+        it("validateWorklineCategories: lower-case, spaces, non-ASCII and over 48 characters are each refused with the offending name", () => {
+            const base = ["ALPHA", "BETA", "GAMMA", "DELTA"];
+            expect(validateWorklineCategories([...base, "frontend_routes"])).toBe(
+                "Error: category name 'frontend_routes' must be UPPER_SNAKE_CASE (letters, digits, underscores), like the default categories.",
+            );
+            expect(validateWorklineCategories([...base, "UI RULES"])).toBe(
+                "Error: category name 'UI RULES' must be UPPER_SNAKE_CASE (letters, digits, underscores), like the default categories.",
+            );
+            expect(validateWorklineCategories([...base, "前端路由"])).toBe(
+                "Error: category name '前端路由' must be UPPER_SNAKE_CASE (letters, digits, underscores), like the default categories.",
+            );
+            expect(validateWorklineCategories([...base, "A".repeat(49)])).toBe(
+                "Error: category names must be at most 48 characters.",
+            );
+            expect(validateWorklineCategories([...base, "A".repeat(48)])).toEqual([
+                ...base,
+                "A".repeat(48),
+            ]);
+            // A leading digit or underscore is not UPPER_SNAKE_CASE either.
+            expect(validateWorklineCategories([...base, "1ROUTE"])).toContain(
+                "must be UPPER_SNAKE_CASE",
+            );
+            expect(validateWorklineCategories([...base, "_ROUTE"])).toContain(
+                "must be UPPER_SNAKE_CASE",
+            );
+            // A non-string element is its own error, before any regex check.
+            expect(validateWorklineCategories([...base, 5])).toBe(
+                "Error: every category name must be a string.",
+            );
+        });
+
+        it("validateWorklineCategories: duplicates, 4 and 6 names are refused with the count or the repeated name", () => {
+            expect(validateWorklineCategories(["ALPHA", "ALPHA", "BETA", "GAMMA", "DELTA"])).toBe(
+                "Error: category name 'ALPHA' is repeated.",
+            );
+            expect(validateWorklineCategories(["ALPHA", "ALPHA", "B", "C", "D"])).toBe(
+                "Error: category name 'ALPHA' is repeated.",
+            );
+            // Surrounding whitespace is trimmed before the duplicate check.
+            expect(validateWorklineCategories(["ALPHA", " ALPHA ", "B", "C", "D"])).toBe(
+                "Error: category name 'ALPHA' is repeated.",
+            );
+            expect(validateWorklineCategories(FIVE.slice(0, 4))).toBe(
+                "Error: 'categories' must list exactly 5 names.",
+            );
+            expect(validateWorklineCategories([...FIVE, "SIX"])).toBe(
+                "Error: 'categories' must list exactly 5 names.",
+            );
+            expect(validateWorklineCategories("ALPHA,BETA,GAMMA,DELTA,EPSILON")).toBe(
+                "Error: 'categories' must list exactly 5 names.",
+            );
+        });
+
+        it(
+            "applyWorkline itself does not validate: the tool layer does, so the core trusts its callers",
+            store(() => {
+                // Document the layering: the core functions assume validated input.
+                // Passing a 2-name list is accepted here; ctx_workline rejects it first.
+                expect(
+                    applyWorkline({
+                        directory: PROJECT,
+                        sessionId: "s1",
+                        name: "lane",
+                        categories: ["A", "B"],
+                    }),
+                ).toContain("Created and bound");
+                expect(resolveBoundWorkline(PROJECT, "s1")?.workline.categories).toEqual([
+                    "A",
+                    "B",
+                ]);
             }),
         );
     });

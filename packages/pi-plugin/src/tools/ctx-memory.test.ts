@@ -1864,3 +1864,249 @@ describe("createCtxMemoryTool — workline categories", () => {
 		}
 	});
 });
+
+/**
+ * ctx_memory update and write dedup under workline ownership. All cases share
+ * one project identity (process.cwd()) and the default category set so the
+ * (project, category, hash) dedup key is the same for every session.
+ */
+describe("createCtxMemoryTool — workline update and dedup edges", () => {
+	const LANE_ONE = ["ONE_A", "ONE_B", "ONE_C", "ONE_D", "ONE_E"];
+	const LANE_TWO = ["TWO_A", "TWO_B", "TWO_C", "TWO_D", "TWO_E"];
+	const cwd = process.cwd();
+
+	type Fixture = Awaited<ReturnType<typeof createCtxMemoryTool>>;
+
+	/** Applies lane one (ses-one) and lane two (ses-two), returns a primary tool and a runner. */
+	const setup = () => {
+		const storeFile = join(
+			tmpdir(),
+			`ctx-memory-workline-edges-${process.pid}-${Date.now()}-${Math.random()}`,
+			"worklines.json",
+		);
+		setWorklineStorePathForTests(storeFile);
+		const db = createTestDb();
+		applyWorkline({
+			directory: cwd,
+			sessionId: "ses-one",
+			name: "one",
+			categories: LANE_ONE,
+		});
+		applyWorkline({
+			directory: cwd,
+			sessionId: "ses-two",
+			name: "two",
+			categories: LANE_TWO,
+		});
+		const tool = createCtxMemoryTool({
+			db,
+			memoryEnabled: true,
+			embeddingEnabled: false,
+		});
+		const run = (sessionId: string, params: Record<string, unknown>) =>
+			tool.execute(
+				"call",
+				params as never,
+				new AbortController().signal,
+				undefined,
+				fakeContext(sessionId, cwd) as never,
+			);
+		const text = (r: Awaited<ReturnType<typeof run>>) =>
+			r.content[0]?.text ?? "";
+		return { db, tool: tool as Fixture, run, text };
+	};
+
+	it("update: a bound session updates its own lane's memory and a shared memory, and is refused on another lane's", async () => {
+		const { db, run, text } = setup();
+		try {
+			const identity = resolveProjectIdentity(cwd);
+			if (!identity) throw new Error("no identity");
+			const own = insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "lane two's own fact",
+				sourceSessionId: "ses-two",
+			});
+			const shared = insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "a shared fact",
+				sourceSessionId: null,
+			});
+			const foreign = insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "lane one's private fact",
+				sourceSessionId: "ses-one",
+			});
+
+			const ownResult = await run("ses-two", {
+				action: "update",
+				ids: [own.id],
+				content: "lane two rewrote its own fact",
+				category: "CONSTRAINTS",
+			});
+			expect(ownResult.isError).toBeUndefined();
+			expect(text(ownResult)).toBe(
+				`Updated memory [ID: ${own.id}] in CONSTRAINTS.`,
+			);
+			expect(getMemoryById(db, own.id)?.content).toBe(
+				"lane two rewrote its own fact",
+			);
+
+			const sharedResult = await run("ses-two", {
+				action: "update",
+				ids: [shared.id],
+				content: "a shared fact, edited from lane two",
+				category: "CONSTRAINTS",
+			});
+			expect(sharedResult.isError).toBeUndefined();
+			expect(text(sharedResult)).toBe(
+				`Updated memory [ID: ${shared.id}] in CONSTRAINTS.`,
+			);
+			expect(getMemoryById(db, shared.id)?.content).toBe(
+				"a shared fact, edited from lane two",
+			);
+			// Editing a shared memory does NOT move it into the editor's lane: ownership stays derived from the author.
+			expect(
+				createWorklineVisibility(resolveBoundWorkline(cwd, "ses-one"))({
+					id: shared.id,
+					sourceSessionId: null,
+				}),
+			).toBe(true);
+
+			const foreignResult = await run("ses-two", {
+				action: "update",
+				ids: [foreign.id],
+				content: "lane two tries to rewrite lane one's fact",
+				category: "CONSTRAINTS",
+			});
+			expect(foreignResult.isError).toBe(true);
+			expect(text(foreignResult)).toBe(
+				`Error: Memory with ID ${foreign.id} was not found.`,
+			);
+			expect(getMemoryById(db, foreign.id)?.content).toBe(
+				"lane one's private fact",
+			);
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
+	});
+
+	it("update: recategorizing to a category of ANOTHER lane is refused with Unknown category (only own lane + default five are accepted)", async () => {
+		const { db, run, text } = setup();
+		try {
+			const identity = resolveProjectIdentity(cwd);
+			if (!identity) throw new Error("no identity");
+			const own = insertMemory(db, {
+				projectPath: identity,
+				category: "TWO_A",
+				content: "lane two fact in a lane category",
+				sourceSessionId: "ses-two",
+			});
+			const toForeignCategory = await run("ses-two", {
+				action: "update",
+				ids: [own.id],
+				content: "lane two fact in a lane category",
+				category: "ONE_A",
+			});
+			expect(toForeignCategory.isError).toBe(true);
+			expect(text(toForeignCategory)).toBe(
+				`Error: Unknown category 'ONE_A'. Use one of: ${[...V2_MEMORY_CATEGORIES, ...LANE_TWO].join(", ")}.`,
+			);
+			// The refusal lists the caller's own lane categories and never the other lane's.
+			expect(text(toForeignCategory)).toContain("TWO_A");
+			expect(text(toForeignCategory)).not.toContain("ONE_B");
+			expect(getMemoryById(db, own.id)?.category).toBe("TWO_A");
+
+			// Moving within the own lane's categories and to a default category both work.
+			const withinLane = await run("ses-two", {
+				action: "update",
+				ids: [own.id],
+				content: "lane two fact in a lane category",
+				category: "TWO_B",
+			});
+			expect(withinLane.isError).toBeUndefined();
+			expect(getMemoryById(db, own.id)?.category).toBe("TWO_B");
+			const toDefault = await run("ses-two", {
+				action: "update",
+				ids: [own.id],
+				content: "lane two fact in a lane category",
+				category: "NAMING",
+			});
+			expect(toDefault.isError).toBeUndefined();
+			expect(getMemoryById(db, own.id)?.category).toBe("NAMING");
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
+	});
+
+	it("write dedup: a second lane writing identical content is told it exists but is not visible, without leaking the id; an unbound session gets the id", async () => {
+		const { db, run, text } = setup();
+		try {
+			const first = await run("ses-one", {
+				action: "write",
+				ids: [],
+				content: "The build port is 4321.",
+				category: "CONSTRAINTS",
+			});
+			expect(first.isError).toBeUndefined();
+			const firstId = Number(
+				/Saved memory \[ID: (\d+)\]/.exec(text(first))?.[1],
+			);
+			expect(Number.isInteger(firstId)).toBe(true);
+			expect(firstId).toBeGreaterThan(0);
+
+			const fromTwo = await run("ses-two", {
+				action: "write",
+				ids: [],
+				content: "The build port is 4321.",
+				category: "CONSTRAINTS",
+			});
+			expect(fromTwo.isError).toBe(true);
+			expect(text(fromTwo)).toBe(
+				"Error: A memory with this content already exists in this project but is not visible from this workline.",
+			);
+			expect(text(fromTwo)).not.toMatch(/\d{3,}/);
+			expect(text(fromTwo)).not.toContain(String(firstId));
+			expect(text(fromTwo)).not.toContain("[ID:");
+
+			// No second row was inserted: the store still holds exactly one copy.
+			const identity = resolveProjectIdentity(cwd);
+			if (!identity) throw new Error("no identity");
+			const rows = db
+				.prepare(
+					"SELECT COUNT(*) AS n FROM memories WHERE project_path = ? AND content = ?",
+				)
+				.get(identity, "The build port is 4321.") as { n: number };
+			expect(rows.n).toBe(1);
+
+			const unbound = await run("ses-unbound", {
+				action: "write",
+				ids: [],
+				content: "The build port is 4321.",
+				category: "CONSTRAINTS",
+			});
+			expect(unbound.isError).toBeUndefined();
+			expect(text(unbound)).toBe(
+				`Memory already exists [ID: ${firstId}] in CONSTRAINTS (seen count incremented).`,
+			);
+
+			// The same lane's second write also gets the id (it is visible to itself).
+			const sameLane = await run("ses-one", {
+				action: "write",
+				ids: [],
+				content: "The build port is 4321.",
+				category: "CONSTRAINTS",
+			});
+			expect(text(sameLane)).toBe(
+				`Memory already exists [ID: ${firstId}] in CONSTRAINTS (seen count incremented).`,
+			);
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
+	});
+});

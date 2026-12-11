@@ -40,6 +40,7 @@ import {
     hasMemoryClassifiedAtColumn,
     hasMemoryShareableColumn,
 } from "../../features/magic-context/memory/storage-memory";
+import { resolveBoundWorkline } from "../../features/magic-context/session-worklines";
 import {
     normalizeStoredProjectPath,
     queueMemoryMutation,
@@ -75,8 +76,11 @@ export { CTX_MEMORY_LIGHT_DESCRIPTION } from "../light-descriptions";
 const MEMORY_CATEGORIES = new Set<string>(CATEGORY_PRIORITY);
 
 function isMemoryCategory(value: string): value is MemoryCategory {
-    return MEMORY_CATEGORIES.has(value);
+    return MEMORY_CATEGORIES.has(value) || WORKLINE_CATEGORY_PATTERN.test(value);
 }
+
+/** A workline's category name: UPPER_SNAKE_CASE like the default categories. */
+const WORKLINE_CATEGORY_PATTERN = /^[A-Z][A-Z0-9_]{0,47}$/;
 
 function normalizeLimit(limit?: number): number {
     if (typeof limit !== "number" || !Number.isFinite(limit) || limit === 0) {
@@ -243,7 +247,10 @@ function queueMemoryEmbedding(args: {
     });
 }
 
-function getValidatedCategory(category: string | undefined): MemoryCategory | null {
+function getValidatedCategory(
+    category: string | undefined,
+    accepted?: ReadonlySet<string>,
+): MemoryCategory | null {
     const trimmedCategory = category?.trim();
 
     if (!trimmedCategory) {
@@ -254,7 +261,24 @@ function getValidatedCategory(category: string | undefined): MemoryCategory | nu
         return null;
     }
 
+    // A workline category is writable only by a session bound to a lane naming
+    // it; the dreamer and callers that pass no set accept every category.
+    if (accepted && !accepted.has(trimmedCategory)) {
+        return null;
+    }
+
     return trimmedCategory;
+}
+
+/** The categories a session may write: the default twelve plus its lane's five. */
+function acceptedCategoriesFor(
+    directory: string | undefined,
+    sessionId: string | undefined,
+): ReadonlySet<string> | undefined {
+    if (!directory || !sessionId) return undefined;
+    const bound = resolveBoundWorkline(directory, sessionId);
+    if (!bound) return MEMORY_CATEGORIES;
+    return new Set([...MEMORY_CATEGORIES, ...bound.workline.categories]);
 }
 
 function getDisabledMessage(): string {
@@ -603,9 +627,13 @@ function createCtxMemoryTool(
                     return "Error: 'category' is required when action is 'write'.";
                 }
 
-                const category = getValidatedCategory(rawCategory);
+                const accepted = acceptedCategoriesFor(
+                    toolContext.directory,
+                    toolContext.sessionID,
+                );
+                const category = getValidatedCategory(rawCategory, accepted);
                 if (!category) {
-                    return `Error: Unknown memory category '${rawCategory}'.`;
+                    return `Error: Unknown memory category '${rawCategory}'. Use one of: ${[...(accepted ?? MEMORY_CATEGORIES)].join(", ")}.`;
                 }
 
                 const existingMemory = getMemoryByHash(

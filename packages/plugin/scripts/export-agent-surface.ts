@@ -20,6 +20,7 @@ import { createCtxMemoryTools } from "../src/tools/ctx-memory/tools";
 import { createCtxNoteTools } from "../src/tools/ctx-note/tools";
 import { createCtxReduceTools } from "../src/tools/ctx-reduce/tools";
 import { createCtxSearchTools } from "../src/tools/ctx-search/tools";
+import { createCtxWorklineTools } from "../src/tools/ctx-workline/tools";
 import { parameterDescriptionsFor } from "../src/tools/parameter-descriptions";
 
 const tokenizer = new Tokenizer(claudeEncoding);
@@ -82,6 +83,7 @@ const definitions = {
     ...createCtxNoteTools(stubDeps),
     ...createCtxMemoryTools(stubDeps),
     ...createCtxSearchTools(stubDeps),
+    ...createCtxWorklineTools(stubDeps),
 };
 
 out.push("## 2. Tool surface (description + parameters as serialized to the provider)");

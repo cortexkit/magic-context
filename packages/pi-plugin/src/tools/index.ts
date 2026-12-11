@@ -222,7 +222,7 @@ export function registerMagicContextTools(
 						db: opts.db,
 						// A binding change alters which memories the bound sessions may
 						// see, so their cached m[0]/m[1] must be re-rendered, not replayed.
-						invalidateSessions: (sessionIds, reason) => {
+						invalidateSessions: (sessionIds: string[], reason: string) => {
 							for (const sessionId of sessionIds)
 								clearM0M1PiCache(opts.db, sessionId, reason);
 						},

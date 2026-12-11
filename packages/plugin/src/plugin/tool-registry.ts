@@ -30,6 +30,7 @@ import { createCtxNoteTools } from "../tools/ctx-note";
 import { withoutSmartNoteText } from "../tools/ctx-note/constants";
 import { createCtxReduceTools } from "../tools/ctx-reduce";
 import { createCtxSearchTools } from "../tools/ctx-search";
+import { createCtxWorklineTools } from "../tools/ctx-workline";
 import { CTX_NOTE_LIGHT_DESCRIPTION } from "../tools/light-descriptions";
 import { parameterDescriptionsFor } from "../tools/parameter-descriptions";
 import { ensureProjectRegisteredFromOpenCodeDirectory } from "./embedding-bootstrap";
@@ -178,6 +179,16 @@ export function createToolRegistry(args: {
             resolveProjectPath,
             ensureProjectRegistered: ensureProjectRegisteredFromOpenCodeDirectory,
         }),
+        // Worklines are host-agnostic: an OpenCode session can create, join and
+        // claim lanes. Reading stays unfiltered on this host for now (an
+        // OpenCode session is always unbound), and no m[0] cache exists here,
+        // so the invalidation hook is a no-op.
+        ...(memoryEnabled
+            ? createCtxWorklineTools({
+                  db,
+                  invalidateSessions: () => {},
+              })
+            : {}),
         ...(memoryEnabled
             ? createCtxMemoryTools({
                   db,

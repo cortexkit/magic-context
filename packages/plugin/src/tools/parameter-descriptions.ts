@@ -27,13 +27,17 @@ export const FULL_PARAMETER_DESCRIPTIONS = {
             "Note ids: one for update, 1–50 for dismiss, or 1–50 to read those notes in full. Write and a plain read take an empty list.",
     },
     ctx_memory: {
-        action: "write | update | archive | merge | get",
-        content:
-            "Send on every call — the memory text for write, update and merge; pass an empty string for archive and get.",
+        action: "write | update",
+        content: "Send on every call — the memory text for write and update.",
         category:
-            "Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it; archive and get ignore it, so pass any valid category.",
-        ids: "Send on every call — one id for update, one or more for archive, two or more distinct ids of memories in the same category for merge, 1–20 for get; write takes an empty list.",
-        reason: "Why it is being archived (optional).",
+            "Send on every call — the fact's kind for write; on update, the memory's current category to keep it or a new one. A default category, or one of this session's workline categories when bound.",
+        ids: "Send on every call — one id for update; write takes an empty list.",
+    },
+    ctx_workline: {
+        action: "apply | join | leave | list | claim | release",
+        name: "Workline name for apply and join; pass an empty string otherwise.",
+        categories: "Exactly five category names for apply; pass an empty list otherwise.",
+        ids: "One or more memory ids for claim and release; pass an empty list otherwise.",
     },
     ctx_search: {
         query: "A natural-language question carrying the exact terms you expect in the answer.",
@@ -68,13 +72,17 @@ export const LIGHT_PARAMETER_DESCRIPTIONS = {
             "One id for update, 1–50 for dismiss, or 1–50 to read those notes in full. Write and a plain read take an empty list.",
     },
     ctx_memory: {
-        action: "write | update | archive | merge | get",
-        content:
-            "Send on every call: the fact (write, update, merge); empty string for archive/get.",
+        action: "write | update",
+        content: "Send on every call: the fact for write and update.",
         category:
-            "Send on every call: kind for write; current category for update/merge; any category for archive/get (ignored).",
-        ids: "Send on every call: one id for update, 1+ for archive, 2+ distinct same-category ids for merge, 1–20 for get; write: empty list.",
-        reason: "Why it is archived (optional).",
+            "Send on every call: kind for write; current or new category for update. A default category, or one of this session's workline categories when bound.",
+        ids: "Send on every call: one id for update; write: empty list.",
+    },
+    ctx_workline: {
+        action: "apply | join | leave | list | claim | release",
+        name: "Workline name for apply and join; empty string otherwise.",
+        categories: "Exactly five category names for apply; empty list otherwise.",
+        ids: "One or more memory ids for claim and release; empty list otherwise.",
     },
     ctx_search: {
         query: "A natural-language question carrying the exact terms you expect in the answer.",

@@ -253,3 +253,207 @@ describe("workline filtering on the cached m[0] path", () => {
 		}
 	});
 });
+
+/**
+ * Empty-board edges for the addendum. When the workline filter leaves nothing
+ * at all, <project-memory> is omitted entirely but the <memory-workline>
+ * addendum must still be rendered (with the right hidden count) so the model
+ * knows why the board is empty. With nothing hidden, the count line reads 0.
+ */
+describe("renderM0Pi workline addendum on an empty board", () => {
+	const PROJECT_EMPTY = "/repo/worklines-empty";
+	const storeFile = join(
+		tmpdir(),
+		`m0-worklines-empty-${process.pid}-${Date.now()}`,
+		"worklines.json",
+	);
+	const identity = "dir:worklines-empty";
+
+	const teardown = (db: ReturnType<typeof createTestDb>) => {
+		setWorklineStorePathForTests(null);
+		closeQuietly(db);
+	};
+
+	it("when every memory belongs to another lane, <project-memory> is absent but <memory-workline> still names the lane and the hidden count", () => {
+		setWorklineStorePathForTests(storeFile);
+		const db = createTestDb();
+		try {
+			insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "only fact, owned by lane one",
+				sourceSessionId: "ses-one",
+			});
+			insertMemory(db, {
+				projectPath: identity,
+				category: "NAMING",
+				content: "second fact, also lane one",
+				sourceSessionId: "ses-one",
+			});
+			applyWorkline({
+				directory: PROJECT_EMPTY,
+				sessionId: "ses-one",
+				name: "one",
+				categories: FIVE,
+			});
+			applyWorkline({
+				directory: PROJECT_EMPTY,
+				sessionId: "ses-two",
+				name: "two",
+				categories: FIVE,
+			});
+			const m0 = renderM0Pi(
+				{
+					sessionId: "ses-two",
+					projectIdentity: identity,
+					projectDirectory: PROJECT_EMPTY,
+				},
+				db,
+				"",
+			);
+			expect(m0).not.toContain("<project-memory>");
+			expect(m0).not.toContain("</project-memory>");
+			expect(m0).not.toContain("only fact, owned by lane one");
+			expect(m0).not.toContain("second fact, also lane one");
+			expect(m0).not.toContain("<CONSTRAINTS>");
+			expect(m0).not.toContain("<NAMING>");
+			expect(m0).toContain("<memory-workline>");
+			expect(m0).toContain("workline 'two'");
+			expect(m0).toContain(
+				"2 memories belong to other worklines and are not shown",
+			);
+			expect(m0).toContain(FIVE.join(", "));
+			// The addendum is the last section.
+			expect(m0.trim().endsWith("</memory-workline>")).toBe(true);
+		} finally {
+			teardown(db);
+		}
+	});
+
+	it("when the project has no memories at all, a bound session still gets the addendum with a hidden count of 0 and no <project-memory>", () => {
+		setWorklineStorePathForTests(storeFile);
+		const db = createTestDb();
+		try {
+			applyWorkline({
+				directory: PROJECT_EMPTY,
+				sessionId: "ses-one",
+				name: "one",
+				categories: FIVE,
+			});
+			const m0 = renderM0Pi(
+				{
+					sessionId: "ses-one",
+					projectIdentity: identity,
+					projectDirectory: PROJECT_EMPTY,
+				},
+				db,
+				"",
+			);
+			expect(m0).not.toContain("<project-memory>");
+			expect(m0).toContain("<memory-workline>");
+			expect(m0).toContain("workline 'one'");
+			expect(m0).toContain(
+				"0 memories belong to other worklines and are not shown",
+			);
+		} finally {
+			teardown(db);
+		}
+	});
+
+	it("when nothing is hidden the addendum reports 0 hidden memories (no plural mismatch) and <project-memory> is present", () => {
+		setWorklineStorePathForTests(storeFile);
+		const db = createTestDb();
+		try {
+			insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "a shared fact with nothing hidden",
+				sourceSessionId: null,
+			});
+			insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "lane two's own fact with nothing hidden",
+				sourceSessionId: "ses-two",
+			});
+			applyWorkline({
+				directory: PROJECT_EMPTY,
+				sessionId: "ses-one",
+				name: "one",
+				categories: FIVE,
+			});
+			applyWorkline({
+				directory: PROJECT_EMPTY,
+				sessionId: "ses-two",
+				name: "two",
+				categories: FIVE,
+			});
+			const m0 = renderM0Pi(
+				{
+					sessionId: "ses-two",
+					projectIdentity: identity,
+					projectDirectory: PROJECT_EMPTY,
+				},
+				db,
+				"",
+			);
+			expect(m0).toContain("<project-memory>");
+			expect(m0).toContain("a shared fact with nothing hidden");
+			expect(m0).toContain("lane two's own fact with nothing hidden");
+			expect(m0).toContain(
+				"0 memories belong to other worklines and are not shown",
+			);
+			expect(m0).not.toContain("1 memory belongs");
+		} finally {
+			teardown(db);
+		}
+	});
+
+	it("when exactly one memory is hidden and one is shown, <project-memory> is present and the addendum uses the singular", () => {
+		setWorklineStorePathForTests(storeFile);
+		const db = createTestDb();
+		try {
+			insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "shared fact beside one hidden",
+				sourceSessionId: null,
+			});
+			insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "the one hidden fact",
+				sourceSessionId: "ses-one",
+			});
+			applyWorkline({
+				directory: PROJECT_EMPTY,
+				sessionId: "ses-one",
+				name: "one",
+				categories: FIVE,
+			});
+			applyWorkline({
+				directory: PROJECT_EMPTY,
+				sessionId: "ses-two",
+				name: "two",
+				categories: FIVE,
+			});
+			const m0 = renderM0Pi(
+				{
+					sessionId: "ses-two",
+					projectIdentity: identity,
+					projectDirectory: PROJECT_EMPTY,
+				},
+				db,
+				"",
+			);
+			expect(m0).toContain("<project-memory>");
+			expect(m0).toContain("shared fact beside one hidden");
+			expect(m0).not.toContain("the one hidden fact");
+			expect(m0).toContain(
+				"1 memory belongs to other worklines and is not shown",
+			);
+		} finally {
+			teardown(db);
+		}
+	});
+});
