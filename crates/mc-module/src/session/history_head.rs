@@ -889,9 +889,11 @@ impl Session {
     /// The settings the history head's baseline (`m[0]`) is rendered under,
     /// as they are now.
     pub(super) fn head_shape(&self, settings: &Settings) -> head::Shape {
+        let placement = self.workspace_head();
         head::Shape {
             memory_enabled: settings.memory_enabled,
-            agent_memory_owner: self.workspace_head().map(|head| head.agent.clone()),
+            agent_memory_owner: placement.map(|head| head.agent.clone()),
+            agent_memory_workspace: placement.map(|head| head.workspace.clone()),
             memory_budget_tokens: settings.memory_budget_tokens,
             history_budget_tokens: (crate::pass::usable_window(&self.conditions) as f64
                 * settings.execute_threshold_percentage
@@ -906,11 +908,17 @@ impl Session {
 
     pub(super) fn agent_head_owner_changed(&self) -> bool {
         self.baseline.as_ref().is_some_and(|baseline| {
-            let previous = baseline
-                .shape
-                .as_ref()
-                .and_then(|shape| shape.agent_memory_owner.as_deref());
-            previous != self.workspace_head().map(|head| head.agent.as_str())
+            let shape = baseline.shape.as_ref();
+            let previous = (
+                shape.and_then(|shape| shape.agent_memory_owner.as_deref()),
+                shape.and_then(|shape| shape.agent_memory_workspace.as_deref()),
+            );
+            let placement = self.workspace_head();
+            previous
+                != (
+                    placement.map(|head| head.agent.as_str()),
+                    placement.map(|head| head.workspace.as_str()),
+                )
         })
     }
 

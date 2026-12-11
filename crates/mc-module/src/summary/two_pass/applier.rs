@@ -140,18 +140,29 @@ struct Request<'a> {
 /// journal too, and the fact (if any) takes the receipt's state and drops
 /// its reservation.
 fn record(tx: &Transaction, request: &Request<'_>, receipt: Receipt) -> rusqlite::Result<Receipt> {
+    record_in_scope(tx, request, receipt, request.project)
+}
+
+fn record_in_scope(
+    tx: &Transaction,
+    request: &Request<'_>,
+    receipt: Receipt,
+    scope: &str,
+) -> rusqlite::Result<Receipt> {
+    // The fact stays in its staging scope even when the write belongs to
+    // the workspace and must survive cleanup of the agent's staging.
     let json = serde_json::to_string(&receipt).expect("receipts serialize");
     let now = now_ms();
     tx.execute(
         "INSERT INTO memory_decision_receipts(decision_key, project_path, fact_id, receipt_json, resolved_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![request.key, request.project, request.fact_id, json, now],
+        params![request.key, scope, request.fact_id, json, now],
     )?;
     if receipt.state == "applied" {
         tx.execute(
             "INSERT INTO memory_journal(project_path, decision_key, operation, receipt_json, applied_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![request.project, request.key, request.operation, json, now],
+            params![scope, request.key, request.operation, json, now],
         )?;
     }
     if let Some(fact) = request.fact_id {
@@ -568,7 +579,12 @@ pub(super) fn admit_as(
             None,
         );
         receipt.inserted = Some(matched.is_none());
-        let receipt = record(tx, &request, receipt)?;
+        let scope = if agent.is_some() && owner.kind == "workspace" {
+            owner.id.as_str()
+        } else {
+            request.project
+        };
+        let receipt = record_in_scope(tx, &request, receipt, scope)?;
         for snapshot in [&before, &conflict_before].into_iter().flatten() {
             carry_evidence(tx, snapshot)?;
         }
@@ -985,10 +1001,18 @@ pub(super) fn commit_revision_as(
         before.push(None);
         after.push(history_snapshot(tx, survivor_id)?);
     }
-    let receipt = record(
+    let scope = if crate::memory_levels::is_agent_staging_key(request.project)
+        && current[0].level == "workspace"
+    {
+        current[0].owner.as_str()
+    } else {
+        request.project
+    };
+    let receipt = record_in_scope(
         tx,
         &request,
         Receipt::new("applied", &decision.action, Some(survivor_id), Some("live")),
+        scope,
     )?;
     let history = record_history(
         tx,

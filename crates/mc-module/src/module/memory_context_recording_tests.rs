@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use cortexkit_role_compaction::read::{Head, ReadPage, ReadRequest};
 use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
 use cortexkit_role_compaction::setup::ModelRef;
-use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
+use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest, View};
 use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 use cortexkit_role_routing::{report::ReportRequest, select::*};
@@ -48,7 +48,7 @@ async fn workspace_head_placement_is_not_inferred_from_its_folder() {
     fixture.client.0.lock().unwrap().fleet = Some(fleet("workspace_head", None));
     fixture.setup(&module).await;
     fixture.setup(&module).await;
-    assert_eq!(fixture.client.0.lock().unwrap().fleet_reads, 2);
+    assert_eq!(fixture.client.0.lock().unwrap().fleet_reads, 3);
     assert_eq!(
         fixture.write(&module).await.unwrap(),
         "Saved memory [ID: 1] in PROJECT_RULES."
@@ -128,7 +128,140 @@ async fn workspace_head_project_and_plain_chats_keep_their_own_memory_scope() {
         .await
         .unwrap_err();
     assert_eq!(refused, ModuleError::Tool(NO_PROJECT.into()));
-    assert_eq!(fixture.client.0.lock().unwrap().fleet_reads, 1);
+    assert_eq!(fixture.client.0.lock().unwrap().fleet_reads, 0);
+}
+
+#[tokio::test]
+async fn workspace_head_setup_rebuilds_for_moves_and_failed_fleet_reads() {
+    const MOVED: &str = "wk-moved";
+    let mut moved = fleet("workspace_head", None);
+    moved["result"]["agents"][0]["workspace"]["id"] = json!(MOVED);
+    for (case, reply, workspace) in [
+        ("workspace move", Some(moved), Some(MOVED)),
+        (
+            "project move without a stamp",
+            Some(fleet("head", Some("pj-later"))),
+            None,
+        ),
+        (
+            "left the fleet",
+            Some(json!({"result":{"agents":[]}})),
+            None,
+        ),
+        ("read failed", None, None),
+    ] {
+        let mut fixture = Fixture::new(Reply::NoProject);
+        fixture.route.project = None;
+        fixture.client.0.lock().unwrap().fleet = Some(fleet("workspace_head", None));
+        let module = fixture.start();
+        let db = module.inner.db.as_ref().unwrap();
+        db.with_connection(|db| db.execute("INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,first_seen_at,created_at,updated_at,last_seen_at) VALUES
+            (10,'workspace',?1,'swe:constraints','CONSTRAINTS','Old workspace release rule.','old',1,1,1,1),
+            (11,'workspace',?2,'swe:constraints','CONSTRAINTS','New workspace release rule.','new',1,1,1,1),
+            (12,'agent',?3,'swe:constraints','CONSTRAINTS','Private agent release rule.','private',1,1,1,1)", rusqlite::params![TEAM, MOVED, AGENT])).unwrap();
+        fixture.setup(&module).await;
+        let views = fixture.views();
+        let first = &views.last().unwrap()["view"];
+        let wire = first.to_string();
+        assert!(wire.contains("Old workspace release rule"), "{wire}");
+        assert!(wire.contains("Private agent release rule"), "{wire}");
+        assert!(!wire.contains("New workspace release rule"), "{wire}");
+
+        fixture.client.0.lock().unwrap().fleet = reply;
+        let first: View = serde_json::from_value(first.clone()).unwrap();
+        fixture
+            .setup_as(&module, &fixture.route, "head", Some(&first))
+            .await;
+        assert_eq!(fixture.client.0.lock().unwrap().fleet_reads, 2, "{case}");
+        let updated = fixture.views();
+        let replacements = &updated[views.len()..];
+        assert_eq!(replacements.len(), 1, "{case}: {replacements:?}");
+        let wire = replacements[0].to_string();
+        assert!(
+            !wire.contains("Old workspace release rule"),
+            "{case}: {wire}"
+        );
+        assert_eq!(
+            wire.contains("New workspace release rule"),
+            workspace.is_some(),
+            "{case}: {wire}"
+        );
+        assert_eq!(
+            wire.contains("Private agent release rule"),
+            workspace.is_some(),
+            "{case}: {wire}"
+        );
+
+        if let Some(workspace) = workspace {
+            module.tool(&fixture.route, "ctx_memory", json!({"action":"write","level":"workspace","category":"CONSTRAINTS","content":"Ship with two approvals."})).await.unwrap();
+            let owner = db
+                .with_connection(|db| crate::memory_levels::owner_of(db, 13))
+                .unwrap();
+            assert_eq!(
+                (owner.kind.as_str(), owner.id.as_str()),
+                ("workspace", workspace)
+            );
+        } else {
+            assert_eq!(
+                fixture.write(&module).await,
+                Err(ModuleError::Tool(NO_PROJECT.into())),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn workspace_head_fleet_checks_project_and_role_independently() {
+    for reply in [fleet("workspace_head", Some(PROJECT)), fleet("head", None)] {
+        let mut fixture = Fixture::new(Reply::NoProject);
+        fixture.route.project = None;
+        fixture.client.0.lock().unwrap().fleet = Some(reply);
+        let module = fixture.start();
+        fixture.setup(&module).await;
+        assert_eq!(fixture.client.0.lock().unwrap().fleet_reads, 1);
+        assert_eq!(
+            fixture.write(&module).await,
+            Err(ModuleError::Tool(NO_PROJECT.into()))
+        );
+    }
+}
+
+#[tokio::test]
+async fn workspace_head_fleet_is_not_read_by_project_heads_workers_or_readers() {
+    let capture = crate::test_log::capture();
+    for (preset, stamped) in [("head", true), ("worker", false), ("reader", false)] {
+        let mut fixture = Fixture::new(Reply::NoPin);
+        if !stamped {
+            fixture.route.project = None;
+        }
+        let module = fixture.start();
+        fixture
+            .setup_as(&module, &fixture.route, preset, None)
+            .await;
+        assert_eq!(fixture.client.0.lock().unwrap().fleet_reads, 0, "{preset}");
+    }
+    assert!(!capture
+        .text()
+        .contains("workspace-head memory is unavailable until Setup retries"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn workspace_head_fleet_cannot_displace_a_stamped_project_pack() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let pack = crate::memory_profile::pack_fixtures::legal(|manifest| {
+        manifest["body"]["role"] = json!("project");
+    });
+    fixture.record(record(&pack.pack, true));
+    let expected = pack.pack.id.name.clone();
+    fixture.serve(pack);
+    fixture.client.0.lock().unwrap().fleet = Some(fleet("workspace_head", None));
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let context: crate::memory_profile::MemoryContext =
+        serde_json::from_str(&fixture.row().1).unwrap();
+    assert_eq!(context.profile.name.as_deref(), Some(expected.as_str()));
+    assert_eq!(context.profile.state, "resolved");
 }
 
 #[tokio::test]
@@ -547,8 +680,18 @@ impl Fixture {
     }
 
     pub(super) async fn setup_route(&self, module: &Module<Client>, route: &Route) -> SetupAnswer {
-        let request = SetupRequest::new(
-            "head",
+        self.setup_as(module, route, "head", None).await
+    }
+
+    async fn setup_as(
+        &self,
+        module: &Module<Client>,
+        route: &Route,
+        preset: &str,
+        applied: Option<&View>,
+    ) -> SetupAnswer {
+        let mut request = SetupRequest::new(
+            preset,
             ModelRef::new("test", "model"),
             100_000,
             1_000,
@@ -556,6 +699,7 @@ impl Fixture {
             vec![],
             1,
         );
+        request.applied_view = applied.map(View::applied);
         let setup = module.setup(route.clone(), request).unwrap();
         module.idle_foreground(&route.session).await.unwrap();
         setup

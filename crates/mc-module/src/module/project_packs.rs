@@ -603,7 +603,8 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
     if folder.is_none() && !at_setup {
         return;
     }
-    let keep_live_pack = at_setup && !first && session.config_project_id() == stamped;
+    let keep_live_pack =
+        at_setup && !first && !had_workspace_head && session.config_project_id() == stamped;
     if first_read {
         inner
             .pack_follow
@@ -619,6 +620,10 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
                 .current_memory_context()
                 .is_none_or(|context| context.session_read_incomplete)
     });
+    let fleet_agent = route
+        .agent_id
+        .as_deref()
+        .filter(|_| stamped.is_none() && setup.is_some_and(|features| features.summarizer));
     let (mut answer, agent, head) = tokio::join!(
         async {
             match folder.as_deref() {
@@ -631,22 +636,16 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
         },
         memory_context::read_agent(inner.client.as_ref(), &route.session, lookup_agent),
         async {
-            if at_setup {
+            if let Some(fleet_agent) = fleet_agent {
                 session
                     .fleet_placement
-                    .at_setup(
-                        inner.client.as_ref(),
-                        &route.session,
-                        route.agent_id.as_deref(),
-                    )
+                    .at_setup(inner.client.as_ref(), &route.session, fleet_agent)
                     .await
             } else {
                 None
             }
         },
     );
-    let head =
-        head.filter(|_| stamped.is_none() && setup.is_some_and(|features| features.summarizer));
     if head.is_some() || reserved_project.is_some() {
         // A registered project under the working folder does not supply a
         // workspace head's pack, owner, or authority.

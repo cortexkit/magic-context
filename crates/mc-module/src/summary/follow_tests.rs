@@ -738,6 +738,35 @@ async fn a_named_run_is_kept_in_its_send_record_without_chat_text() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn workspace_head_follow_requires_the_first_turns_agent_marker() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    let agent = "workspace-head";
+    let scope = crate::memory_levels::agent_staging_key(agent);
+    db.with_connection(|conn| {
+        conn.execute("UPDATE memory_publications SET project_path = ?1", [&scope])?;
+        conn.execute(
+            "UPDATE memory_stage_attempts SET project_path = ?1, stage_key = json_set(stage_key,'$[0]',?1)",
+            [&scope],
+        )
+    }).unwrap();
+    read_at_start(&db);
+    let follow = follow_of(&db, &job, job.from, None, pack().as_deref()).unwrap();
+    assert!(!follow.matches_memory_scope(&scope, Some(agent)));
+    drop(follow);
+    db.with_connection(|conn| conn.execute(
+        "UPDATE memory_stage_attempts SET request_json = json_set(request_json,'$.agentMemoryOwner',?1)",
+        [agent],
+    )).unwrap();
+    read_at_start(&db);
+    let follow = follow_of(&db, &job, job.from, None, pack().as_deref()).unwrap();
+    assert!(follow.matches_memory_scope(&scope, Some(agent)));
+    assert!(!follow.matches_memory_scope(&scope, Some("another-agent")));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_new_process_follows_the_run_and_publishes_it_without_sending() {
     let (_dir, db) = store();
     let runner = Runner::new(End::Completed);

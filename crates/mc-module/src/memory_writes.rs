@@ -716,15 +716,20 @@ impl Writer<'_> {
         self.authority?.own_agent()
     }
 
-    fn receipt_scope(&self) -> std::borrow::Cow<'_, str> {
+    fn receipt_scope(&self, workspace: Option<&str>) -> std::borrow::Cow<'_, str> {
         self.own_agent().map_or_else(
             || self.project.into(),
-            |agent| crate::memory_levels::agent_staging_key(agent).into(),
+            |agent| {
+                workspace.map_or_else(
+                    || crate::memory_levels::agent_staging_key(agent).into(),
+                    |workspace| workspace.to_owned().into(),
+                )
+            },
         )
     }
 
-    fn mark_receipt(&self, mut receipt: Value) -> Value {
-        if let Some(agent) = self.own_agent() {
+    fn mark_receipt(&self, mut receipt: Value, workspace: Option<&str>) -> Value {
+        if let Some(agent) = self.own_agent().filter(|_| workspace.is_none()) {
             receipt["agentMemoryOwner"] = json!(agent);
         }
         receipt
@@ -796,6 +801,9 @@ pub(crate) fn save_at_as(
 ) -> rusqlite::Result<Receipt> {
     let key = decision_key();
     let tx = immediate(conn)?;
+    let workspace = (level == SaveLevel::Workspace)
+        .then(|| who.workspace())
+        .flatten();
     let pending = |tx: &Transaction,
                    reason: &str,
                    memory_id: Option<i64>|
@@ -803,9 +811,9 @@ pub(crate) fn save_at_as(
         record_receipt(
             tx,
             &key,
-            &who.receipt_scope(),
+            &who.receipt_scope(workspace),
             "agent_save",
-            &who.mark_receipt(json!({"state": "decided_pending", "reason": reason, "memoryId": memory_id, "adoptionClass": null})),
+            &who.mark_receipt(json!({"state": "decided_pending", "reason": reason, "memoryId": memory_id, "adoptionClass": null}), workspace),
             false,
         )?;
         Ok(Receipt {
@@ -901,9 +909,9 @@ pub(crate) fn save_at_as(
     record_receipt(
         &tx,
         &key,
-        &who.receipt_scope(),
+        &who.receipt_scope(workspace),
         "agent_save",
-        &who.mark_receipt(json!({"state": "applied", "reason": reason, "memoryId": memory.id, "inserted": matched.is_none(), "adoptionClass": null})),
+        &who.mark_receipt(json!({"state": "applied", "reason": reason, "memoryId": memory.id, "inserted": matched.is_none(), "adoptionClass": null}), workspace),
         true,
     )?;
     tx.commit()?;
@@ -1025,10 +1033,11 @@ pub(crate) fn mutate_as(
         record_receipt(
             &tx,
             &key,
-            &who.receipt_scope(),
+            &who.receipt_scope(None),
             &writer_op,
             &who.mark_receipt(
                 json!({"state": "decided_pending", "reason": reason, "adoptionClass": "live"}),
+                None,
             ),
             false,
         )?;
@@ -1288,12 +1297,13 @@ pub(crate) fn mutate_as(
         },
     )?;
     let memory_id = canonical.as_ref().map_or(first.id, |memory| memory.id);
+    let workspace = (first.level == "workspace").then_some(first.owner_id.as_str());
     record_receipt(
         &tx,
         &key,
-        &who.receipt_scope(),
+        &who.receipt_scope(workspace),
         &writer_op,
-        &who.mark_receipt(json!({"state": "applied", "reason": operation.name(), "memoryId": memory_id, "adoptionClass": "live", "supersededIds": superseded_ids})),
+        &who.mark_receipt(json!({"state": "applied", "reason": operation.name(), "memoryId": memory_id, "adoptionClass": "live", "supersededIds": superseded_ids}), workspace),
         true,
     )?;
     let history = history_json(&decision);
