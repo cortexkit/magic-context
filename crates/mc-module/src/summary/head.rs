@@ -371,6 +371,10 @@ pub struct Shape {
     /// The verified owner of the agent-memory block, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_memory_owner: Option<String>,
+    /// The workspace read alongside the agent's own memories. Older heads
+    /// that only recorded the agent must rebuild once to establish the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_memory_workspace: Option<String>,
     pub memory_budget_tokens: u64,
     pub history_budget_tokens: u64,
     /// The configured `history_budget_percentage`, in basis points. Absent
@@ -414,6 +418,7 @@ impl Shape {
                 ));
         self.memory_enabled != now.memory_enabled
             || self.agent_memory_owner != now.agent_memory_owner
+            || self.agent_memory_workspace != now.agent_memory_workspace
             || memory_blocks_changed
             || matches!(
                 (self.history_budget_percentage_bp, now.history_budget_percentage_bp),

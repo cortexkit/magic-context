@@ -103,6 +103,156 @@ fn workspace_head_retire_deletes_only_its_owned_memories_and_staged_work() {
 }
 
 #[test]
+fn workspace_head_retire_keeps_shared_save_and_historian_records() {
+    use crate::memory_levels::{Authority, Owner};
+    use crate::memory_writes::{save_at, SaveLevel, Writer};
+    use crate::summary::two_pass::applier::{admit, Admission};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = seeded(dir.path());
+    crate::memory_profile::visibility::install_sql(&conn).unwrap();
+    let target = everything(HARNESS, GONE);
+    let actor = target.agent;
+    let agent_scope = crate::memory_levels::agent_staging_key(actor);
+    let workspace = "wk-retire-test";
+    let mut context = crate::memory_profile::resolve(
+        &crate::memory_context::ContextAnswer::NotAnswering,
+        &crate::memory_context::ContextAnswer::NotAnswering,
+        &[],
+    );
+    context.profile.state = "resolved".into();
+    context.workspace_head = Some(crate::memory_context::WorkspaceHead {
+        agent: actor.into(),
+        workspace: workspace.into(),
+    });
+    let authority = Authority::from_context(&context).unwrap();
+    let who = Writer {
+        harness: HARNESS,
+        session: GONE,
+        project: "",
+        authority: Some(&authority),
+        line: None,
+    };
+    let own = save_at(
+        &mut conn,
+        &who,
+        SaveLevel::Agent,
+        "CONSTRAINTS",
+        "Private direct save.",
+    )
+    .unwrap()
+    .memory_id
+    .unwrap();
+    let shared = save_at(
+        &mut conn,
+        &who,
+        SaveLevel::Workspace,
+        "CONSTRAINTS",
+        "Workspace direct save.",
+    )
+    .unwrap()
+    .memory_id
+    .unwrap();
+    conn.execute("INSERT INTO memory_publications(publication_id,project_path,source_session_id) VALUES ('hist-pub',?1,?2)", rusqlite::params![agent_scope, OTHER]).unwrap();
+    conn.execute("INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,session_id,carrier,state,request_json,started_at) VALUES
+        ('hist-stage',?1,'hist-pub',1,'turn_one',?2,'ck-mc:mock','published',json_object('agentMemoryOwner',?3),1)", rusqlite::params![agent_scope, OTHER, actor]).unwrap();
+    let workspace_owner = Owner {
+        kind: "workspace".into(),
+        id: workspace.into(),
+    };
+    let mut summarize = |index, key: &str, content: &str, owner| {
+        let fact_id = conn.query_row("INSERT INTO memory_pending_facts(project_path,publication_id,fact_index,category,content)
+            VALUES (?1,'hist-pub',?2,'CONSTRAINTS',?3) RETURNING id", rusqlite::params![agent_scope, index, content], |row| row.get(0)).unwrap();
+        let receipt = admit(
+            &mut conn,
+            &Admission {
+                key,
+                operation: "new",
+                project: &agent_scope,
+                category: "CONSTRAINTS",
+                content,
+                source_session: OTHER,
+                memory_enabled: true,
+                auto_promote: true,
+                conflict_target: None,
+                fact_id,
+                reservation: None,
+                authority: Some(&authority),
+                owner,
+                expires: None,
+                line: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(receipt.state, "applied");
+        receipt.memory_id.unwrap()
+    };
+    let summarized_own = summarize(0, "hist-own", "Private summarized fact.", None);
+    let summarized_shared = summarize(
+        1,
+        "hist-shared",
+        "Workspace summarized rule.",
+        Some(&workspace_owner),
+    );
+    conn.execute("UPDATE memory_journal SET after_json=json_set(after_json,'$.evidence',
+        json('[{\"text\":\"private transcript quote\",\"start\":2}]')) WHERE decision_key='hist-shared'", []).unwrap();
+    let evidence = |conn: &Connection| {
+        conn.query_row(
+        "SELECT json_extract(after_json,'$.evidence') FROM memory_journal WHERE decision_key='hist-shared'",
+        [], |row| row.get::<_, String>(0),
+    ).unwrap()
+    };
+
+    let record = |conn: &Connection, table, id| {
+        use rusqlite::OptionalExtension;
+        conn.query_row(
+            &format!(
+                "SELECT project_path, json_extract(receipt_json,'$.agentMemoryOwner') FROM {table}
+            WHERE json_valid(receipt_json) AND json_extract(receipt_json,'$.memoryId') = ?1"
+            ),
+            [id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .unwrap()
+    };
+    delete_session(&mut conn, target).unwrap();
+    assert!(
+        evidence(&conn).contains("private transcript quote"),
+        "only the source chat's retire scrubs its quote"
+    );
+    delete_session(&mut conn, everything(HARNESS, OTHER)).unwrap();
+    assert_eq!(evidence(&conn), r#"[{"start":2}]"#);
+    for table in ["memory_journal", "memory_decision_receipts"] {
+        for id in [own, summarized_own] {
+            assert_eq!(record(&conn, table, id), None, "{table}: {id}");
+        }
+        for id in [shared, summarized_shared] {
+            assert_eq!(
+                record(&conn, table, id),
+                Some((workspace.into(), None)),
+                "{table}: {id}"
+            );
+        }
+    }
+    for id in [shared, summarized_shared] {
+        let owner = crate::memory_levels::owner_of(&conn, id).unwrap();
+        assert_eq!(
+            (owner.kind.as_str(), owner.id.as_str()),
+            ("workspace", workspace)
+        );
+    }
+    let source_facts = conn
+        .query_row(
+            "SELECT count(*) FROM memory_pending_facts WHERE publication_id='hist-pub'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(source_facts, 0);
+}
+
+#[test]
 fn a_retire_deletes_the_sessions_rows_and_keeps_project_property_and_other_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = seeded(dir.path());

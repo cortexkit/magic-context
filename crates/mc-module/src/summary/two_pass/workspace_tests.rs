@@ -13,6 +13,23 @@ use crate::workspace_members::tests::answer;
 pub(super) const PROJECT: &str = "project";
 /// The second turn's child: the first turn's.
 pub(super) const CHILD: &str = "summary-child";
+const AGENT: &str = "agent_0000000000000002";
+
+fn staged_head() -> Job {
+    let mut context = crate::memory_profile::resolve(
+        &crate::memory_context::ContextAnswer::NotAnswering,
+        &crate::memory_context::ContextAnswer::NotAnswering,
+        &[],
+    );
+    context.workspace_head = Some(crate::memory_context::WorkspaceHead {
+        agent: AGENT.into(),
+        workspace: "wk-summary".into(),
+    });
+    let mut job = job(Authority::from_context(&context));
+    job.project = crate::memory_levels::agent_staging_key(AGENT);
+    job.agent_id = Some(AGENT.into());
+    job
+}
 
 /// A writer authority as Entorhinal's context gives one for a project with
 /// no domain (the bundled software profile), placed in `workspace`.
@@ -254,6 +271,162 @@ async fn workspace_head_stages_are_only_recovered_by_their_active_session() {
         })
         .unwrap();
     assert_eq!(state, "replied");
+}
+
+#[test]
+fn workspace_head_first_turn_does_not_reuse_or_supersede_legacy_project_attempts() {
+    use super::super::turn_one::{allocate_for_owner, SendInput, Shape};
+
+    let (_dir, db, ..) = store("wk-turn-one");
+    let scope = crate::memory_levels::agent_staging_key(AGENT);
+    db.with_connection(|conn| {
+        let input = SendInput {
+            project: &scope,
+            session: "head",
+            harness: "pi",
+            carrier: "ck-mc:runner",
+            chunk: (1, 3),
+            model: json!({}),
+            child: CHILD,
+            shape: &Shape::default(),
+        };
+        let legacy = allocate_for_owner(conn, &input, 1, None)?;
+        let own = allocate_for_owner(conn, &input, 2, Some(AGENT))?;
+        let resumed = allocate_for_owner(conn, &input, 3, Some(AGENT))?;
+        assert_ne!(own.publication_id, legacy.publication_id);
+        assert_eq!(resumed.publication_id, own.publication_id);
+        assert_eq!(
+            stage_row(conn, &legacy.stage_key)?.unwrap().state,
+            "sending"
+        );
+        assert_eq!(
+            stage_row(conn, &own.stage_key)?.unwrap().state,
+            "superseded"
+        );
+        Ok::<_, rusqlite::Error>(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn workspace_head_current_publication_facts_require_its_agent_marker() {
+    let (_dir, db, ..) = store("wk-turn-two");
+    let job = staged_head();
+    db.with_connection(|conn| {
+        conn.execute("UPDATE memory_publications SET project_path = ?1", [&job.project])?;
+        conn.execute("UPDATE memory_pending_facts SET project_path = ?1", [&job.project])?;
+        conn.execute("INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,session_id,carrier,state,request_json,started_at) VALUES
+            ('first',?1,'publication',1,'turn_one','head','ck-mc:runner','published','{}',1)", [&job.project])?;
+        let select = || select_facts(conn, &job.project, "publication", crate::memory_categories::Categories::bundled(), None, None, job.own_agent());
+        assert!(select()?.is_empty());
+        conn.execute("UPDATE memory_stage_attempts SET request_json=json_object('agentMemoryOwner',?1)", [AGENT])?;
+        assert_eq!(select()?.len(), 1);
+        Ok::<_, rusqlite::Error>(())
+    }).unwrap();
+}
+
+fn held_stage(db: &ContextDb, job: &Job) {
+    db.with_connection(|conn| conn.execute(
+        "INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,session_id,harness,carrier,state,request_json,started_at) VALUES
+            ('held',?1,'publication',1,'turn_two',?2,?3,'ck-mc:runner','replied','{}',1)",
+        params![job.project, job.owner.session, job.owner.harness],
+    )).unwrap();
+}
+
+#[test]
+fn workspace_head_held_activity_does_not_touch_an_unmarked_stage() {
+    let (_dir, db, ..) = store("wk-held");
+    let job = staged_head();
+    held_stage(&db, &job);
+    let visit = || {
+        held_at_activity(
+            &db,
+            &job.owner,
+            (&job.project, job.own_agent()),
+            None,
+            None,
+            || Some(job.continuation.prompts.clone()),
+            false,
+        )
+        .unwrap()
+    };
+    let touched = || {
+        db.with_connection(|conn| {
+            Ok::<_, rusqlite::Error>(
+                stage_row(conn, "held")?.unwrap().request["visibilityFirstFailure"].is_number(),
+            )
+        })
+        .unwrap()
+    };
+    visit();
+    assert!(
+        !touched(),
+        "the interruption clock must not start for legacy work"
+    );
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET request_json=json_object('agentMemoryOwner',?1)",
+            [AGENT],
+        )
+    })
+    .unwrap();
+    visit();
+    assert!(touched(), "the verified agent's own stage is visited");
+}
+
+#[test]
+fn workspace_head_recovery_ownership_rechecks_the_marker_on_a_held_stage() {
+    let (_dir, db, ..) = store("wk-held");
+    let job = staged_head();
+    held_stage(&db, &job);
+    let mut row = db
+        .with_connection(|conn| stage_row(conn, "held"))
+        .unwrap()
+        .unwrap();
+    assert!(!owned_by(&row, &job));
+    row.request["agentMemoryOwner"] = json!("other-agent");
+    assert!(!owned_by(&row, &job));
+    row.request["agentMemoryOwner"] = json!(AGENT);
+    assert!(owned_by(&row, &job));
+}
+
+#[test]
+fn workspace_head_applier_refuses_an_agent_staging_key_without_authority() {
+    let (_dir, db, ..) = store("wk-unowned");
+    let project = crate::memory_levels::agent_staging_key(AGENT);
+    let authority = authority(None);
+    let receipt = db
+        .with_connection(|conn| {
+            applier::admit(
+                conn,
+                &applier::Admission {
+                    key: "unowned-agent-stage",
+                    operation: "new",
+                    project: &project,
+                    category: "CONSTRAINTS",
+                    content: "Not a fact this historian owns.",
+                    source_session: "head",
+                    memory_enabled: true,
+                    auto_promote: true,
+                    conflict_target: None,
+                    fact_id: 1,
+                    reservation: None,
+                    authority: Some(&authority),
+                    owner: None,
+                    expires: None,
+                    line: None,
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        (
+            receipt.state.as_str(),
+            receipt.reason.as_str(),
+            receipt.memory_id
+        ),
+        ("decided_pending", "owner_unavailable", None)
+    );
 }
 
 /// A request without the rule is the one sent before the workspace level

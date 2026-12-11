@@ -461,12 +461,28 @@ fn delete_agent_memory(
     const OWN_FACT: &str =
         "SELECT id FROM memory_pending_facts WHERE project_path = ?2 AND publication_id IN";
     let own_fact = format!("{OWN_FACT} ({OWN_PUBLICATION})");
-    let receipt_owner = "project_path = ?2 AND json_extract(CASE WHEN json_valid(receipt_json) THEN receipt_json END, '$.agentMemoryOwner') = ?1";
+    let payload = "CASE WHEN json_valid(receipt_json) THEN receipt_json END";
+    let marker = format!("json_extract({payload}, '$.agentMemoryOwner') = ?1");
+    // Older builds recorded even successful workspace writes under the agent.
+    let shared_write = format!(
+        "json_extract({payload}, '$.state') = 'applied'
+        AND EXISTS(SELECT 1 FROM memories WHERE level = 'workspace'
+            AND id = json_extract({payload}, '$.memoryId'))"
+    );
+    let own_receipt = format!(
+        "project_path = ?2 AND ({marker} OR fact_id IN ({own_fact}))
+        AND NOT COALESCE(({shared_write}), 0)"
+    );
+    let own_journal = format!(
+        "project_path = ?2 AND ({marker})
+        AND NOT COALESCE(({shared_write}), 0)"
+    );
     let found: bool = conn
         .query_row(
             &format!(
                 "SELECT EXISTS({OWN_MEMORY}) OR EXISTS({OWN_STAGE})
-              OR EXISTS(SELECT 1 FROM memory_decision_receipts WHERE {receipt_owner})"
+               OR EXISTS(SELECT 1 FROM memory_decision_receipts WHERE {own_receipt})
+               OR EXISTS(SELECT 1 FROM memory_journal WHERE {own_journal})"
             ),
             rusqlite::params![agent, key],
             |row| row.get(0),
@@ -479,13 +495,33 @@ fn delete_agent_memory(
     let mut writer = Writer::new(conn)?;
     let apply = |tx: &Connection| -> rusqlite::Result<usize> {
         let mut rows = 0;
+        // Agent-wide staging deletion can reach another chat before that
+        // chat's retire. Keep the fact ids needed to scrub its shared decisions.
+        let mut statement = tx.prepare(&format!(
+            "SELECT DISTINCT p.source_session_id FROM memory_publications p
+             JOIN memory_pending_facts f ON f.publication_id = p.publication_id
+             JOIN memory_decision_receipts r ON r.fact_id = f.id
+             WHERE f.id IN ({own_fact}) AND (r.project_path <> ?2 OR ({shared_write}))"
+        ))?;
+        let chats = statement
+            .query_map(rusqlite::params![agent, key], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for chat in chats {
+            let material = super::scrub::collect(tx, &chat)?;
+            super::scrub::save(tx, &chat, &material)?;
+        }
         // History holds old copies of the text, not just memory ids.
         rows += tx.execute(
             &format!(
-                "DELETE FROM memory_journal WHERE decision_key IN
-            (SELECT decision_key FROM memory_history WHERE memory_id IN ({OWN_MEMORY}))"
+                "DELETE FROM memory_journal WHERE ({own_journal}) OR decision_key IN
+            (SELECT decision_key FROM memory_history WHERE memory_id IN ({OWN_MEMORY})) OR decision_key IN
+            (SELECT decision_key FROM memory_decision_receipts WHERE {own_receipt})"
             ),
-            [agent],
+            rusqlite::params![agent, key],
+        )?;
+        rows += tx.execute(
+            &format!("DELETE FROM memory_decision_receipts WHERE {own_receipt}"),
+            rusqlite::params![agent, key],
         )?;
         for table in [
             "memory_history",
@@ -512,7 +548,6 @@ fn delete_agent_memory(
         )?;
         for sql in [
             format!("DELETE FROM memory_check_attempts WHERE json_extract(CASE WHEN json_valid(decision_key) THEN decision_key END, '$[5]') IN ({OWN_STAGE})"),
-            format!("DELETE FROM memory_decision_receipts WHERE ({receipt_owner}) OR fact_id IN ({own_fact})"),
             format!("DELETE FROM memory_fact_block_links WHERE fact_id IN ({own_fact}) OR block_id IN
                 (SELECT id FROM memory_fact_blocks WHERE publication_id IN ({OWN_PUBLICATION}))"),
             format!("DELETE FROM memory_pending_facts WHERE id IN ({own_fact})"),

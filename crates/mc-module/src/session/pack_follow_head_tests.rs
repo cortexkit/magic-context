@@ -146,6 +146,135 @@ fn workspace_head_restore_replays_only_for_the_same_verified_owner() {
     }
 }
 
+fn workspace_head_with_memory(dir: &std::path::Path) -> (Session, Settings) {
+    let (mut session, settings) = super::head_bytes_tests::head(dir);
+    let agent = "workspace-head";
+    session.project = None;
+    session.agent_id = Some(agent.into());
+    let mut context = coding_context();
+    context.project_id = None;
+    context.workspace_id = None;
+    context.workspace_head = Some(crate::memory_context::WorkspaceHead {
+        agent: agent.into(),
+        workspace: "wk-test".into(),
+    });
+    session.set_memory_context(context);
+    super::head_bytes_tests::execute(&session, "INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,importance,first_seen_at,created_at,updated_at,last_seen_at) VALUES
+        (201,'agent','workspace-head','swe:architecture','ARCHITECTURE','Private workspace head memory.','h201',80,1,1,1,1)");
+    (session, settings)
+}
+
+#[tokio::test]
+async fn workspace_head_unconfirmed_view_is_not_reoffered_after_a_placement_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = workspace_head_with_memory(dir.path());
+    let (_, client, ..) = super::fixture();
+    let (view, _) = session.build(&settings, None, false, None);
+    let view = view.unwrap();
+    assert!(serde_json::to_string(&view)
+        .unwrap()
+        .contains("Private workspace head memory"));
+    *client.lose_apply_answers.lock().unwrap() = 1;
+    assert!(session.publish(&client, view.clone()).await);
+    assert_eq!(session.unconfirmed.len(), 1);
+    assert_eq!(client.offered.lock().unwrap().len(), 1);
+    session.set_memory_context(coding_context());
+    session
+        .offer_unconfirmed_again(&client, StatedView::Now(None))
+        .await;
+    assert_eq!(
+        client.offered.lock().unwrap().len(),
+        1,
+        "old view was sent again"
+    );
+    assert!(session.unconfirmed.is_empty());
+    assert!(session.head_stale && session.fold_due);
+}
+
+#[test]
+fn workspace_head_memory_read_failure_cannot_replay_an_old_owners_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = workspace_head_with_memory(dir.path());
+    assert!(step(&mut session, &settings)
+        .unwrap()
+        .contains("Private workspace head memory"));
+    super::head_bytes_tests::execute(
+        &session,
+        "ALTER TABLE memories RENAME TO inaccessible_memories;",
+    );
+    let unchanged = Session::at_fold_time(FOLD_CLOCK, || session.render_head(&settings));
+    assert!(serde_json::to_string(&unchanged)
+        .unwrap()
+        .contains("Private workspace head memory"));
+    session.set_memory_context(coding_context());
+    let changed = Session::at_fold_time(FOLD_CLOCK, || session.render_head(&settings));
+    assert!(
+        changed.is_empty(),
+        "read failure replayed the previous owner's head: {changed:?}"
+    );
+}
+
+#[test]
+fn workspace_head_placement_change_admits_rebuild_under_signed_thinking_hold() {
+    use cortexkit_role_compaction::{part::Seal, read::StepUsage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = workspace_head_with_memory(dir.path());
+    assert!(step(&mut session, &settings).is_some());
+    let last = session.index.entries().last().unwrap().ordinal;
+    let mut thinking = Entry::new(
+        last + 2,
+        "think",
+        Role::Assistant,
+        0,
+        vec![Part::new(
+            "r",
+            PartBody::Reasoning {
+                text: None,
+                text_bytes: Some(12_000),
+            },
+        )
+        .with_seal(Seal::Signed)],
+    );
+    let mut usage = StepUsage::new();
+    usage.reasoning_tokens = Some(3_000);
+    thinking.usage = Some(usage);
+    session
+        .index
+        .extend([super::text(last + 1, "new task"), thinking]);
+    session.conditions.rules.signed_parts = SignedParts::Bound;
+    session.reading_stale = true;
+    assert!(pass::heavy_signed_turn(
+        session.index.entries(),
+        &session.conditions,
+        session.signed_floor()
+    ));
+    assert!(
+        !session.rebuild_permitted(&settings),
+        "unchanged owner must respect the hold"
+    );
+    session.set_memory_context(coding_context());
+    assert!(
+        session.rebuild_permitted(&settings),
+        "an unauthorized head cannot wait for the hold"
+    );
+    assert!(session.fold_due);
+}
+
+#[test]
+fn workspace_head_requires_a_summarizing_session_even_with_workspace_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, _) = workspace_head_with_memory(dir.path());
+    assert!(session.workspace_head().is_some());
+    for preset in ["worker", "reader"] {
+        session.features = crate::preset::features(preset).unwrap();
+        assert!(
+            session.workspace_head().is_none(),
+            "{preset} must not inherit workspace head authority"
+        );
+    }
+}
+
 #[test]
 fn probe_pack_change_serves_identical_view_bytes_until_a_fold() {
     let control_dir = tempfile::tempdir().unwrap();

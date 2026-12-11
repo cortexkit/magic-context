@@ -13,7 +13,6 @@ pub(crate) struct WorkspaceHead {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FleetPlacement {
-    answered: Option<(String, Option<WorkspaceHead>)>,
     warned: bool,
     warned_reserved_project: bool,
 }
@@ -29,23 +28,10 @@ impl FleetPlacement {
         &mut self,
         client: &impl RunnerClient,
         session: &SessionRef,
-        agent: Option<&str>,
+        agent: &str,
     ) -> Option<WorkspaceHead> {
-        let Some(agent) = agent else {
-            self.answered = None;
-            return None;
-        };
-        if let Some((id, head)) = &self.answered {
-            if id == agent {
-                return head.clone();
-            }
-        }
-        self.answered = None;
         match read(client, session, agent).await {
-            Ok(head) => {
-                self.answered = Some((agent.to_owned(), head.clone()));
-                head
-            }
+            Ok(head) => head,
             Err(reason) => {
                 if !std::mem::replace(&mut self.warned, true) {
                     tracing::warn!(session = %session.session, %agent, %reason, "ck-mc: session: Entorhinal fleet placement could not be read; workspace-head memory is unavailable until Setup retries");
