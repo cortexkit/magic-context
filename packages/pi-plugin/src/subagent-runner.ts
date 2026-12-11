@@ -3282,11 +3282,13 @@ function terminateChild(child: ReturnType<typeof childProcess.spawn>) {
 		exited = true;
 	});
 	child.kill("SIGTERM");
-	const killHandle = setTimeout(() => {
-		if (!exited && child.exitCode === null && child.signalCode === null) {
-			child.kill("SIGKILL");
-		}
-	}, 2000);
+	const killHandle = inRootAsyncContext(() =>
+		setTimeout(() => {
+			if (!exited && child.exitCode === null && child.signalCode === null) {
+				child.kill("SIGKILL");
+			}
+		}, 2000),
+	);
 	if (typeof killHandle.unref === "function") {
 		killHandle.unref();
 	}

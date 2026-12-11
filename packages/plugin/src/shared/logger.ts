@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getMagicContextLogPath } from "./data-path";
 import { sanitizeConfigValue, sanitizeDiagnosticText } from "./redaction";
+import { inRootAsyncContext } from "./sqlite";
 import { stalePluginBuildDiagnostic } from "./stale-plugin-build";
 
 const isTestEnv = process.env.NODE_ENV === "test";
@@ -193,10 +194,12 @@ function flush(): void {
 
 function scheduleFlush(): void {
     if (flushTimer) return;
-    flushTimer = setTimeout(() => {
-        flushTimer = null;
-        flush();
-    }, FLUSH_INTERVAL_MS);
+    flushTimer = inRootAsyncContext(() =>
+        setTimeout(() => {
+            flushTimer = null;
+            flush();
+        }, FLUSH_INTERVAL_MS),
+    );
 }
 
 function appendLine(line: string): void {

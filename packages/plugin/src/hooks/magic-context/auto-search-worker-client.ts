@@ -106,20 +106,22 @@ export function queueAutoSearchRegistration(
     }
     if (pending.has(projectPath)) return;
     pending.add(projectPath);
-    const timer = setTimeout(() => {
-        if (getProjectEmbeddingSnapshot(projectPath)) {
-            pending.delete(projectPath);
-            return;
-        }
-        void Promise.resolve()
-            .then(register)
-            .catch((error) =>
-                log(
-                    `[auto-search] background registration failed: ${error instanceof Error ? error.message : String(error)}`,
-                ),
-            )
-            .finally(() => pending.delete(projectPath));
-    }, 0);
+    const timer = inRootAsyncContext(() =>
+        setTimeout(() => {
+            if (getProjectEmbeddingSnapshot(projectPath)) {
+                pending.delete(projectPath);
+                return;
+            }
+            void Promise.resolve()
+                .then(register)
+                .catch((error) =>
+                    log(
+                        `[auto-search] background registration failed: ${error instanceof Error ? error.message : String(error)}`,
+                    ),
+                )
+                .finally(() => pending.delete(projectPath));
+        }, 0),
+    );
     timer.unref?.();
 }
 
@@ -350,7 +352,7 @@ const MAX_SEARCH_WORKER_CACHE_TTL_MS = 60 * 60_000;
 
 function scheduleSearchWorkerExpiry(db: Database, slot: SearchWorkerSlot): void {
     const arm = (delay: number) => {
-        slot.idleTimer = setTimeout(check, delay);
+        slot.idleTimer = inRootAsyncContext(() => setTimeout(check, delay));
         slot.idleTimer.unref?.();
     };
     const check = () => {
@@ -713,12 +715,14 @@ async function executeAutoSearchWorker(
             slot.detached = true;
             slot.markDetached?.();
             settle([]);
-            abandonTimer = setTimeout(() => {
-                log(
-                    `[auto-search] session ${sessionId}: search still running ${DETACHED_SEARCH_LIMIT_MS} ms after its deadline; disposing its worker (owner vector wait ${formatMs(ownerVectorMs)})`,
-                );
-                release(true);
-            }, DETACHED_SEARCH_LIMIT_MS);
+            abandonTimer = inRootAsyncContext(() =>
+                setTimeout(() => {
+                    log(
+                        `[auto-search] session ${sessionId}: search still running ${DETACHED_SEARCH_LIMIT_MS} ms after its deadline; disposing its worker (owner vector wait ${formatMs(ownerVectorMs)})`,
+                    );
+                    release(true);
+                }, DETACHED_SEARCH_LIMIT_MS),
+            );
             abandonTimer.unref?.();
         };
         signal?.addEventListener("abort", abort, { once: true });

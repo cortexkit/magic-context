@@ -219,7 +219,8 @@ function startBackgroundCompartmentAgent(
     // An async function executes its synchronous prefix immediately. Yield a whole
     // event-loop turn, not a microtask, so the awaiting transform can finish before
     // raw-history reads, boundary validation and prompt fitting begin.
-    const promise = new Promise<void>((resolve) => setTimeout(resolve, 0))
+    // The timer only resolves the promise; the .then callback retains the caller's async context.
+    const promise = new Promise<void>((resolve) => inRootAsyncContext(() => setTimeout(resolve, 0)))
         .then(() =>
             withRawSessionMessageCache(() => {
                 // Disposal can remove the history provider before this timer fires.

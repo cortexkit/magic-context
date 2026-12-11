@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
 import { Database } from "../../shared/sqlite";
 import { getDreamTaskBacklog } from "./dreamer/task-gates";
 import { runMigrations } from "./migrations";
@@ -115,6 +116,30 @@ describe("retrospective activity", () => {
         ).toBe(1);
         advanceSessionActivity(db, "s", 1);
         expect(readSessionActivity(db, "s")).toBe(115_001);
+    });
+
+    test("flushes debounced session activity outside the caller's async context", async () => {
+        const db = setup();
+        observeSessionActivity(db, "s", 100_000);
+        const scope = new AsyncLocalStorage<string>();
+        const caller = new AsyncResource("test:activity-caller");
+        const flushed = Promise.withResolvers<string | undefined>();
+        const prepare = db.prepare.bind(db);
+        const spy = spyOn(db, "prepare").mockImplementation((sql) => {
+            flushed.resolve(scope.getStore());
+            return prepare(sql);
+        });
+        try {
+            // Leave one millisecond on the debounce so the real callback runs promptly.
+            caller.runInAsyncScope(() =>
+                scope.run("caller", () => observeSessionActivity(db, "s", 114_999)),
+            );
+            expect(await flushed.promise).toBeUndefined();
+            expect(readSessionActivity(db, "s")).toBe(114_999);
+        } finally {
+            spy.mockRestore();
+            caller.emitDestroy();
+        }
     });
 
     test("backfills once in bounded pages and keeps newer live activity", async () => {

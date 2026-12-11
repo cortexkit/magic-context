@@ -48,6 +48,7 @@ type BufferedWriteScenarioResult = {
 };
 
 const loggerScenario = `
+import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
 import fs from "node:fs";
 import * as path from "node:path";
 import { mock } from "bun:test";
@@ -62,6 +63,17 @@ if (!root || !loggerModuleUrl || !scenario) {
 const logPath = path.join(root, "nested", "magic-context.log");
 process.env.MAGIC_CONTEXT_LOG_PATH = logPath;
 let statCalls = 0;
+const callerScope = new AsyncLocalStorage();
+const flushed = Promise.withResolvers();
+if (scenario === "flush-context") {
+    mock.module("node:fs", () => ({
+        ...fs,
+        appendFileSync: (...args) => {
+            fs.appendFileSync(...args);
+            flushed.resolve(callerScope.getStore() ?? null);
+        },
+    }));
+}
 if (scenario === "retry") {
     let attempts = 0;
     mock.module("node:fs", () => ({
@@ -84,7 +96,13 @@ if (scenario === "hot-path") {
 
 const logger = await import(loggerModuleUrl);
 
-if (scenario === "sync-write") {
+if (scenario === "flush-context") {
+    const caller = new AsyncResource("test:logging-caller");
+    caller.runInAsyncScope(() => callerScope.run("caller", () => logger.log("delayed log line")));
+    caller.emitDestroy();
+    const store = await flushed.promise;
+    console.log(JSON.stringify({ store, content: fs.readFileSync(logPath, "utf8") }));
+} else if (scenario === "sync-write") {
     logger.log("synchronous log line");
     const afterLog = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
     logger.writeForwardedLogLine("forwarded worker line\\n");
@@ -226,6 +244,7 @@ async function runLoggerScenario<T>(
         | "recovery"
         | "diagnostics"
         | "sync-write"
+        | "flush-context"
         | "default-buffering"
         | "rotation"
         | "stale-rotation"
@@ -275,6 +294,14 @@ describe("logger", () => {
 
         expect(result.beforeFlush).toBe("");
         expect(result.afterFlush).toContain("buffered log line");
+    });
+
+    test("flushes delayed log lines outside the caller's async context", async () => {
+        const result = await runLoggerScenario<{ store: string | null; content: string }>(
+            "flush-context",
+        );
+        expect(result.store).toBeNull();
+        expect(result.content).toContain("delayed log line");
     });
 
     test("retries the whole buffered batch after a transient append failure", async () => {

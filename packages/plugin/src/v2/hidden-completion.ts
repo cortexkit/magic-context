@@ -515,9 +515,11 @@ async function sleepUntilPoll(signal: AbortSignal | undefined, deadline: number)
         signal?.addEventListener("abort", abort, { once: true });
         if (signal?.aborted) abort();
         else
-            setTimeout(() => {
-                signal?.removeEventListener("abort", abort);
-            }, delay);
+            inRootAsyncContext(() =>
+                setTimeout(() => {
+                    signal?.removeEventListener("abort", abort);
+                }, delay),
+            );
     });
 }
 

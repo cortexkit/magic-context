@@ -19,6 +19,7 @@ import { log } from "./logger";
 import type { ModelInput } from "./model-resolution";
 import { sanitizeDiagnosticText } from "./redaction";
 import { modelBodyField, parseProviderModel, toModelEntry } from "./resolve-fallbacks";
+import { inRootAsyncContext } from "./sqlite";
 
 type Client = ReturnType<typeof createOpencodeClient> | undefined;
 
@@ -482,7 +483,9 @@ export async function abortChildRun(client: Client, sessionId: string): Promise<
         // running server-side regardless of whether we wait for its response.
         await Promise.race([
             client.session.abort({ path: { id: sessionId } }),
-            new Promise<void>((resolve) => setTimeout(resolve, ABORT_CALL_TIMEOUT_MS)),
+            new Promise<void>((resolve) =>
+                inRootAsyncContext(() => setTimeout(resolve, ABORT_CALL_TIMEOUT_MS)),
+            ),
         ]);
     } catch (error) {
         log(`[model-retry] child session abort failed for ${sessionId}: ${String(error)}`);

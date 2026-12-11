@@ -191,10 +191,12 @@ function acquireSlot(
             if (!lease) {
                 worker.unref();
                 // A caller's temporary clock must not own a shared pool's lifetime.
-                owned.idle = timers.setTimeout(() => {
-                    if (slots.get(key) === owned) slots.delete(key);
-                    controller.abort();
-                }, idleMs);
+                owned.idle = inRootAsyncContext(() =>
+                    timers.setTimeout(() => {
+                        if (slots.get(key) === owned) slots.delete(key);
+                        controller.abort();
+                    }, idleMs),
+                );
                 owned.idle.unref();
                 return;
             }

@@ -125,9 +125,11 @@ function start(): Promise<void> {
                     item.reject(new Error(`Search archive worker unavailable: ${reply.error}`));
                 else item.resolve(reply.text);
                 if (pending.size === 0) {
-                    idle = setTimeout(() => {
-                        void stopV2ArchiveReader();
-                    }, 60_000);
+                    idle = inRootAsyncContext(() =>
+                        setTimeout(() => {
+                            void stopV2ArchiveReader();
+                        }, 60_000),
+                    );
                     idle.unref?.();
                 }
             }
