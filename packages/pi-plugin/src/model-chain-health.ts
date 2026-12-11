@@ -3,13 +3,11 @@
  * empties, with the registered model each dropped entry most likely meant.
  *
  * `validatePiDreamerModels` drops every configured `provider/model` that
- * `ctx.modelRegistry.find()` does not know. When that leaves a chain empty the
+ * the host registry does not know. When that leaves a chain empty the
  * historian (or the dreamer task) simply never runs, and the only traces were
  * a `/ctx-status` line and a once-per-process log line. A common cause is the
- * OpenCode provider name in a Pi block (`google/…` where the Pi extension
- * registers `google-antigravity/…`), or a model id the provider's catalog does
- * not carry, so naming the closest registered model makes the notice
- * actionable.
+ * model id the provider's catalog does not carry, so naming the closest
+ * registered model makes the notice actionable.
  */
 
 import { isDreamerRunnable } from "@magic-context/core/config/agent-disable";
@@ -18,6 +16,7 @@ import type {
 	MagicContextConfig,
 } from "@magic-context/core/config/schema/magic-context";
 import { buildDreamTaskRuntimeConfigs } from "@magic-context/core/features/magic-context/dreamer/task-config";
+import { piHostModelRefLookupOrder } from "@magic-context/core/shared/harness-provider-map";
 import { resolveHistorianModel } from "@magic-context/core/shared/model-resolution";
 
 /**
@@ -64,13 +63,26 @@ export function isPiModelRegistered(
 	harness: PiHarness,
 ): boolean {
 	if (harness === "omp" && model.startsWith("@")) return true;
-	const separator = model.indexOf("/");
-	return (
-		separator > 0 &&
-		Boolean(
-			registry.find(model.slice(0, separator), model.slice(separator + 1)),
-		)
-	);
+	return Boolean(findPiHostModel(model, registry, harness));
+}
+
+/** Use the same provider order as the child runner when reading the host registry. */
+export function findPiHostModel<T>(
+	ref: string,
+	registry: { find(provider: string, modelId: string): T } | undefined,
+	harness: PiHarness,
+): T | undefined {
+	if (!registry || (harness === "omp" && ref.startsWith("@"))) return undefined;
+	for (const candidate of piHostModelRefLookupOrder(ref, harness)) {
+		const separator = candidate.indexOf("/");
+		if (separator < 1) continue;
+		const model = registry.find(
+			candidate.slice(0, separator),
+			candidate.slice(separator + 1),
+		);
+		if (model) return model;
+	}
+	return undefined;
 }
 
 /**

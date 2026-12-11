@@ -21,6 +21,7 @@ import {
 import { createInterface } from "node:readline";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import {
 	createDreamTokenBudget,
 	TOKEN_BUDGET_FINALIZE_MESSAGE,
@@ -32,6 +33,7 @@ import type { SubagentKind } from "@magic-context/core/features/magic-context/st
 import { recordChildInvocation } from "@magic-context/core/features/magic-context/subagent-token-capture";
 import {
 	ompModelRefToCanonical,
+	piHostModelRefLookupOrder,
 	piModelRefToCanonical,
 	resolveModelRefForOmp,
 	resolveModelRefForPi,
@@ -991,8 +993,12 @@ type ProviderModelAttempt = {
 	translated: boolean;
 };
 
-type ExtensionRetryResult = {
+type ModelChainResult = {
 	result: SubagentRunResult;
+	usedRegistryFallback: boolean;
+};
+
+type ExtensionRetryResult = ModelChainResult & {
 	extensionRetryUsed: boolean;
 };
 
@@ -1117,10 +1123,12 @@ export class PiSubagentRunner implements SubagentRunner {
 		);
 		if (!providerAttempt) return firstRun.result;
 		if (firstRun.result.ok) {
-			PI_PROVIDER_FORM_CACHE.set(
-				providerAttempt.canonicalProvider,
-				providerAttempt.attemptedProvider,
-			);
+			if (!firstRun.usedRegistryFallback) {
+				PI_PROVIDER_FORM_CACHE.set(
+					providerAttempt.canonicalProvider,
+					providerAttempt.attemptedProvider,
+				);
+			}
 			return firstRun.result;
 		}
 		if (!isProviderCredentialFailure(firstRun.result, providerAttempt)) {
@@ -1136,18 +1144,18 @@ export class PiSubagentRunner implements SubagentRunner {
 		};
 		const fallbackRun: ExtensionRetryResult = firstRun.extensionRetryUsed
 			? {
-					result: await this.runModelChain(
+					...(await this.runModelChain(
 						fallbackOptions,
 						{ disableDiscoveredExtensions: true },
 						providerAttempt.canonicalRef,
-					),
+					)),
 					extensionRetryUsed: true,
 				}
 			: await this.runWithExtensionRetry(
 					fallbackOptions,
 					providerAttempt.canonicalRef,
 				);
-		if (fallbackRun.result.ok) {
+		if (fallbackRun.result.ok && !fallbackRun.usedRegistryFallback) {
 			PI_PROVIDER_FORM_CACHE.set(
 				providerAttempt.canonicalProvider,
 				providerAttempt.canonicalProvider,
@@ -1161,40 +1169,44 @@ export class PiSubagentRunner implements SubagentRunner {
 		modelRefOverride?: string,
 	): Promise<ExtensionRetryResult> {
 		const primaryRunMode: PiRunMode = { disableDiscoveredExtensions: false };
-		const primaryResult = await this.runModelChain(
+		const primary = await this.runModelChain(
 			options,
 			primaryRunMode,
 			modelRefOverride,
 		);
 		if (
 			this.spawnUsesNoExtensions(primaryRunMode) ||
-			!isIsolatedRetryTrigger(primaryResult)
+			!isIsolatedRetryTrigger(primary.result)
 		) {
-			return { result: primaryResult, extensionRetryUsed: false };
+			return { ...primary, extensionRetryUsed: false };
 		}
 
 		const sessionId = options.accountingSessionId ?? "pi-subagent";
-		sessionLog(sessionId, isolatedRetryLogMessage(primaryResult));
-		const isolatedResult = await this.runModelChain(
+		sessionLog(sessionId, isolatedRetryLogMessage(primary.result));
+		const isolated = await this.runModelChain(
 			options,
 			{ disableDiscoveredExtensions: true },
 			modelRefOverride,
 		);
-		if (!isolatedResult.ok && isIsolatedRetryModelUnavailable(isolatedResult)) {
+		if (
+			!isolated.result.ok &&
+			isIsolatedRetryModelUnavailable(isolated.result)
+		) {
 			sessionLog(sessionId, ISOLATED_RETRY_MODEL_UNAVAILABLE_MESSAGE);
 			return {
-				result: annotateIsolatedRetryModelUnavailable(isolatedResult),
+				...isolated,
+				result: annotateIsolatedRetryModelUnavailable(isolated.result),
 				extensionRetryUsed: true,
 			};
 		}
-		return { result: isolatedResult, extensionRetryUsed: true };
+		return { ...isolated, extensionRetryUsed: true };
 	}
 
 	private async runModelChain(
 		options: SubagentRunOptions,
 		runMode: PiRunMode,
 		primaryModelRef?: string,
-	): Promise<SubagentRunResult> {
+	): Promise<ModelChainResult> {
 		const attempts: Array<ResolvedModelEntry | undefined> = [];
 		const seenAttempts = new Set<string>();
 		const appendAttempt = (candidate: ResolvedModelEntry): void => {
@@ -1216,7 +1228,6 @@ export class PiSubagentRunner implements SubagentRunner {
 			);
 		}
 		if (attempts.length === 0) attempts.push(undefined);
-		let lastResult: SubagentRunResult | null = null;
 		for (let index = 0; index < attempts.length; index += 1) {
 			const attempt = attempts[index];
 			const attemptOptions = {
@@ -1231,13 +1242,13 @@ export class PiSubagentRunner implements SubagentRunner {
 						? (attempt.sourceConfigKey ?? options.accountingModelConfigKey)
 						: options.accountingModelConfigKey,
 			};
-			const result = await this.runOnce(
+			const run = await this.runWithRegistryFallback(
 				attemptOptions,
 				runMode,
 				index === 0 ? primaryModelRef : undefined,
 			);
-			if (result.ok) return result;
-			lastResult = result;
+			const { result } = run;
+			if (result.ok) return run;
 			// Pi print mode discovers extensions before reading stdin, and a loaded
 			// user extension can break the run in two ways that both look like the
 			// extension set is at fault:
@@ -1256,20 +1267,47 @@ export class PiSubagentRunner implements SubagentRunner {
 				!this.spawnUsesNoExtensions(runMode) &&
 				isIsolatedRetryTrigger(result)
 			) {
-				return result;
+				return run;
 			}
 			if (index >= attempts.length - 1 || !isFallbackEligible(result.reason)) {
-				return result;
+				return run;
 			}
 		}
-		return (
-			lastResult ??
-			this.runOnce(
-				{ ...options, fallbackModels: undefined },
-				runMode,
-				primaryModelRef,
-			)
+		return this.runWithRegistryFallback(
+			{ ...options, fallbackModels: undefined },
+			runMode,
+			primaryModelRef,
 		);
+	}
+
+	private async runWithRegistryFallback(
+		options: SubagentRunOptions,
+		runMode: PiRunMode,
+		modelRefOverride?: string,
+	): Promise<ModelChainResult> {
+		const [mapped, ...alternatives] = options.model
+			? piHostModelRefLookupOrder(options.model, this.invocation.targetHarness)
+			: [];
+		const first = await this.runOnce(
+			options,
+			runMode,
+			modelRefOverride ?? mapped,
+		);
+		// A non-mapped override comes from the existing credential retry or its
+		// cache. Leave that route alone rather than undoing its provider choice.
+		if (
+			(!modelRefOverride || modelRefOverride === mapped) &&
+			!first.ok &&
+			first.meta?.startupModelNotFound === true
+		) {
+			for (const ref of alternatives) {
+				const result = await this.runOnce(options, runMode, ref);
+				if (result.ok || result.meta?.startupModelNotFound !== true) {
+					return { result, usedRegistryFallback: true };
+				}
+			}
+		}
+		return { result: first, usedRegistryFallback: false };
 	}
 
 	private spawnUsesNoExtensions(runMode: PiRunMode): boolean {
@@ -2608,6 +2646,12 @@ export class PiSubagentRunner implements SubagentRunner {
 							stderr: stderr.length > 0 ? stderr : undefined,
 							exitCode: code,
 							signal,
+							...(eventCount === 0 &&
+								signal === null &&
+								modelRefOverride &&
+								hasStartupModelMiss(stderr, modelRefOverride) && {
+									startupModelNotFound: true,
+								}),
 						},
 					});
 					return;
@@ -2664,6 +2708,16 @@ export class PiSubagentRunner implements SubagentRunner {
 function getResultStderr(result: FailedRunResult): string {
 	const stderr = result.meta?.stderr;
 	return typeof stderr === "string" ? stderr : "";
+}
+
+function hasStartupModelMiss(stderr: string, modelRef: string): boolean {
+	const diagnostic = `Model "${modelRef}" not found`;
+	return stripVTControlCharacters(stderr)
+		.split("\n")
+		.some((line) => {
+			const message = line.trim().replace(/^Error: /, "");
+			return message === diagnostic || message.startsWith(`${diagnostic}.`);
+		});
 }
 
 function hasNoExtensionsArg(args: readonly string[]): boolean {

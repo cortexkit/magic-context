@@ -443,6 +443,7 @@ import {
 	isPiAnthropicMessagesRoute,
 	keptCallsKeepMarkerFor,
 } from "./kept-call-route-pi";
+import { findPiHostModel } from "./model-chain-health";
 import {
 	canClearNativeReasoning,
 	NATIVE_TOOL_REMOVAL_MARKER,
@@ -9313,6 +9314,7 @@ function spawnPiHistorianRun(args: {
 						: boundarySnapshot;
 				if (!runBoundary) return;
 				const readBranchEntries = resolvePiReadBranchEntries(ctx);
+				const modelHarness = getHarness() === "omp" ? "omp" : "pi";
 				await runPiHistorian({
 					db,
 					sessionId,
@@ -9332,22 +9334,11 @@ function spawnPiHistorianRun(args: {
 					fallbackModelId,
 					historianChunkTokens: historian.historianChunkTokens,
 					historianContextLimit: historian.historianContextLimit,
-					resolveHostOutputLimit: (model) => {
-						const slash = model.indexOf("/");
-						if (slash < 1) return undefined;
-						return ctx.modelRegistry?.find(
-							model.slice(0, slash),
-							model.slice(slash + 1),
-						)?.maxTokens;
-					},
-					resolveHostContextLimit: (model) => {
-						const slash = model.indexOf("/");
-						if (slash < 1) return undefined;
-						return ctx.modelRegistry?.find(
-							model.slice(0, slash),
-							model.slice(slash + 1),
-						)?.contextWindow;
-					},
+					resolveHostOutputLimit: (model) =>
+						findPiHostModel(model, ctx.modelRegistry, modelHarness)?.maxTokens,
+					resolveHostContextLimit: (model) =>
+						findPiHostModel(model, ctx.modelRegistry, modelHarness)
+							?.contextWindow,
 					boundarySnapshot: runBoundary,
 					providerRecovery,
 					reportDrainSkip,

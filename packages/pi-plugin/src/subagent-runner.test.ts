@@ -258,6 +258,135 @@ function nextTick() {
 	return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+describe("Pi and OMP child model registry lookup", () => {
+	const model = "google/antigravity-gemini-3.8-flash";
+	const mapped = "google-antigravity/antigravity-gemini-3.8-flash";
+	const harnesses = ["pi", "omp"] as const;
+
+	function modelRegistryRunner(
+		harness: (typeof harnesses)[number],
+		registered: readonly string[],
+		beforeExit?: (child: MockChild) => void,
+	) {
+		const attempts: Array<{ ref: string; thinking: string | undefined }> = [];
+		const runner = new PiSubagentRunner({
+			invocation: { command: harness, prefixArgs: [], targetHarness: harness },
+			spawnImpl: mock((_command: string, args: string[]) => {
+				const ref = args[args.indexOf("--model") + 1];
+				const thinking = args.indexOf("--thinking");
+				attempts.push({
+					ref,
+					thinking: thinking === -1 ? undefined : args[thinking + 1],
+				});
+				const child = createMockChild();
+				queueMicrotask(() => {
+					if (registered.includes(ref)) {
+						child.writeStdoutLine(
+							agentEnd([
+								{ role: "assistant", content: [{ type: "text", text: ref }] },
+							]),
+						);
+						child.emitClose(0);
+					} else {
+						beforeExit?.(child);
+						child.writeStderr(
+							harness === "pi"
+								? `Error: Model "${ref}" not found. Use --list-models to see available models.\n`
+								: `\u001b[31mModel "${ref}" not found\u001b[39m\n`,
+						);
+						child.emitClose(1);
+					}
+				});
+				return child;
+			}) as never,
+		});
+		return { runner, attempts };
+	}
+
+	it.each(
+		harnesses,
+	)("resolves the literal Google provider on %s", async (harness) => {
+		const { runner, attempts } = modelRegistryRunner(harness, [model]);
+		for (let run = 0; run < 2; run += 1) {
+			expect(await runner.run({ ...baseOptions, model })).toMatchObject({
+				ok: true,
+				assistantText: model,
+			});
+		}
+		expect(attempts.map(({ ref }) => ref)).toEqual([
+			mapped,
+			model,
+			mapped,
+			model,
+		]);
+	});
+
+	it.each(
+		harnesses,
+	)("preserves the native Google provider on %s", async (harness) => {
+		const { runner, attempts } = modelRegistryRunner(harness, [mapped]);
+		expect(await runner.run({ ...baseOptions, model })).toMatchObject({
+			ok: true,
+			assistantText: mapped,
+		});
+		expect(attempts.map(({ ref }) => ref)).toEqual([mapped]);
+	});
+
+	it.each(
+		harnesses,
+	)("prefers the native provider when both exist on %s", async (harness) => {
+		const { runner, attempts } = modelRegistryRunner(harness, [model, mapped]);
+		expect(await runner.run({ ...baseOptions, model })).toMatchObject({
+			ok: true,
+			assistantText: mapped,
+		});
+		expect(attempts.map(({ ref }) => ref)).toEqual([mapped]);
+	});
+
+	it.each(
+		harnesses,
+	)("resolves a configured fallback and keeps its thinking on %s", async (harness) => {
+		const { runner, attempts } = modelRegistryRunner(harness, [model]);
+		const primary = "test/unknown";
+		expect(
+			await runner.run({
+				...baseOptions,
+				agent: "magic-context-dreamer",
+				model: primary,
+				fallbackModels: [{ model, qualifier: "high" }],
+			}),
+		).toMatchObject({ ok: true, assistantText: model });
+		expect(attempts).toEqual([
+			{ ref: primary, thinking: undefined },
+			{ ref: mapped, thinking: "high" },
+			{ ref: model, thinking: "high" },
+		]);
+	});
+
+	it("keeps the original startup error when neither spelling exists", async () => {
+		const { runner, attempts } = modelRegistryRunner("pi", [
+			"unrelated/antigravity-gemini-3.8-flash",
+		]);
+		expect(await runner.run({ ...baseOptions, model })).toMatchObject({
+			ok: false,
+			reason: "non_zero_exit",
+			error: `pi exited (code=1, signal=null) without emitting agent_end. stderr: Error: Model "${mapped}" not found. Use --list-models to see available models.`,
+		});
+		expect(attempts.map(({ ref }) => ref)).toEqual([mapped, model]);
+	});
+
+	it("does not switch providers after the child has started its turn", async () => {
+		const { runner, attempts } = modelRegistryRunner("pi", [model], (child) => {
+			child.writeStdoutLine({ type: "agent_start" });
+		});
+		expect(await runner.run({ ...baseOptions, model })).toMatchObject({
+			ok: false,
+			reason: "non_zero_exit",
+		});
+		expect(attempts.map(({ ref }) => ref)).toEqual([mapped]);
+	});
+});
+
 function writePiCliFixture(bin: string, useBinShim = false) {
 	const root = createTestTempDirFromPath(join(tmpdir(), "mc-pi-cli-layout-"));
 	const packageRoot = join(
