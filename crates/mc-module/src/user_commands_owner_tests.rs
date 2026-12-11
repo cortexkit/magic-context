@@ -1202,7 +1202,12 @@ fn dreamer_sees_the_project(owner: &Owner) {
         PROJECT,
         &owner.dir.path().display().to_string(),
         Arc::new(crate::memory_profile::bundled_swe().unwrap()),
-        &crate::dreamer::engine::Settings::default(),
+        // The recorded samples predate the keeper running by default, and none
+        // of them is about the keeper, so the keeper stays off here.
+        &crate::dreamer::engine::Settings {
+            keeper_projects: Some(Vec::new()),
+            ..Default::default()
+        },
         1,
     );
     owner
