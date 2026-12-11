@@ -40,13 +40,15 @@ if (( status != 0 )); then exit "$status"; fi
 start_windows_home "$MC_WINDOWS_TARGET"
 mkdir -p "$archive"
 
-# Build with the same executable every consumer will run.
+# Build with the same executable every consumer will run. The aarch64 build
+# took 13-19 minutes on passing runs on 11 Dec 2026 and once passed 20, so
+# the bound leaves room above that.
 if ! installed_nextest=$(command -v cargo-nextest.exe); then
     printf 'The installed cargo-nextest.exe is not on PATH.\n' >&2
     exit 1
 fi
 cp -- "$installed_nextest" "$nextest"
-record lib-build bounded 20m "$nextest" nextest archive --locked -p mc-module --lib \
+record lib-build bounded 28m "$nextest" nextest archive --locked -p mc-module --lib \
     "${features[@]}" --archive-file "$archive/archive.tar.zst"
 if (( status != 0 )); then finish_windows_home "$status"; fi
 printf 'Archive size: %s bytes\n' "$(wc -c < "$archive/archive.tar.zst")"

@@ -99,7 +99,7 @@ jobs:
   rust-windows-lib-archive:
     name: Rust (Windows ${{ matrix.target }} ${{ matrix.mode }} lib archive)
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 43
     strategy:
       fail-fast: false
       matrix:
@@ -133,7 +133,7 @@ jobs:
           fallback: none
       - name: Compile lib once and prove inventory equality
         shell: bash
-        timeout-minutes: 27
+        timeout-minutes: 35
         run: bash scripts/ci/rust-windows-lib-archive.sh "${{ matrix.mode }}"
       - name: Publish lib archive
         uses: actions/upload-artifact@v4
@@ -182,7 +182,7 @@ jobs:
         with:
           artifact: rust-windows-lib-${{ github.sha }}-${{ matrix.target }}-${{ matrix.mode }}
           producer: Rust (Windows ${{ matrix.target }} ${{ matrix.mode }} lib archive)
-          timeout-minutes: "35"
+          timeout-minutes: "43"
       - &windows-download
         name: Download lib archive
         id: download-archive
@@ -236,7 +236,7 @@ jobs:
         with:
           artifact: rust-windows-lib-${{ github.sha }}-${{ matrix.target }}-default
           producer: Rust (Windows ${{ matrix.target }} default lib archive)
-          timeout-minutes: "35"
+          timeout-minutes: "43"
       - *windows-download
       - name: Run existing lib probes from the default archive
         shell: bash
@@ -296,7 +296,7 @@ jobs:
         run: |
           python --version
           if ! python scripts/wait-ci-artifact.py --artifact "$WAIT_ARTIFACT" \
-            --producer 'Rust (Windows x86_64-pc-windows-msvc default lib archive)' --timeout-minutes 35; then
+            --producer 'Rust (Windows x86_64-pc-windows-msvc default lib archive)' --timeout-minutes 43; then
             echo '::error::no archive artifact for this commit: the x64 default producer did not finish'
             exit 1
           fi
