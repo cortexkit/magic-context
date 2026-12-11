@@ -6,6 +6,8 @@ use crate::vault::{Credential, ReadError, Secret, Source, Vault};
 use serde_json::json;
 use tokio::sync::mpsc;
 
+mod samples;
+
 const EMBED: &str = r#"{"data":[{"embedding":[1,0]}],"usage":{"total_tokens":12}}"#;
 const RERANK: &str = r#"{"data":[{"index":0,"relevance_score":0.5}],"usage":{"total_tokens":23}}"#;
 const NO_USAGE: &str = r#"{"data":[{"embedding":[1,0]}]}"#;
@@ -13,12 +15,12 @@ const ACCOUNT: &str = "apikey:voyage";
 const PROJECT: &str = "pj-search";
 const AGENT: &str = "ag-alfonso";
 
-struct TestVault(Notify);
+struct TestVault(Notify, &'static str);
 
 #[async_trait::async_trait]
 impl Source for TestVault {
     async fn read(&self, id: &str) -> Result<Credential, ReadError> {
-        assert_eq!(id, ACCOUNT);
+        assert_eq!(id, self.1);
         self.0.notify_one();
         Ok(Credential {
             secret: Secret::new("fixture-secret".into()),
@@ -44,7 +46,7 @@ async fn configured(
         "rerank": {"provider": "remote", "endpoint": endpoint.url, "model": "rerank-2.5", "api_key": key},
     });
     std::fs::write(&path, user.to_string()).unwrap();
-    let source = Arc::new(TestVault(Notify::new()));
+    let source = Arc::new(TestVault(Notify::new(), ACCOUNT));
     let vault = Vault::new(source.clone());
     let config = Config::Files(
         Loader::with_user_path(path)
@@ -62,7 +64,7 @@ async fn configured(
 }
 
 struct StandIn {
-    seen: mpsc::UnboundedSender<Value>,
+    seen: mpsc::UnboundedSender<Vec<u8>>,
     outcomes: Mutex<VecDeque<Delivery>>,
     hang: bool,
 }
@@ -70,9 +72,7 @@ struct StandIn {
 #[async_trait::async_trait]
 impl Route for StandIn {
     async fn push(&self, body: Vec<u8>) -> Delivery {
-        self.seen
-            .send(serde_json::from_slice(&body).unwrap())
-            .unwrap();
+        self.seen.send(body).unwrap();
         if self.hang {
             std::future::pending().await
         } else {
@@ -85,7 +85,7 @@ impl Route for StandIn {
     }
 }
 
-fn record(reporter: &Reporter) -> mpsc::UnboundedReceiver<Value> {
+fn record(reporter: &Reporter) -> mpsc::UnboundedReceiver<Vec<u8>> {
     route(reporter, [], false)
 }
 
@@ -93,7 +93,7 @@ fn route(
     reporter: &Reporter,
     outcomes: impl IntoIterator<Item = Delivery>,
     hang: bool,
-) -> mpsc::UnboundedReceiver<Value> {
+) -> mpsc::UnboundedReceiver<Vec<u8>> {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(reporter.clone().drain(StandIn {
         seen: tx,
@@ -103,7 +103,11 @@ fn route(
     rx
 }
 
-async fn received(rx: &mut mpsc::UnboundedReceiver<Value>) -> Value {
+async fn received(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Value {
+    serde_json::from_slice(&received_bytes(rx).await).unwrap()
+}
+
+async fn received_bytes(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<u8> {
     tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .expect("the report did not reach the stand-in route")
