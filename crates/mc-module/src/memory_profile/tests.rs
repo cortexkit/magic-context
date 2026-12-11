@@ -9,7 +9,7 @@ use crate::memory_context::{ContextAnswer, ProjectContext, SessionContext};
 const BASE_MANIFEST_SHA256: &str =
     "c784c03b93c9bb5d2f77fbe5867e3e325e4affb507c14a78e9508d26ab9fc7b8";
 const SWE_MANIFEST_SHA256: &str =
-    "80d1bb2daf8727a1405aa4c497a4997ec8dc96aabfd8856603f60841e1dc6f2e";
+    "a62ff1376d923e079c0092a641fd5a7484c4a6a76a2044ea409cbe060db2652c";
 
 fn legal_package() -> Package {
     let root =
@@ -213,7 +213,7 @@ fn vendored_bytes_match_every_checksum() {
 }
 
 #[test]
-fn bundled_folders_are_the_exact_publish_packages() {
+fn bundled_folders_hold_publish_members_and_only_the_named_legacy_prompts() {
     use std::collections::BTreeMap;
 
     fn check_folder(root: &Path, dir: &Path, expected: &mut BTreeMap<&Path, &[u8]>) {
@@ -244,11 +244,12 @@ fn bundled_folders_are_the_exact_publish_packages() {
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles");
     let identities = [
-        ("memory-base", BASE_MANIFEST_SHA256),
-        ("memory-swe", SWE_MANIFEST_SHA256),
+        ("memory-base", "1.2.1", BASE_MANIFEST_SHA256),
+        ("memory-swe", "1.3.0", SWE_MANIFEST_SHA256),
     ];
     assert_eq!(bundled::packages().len(), identities.len());
-    for (package, (folder, manifest_sha256)) in bundled::packages().iter().zip(identities) {
+    for (package, (folder, version, manifest_sha256)) in bundled::packages().iter().zip(identities)
+    {
         // Decoding the compiled bytes has already checked each declared member's
         // length and SHA-256. Match the directory to those bytes, not a second include.
         let declared: BTreeSet<_> = list(&package.env, "files")
@@ -263,6 +264,20 @@ fn bundled_folders_are_the_exact_publish_packages() {
                 .iter()
                 .map(|(name, bytes)| (Path::new(name), bytes.as_slice())),
         );
+        if folder == "memory-swe" {
+            let legacy = &legacy_swe_packages()[1];
+            for path in [
+                "prompts/dreamer/map-memories/system.md",
+                "prompts/dreamer/map-memories/user.md",
+                "prompts/dreamer/verify/system.md",
+                "prompts/dreamer/verify/user.diff-evidence.md",
+                "prompts/dreamer/verify-broad/user.md",
+            ] {
+                assert!(expected
+                    .insert(Path::new(path), &legacy.files[path])
+                    .is_none());
+            }
+        }
         let dir = root.join(folder);
         check_folder(&dir, &dir, &mut expected);
         assert!(
@@ -277,7 +292,7 @@ fn bundled_folders_are_the_exact_publish_packages() {
         );
         assert_eq!(
             reported, manifest_sha256,
-            "{folder} 1.2.1 must not change after publication"
+            "{folder} {version} must not change after publication"
         );
     }
 }
@@ -334,7 +349,7 @@ fn bundled_packages_load_and_base_cannot_be_an_agent() {
     let profile = load_chain(packages).unwrap();
     assert_eq!(
         profile.digest,
-        "f501aad74e1e8ae437fafc895abcfbc0f6c2e2c189ed4d4dc780ab4819b07b56"
+        "5ba5cc19803e48508fa736ca0bc31a3850a963eab74d819470b2efd85cbdbad2"
     );
     assert_eq!(list(&profile.body, "categories").len(), 12);
     let mut facts: Vec<_> = list(&profile.body, "categories")
@@ -619,7 +634,7 @@ fn session(pins: Vec<Value>) -> ContextAnswer<SessionContext> {
 }
 
 fn swe_pin() -> Value {
-    json!({"kind":"memory-profile","name":"@cortexkit/memory-swe","version":"1.2.1","manifest_sha256":SWE_MANIFEST_SHA256,"archive_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","publisher_fingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","status":null})
+    json!({"kind":"memory-profile","name":"@cortexkit/memory-swe","version":"1.3.0","manifest_sha256":SWE_MANIFEST_SHA256,"archive_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","publisher_fingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","status":null})
 }
 
 fn outcome(domain: Option<&str>, pins: Vec<Value>, installed: &[Profile]) -> MemoryContext {
@@ -683,7 +698,7 @@ fn matching_raw_ck_manifest_pin_resolves() {
     pin["role"] = json!("project");
     let context = outcome(Some("@cortexkit/domain-software"), vec![pin.clone()], &[]);
     resolved(&context, "agent_pin");
-    assert_eq!(context.profile.version.as_deref(), Some("1.2.1"));
+    assert_eq!(context.profile.version.as_deref(), Some("1.3.0"));
     assert_eq!(context.profile.pin, Some(pin));
 }
 #[test]
@@ -713,11 +728,11 @@ fn stored_swe_1_1_pin_stays_usable_but_a_fresh_old_pin_does_not_match() {
     saved.profile.pin = Some(pin);
     let saved: MemoryContext =
         serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
-    assert_eq!(prompt_profile(Some(&saved)).unwrap().version, "1.2.1");
+    assert_eq!(prompt_profile(Some(&saved)).unwrap().version, "1.3.0");
     let pack = crate::memory_categories::pack_state(Some(&saved));
     assert_eq!(
         (pack.state, pack.version, pack.reason),
-        ("chosen", Some("1.2.1"), None)
+        ("chosen", Some("1.3.0"), None)
     );
     let authority = crate::memory_levels::Authority::from_context(&saved).unwrap();
     assert_eq!(authority.categories.refused(), None);
@@ -753,8 +768,8 @@ fn both_bundled_packages_load_at_their_declared_roles() {
     let [base, swe] = bundled::packages() else {
         panic!("expected a base and project pack");
     };
-    for (package, role) in [(base, "base"), (swe, "project")] {
-        assert_eq!(package.env["version"], "1.2.1");
+    for (package, version, role) in [(base, "1.2.1", "base"), (swe, "1.3.0", "project")] {
+        assert_eq!(package.env["version"], version);
         assert_eq!(package.env["body"]["role"], role);
     }
     assert!(base.env["body"].get("default_for").is_none());

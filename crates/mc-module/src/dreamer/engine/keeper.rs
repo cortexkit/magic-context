@@ -1,0 +1,721 @@
+//! Drive the keeper's durable passes from the dreamer schedule. A scheduled
+//! retry gets a new run record but can continue the same keeper pass.
+
+use super::*;
+use crate::dreamer::cron;
+use crate::dreamer::tasks::keeper::{daily_list, finalize, lines::Lines, select, session};
+use chrono::{DateTime, Local, NaiveDate};
+use rusqlite::{params, OptionalExtension};
+
+pub(super) use session::KIND;
+
+pub(super) struct Run<'a, C> {
+    pub db: &'a Arc<ContextDb>,
+    pub client: &'a C,
+    pub settings: &'a Settings,
+    pub due: &'a store::Due,
+    pub project: &'a str,
+    pub root: &'a str,
+    pub profile: &'a Profile,
+    pub run_id: i64,
+    pub workspace: Option<&'a WorkspaceMembers>,
+    pub locks: &'a [OwnerKey],
+    pub leases: &'a [Lease],
+}
+
+struct PassDate {
+    run: String,
+    folder: std::path::PathBuf,
+    date: NaiveDate,
+    resume: bool,
+}
+
+fn local_date(now: i64) -> NaiveDate {
+    DateTime::from_timestamp_millis(now)
+        .expect("module clock is within the calendar")
+        .with_timezone(&Local)
+        .date_naive()
+}
+
+impl PassDate {
+    fn open(
+        db: &ContextDb,
+        due: &store::Due,
+        run: i64,
+        root: &str,
+        now: i64,
+    ) -> Result<Self, String> {
+        let today = local_date(now);
+        let previous = db
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT p.run_id,p.project_folder,p.pass_date,r.started_at
+               FROM keeper_passes p LEFT JOIN dream_task_runs r ON r.id=CAST(p.run_id AS INTEGER)
+              WHERE p.project_id=?1 AND p.status='open'
+              ORDER BY p.pass_date DESC,p.rowid DESC LIMIT 1",
+                    [&due.owner.owner_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<i64>>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+            })
+            .map_err(|error| error.to_string())?;
+        if let Some((run, folder, date, started)) = previous {
+            let date: NaiveDate = date
+                .parse()
+                .map_err(|error: chrono::ParseError| error.to_string())?;
+            // A retry can wake after midnight, but the next scheduled night
+            // takes precedence once its own slot is due.
+            let before_next_slot = started
+                .and_then(|at| cron::next_due(&due.schedule, at))
+                .is_some_and(|next| due.next_due_at < next);
+            if date == today || before_next_slot {
+                return Ok(Self {
+                    run,
+                    folder: folder.into(),
+                    date,
+                    resume: true,
+                });
+            }
+        }
+        Ok(Self {
+            run: run.to_string(),
+            folder: root.into(),
+            date: today,
+            resume: false,
+        })
+    }
+}
+
+impl Engine {
+    pub(super) fn keeper_lists_on_tick(&self, db: &ContextDb, settings: &Settings, now: i64) {
+        if let Err(error) = daily_list::on_tick(db, local_date(now), |project| {
+            self.keeper_listed(project, settings)
+        }) {
+            tracing::warn!(%error, "ck-mc: dreamer: sealing keeper lists failed");
+        }
+    }
+
+    pub(crate) fn with_keeper_settings(
+        mut self,
+        read: impl Fn() -> Option<Settings> + Send + Sync + 'static,
+    ) -> Self {
+        self.keeper_settings = Some(Arc::new(read));
+        self
+    }
+
+    pub(super) fn keeper_listed(&self, project: &str, fallback: &Settings) -> bool {
+        if crate::memory_levels::is_agent_staging_key(project) {
+            return false;
+        }
+        match &self.keeper_settings {
+            Some(read) => {
+                read().is_some_and(|current| current.keeper_projects.iter().any(|id| id == project))
+            }
+            None => fallback.keeper_projects.iter().any(|id| id == project),
+        }
+    }
+
+    pub(super) fn recover_keeper(&self, db: &ContextDb, now: i64) -> Result<(), String> {
+        let Some(read) = &self.keeper_settings else {
+            return Ok(());
+        };
+        for saved in session::recover_started(db)? {
+            let branches = read()
+                .and_then(|settings| settings.branches.get(&saved.project).cloned())
+                .unwrap_or_default();
+            finalize::session(
+                db,
+                &saved.key,
+                finalize::Policy {
+                    branches: &branches,
+                    listed: &|project| self.keeper_listed(project, &Settings::default()),
+                    today: local_date(now),
+                    now,
+                    reader: &Default::default(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn run_keeper<C: RunnerClient + Router>(
+        self: &Arc<Self>,
+        work: Run<'_, C>,
+    ) -> RunEnd {
+        let mut end = RunEnd::default();
+        if let Err(error) = self.keeper_pass(&work, &mut end).await {
+            end.outcome = "failed".into();
+            end.error = Some(error);
+        }
+        end
+    }
+
+    async fn keeper_pass<C: RunnerClient + Router>(
+        self: &Arc<Self>,
+        work: &Run<'_, C>,
+        end: &mut RunEnd,
+    ) -> Result<(), String> {
+        if !self.keeper_listed(work.project, work.settings) {
+            return Ok(());
+        }
+        let memory_reader = crate::memory_profile::visibility::Reader::for_profile(work.profile);
+        let authorize = self.batch_authority(
+            work.due,
+            work.project,
+            &work.profile.digest,
+            crate::memory_profile::visibility::generation(),
+        );
+        let now = now_ms();
+        let active = PassDate::open(work.db, work.due, work.run_id, work.root, now)?;
+        if !active.resume {
+            daily_list::seal_earlier(work.db, work.project, active.date)?;
+        }
+        let branches = work
+            .settings
+            .branches
+            .get(work.project)
+            .cloned()
+            .unwrap_or_default();
+        let pass =
+            Arc::new(session::Pass::refresh(work.project.into(), active.folder, branches).await?);
+        if !self.keeper_listed(work.project, work.settings) || !authorize() {
+            return Ok(());
+        }
+        recheck_proposal_watches(work.db, work.project, &pass.lines, &memory_reader)?;
+
+        let night = select::Night {
+            run: &active.run,
+            project: work.project,
+            folder: &pass.folder,
+            date: active.date,
+            now: now_ms(),
+            lines: &pass.lines,
+            reader: &memory_reader,
+        };
+        // On reopen, keep the plan. After an account wait, the next attempt
+        // can reserve any slots the stopped session did not charge.
+        let retry = active.resume && waiting(work.db, work.due)?;
+        if !active.resume || retry {
+            select::plan(work.db, &night)?;
+        }
+        close_older_passes(work.db, work.project, active.date)?;
+        if session::planned(work.db, &active.run)?.is_empty() {
+            return finish_pass(work.db, &active.run);
+        }
+        if pass.lines.shown.is_empty() {
+            return close_pass(work.db, &active.run);
+        }
+        let reader = match crate::dreamer::plan::select_reader(work.client, work.root).await {
+            Ok(reader) => reader,
+            Err(reason) => {
+                close_pass(work.db, &active.run)?;
+                end.outcome = "skipped".into();
+                end.error = Some(reason);
+                return Ok(());
+            }
+        };
+        let guidance = crate::dreamer::guidance::for_run(work.client, work.workspace)
+            .await
+            .ok();
+        let options = session::SessionOptions {
+            profile: Arc::new(work.profile.clone()),
+            task_id: work.due.task.clone(),
+            workspace_rules: guidance,
+            embedding: self
+                .embedding
+                .as_ref()
+                .and_then(|source| source(work.root))
+                .map(|mut provider| {
+                    provider.set_spend_project(Some(work.project));
+                    provider
+                }),
+            authorize: Some(authorize.clone()),
+        };
+        while let Some(planned) = session::planned(work.db, &active.run)?.into_iter().next() {
+            if !self.keeper_listed(work.project, work.settings) || !authorize() {
+                close_pass(work.db, &active.run)?;
+                break;
+            }
+            if let Some(reason) = self.carrier_refused(&work.due.owner, work.project) {
+                close_pass(work.db, &active.run)?;
+                end.outcome = "skipped".into();
+                end.error = Some(reason);
+                break;
+            }
+            let lock_ms = session::DEADLINE.as_millis() as i64 + 5 * 60_000;
+            if !work
+                .db
+                .with_connection(|conn| {
+                    store::renew_all(conn, work.locks, &self.holder, now_ms() + lock_ms)
+                })
+                .is_ok_and(|held| held)
+            {
+                return Err("the project lock passed to another writer".into());
+            }
+            if let Err((outcome, reason)) = self.fence(work.db, work.run_id, work.leases).await {
+                end.outcome = outcome.into();
+                end.error = Some(reason);
+                break;
+            }
+            let key = planned.key;
+            let session_end = session::run_session(
+                work.client,
+                work.db.clone(),
+                pass.clone(),
+                key.clone(),
+                &reader,
+                options.clone(),
+            )
+            .await?;
+            if session_end.started {
+                let now = now_ms();
+                finalize::session(
+                    work.db,
+                    &key,
+                    finalize::Policy {
+                        branches: &pass.branches,
+                        listed: &|project| {
+                            self.keeper_listed(project, work.settings) && authorize()
+                        },
+                        today: local_date(now),
+                        now,
+                        reader: &memory_reader,
+                    },
+                )?;
+            }
+            if !self.keeper_listed(work.project, work.settings) {
+                return close_pass(work.db, &active.run);
+            }
+            if let Some(result) = session_end.result {
+                if self.record_keeper_result(end, work.due, result) {
+                    if end.outcome != "waiting" {
+                        close_pass(work.db, &active.run)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        finish_pass(work.db, &active.run)
+    }
+
+    /// Return true when the scheduler, not this pass, must start the next
+    /// session. Verdicts saved by the stopped session have been finalized.
+    fn record_keeper_result(
+        &self,
+        end: &mut RunEnd,
+        due: &store::Due,
+        result: Result<TaskReply, TaskError>,
+    ) -> bool {
+        match result {
+            Ok(reply) => {
+                record_batch(end, &reply);
+                if end.outcome.is_empty() {
+                    end.outcome = "applied".into();
+                }
+            }
+            Err(TaskError::AccountWait(wait, usage)) => {
+                let (input, output) = record_usage(end, usage.as_deref());
+                end.batches
+                    .push(json!({"input_tokens": input, "output_tokens": output,
+                    "wait_until": wait.until_ms, "code": wait.code}));
+                end.error = Some(match wait.person_ending.as_deref() {
+                    Some(message) if !message.is_empty() => format!("{}: {message}", wait.code),
+                    _ => wait.code.clone(),
+                });
+                if wait.code == ROUTING_NOT_READY && self.routing_refusal_limit_reached(due) {
+                    end.outcome = "failed".into();
+                    end.failure_class = Some("model".into());
+                } else {
+                    end.outcome = "waiting".into();
+                }
+                return true;
+            }
+            Err(TaskError::Failed { error, usage, .. }) => {
+                let (input, output) = record_usage(end, usage.as_ref());
+                end.batches
+                    .push(json!({"input_tokens": input, "output_tokens": output, "error": error}));
+                end.outcome = "failed".into();
+                end.failure_class = Some("model".into());
+                end.error = Some(error);
+            }
+            Err(TaskError::BudgetStopped(usage)) => {
+                record_usage(end, usage.as_ref());
+                end.outcome = "budget_stopped".into();
+                return true;
+            }
+            Err(TaskError::PackChanged(usage)) => {
+                record_usage(end, usage.as_ref());
+                end.outcome = "skipped".into();
+                end.error = Some("the project's memory pack changed".into());
+                return true;
+            }
+            Err(TaskError::Skipped(skipped)) => record_batch(end, &skipped.reply),
+        }
+        false
+    }
+}
+
+fn waiting(db: &ContextDb, due: &store::Due) -> Result<bool, String> {
+    db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT COALESCE(last_status='waiting',0) FROM dream_schedules
+          WHERE level=?1 AND owner_id=?2 AND task=?3",
+            params![due.owner.level, due.owner.owner_id, due.task],
+            |row| row.get(0),
+        )
+    })
+    .map_err(|error| error.to_string())
+}
+
+fn close_pass(db: &ContextDb, run: &str) -> Result<(), String> {
+    db.with_connection(|conn| -> rusqlite::Result<()> {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE keeper_passes SET status='closed' WHERE run_id=?1 AND status='open'",
+            [run],
+        )?;
+        tx.execute(
+            "UPDATE keeper_sessions SET status='closed' WHERE run_id=?1 AND status='planned'",
+            [run],
+        )?;
+        tx.execute(
+            "UPDATE keeper_session_memories SET reserved=0 WHERE run_id=?1 AND reserved=1",
+            [run],
+        )?;
+        tx.commit()
+    })
+    .map_err(|error| error.to_string())
+}
+
+fn close_older_passes(db: &ContextDb, project: &str, date: NaiveDate) -> Result<(), String> {
+    db.with_connection(|conn| {
+        conn.execute("UPDATE keeper_passes AS p SET status='closed'
+             WHERE project_id=?1 AND pass_date<?2 AND status='open' AND NOT EXISTS
+                (SELECT 1 FROM keeper_sessions s WHERE s.run_id=p.run_id AND s.status IN ('planned','started'))",
+            params![project, date.to_string()]).map(drop)
+    }).map_err(|error| error.to_string())
+}
+
+fn finish_pass(db: &ContextDb, run: &str) -> Result<(), String> {
+    db.with_connection(|conn| {
+        conn.execute("UPDATE keeper_passes AS p SET status='finalized' WHERE run_id=?1 AND status='open'
+            AND NOT EXISTS (SELECT 1 FROM keeper_sessions s WHERE s.run_id=p.run_id AND s.status IN ('planned','started'))", [run]).map(drop)
+    })
+    .map_err(|error| error.to_string())
+}
+
+// Closes open proposals whose watched files changed since they were listed,
+// before this pass plans its groups of memories, so a closed proposal's memory can be
+// selected again tonight.
+fn recheck_proposal_watches(
+    db: &ContextDb,
+    project: &str,
+    lines: &Lines,
+    reader: &crate::memory_profile::visibility::Reader,
+) -> Result<(), String> {
+    db.with_connection(|conn| -> rusqlite::Result<Result<(), String>> {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Err(error) = crate::dreamer::tasks::keeper::proposals::recheck_watches(
+            &tx,
+            project,
+            Some(lines),
+            reader,
+        ) {
+            return Ok(Err(error));
+        }
+        tx.commit()?;
+        Ok(Ok(()))
+    })
+    .map_err(|error| error.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn at(day: u32, hour: u32) -> i64 {
+        Local
+            .with_ymd_and_hms(2026, 12, day, hour, 0, 0)
+            .unwrap()
+            .timestamp_millis()
+    }
+
+    #[test]
+    fn keeper_disabled_does_not_change_other_tasks_startup_or_due_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings::default();
+        let other_tasks = crate::dreamer::tasks()
+            .into_iter()
+            .filter(|task| task.kind() != KIND)
+            .collect();
+        let old = Engine::new("plain", other_tasks);
+        let current = Engine::new("keeper", crate::dreamer::tasks())
+            .with_keeper_settings(|| Some(Settings::default()));
+        let profile = Arc::new(crate::memory_profile::bundled_swe().unwrap());
+        let now = at(10, 0);
+        let capture = |engine: &Engine, name: &str| {
+            let db = ContextDb::create_for_tests(&dir.path().join(name)).unwrap();
+            assert!(engine.start(&db, now));
+            engine.see_project(
+                &db,
+                "p",
+                dir.path().to_str().unwrap(),
+                profile.clone(),
+                &settings,
+                now,
+            );
+            db.with_connection(|conn| store::due(conn, at(10, 12)).unwrap())
+        };
+        let plain = capture(&old, "plain.db");
+        assert!(!plain.is_empty(), "the fixture must run some other tasks");
+        assert_eq!(capture(&current, "keeper.db"), plain);
+    }
+
+    #[test]
+    fn a_listed_project_without_a_keeper_task_gets_no_keeper_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let engine = Engine::new("keeper", crate::dreamer::tasks());
+        let settings = Settings {
+            keeper_projects: vec!["coding".into(), "older-pack".into()],
+            ..Settings::default()
+        };
+        let now = at(10, 0);
+        for (project, profile) in [
+            ("coding", crate::memory_profile::bundled_swe().unwrap()),
+            ("older-pack", crate::memory_profile::legacy_swe()),
+        ] {
+            engine.see_project(
+                &db,
+                project,
+                dir.path().to_str().unwrap(),
+                Arc::new(profile),
+                &settings,
+                now,
+            );
+        }
+        db.with_connection(|conn| {
+            let mut query = conn
+                .prepare("SELECT owner_id FROM dream_schedules WHERE task = 'swe:keeper'")
+                .unwrap();
+            let projects: Vec<String> = query
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(projects, ["coding"]);
+        });
+    }
+
+    #[test]
+    fn a_wake_after_midnight_uses_the_stored_date_until_the_next_cron_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let mut due = store::Due {
+            owner: OwnerKey::project("p"),
+            task: "swe:keeper".into(),
+            schedule: "0 2 * * *".into(),
+            next_due_at: at(10, 23),
+            failures: 0,
+            watermark: None,
+        };
+        let first = db
+            .with_connection(|conn| {
+                store::start_run(conn, &due.owner, &due.task, KIND, "test", at(10, 2))
+            })
+            .unwrap();
+        let pass = PassDate::open(&db, &due, first, "/stored/project", at(10, 2)).unwrap();
+        session::reserve(&db, &pass.run, "p", &pass.folder, pass.date, [1]).unwrap();
+        let resumed = PassDate::open(&db, &due, first + 1, "/other/project", at(11, 0)).unwrap();
+        assert!(resumed.resume);
+        assert_eq!(
+            (resumed.run, resumed.folder, resumed.date),
+            (pass.run, pass.folder, pass.date)
+        );
+        due.next_due_at = at(11, 2);
+        let next = PassDate::open(&db, &due, first + 2, "/other/project", at(11, 2)).unwrap();
+        assert!(!next.resume);
+        assert_eq!(next.date, local_date(at(11, 2)));
+    }
+
+    #[test]
+    fn startup_recovers_saved_keeper_verdicts_without_a_project_setup() {
+        for enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+            let now = at(10, 4);
+            db.with_connection(|conn| conn.execute_batch(
+                "INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,
+                   source_type,revision,first_seen_at,created_at,updated_at,last_seen_at)
+                 VALUES (1,'project','p','swe:architecture','ARCHITECTURE','use the adapter','adapter','historian',1,1,1,1,1);
+                 INSERT INTO keeper_passes (run_id,project_id,pass_date,project_folder) VALUES ('old','p','2026-12-10','/no-project-setup');
+                 INSERT INTO keeper_sessions (run_id,session_index,status) VALUES ('old',0,'started');
+                 INSERT INTO keeper_session_memories (run_id,session_index,memory_id,revision,position,shown) VALUES ('old',0,1,1,0,1);
+                 INSERT INTO keeper_verdicts (run_id,session_index,memory_id,verdict_json,route_json) VALUES ('old',0,1,
+                   '{\"id\":1,\"verdict\":\"keep\",\"confidence\":95,\"note\":\"still valid\",\"evidence\":[]}', '{}');"
+            )).unwrap();
+            let engine =
+                Engine::new("keeper", crate::dreamer::tasks()).with_keeper_settings(move || {
+                    Some(Settings {
+                        keeper_projects: enabled.then(|| "p".to_owned()).into_iter().collect(),
+                        ..Settings::default()
+                    })
+                });
+            assert!(engine.start(&db, now));
+            assert!(engine.projects.lock().unwrap().is_empty());
+            db.with_connection(|conn| {
+                let status: String = conn
+                    .query_row("SELECT status FROM keeper_sessions", [], |row| row.get(0))
+                    .unwrap();
+                let verified: Option<i64> = conn
+                    .query_row("SELECT verified_at FROM memories WHERE id=1", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(status, if enabled { "finalized" } else { "closed" });
+                assert_eq!(verified, enabled.then_some(now));
+            });
+        }
+    }
+
+    #[test]
+    fn startup_drops_private_verdicts_without_reading_evidence_or_delaying_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let now = at(10, 4);
+        db.with_connection(|conn| conn.execute_batch(
+            "INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,
+               source_type,revision,first_seen_at,created_at,updated_at,last_seen_at,sensitive)
+             VALUES (1,'project','p','swe:architecture','ARCHITECTURE','private memory','private',
+                     'historian',1,1,1,1,1,1),
+                    (2,'project','p','swe:architecture','ARCHITECTURE','public memory','public',
+                     'historian',1,1,1,1,1,0);
+             INSERT INTO keeper_passes (run_id,project_id,pass_date,project_folder)
+                VALUES ('old','p','2026-12-10','/no-project-setup');
+             INSERT INTO keeper_sessions (run_id,session_index,status) VALUES ('old',0,'started');
+             INSERT INTO keeper_session_memories (run_id,session_index,memory_id,revision,position,shown)
+                VALUES ('old',0,1,1,0,1),('old',0,2,1,1,1);
+             INSERT INTO keeper_verdicts (run_id,session_index,memory_id,verdict_json,route_json)
+                VALUES ('old',0,1,'private payload must never be parsed','{}'),
+                       ('old',0,2,'{\"id\":2,\"verdict\":\"keep\",\"confidence\":95,\"note\":\"still valid\",\"evidence\":[]}', '{}');"
+        )).unwrap();
+        let engine = Engine::new("keeper", crate::dreamer::tasks()).with_keeper_settings(|| {
+            Some(Settings {
+                keeper_projects: vec!["p".into()],
+                ..Settings::default()
+            })
+        });
+        assert!(engine.start(&db, now));
+        db.with_connection(|conn| {
+            let actual: (String, i64, i64, Option<i64>, Option<i64>) = conn
+                .query_row(
+                    "SELECT status, (SELECT count(*) FROM keeper_verdicts WHERE memory_id=1),
+                        (SELECT count(*) FROM keeper_list_items),
+                        (SELECT verified_at FROM memories WHERE id=1),
+                        (SELECT verified_at FROM memories WHERE id=2)
+                 FROM keeper_sessions",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .unwrap();
+            assert_eq!(actual, ("finalized".into(), 0, 0, None, Some(now)));
+        });
+        let profile = crate::memory_profile::bundled_swe().unwrap();
+        let checked = crate::memory_profile::visibility::Reader::for_profile(&profile);
+        let lines = Lines {
+            live: vec![],
+            shown: vec![crate::dreamer::tasks::keeper::lines::Line {
+                name: "main".into(),
+                worktree: dir.path().into(),
+                commit: "fixture".into(),
+            }],
+        };
+        let next = select::plan(
+            &db,
+            &select::Night {
+                run: "next",
+                project: "p",
+                date: local_date(at(11, 2)),
+                folder: dir.path(),
+                now: at(11, 2),
+                lines: &lines,
+                reader: &checked,
+            },
+        )
+        .unwrap();
+        assert_eq!(next[0].ids, [1]);
+    }
+
+    #[tokio::test]
+    async fn an_empty_keeper_pass_yields_a_reask_on_the_next_tick_with_no_model_call() {
+        use crate::dreamer::run::tests::Client;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
+        let engine = Arc::new(Engine::new("keeper", Vec::new()));
+        let settings = Settings {
+            keeper_projects: vec!["p".into()],
+            ..Settings::default()
+        };
+        let client = Arc::new(Client::new(&[], &[]));
+        assert!(engine.start(&db, at(17, 1)));
+        db.with_connection(|conn| {
+            conn.execute_batch(
+                "INSERT INTO keeper_proposals(proposal_id,project_id,memory_id,memory_revision,
+                 verdict_kind,payload_json,evidence_json) VALUES (19,'p',1,1,'retire','{}','{}');
+             INSERT INTO keeper_list_items(project_id,pass_date,kind,payload_json)
+                 VALUES ('p','2026-12-10','proposal','{\"id\":1,\"proposal_id\":19}');",
+            )
+        })
+        .unwrap();
+        daily_list::seal(&db, "p", local_date(at(10, 2)), true).unwrap();
+        for day in [17, 18] {
+            let now = at(day, 2);
+            let date = local_date(now);
+            let run = format!("empty-{day}");
+            let lines = Lines {
+                live: Vec::new(),
+                shown: Vec::new(),
+            };
+            assert!(select::plan(
+                &db,
+                &select::Night {
+                    run: &run,
+                    project: "p",
+                    folder: dir.path(),
+                    date,
+                    now,
+                    lines: &lines,
+                    reader: &Default::default(),
+                }
+            )
+            .unwrap()
+            .is_empty());
+            finish_pass(&db, &run).unwrap();
+            engine.tick(&db, &client, &settings, now);
+            let event = db
+                .with_connection(|conn| daily_list::by_key(conn, &format!("p:{date}")))
+                .unwrap();
+            if day == 17 {
+                let event = event.expect("the proposal is due on its seventh day");
+                let body: serde_json::Value = serde_json::from_str(&event.body).unwrap();
+                assert_eq!(body["proposals"][0]["proposal_id"], 19);
+                assert_eq!(body["changes"], json!([]));
+                assert_eq!(body["could_not_decide"], json!([]));
+            } else {
+                assert!(event.is_none());
+            }
+        }
+        assert!(client.asked.lock().unwrap().is_empty());
+        assert!(client.selects.lock().unwrap().is_empty());
+        assert!(client.sends.lock().unwrap().is_empty());
+    }
+}

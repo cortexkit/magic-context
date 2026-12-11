@@ -3,7 +3,7 @@
 JSON bodies ck-mc's `agent-data/v1` participant accepts or produces when an
 agent is archived to a file and restored from it, using
 `cortexkit-role-agent-data` 0.4.2, from a ck-mc whose `context.db` is at
-schema version 115. They are recorded from the real handlers in process,
+schema version 116. They are recorded from the real handlers in process,
 with disposable stores and stand-ins for Entorhinal and Engram's session
 door, and a test checks every file against those handlers on each run.
 

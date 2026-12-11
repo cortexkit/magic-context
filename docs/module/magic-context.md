@@ -661,6 +661,22 @@ Default: `"0 4 * * 0"`. Set by: you. Level: Advanced.
 
 Default: `"0 4 * * 0"`. Set by: you. Level: Advanced.
 
+### `/dreamer/tasks/keeper`
+
+**Memory keeper.** Review eligible project memories against current evidence.
+
+### `/dreamer/tasks/keeper/projects`
+
+**Memory keeper projects.** Projects whose keeper runs on this computer; an empty list disables it on this computer.
+
+Default: `[]`. Set by: you. Level: Expert.
+
+### `/dreamer/tasks/keeper/schedule`
+
+**Memory keeper schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+
+Default: `"0 2 * * *"`. Set by: you. Level: Expert.
+
 ### `/dreamer/tasks/lift-workspace`
 
 **Workspace memory promotion.** The lift-workspace task.

@@ -385,6 +385,7 @@ fn build_manifest(
         // [`crate::attribution`]).
         .events(Some(vec![
             crate::docs_proposals::event_declaration(),
+            crate::dreamer::tasks::keeper::daily_list::event_declaration(),
             crate::memory_changed::event_declaration(),
             crate::attribution::event_declaration(),
         ]))
@@ -3244,6 +3245,15 @@ impl Handler {
             // catalog produced, never re-serialized.
             RouteRole::Tools => {
                 if bound.lab_scope {
+                    if let Some(keeper) =
+                        crate::dreamer::tasks::keeper::tools::current(&bound.route)
+                    {
+                        let call = tool_call(body)?;
+                        if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
+                            return self.stop_session(Some(&bound.route), &call).await;
+                        }
+                        return keeper_tool(body, keeper, &bound.route, false).await;
+                    }
                     if let Some(lab) = self.module.lab_child(&bound.route) {
                         let call = tool_call(body)?;
                         if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
@@ -3262,6 +3272,15 @@ impl Handler {
             }
             RouteRole::Discovery => {
                 if bound.lab_scope {
+                    if let Some(keeper) =
+                        crate::dreamer::tasks::keeper::tools::current(&bound.route)
+                    {
+                        let call = tool_call(body)?;
+                        if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
+                            return self.stop_session(None, &call).await;
+                        }
+                        return keeper_tool(body, keeper, &bound.route, true).await;
+                    }
                     if let Some(lab) = self.module.lab_child(&bound.route) {
                         let call = tool_call(body)?;
                         if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
@@ -3622,6 +3641,41 @@ pub(crate) async fn lab_tool(
     lab: Arc<crate::dreamer::lab::Lab>,
     discovery: bool,
 ) -> Result<Vec<u8>, Refusal> {
+    let task = lab.clone();
+    dreamer_tool(
+        body,
+        lab.tools(),
+        discovery,
+        || lab.note_tool_call(),
+        move |name, args| async move { task.tool(&name, args).await },
+    )
+    .await
+}
+
+pub(crate) async fn keeper_tool(
+    body: &[u8],
+    keeper: Arc<crate::dreamer::tasks::keeper::tools::Attempt>,
+    route: &Route,
+    discovery: bool,
+) -> Result<Vec<u8>, Refusal> {
+    let task = keeper.clone();
+    dreamer_tool(
+        body,
+        keeper.definitions(),
+        discovery,
+        || {},
+        move |name, args| async move { task.tool(&route.session, &name, args).await },
+    )
+    .await
+}
+
+async fn dreamer_tool<F: std::future::Future<Output = Result<String, String>>>(
+    body: &[u8],
+    definitions: &[Value],
+    discovery: bool,
+    called: impl FnOnce(),
+    dispatch: impl FnOnce(String, Value) -> F,
+) -> Result<Vec<u8>, Refusal> {
     use cortexkit_role_tool_provider::{call, errors, ops};
     let request = tool_call(body)?;
     match request.name.as_str() {
@@ -3630,7 +3684,7 @@ pub(crate) async fn lab_tool(
                 .map_err(crate::catalog::CatalogError::into_refusal)
         }
         ops::TOOL_CATALOG => {
-            return crate::catalog::lab_answer_bytes(&request.arguments, lab.tools())
+            return crate::catalog::lab_answer_bytes(&request.arguments, definitions)
                 .map_err(crate::catalog::CatalogError::into_refusal)
         }
         name if discovery => {
@@ -3642,7 +3696,7 @@ pub(crate) async fn lab_tool(
         }
         _ => {}
     }
-    lab.note_tool_call();
+    called();
     if fork_call(body, &request.name)? {
         return Err(Refusal::new(
             "not_permitted",
@@ -3650,8 +3704,7 @@ pub(crate) async fn lab_tool(
             None,
         ));
     }
-    let definition = lab
-        .tools()
+    let definition = definitions
         .iter()
         .find(|definition| definition["name"].as_str() == Some(&request.name))
         .ok_or_else(|| {
@@ -3676,7 +3729,7 @@ pub(crate) async fn lab_tool(
             ));
         }
     }
-    let (text, is_error) = match lab.tool(&request.name, request.arguments).await {
+    let (text, is_error) = match dispatch(request.name, request.arguments).await {
         Ok(text) => (text, false),
         Err(error) => (error, true),
     };
@@ -5868,6 +5921,56 @@ mod flow_tests {
     }
 
     #[tokio::test]
+    async fn a_flow_route_reads_only_a_sealed_keeper_list_with_the_right_name_key_and_version() {
+        use crate::dreamer::tasks::keeper::daily_list;
+        let dir = tempfile::tempdir().unwrap();
+        let handler = handler(dir.path());
+        let management = RouteTarget::ManagementSurface {
+            module_id: crate::MODULE_ID.into(),
+        };
+        bind(&handler, 20, management, None, basal(), flow_scope()).await;
+        let key = format!("{PROJECT}:2026-12-10");
+        let request = |name: &str, key: &str, version: u32| {
+            json!({"method":"events_get","params":{
+                "event_key":key,"event_name":name,"version":version,
+            }})
+        };
+        let get = || request("memory_keeper_list", &key, 1);
+        assert_eq!(call(&handler, 20, get()).await.0, "event_not_visible");
+        let db = crate::context_db::ContextDb::open(&dir.path().join("context.db")).unwrap();
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO keeper_list_items(project_id,pass_date,kind,payload_json)
+             VALUES (?1,'2026-12-10','undecided','{\"id\":7,\"reason\":\"unsure\"}')",
+                [PROJECT],
+            )
+        })
+        .unwrap();
+        assert_eq!(call(&handler, 20, get()).await.0, "event_not_visible");
+        daily_list::seal(&db, PROJECT, "2026-12-10".parse().unwrap(), true).unwrap();
+        let event = db
+            .with_connection(|conn| daily_list::by_key(conn, &key))
+            .unwrap()
+            .unwrap();
+        let (code, reply) = call(&handler, 20, get()).await;
+        assert_eq!(code, "ok");
+        assert_eq!(
+            reply["result"],
+            json!({
+                "body":event.body,"digest":event.digest,"event_key":key,
+                "event_name":"memory_keeper_list","publication_state":"pending",
+            })
+        );
+        for wrong in [
+            request("docs_proposal", &key, 1),
+            request("memory_keeper_list", &key, 2),
+            request("memory_keeper_list", "wrong:2026-12-10", 1),
+        ] {
+            assert_eq!(call(&handler, 20, wrong).await.0, "event_not_visible");
+        }
+    }
+
+    #[tokio::test]
     async fn every_other_call_on_a_flow_route_is_refused_on_every_surface() {
         let dir = tempfile::tempdir().unwrap();
         let handler = handler(dir.path());
@@ -6225,6 +6328,11 @@ mod flow_tests {
                 "version": 1,
                 "headers": ["agent", "event_key", "project_id"],
                 "summary": "Magic Context proposed edits to a project's ARCHITECTURE.md and STRUCTURE.md",
+            }, {
+                "name": "memory_keeper_list",
+                "version": 1,
+                "headers": ["agent", "event_key", "project_id"],
+                "summary": "Magic Context's daily list of memory keeper decisions",
             }, {
                 "name": "memory_changed",
                 "version": 1,

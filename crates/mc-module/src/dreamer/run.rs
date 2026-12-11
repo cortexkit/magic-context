@@ -35,14 +35,15 @@ use cortexkit_role_compaction::read::{SessionRef, StepUsage};
 use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_routing::report::Outcome;
 
-use crate::client::{Child, RunnerClient};
+use super::tasks::keeper::session::Session as KeeperSession;
+use crate::client::{Child, ChildCancel, RunnerClient};
 use crate::count::Counter;
 use crate::routing::{self, DreamDemand, Router, DREAM_OUTPUT_TOKENS};
 use crate::summary::account_wait::{AccountWait, Reselect, SendKind};
 use crate::summary::fit::Window;
 use crate::summary::run::{
-    now_ms, send_and_wait_guarded, send_and_wait_recorded, Ended, Model, PlanRun, Reply, SendFence,
-    SummaryError,
+    now_ms, send_and_wait_guarded, send_and_wait_recorded, Ended, Model, ObservedSend, PlanRun,
+    Reply, SendFence, SummaryError,
 };
 
 mod tool_evidence;
@@ -214,7 +215,7 @@ pub async fn run<C: RunnerClient + Router>(
     job: &TaskRun<'_>,
     task: &dyn TaskInput,
 ) -> Result<TaskReply, TaskError> {
-    run_inner(client, job, Some(task), None, None).await
+    run_inner(client, job, Some(task), None, None, None).await
 }
 
 pub(super) async fn run_guarded<C: RunnerClient + Router>(
@@ -223,7 +224,16 @@ pub(super) async fn run_guarded<C: RunnerClient + Router>(
     task: &dyn TaskInput,
     fence: SendFence<'_>,
 ) -> Result<TaskReply, TaskError> {
-    run_inner(client, job, Some(task), None, Some(fence)).await
+    run_inner(client, job, Some(task), None, Some(fence), None).await
+}
+
+pub(crate) async fn run_keeper<C: RunnerClient + Router>(
+    client: &C,
+    job: &TaskRun<'_>,
+    session: &KeeperSession,
+    fence: Option<SendFence<'_>>,
+) -> Result<TaskReply, TaskError> {
+    run_inner(client, job, None, None, fence, Some(session)).await
 }
 
 pub(super) enum LabEnd {
@@ -256,7 +266,7 @@ pub(super) async fn run_lab<C: RunnerClient + Router>(
         capped: false,
         deadline,
     };
-    let result = run_inner(client, job, None, Some(&mut lab), None).await;
+    let result = run_inner(client, job, None, Some(&mut lab), None, None).await;
     if lab.capped {
         return Err(LabEnd::StepCap);
     }
@@ -288,9 +298,15 @@ async fn run_inner<C: RunnerClient + Router>(
     task: Option<&dyn TaskInput>,
     mut lab: Option<&mut LabRun<'_>>,
     fence: Option<SendFence<'_>>,
+    keeper: Option<&KeeperSession>,
 ) -> Result<TaskReply, TaskError> {
     let deadline = lab.as_ref().map_or_else(
-        || tokio::time::Instant::now() + RUN_TIMEOUT,
+        || {
+            keeper.map_or_else(
+                || tokio::time::Instant::now() + RUN_TIMEOUT,
+                |run| run.deadline,
+            )
+        },
         |lab| lab.deadline,
     );
     let mut tried: Vec<String> = Vec::new();
@@ -301,21 +317,39 @@ async fn run_inner<C: RunnerClient + Router>(
     let mut only_request_failures = true;
     let mut reselect = Reselect::default();
     let mut next = None;
-    let mut selections_left = 1 + MAX_FALLBACKS;
+    let keeper_bench = keeper.is_some_and(KeeperSession::is_bench);
+    let mut selections_left = if keeper_bench { 1 } else { 1 + MAX_FALLBACKS };
     let mut decisions = 0;
     while next.is_some() || selections_left > 0 {
+        if keeper.is_some() && tokio::time::Instant::now() >= deadline {
+            return Err(keeper_failure(
+                "the keeper session reached its deadline".into(),
+                total,
+            ));
+        }
         if budget_spent(job.remaining_tokens, total) {
             return Err(TaskError::BudgetStopped(total));
         }
         let mut select = reselect.exclusions(routing::dream_select(job.demand, &tried));
         if let Some(lab) = lab.as_deref() {
             lab.lab.route_select(&mut select);
+        } else if keeper_bench {
+            select.pin = Some(super::tasks::keeper::bench::ROUTE.into());
         }
         let answer = if let Some(answer) = next.take() {
             answer
         } else {
             selections_left -= 1;
-            match client.select(select.clone()).await {
+            let selected = if keeper.is_some() {
+                tokio::time::timeout_at(deadline, client.select(select.clone()))
+                    .await
+                    .map_err(|_| {
+                        keeper_failure("the keeper session reached its deadline".into(), total)
+                    })?
+            } else {
+                client.select(select.clone()).await
+            };
+            match selected {
                 Ok(answer) => answer,
                 Err(error) => {
                     // A wait after a failed model would hide the failure that
@@ -351,6 +385,16 @@ async fn run_inner<C: RunnerClient + Router>(
         let report = async |outcome, runs: &[(String, StepUsage)]| {
             routing::report_runs(client, &answer.decision_id, outcome, runs).await;
         };
+        if keeper_bench && answer.route.route_key() != super::tasks::keeper::bench::ROUTE {
+            report(Outcome::Cancelled, &[]).await;
+            return Err(keeper_failure(
+                format!(
+                    "routing did not honor the keeper bench pin: {}",
+                    answer.route.route_key()
+                ),
+                total,
+            ));
+        }
         // A runner session can only be bound on an answer that names the
         // harness to run it in.
         let Some(harness) = answer.runner.harness.clone() else {
@@ -368,11 +412,9 @@ async fn run_inner<C: RunnerClient + Router>(
             counter: Counter::for_model(Some(&answer.route.route_key())),
             context_window: answer.context_window,
         };
-        // A lab session is a test, so no limit of ours may shape its result:
-        // it may write as much per reply as its model allows. (A first pass
-        // over 349 memories once ended on the maintenance limit while still
-        // thinking.) Scheduled tasks keep the maintenance limit.
-        let output_ceiling = if lab.is_some() {
+        // The keeper uses the reply allowance measured in the lab. Other
+        // scheduled tasks keep their maintenance limit.
+        let output_ceiling = if lab.is_some() || keeper.is_some() {
             u64::MAX
         } else {
             DREAM_OUTPUT_TOKENS
@@ -389,6 +431,207 @@ async fn run_inner<C: RunnerClient + Router>(
             ),
             project_root: Some(job.project_root.to_owned()),
         };
+        if let Some(keeper) = keeper {
+            if !tokio::time::timeout_at(deadline, client.child_plans(&first_child))
+                .await
+                .unwrap_or(false)
+            {
+                report(Outcome::Cancelled, &[]).await;
+                failure = Some(format!(
+                    "{} takes no fetch plan, so it can't run the keeper",
+                    answer.runner.module
+                ));
+                tried.push(answer.route.route_key());
+                continue;
+            }
+            let reader = job
+                .reader
+                .ok_or_else(|| keeper_failure("the keeper requires a reader".into(), total))?;
+            let route = serde_json::json!({ "model": model, "route_key": answer.route.route_key(), "runner": answer.runner.module });
+            let prepared = tokio::time::timeout_at(
+                deadline,
+                keeper.prepare(client, &first_child, reader, route, window, output_tokens),
+            )
+            .await;
+            let prepared = match prepared {
+                Ok(Ok(Some(prepared))) => prepared,
+                Ok(Ok(None)) => {
+                    report(Outcome::Cancelled, &[]).await;
+                    return Err(keeper_failure(
+                        "the keeper has no remaining input that fits this model".into(),
+                        total,
+                    ));
+                }
+                Ok(Err(error)) => {
+                    report(Outcome::Cancelled, &[]).await;
+                    return Err(keeper_failure(error, total));
+                }
+                Err(_) => {
+                    report(Outcome::Cancelled, &[]).await;
+                    return Err(keeper_failure(
+                        "the keeper session reached its deadline".into(),
+                        total,
+                    ));
+                }
+            };
+            let how = Model {
+                model: &model,
+                decision_id: &answer.decision_id,
+                output_tokens,
+                system: &prepared.system,
+                deadline,
+                continuation: false,
+                creates_child: true,
+                keep_child: true,
+                send: SendKind::Dream,
+                cache_ttl: cortexkit_role_llm_runner::cache::Ttl::Short,
+                plan: Some(&prepared.plan),
+                attribution: job.attribution,
+            };
+            let registered = prepared
+                .attempt
+                .register(&first_child)
+                .map_err(|error| keeper_failure(error, total))?;
+            let first = keeper
+                .show(&prepared)
+                .map_err(|error| keeper_failure(error, total))?;
+            let tier = keeper_bench.then(super::tasks::keeper::bench::tier);
+            let mut observed = ObservedSend::for_keeper(tier);
+            let mut spent = None;
+            let child_id = &first_child.session.session;
+            let sent = tokio::time::timeout_at(
+                deadline,
+                send_and_wait_guarded(
+                    client,
+                    &first_child,
+                    child_id,
+                    &prepared.prompt,
+                    &how,
+                    &mut spent,
+                    Some(&mut observed),
+                    fence.clone(),
+                ),
+            )
+            .await;
+            // Revoke tool admission before cancelling or selecting any other
+            // route. A dispatch already holding this write gate finishes first.
+            drop(registered);
+            let mut reports = Vec::new();
+            retain_usage(&mut total, &mut reports, child_id.clone(), spent);
+            let cancelled = if !observed.finished && !matches!(&sent, Ok(Ok(_))) {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    if let Some(id) = &observed.run_id {
+                        matches!(
+                            client.cancel_child_run_outcome(&first_child, id).await,
+                            Ok(ChildCancel::Accepted | ChildCancel::NotActive)
+                        )
+                    } else if let Some(id) = &observed.submission_id {
+                        client
+                            .retract_child_send(&first_child, id)
+                            .await
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                })
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            };
+            if tokio::time::Instant::now() >= deadline {
+                report(Outcome::Cancelled, &reports).await;
+                return Err(keeper_failure(
+                    "the keeper session reached its deadline".into(),
+                    total,
+                ));
+            }
+            let never_ran = matches!(&sent, Ok(Err(SummaryError::NeverRan(_))));
+            if observed.accepted
+                && !observed.finished
+                && !cancelled
+                && !never_ran
+                && matches!(&sent, Ok(Err(_)))
+            {
+                report(Outcome::Failed, &reports).await;
+                return Err(keeper_failure(
+                    "the keeper child could not be confirmed stopped".into(),
+                    total,
+                ));
+            }
+            match sent {
+                Ok(Err(SummaryError::PackChanged)) => {
+                    report(Outcome::Cancelled, &reports).await;
+                    if first && !prepared.attempt.called_tool() {
+                        keeper
+                            .never_ran()
+                            .map_err(|error| keeper_failure(error, total))?;
+                    }
+                    return Err(TaskError::PackChanged(total));
+                }
+                Ok(Ok(ended)) if !ended.step_capped && !ended.reply.length_capped => {
+                    if keeper_bench
+                        && observed
+                            .lab_service_tier_applied()
+                            .is_some_and(|tier| tier != "ultrafast")
+                    {
+                        report(Outcome::Failed, &reports).await;
+                        return Err(keeper_failure(
+                            "the runner did not apply the ultrafast bench tier".into(),
+                            total,
+                        ));
+                    }
+                    report(Outcome::Completed, &reports).await;
+                    return Ok(TaskReply {
+                        text: ended.reply.text,
+                        model,
+                        runner: answer.runner.module.clone(),
+                        child: child_id.clone(),
+                        usage: total,
+                        steps: ended.reply.steps,
+                        has_tool_result: false,
+                    });
+                }
+                Ok(Err(SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait))) => {
+                    report(Outcome::Cancelled, &reports).await;
+                    if first
+                        && !prepared.attempt.called_tool()
+                        && (never_ran
+                            || !observed.accepted
+                            || (observed.terminal_usage
+                                && observed.usage.as_ref().is_some_and(|usage| {
+                                    usage.steps == 0 && usage.unreported_steps == 0
+                                })))
+                    {
+                        keeper
+                            .never_ran()
+                            .map_err(|error| keeper_failure(error, total))?;
+                    }
+                    return Err(TaskError::AccountWait(wait, total.map(Box::new)));
+                }
+                Err(_) => {
+                    report(Outcome::Cancelled, &reports).await;
+                    return Err(keeper_failure(
+                        "the keeper session reached its deadline".into(),
+                        total,
+                    ));
+                }
+                Ok(Err(SummaryError::Uncertain(error))) => {
+                    report(Outcome::Failed, &reports).await;
+                    return Err(keeper_failure(error, total));
+                }
+                other => {
+                    report(Outcome::Failed, &reports).await;
+                    only_request_failures = false;
+                    paid_failure = Some(match other {
+                        Ok(Err(error)) => error.to_string(),
+                        _ => "the keeper child hit its step or output limit".into(),
+                    });
+                    tried.push(answer.route.route_key());
+                    continue;
+                }
+            }
+        }
         let prepared = if let Some(lab) = lab.as_deref() {
             if !client.child_plans(&first_child).await {
                 only_request_failures = false;
@@ -842,6 +1085,15 @@ async fn run_inner<C: RunnerClient + Router>(
         usage: total,
         unusable_reply,
     })
+}
+
+fn keeper_failure(error: String, usage: Option<StepUsage>) -> TaskError {
+    TaskError::Failed {
+        error,
+        usage,
+        unusable_reply: false,
+        request_specific: false,
+    }
 }
 
 fn retain_usage(

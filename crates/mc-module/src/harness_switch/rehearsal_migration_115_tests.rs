@@ -49,7 +49,7 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::context_db::live_schema_version;
 use crate::context_migrations::{
-    check_rollback_context_114, check_rollback_context_115, rollback_context_115,
+    check_rollback_context_114, check_rollback_context_115, rollback_context_115, tests_115,
 };
 use crate::rehearsal_test_support::{guarded_copy, sidecar_of};
 
@@ -241,22 +241,21 @@ fn migration_115_rehearse_on_store_copy() -> super::Result<()> {
         super::millis(step_started.elapsed())
     );
 
-    // Step 3: open the copy the way startup opens it, so migration 115 runs
-    // exactly as it would live. The rehearsal write meter (the existing
-    // test-only trace on the opener connection) counts the upgrade's write
-    // transactions and keeps their longest write-lock hold.
+    // Step 3: exercise startup's migration through 115 only, even when the
+    // current build would take the store to a later version.
     let step_started = Instant::now();
     let meter = super::timing::Meter::for_path(&context);
-    let db = crate::context_store_startup::open(&context)?;
+    let conn = crate::sqlite_checkpoint::open_context(
+        &context,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let mut conn = super::timing::attach_on_open(conn, &context);
+    tests_115::upgrade_114_to_115(&mut conn)?;
     let open_elapsed = step_started.elapsed();
     let (upgrade_writes, upgrade_hold) = meter.result();
     drop(meter);
-    let result: super::Result<_> = db.with_connection(|conn| {
-        let version = live_schema_version(conn)?;
-        let after = snapshot(conn)?;
-        Ok((version, after))
-    });
-    let (after_version, after) = result?;
+    let after_version = live_schema_version(&conn)?;
+    let after = snapshot(&conn)?;
     assert_eq!(
         after_version, AFTER_VERSION,
         "the upgrade did not reach 115"
@@ -285,7 +284,7 @@ fn migration_115_rehearse_on_store_copy() -> super::Result<()> {
         super::millis(open_elapsed),
         super::millis(upgrade_hold)
     );
-    drop(db);
+    drop(conn);
 
     // Step 4: the offline rollback must pass with no import rows, and must
     // return the store to the recorded schema text and row counts. Then the

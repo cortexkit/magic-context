@@ -46,6 +46,11 @@ pub const SHAPES: &[(i64, &str)] = &[
         115,
         "9379372e26279c1c05a2591182723ffc957e1daeacf1c302b18080ae86c8f43f",
     ),
+    // Keeper records stay local too, so no carried table changes.
+    (
+        116,
+        "9379372e26279c1c05a2591182723ffc957e1daeacf1c302b18080ae86c8f43f",
+    ),
 ];
 
 /// The door item format of a snapshot read at store `version`, as `prepare`

@@ -62,6 +62,34 @@ pub(crate) fn bundled_swe() -> Result<Profile> {
     bundled::swe()
 }
 
+/// The published SWE chain before the keeper replaced mapping and verification.
+/// Tests of those tasks use its original declarations and checksummed prompts.
+#[cfg(test)]
+pub(crate) fn legacy_swe_packages() -> &'static [Package] {
+    static PACKAGES: std::sync::OnceLock<[Package; 2]> = std::sync::OnceLock::new();
+    PACKAGES.get_or_init(|| {
+        let ck = include_bytes!("../../testdata/memory_profile/memory-swe-1.2.1.ck.json");
+        let env: Value = serde_json::from_slice(ck).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/memory-swe");
+        let files = list(&env, "files")
+            .iter()
+            .map(|file| {
+                let path = text(file, "path");
+                (path.into(), std::fs::read(root.join(path)).unwrap())
+            })
+            .collect();
+        [
+            bundled::packages()[0].clone(),
+            Package::decode(ck, files).unwrap(),
+        ]
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn legacy_swe() -> Profile {
+    bundled::kept_chain(legacy_swe_packages()).unwrap()
+}
+
 /// Stand-ins for additional compiled profiles in tests. Production has no
 /// additional compiled profiles; the catalog cache is never a source of
 /// defaults. A test installs its own with [`install`], for the test process.

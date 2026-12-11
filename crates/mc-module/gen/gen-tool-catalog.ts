@@ -319,15 +319,13 @@ function renderVariant(
 }
 
 /**
- * Parameter descriptions the module words on its own. The plugin is frozen at
- * 0.49, its last line, while these texts belong to the memory levels of 0.50:
- * ctx_memory's `level` argument, and its `ids`, which may now come from
- * `<workspace-memory>` too. The plugin's tool has no counterpart for them, so
- * the parity check leaves them out; every other parameter of the five shared
- * tools must still equal the plugin's string.
+ * Parameter descriptions the module words on its own. The plugin has neither
+ * the module's memory levels nor the keeper's actions, so the parity
+ * check leaves out the parameters that describe them. All other parameters
+ * of the five shared tools must still equal the plugin's strings.
  */
 const MODULE_ONLY_PARAMETERS: Partial<Record<ToolId, readonly string[]>> = {
-	ctx_memory: ["ids", "level"],
+	ctx_memory: ["action", "content", "category", "ids", "level"],
 };
 
 /** Parameter descriptions by surface and tool, without the module-only ones. */

@@ -16,7 +16,10 @@ use crate::memory_profile::pack_fixtures::{build, far, legal_parts, Built, Fake}
 /// The software pack republished at 9.9.9, with `line` added as the last
 /// line of its member `file`.
 fn swe_with_line(file: &str, line: &str) -> Built {
-    let swe = &bundled::packages()[1];
+    with_line(&bundled::packages()[1], file, line)
+}
+
+fn with_line(swe: &Package, file: &str, line: &str) -> Built {
     let mut env = swe.env.clone();
     env["version"] = json!("9.9.9");
     let mut files = swe.files.clone();
@@ -56,7 +59,7 @@ async fn checked(pack: &Built) -> Vec<String> {
         .collect()
 }
 
-const MAP_SYSTEM: &str = "prompts/dreamer/map-memories/system.md";
+const KEEPER_SYSTEM: &str = "prompts/dreamer/keeper/system.md";
 const REVIEW_USER: &str = "prompts/dreamer/review-user-memories/user.swe-categories.md";
 /// The reason a check of the software pack at 9.9.9 gives when the
 /// document `document` of its nightly task `task` does not render.
@@ -68,7 +71,7 @@ fn unrendered(task: &str, document: &str) -> String {
 
 #[tokio::test(start_paused = true)]
 async fn a_nightly_task_document_holding_a_marker_its_run_does_not_fill_is_refused_at_check() {
-    let map = unrendered("swe:map-memories", "dreamer/swe:map-memories/system");
+    let keeper = unrendered("swe:keeper", "dreamer/swe:keeper/system");
     let review = unrendered(
         "base:review-user-memories",
         "dreamer/base:review-user-memories/user",
@@ -76,12 +79,12 @@ async fn a_nightly_task_document_holding_a_marker_its_run_does_not_fill_is_refus
     for (file, line, reason) in [
         // A name no task kind fills.
         (
-            MAP_SYSTEM,
+            KEEPER_SYSTEM,
             "Reviewer note: \u{27e6}reviewer-note\u{27e7}",
-            &map,
+            &keeper,
         ),
         // An opening bracket that starts no marker.
-        (MAP_SYSTEM, "A bracket \u{27e6} alone", &map),
+        (KEEPER_SYSTEM, "A bracket \u{27e6} alone", &keeper),
         // A name another kind fills, in a document of a kind that fills
         // nothing.
         (
@@ -96,11 +99,11 @@ async fn a_nightly_task_document_holding_a_marker_its_run_does_not_fill_is_refus
             "{file}: {line}"
         );
     }
-    // The marker its run fills, in the document of a kind that fills it.
+    // Both markers the keeper fills are allowed in its document.
     assert_eq!(
         checked(&swe_with_line(
-            MAP_SYSTEM,
-            "Project: \u{27e6}projectIdentity\u{27e7}"
+            KEEPER_SYSTEM,
+            "Project: \u{27e6}projectIdentity\u{27e7}. Tools: \u{27e6}keeper.tools\u{27e7}"
         ))
         .await,
         Vec::<String>::new()
@@ -109,8 +112,7 @@ async fn a_nightly_task_document_holding_a_marker_its_run_does_not_fill_is_refus
 
 /// The software pack republished at 9.9.9 after `edit` changed its
 /// manifest.
-fn swe_edited(edit: impl FnOnce(&mut Value)) -> Built {
-    let swe = &bundled::packages()[1];
+fn swe_edited(swe: &Package, edit: impl FnOnce(&mut Value)) -> Built {
     let mut env = swe.env.clone();
     env["version"] = json!("9.9.9");
     edit(&mut env);
@@ -133,19 +135,19 @@ async fn a_task_kind_that_reads_documents_named_after_its_id_is_checked_on_those
     // `/user`, whatever its declaration names. Renamed, with the declaration
     // following the new names, every document still exists and renders, but
     // not the ones the task's run reads.
-    let pack = swe_edited(|env| {
+    let pack = swe_edited(&bundled::packages()[1], |env| {
         for role in ["system", "user"] {
-            let old = format!("dreamer/swe:map-memories/{role}");
+            let old = format!("dreamer/swe:keeper/{role}");
             let new = format!("{old}.renamed");
             let prompts = env["body"]["prompts"].as_object_mut().unwrap();
             let document = prompts.remove(&old).unwrap();
             prompts.insert(new.clone(), document);
-            task(env, "swe:map-memories")["prompts"][role] = json!(new);
+            task(env, "swe:keeper")["prompts"][role] = json!(new);
         }
     });
     assert_eq!(
         checked(&pack).await,
-        ["@cortexkit/memory-swe 9.9.9: its nightly task swe:map-memories reads the prompt document dreamer/swe:map-memories/system, which the pack does not have"]
+        ["@cortexkit/memory-swe 9.9.9: its nightly task swe:keeper reads the prompt document dreamer/swe:keeper/system, which the pack does not have"]
     );
 }
 
@@ -154,7 +156,7 @@ async fn a_verify_task_is_checked_on_every_document_its_declaration_names_for_it
     // The verify kinds read the documents their declaration names, the
     // optional one for memories without a diff included: `verify` reads it
     // for every memory that has no diff.
-    let pack = swe_edited(|env| {
+    let pack = swe_edited(&crate::memory_profile::legacy_swe_packages()[1], |env| {
         task(env, "swe:verify")["prompts"]
             .as_object_mut()
             .unwrap()
@@ -202,7 +204,11 @@ async fn a_prompt_document_no_other_step_renders_is_rendered_at_load() {
 /// The software pack republished at 9.9.9 with `line` added to the last
 /// file of the document task `task_id`'s run reads for prompt role `role`.
 fn swe_with_task_line(task_id: &str, role: &str, line: &str) -> Built {
-    let swe = &bundled::packages()[1];
+    let swe = if task_id == "swe:verify" {
+        &crate::memory_profile::legacy_swe_packages()[1]
+    } else {
+        &bundled::packages()[1]
+    };
     let task = super::super::list(&swe.env["body"], "tasks")
         .iter()
         .find(|task| task["id"] == task_id)
@@ -216,7 +222,7 @@ fn swe_with_task_line(task_id: &str, role: &str, line: &str) -> Built {
         .next_back()
         .unwrap()
         .to_owned();
-    swe_with_line(&file, line)
+    with_line(swe, &file, line)
 }
 
 /// A task document that places another run's input frame passes every
@@ -232,16 +238,16 @@ async fn a_task_document_placing_a_frame_its_run_does_not_fill_is_refused_at_che
     };
     for (task, role, frame, expected) in [
         (
-            "swe:map-memories",
+            "swe:keeper",
             "system",
             "verify.input",
-            refused("swe:map-memories", "dreamer/verify.input"),
+            refused("swe:keeper", "dreamer/verify.input"),
         ),
         (
-            "swe:map-memories",
+            "swe:keeper",
             "user",
             "classify-memories.input",
-            refused("swe:map-memories", "dreamer/classify-memories.input"),
+            refused("swe:keeper", "dreamer/classify-memories.input"),
         ),
         // A memory with a diff: its message must not place the frame of a
         // memory without one.
@@ -259,12 +265,7 @@ async fn a_task_document_placing_a_frame_its_run_does_not_fill_is_refused_at_che
         ),
         // Its own output contract is static text: no run fills it, and none
         // needs to.
-        (
-            "swe:map-memories",
-            "system",
-            "map-memories.output-contract",
-            vec![],
-        ),
+        ("swe:keeper", "system", "keeper.output-contract", vec![]),
     ] {
         let line = format!("\u{27e6}mc:{frame}\u{27e7}");
         assert_eq!(
@@ -393,16 +394,16 @@ async fn a_task_document_placing_another_kinds_output_contract_is_refused_at_che
             refused("swe:curate", "dreamer/classify-memories.output-contract"),
         ),
         (
-            "swe:map-memories",
+            "swe:keeper",
             "system",
             "verify.output-contract",
-            refused("swe:map-memories", "dreamer/verify.output-contract"),
+            refused("swe:keeper", "dreamer/verify.output-contract"),
         ),
         (
-            "swe:map-memories",
+            "swe:keeper",
             "system",
             "historian/output-contract",
-            refused("swe:map-memories", "historian/output-contract"),
+            refused("swe:keeper", "historian/output-contract"),
         ),
         // Its own contract placed once more is the module's own text, and
         // what its parser reads.

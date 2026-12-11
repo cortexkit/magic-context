@@ -1,0 +1,73 @@
+{
+  "facts": [
+    {
+      "label": "Memories archived",
+      "noun": "memories",
+      "unit": "count",
+      "value": 1.0
+    },
+    {
+      "label": "Memory 5: already archived",
+      "state": "off"
+    },
+    {
+      "label": "Memory 6: already archived",
+      "state": "off"
+    },
+    {
+      "label": "Memory 7: already archived",
+      "state": "off"
+    },
+    {
+      "label": "Memory 8: already archived",
+      "state": "off"
+    },
+    {
+      "label": "Memory 9: already archived",
+      "state": "off"
+    },
+    {
+      "label": "Memory 10: already archived",
+      "state": "off"
+    },
+    {
+      "label": "Memory 11: already archived",
+      "state": "off"
+    },
+    {
+      "label": "Memory 12: already archived",
+      "state": "off"
+    },
+    {
+      "label": "Memory 13: already archived",
+      "state": "off"
+    },
+    {
+      "label": "Memory 14: already archived",
+      "state": "off"
+    },
+    {
+      "label": "Memory 15: already archived",
+      "state": "off"
+    },
+    {
+      "label": "Memory 16: already archived",
+      "state": "off"
+    },
+    {
+      "label": "Memory 17: already archived",
+      "state": "off"
+    },
+    {
+      "label": "Memory 18: already archived",
+      "state": "off"
+    },
+    {
+      "label": "More unchanged",
+      "noun": "memories",
+      "unit": "count",
+      "value": 4.0
+    }
+  ],
+  "outcome": "applied"
+}

@@ -1,6 +1,6 @@
 {
-  "generation": "c42b96b15103e2270215d65e47f000625ac0fe7907ff456e165a3a2a40939233",
-  "catalog_digest": "c42b96b15103e2270215d65e47f000625ac0fe7907ff456e165a3a2a40939233",
+  "generation": "f44000cbf6f527ec75e81d6caf656fcd178d57ceb5aa7ce4e1f63c87b38174ac",
+  "catalog_digest": "f44000cbf6f527ec75e81d6caf656fcd178d57ceb5aa7ce4e1f63c87b38174ac",
   "presets": [
     "head",
     "worker",
@@ -81,7 +81,7 @@
     },
     {
       "name": "ctx_memory",
-      "schema_digest": "77a200eeb4cac7125e44be6d1e34e62f91c3ebc344ec5c60f51419c15bad6dfd",
+      "schema_digest": "5bc58e0a428284bf88fe3db03a3ce56a1d33ce45d2171e1e45eef4bccd2ccfd3",
       "semantics": 1,
       "result_ops": [
         "prepend",
@@ -101,24 +101,27 @@
               "update",
               "archive",
               "merge",
-              "get"
+              "get",
+              "restore",
+              "accept",
+              "keep"
             ],
-            "description": "write | update | archive | merge | get"
+            "description": "write | update | archive | merge | get | restore | accept (apply a keeper proposal) | keep (decline one or confirm a memory)"
           },
           "content": {
             "type": "string",
-            "description": "Send on every call — the memory text for write, update and merge; pass an empty string for archive and get."
+            "description": "Send on every call. Write, update and merge take memory text. For accept, pass an empty string to use the proposal as written, or edited text for a proposal that changes text. Archive, get, restore and keep take an empty string."
           },
           "category": {
             "type": "string",
-            "description": "Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it; archive and get ignore it, so pass any valid category."
+            "description": "Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it. Pass an empty string for archive, get, restore, accept and keep."
           },
           "ids": {
             "type": "array",
             "items": {
               "type": "number"
             },
-            "description": "Memory ids from <project-memory> or <workspace-memory>: one for update, one or more for archive, two or more for merge, 1–20 for get. Write takes an empty list."
+            "description": "One memory id for update, one or more for archive, two or more for merge, 1–20 for get. Restore takes the memory id and optional archived revision. Accept and decline take the memory id followed by its keeper proposal number. To keep a memory with no open proposal, pass only the memory id. Write takes an empty list."
           },
           "reason": {
             "type": "string",

@@ -10,7 +10,7 @@ use crate::context_db::ContextDb;
 use crate::count::Counter;
 use crate::dreamer::engine::{Engine, Settings};
 use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
-use crate::memory_profile::{prompt_profile, FRAMES};
+use crate::memory_profile::{legacy_swe, FRAMES};
 use crate::memory_writes::normalized_hash;
 
 const PROJECT: &str = "pj-map";
@@ -259,7 +259,7 @@ impl Store {
 
 /// The bundled profile's map task.
 fn declaration() -> Value {
-    prompt_profile(None).unwrap().body["tasks"]
+    legacy_swe().body["tasks"]
         .as_array()
         .unwrap()
         .iter()
@@ -271,7 +271,7 @@ fn declaration() -> Value {
 /// Run `body` with a map context for the test project in `root`, on the
 /// bundled profile.
 fn with_context<T>(db: &ContextDb, root: &Path, body: impl FnOnce(&TaskContext<'_>) -> T) -> T {
-    let profile = prompt_profile(None).unwrap();
+    let profile = legacy_swe();
     let declaration = declaration();
     let owner = Owner::Project {
         id: PROJECT.into(),
@@ -1169,7 +1169,7 @@ async fn through_engine(store: Store, ends: &[Ends], settings: &Settings) -> Ran
         Engine::new("this", vec![Box::new(MapMemories)])
             .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
     );
-    let profile = Arc::new(prompt_profile(None).unwrap());
+    let profile = Arc::new(legacy_swe());
     // Canonical, as git names the main checkout (macOS keeps temp folders
     // under /private/var behind a /var link).
     let root = repo.root().canonicalize().unwrap().display().to_string();

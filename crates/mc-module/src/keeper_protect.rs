@@ -1,0 +1,14 @@
+//! Keeper protection is separate from the policy used by verify and curate.
+
+/// Whether the keeper must leave a memory alone, as SQL over `memories m`.
+/// Undoing an automated write is not itself a person edit. An earlier person
+/// edit or an original person source still protects the memory.
+pub const PROTECTED: &str = "(COALESCE(m.safety_critical, 0) = 1 OR m.status = 'permanent'
+    OR m.authority = 'policy' OR m.source_type = 'person'
+    OR EXISTS(SELECT 1 FROM memory_history h JOIN memory_journal j ON j.decision_key = h.decision_key
+               WHERE h.memory_id = m.id AND j.operation LIKE 'person\\_%' ESCAPE '\\'
+                 AND j.operation NOT IN ('person_undo', 'person_undo_run')))";
+
+#[cfg(test)]
+#[path = "keeper_protect_tests.rs"]
+mod tests;

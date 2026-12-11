@@ -2,8 +2,12 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 fn run(dir: &Path, args: &[&str]) -> Output {
+    run_command(dir, "rollback-context-115", args)
+}
+
+fn run_command(dir: &Path, command: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ck-mc"))
-        .arg("rollback-context-115")
+        .arg(command)
         .args(args)
         .current_dir(dir)
         .env_clear()
@@ -49,6 +53,7 @@ fn rollback_context_115_cli_requires_consent_to_discard_project_receipts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mc.db");
     drop(mc_module::context_db::ContextDb::create(&path).unwrap());
+    mc_module::context_db::rollback_context_116(&path, false).unwrap();
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute_batch(
@@ -74,4 +79,33 @@ fn rollback_context_115_cli_requires_consent_to_discard_project_receipts() {
     assert!(done.status.success(), "{done:?}");
     assert!(String::from_utf8_lossy(&done.stdout).contains("downgraded schema 115 to 114"));
     mc_module::context_db::check_rollback_context_114(&path).unwrap();
+}
+
+#[test]
+fn rollback_context_116_cli_requires_consent_to_discard_keeper_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mc.db");
+    let db = path.to_str().unwrap();
+    drop(mc_module::context_db::ContextDb::create(&path).unwrap());
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO keeper_passes (run_id, project_id, pass_date, project_folder)
+                        VALUES ('run', 'project', '2026-12-10', '/checkout');",
+        )
+        .unwrap();
+
+    let rollback = |args: &[&str]| run_command(dir.path(), "rollback-context-116", args);
+    let refused = rollback(&["--db", db]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("Pass --give-up-keeper"));
+    let before = std::fs::read(&path).unwrap();
+    let check = rollback(&["--db", db, "--give-up-keeper", "--check"]);
+    assert!(check.status.success(), "{check:?}");
+    assert!(String::from_utf8_lossy(&check.stdout).contains("would downgrade schema 116 to 115"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let done = rollback(&["--db", db, "--give-up-keeper"]);
+    assert!(done.status.success(), "{done:?}");
+    assert!(String::from_utf8_lossy(&done.stdout).contains("downgraded schema 116 to 115"));
+    mc_module::context_db::check_rollback_context_115(&path).unwrap();
 }

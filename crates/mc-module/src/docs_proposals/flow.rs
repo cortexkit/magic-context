@@ -180,6 +180,24 @@ pub(crate) fn events_get(db: Option<&ContextDb>, params: &Value) -> Result<Value
         .get("version")
         .and_then(Value::as_u64)
         .ok_or_else(|| invalid("params.version"))?;
+    use crate::dreamer::tasks::keeper::daily_list;
+    if name == daily_list::EVENT_NAME && version == u64::from(daily_list::EVENT_VERSION) {
+        let event = db
+            .ok_or_else(unavailable)?
+            .with_connection(|conn| daily_list::by_key(conn, key))
+            .map_err(|error| {
+                tracing::warn!(%error, "ck-mc: events_get failed");
+                unavailable()
+            })?
+            .ok_or_else(not_visible)?;
+        return Ok(json!({
+            "body": event.body,
+            "digest": event.digest,
+            "event_key": key,
+            "event_name": daily_list::EVENT_NAME,
+            "publication_state": event.publication_state,
+        }));
+    }
     if name != super::EVENT_NAME || version != u64::from(super::EVENT_VERSION) {
         return Err(not_visible());
     }

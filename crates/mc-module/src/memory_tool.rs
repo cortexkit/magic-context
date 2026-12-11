@@ -11,11 +11,13 @@
 //! the user profile, so the fact is passed to that review as an observation.
 //! Update, archive, merge and get take ids of the project's memories and of
 //! the workspace's; any other memory is not the session's to read or change.
+//! Restore is only for the project's own archived memories.
 
 use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::app_read::Change;
+use crate::dreamer::tasks::keeper::proposals;
 use crate::memory_categories::Categories;
 use crate::memory_dates;
 use crate::memory_writes::{self, MutationError, Operation, Refused, SaveLevel, Writer};
@@ -256,15 +258,16 @@ pub(crate) fn call(
     input: &Value,
     ordinal: Option<u64>,
 ) -> Result<Reply, String> {
-    call_as(conn, who, input, ordinal, &Default::default())
+    call_with_keeper(conn, who, input, ordinal, &Default::default(), None)
 }
 
-pub(crate) fn call_as(
+pub(crate) fn call_with_keeper(
     conn: &mut Connection,
     who: &Writer,
     input: &Value,
     ordinal: Option<u64>,
     reader: &crate::memory_profile::visibility::Reader,
+    keeper: Option<&proposals::Policy<'_>>,
 ) -> Result<Reply, String> {
     let store = |error: rusqlite::Error| error.to_string();
     let action = input.get("action").and_then(Value::as_str).unwrap_or("");
@@ -337,7 +340,7 @@ pub(crate) fn call_as(
                     requested.len()
                 ));
             }
-            // Read the text and its history from the same store snapshot.
+            // Read the text and any open keeper proposals from the same snapshot.
             let tx = conn.transaction().map_err(store)?;
             let mut seen = std::collections::HashSet::new();
             let mut found = Vec::new();
@@ -356,6 +359,16 @@ pub(crate) fn call_as(
             let mut parts = Vec::new();
             if !found.is_empty() {
                 parts.push(format_list(&tx, &found).map_err(store)?);
+                for memory in found
+                    .iter()
+                    .filter(|memory| memory.is_project_owned_by(who.project))
+                {
+                    if let Some(proposal) =
+                        proposals::describe_open(&tx, who.project, memory.id, reader)?
+                    {
+                        parts.push(proposal);
+                    }
+                }
             }
             tx.commit().map_err(store)?;
             if !missing.is_empty() {
@@ -364,10 +377,68 @@ pub(crate) fn call_as(
             Ok(Reply::read(parts.join("\n\n")))
         }
         "update" | "archive" | "merge" => mutate(conn, who, action, input, reader),
+        "restore" => {
+            let requested = keeper_ids(input).unwrap_or_default();
+            let (id, revision) = match requested.as_slice() {
+                [id] => (*id, None),
+                [id, revision] => (*id, Some(*revision)),
+                _ => return Err("Error: 'ids' must contain a positive integer memory ID and optionally its positive integer archived revision when action is 'restore'.".into()),
+            };
+            memory_writes::restore::restore(conn, who.project, id, revision, reader)?;
+            Ok(Reply {
+                text: format!("Restored memory [ID: {id}]."),
+                changed: vec![Change::project_memories(who.project)],
+            })
+        }
+        "accept" | "keep" => {
+            if who.project.is_empty() || crate::memory_levels::is_agent_staging_key(who.project) {
+                return Err("Error: This session has no keeper project.".into());
+            }
+            let categories = who.categories();
+            if let Some(reason) = categories.refused() {
+                return Err(no_profile(reason, "nothing was changed"));
+            }
+            let keeper = keeper.ok_or(proposals::OTHER_COMPUTER)?;
+            let access = proposals::Access { reader, categories };
+            let requested = keeper_ids(input).unwrap_or_default();
+            let reply = match (action, requested.as_slice()) {
+                ("accept", [memory, proposal]) => {
+                    let content = input.get("content").and_then(Value::as_str).ok_or(
+                        "Error: 'content' must be a string when action is 'accept'.",
+                    )?;
+                    proposals::accept(conn, who.project, *memory, *proposal, content, keeper, access)?
+                }
+                ("keep", [memory, proposal]) => {
+                    proposals::keep(conn, who.project, *memory, Some(*proposal), keeper, access)?
+                }
+                ("keep", [memory]) => proposals::keep(conn, who.project, *memory, None, keeper, access)?,
+                ("accept", _) => return Err("Error: 'ids' must contain a positive integer memory ID followed by its positive integer proposal number when action is 'accept'.".into()),
+                _ => return Err("Error: 'ids' must contain a positive integer memory ID and optionally its positive integer proposal number when action is 'keep'.".into()),
+            };
+            Ok(Reply {
+                text: reply,
+                changed: vec![Change::project_memories(who.project)],
+            })
+        }
         other => Err(format!(
             "Error: Action '{other}' is not allowed in this context."
         )),
     }
+}
+
+fn keeper_ids(input: &Value) -> Option<Vec<i64>> {
+    input
+        .get("ids")?
+        .as_array()?
+        .iter()
+        .map(|value| {
+            value.as_i64().filter(|n| *n > 0).or_else(|| {
+                let n = value.as_f64()?;
+                // A float at the rounded i64::MAX boundary would saturate on cast.
+                (n > 0.0 && n < i64::MAX as f64 && n.fract() == 0.0).then_some(n as i64)
+            })
+        })
+        .collect()
 }
 
 /// A save's reply. A workspace memory says so; a project memory's reply is

@@ -533,6 +533,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             // asks Entorhinal for through the module's client.
             let settings = config.clone();
             let mural_settings = config.clone();
+            let keeper_settings = config.clone();
             Arc::new(
                 crate::dreamer::engine::Engine::for_process(crate::dreamer::tasks())
                     .with_embedding(Arc::new(move |root: &str| {
@@ -543,6 +544,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             .resolve_for_project(Some(root), Some(project), "", 0)
                             .mural_enabled
                     }))
+                    .with_keeper_settings(move || keeper_settings.dreamer())
                     .with_leases(client.role_leases()),
             )
         });
@@ -2433,9 +2435,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 "the dreamer runtime is unavailable",
             ));
         };
-        let start = crate::dreamer::lab::Start::load(&path, &live.path, self.inner.labs.clone())
-            .await
-            .map_err(|error| subc_protocol::ErrorBody::new("invalid_params", error))?;
+        let start =
+            crate::dreamer::lab::CommandStart::load(&path, &live.path, self.inner.labs.clone())
+                .await
+                .map_err(|error| subc_protocol::ErrorBody::new("invalid_params", error))?;
         let config = self.inner.config.clone();
         let reply = serde_json::json!({"outcome": "started", "out_dir": start.out_dir()});
         engine.spawn(start.execute_with(
@@ -3705,13 +3708,19 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 project_packs::remember_turn_two(&inner, session, setup_stamp);
                                 timing.mark("memory_context");
                             }
+                            let dreamer = (name == "ctx_memory"
+                                && matches!(input["action"].as_str(), Some("accept" | "keep")))
+                            .then(|| inner.config.keeper_tool_settings());
                             session
                                 .tool_timed(
                                     inner.client.as_ref(),
                                     &settings,
                                     &name,
                                     &input,
-                                    fork,
+                                    crate::config::ToolOptions {
+                                        fork,
+                                        dreamer: dreamer.as_ref(),
+                                    },
                                     &mut timing,
                                 )
                                 .await

@@ -23,6 +23,8 @@ use crate::memory_levels::Owner;
 
 #[path = "memory_writes_person.rs"]
 pub(crate) mod person;
+#[path = "memory_restore.rs"]
+pub(crate) mod restore;
 
 /// Whether JavaScript's `\s` matches `ch`. It differs from
 /// `char::is_whitespace` in two code points: U+FEFF counts here and U+0085

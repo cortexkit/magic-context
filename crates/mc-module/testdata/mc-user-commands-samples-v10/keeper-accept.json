@@ -1,0 +1,12 @@
+{
+  "arguments": {
+    "action": "accept",
+    "category": "",
+    "content": "",
+    "ids": [
+      1,
+      1
+    ]
+  },
+  "reply": "Accepted proposal 1 for memory [ID: 1]."
+}

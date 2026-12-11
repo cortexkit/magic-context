@@ -242,6 +242,16 @@ impl Refs {
         }
         Ok(live)
     }
+
+    /// An existing worktree at the line's tip, preferring its own branch when
+    /// several checkouts have the same HEAD.
+    pub(crate) fn worktree_at_tip(&self, line: &LiveBranch) -> Option<&Path> {
+        self.worktrees
+            .iter()
+            .filter(|tree| tree.commit == line.commit && tree.path.is_dir())
+            .min_by_key(|tree| tree.branch.as_deref() != Some(line.name.as_str()))
+            .map(|tree| tree.path.as_path())
+    }
 }
 
 /// The worktrees `git worktree list --porcelain` lists, in order, without a

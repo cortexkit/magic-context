@@ -19,6 +19,7 @@ fn row(id: i64, level: &str, tag: &str, content: &str) -> Row {
         category: tag.to_ascii_lowercase(),
         tag: tag.into(),
         content: content.into(),
+        until: None,
         importance: Some(50),
         status: "active".into(),
         policy: false,
@@ -103,6 +104,58 @@ fn a_critical_rule_is_chosen_before_a_more_important_one() {
     let one = counter.count(&format!("#1: {text}\n")) + 60;
     let chosen = choose(&rows, &HashMap::new(), counter, &budget(one, 0), 0);
     assert_eq!(chosen.ids, vec![1]);
+}
+
+#[test]
+fn a_replicated_condition_is_rendered_and_priced_without_the_keeper() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let id = save(&db, "pj-a", "NAMING", "Use the branch alias");
+    let load = || db.with_connection(|conn| read_rows(conn, Some("pj-a"), None, 0).unwrap());
+    let before = load();
+    let shown = HashSet::from([id]);
+    let categories = Categories::bundled();
+    let ordinary = render(&before, &shown, categories).project;
+    assert!(ordinary.contains(&format!("#{id}: Use the branch alias\n</NAMING>")));
+
+    let condition = "The version is <2>; ".repeat(10);
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memories SET metadata_json=?1 WHERE id=?2",
+            params![
+                serde_json::json!({"until":{"condition":condition}}).to_string(),
+                id
+            ],
+        )
+    })
+    .unwrap();
+    let with = load();
+    assert_eq!(with[0].content, before[0].content);
+    let rendered = render(&with, &shown, categories).project;
+    let expected = format!(
+        "#{id}: Use the branch alias\nuntil: {}",
+        condition.replace('<', "&lt;").replace('>', "&gt;")
+    );
+    assert_eq!(
+        rendered,
+        ordinary.replace(&format!("#{id}: Use the branch alias"), &expected)
+    );
+    let counter = Counter::for_model(None);
+    let ordinary_candidate = priced(&before[0], Level::Project, counter);
+    let cap = ordinary_candidate.line_tokens
+        + ordinary_candidate.category_tokens
+        + ordinary_candidate.block_tokens;
+    assert_eq!(
+        priced(&with[0], Level::Project, counter).line_tokens,
+        counter.count(&(expected + "\n"))
+    );
+    assert_eq!(
+        choose(&before, &HashMap::new(), counter, &budget(cap, 0), 0).ids,
+        [id]
+    );
+    assert!(choose(&with, &HashMap::new(), counter, &budget(cap, 0), 0)
+        .ids
+        .is_empty());
 }
 
 fn scratch(name: &str) -> PathBuf {

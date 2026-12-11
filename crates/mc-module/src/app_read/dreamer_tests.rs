@@ -312,7 +312,7 @@ fn status_takes_kinds_and_switches_from_the_profile_the_engine_holds() {
         "ck-mc:test",
         crate::dreamer::tasks(),
     ));
-    let profile = Arc::new(crate::memory_profile::prompt_profile(None).unwrap());
+    let profile = Arc::new(crate::memory_profile::legacy_swe());
     let mut settings = crate::dreamer::engine::Settings::default();
     settings
         .schedules

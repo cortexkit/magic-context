@@ -176,6 +176,15 @@ async fn workspace_head_tools_use_only_the_agent_and_workspace_owners() {
     call(json!({"action":"write", "level":"workspace", "category":"CONSTRAINTS", "content":"Calendar releases need approval."})).await.unwrap();
     let global = call(json!({"action":"write", "level":"global", "category":"CONSTRAINTS", "content":"The person wants a calendar reminder."})).await.unwrap();
     assert!(global.contains("passed to that review"));
+    for (action, ids) in [("keep", json!([1])), ("accept", json!([1, 1]))] {
+        let refusal = call(json!({"action":action, "ids":ids, "content":""}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal,
+            ModuleError::Tool("Error: This session has no keeper project.".into())
+        );
+    }
     let db = module.inner.db.as_ref().unwrap();
     db.with_connection(|db| db.execute_batch("INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,first_seen_at,created_at,updated_at,last_seen_at) VALUES
         (41,'project','pj-member','swe:constraints','CONSTRAINTS','Calendar private to a member project.','p41',1,1,1,1),
@@ -717,13 +726,13 @@ async fn assert_project_pack_ignored(case: &str) {
     assert_eq!(row, old_row, "stored context for {case}");
     assert_eq!(
         format!("{:x}", Sha256::digest(row.as_bytes())),
-        "0bdedb6b57403c5b8f43012130a1ff43fa63b75b48c31539d3ef7b2665121395",
-        "stored context bytes for bundled SWE 1.2.1 when there is no project pack"
+        "e77d361be0d29390a802e0c501f908bc6b4f753e005bb92b3e1258a52a92597d",
+        "stored context bytes for bundled SWE 1.3.0 when there is no project pack"
     );
     assert_eq!(output, old_output, "Setup and prompt bytes for {case}");
     assert_eq!(format!("{:x}", Sha256::digest(&output)),
-        "16d4bf74c50cf9c3c565f93409c6a544bf247af36667cd275e971245c262d362",
-        "Setup, view, catalog and historian prompt bytes for bundled SWE 1.2.1 when there is no project pack");
+        "fea77a8c316a1d6e5071d2135505d71cb89d5181d75492bfb7b4b51cbe07142f",
+        "Setup, view, catalog and historian prompt bytes for bundled SWE 1.3.0 when there is no project pack");
 
     if let Some(dir) = std::env::var_os("MC_ROUND2_STORE_ROWS") {
         let dir = std::path::PathBuf::from(dir);

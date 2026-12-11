@@ -43,7 +43,7 @@ use super::verify_replay_tests::{env, required, write_json, ANY_WINDOW};
 use crate::context_db::ContextDb;
 use crate::context_migrations::SCHEMA_VERSION;
 use crate::count::Counter;
-use crate::memory_profile::{prompt_profile, Profile};
+use crate::memory_profile::{legacy_swe, Profile};
 use crate::routing::{DreamDemand, DREAM_DEMANDS, DREAM_OUTPUT_TOKENS};
 use crate::summary::fit::Window;
 
@@ -244,7 +244,7 @@ fn write_requests(args: &Args) -> Value {
     let copy = out.join("store.db");
     let schema = migrated_copy(&args.store, &copy);
     let db = ContextDb::open(&copy).expect("open the store copy");
-    let profile = prompt_profile(None).expect("the bundled profile");
+    let profile = legacy_swe();
     let declaration = declaration(&profile);
     let owner = Owner::Project {
         id: args.project.clone(),

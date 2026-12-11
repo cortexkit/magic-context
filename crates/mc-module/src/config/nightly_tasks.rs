@@ -1,11 +1,12 @@
 use serde_json::Value;
 
 /// The task names accepted under `dreamer.tasks` in both settings sources.
-pub(super) const TASK_KINDS: [&str; 12] = [
+pub(super) const TASK_KINDS: [&str; 13] = [
     "classify-memories",
     "compress-cues",
     "curate",
     "curate-workspace",
+    "keeper",
     "lift-workspace",
     "maintain-docs",
     "map-memories",

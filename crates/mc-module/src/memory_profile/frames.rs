@@ -26,6 +26,8 @@ pub(crate) const FRAMES: &[(&str, &str)] = &[
     frame!("dreamer/curate-workspace.output-contract"),
     frame!("dreamer/curate.input"),
     frame!("dreamer/curate.output-contract"),
+    frame!("dreamer/keeper.input"),
+    frame!("dreamer/keeper.output-contract"),
     frame!("dreamer/lift-workspace.input"),
     frame!("dreamer/lift-workspace.output-contract"),
     frame!("dreamer/maintain-docs.input"),

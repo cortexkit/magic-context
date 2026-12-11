@@ -936,6 +936,8 @@ pub(crate) struct PinRefusal {
 /// - `ctx_memory` with `level` and that same fixed `category` list. The list
 ///   left the schema when categories began to come from the session's memory
 ///   profile; those five tags are still what a coding session writes under.
+/// - `ctx_memory` before the keeper added `restore` to the action enum.
+/// - `ctx_memory` with `restore` but without `accept` and `keep`.
 const HONOURED_EARLIER: &[(&str, &str)] = &[
     (
         "ctx_memory",
@@ -944,6 +946,14 @@ const HONOURED_EARLIER: &[(&str, &str)] = &[
     (
         "ctx_memory",
         "b3e2c4e45e8b1a30900ca47d892206945655b2f131c6977cbfe4cedb5b9d1e15",
+    ),
+    (
+        "ctx_memory",
+        "77a200eeb4cac7125e44be6d1e34e62f91c3ebc344ec5c60f51419c15bad6dfd",
+    ),
+    (
+        "ctx_memory",
+        "bef9f90f57a07e9e37d958c7c234c77da4a06008e5c47425eef987c12763012a",
     ),
 ];
 
@@ -1067,9 +1077,9 @@ mod pin_tests {
     }
 
     /// Each earlier schema must be a narrower form of the current one, or a
-    /// call in its shape could mean something else now. Both earlier
-    /// `ctx_memory` schemas limit `category` to the coding profile's tags,
-    /// and the older one also lacks the optional `level`.
+    /// call in its shape could mean something else now. Earlier `ctx_memory`
+    /// schemas lacked some keeper actions; two also limit `category` to coding tags,
+    /// and the oldest lacks the optional `level`.
     #[test]
     fn an_earlier_schema_is_a_narrower_form_of_the_current_one() {
         let tool = definition().tool("ctx_memory").unwrap();
@@ -1078,6 +1088,22 @@ mod pin_tests {
             let mut schema = input_schema(tool, surface).unwrap();
             let required = schema["required"].as_array().cloned().unwrap_or_default();
             assert!(!required.contains(&json!("level")), "level stays optional");
+            for removed in [&["accept", "keep"][..], &["restore"][..]] {
+                let actions = schema["properties"]["action"]["enum"]
+                    .as_array_mut()
+                    .unwrap();
+                assert!(removed
+                    .iter()
+                    .all(|action| actions.contains(&json!(action))));
+                actions.retain(|action| {
+                    !action
+                        .as_str()
+                        .is_some_and(|action| removed.contains(&action))
+                });
+                let digest = catalog::schema_digest(&schema).unwrap();
+                assert!(HONOURED_EARLIER.contains(&("ctx_memory", digest.as_str())));
+                seen.insert(digest);
+            }
             let category = &mut schema["properties"]["category"];
             assert_eq!(category["type"], "string");
             assert!(category.get("enum").is_none(), "any tag is a valid string");

@@ -1376,7 +1376,8 @@ async fn without_a_tool_provider_that_reads_code_map_and_verify_are_skipped_and_
     let mut client = Client::new(&["p/a"], &[Ends::Reply("ok")]);
     client.providers = Vec::new();
     let client = Arc::new(client);
-    engine.see_project(&db, PROJECT, root, profile(), &Settings::default(), 1);
+    let profile = Arc::new(crate::memory_profile::legacy_swe());
+    engine.see_project(&db, PROJECT, root, profile, &Settings::default(), 1);
     make_due(&db);
     // One run of a project at a time: a round per task.
     for _ in 0..3 {
@@ -1424,7 +1425,8 @@ async fn a_code_reading_run_reads_with_the_tool_provider_that_reads_code_whateve
     client.providers = vec!["code-reader"];
     client.catalog = Ok(vec![("cat", &["code.read/v1"][..])]);
     let client = Arc::new(client);
-    engine.see_project(&db, PROJECT, root, profile(), &Settings::default(), 1);
+    let profile = Arc::new(crate::memory_profile::legacy_swe());
+    engine.see_project(&db, PROJECT, root, profile, &Settings::default(), 1);
     let (dispatch, fence) = DispatchFence::observe(&client);
     let (task, _) = engine
         .run_now(
@@ -1462,7 +1464,8 @@ async fn a_started_run_without_a_reader_ends_as_skipped_not_failed() {
     let mut client = Client::new(&["p/a"], &[]);
     client.providers = Vec::new();
     let client = Arc::new(client);
-    engine.see_project(&db, PROJECT, root, profile(), &Settings::default(), 1);
+    let profile = Arc::new(crate::memory_profile::legacy_swe());
+    engine.see_project(&db, PROJECT, root, profile, &Settings::default(), 1);
     let (dispatch, fence) = DispatchFence::observe(&client);
     engine
         .run_now(

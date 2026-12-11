@@ -72,6 +72,7 @@ use crate::client::RunnerClient;
 use crate::context_db::ContextDb;
 use crate::docs_proposals::heads::{self, ProjectHeads};
 use crate::docs_proposals::{self as proposals, Proposal};
+use crate::dreamer::tasks::keeper::daily_list;
 use crate::run_ends::{self, RunEnds};
 
 #[path = "bus_lease.rs"]
@@ -614,13 +615,26 @@ pub(crate) struct Notice {
 /// declaration lists, so a notice never carries a label the manifest doesn't
 /// promise. A header without a value is left out, never sent empty.
 pub(crate) fn notice_headers(proposal: &Proposal, agent: Option<&str>) -> Result<Headers, String> {
-    let declaration = proposals::event_declaration();
+    declared_headers(
+        &proposals::event_declaration(),
+        &proposal.event_key(),
+        &proposal.project,
+        agent,
+    )
+}
+
+fn declared_headers(
+    declaration: &subc_protocol::manifest::EventDeclaration,
+    key: &str,
+    project: &str,
+    agent: Option<&str>,
+) -> Result<Headers, String> {
     let mut headers = BTreeMap::new();
     for name in &declaration.headers {
         let value = match name.as_str() {
             "agent" => agent.unwrap_or_default().to_owned(),
-            "event_key" => proposal.event_key(),
-            "project_id" => proposal.project.clone(),
+            "event_key" => key.to_owned(),
+            "project_id" => project.to_owned(),
             other => {
                 return Err(format!(
                     "event_header_unmapped: {} declares header {other} with no publisher mapping",
@@ -697,6 +711,47 @@ pub(crate) async fn publish_pending(
         published += 1;
     }
     Ok(published)
+}
+
+async fn publish_keeper_pending(
+    db: &ContextDb,
+    account: &AccountNames,
+    publisher: &(impl EventPublisher + ?Sized),
+    heads: &ProjectHeads,
+) -> Result<(), String> {
+    let rows = db
+        .with_connection(|conn| daily_list::unpublished(conn, BATCH))
+        .map_err(|error| format!("reading unsent keeper lists: {error}"))?;
+    for row in rows {
+        let key = row.key();
+        let declaration = daily_list::event_declaration();
+        let subject = account
+            .event_subject(
+                crate::MODULE_ID,
+                daily_list::EVENT_NAME,
+                daily_list::EVENT_VERSION,
+            )
+            .map_err(|error| format!("event_subject: {error}"))?;
+        let headers = declared_headers(
+            &declaration,
+            &key,
+            &row.project,
+            heads.unique_head(&row.project),
+        )?;
+        // A duplicate also acknowledges these bytes: this key is never used
+        // for a different body once the date is sealed.
+        let _receipt = publisher
+            .publish(
+                &subject,
+                &key,
+                ContentDigest::of_bytes(row.body.as_bytes()),
+                headers,
+            )
+            .await?;
+        db.with_connection(|conn| daily_list::mark_published(conn, &row))
+            .map_err(|error| format!("recording keeper list {key}'s notice: {error}"))?;
+    }
+    Ok(())
 }
 
 /// What opens a watch on one key of another module's KV bucket.
@@ -1236,12 +1291,12 @@ impl Bus {
     }
 }
 
-/// The module's publisher of `docs_proposal` notices, kept across the
-/// dreamer's rounds.
+/// The publisher for docs proposals and keeper lists, kept across dreamer rounds.
 pub struct DocsNotices {
     bus: Arc<Bus>,
     /// Whether the current outage was logged, so it is logged once.
     logged: AtomicBool,
+    keeper_logged: AtomicBool,
 }
 
 impl DocsNotices {
@@ -1250,6 +1305,7 @@ impl DocsNotices {
         Self {
             bus,
             logged: AtomicBool::new(false),
+            keeper_logged: AtomicBool::new(false),
         }
     }
 
@@ -1258,11 +1314,41 @@ impl DocsNotices {
         Self::over(Arc::new(Bus::with_factory(factory)))
     }
 
-    /// One round: publish every pending proposal's unsent notice, opening or
-    /// renewing the session as needed. Resolve recipients afresh so that
-    /// notices name the head at publication, not when the proposal was made.
+    /// Send unsent proposal and list notices, opening or renewing the bus
+    /// session as needed. Resolve heads at publication, not at sealing.
     pub async fn publish(&self, db: &ContextDb, client: &impl RunnerClient) {
         self.publish_with_heads(db, heads::lookup(client)).await;
+        self.publish_keeper(db, heads::lookup(client)).await;
+    }
+
+    async fn publish_keeper(
+        &self,
+        db: &ContextDb,
+        lookup: impl Future<Output = Result<ProjectHeads, String>>,
+    ) {
+        let result = async {
+            let has_work = db
+                .with_connection(|conn| daily_list::unpublished(conn, 1))
+                .map_err(|error| format!("reading unsent keeper lists: {error}"))?;
+            if has_work.is_empty() {
+                return Ok(());
+            }
+            let heads = lookup.await?;
+            let session = self.bus.session().await?;
+            publish_keeper_pending(db, &session.account, session.publisher.as_ref(), &heads).await
+        }
+        .await;
+        match result {
+            Ok(()) => self.keeper_logged.store(false, Ordering::Relaxed),
+            Err(error) if error == SHUTTING_DOWN => {
+                log_publish_during_shutdown(daily_list::EVENT_NAME)
+            }
+            Err(error) => {
+                if !self.keeper_logged.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(%error, "ck-mc: bus: keeper lists wait unsent until publication can retry");
+                }
+            }
+        }
     }
 
     async fn publish_with_heads(

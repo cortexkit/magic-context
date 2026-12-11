@@ -1,0 +1,353 @@
+use super::*;
+
+const PROJECT: &str = "fixture:list";
+
+fn date(day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
+}
+
+fn store() -> (tempfile::TempDir, ContextDb) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    (dir, db)
+}
+
+fn queue(db: &ContextDb, day: u32, kind: &str, item: Value) {
+    db.with_connection(|conn| conn.execute(
+        "INSERT INTO keeper_list_items(project_id,pass_date,kind,payload_json) VALUES (?1,?2,?3,?4)",
+        params![PROJECT, date(day).to_string(), kind, item.to_string()],
+    )).unwrap();
+}
+
+fn proposal(db: &ContextDb, day: u32, id: i64, mut item: Value) -> i64 {
+    let number: i64 = db.with_connection(|conn| conn.query_row(
+        "INSERT INTO keeper_proposals(project_id,memory_id,memory_revision,verdict_kind,payload_json,evidence_json)
+         VALUES (?1,?2,1,?3,'{}','{}') RETURNING proposal_id",
+        params![PROJECT,id,item["verdict"].as_str()], |row| row.get(0),
+    )).unwrap();
+    item["id"] = json!(id);
+    item["proposal_id"] = json!(number);
+    queue(db, day, "proposal", item);
+    number
+}
+
+fn event_on(db: &ContextDb, day: u32) -> Option<Event> {
+    db.with_connection(|conn| by_key(conn, &format!("{PROJECT}:{}", date(day))))
+        .unwrap()
+}
+
+fn body(db: &ContextDb, day: u32) -> Value {
+    let event = event_on(db, day).expect("sealed body");
+    assert!(event.body.len() <= 24 * 1024);
+    assert_eq!(event.digest, docs_proposals::sha256(event.body.as_bytes()));
+    serde_json::from_str(&event.body).unwrap()
+}
+
+fn pass(db: &ContextDb, day: u32, status: &str) {
+    db.with_connection(|conn| conn.execute(
+        "INSERT INTO keeper_passes(run_id,project_id,pass_date,project_folder,status) VALUES (?1,?2,?1,'/fixture',?3)",
+        params![date(day).to_string(),PROJECT,status],
+    )).unwrap();
+}
+
+#[test]
+fn daily_list_preserves_payloads_and_prints_exact_calls_in_their_parts() {
+    let (_dir, db) = store();
+    let until = "The deployment is finished";
+    let evidence = json!({"evidence":[{"kind":"memory","ref":"19","shows":"the rollout"}]});
+    let number = proposal(
+        &db,
+        10,
+        4,
+        json!({
+            "verdict":"end","confidence":88,"reason":"below 90","until":until,"until_date":"2026-12-24",
+            "old_text":"The old rollout","new_text":null,"evidence":evidence,
+        }),
+    );
+    queue(
+        &db,
+        10,
+        "change",
+        json!({
+            "id":5,"verdict":"end","confidence":96,"reason":"automation takes over","until":until,
+            "until_date":"2026-12-24","decision_key":"ends","old_text":"The feature check is manual","new_text":null,"evidence":evidence,
+        }),
+    );
+    queue(
+        &db,
+        10,
+        "change",
+        json!({
+            "id":6,"verdict":"merge","confidence":97,"reason":"duplicate","into":19,"decision_key":"merges",
+            "old_text":"Surviving rule","new_text":null,"evidence":evidence,"archived_revision":27,
+        }),
+    );
+    let unsure = json!({"id":9,"verdict":"unsure","confidence":65,"reason":"no reliable proof"});
+    queue(&db, 10, "undecided", unsure.clone());
+    seal(&db, PROJECT, date(10), true).unwrap();
+    let body = body(&db, 10);
+    assert_eq!(body["project_id"], PROJECT);
+    assert_eq!(body["list_date"], "2026-12-10");
+    let proposal = &body["proposals"][0];
+    let end = &body["changes"][0];
+    for item in [proposal, end] {
+        assert_eq!(item["until"], until);
+        assert_eq!(item["until_date"], "2026-12-24");
+    }
+    assert_eq!(
+        proposal["calls"],
+        json!({
+            "accept":{"action":"accept","content":"","category":"","ids":[4,number]},
+            "decline":{"action":"keep","content":"","category":"","ids":[4,number]},
+        })
+    );
+    assert_eq!(proposal["evidence"], evidence);
+    assert_eq!(end["decision_key"], "ends");
+    assert!(end.get("calls").is_none());
+    let merge = &body["changes"][1];
+    assert_eq!(merge["into"], 19);
+    assert_eq!(merge["old_text"], "Surviving rule");
+    assert_eq!(
+        merge["calls"],
+        json!({"restore":{"action":"restore","content":"","category":"","ids":[6,27]}})
+    );
+    assert_eq!(body["could_not_decide"], json!([unsure]));
+}
+
+#[test]
+fn daily_list_caps_the_whole_body_without_leapfrogging_an_older_item() {
+    let (_dir, db) = store();
+    proposal(
+        &db,
+        10,
+        1,
+        json!({"verdict":"rewrite","new_text":"p".repeat(10_000)}),
+    );
+    queue(
+        &db,
+        10,
+        "undecided",
+        json!({"id":2,"reason":"u".repeat(5000)}),
+    );
+    queue(
+        &db,
+        10,
+        "change",
+        json!({"id":3,"old_text":"c".repeat(12_000)}),
+    );
+    queue(
+        &db,
+        10,
+        "undecided",
+        json!({"id":4,"reason":"would fit but must wait"}),
+    );
+    seal(&db, PROJECT, date(10), true).unwrap();
+    let first = body(&db, 10);
+    assert_eq!(first["proposals"][0]["id"], 1);
+    assert_eq!(first["could_not_decide"].as_array().unwrap().len(), 1);
+    assert_eq!(first["could_not_decide"][0]["id"], 2);
+    assert_eq!(first["changes"], json!([]));
+    queue(&db, 11, "change", json!({"id":5,"old_text":"a new item"}));
+    seal(&db, PROJECT, date(11), true).unwrap();
+    let next = body(&db, 11);
+    assert_eq!(next["changes"][0]["id"], 3);
+    assert_eq!(next["changes"][1]["id"], 5);
+    assert_eq!(next["could_not_decide"][0]["id"], 4);
+}
+
+#[test]
+fn daily_list_trims_utf8_and_counts_json_escaping_without_cutting_calls_or_conditions() {
+    let (_dir, db) = store();
+    let new = "€".repeat(20_000);
+    let old = "漢".repeat(12_000);
+    let reason = "\u{0}\"".repeat(12_000);
+    let evidence = json!({"evidence":[{"shows":"📄".repeat(20_000)}]});
+    let until = "漏".repeat(200);
+    let number = proposal(
+        &db,
+        10,
+        100,
+        json!({"verdict":"rewrite","reason":reason,
+        "old_text":old,"new_text":new,"evidence":evidence}),
+    );
+    seal(&db, PROJECT, date(10), true).unwrap();
+    let shown = body(&db, 10);
+    let item = &shown["proposals"][0];
+    for (field, full) in [
+        ("new_text", new),
+        ("old_text", old),
+        ("reason", reason),
+        ("evidence_excerpt", evidence.to_string()),
+    ] {
+        let excerpt = item[field].as_str().unwrap();
+        assert!(
+            !excerpt.is_empty() && excerpt.len() < full.len() && full.starts_with(excerpt),
+            "{field}"
+        );
+    }
+    assert_eq!(item["truncated"], "See ctx_memory get for memory 100");
+    assert_eq!(item["id"], 100);
+    assert_eq!(item["calls"]["accept"]["ids"], json!([100, number]));
+    let end = proposal(
+        &db,
+        11,
+        101,
+        json!({"verdict":"end","old_text":"é".repeat(20_000),
+        "until":until,"until_date":"2026-12-24"}),
+    );
+    seal(&db, PROJECT, date(11), true).unwrap();
+    let ended = body(&db, 11);
+    let item = &ended["proposals"][0];
+    assert_eq!(item["until"], until);
+    assert_eq!(item["until_date"], "2026-12-24");
+    assert_eq!(item["calls"]["decline"]["ids"], json!([101, end]));
+    assert!(item["truncated"].is_string());
+}
+
+#[test]
+fn daily_list_seals_an_unfinished_pass_at_rollover_and_never_reopens_it() {
+    for ready in [false, true] {
+        let (dir, db) = store();
+        pass(&db, 10, "open");
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO keeper_sessions(run_id,session_index,status) VALUES (?1,0,'started')",
+                [date(10).to_string()],
+            )
+        })
+        .unwrap();
+        if ready {
+            queue(&db, 10, "change", json!({"id":1,"reason":"first change"}));
+        }
+        on_tick(&db, date(10), |_| true).unwrap();
+        assert!(event_on(&db, 10).is_none());
+        seal_earlier(&db, PROJECT, date(11)).unwrap();
+        let sealed = event_on(&db, 10).map(|event| (event.body, event.digest));
+        assert_eq!(sealed.is_some(), ready);
+        drop(db);
+        let db = ContextDb::open(&dir.path().join("context.db")).unwrap();
+        pass(&db, 11, "finalized");
+        queue(&db, 11, "change", json!({"id":3,"reason":"new date"}));
+        queue(
+            &db,
+            10,
+            "change",
+            json!({"id":2,"reason":"late finalization"}),
+        );
+        db.with_connection(|conn| conn.execute_batch(
+            "UPDATE keeper_sessions SET status='finalized'; UPDATE keeper_passes SET status='finalized';",
+        )).unwrap();
+        on_tick(&db, date(11), |_| true).unwrap();
+        assert_eq!(
+            event_on(&db, 10).map(|event| (event.body, event.digest)),
+            sealed
+        );
+        assert_eq!(
+            body(&db, 11)["changes"],
+            json!([
+                {"id":2,"reason":"late finalization"},{"id":3,"reason":"new date"},
+            ])
+        );
+        seal_earlier(&db, PROJECT, date(12)).unwrap();
+        pass(&db, 12, "finalized");
+        on_tick(&db, date(12), |_| true).unwrap();
+        assert!(event_on(&db, 12).is_none());
+    }
+}
+
+#[test]
+fn daily_list_reasks_seven_days_after_first_inclusion_not_after_proposal_creation() {
+    let (_dir, db) = store();
+    queue(
+        &db,
+        10,
+        "change",
+        json!({"id":1,"old_text":"a".repeat(24_300)}),
+    );
+    let number = proposal(
+        &db,
+        10,
+        2,
+        json!({"verdict":"retire","reason":"not sure it ended"}),
+    );
+    let last = || {
+        db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT last_listed_date FROM keeper_proposals WHERE proposal_id=?1",
+                [number],
+                |row| row.get::<_, Option<String>>(0),
+            )
+        })
+        .unwrap()
+    };
+    seal(&db, PROJECT, date(10), true).unwrap();
+    assert_eq!(body(&db, 10)["proposals"], json!([]));
+    assert_eq!(last(), None);
+    seal(&db, PROJECT, date(11), true).unwrap();
+    assert_eq!(last().as_deref(), Some("2026-12-11"));
+    let original = body(&db, 11)["proposals"][0].clone();
+    for day in [17, 18, 19] {
+        pass(&db, day, "finalized");
+        on_tick(&db, date(day), |_| true).unwrap();
+        if day == 18 {
+            assert_eq!(body(&db, day)["proposals"], json!([original]));
+            assert_eq!(last().as_deref(), Some("2026-12-18"));
+        } else {
+            assert!(event_on(&db, day).is_none());
+        }
+    }
+}
+
+#[test]
+fn daily_list_drains_removed_project_commits_on_consecutive_dates_across_restart() {
+    let (dir, db) = store();
+    for id in [1, 2] {
+        queue(
+            &db,
+            10,
+            "change",
+            json!({"id":id,"old_text":"a".repeat(24_000)}),
+        );
+    }
+    queue(&db, 10, "undecided", json!({"id":3,"reason":"unsure"}));
+    proposal(
+        &db,
+        10,
+        4,
+        json!({"verdict":"retire","reason":"not sure it ended"}),
+    );
+    on_tick(&db, date(11), |_| false).unwrap();
+    assert_eq!(body(&db, 11)["changes"][0]["id"], 1);
+    assert_eq!(body(&db, 11)["proposals"], json!([]));
+    drop(db);
+    let db = ContextDb::open(&dir.path().join("context.db")).unwrap();
+    on_tick(&db, date(11), |_| false).unwrap();
+    on_tick(&db, date(12), |_| false).unwrap();
+    assert_eq!(body(&db, 12)["changes"][0]["id"], 2);
+    assert_eq!(body(&db, 12)["could_not_decide"][0]["id"], 3);
+    assert_eq!(body(&db, 12)["proposals"], json!([]));
+    on_tick(&db, date(13), |_| false).unwrap();
+    assert!(event_on(&db, 13).is_none());
+    db.with_connection(|conn| conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM keeper_passes), (SELECT last_listed_date FROM keeper_proposals)", [],
+        |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?)),
+    )).map(|(passes,last)| assert_eq!((passes,last),(0,None))).unwrap();
+}
+
+#[test]
+fn daily_list_acknowledges_only_the_sent_bytes() {
+    let (_dir, db) = store();
+    queue(&db, 10, "undecided", json!({"id":1,"reason":"unsure"}));
+    seal(&db, PROJECT, date(10), true).unwrap();
+    let mut sent = event_on(&db, 10).unwrap();
+    sent.body.push(' ');
+    db.with_connection(|conn| mark_published(conn, &sent))
+        .unwrap();
+    assert_eq!(event_on(&db, 10).unwrap().publication_state, "pending");
+    let sent = event_on(&db, 10).unwrap();
+    db.with_connection(|conn| mark_published(conn, &sent))
+        .unwrap();
+    let published = event_on(&db, 10).unwrap();
+    assert_eq!(published.publication_state, "published");
+    assert_eq!((published.body, published.digest), (sent.body, sent.digest));
+}

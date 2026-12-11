@@ -398,6 +398,7 @@ async fn dreamer_run_now_choices_use_the_dreamer_status_titles() {
             "classify-memories",
             "compress-cues",
             "curate",
+            "keeper",
             "maintain-docs",
             "map-memories",
             "reflect-events",
@@ -1667,8 +1668,12 @@ async fn real_handler_samples() -> BTreeMap<String, String> {
 /// covers every sample. With `MC_UPDATE_USER_COMMAND_SAMPLES` set, first
 /// write the samples whose bytes differ and the sums.
 fn check_sample_dir(dir: &std::path::Path, samples: &BTreeMap<String, String>) {
-    use sha2::{Digest, Sha256};
     let update = std::env::var_os("MC_UPDATE_USER_COMMAND_SAMPLES").is_some();
+    check_sample_bytes(dir, samples, update);
+}
+
+fn check_sample_bytes(dir: &std::path::Path, samples: &BTreeMap<String, String>, update: bool) {
+    use sha2::{Digest, Sha256};
     if update {
         std::fs::create_dir_all(dir).unwrap();
     }
@@ -2164,38 +2169,50 @@ async fn owner_commands_record_v5_samples() {
     check_sample_dir(&dir, &samples);
 }
 
-/// The tagged sample set `mc-user-commands-samples-v6`: the v6 declaration
-/// and the current owner-command replies. It holds the same files as v5;
-/// both keep the bytes they were tagged with. Regenerate with
-/// `MC_UPDATE_USER_COMMAND_SAMPLES=1` (or set `MC_USER_COMMAND_SAMPLES_V6_DIR`
-/// to a writable folder).
-#[tokio::test]
-async fn owner_commands_record_v6_samples() {
+/// The v6 samples are frozen for released app versions. Check their file
+/// list and hashes; the live replies are pinned in v10.
+#[test]
+fn owner_commands_check_frozen_v6_samples() {
     let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
-    let mut samples = real_handler_samples().await;
-    for (name, bytes) in archive_left_alone_samples().await {
-        assert!(samples.insert(name.clone(), bytes).is_none(), "{name}");
-    }
-    samples.insert(
-        "describe.json".into(),
-        include_str!("../testdata/mc-user-commands-samples-v6/describe.json").to_owned(),
-    );
+    let dir = testdata.join("mc-user-commands-samples-v6");
+    let samples = recorded_samples(&dir);
     let v5 = recorded_samples(&testdata.join("mc-user-commands-samples-v5"));
     assert_eq!(
         samples.keys().collect::<Vec<_>>(),
         v5.keys().collect::<Vec<_>>(),
-        "a newer set keeps every sample of the one before"
+        "v6 keeps every v5 case"
     );
-    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V6_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v6"));
-    check_sample_dir(&dir, &samples);
+    check_sample_bytes(&dir, &samples, false);
+}
+
+#[test]
+fn owner_commands_check_frozen_v7_samples() {
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let dir = testdata.join("mc-user-commands-samples-v7");
+    let samples = recorded_samples(&dir);
+    for (name, bytes) in recorded_samples(&testdata.join("mc-user-commands-samples-v6")) {
+        if name != "describe.json" {
+            assert_eq!(samples[&name], bytes, "{name}");
+        }
+    }
+    check_sample_bytes(&dir, &samples, false);
 }
 
 #[tokio::test]
-async fn owner_commands_record_v7_samples() {
+async fn owner_commands_record_v10_samples() {
     let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
-    let mut samples = recorded_samples(&testdata.join("mc-user-commands-samples-v6"));
+    // The v8 and v9 additions still have live producers in their tests.
+    // Regenerate the v6 and v7 replies that can change with keeper support.
+    let previous = recorded_samples(&testdata.join("mc-user-commands-samples-v9"));
+    let mut samples = previous.clone();
+    let mut handler_samples = real_handler_samples().await;
+    handler_samples.extend(archive_left_alone_samples().await);
+    let v6 = recorded_samples(&testdata.join("mc-user-commands-samples-v6"));
+    assert_eq!(
+        handler_samples.keys().collect::<Vec<_>>(),
+        v6.keys().collect::<Vec<_>>()
+    );
+    samples.extend(handler_samples);
     let owner = Owner::new();
     let described = owner.call("commands.describe", json!({})).await.unwrap();
     let refusal = super::status_refusal().await;
@@ -2211,11 +2228,19 @@ async fn owner_commands_record_v7_samples() {
     for (name, preview) in super::wrapup::preview_state_samples().await {
         let body = serde_json::to_value(preview).unwrap();
         let bytes = format!("{}\n", serde_json::to_string_pretty(&body).unwrap());
+        assert!(samples.insert(name.into(), bytes).is_some(), "{name}");
+    }
+    assert_eq!(
+        samples.keys().collect::<Vec<_>>(),
+        previous.keys().collect::<Vec<_>>()
+    );
+    for (name, body) in crate::dreamer::tasks::keeper::proposals::tests::answer_samples() {
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&body).unwrap());
         assert!(samples.insert(name.into(), bytes).is_none(), "{name}");
     }
-    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V7_DIR")
+    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V10_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v7"));
+        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v10"));
     check_sample_dir(&dir, &samples);
 }
 

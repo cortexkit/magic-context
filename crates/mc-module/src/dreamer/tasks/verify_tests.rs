@@ -10,7 +10,7 @@ use crate::context_migrations::frozen_category_id;
 use crate::dreamer::checkout::tests::Repo;
 use crate::dreamer::engine::{Engine, Settings};
 use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
-use crate::memory_profile::{prompt_profile, Profile};
+use crate::memory_profile::{legacy_swe, Profile};
 use crate::memory_writes::normalized_hash;
 
 pub(crate) const PROJECT: &str = "pj-verify";
@@ -68,7 +68,7 @@ impl Fixture {
             repo: Repo::new(files),
             _dir: dir,
             db,
-            profile: prompt_profile(None).unwrap(),
+            profile: legacy_swe(),
             branches: Vec::new(),
         }
     }
@@ -81,7 +81,7 @@ impl Fixture {
             repo: Repo::on(branch, files),
             _dir: dir,
             db,
-            profile: prompt_profile(None).unwrap(),
+            profile: legacy_swe(),
             branches: Vec::new(),
         }
     }
@@ -1279,7 +1279,7 @@ async fn a_confirmation_whose_cited_lines_are_unchanged_stays_without_a_model() 
         ("dreamer", 1, cfg!(feature = "memory-replica").then_some(1))
     );
 
-    let profile = prompt_profile(None).unwrap();
+    let profile = legacy_swe();
     let declaration = profile.body["tasks"]
         .as_array()
         .unwrap()

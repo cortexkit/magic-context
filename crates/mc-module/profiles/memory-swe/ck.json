@@ -1,7 +1,7 @@
 {
   "schema": "ck-package/v1",
   "name": "@cortexkit/memory-swe",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "kind": "memory-profile",
   "summary": "Software-engineering memory profile: project rules, architecture, external constraints, config values and naming, plus the dreamer tasks that verify and curate them against the repository.",
   "license": "MIT",
@@ -89,6 +89,16 @@
       "bytes": 106
     },
     {
+      "path": "prompts/dreamer/keeper/system.md",
+      "sha256": "47adde49a8b0fb12d85a49ea3659962bfb6872c063953c36999099a5d9bf74c8",
+      "bytes": 18764
+    },
+    {
+      "path": "prompts/dreamer/keeper/user.md",
+      "sha256": "9f1bf4dc426c677310f05db9db113fbad1ac5fd9396ed69e26e032518a1b8b2a",
+      "bytes": 55
+    },
+    {
       "path": "prompts/dreamer/lift-workspace/system.md",
       "sha256": "9134cf2277f6dae75d8e2760922d0a19a292aea92f86ec7fcc79032fb5aab115",
       "bytes": 2505
@@ -107,16 +117,6 @@
       "path": "prompts/dreamer/maintain-docs/user.md",
       "sha256": "ac8db76ba879edb996ee4635f56040af9e50f62c7b43402dac1fd513f4a69869",
       "bytes": 124
-    },
-    {
-      "path": "prompts/dreamer/map-memories/system.md",
-      "sha256": "217073d5358b4338cb289167e9f67c495c79ada2048cede697a782f67fcaf04d",
-      "bytes": 4049
-    },
-    {
-      "path": "prompts/dreamer/map-memories/user.md",
-      "sha256": "28e1a8b1823c0abc66462260ab27dadb4c281acf8411c239ea36487d8caa15dc",
-      "bytes": 779
     },
     {
       "path": "prompts/dreamer/reflect-patterns/system.md",
@@ -142,21 +142,6 @@
       "path": "prompts/dreamer/review-user-memories/user.swe-categories.md",
       "sha256": "11c4283bbdeff304dcbe55a8763ddee8ee099ba7282d8ebebedad76a2c38f7ea",
       "bytes": 473
-    },
-    {
-      "path": "prompts/dreamer/verify/system.md",
-      "sha256": "2cb9991082613cb49a607ccd52b293ef29ba64111314283f49e9434ad0c06d36",
-      "bytes": 6092
-    },
-    {
-      "path": "prompts/dreamer/verify/user.diff-evidence.md",
-      "sha256": "241ad74512064230f24e7afe2ca2b34e795503f7a023b965654c9c22f99cdc4d",
-      "bytes": 996
-    },
-    {
-      "path": "prompts/dreamer/verify-broad/user.md",
-      "sha256": "b4c41232272e444b2a7f284c5cd3902f1ac0329a06333d5fee6c244a0710cbb2",
-      "bytes": 767
     },
     {
       "path": "prompts/events/causal_incident.historian.md",
@@ -590,53 +575,8 @@
     ],
     "tasks": [
       {
-        "id": "swe:map-memories",
-        "kind": "map-memories",
-        "enabled": true,
-        "reads": [
-          "memory-pool",
-          "repo-files"
-        ],
-        "evidence": [
-          "repo-files"
-        ],
-        "actions": [
-          "record-mapping"
-        ],
-        "categories": [
-          "swe:project-rules",
-          "swe:architecture",
-          "swe:constraints",
-          "swe:config-values",
-          "swe:naming"
-        ],
-        "prompts": {
-          "system": "dreamer/swe:map-memories/system",
-          "user": "dreamer/swe:map-memories/user"
-        },
-        "settings": {
-          "map_extensions": [
-            "ts",
-            "tsx",
-            "js",
-            "jsx",
-            "mjs",
-            "cjs",
-            "rs",
-            "go",
-            "py",
-            "json",
-            "jsonc",
-            "sql",
-            "toml",
-            "sh"
-          ],
-          "seed_paths_per_memory": 3
-        }
-      },
-      {
-        "id": "swe:verify",
-        "kind": "verify",
+        "id": "swe:keeper",
+        "kind": "keeper",
         "enabled": true,
         "reads": [
           "memory-pool",
@@ -645,54 +585,30 @@
         ],
         "evidence": [
           "repo-files",
-          "git"
+          "git",
+          "memory-pool"
         ],
         "actions": [
           "mark-verified",
           "update",
           "archive",
-          "skip"
+          "merge",
+          "shorten",
+          "set-end-condition",
+          "propose"
         ],
         "categories": [
           "swe:project-rules",
           "swe:architecture",
           "swe:constraints",
           "swe:config-values",
-          "swe:naming"
+          "swe:naming",
+          "swe:engineering-practice",
+          "swe:dev-environment"
         ],
         "prompts": {
-          "system": "dreamer/swe:verify/system",
-          "user": "dreamer/swe:verify/user.diff-evidence",
-          "user_without_diff": "dreamer/swe:verify-broad/user"
-        }
-      },
-      {
-        "id": "swe:verify-broad",
-        "kind": "verify-broad",
-        "enabled": true,
-        "reads": [
-          "memory-pool",
-          "repo-files"
-        ],
-        "evidence": [
-          "repo-files"
-        ],
-        "actions": [
-          "mark-verified",
-          "update",
-          "archive",
-          "skip"
-        ],
-        "categories": [
-          "swe:project-rules",
-          "swe:architecture",
-          "swe:constraints",
-          "swe:config-values",
-          "swe:naming"
-        ],
-        "prompts": {
-          "system": "dreamer/swe:verify/system",
-          "user": "dreamer/swe:verify-broad/user"
+          "system": "dreamer/swe:keeper/system",
+          "user": "dreamer/swe:keeper/user"
         }
       },
       {
@@ -1071,43 +987,19 @@
           }
         ]
       },
-      "dreamer/swe:map-memories/system": {
+      "dreamer/swe:keeper/system": {
         "sections": [
           {
             "id": "body",
-            "file": "prompts/dreamer/map-memories/system.md"
+            "file": "prompts/dreamer/keeper/system.md"
           }
         ]
       },
-      "dreamer/swe:map-memories/user": {
+      "dreamer/swe:keeper/user": {
         "sections": [
           {
             "id": "body",
-            "file": "prompts/dreamer/map-memories/user.md"
-          }
-        ]
-      },
-      "dreamer/swe:verify/system": {
-        "sections": [
-          {
-            "id": "body",
-            "file": "prompts/dreamer/verify/system.md"
-          }
-        ]
-      },
-      "dreamer/swe:verify/user.diff-evidence": {
-        "sections": [
-          {
-            "id": "body",
-            "file": "prompts/dreamer/verify/user.diff-evidence.md"
-          }
-        ]
-      },
-      "dreamer/swe:verify-broad/user": {
-        "sections": [
-          {
-            "id": "body",
-            "file": "prompts/dreamer/verify-broad/user.md"
+            "file": "prompts/dreamer/keeper/user.md"
           }
         ]
       },

@@ -456,6 +456,79 @@ fn fleet(agents: Value) -> Option<Result<Vec<u8>, crate::client::EntorhinalRefus
 }
 
 #[tokio::test]
+async fn keeper_list_publishes_only_to_a_unique_head_and_retries_the_same_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let (sessions, notices) = docs_publisher();
+    daily_list::on_tick(&db, "2026-12-10".parse().unwrap(), |_| false).unwrap();
+    notices
+        .publish_keeper(&db, async {
+            panic!("a fresh disabled keeper has no event work")
+        })
+        .await;
+    assert_eq!(sessions.opened.load(Ordering::Relaxed), 0);
+
+    for (count, date) in [(0, "2026-12-10"), (1, "2026-12-11"), (2, "2026-12-12")] {
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO keeper_list_items(project_id,pass_date,kind,payload_json)
+             VALUES ('p',?1,'undecided','{\"id\":1,\"reason\":\"no proof\"}')",
+                [date],
+            )
+        })
+        .unwrap();
+        daily_list::seal(&db, "p", date.parse().unwrap(), true).unwrap();
+        let agents = (0..count)
+            .map(|id| json!({"agentId":format!("head-{id}"),"role":"head","project":{"id":"p"}}));
+        let mut agents = agents.collect::<Vec<_>>();
+        agents.push(json!({"agentId":"foreign","role":"head","project":{"id":"other"}}));
+        agents.push(json!({"agentId":"worker","role":"worker","project":{"id":"p"}}));
+        let heads = || std::future::ready(heads::decode_answer(fleet(json!(agents))));
+        let key = format!("p:{date}");
+        let get = || {
+            crate::docs_proposals::flow::events_get(
+                Some(&db),
+                &json!({
+                    "event_key":key,"event_name":"memory_keeper_list","version":1,
+                }),
+            )
+            .unwrap()
+        };
+        sessions.publisher.lose_ack.store(true, Ordering::Relaxed);
+        notices.publish_keeper(&db, heads()).await;
+        assert_eq!(get()["publication_state"], "pending");
+        sessions.publisher.lose_ack.store(false, Ordering::Relaxed);
+        notices.publish_keeper(&db, heads()).await;
+        notices
+            .publish_keeper(&db, async {
+                panic!("published rows should not look up heads again")
+            })
+            .await;
+        let served = get();
+        assert_eq!(served["publication_state"], "published");
+        let expected = ContentDigest::of_bytes(served["body"].as_str().unwrap().as_bytes());
+        assert_eq!(served["digest"], expected.to_string());
+        let mut sent = sessions.publisher.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        for (subject, id, digest, headers) in sent.drain(..) {
+            assert_eq!(
+                subject,
+                "ck.box_test.event.magic-context.memory_keeper_list.v1"
+            );
+            assert_eq!(id, key);
+            assert_eq!(digest, expected);
+            assert_eq!(headers["event_key"], key);
+            assert_eq!(headers["project_id"], "p");
+            assert_eq!(
+                headers.get("agent").map(String::as_str),
+                (count == 1).then_some("head-0")
+            );
+            assert_eq!(headers.len(), if count == 1 { 3 } else { 2 });
+        }
+    }
+}
+
+#[tokio::test]
 async fn docs_notice_names_the_only_live_head_of_its_project() {
     let (fixture, id) = proposed();
     let (sessions, notices) = docs_publisher();

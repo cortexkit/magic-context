@@ -35,8 +35,18 @@ const FOLLOW_THEIR_PARENT: &[&str] = &["git_commit_embeddings"];
 
 /// Project-keyed tables whose rows never move. A rescore snapshot is
 /// immutable: a trigger refuses any change to its project. Released 0.49
-/// stores have none; only development builds wrote them.
-const NEVER_MOVED: &[&str] = &["rescore_snapshots"];
+/// stores have none; only development builds wrote them. Keeper records
+/// describe passes under the original project key, not the re-keyed project.
+const NEVER_MOVED: &[&str] = &[
+    "keeper_daily_lists",
+    "keeper_daily_slot_counts",
+    "keeper_daily_slots",
+    "keeper_list_items",
+    "keeper_memory_state",
+    "keeper_passes",
+    "keeper_proposals",
+    "rescore_snapshots",
+];
 
 /// When a re-keyed row collides with the target's own row, the target keeps
 /// its row and takes the larger of these progress columns, as the 0.49

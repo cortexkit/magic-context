@@ -1,6 +1,6 @@
 {
-  "generation": "2713439db15a5040c6803ca3ede93e440f54c3fae9d7226f849abd103d26126a",
-  "catalog_digest": "2713439db15a5040c6803ca3ede93e440f54c3fae9d7226f849abd103d26126a",
+  "generation": "30577ceab2ac7d38b2dc0d23dec39bf2e1693aba6b2cb190d9cdc86de97ec230",
+  "catalog_digest": "30577ceab2ac7d38b2dc0d23dec39bf2e1693aba6b2cb190d9cdc86de97ec230",
   "composition_digest": "4f419cf9a5a1a35380ef9ce2dbf1452e9e1f8f137218053ac076174a389df77e",
   "tools": [
     {
@@ -76,7 +76,7 @@
     },
     {
       "name": "ctx_memory",
-      "schema_digest": "77a200eeb4cac7125e44be6d1e34e62f91c3ebc344ec5c60f51419c15bad6dfd",
+      "schema_digest": "5bc58e0a428284bf88fe3db03a3ce56a1d33ce45d2171e1e45eef4bccd2ccfd3",
       "semantics": 1,
       "result_ops": [
         "prepend",
@@ -96,24 +96,27 @@
               "update",
               "archive",
               "merge",
-              "get"
+              "get",
+              "restore",
+              "accept",
+              "keep"
             ],
-            "description": "write | update | archive | merge | get"
+            "description": "write | update | archive | merge | get | restore | accept (apply a keeper proposal) | keep (decline one or confirm a memory)"
           },
           "content": {
             "type": "string",
-            "description": "Send on every call — the memory text for write, update and merge; pass an empty string for archive and get."
+            "description": "Send on every call. Write, update and merge take memory text. For accept, pass an empty string to use the proposal as written, or edited text for a proposal that changes text. Archive, get, restore and keep take an empty string."
           },
           "category": {
             "type": "string",
-            "description": "Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it; archive and get ignore it, so pass any valid category."
+            "description": "Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it. Pass an empty string for archive, get, restore, accept and keep."
           },
           "ids": {
             "type": "array",
             "items": {
               "type": "number"
             },
-            "description": "Memory ids from <project-memory> or <workspace-memory>: one for update, one or more for archive, two or more for merge, 1–20 for get. Write takes an empty list."
+            "description": "One memory id for update, one or more for archive, two or more for merge, 1–20 for get. Restore takes the memory id and optional archived revision. Accept and decline take the memory id followed by its keeper proposal number. To keep a memory with no open proposal, pass only the memory id. Write takes an empty list."
           },
           "reason": {
             "type": "string",
@@ -192,7 +195,7 @@
   "system_text": {
     "text": "## Magic Context\n\n`ctx_search` searches this project's archive: what earlier sessions said and decided, commits and notes. Ask it before you ask the user something that may already be recorded here, and whenever something feels familiar but is not in view.\n\n`ctx_memory` pins facts about this project that stay true for the months this work lasts, for you and for every other agent working on this project. Pin one when you learn something that must not have to be found again, and especially when it cost you several turns to find. Pinned facts are not shown to you automatically: `ctx_search` recalls them.\n\n`ctx_note` is the tray for work you intend to return to, with its findings attached; findings without an intention are not a note. When the user says \"take a note\", it always goes in the tray.",
     "item_digest": "73c679706bf3e65cc5f7a3de7e7d52600e8e9d071e8b5bdc074ee66cc316bec0",
-    "preflight_digest": "1d2491cfdb09a2d67734bb0410f32061f2062a8d26dc997eb184b92e5aea655e",
+    "preflight_digest": "e30fd602e2deba4d801f3dfb09d01b9341622b4b6936670013d4b735715f4f38",
     "tool_names": [
       "ctx_memory",
       "ctx_note",

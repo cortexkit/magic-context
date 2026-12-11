@@ -93,6 +93,7 @@ pub mod import;
 pub mod index;
 pub mod injection;
 pub mod js_text;
+pub mod keeper_protect;
 pub mod lanes;
 /// Moving the 0.49 plugin's project rows to Entorhinal's project ids.
 pub(crate) mod legacy_projects;

@@ -17,7 +17,7 @@ pub(super) struct State {
     pub newest_message: Option<chrono::NaiveDate>,
 }
 
-pub(super) enum HistoryRef<'a> {
+pub(crate) enum HistoryRef<'a> {
     Origin(i64),
     Citation(&'a str),
 }
@@ -549,4 +549,63 @@ pub(super) fn schema(confirm_record_removals: bool, labelled_history: bool) -> V
         });
     }
     schema
+}
+
+pub(crate) fn keeper_schema(labelled_history: bool) -> Value {
+    let mut schema = schema(false, labelled_history);
+    let item = &mut schema["properties"]["verdicts"]["items"];
+    item["required"]
+        .as_array_mut()
+        .expect("verdict required fields")
+        .retain(|field| field != "life");
+    let props = item["properties"].as_object_mut().expect("verdict fields");
+    props.remove("life");
+    props.insert("until".into(), json!({"type":"string","minLength":1,"maxLength":200,"description":"For end only: the event with which the memory stops being true."}));
+    props.insert("until_date".into(), json!({"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$","description":"For end only: the last day the memory is true, when the date is known."}));
+    schema
+}
+
+/// Share the lab's verdict and evidence checks, replacing its lifetime field
+/// with the keeper's end condition and optional date.
+pub(crate) fn check_keeper(
+    item: &Value,
+    ids: &[i64],
+    today: chrono::NaiveDate,
+    history: &impl Fn(HistoryRef<'_>) -> Result<(Option<String>, bool), String>,
+) -> Result<(), String> {
+    let mut fields = item
+        .as_object()
+        .cloned()
+        .ok_or("a verdict must be an object")?;
+    let until = fields.remove("until");
+    let date = fields.remove("until_date");
+    if fields.contains_key("life") || fields.contains_key("confirmed") {
+        return Err("a keeper verdict has no life or confirmed field".into());
+    }
+    fields.insert("life".into(), json!("long"));
+    let entry: Entry = serde_json::from_value(fields.into()).map_err(|e| e.to_string())?;
+    entry.check(ids, item.get("new_text").is_some())?;
+    if matches!(entry.verdict, Verdict::End) {
+        until
+            .as_ref()
+            .and_then(Value::as_str)
+            .filter(|text| {
+                !text.trim().is_empty()
+                    && text.chars().count() <= 200
+                    && !text.contains(['\n', '\r'])
+            })
+            .ok_or("until must be one line of 1 to 200 characters")?;
+        if let Some(date) = date {
+            let date = date
+                .as_str()
+                .and_then(facts::date)
+                .ok_or("until_date must be YYYY-MM-DD")?;
+            if date < today {
+                return Err("until_date is before today".into());
+            }
+        }
+    } else if until.is_some() || date.is_some() {
+        return Err("until and until_date are only allowed for end".into());
+    }
+    entry.check_evidence(false, history)
 }

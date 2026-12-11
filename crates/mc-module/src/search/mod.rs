@@ -592,7 +592,7 @@ fn memories_by_id(
             id: memory.id,
             level: memory.level,
             category: memory.category.clone(),
-            content: text::preview(&memory.content),
+            content: memory.preview(),
             hint_content: memory.content.clone(),
             score: 1.0 - rank as f64 * 0.01,
             match_type: "fts",
