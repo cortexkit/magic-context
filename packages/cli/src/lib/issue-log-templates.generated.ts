@@ -795,6 +795,7 @@ const TEMPLATE_DATA = [
 "served check: content changed with the same shape first_index=\x01 seen_by=\x01 kind=pass permitted=\x01 host=\x01",
 "v2 context rebuilt a media part that had no host asset instance: message=\x01 part=\x01 mediaType=\x01 fields=\x01",
 "ck-mc: agent-data operation returned a refusal the contract does not allow; answering unavailable",
+"ck-mc: dreamer.tasks.keeper.projects is not a list of project ids; the keeper runs for no project",
 "ck-mc: retire: reading the store failed before a decision; the chats are decided at a later check",
 "ck-mc: session: context.head view has an unrecognized section; serving its remaining text unsplit",
 "historian deferred: exact ordinals not ready (bounded read refused); a later pass starts it again",
