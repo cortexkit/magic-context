@@ -82,17 +82,22 @@ impl Session {
                     .db
                     .as_ref()
                     .ok_or("ctx_memory needs the context store")?;
-                let project = self
-                    .project
-                    .as_ref()
-                    .ok_or("Error: Could not resolve project identity for memory action: the session has no project.")?;
+                let project = self.project.as_ref();
+                if project.is_some() && self.memory_project().is_none() {
+                    return Err(
+                        "Error: This project's id uses the reserved agent memory namespace.".into(),
+                    );
+                }
+                if project.is_none() && self.workspace_head().is_none() {
+                    return Err("Error: Could not resolve project identity for memory action: the session has no project.".into());
+                }
                 // A memory the agent saves or rewrites records the git line
                 // its session's folder is on now.
                 let writes = matches!(
                     input.get("action").and_then(Value::as_str),
                     Some("write" | "update" | "merge")
                 );
-                let line = if writes {
+                let line = if let Some(project) = project.filter(|_| writes) {
                     let line =
                         crate::memory_line::of_folder_async(Some(project.root.clone())).await;
                     timing.mark("memory_line");
@@ -103,7 +108,7 @@ impl Session {
                 let who = crate::memory_writes::Writer {
                     harness: &self.key.harness,
                     session: &self.key.session,
-                    project: &project.id,
+                    project: project.map_or("", |project| project.id.as_str()),
                     authority: self.authority.as_ref(),
                     line: line.as_ref(),
                 };
@@ -437,10 +442,8 @@ impl Session {
             project: self.project.as_ref().map(|project| project.id.as_str()),
             // The workspace the head reads too: Entorhinal's, from the memory
             // context, which follows the project when it moves.
-            workspace: self
-                .memory_context
-                .as_ref()
-                .and_then(|context| context.workspace_id.as_deref()),
+            workspace: self.memory_workspace(),
+            agent: self.workspace_head().map(|head| head.agent.as_str()),
             memory_reader: crate::memory_profile::visibility::Reader::for_session(
                 self.memory_context.as_ref(),
             ),

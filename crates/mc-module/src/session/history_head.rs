@@ -204,12 +204,10 @@ impl Session {
             crate::memory_profile::visibility::Reader::for_session(self.memory_context.as_ref());
         let mut rows = Vec::new();
         if let Some(db) = self.db.clone() {
-            let project = self.project.as_ref().map(|project| project.id.as_str());
+            let project = self.memory_project();
             // The session's workspace is Entorhinal's, from its memory context.
-            let workspace_id = self
-                .memory_context
-                .as_ref()
-                .and_then(|context| context.workspace_id.as_deref());
+            let workspace_id = self.memory_workspace();
+            let agent = self.workspace_head().map(|head| head.agent.as_str());
             if let Some(gate) = &self.live_move_gate {
                 let key = self.key.clone();
                 let inputs = db.with_connection(|conn| {
@@ -220,10 +218,11 @@ impl Session {
                         Err(hold) => Ok::<_, String>(Err(hold)),
                         Ok(()) => {
                             let rows = if shape.memory_enabled {
-                                crate::head_memories::read_agent_rows(
+                                crate::head_memories::read_session_rows(
                                     &tx,
                                     project,
                                     workspace_id,
+                                    agent,
                                     now,
                                     &reader,
                                 )
@@ -253,7 +252,14 @@ impl Session {
                     .for_each(|hook| hook());
             } else if shape.memory_enabled {
                 match db.with_connection(|conn| {
-                    crate::head_memories::read_agent_rows(conn, project, workspace_id, now, &reader)
+                    crate::head_memories::read_session_rows(
+                        conn,
+                        project,
+                        workspace_id,
+                        agent,
+                        now,
+                        &reader,
+                    )
                 }) {
                     Ok(read) => rows = read,
                     Err(error) => return self.head_as_shown(&format!("reading memories: {error}")),
@@ -367,7 +373,10 @@ impl Session {
             Ok(base)
         };
         let mut fresh_fold = true;
-        let mut base = match (&self.baseline, self.fold_due && !flush) {
+        let mut base = match (
+            &self.baseline,
+            (self.fold_due && !flush) || self.agent_head_owner_changed(),
+        ) {
             (Some(baseline), false) => {
                 fresh_fold = false;
                 baseline.as_ref().clone()
@@ -854,12 +863,17 @@ impl Session {
     }
 
     pub(super) fn head_as_shown(&mut self, why: &str) -> Vec<EditOp> {
+        self.next_baseline = None;
+        if self.agent_head_owner_changed() {
+            // A read failure must not replay a head rendered for a different
+            // owner. Leave the rebuild pending instead.
+            return Vec::new();
+        }
         tracing::info!(
             session = %self.key.session,
             reason = %why,
             "ck-mc: session: history head kept as shown"
         );
-        self.next_baseline = None;
         self.latest
             .as_ref()
             .map(|view| {
@@ -877,6 +891,7 @@ impl Session {
     pub(super) fn head_shape(&self, settings: &Settings) -> head::Shape {
         head::Shape {
             memory_enabled: settings.memory_enabled,
+            agent_memory_owner: self.workspace_head().map(|head| head.agent.clone()),
             memory_budget_tokens: settings.memory_budget_tokens,
             history_budget_tokens: (crate::pass::usable_window(&self.conditions) as f64
                 * settings.execute_threshold_percentage
@@ -887,6 +902,16 @@ impl Session {
             ),
             profile_budget_tokens: Some(settings.profile_budget_tokens),
         }
+    }
+
+    pub(super) fn agent_head_owner_changed(&self) -> bool {
+        self.baseline.as_ref().is_some_and(|baseline| {
+            let previous = baseline
+                .shape
+                .as_ref()
+                .and_then(|shape| shape.agent_memory_owner.as_deref());
+            previous != self.workspace_head().map(|head| head.agent.as_str())
+        })
     }
 
     /// Whether the baseline must be rendered again: under different settings

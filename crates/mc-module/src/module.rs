@@ -3424,7 +3424,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // A session that so far only called tools starts
                         // afresh below, like any new one.
                         Some(existing) if existing.compacting() => {
-                            project_packs::ensure(&inner, &route, existing, true, &own).await;
+                            project_packs::ensure(&inner, &route, existing, Some(features), &own)
+                                .await;
                             existing
                                 .setup(inner.client.as_ref(), settings, &route, &request, features)
                                 .await;
@@ -3481,7 +3482,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             {
                                 fresh.restore(durable);
                             }
-                            project_packs::ensure(&inner, &route, &mut fresh, true, &own).await;
+                            project_packs::ensure(&inner, &route, &mut fresh, Some(features), &own)
+                                .await;
                             fresh
                                 .setup(inner.client.as_ref(), settings, &route, &request, features)
                                 .await;
@@ -3699,7 +3701,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             ))
                         } else {
                             if name == "ctx_memory" {
-                                project_packs::ensure(&inner, &route, session, false, &own).await;
+                                project_packs::ensure(&inner, &route, session, None, &own).await;
                                 project_packs::remember_turn_two(&inner, session, setup_stamp);
                                 timing.mark("memory_context");
                             }
@@ -4527,7 +4529,20 @@ fn start_turn_two<C: RunnerClient + Router + Send + Sync + 'static>(
         };
         // Turn two reserves and settles the project's candidate facts and
         // writes its memories; one notice after it covers all of them.
-        db.changed(crate::app_read::Change::project_memories(&job.project));
+        if let Some(project) = job.actual_project() {
+            db.changed(crate::app_read::Change::project_memories(&project));
+        } else if job.own_agent().is_some() {
+            if let Some(workspace) = job
+                .authority
+                .as_ref()
+                .and_then(|authority| authority.workspace_id.clone())
+            {
+                db.changed(crate::app_read::Change::Memories {
+                    level: "workspace".into(),
+                    owner: workspace,
+                });
+            }
+        }
         tracing::info!(
             session = %job.owner.session,
             ?outcome,

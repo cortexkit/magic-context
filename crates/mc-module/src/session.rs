@@ -379,6 +379,7 @@ pub struct Session {
     /// Whose metadata the live memory context carries. Stored context rows
     /// do not record which agent, if any, supplied that metadata.
     memory_context_agent: Option<String>,
+    pub(crate) fleet_placement: crate::memory_context::FleetPlacement,
     last_memory_context_read: Option<tokio::time::Instant>,
     /// The small pack report published in the app snapshot, not a second
     /// copy of the session's memory context.

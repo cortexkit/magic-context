@@ -4,6 +4,8 @@
 //! at `75adf757`).
 
 mod snapshot;
+mod workspace_head;
+pub(crate) use workspace_head::{FleetPlacement, WorkspaceHead};
 
 use std::time::Duration;
 

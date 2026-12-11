@@ -84,10 +84,7 @@ pub struct Request {
     /// The session's project folder, where the runner creates the
     /// summarizer's child sessions.
     pub project_root: Option<String>,
-    /// The memory level the session can write to: its project id (see
-    /// `Session::writable_memory_level`). With it and a store, the run keeps
-    /// the plugin's send and publication records, which the second turn
-    /// reads its candidate facts from.
+    /// The actual project id, if any, for child attribution.
     pub project: Option<String>,
     /// The user's `language`: the summarizer writes its prose in it.
     pub language: Option<String>,
@@ -118,6 +115,25 @@ pub struct Request {
     /// kept with the run's send record, so a later process that gives the
     /// run up gives the lift back.
     pub(crate) floor_lift: Option<super::two_pass::turn_one::FloorLift>,
+}
+
+impl Request {
+    fn own_agent(&self) -> Option<&str> {
+        let head = self.memory_context.as_ref()?.workspace_head.as_ref()?;
+        (self.project.is_none()
+            && self.memory_enabled
+            && self.agent_id.as_deref() == Some(head.agent.as_str()))
+        .then_some(head.agent.as_str())
+    }
+
+    pub(crate) fn fact_scope(&self) -> Option<std::borrow::Cow<'_, str>> {
+        if let Some(project) = &self.project {
+            return (!crate::memory_levels::is_agent_staging_key(project))
+                .then_some(project.as_str().into());
+        }
+        self.own_agent()
+            .map(|agent| crate::memory_levels::agent_staging_key(agent).into())
+    }
 }
 
 /// What a run produced.
@@ -466,7 +482,8 @@ async fn run_inner<C: RunnerClient + Router>(
                 .min(answer.max_output_tokens),
             route_key: answer.route.route_key(),
         };
-        let records = match (db, job.project.as_deref()) {
+        let scope = job.fact_scope();
+        let records = match (db, scope.as_deref()) {
             (Some(db), Some(project)) => Some(Records {
                 db,
                 project,
@@ -1291,7 +1308,7 @@ async fn summarize_on<C: RunnerClient>(
                 records
                     .db
                     .with_connection(|conn| {
-                        turn_one::allocate(
+                        turn_one::allocate_for_owner(
                             conn,
                             &turn_one::SendInput {
                                 project: records.project,
@@ -1304,6 +1321,7 @@ async fn summarize_on<C: RunnerClient>(
                                 shape: &shape,
                             },
                             now_ms(),
+                            job.own_agent(),
                         )
                     })
                     .map_err(|error| Failure::NotSent(format!("recording the send: {error}")))?,

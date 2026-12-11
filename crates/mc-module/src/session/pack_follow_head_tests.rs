@@ -41,6 +41,112 @@ fn insert(session: &Session, id: i64, category: &str, tag: &str, text: &str) {
 }
 
 #[test]
+fn workspace_head_prompt_orders_visible_owners_without_touching_other_prompts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut project, settings) = super::head_bytes_tests::head(dir.path());
+    let mut plain = project.clone();
+    plain.project = None;
+    let project_before = step(&mut project.clone(), &settings).unwrap();
+    let plain_before = step(&mut plain.clone(), &settings).unwrap();
+    let mut workspace = plain.clone();
+    workspace.agent_id = Some("agent_0000000000000002".into());
+    let mut context = coding_context();
+    context.project_id = None;
+    context.workspace_id = None;
+    context.workspace_head = Some(crate::memory_context::WorkspaceHead {
+        agent: "agent_0000000000000002".into(),
+        workspace: "wk-test".into(),
+    });
+    workspace.set_memory_context(context);
+    super::head_bytes_tests::execute(&project, "INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,importance,first_seen_at,created_at,updated_at,last_seen_at) VALUES
+        (201,'workspace','wk-test','swe:constraints','CONSTRAINTS','Retain two builds.','h201',75,1,1,1,1),
+        (202,'agent','agent_0000000000000002','swe:architecture','ARCHITECTURE','Check the cross-project timetable.','h202',75,1,1,1,1),
+        (203,'agent','agent_0000000000000003','swe:architecture','ARCHITECTURE','Another agent timetable.','h203',75,1,1,1,1),
+        (204,'agent','agent_0000000000000002','not-installed:private','PEOPLE','Hide the private timetable.','h204',75,1,1,1,1);
+        UPDATE memories SET sensitive=1 WHERE id=204;");
+    assert_eq!(step(&mut project, &settings).unwrap(), project_before);
+    assert_eq!(step(&mut plain, &settings).unwrap(), plain_before);
+
+    let rendered = step(&mut workspace, &settings).unwrap();
+    let position = |text| {
+        rendered
+            .find(text)
+            .unwrap_or_else(|| panic!("missing {text}: {rendered}"))
+    };
+    assert!(position("Prefers short answers") < position("Retain two builds"));
+    assert!(position("Retain two builds") < position("Check the cross-project timetable"));
+    assert!(rendered.contains("<agent-memory>"));
+    for excluded in [
+        "Another agent timetable",
+        "Hide the private timetable",
+        "<project-docs>",
+        "<project-memory>",
+    ] {
+        assert!(!rendered.contains(excluded), "{excluded}: {rendered}");
+    }
+}
+
+#[test]
+fn workspace_head_restore_replays_only_for_the_same_verified_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut original, settings) = super::head_bytes_tests::head(dir.path());
+    original.project = None;
+    let first = "agent_0000000000000002";
+    let second = "agent_0000000000000003";
+    super::head_bytes_tests::execute(&original, &format!("INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,importance,first_seen_at,created_at,updated_at,last_seen_at) VALUES
+        (201,'agent','{first}','swe:architecture','ARCHITECTURE','First owner private memory.','h201',80,1,1,1,1),
+        (202,'agent','{second}','swe:architecture','ARCHITECTURE','Second owner private memory.','h202',80,1,1,1,1);"));
+    let placed = |agent: &str| {
+        let mut context = coding_context();
+        context.project_id = None;
+        context.workspace_id = None;
+        context.workspace_head = Some(crate::memory_context::WorkspaceHead {
+            agent: agent.into(),
+            workspace: "wk-test".into(),
+        });
+        context
+    };
+    original.agent_id = Some(first.into());
+    original.set_memory_context(placed(first));
+    let saved = step(&mut original, &settings).unwrap();
+    assert!(saved.contains("First owner private memory"));
+    let durable = original.durable();
+    let restored = |agent: Option<&str>| {
+        let (mut session, _, _, _, _) = super::fixture();
+        session.project = None;
+        session.db = original.db.clone();
+        session.load_summaries();
+        session.restore(durable.clone());
+        session.agent_id = agent.map(str::to_owned);
+        if let Some(agent) = agent {
+            session.set_memory_context(placed(agent));
+        }
+        // The runner reports the same previously applied view at Setup.
+        session.latest = original.latest.clone();
+        session.latest_unknown = false;
+        session.index = original.index.clone();
+        session.index_ready = true;
+        session
+    };
+    let mut same = restored(Some(first));
+    assert!(!same.head_shape_changed(&settings));
+    assert!(step(&mut same, &settings).is_none());
+    assert_eq!(
+        serde_json::to_string(same.latest.as_ref().unwrap()).unwrap(),
+        saved
+    );
+    for next in [None, Some(second)] {
+        let mut session = restored(next);
+        assert!(session.head_shape_changed(&settings));
+        let head = Session::at_fold_time(FOLD_CLOCK, || session.render_head(&settings));
+        let wire = serde_json::to_string(&head).unwrap();
+        assert!(!wire.contains("First owner private memory"), "{wire}");
+        assert!(wire.contains("Prefers short answers"));
+        assert_eq!(wire.contains("Second owner private memory"), next.is_some());
+    }
+}
+
+#[test]
 fn probe_pack_change_serves_identical_view_bytes_until_a_fold() {
     let control_dir = tempfile::tempdir().unwrap();
     let changed_dir = tempfile::tempdir().unwrap();

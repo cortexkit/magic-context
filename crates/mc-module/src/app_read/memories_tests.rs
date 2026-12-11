@@ -901,6 +901,34 @@ fn facts_page_lists_the_queue_in_order_and_leaves_settled_facts_out() {
 }
 
 #[test]
+fn workspace_head_staging_is_never_an_app_project_fact_queue() {
+    let fixture = Fixture::new();
+    let mut replica = fixture.replica();
+    let scope = crate::memory_levels::agent_staging_key("agent_0000000000000002");
+    let conn = fixture.context();
+    conn.execute(
+        "INSERT INTO memory_publications(publication_id,project_path,source_session_id) VALUES
+        ('own-pub',?1,'own-chat')",
+        [&scope],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO memory_pending_facts(project_path,publication_id,fact_index,category,content) VALUES
+        (?1,'own-pub',0,'CONSTRAINTS','A private workspace head fact.')", [&scope]).unwrap();
+    replica.session_seen(
+        super::fixture_tests::head(),
+        scope.clone(),
+        "/work/legacy-route".into(),
+        "head".into(),
+    );
+    assert_eq!(
+        read(&mut replica, "facts.page", json!({"project":scope}))
+            .unwrap_err()
+            .code,
+        "project_unknown"
+    );
+}
+
+#[test]
 fn facts_page_filters_and_pages_by_the_sessions_page_identity() {
     let fixture = Fixture::new();
     let conn = fixture.context();

@@ -186,6 +186,57 @@ async fn sends_of(job: Request) -> Value {
 }
 
 #[tokio::test]
+async fn workspace_head_first_turn_extracts_facts_without_changing_other_requests() {
+    const AGENT: &str = "agent_0000000000000002";
+    let plain = account_wait_send_tests::job();
+    let plain_bytes = sends_of(plain.clone()).await;
+    assert!(plain_bytes.to_string().contains("fact_extraction"));
+    let mut unplaced = plain.clone();
+    unplaced.agent_id = Some(AGENT.into());
+    assert_eq!(sends_of(unplaced).await, plain_bytes);
+
+    let mut project = project_job();
+    project.memory_enabled = true;
+    let project_bytes = sends_of(project.clone()).await;
+    assert!(!project_bytes.to_string().contains("<fact_extraction>"));
+    project.agent_id = Some(AGENT.into());
+    assert_eq!(sends_of(project).await, project_bytes);
+
+    let mut head = plain;
+    let mut context = crate::memory_profile::resolve(
+        &crate::memory_context::ContextAnswer::NotAnswering,
+        &crate::memory_context::ContextAnswer::NotAnswering,
+        &[],
+    );
+    context.workspace_head = Some(crate::memory_context::WorkspaceHead {
+        agent: AGENT.into(),
+        workspace: "wk-summary".into(),
+    });
+    head.agent_id = Some(AGENT.into());
+    head.memory_context = Some(context);
+    head.memory_enabled = true;
+    head.auto_promote = true;
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let client = Client::new(true);
+    let summarized = run(&client, Some(&db), &head).await.unwrap().unwrap();
+    let publication = summarized.publication.unwrap();
+    assert_eq!(
+        publication.project,
+        crate::memory_levels::agent_staging_key(AGENT)
+    );
+    assert!(summarized.continuation.is_some());
+    let sends = client.sends.lock().unwrap();
+    assert!(sends.iter().all(|(_, request)| !request
+        .prompt
+        .as_deref()
+        .unwrap()
+        .contains("<fact_extraction>")));
+    let owner = db.with_connection(|db| db.query_row("SELECT json_extract(request_json,'$.agentMemoryOwner') FROM memory_stage_attempts WHERE stage='turn_one'", [], |row| row.get::<_, String>(0))).unwrap();
+    assert_eq!(owner, AGENT);
+}
+
+#[tokio::test]
 async fn a_two_turn_first_turn_sends_the_recorded_bytes() {
     let mut memory_on = project_job();
     memory_on.memory_enabled = true;

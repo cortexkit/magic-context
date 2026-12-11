@@ -126,6 +126,7 @@ fn linear_decay(rank: usize, total: usize) -> f64 {
 pub enum MemoryLevel {
     Project,
     Workspace,
+    Agent,
 }
 
 /// Whose memories `ctx_search` reads for one session: the project-level
@@ -141,21 +142,23 @@ pub struct MemoryOwners<'a> {
     /// The session's current workspace, from its memory context; `None`
     /// when it is in none.
     pub workspace: Option<&'a str>,
+    pub agent: Option<&'a str>,
     pub reader: &'a super::MemoryReader,
 }
 
 impl MemoryOwners<'_> {
     /// Whether these owners could own any memory.
     pub fn any(&self) -> bool {
-        self.project.is_some() || self.workspace.is_some()
+        self.project.is_some() || self.workspace.is_some() || self.agent.is_some()
     }
 }
 
 /// The condition a `memories` row aliased `m` meets when one of
 /// [`MemoryOwners`] owns it, with the project bound to `?1` and the
-/// workspace to `?2`. An owner bound as NULL matches no row.
+/// workspace to `?2` and agent to `?3`. NULL matches no owner.
 const OWNED_BY: &str = "((m.level = 'project' AND m.owner_id = ?1)
-    OR (m.level = 'workspace' AND m.owner_id = ?2))";
+    OR (m.level = 'workspace' AND m.owner_id = ?2)
+    OR (m.level = 'agent' AND m.owner_id = ?3))";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MemoryHit {
@@ -191,22 +194,28 @@ fn searchable_memories_inner(
     owners: MemoryOwners<'_>,
     reader: Option<&super::MemoryReader>,
 ) -> rusqlite::Result<Vec<SearchMemory>> {
-    let visibility = reader.map_or("", |_| "AND mc_memory_visible(m.category, m.sensitive, ?4)");
+    let visibility = reader.map_or("", |_| "AND mc_memory_visible(m.category, m.sensitive, ?5)");
     let mut statement = conn.prepare_cached(&format!(
         "SELECT m.id, m.origin_category, m.content, m.created_at, m.level FROM memories m
           WHERE {OWNED_BY} AND m.status IN ('active', 'permanent')
-            AND (m.expires_at IS NULL OR m.expires_at > ?3)
+            AND (m.expires_at IS NULL OR m.expires_at > ?4)
             {visibility}"
     ))?;
     let chain = reader.map(super::MemoryReader::sql_arg);
-    let binds: [&dyn rusqlite::ToSql; 4] = [&owners.project, &owners.workspace, &now_ms(), &chain];
-    let rows = statement.query_map(&binds[..if chain.is_some() { 4 } else { 3 }], |row| {
+    let binds: [&dyn rusqlite::ToSql; 5] = [
+        &owners.project,
+        &owners.workspace,
+        &owners.agent,
+        &now_ms(),
+        &chain,
+    ];
+    let rows = statement.query_map(&binds[..if chain.is_some() { 5 } else { 4 }], |row| {
         Ok(SearchMemory {
             id: row.get(0)?,
-            level: if row.get::<_, String>(4)? == "workspace" {
-                MemoryLevel::Workspace
-            } else {
-                MemoryLevel::Project
+            level: match row.get::<_, String>(4)?.as_str() {
+                "workspace" => MemoryLevel::Workspace,
+                "agent" => MemoryLevel::Agent,
+                _ => MemoryLevel::Project,
             },
             category: row.get(1)?,
             content: row.get(2)?,
@@ -280,20 +289,21 @@ fn memory_fts_ids(
 ) -> Vec<i64> {
     let read = || -> rusqlite::Result<Vec<i64>> {
         let visibility =
-            reader.map_or("", |_| "AND mc_memory_visible(m.category, m.sensitive, ?8)");
+            reader.map_or("", |_| "AND mc_memory_visible(m.category, m.sensitive, ?9)");
         let mut statement = conn.prepare_cached(&format!(
             "SELECT m.id FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid
               WHERE {OWNED_BY} AND m.status IN ('active','permanent')
-                AND (m.expires_at IS NULL OR m.expires_at > ?3)
-                AND m.created_at BETWEEN ?4 AND ?5 AND memories_fts MATCH ?6
+                 AND (m.expires_at IS NULL OR m.expires_at > ?4)
+                 AND m.created_at BETWEEN ?5 AND ?6 AND memories_fts MATCH ?7
                 {visibility}
-              ORDER BY bm25(memories_fts), m.updated_at DESC, m.id ASC LIMIT ?7"
+               ORDER BY bm25(memories_fts), m.updated_at DESC, m.id ASC LIMIT ?8"
         ))?;
         let (from, to) = dates.map_or((i64::MIN, i64::MAX), |dates| (dates.from, dates.to));
         let chain = reader.map(super::MemoryReader::sql_arg);
-        let binds: [&dyn rusqlite::ToSql; 8] = [
+        let binds: [&dyn rusqlite::ToSql; 9] = [
             &owners.project,
             &owners.workspace,
+            &owners.agent,
             &now_ms(),
             &from,
             &to,
@@ -301,7 +311,7 @@ fn memory_fts_ids(
             &(limit as i64),
             &chain,
         ];
-        let rows = statement.query_map(&binds[..if chain.is_some() { 8 } else { 7 }], |row| {
+        let rows = statement.query_map(&binds[..if chain.is_some() { 9 } else { 8 }], |row| {
             row.get(0)
         })?;
         rows.collect()
@@ -416,6 +426,7 @@ pub(super) fn search_frozen_memories(
         MemoryOwners {
             project: Some(project),
             workspace: None,
+            agent: None,
             reader: &Default::default(),
         },
         query,

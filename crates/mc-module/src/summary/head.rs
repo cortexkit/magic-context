@@ -368,6 +368,9 @@ impl<'de> Deserialize<'de> for SummaryItems {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shape {
     pub memory_enabled: bool,
+    /// The verified owner of the agent-memory block, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_memory_owner: Option<String>,
     pub memory_budget_tokens: u64,
     pub history_budget_tokens: u64,
     /// The configured `history_budget_percentage`, in basis points. Absent
@@ -410,6 +413,7 @@ impl Shape {
                     (Some(old), Some(new)) if old != new
                 ));
         self.memory_enabled != now.memory_enabled
+            || self.agent_memory_owner != now.agent_memory_owner
             || memory_blocks_changed
             || matches!(
                 (self.history_budget_percentage_bp, now.history_budget_percentage_bp),
@@ -522,7 +526,7 @@ pub(crate) fn fold_with_run(
         sections.push(blocks.user_profile);
     }
     sections.push(history.block);
-    for block in [blocks.workspace, blocks.project] {
+    for block in [blocks.workspace, blocks.project, blocks.agent] {
         if !block.is_empty() {
             sections.push(block);
         }

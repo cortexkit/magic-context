@@ -33,11 +33,16 @@ enum Level {
     Project,
     Workspace,
     Global,
+    Agent,
 }
 
 /// A write's level: the project when the argument is absent or empty.
-fn level(input: &Value) -> Result<Level, String> {
+fn level(input: &Value, who: &Writer) -> Result<Level, String> {
     match text(input, "level") {
+        None if who.own_agent().is_some() => Ok(Level::Agent),
+        Some("project") if who.own_agent().is_some() => Err(
+            "Error: A workspace head has no project; omit the level to save its own memory.".into(),
+        ),
         None | Some("project") => Ok(Level::Project),
         Some("workspace") => Ok(Level::Workspace),
         Some("global") => Ok(Level::Global),
@@ -269,7 +274,7 @@ pub(crate) fn call_as(
                 .ok_or("Error: 'content' is required when action is 'write'.")?;
             let category = text(input, "category")
                 .ok_or("Error: 'category' is required when action is 'write'.")?;
-            let level = level(input)?;
+            let level = level(input, who)?;
             let categories = who.categories();
             if let Some(reason) = categories.refused() {
                 return Err(no_profile(reason, "memory was not saved"));
@@ -283,19 +288,29 @@ pub(crate) fn call_as(
                 ));
             }
             match level {
-                Level::Project => {
+                Level::Project | Level::Agent => {
+                    let (save_level, changed) = match who.own_agent() {
+                        Some(agent) => (
+                            SaveLevel::Agent,
+                            Change::Memories {
+                                level: "agent".into(),
+                                owner: agent.into(),
+                            },
+                        ),
+                        None => (SaveLevel::Project, Change::project_memories(who.project)),
+                    };
                     let receipt = memory_writes::save_at_as(
                         conn,
                         who,
-                        SaveLevel::Project,
+                        save_level,
                         category,
                         content,
                         Some(reader),
                     )
                     .map_err(store)?;
                     Ok(Reply {
-                        text: saved(&receipt, category, Level::Project),
-                        changed: vec![Change::project_memories(who.project)],
+                        text: saved(&receipt, category, level),
+                        changed: vec![changed],
                     })
                 }
                 Level::Workspace => write_workspace(conn, who, category, content, reader),
@@ -406,7 +421,7 @@ fn write_workspace(
         && who
             .authority
             .is_some_and(|authority| authority.project_id.is_some());
-    if !project {
+    if !project && who.own_agent().is_none() {
         return Err(
             "Error: A workspace memory needs the session's project, and this session has none; memory was not saved."
                 .into(),

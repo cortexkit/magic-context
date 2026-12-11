@@ -534,7 +534,7 @@ impl Session {
             from,
             until,
             project_root: self.workdir.clone(),
-            project: self.writable_memory_level().map(str::to_owned),
+            project: self.project.as_ref().map(|project| project.id.clone()),
             summaries: self.summaries.clone(),
             language: settings.language.clone(),
             memory_enabled,
@@ -566,7 +566,7 @@ impl Session {
         }
         let db = self.db.clone()?;
         // Only a session with a memory level keeps send records.
-        self.writable_memory_level()?;
+        let scope = self.writable_memory_level()?;
         let from = self.summarized_through().map_or(1, |ordinal| ordinal + 1);
         let prompts =
             crate::summary::prompts::SummaryPrompts::for_context(self.memory_context.as_ref())
@@ -586,6 +586,12 @@ impl Session {
                 return None;
             }
         };
+        if !follow.matches_memory_scope(
+            &scope,
+            self.workspace_head().map(|head| head.agent.as_str()),
+        ) {
+            return None;
+        }
         let (first, last) = follow.chunk();
         let emergency = follow.emergency();
         // The run is in flight and nothing else changes yet: what starting a
@@ -1234,10 +1240,7 @@ impl Session {
                         .memory_context
                         .as_ref()
                         .and_then(|context| context.project_id.clone()),
-                    workspace_id: self
-                        .memory_context
-                        .as_ref()
-                        .and_then(|context| context.workspace_id.clone()),
+                    workspace_id: self.memory_workspace().map(str::to_owned),
                 }
             })
             .collect();
@@ -1355,7 +1358,7 @@ impl Session {
     ) -> Option<crate::summary::two_pass::turn_two::Job> {
         Some(crate::summary::two_pass::turn_two::Job {
             owner: self.key.clone(),
-            project: self.writable_memory_level()?.to_owned(),
+            project: self.writable_memory_level()?,
             project_root: self.workdir.clone(),
             continuation,
             memory_enabled: self.memory_admissions(settings),
@@ -1390,7 +1393,10 @@ impl Session {
         let (stage, continuation) = crate::summary::two_pass::turn_two::held_at_activity(
             self.db.as_ref()?,
             &self.key,
-            self.writable_memory_level()?,
+            (
+                &self.writable_memory_level()?,
+                self.workspace_head().map(|head| head.agent.as_str()),
+            ),
             self.workdir.as_deref(),
             digest,
             || {

@@ -196,6 +196,19 @@ impl Follow {
         self.record.send.chunk
     }
 
+    pub(crate) fn matches_memory_scope(&self, scope: &str, agent: Option<&str>) -> bool {
+        let stage: Value = serde_json::from_str(&self.record.send.stage_key).unwrap_or_default();
+        let stored = stage[0].as_str();
+        if crate::memory_levels::is_agent_staging_key(scope)
+            || stored.is_some_and(crate::memory_levels::is_agent_staging_key)
+        {
+            return stored == Some(scope)
+                && agent.is_some()
+                && self.record.agent_memory_owner.as_deref() == agent;
+        }
+        true
+    }
+
     /// The validation options the reply was asked under.
     pub(crate) fn emergency(&self) -> bool {
         self.shape.emergency
@@ -895,7 +908,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
         &reply.text,
         asked,
         Some(record.send.clone()),
-        job.project.as_deref(),
+        job.fact_scope().as_deref(),
         telemetry,
     ) else {
         return after.give_up(client, "reply_invalid").await;

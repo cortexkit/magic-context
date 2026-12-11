@@ -53,6 +53,56 @@ const WRITTEN_BY_THE_DELETE: &[&str] = &[
 ];
 
 #[test]
+fn workspace_head_retire_deletes_only_its_owned_memories_and_staged_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = seeded(dir.path());
+    let target = everything(HARNESS, GONE);
+    let actor = target.agent;
+    let key = crate::memory_levels::agent_staging_key(actor);
+    conn.execute("INSERT INTO memories(id,level,owner_id,category,origin_category, content,normalized_hash,
+        source_agent_id,first_seen_at,created_at,updated_at,last_seen_at) VALUES
+        (901,'agent',?1,'swe:architecture','ARCHITECTURE','Retire this one.','h901','another-writer',1,1,1,1),
+        (902,'agent','another-agent','swe:architecture','ARCHITECTURE','Keep the other owner.','h902',?1,1,1,1,1),
+        (903,'workspace',?1,'swe:architecture','ARCHITECTURE','Keep the workspace.','h903',?1,1,1,1,1),
+        (904,'project',?1,'swe:architecture','ARCHITECTURE','Keep the project.','h904',?1,1,1,1,1)", [actor]).unwrap();
+    conn.execute(
+        "INSERT INTO memory_publications(publication_id,project_path,source_session_id) VALUES
+        ('agent-publication',?1,'another-chat'), ('legacy-project-publication',?1,'another-chat')",
+        [&key],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO memory_pending_facts(project_path,publication_id,fact_index,category,content) VALUES
+        (?1,'agent-publication',0,'CONSTRAINTS','Remove this pending fact.'),
+        (?1,'legacy-project-publication',0,'CONSTRAINTS','Keep the legacy project fact.')", [&key]).unwrap();
+    conn.execute("INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,session_id,carrier,state,request_json,started_at) VALUES
+        ('agent-attempt',?1,'agent-publication',1,'turn_one','another-chat','ck-mc:mock','published',json_object('agentMemoryOwner',?2),1),
+        ('legacy-attempt',?1,'legacy-project-publication',1,'turn_one','another-chat','ck-mc:mock','published','{}',1)", rusqlite::params![key, actor]).unwrap();
+
+    delete_session(&mut conn, target).unwrap();
+    let memories = conn
+        .prepare("SELECT id FROM memories WHERE id BETWEEN 901 AND 904 ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(memories, [902, 903, 904]);
+    let facts = conn
+        .prepare("SELECT publication_id FROM memory_pending_facts WHERE project_path = ?1")
+        .unwrap()
+        .query_map([&key], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(facts, ["legacy-project-publication"]);
+    let tombstones: i64 = conn.query_row("SELECT count(*) FROM replica_outbox WHERE kind='memory' AND local_id=901 AND change='delete'", [], |row| row.get(0)).unwrap();
+    assert_eq!(
+        tombstones, 0,
+        "agent memories are local until the shared subject is defined"
+    );
+}
+
+#[test]
 fn a_retire_deletes_the_sessions_rows_and_keeps_project_property_and_other_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = seeded(dir.path());

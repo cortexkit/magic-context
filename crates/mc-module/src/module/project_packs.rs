@@ -191,13 +191,17 @@ pub(super) fn turn_two_recovery<C>(
 ) -> RecoveryFence {
     let owner = session.key();
     let path = session.memory_folder();
+    let workspace_head = session
+        .workspace_head()
+        .is_some_and(|head| crate::memory_levels::agent_staging_key(&head.agent) == project);
     let folders = inner.session_folders.lock().expect("session folders");
     let stamp = folders
         .get(owner)
         .filter(|folder| {
             folder.setup == setup
-                && Some(folder.path.as_str()) == path
-                && matches!(&folder.scope, Scope::Project(id) if id == project)
+                && (workspace_head
+                    || (Some(folder.path.as_str()) == path
+                        && matches!(&folder.scope, Scope::Project(id) if id == project)))
         })
         .map(|folder| folder.stamp);
     RecoveryFence::new(
@@ -541,9 +545,10 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
     inner: &Inner<C>,
     route: &Route,
     session: &mut Session,
-    at_setup: bool,
+    setup: Option<crate::preset::Features>,
     worker: &tokio::sync::mpsc::WeakUnboundedSender<Job>,
 ) {
+    let at_setup = setup.is_some();
     let first = !session.has_memory_context();
     if first {
         if let Some(mut context) = inner
@@ -565,6 +570,12 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
             .lock()
             .expect("context reads")
             .contains(&route.session);
+    let had_workspace_head = session
+        .current_memory_context()
+        .is_some_and(|context| context.workspace_head.is_some());
+    if !at_setup && had_workspace_head {
+        return;
+    }
     if (!at_setup && !first_read && !session.memory_context_needs_resolve())
         || !session.begin_memory_context_read(at_setup || first_read)
     {
@@ -580,7 +591,18 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
         // a different scope on a route that has not set this worker up.
         (session.memory_folder(), session.config_project_id())
     };
-    let Some(folder) = folder else { return };
+    let folder = folder.map(str::to_owned);
+    let stamped = stamped.map(str::to_owned);
+    let stamped = stamped.as_deref();
+    let reserved_project = stamped.filter(|id| crate::memory_levels::is_agent_staging_key(id));
+    if let Some(project) = reserved_project.filter(|_| at_setup) {
+        session
+            .fleet_placement
+            .reject_project(&route.session, project);
+    }
+    if folder.is_none() && !at_setup {
+        return;
+    }
     let keep_live_pack = at_setup && !first && session.config_project_id() == stamped;
     if first_read {
         inner
@@ -597,10 +619,41 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
                 .current_memory_context()
                 .is_none_or(|context| context.session_read_incomplete)
     });
-    let (answer, agent) = tokio::join!(
-        memory_context::read_project(inner.client.as_ref(), &route.session, folder),
+    let (mut answer, agent, head) = tokio::join!(
+        async {
+            match folder.as_deref() {
+                Some(folder) => {
+                    memory_context::read_project(inner.client.as_ref(), &route.session, folder)
+                        .await
+                }
+                None => ContextAnswer::NotAnswering,
+            }
+        },
         memory_context::read_agent(inner.client.as_ref(), &route.session, lookup_agent),
+        async {
+            if at_setup {
+                session
+                    .fleet_placement
+                    .at_setup(
+                        inner.client.as_ref(),
+                        &route.session,
+                        route.agent_id.as_deref(),
+                    )
+                    .await
+            } else {
+                None
+            }
+        },
     );
+    let head =
+        head.filter(|_| stamped.is_none() && setup.is_some_and(|features| features.summarizer));
+    if head.is_some() || reserved_project.is_some() {
+        // A registered project under the working folder does not supply a
+        // workspace head's pack, owner, or authority.
+        answer = ContextAnswer::NotAnswering;
+    } else if folder.is_none() && !had_workspace_head {
+        return;
+    }
     // A folder may have been reassigned before this route is stamped again.
     // Its new project's pack cannot authorize writes to the former project.
     let answer = match &answer {
@@ -611,7 +664,12 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
         }
         _ => answer,
     };
-    if !matches!(&answer, ContextAnswer::Answer(_)) && session.has_memory_context() {
+    if !matches!(&answer, ContextAnswer::Answer(_))
+        && session.has_memory_context()
+        && head.is_none()
+        && !had_workspace_head
+        && reserved_project.is_none()
+    {
         return;
     }
     let (mut context, load) = project::prepare(answer, stamped);
@@ -629,6 +687,10 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
         context.session_read_incomplete = false;
     }
     memory_context::apply_agent(&mut context, lookup_agent.is_some(), agent);
+    if let Some(head) = head.filter(|_| !context.agent_gone) {
+        context.profile.state = "resolved".into();
+        context.workspace_head = Some(head);
+    }
     let apply = |session: &mut Session, outcome| {
         if lookup_agent.is_some() {
             session.note_memory_context_agent(lookup_agent);

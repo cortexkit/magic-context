@@ -574,6 +574,7 @@ fn scope<'a>(
         session,
         project: None,
         workspace: None,
+        agent: None,
         memory_reader: Default::default(),
         cutoff: i64::MAX,
         visible_messages: None,

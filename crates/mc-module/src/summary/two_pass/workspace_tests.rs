@@ -152,6 +152,110 @@ pub(super) fn reply(decision: Value) -> Value {
     json!({"result": {"step": "turn_two", "decisions": [decision]}})
 }
 
+#[tokio::test]
+async fn workspace_head_facts_choose_own_or_shared_memory_and_not_a_project() {
+    const AGENT: &str = "agent_0000000000000002";
+    const TEAM: &str = "wk-summary";
+    let staging = crate::memory_levels::agent_staging_key(AGENT);
+    for shared in [false, true] {
+        let (_dir, db, _, _) = store(TEAM);
+        db.with_connection(|conn| {
+            conn.execute("UPDATE memory_publications SET project_path=?1", [&staging])?;
+            conn.execute("UPDATE memory_pending_facts SET project_path=?1", [&staging])?;
+            conn.execute("INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,session_id,carrier,state,request_json,started_at) VALUES
+                ('first', ?1,'publication',1,'turn_one','head','ck-mc:runner','published',json_object('agentMemoryOwner',?2),1)", params![staging, AGENT])?;
+            conn.execute("INSERT INTO memory_publications(publication_id,project_path,source_session_id,commit_order,committed_at) VALUES
+                ('old-project',?1,'older-project-chat',2,1)", [&staging])?;
+            conn.execute("INSERT INTO memory_pending_facts(project_path,publication_id,fact_index,category,content) VALUES
+                (?1,'old-project',0,'CONSTRAINTS','Do not read a legacy project fact.')", [&staging])?;
+            conn.execute("INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,sensitive,first_seen_at,created_at,updated_at,last_seen_at) VALUES
+                (41,'agent',?1,'swe:constraints','CONSTRAINTS','Releases need two reviewers before shipping.', 's41',0,1,1,1,1),
+                (42,'agent',?1,'unloaded:people','PEOPLE','Releases need two private reviewers.', 's42',1,1,1,1,1)", [AGENT])?;
+            Ok::<_, rusqlite::Error>(())
+        }).unwrap();
+        let mut context = crate::memory_profile::resolve(
+            &crate::memory_context::ContextAnswer::NotAnswering,
+            &crate::memory_context::ContextAnswer::NotAnswering,
+            &[],
+        );
+        context.workspace_head = Some(crate::memory_context::WorkspaceHead {
+            agent: AGENT.into(),
+            workspace: TEAM.into(),
+        });
+        let mut job = job(Authority::from_context(&context));
+        job.project = staging.clone();
+        job.agent_id = Some(AGENT.into());
+        job.continuation.prompts =
+            crate::summary::prompts::SummaryPrompts::for_context(Some(&context)).unwrap();
+        let mut decision = json!({"action":"new"});
+        if shared {
+            decision["level"] = json!("workspace");
+        }
+        let client = client(
+            Some(entorhinal(TEAM, &["one", "two"])),
+            Some(reply(decision)),
+        );
+        run(&client, &db, &job).await;
+        let id = fact(&db).2.unwrap();
+        let expected = if shared {
+            ("workspace", TEAM)
+        } else {
+            ("agent", AGENT)
+        };
+        let (level, owner, source, _) = memory(&db, id);
+        assert_eq!(
+            (level.as_str(), owner.as_str(), source),
+            (expected.0, expected.1, None)
+        );
+        let (prompt, request) = sent(&client, &db);
+        assert!(
+            prompt.contains("workspace head with no project")
+                && prompt.contains("holds for every one"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("before shipping") && prompt.contains("in every repository"),
+            "{prompt}"
+        );
+        for excluded in ["before tagging", "private reviewers", "legacy project fact"] {
+            assert!(!prompt.contains(excluded), "{excluded}: {prompt}");
+        }
+        assert_eq!(request["agentMemoryOwner"], json!(AGENT));
+    }
+}
+
+#[tokio::test]
+async fn workspace_head_stages_are_only_recovered_by_their_active_session() {
+    let (_dir, db, _, _) = store("wk-upkeep");
+    let scope = crate::memory_levels::agent_staging_key("agent_0000000000000002");
+    db.with_connection(|conn| conn.execute("INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,session_id,carrier,state,request_json,started_at) VALUES
+        ('own-stage',?1,'publication',1,'turn_two','own-chat','ck-mc:runner','replied','{}',1),
+        ('project-stage','project','publication',1,'turn_two','project-chat','ck-mc:runner','replied','{}',1)", [&scope])).unwrap();
+    let visited = std::cell::RefCell::new(Vec::new());
+    sweep::<Client>(
+        &db,
+        crate::memory_writes::now_ms(),
+        Arc::default(),
+        |_, project| {
+            visited.borrow_mut().push(project.to_owned());
+            None
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(visited.into_inner(), ["project"]);
+    let state: String = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT state FROM memory_stage_attempts WHERE stage_key='own-stage'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(state, "replied");
+}
+
 /// A request without the rule is the one sent before the workspace level
 /// existed: a project in no workspace, a workspace of one project, and a
 /// workspace Entorhinal says nothing about all send the same bytes, which
@@ -394,12 +498,32 @@ fn a_source_is_in_scope_at_its_own_level() {
         status: "active".into(),
         content: String::new(),
     };
-    assert!(gates::in_scope(&source("project", "p"), "p", None));
-    assert!(!gates::in_scope(&source("project", "q"), "p", Some("w")));
-    assert!(gates::in_scope(&source("workspace", "w"), "p", Some("w")));
-    assert!(!gates::in_scope(&source("workspace", "w"), "p", None));
-    assert!(!gates::in_scope(&source("workspace", "v"), "p", Some("w")));
-    assert!(!gates::in_scope(&source("global", "p"), "p", Some("w")));
+    assert!(gates::in_scope(&source("project", "p"), "p", None, None));
+    assert!(!gates::in_scope(
+        &source("project", "q"),
+        "p",
+        Some("w"),
+        None
+    ));
+    assert!(gates::in_scope(
+        &source("workspace", "w"),
+        "p",
+        Some("w"),
+        None
+    ));
+    assert!(!gates::in_scope(&source("workspace", "w"), "p", None, None));
+    assert!(!gates::in_scope(
+        &source("workspace", "v"),
+        "p",
+        Some("w"),
+        None
+    ));
+    assert!(!gates::in_scope(
+        &source("global", "p"),
+        "p",
+        Some("w"),
+        None
+    ));
     assert!(gates::mixed_levels(&[
         source("project", "p"),
         source("workspace", "w")

@@ -628,6 +628,7 @@ fn scope<'a>(
         session: case.session,
         project: Some(PROJECT),
         workspace: None,
+        agent: None,
         memory_reader: Default::default(),
         cutoff: case.cutoff,
         visible_messages: case.visible.clone(),
@@ -664,6 +665,7 @@ fn lanes(
     let owners = sources::MemoryOwners {
         project: Some(PROJECT),
         workspace: None,
+        agent: None,
         reader: &Default::default(),
     };
     let (_, took) = timed(|| sources::searchable_memories(conn, owners).unwrap().len());

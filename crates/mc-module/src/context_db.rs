@@ -877,7 +877,9 @@ impl ContextDb {
             );
         }
         let candidates = committed.map_or(0, |committed| committed.candidates);
-        if let Some(publication) = publication.filter(|_| candidates > 0) {
+        if let Some(publication) = publication.filter(|publication| {
+            candidates > 0 && !crate::memory_levels::is_agent_staging_key(&publication.project)
+        }) {
             self.changed(crate::app_read::Change::project_memories(
                 &publication.project,
             ));

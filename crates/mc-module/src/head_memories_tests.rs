@@ -293,6 +293,7 @@ fn review_the_memory_format_alone_does_not_fold_a_head_with_memory_off() {
     use crate::summary::head::{Baseline, Shape, MEMORY_FORMAT};
     let rendered = Shape {
         memory_enabled: false,
+        agent_memory_owner: None,
         memory_budget_tokens: 4_000,
         history_budget_tokens: 9_652,
         history_budget_percentage_bp: Some(1_500),

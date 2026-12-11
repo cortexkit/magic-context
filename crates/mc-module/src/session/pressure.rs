@@ -63,7 +63,7 @@ impl Session {
         // the signed thinking the model just paid for. The change is found
         // again on the next pass. A head made stale by an undo or a restore
         // can't wait: it shows history that no longer holds.
-        if !fold_held && self.head_shape_changed(settings) {
+        if self.agent_head_owner_changed() || (!fold_held && self.head_shape_changed(settings)) {
             self.fold_due = true;
             self.head_stale = true;
         }

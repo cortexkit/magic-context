@@ -30,6 +30,9 @@ pub struct MemoryContext {
     pub category_ids: Option<std::collections::BTreeMap<String, String>>,
     pub project_id: Option<String>,
     pub workspace_id: Option<String>,
+    /// Own-memory authority comes from this process's Setup, not a saved pack.
+    #[serde(skip)]
+    pub(crate) workspace_head: Option<crate::memory_context::WorkspaceHead>,
     pub domain: Option<String>,
     pub members_digest: Option<String>,
     pub stamp: Value,
@@ -81,6 +84,7 @@ impl MemoryContext {
             && self.category_ids == other.category_ids
             && self.project_id == other.project_id
             && self.workspace_id == other.workspace_id
+            && self.workspace_head == other.workspace_head
             && self.domain == other.domain
             && self.agent_gone == other.agent_gone
             && self.session_read_incomplete == other.session_read_incomplete
@@ -106,6 +110,7 @@ pub(crate) fn resolve(
         category_ids: Some(Default::default()),
         project_id: None,
         workspace_id: None,
+        workspace_head: None,
         domain: None,
         members_digest: None,
         stamp: Value::Null,

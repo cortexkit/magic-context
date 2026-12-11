@@ -17,6 +17,19 @@ pub struct Owner {
     pub id: String,
 }
 
+const AGENT_STAGE_PREFIX: &str = "agent:";
+
+/// Summary staging predates agent memory and requires a project key. Keep
+/// agent work in a separate namespace; only verified fleet placement, never
+/// this key, authorizes reads or writes for the agent.
+pub(crate) fn agent_staging_key(agent: &str) -> String {
+    format!("{AGENT_STAGE_PREFIX}{agent}")
+}
+
+pub(crate) fn is_agent_staging_key(key: &str) -> bool {
+    key.starts_with(AGENT_STAGE_PREFIX)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OriginProfile {
     pub name: String,
@@ -35,6 +48,7 @@ pub struct OriginProfile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Authority {
     pub project_id: Option<String>,
+    pub(crate) agent_id: Option<String>,
     /// Entorhinal's id for the workspace the session's project belongs to:
     /// the owner of the session's workspace memories. `None` when the project
     /// is in no workspace.
@@ -82,7 +96,15 @@ impl Authority {
             .flatten();
         Some(Self {
             project_id: context.project_id.clone(),
-            workspace_id: context.workspace_id.clone(),
+            agent_id: context
+                .workspace_head
+                .as_ref()
+                .map(|head| head.agent.clone()),
+            workspace_id: context
+                .workspace_head
+                .as_ref()
+                .map(|head| head.workspace.clone())
+                .or_else(|| context.workspace_id.clone()),
             profile,
             state,
             snapshot_digest: context.snapshot_digest.clone(),
@@ -103,6 +125,30 @@ impl Authority {
         self.category_levels
             .get(category_id)
             .is_some_and(|levels| levels.iter().any(|allowed| allowed == level))
+    }
+
+    pub(crate) fn own_agent(&self) -> Option<&str> {
+        self.agent_id
+            .as_deref()
+            .filter(|_| self.project_id.is_none())
+    }
+
+    pub(crate) fn staged_agent(&self, key: &str) -> Option<&str> {
+        self.own_agent()
+            .filter(|agent| agent_staging_key(agent) == key)
+    }
+}
+
+pub(crate) fn default_owner(project: &str, agent: Option<&str>) -> Owner {
+    match agent {
+        Some(agent) => Owner {
+            kind: "agent".into(),
+            id: agent.into(),
+        },
+        None => Owner {
+            kind: "project".into(),
+            id: project.into(),
+        },
     }
 }
 
@@ -338,11 +384,17 @@ impl NewRow {
         category_id: String,
         expiry: Expiry,
     ) -> rusqlite::Result<Self> {
-        let owner = owner.cloned().unwrap_or_else(|| Owner {
-            kind: "project".into(),
-            id: project.to_owned(),
-        });
-        if !matches!(owner.kind.as_str(), "project" | "workspace") {
+        let agent = placer.authority.and_then(Authority::own_agent);
+        let owner = owner
+            .cloned()
+            .unwrap_or_else(|| default_owner(project, agent));
+        let allowed = match owner.kind.as_str() {
+            "project" => !is_agent_staging_key(&owner.id),
+            "workspace" => true,
+            "agent" => agent == Some(owner.id.as_str()),
+            _ => false,
+        };
+        if !allowed {
             return Err(refuse("level_unavailable"));
         }
         let ordinals = (!placer.ordinals.is_empty()).then(|| {

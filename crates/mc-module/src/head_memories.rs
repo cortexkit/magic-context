@@ -145,6 +145,7 @@ impl Row {
             "global" => Some(Level::Global),
             "workspace" => Some(Level::Workspace),
             "project" => Some(Level::Project),
+            "agent" => Some(Level::Agent),
             _ => None,
         }
     }
@@ -194,13 +195,26 @@ pub(crate) fn read_agent_rows(
     now: i64,
     reader: &crate::memory_profile::visibility::Reader,
 ) -> rusqlite::Result<Vec<Row>> {
+    read_session_rows(conn, project, workspace, None, now, reader)
+}
+
+/// A workspace head has one additional owner, established at Setup.
+pub(crate) fn read_session_rows(
+    conn: &Connection,
+    project: Option<&str>,
+    workspace: Option<&str>,
+    agent: Option<&str>,
+    now: i64,
+    reader: &crate::memory_profile::visibility::Reader,
+) -> rusqlite::Result<Vec<Row>> {
     conn.prepare_cached(&format!(
         "SELECT {ROW_COLUMNS} FROM memories
-          WHERE {LIVE} AND {HEAD_OWNERS} AND mc_memory_visible(category, sensitive, ?4)
+          WHERE {LIVE} AND ({HEAD_OWNERS} OR (level = 'agent' AND owner_id = ?5))
+            AND mc_memory_visible(category, sensitive, ?4)
           ORDER BY id"
     ))?
     .query_map(
-        rusqlite::params![now, project, workspace, reader.sql_arg()],
+        rusqlite::params![now, project, workspace, reader.sql_arg(), agent],
         Row::read,
     )?
     .collect()
@@ -407,7 +421,7 @@ pub(crate) fn candidates_while(
             return None;
         }
         candidates.extend(batch.iter().filter_map(|row| {
-            let level = row.level().filter(|level| *level != Level::Agent)?;
+            let level = row.level()?;
             Some(Candidate {
                 decay: decay(row, classes),
                 ..priced(row, level, counter)
@@ -438,6 +452,7 @@ pub struct Blocks {
     pub user_profile: String,
     pub workspace: String,
     pub project: String,
+    pub agent: String,
 }
 
 pub fn render(rows: &[Row], shown: &HashSet<i64>, categories: &Categories) -> Blocks {
@@ -461,6 +476,7 @@ pub fn render(rows: &[Row], shown: &HashSet<i64>, categories: &Categories) -> Bl
         user_profile: memory::render_profile(&profile, wrapper(Level::Global)),
         workspace: block(Level::Workspace),
         project: block(Level::Project),
+        agent: block(Level::Agent),
     }
 }
 

@@ -243,12 +243,28 @@ pub fn allocate(
     input: &SendInput<'_>,
     now_ms: i64,
 ) -> rusqlite::Result<Send> {
+    allocate_for_owner(conn, input, now_ms, None)
+}
+
+pub(in crate::summary) fn allocate_for_owner(
+    conn: &mut Connection,
+    input: &SendInput<'_>,
+    now_ms: i64,
+    agent: Option<&str>,
+) -> rusqlite::Result<Send> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute(
         "UPDATE memory_stage_attempts SET state = 'superseded'
          WHERE project_path = ?1 AND session_id = ?2 AND harness = ?3 AND carrier = ?4
-           AND stage = 'turn_one' AND state IN ('dispatched', 'sending', 'replied')",
-        params![input.project, input.session, input.harness, input.carrier],
+            AND stage = 'turn_one' AND state IN ('dispatched', 'sending', 'replied')
+            AND (?5 IS NULL OR json_extract(request_json, '$.agentMemoryOwner') = ?5)",
+        params![
+            input.project,
+            input.session,
+            input.harness,
+            input.carrier,
+            agent
+        ],
     )?;
     let reusable: Option<String> = tx
         .query_row(
@@ -256,9 +272,10 @@ pub fn allocate(
              WHERE p.project_path = ?1 AND p.source_session_id = ?2 AND p.commit_order IS NULL
                AND EXISTS (SELECT 1 FROM memory_stage_attempts s
                            WHERE s.publication_id = p.publication_id AND s.stage = 'turn_one'
-                             AND s.session_id = p.source_session_id AND s.harness = ?3)
+                              AND s.session_id = p.source_session_id AND s.harness = ?3
+                              AND (?4 IS NULL OR json_extract(s.request_json, '$.agentMemoryOwner') = ?4))
              ORDER BY p.rowid DESC LIMIT 1",
-            params![input.project, input.session, input.harness],
+            params![input.project, input.session, input.harness, agent],
             |row| row.get(0),
         )
         .optional()?;
@@ -288,6 +305,11 @@ pub fn allocate(
         "model": input.model,
     });
     input.shape.write(&mut request);
+    if let Some(agent) = agent {
+        // Distinguish new agent work from any project registered under the
+        // same string before the registry reserved the agent namespace.
+        request["agentMemoryOwner"] = json!(agent);
+    }
     tx.execute(
         "INSERT INTO memory_stage_attempts
             (stage_key, project_path, publication_id, run_attempt, stage, session_id, harness,
@@ -416,6 +438,7 @@ pub struct Dispatched {
     pub shape: Option<Shape>,
     /// The memory pack the record names, as the second turn reads it.
     pub memory_pack: Option<String>,
+    pub agent_memory_owner: Option<String>,
     /// Recovery passes already started for it.
     pub visits: i64,
 }
@@ -473,6 +496,7 @@ pub fn inherited(conn: &Connection, stage_key: &str) -> rusqlite::Result<Option<
         return Ok(None);
     };
     Ok(Some(Dispatched {
+        agent_memory_owner: request["agentMemoryOwner"].as_str().map(str::to_owned),
         send: Send {
             publication_id,
             run_attempt,

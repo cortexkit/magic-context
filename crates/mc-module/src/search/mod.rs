@@ -59,6 +59,7 @@ pub struct Scope<'a> {
     /// the project's: the session's current one, from its memory context.
     /// `None` when the session is in no workspace.
     pub workspace: Option<&'a str>,
+    pub agent: Option<&'a str>,
     pub memory_reader: MemoryReader,
     /// Messages after this number are in the model's view already and are
     /// not returned.
@@ -82,8 +83,11 @@ impl<'a> Scope<'a> {
     /// Whose memories the search reads: the project's and the workspace's.
     fn memory_owners(&self) -> MemoryOwners<'_> {
         MemoryOwners {
-            project: self.project,
+            project: self
+                .project
+                .filter(|id| !crate::memory_levels::is_agent_staging_key(id)),
             workspace: self.workspace,
+            agent: self.agent,
             reader: &self.memory_reader,
         }
     }
@@ -97,6 +101,7 @@ pub struct OwnedScope {
     pub session: String,
     pub project: Option<String>,
     pub workspace: Option<String>,
+    pub agent: Option<String>,
     memory_reader: MemoryReader,
     pub cutoff: i64,
     pub visible_messages: Option<BTreeSet<i64>>,
@@ -114,6 +119,7 @@ impl OwnedScope {
             session: scope.session.to_owned(),
             project: scope.project.map(str::to_owned),
             workspace: scope.workspace.map(str::to_owned),
+            agent: scope.agent.map(str::to_owned),
             memory_reader: scope.memory_reader.clone(),
             cutoff: scope.cutoff,
             visible_messages: scope.visible_messages.clone(),
@@ -131,6 +137,7 @@ impl OwnedScope {
             session: &self.session,
             project: self.project.as_deref(),
             workspace: self.workspace.as_deref(),
+            agent: self.agent.as_deref(),
             memory_reader: self.memory_reader.clone(),
             cutoff: self.cutoff,
             visible_messages: self.visible_messages.clone(),
@@ -395,6 +402,7 @@ fn format_hit(hit: &Hit, index: usize, session: &str, now: i64) -> String {
             match hit.level {
                 MemoryLevel::Project => "",
                 MemoryLevel::Workspace => " level=workspace",
+                MemoryLevel::Agent => " level=agent",
             },
             hit.match_type,
             hit.content
@@ -474,9 +482,12 @@ fn diagnostic_lines(hits: &[Hit], diagnostics: &Diagnostics) -> Vec<String> {
         let block = match (
             shown_in(MemoryLevel::Project),
             shown_in(MemoryLevel::Workspace),
+            shown_in(MemoryLevel::Agent),
         ) {
-            (true, true) => "project-memory and workspace-memory blocks",
-            (false, true) => "workspace-memory block",
+            (_, true, true) => "workspace-memory and agent-memory blocks",
+            (_, false, true) => "agent-memory block",
+            (true, true, false) => "project-memory and workspace-memory blocks",
+            (false, true, false) => "workspace-memory block",
             _ => "project-memory block",
         };
         if hits.iter().any(|hit| matches!(hit, Hit::Memory(_))) {

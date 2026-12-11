@@ -75,6 +75,7 @@ fn scope<'a>(
         session: "level-session",
         project: Some("pj-a"),
         workspace,
+        agent: None,
         memory_reader: Default::default(),
         cutoff: i64::MAX,
         visible_messages: None,
@@ -323,6 +324,7 @@ fn a_search_finds_its_project_and_its_workspace_by_words_and_by_meaning() {
     let owners = sources::MemoryOwners {
         project: Some("pj-a"),
         workspace: Some("team"),
+        agent: None,
         reader: &Default::default(),
     };
     let visible = BTreeSet::new();
@@ -389,6 +391,7 @@ fn visible_word_matches_do_not_use_up_the_hidden_candidate_limit() {
     let owners = sources::MemoryOwners {
         project: Some("pj-a"),
         workspace: None,
+        agent: None,
         reader: &Default::default(),
     };
     let visible = (1..=50).collect();

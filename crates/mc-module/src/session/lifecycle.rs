@@ -144,6 +144,7 @@ impl Session {
             image_outputs: std::collections::BTreeMap::new(),
             memory_context: None,
             memory_context_agent: None,
+            fleet_placement: Default::default(),
             last_memory_context_read: None,
             app_memory_packs: None,
             setup_pack_state: None,
@@ -280,6 +281,9 @@ impl Session {
     /// fold chooses again. The profile pin stays as it was fixed. Returns
     /// whether the workspace changed.
     pub fn follow_workspace(&mut self, project: Option<&str>, workspace: Option<String>) -> bool {
+        if self.workspace_head().is_some() {
+            return false;
+        }
         let Some(context) = self.memory_context.as_mut() else {
             return false;
         };
@@ -408,12 +412,37 @@ impl Session {
                 .is_some_and(|categories| categories.refused().is_some())
     }
 
-    /// The memory level a summary's facts can become memories in: today only
-    /// the session's project, by its id. A session without one has no level
-    /// it can write to: its summarizer asks for no facts, keeps no records
-    /// for a second turn, and runs no second turn.
-    pub(super) fn writable_memory_level(&self) -> Option<&str> {
-        self.project.as_ref().map(|project| project.id.as_str())
+    /// The key for staging facts. A session without either memory owner
+    /// summarizes its history without extracting facts.
+    pub(super) fn writable_memory_level(&self) -> Option<String> {
+        self.memory_project().map(str::to_owned).or_else(|| {
+            self.workspace_head()
+                .map(|head| crate::memory_levels::agent_staging_key(&head.agent))
+        })
+    }
+
+    pub(super) fn memory_project(&self) -> Option<&str> {
+        self.project
+            .as_ref()
+            .map(|project| project.id.as_str())
+            .filter(|id| !crate::memory_levels::is_agent_staging_key(id))
+    }
+
+    pub(crate) fn workspace_head(&self) -> Option<&crate::memory_context::WorkspaceHead> {
+        let head = self.memory_context.as_ref()?.workspace_head.as_ref()?;
+        (self.features.summarizer
+            && self.project.is_none()
+            && self.agent_id.as_deref() == Some(head.agent.as_str()))
+        .then_some(head)
+    }
+
+    pub(super) fn memory_workspace(&self) -> Option<&str> {
+        if self.project.is_some() && self.memory_project().is_none() {
+            return None;
+        }
+        self.workspace_head()
+            .map(|head| head.workspace.as_str())
+            .or_else(|| self.memory_context.as_ref()?.workspace_id.as_deref())
     }
 
     /// A session that only calls tools: a runner offers it `ctx_search`,
@@ -1014,7 +1043,17 @@ impl Session {
         if let Some(view) = &self.latest {
             self.view_validation.prime(self.index.entries(), view);
         }
-        self.app_projection.head_read.ready = !self.latest_unknown;
+        let owner_changed = self.agent_head_owner_changed();
+        self.app_projection.head_read.ready = !self.latest_unknown && !owner_changed;
+        if owner_changed {
+            self.fold_due = true;
+            self.head_stale = true;
+            let (view, _) = self.build_now(client, settings).await;
+            if let Some(view) = view {
+                self.publish(client, view).await;
+            }
+            return;
+        }
         // An empty transcript keeps its own rule: a session with a head and
         // no view of ck-mc's gets its first view now.
         if request.newest.is_none() {

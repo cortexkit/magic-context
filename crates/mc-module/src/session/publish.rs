@@ -131,6 +131,12 @@ impl Session {
             return;
         };
         let oldest = self.unconfirmed[0].view.version;
+        if self.agent_head_owner_changed() {
+            self.roll_back(oldest, false, None);
+            self.fold_due = true;
+            self.head_stale = true;
+            return;
+        }
         // An older ck-mc saved views without their policy members
         // (`built_through`, `new_signed`), which their checksum covers. Such
         // a view can't be repaired, since nothing else records the message

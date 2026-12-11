@@ -1024,6 +1024,7 @@ async fn user_provider_upkeep_refreshes_workspace_vectors_for_each_model_identit
         crate::context_db::ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
     let save = |project: &str, workspace: &str, content: &str| {
         let authority = Authority {
+            agent_id: None,
             project_id: Some(project.into()),
             workspace_id: Some(workspace.into()),
             profile: None,
@@ -1078,6 +1079,7 @@ async fn user_provider_upkeep_refreshes_workspace_vectors_for_each_model_identit
                     MemoryOwners {
                         project: None,
                         workspace: Some("team"),
+                        agent: None,
                         reader: &Default::default(),
                     },
                     paraphrase,

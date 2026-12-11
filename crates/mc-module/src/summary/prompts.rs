@@ -132,6 +132,7 @@ pub struct SummaryPrompts {
     /// Where the decisions frame ends in `turn_two`: the workspace rule goes
     /// there.
     decisions_end: usize,
+    workspace_head: bool,
     /// The profile's calibration examples (`calibration.file`), and how many
     /// one run shows. A profile without any shows none.
     pub seeds: Vec<ReferenceSeed>,
@@ -146,20 +147,20 @@ impl SummaryPrompts {
     /// profile can't be rendered; the run then fails with that reason.
     pub fn for_context(context: Option<&MemoryContext>) -> Result<Arc<Self>, String> {
         let profile = prompt_profile(context).map_err(|refusal| format!("{refusal:?}"))?;
-        static CACHE: OnceLock<Mutex<HashMap<String, Arc<SummaryPrompts>>>> = OnceLock::new();
+        type Cache = Mutex<HashMap<(String, bool), Arc<SummaryPrompts>>>;
+        static CACHE: OnceLock<Cache> = OnceLock::new();
         let cache = CACHE.get_or_init(Default::default);
-        if let Some(prompts) = cache.lock().unwrap().get(&profile.digest) {
+        let workspace_head = context.is_some_and(|context| context.workspace_head.is_some());
+        let key = (profile.digest.clone(), workspace_head);
+        if let Some(prompts) = cache.lock().unwrap().get(&key) {
             return Ok(prompts.clone());
         }
-        let prompts = Arc::new(Self::from_profile(&profile)?);
+        let mut prompts = Self::from_profile(&profile)?;
+        prompts.workspace_head = workspace_head;
+        let prompts = Arc::new(prompts);
         // Two runs may render the same profile at once; the first one stored
         // is the one every caller shares.
-        Ok(cache
-            .lock()
-            .unwrap()
-            .entry(profile.digest.clone())
-            .or_insert(prompts)
-            .clone())
+        Ok(cache.lock().unwrap().entry(key).or_insert(prompts).clone())
     }
 
     /// The texts `profile` gives the summarizer. Fails when the profile can't
@@ -214,6 +215,7 @@ impl SummaryPrompts {
             turn_one: render("historian/turn-one")?,
             turn_two,
             decisions_end,
+            workspace_head: false,
             seeds,
             seeds_per_call,
             categories: crate::memory_categories::Categories::of_profile(profile),
@@ -238,6 +240,7 @@ impl SummaryPrompts {
             system: include_str!("../../testdata/two-pass/system.md").into(),
             turn_one: include_str!("../../testdata/two-pass/turn-one.md").into(),
             decisions_end: turn_two.len(),
+            workspace_head: false,
             turn_two,
             seeds: serde_json::from_str(include_str!("../../testdata/reference-seeds.json"))
                 .expect("parse reference-seeds.json"),
@@ -258,6 +261,9 @@ impl SummaryPrompts {
         let mut text = self.turn_two.clone();
         if let Some(workspace) = workspace {
             text.insert_str(self.decisions_end, &format!("\n{}", workspace.text()));
+        }
+        if self.workspace_head {
+            text.insert_str(self.decisions_end, "\nThis session belongs to a workspace head with no project. In these instructions, storing a fact for this project means storing it only for this Alfonso. Do not select any member project as its owner.");
         }
         // The fact ids are filled in after the rule goes in, and only where
         // the decisions frame names them, so a workspace or project name

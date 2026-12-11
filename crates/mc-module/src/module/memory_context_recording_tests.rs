@@ -18,6 +18,211 @@ use crate::route::Project;
 pub(super) const PROJECT: &str = "pj-retry";
 const AGENT: &str = "agent_0000000000000002";
 
+const TEAM: &str = "wk-fleet-head";
+const NO_PROJECT: &str =
+    "Error: Could not resolve project identity for memory action: the session has no project.";
+
+fn fleet(role: &str, project: Option<&str>) -> Value {
+    let mut entry =
+        json!({"agentId": AGENT, "role": role, "workspace": {"id": TEAM, "name": "Fleet"}});
+    if let Some(project) = project {
+        entry["project"] = json!({"id": project});
+    }
+    json!({"result": {"unchanged":false, "agents":[entry]}})
+}
+
+#[tokio::test]
+async fn workspace_head_placement_is_not_inferred_from_its_folder() {
+    let mut fixture = Fixture::new(Reply::NoPin);
+    // The identical folder reports a project throughout. A fleet response,
+    // not that folder, decides when this agent gets its own memory.
+    fixture.route.project = None;
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    assert_eq!(
+        fixture.write(&module).await,
+        Err(ModuleError::Tool(NO_PROJECT.into()))
+    );
+    assert_eq!(fixture.client.0.lock().unwrap().fleet_reads, 1);
+
+    fixture.client.0.lock().unwrap().fleet = Some(fleet("workspace_head", None));
+    fixture.setup(&module).await;
+    fixture.setup(&module).await;
+    assert_eq!(fixture.client.0.lock().unwrap().fleet_reads, 2);
+    assert_eq!(
+        fixture.write(&module).await.unwrap(),
+        "Saved memory [ID: 1] in PROJECT_RULES."
+    );
+    let row = module
+        .inner
+        .db
+        .as_ref()
+        .unwrap()
+        .with_connection(|db| {
+            db.query_row(
+                "SELECT level, owner_id, source_project_id FROM memories WHERE id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(row, ("agent".into(), AGENT.into(), None));
+}
+
+#[tokio::test]
+async fn workspace_head_project_and_plain_chats_keep_their_own_memory_scope() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let module = fixture.start();
+    let db = module.inner.db.as_ref().unwrap();
+    db.with_connection(|db| {
+        db.execute("INSERT INTO memories(id, level, owner_id, category, origin_category, content, normalized_hash,
+             first_seen_at, created_at, updated_at, last_seen_at) VALUES
+             (90, 'agent', ?1, 'swe:architecture', 'ARCHITECTURE', 'Do not show the hidden hatch.', 'hatch', 1, 1, 1, 1)", [AGENT])
+    }).unwrap();
+    // The daemon's project stamp prevents an agent-memory grant, even when
+    // the fleet reports a workspace head for the agent.
+    fixture.client.0.lock().unwrap().fleet = Some(fleet("workspace_head", None));
+    fixture.setup(&module).await;
+    let answer = module
+        .tool(
+            &fixture.route,
+            "ctx_memory",
+            json!({"action":"get", "ids":[90]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer, "id 90: not found or not visible from this project");
+    assert!(!fixture
+        .views()
+        .iter()
+        .any(|view| view.to_string().contains("hidden hatch")));
+    assert_eq!(
+        fixture.write(&module).await.unwrap(),
+        "Saved memory [ID: 91] in PROJECT_RULES."
+    );
+    let owner = db
+        .with_connection(|db| crate::memory_levels::owner_of(db, 91))
+        .unwrap();
+    assert_eq!(
+        (owner.kind.as_str(), owner.id.as_str()),
+        ("project", PROJECT)
+    );
+
+    let mut plain = fixture.route.clone();
+    plain.session = SessionRef::new("runner", "mock", "plain");
+    plain.project = None;
+    plain.agent_id = None;
+    fixture.setup_route(&module, &plain).await;
+    let refused = module
+        .tool(
+            &plain,
+            "ctx_memory",
+            json!({"action":"write", "category":"PROJECT_RULES", "content":"not learned"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused, ModuleError::Tool(NO_PROJECT.into()));
+    assert_eq!(fixture.client.0.lock().unwrap().fleet_reads, 1);
+}
+
+#[tokio::test]
+async fn workspace_head_reserved_project_ids_fail_closed_for_memory() {
+    let mut fixture = Fixture::new(Reply::NoPin);
+    let key = crate::memory_levels::agent_staging_key(AGENT);
+    fixture.route.project.as_mut().unwrap().id = key.clone();
+    let mut registered = Reply::NoPin.project().unwrap();
+    registered["result"]["project_id"] = json!(key);
+    fixture.project_reply(registered);
+    fixture.client.0.lock().unwrap().fleet = Some(fleet("head", Some(&key)));
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let refusal = fixture.write(&module).await.unwrap_err();
+    assert_eq!(
+        refusal,
+        ModuleError::Tool(
+            "Error: This project's id uses the reserved agent memory namespace.".into()
+        )
+    );
+    let count = module
+        .inner
+        .db
+        .as_ref()
+        .unwrap()
+        .with_connection(|db| {
+            db.query_row("SELECT count(*) FROM memories", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn workspace_head_tools_use_only_the_agent_and_workspace_owners() {
+    let mut fixture = Fixture::new(Reply::NoPin);
+    fixture.route.project = None;
+    fixture.client.0.lock().unwrap().fleet = Some(fleet("workspace_head", None));
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let call = |input| module.tool(&fixture.route, "ctx_memory", input);
+    call(json!({"action":"write", "category":"CONSTRAINTS", "content":"Calendar milestones belong to this Alfonso."})).await.unwrap();
+    call(json!({"action":"write", "category":"CONSTRAINTS", "content":"Calendar handoff has a second owner."})).await.unwrap();
+    call(json!({"action":"write", "level":"workspace", "category":"CONSTRAINTS", "content":"Calendar releases need approval."})).await.unwrap();
+    let global = call(json!({"action":"write", "level":"global", "category":"CONSTRAINTS", "content":"The person wants a calendar reminder."})).await.unwrap();
+    assert!(global.contains("passed to that review"));
+    let db = module.inner.db.as_ref().unwrap();
+    db.with_connection(|db| db.execute_batch("INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,first_seen_at,created_at,updated_at,last_seen_at) VALUES
+        (41,'project','pj-member','swe:constraints','CONSTRAINTS','Calendar private to a member project.','p41',1,1,1,1),
+        (42,'agent','agent_0000000000000050','swe:constraints','CONSTRAINTS','Calendar private to a peer Alfonso.','p42',1,1,1,1);" )).unwrap();
+    let answers = module
+        .tool(
+            &fixture.route,
+            "ctx_search",
+            json!({"query":"Calendar", "sources":["memory"]}),
+        )
+        .await
+        .unwrap();
+    assert!(answers.contains("Calendar milestones"), "{answers}");
+    assert!(answers.contains("Calendar releases"), "{answers}");
+    assert!(!answers.contains("Calendar private"), "{answers}");
+    let missing = call(json!({"action":"get", "ids":[1,3,41,42]}))
+        .await
+        .unwrap();
+    assert!(
+        missing.contains("Calendar milestones") && missing.contains("Calendar releases"),
+        "{missing}"
+    );
+    assert!(!missing.contains("Calendar private"), "{missing}");
+    assert!(call(json!({"action":"archive", "ids":[42]})).await.is_err());
+    call(json!({"action":"update", "ids":[1], "content":"Calendar milestones must be checked weekly."})).await.unwrap();
+    let merged = call(
+        json!({"action":"merge", "ids":[1,2], "content":"Review the calendar handoff weekly."}),
+    )
+    .await
+    .unwrap();
+    let canonical = db.with_connection(|db| db.query_row("SELECT id FROM memories WHERE content = 'Review the calendar handoff weekly.' AND level = 'agent' AND owner_id = ?1", [AGENT], |row| row.get::<_, i64>(0))).unwrap();
+    assert!(merged.contains(&format!("[ID: {canonical}]")), "{merged}");
+    call(json!({"action":"archive", "ids":[canonical]}))
+        .await
+        .unwrap();
+    let (own, shared, observations, captured) = db.with_connection(|db| db.query_row(
+        "SELECT (SELECT status FROM memories WHERE id=?1),
+                (SELECT owner_id FROM memories WHERE id=3 AND level='workspace'),
+                (SELECT count(*) FROM memory_observations),
+                (SELECT count(*) FROM replica_outbox r JOIN memories m ON r.local_id=m.id WHERE r.kind='memory' AND m.level='agent')",
+        [canonical], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?)))).unwrap();
+    assert_eq!(
+        (own.as_str(), shared.as_str(), observations, captured),
+        ("archived", TEAM, 1, 0)
+    );
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Reply {
     Unavailable,
@@ -93,6 +298,8 @@ struct Wire {
     folder_replies: std::collections::BTreeMap<String, Option<Value>>,
     session_reply: Option<Value>,
     agent_reads: Vec<String>,
+    fleet: Option<Value>,
+    fleet_reads: usize,
     projects: usize,
     views: Vec<Value>,
     archives: Vec<Built>,
@@ -165,6 +372,11 @@ impl RunnerClient for Client {
                     result["agent"]["agent_id"] = json!(agent);
                 }
                 reply
+            }
+            "agent.fleet_identity" => {
+                assert_eq!(request["params"], json!({}));
+                wire.fleet_reads += 1;
+                wire.fleet.clone()?
             }
             _ => return None,
         };
@@ -241,6 +453,8 @@ impl Fixture {
             session_reply: None,
             projects: 0,
             agent_reads: Vec::new(),
+            fleet: None,
+            fleet_reads: 0,
             views: Vec::new(),
             archives: Vec::new(),
             catalog_reads: 0,

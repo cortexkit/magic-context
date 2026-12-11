@@ -215,6 +215,7 @@ fn delete_overwriting(
                 .map_err(|error| format!("saving the chat's fact ids: {error}"))?;
         }
     }
+    delete_agent_memory(conn, target.agent, &mut removed)?;
     for step in steps {
         if step.scope == Scope::Publication {
             // The chat's kept classification rows lose their excerpt
@@ -444,6 +445,90 @@ fn delete_overwriting(
         writer.finish()?;
     }
     Ok(removed)
+}
+
+fn delete_agent_memory(
+    conn: &mut Connection,
+    agent: &str,
+    removed: &mut Removed,
+) -> Result<(), String> {
+    let key = crate::memory_levels::agent_staging_key(agent);
+    const OWN_MEMORY: &str = "SELECT id FROM memories WHERE level = 'agent' AND owner_id = ?1";
+    const OWN_STAGE: &str = "SELECT stage_key FROM memory_stage_attempts WHERE project_path = ?2
+        AND json_extract(CASE WHEN json_valid(request_json) THEN request_json END, '$.agentMemoryOwner') = ?1";
+    const OWN_PUBLICATION: &str = "SELECT publication_id FROM memory_stage_attempts WHERE project_path = ?2
+        AND stage = 'turn_one' AND json_extract(CASE WHEN json_valid(request_json) THEN request_json END, '$.agentMemoryOwner') = ?1";
+    const OWN_FACT: &str =
+        "SELECT id FROM memory_pending_facts WHERE project_path = ?2 AND publication_id IN";
+    let own_fact = format!("{OWN_FACT} ({OWN_PUBLICATION})");
+    let receipt_owner = "project_path = ?2 AND json_extract(CASE WHEN json_valid(receipt_json) THEN receipt_json END, '$.agentMemoryOwner') = ?1";
+    let found: bool = conn
+        .query_row(
+            &format!(
+                "SELECT EXISTS({OWN_MEMORY}) OR EXISTS({OWN_STAGE})
+              OR EXISTS(SELECT 1 FROM memory_decision_receipts WHERE {receipt_owner})"
+            ),
+            rusqlite::params![agent, key],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !found {
+        return Ok(());
+    }
+    let phase = "retire/agent_memory";
+    let mut writer = Writer::new(conn)?;
+    let apply = |tx: &Connection| -> rusqlite::Result<usize> {
+        let mut rows = 0;
+        // History holds old copies of the text, not just memory ids.
+        rows += tx.execute(
+            &format!(
+                "DELETE FROM memory_journal WHERE decision_key IN
+            (SELECT decision_key FROM memory_history WHERE memory_id IN ({OWN_MEMORY}))"
+            ),
+            [agent],
+        )?;
+        for table in [
+            "memory_history",
+            "memory_clause_evidence",
+            "memory_classification_items",
+        ] {
+            rows += tx.execute(
+                &format!("DELETE FROM {table} WHERE memory_id IN ({OWN_MEMORY})"),
+                [agent],
+            )?;
+        }
+        for (table, left, right) in [
+            ("memory_conflict_links", "left_id", "right_id"),
+            ("memory_successor_links", "source_id", "successor_id"),
+        ] {
+            rows += tx.execute(&format!("DELETE FROM {table} WHERE {left} IN ({OWN_MEMORY}) OR {right} IN ({OWN_MEMORY})"), [agent])?;
+        }
+        // Use the ordinary DELETE so replication can capture the usual
+        // tombstone when the shared subject supports agent owners. Until
+        // then the replica triggers deliberately keep agent rows local.
+        rows += tx.execute(
+            "DELETE FROM memories WHERE level = 'agent' AND owner_id = ?1",
+            [agent],
+        )?;
+        for sql in [
+            format!("DELETE FROM memory_check_attempts WHERE json_extract(CASE WHEN json_valid(decision_key) THEN decision_key END, '$[5]') IN ({OWN_STAGE})"),
+            format!("DELETE FROM memory_decision_receipts WHERE ({receipt_owner}) OR fact_id IN ({own_fact})"),
+            format!("DELETE FROM memory_fact_block_links WHERE fact_id IN ({own_fact}) OR block_id IN
+                (SELECT id FROM memory_fact_blocks WHERE publication_id IN ({OWN_PUBLICATION}))"),
+            format!("DELETE FROM memory_pending_facts WHERE id IN ({own_fact})"),
+            format!("DELETE FROM memory_fact_blocks WHERE publication_id IN ({OWN_PUBLICATION})"),
+            format!("DELETE FROM memory_activity_ledger WHERE publication_id IN ({OWN_PUBLICATION})"),
+            format!("DELETE FROM memory_publications WHERE publication_id IN ({OWN_PUBLICATION})"),
+            format!("DELETE FROM memory_stage_attempts WHERE stage_key IN ({OWN_STAGE})"),
+        ] {
+            rows += tx.execute(&sql, rusqlite::params![agent, key])?;
+        }
+        Ok(rows)
+    };
+    let rows = writer.grouped(phase, |tx| apply(tx).map_err(|error| error.to_string()))? as u64;
+    removed.held(phase, writer.last_held(), rows, true);
+    removed.rows += rows;
+    writer.finish()
 }
 
 /// Delete a table's rows with no rowids, by key, when the table is keyed by

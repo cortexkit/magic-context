@@ -398,6 +398,13 @@ pub(super) fn admit_as(
     };
     let conflict = admission.operation == "conflict";
     let receipt = 'decide: {
+        let agent = admission
+            .authority
+            .and_then(|authority| authority.staged_agent(admission.project));
+        if crate::memory_levels::is_agent_staging_key(admission.project) && agent.is_none() {
+            break 'decide pending(tx, "owner_unavailable", None)?;
+        }
+        let own = crate::memory_levels::default_owner(admission.project, agent);
         // A fact belongs to the profile whose summarizer extracted it. One
         // whose tag this session's categories don't let a new row be filed
         // under (another profile's, a name no profile uses any more, or any
@@ -425,9 +432,7 @@ pub(super) fn admit_as(
         };
         if conflict
             && target.as_ref().is_none_or(|target| {
-                target.level != "project"
-                    || target.owner_id != admission.project
-                    || target.status == "archived"
+                target.level != own.kind || target.owner_id != own.id || target.status == "archived"
             })
         {
             break 'decide pending(tx, "conflict_target", None)?;
@@ -443,14 +448,12 @@ pub(super) fn admit_as(
         // The id a new row would be filed under, so a live memory the fact
         // repeats is found where the new row would go.
         let category_id = category_id.to_owned();
-        let owner = admission
-            .owner
-            .cloned()
-            .unwrap_or_else(|| crate::memory_levels::Owner {
-                kind: "project".into(),
-                id: admission.project.to_owned(),
-            });
-        let matched = memory_by_hash_at(tx, &owner, &category_id, &hash)?;
+        let owner = admission.owner.cloned().unwrap_or(own);
+        let matched = if agent.is_some() {
+            crate::memory_writes::memory_by_hash_as(tx, &owner, &category_id, &hash, reader)?
+        } else {
+            memory_by_hash_at(tx, &owner, &category_id, &hash)?
+        };
         if let Some(archived) = matched
             .as_ref()
             .filter(|matched| matched.status == "archived")
@@ -462,8 +465,19 @@ pub(super) fn admit_as(
                 .query_row(
                     "SELECT id FROM memories
                       WHERE level = ?1 AND owner_id = ?2 AND category != ?3 AND normalized_hash = ?4
-                        AND content = ?5 AND status != 'archived' ORDER BY id LIMIT 1",
-                    params![owner.kind, owner.id, category_id, hash, admission.content],
+                         AND content = ?5 AND status != 'archived'
+                         AND (?6 IS NULL OR mc_memory_visible(category, sensitive, ?6))
+                       ORDER BY id LIMIT 1",
+                    params![
+                        owner.kind,
+                        owner.id,
+                        category_id,
+                        hash,
+                        admission.content,
+                        agent
+                            .and(reader)
+                            .map(crate::memory_profile::visibility::Reader::sql_arg)
+                    ],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -754,7 +768,12 @@ pub(super) fn commit_revision_as(
             !current.iter().any(|source| {
                 source.id == *id
                     && source.revision == *revision
-                    && in_scope(source, &decision.project, decision.workspace.as_deref())
+                    && in_scope(
+                        source,
+                        &decision.project,
+                        decision.workspace.as_deref(),
+                        authority.and_then(|authority| authority.staged_agent(&decision.project)),
+                    )
                     && source.status != "archived"
             })
         });

@@ -184,7 +184,7 @@ pub(crate) fn memory_by_hash_at(
     memory_by_hash_as(conn, owner, category_id, hash, None)
 }
 
-fn memory_by_hash_as(
+pub(crate) fn memory_by_hash_as(
     conn: &Connection,
     owner: &Owner,
     category_id: &str,
@@ -665,7 +665,7 @@ pub(crate) fn insert_memory(
             profile.map(|profile| &profile.name),
             profile.map(|profile| &profile.version),
             profile.map(|profile| &profile.digest),
-            project,
+            (!crate::memory_levels::is_agent_staging_key(project) && !project.is_empty()).then_some(project),
             new_row.source_ordinals_json,
             content,
             normalized_hash(content),
@@ -711,6 +711,25 @@ impl Writer<'_> {
         self.authority?.workspace_id.as_deref()
     }
 
+    pub(crate) fn own_agent(&self) -> Option<&str> {
+        self.project.is_empty().then_some(())?;
+        self.authority?.own_agent()
+    }
+
+    fn receipt_scope(&self) -> std::borrow::Cow<'_, str> {
+        self.own_agent().map_or_else(
+            || self.project.into(),
+            |agent| crate::memory_levels::agent_staging_key(agent).into(),
+        )
+    }
+
+    fn mark_receipt(&self, mut receipt: Value) -> Value {
+        if let Some(agent) = self.own_agent() {
+            receipt["agentMemoryOwner"] = json!(agent);
+        }
+        receipt
+    }
+
     /// The memory categories of the writer's session: its profile's, or the
     /// bundled coding profile's for a session without a memory context.
     pub fn categories(&self) -> &crate::memory_categories::Categories {
@@ -720,8 +739,11 @@ impl Writer<'_> {
     /// Whether the session's tools may read this memory by id or change it:
     /// a memory of its project, or of its workspace.
     pub fn owns(&self, memory: &MemoryRow) -> bool {
-        memory.is_project_owned_by(self.project)
-            || (memory.level == "workspace" && self.workspace() == Some(memory.owner_id.as_str()))
+        (if let Some(agent) = self.own_agent() {
+            memory.level == "agent" && memory.owner_id == agent
+        } else {
+            memory.is_project_owned_by(self.project)
+        }) || (memory.level == "workspace" && self.workspace() == Some(memory.owner_id.as_str()))
     }
 }
 
@@ -731,6 +753,7 @@ impl Writer<'_> {
 pub enum SaveLevel {
     Project,
     Workspace,
+    Agent,
 }
 
 fn immediate(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
@@ -780,9 +803,9 @@ pub(crate) fn save_at_as(
         record_receipt(
             tx,
             &key,
-            who.project,
+            &who.receipt_scope(),
             "agent_save",
-            &json!({"state": "decided_pending", "reason": reason, "memoryId": memory_id, "adoptionClass": null}),
+            &who.mark_receipt(json!({"state": "decided_pending", "reason": reason, "memoryId": memory_id, "adoptionClass": null})),
             false,
         )?;
         Ok(Receipt {
@@ -803,6 +826,13 @@ pub(crate) fn save_at_as(
         .to_owned();
     let owner = match level {
         SaveLevel::Project => project_owner(who.project),
+        SaveLevel::Agent => Owner {
+            kind: "agent".into(),
+            id: who
+                .own_agent()
+                .ok_or_else(|| crate::memory_levels::refuse("level_unavailable"))?
+                .into(),
+        },
         SaveLevel::Workspace => match who.workspace() {
             Some(workspace) => Owner {
                 kind: "workspace".into(),
@@ -871,9 +901,9 @@ pub(crate) fn save_at_as(
     record_receipt(
         &tx,
         &key,
-        who.project,
+        &who.receipt_scope(),
         "agent_save",
-        &json!({"state": "applied", "reason": reason, "memoryId": memory.id, "inserted": matched.is_none(), "adoptionClass": null}),
+        &who.mark_receipt(json!({"state": "applied", "reason": reason, "memoryId": memory.id, "inserted": matched.is_none(), "adoptionClass": null})),
         true,
     )?;
     tx.commit()?;
@@ -995,9 +1025,11 @@ pub(crate) fn mutate_as(
         record_receipt(
             &tx,
             &key,
-            who.project,
+            &who.receipt_scope(),
             &writer_op,
-            &json!({"state": "decided_pending", "reason": reason, "adoptionClass": "live"}),
+            &who.mark_receipt(
+                json!({"state": "decided_pending", "reason": reason, "adoptionClass": "live"}),
+            ),
             false,
         )?;
         tx.commit()?;
@@ -1259,9 +1291,9 @@ pub(crate) fn mutate_as(
     record_receipt(
         &tx,
         &key,
-        who.project,
+        &who.receipt_scope(),
         &writer_op,
-        &json!({"state": "applied", "reason": operation.name(), "memoryId": memory_id, "adoptionClass": "live", "supersededIds": superseded_ids}),
+        &who.mark_receipt(json!({"state": "applied", "reason": operation.name(), "memoryId": memory_id, "adoptionClass": "live", "supersededIds": superseded_ids})),
         true,
     )?;
     let history = history_json(&decision);

@@ -125,6 +125,7 @@ pub struct Context<'a> {
     pub anchor_known: bool,
     pub blocks: &'a [EvidenceBlock],
     pub sources: &'a [Source],
+    pub agent: Option<&'a str>,
 }
 
 /// A statement a check judges, under its identity.
@@ -168,10 +169,20 @@ fn existing_operand(id: i64, revision: i64, ordinal: usize) -> String {
 /// Whether a decision about `project` may change `source`: a memory of the
 /// project, or of its `workspace` when the request showed that workspace's
 /// memories.
-pub fn in_scope(source: &Source, project: &str, workspace: Option<&str>) -> bool {
+pub fn in_scope(
+    source: &Source,
+    project: &str,
+    workspace: Option<&str>,
+    agent: Option<&str>,
+) -> bool {
     match source.level.as_str() {
-        "project" => source.owner == project,
+        "project" => {
+            agent.is_none()
+                && !crate::memory_levels::is_agent_staging_key(project)
+                && source.owner == project
+        }
         "workspace" => workspace == Some(source.owner.as_str()),
+        "agent" => agent == Some(source.owner.as_str()),
         _ => false,
     }
 }
@@ -234,8 +245,12 @@ pub fn plan(decision: &Revision, context: &Context<'_>) -> Result<Plan, &'static
         return Err("shape");
     }
     if context.sources.iter().any(|source| {
-        !in_scope(source, &decision.project, decision.workspace.as_deref())
-            || source.status == "archived"
+        !in_scope(
+            source,
+            &decision.project,
+            decision.workspace.as_deref(),
+            context.agent,
+        ) || source.status == "archived"
             || expected.get(&source.id) != Some(&source.revision)
     }) {
         return Err("source_revision");
@@ -670,6 +685,7 @@ mod tests {
                 anchor_known: case.anchor_known,
                 blocks: &vectors.blocks,
                 sources: &sources,
+                agent: None,
             };
             let got = match plan(&revision(&case.decision), &context) {
                 Err(reason) => json!({"ok": false, "reason": reason}),

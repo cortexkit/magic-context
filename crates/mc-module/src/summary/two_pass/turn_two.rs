@@ -288,6 +288,16 @@ pub struct Job {
     pub agent_id: Option<String>,
 }
 
+impl Job {
+    pub(crate) fn own_agent(&self) -> Option<&str> {
+        self.authority.as_ref()?.staged_agent(&self.project)
+    }
+
+    pub(crate) fn actual_project(&self) -> Option<String> {
+        (!crate::memory_levels::is_agent_staging_key(&self.project)).then(|| self.project.clone())
+    }
+}
+
 /// How a second turn ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -403,7 +413,7 @@ impl Carrier {
             language: job.continuation.language.clone(),
             keep_child: job.continuation.keep_child,
             alfonso: job.agent_id.clone(),
-            project: Some(job.project.clone()),
+            project: job.actual_project(),
             telemetry: job.continuation.telemetry.clone(),
         }
     }
@@ -491,7 +501,7 @@ impl Carrier {
             && self.harness == job.owner.harness
             && self.owner == job.owner.session;
         self.alfonso = if own { job.agent_id.clone() } else { None };
-        self.project = Some(job.project.clone());
+        self.project = job.actual_project();
     }
 
     /// What the check children this carrier creates are for: the owning
@@ -689,6 +699,7 @@ fn select_facts(
     categories: &crate::memory_categories::Categories,
     required_digest: Option<&str>,
     compiled: Option<&str>,
+    agent: Option<&str>,
 ) -> rusqlite::Result<Vec<FactRow>> {
     let tags = Value::from(
         categories
@@ -706,9 +717,17 @@ fn select_facts(
             "SELECT {FACT_COLUMNS} FROM memory_pending_facts f
              WHERE f.project_path = ?1 AND f.publication_id = ?2 AND f.state = 'retryable'
                AND f.category IN (SELECT value FROM json_each(?3))
-               AND f.id NOT IN (SELECT value FROM json_each(?4)) ORDER BY f.id"
+                AND f.id NOT IN (SELECT value FROM json_each(?4))
+                AND (?5 IS NULL OR EXISTS (SELECT 1 FROM memory_stage_attempts s
+                    WHERE s.project_path = f.project_path AND s.publication_id = f.publication_id
+                      AND s.stage = 'turn_one' AND s.state = 'published'
+                      AND json_extract(s.request_json, '$.agentMemoryOwner') = ?5))
+              ORDER BY f.id"
         ))?
-        .query_map(params![project, publication, tags, resting], fact_row)?
+        .query_map(
+            params![project, publication, tags, resting, agent],
+            fact_row,
+        )?
         .collect::<Result<_, _>>()?;
     let backlog: Vec<FactRow> = conn
         .prepare_cached(&format!(
@@ -724,9 +743,10 @@ fn select_facts(
                AND p.commit_order IS NOT NULL
                AND f.category IN (SELECT value FROM json_each(?4))
                 AND f.id NOT IN (SELECT value FROM json_each(?5))
-                AND (?6 IS NULL OR json_extract({request}, '$.{PACK_DIGEST}') = ?6
+                 AND (?6 IS NULL OR json_extract({request}, '$.{PACK_DIGEST}') = ?6
                      OR (json_type({request}, '$.{PACK_DIGEST}') IS NULL
-                         AND COALESCE(json_extract({request}, '$.{PACK_NAME}'), ?8) = ?7))
+                          AND COALESCE(json_extract({request}, '$.{PACK_NAME}'), ?8) = ?7))
+                 AND (?9 IS NULL OR json_extract({request}, '$.agentMemoryOwner') = ?9)
                AND NOT {closed}
              ORDER BY p.commit_order, f.id LIMIT ?3",
             // A fact of a chat a retire closed is never sent to the model.
@@ -744,6 +764,7 @@ fn select_facts(
                 required_digest,
                 compiled,
                 crate::memory_categories::Categories::bundled().pack(),
+                agent,
             ],
             fact_row,
         )?
@@ -805,15 +826,25 @@ fn neighbour_of(
     conn: &Connection,
     project: &str,
     workspace: Option<&str>,
+    agent: Option<&str>,
     id: i64,
     reader: &Reader,
 ) -> rusqlite::Result<Option<Neighbour>> {
     conn.query_row(
         "SELECT id, revision, origin_category, content, level FROM memories
-         WHERE id = ?1 AND ((level = 'project' AND owner_id = ?2) OR (level = 'workspace' AND owner_id = ?3))
+         WHERE id = ?1 AND ((level = 'project' AND owner_id = ?2)
+            OR (level = 'workspace' AND owner_id = ?3)
+            OR (level = 'agent' AND owner_id = ?5 AND (expires_at IS NULL OR expires_at > ?6)))
            AND COALESCE(status, 'active') != 'archived'
            AND mc_memory_visible(category, sensitive, ?4)",
-        params![id, project, workspace, reader.sql_arg()],
+        params![
+            id,
+            (!crate::memory_levels::is_agent_staging_key(project)).then_some(project),
+            workspace,
+            reader.sql_arg(),
+            agent,
+            crate::memory_writes::now_ms()
+        ],
         |row| {
             Ok(Neighbour {
                 id: row.get(0)?,
@@ -829,9 +860,10 @@ fn neighbour_of(
 
 /// The workspace's live memories whose words match `fact`, best first, as
 /// [`crate::search::sources::memory_words`] finds a project's.
-fn workspace_words(
+fn owner_words(
     conn: &Connection,
-    workspace: &str,
+    level: &str,
+    owner: &str,
     fact: &str,
     limit: usize,
     reader: &Reader,
@@ -847,7 +879,7 @@ fn workspace_words(
         let found = || -> rusqlite::Result<Vec<i64>> {
             conn.prepare_cached(
                 "SELECT memories.id FROM memories_fts INNER JOIN memories ON memories.id = memories_fts.rowid
-                  WHERE memories.level = 'workspace' AND memories.owner_id = ?1
+                  WHERE memories.level = ?6 AND memories.owner_id = ?1
                     AND memories.status IN ('active', 'permanent')
                     AND (memories.expires_at IS NULL OR memories.expires_at > ?2)
                     AND memories_fts MATCH ?3
@@ -855,7 +887,7 @@ fn workspace_words(
                   ORDER BY bm25(memories_fts), memories.updated_at DESC, memories.id ASC LIMIT ?4",
             )?
             .query_map(
-                 params![workspace, crate::memory_writes::now_ms(), fts, limit as i64, reader.sql_arg()],
+                 params![owner, crate::memory_writes::now_ms(), fts, limit as i64, reader.sql_arg(), level],
                 |row| row.get(0),
             )?
             .collect()
@@ -871,9 +903,10 @@ fn workspace_words(
 }
 
 /// Every vector the workspace's memories have under `model`.
-fn workspace_vectors(
+fn owner_vectors(
     conn: &Connection,
-    workspace: &str,
+    level: &str,
+    owner: &str,
     model: &str,
     reader: &Reader,
 ) -> Vec<(i64, Vec<f32>)> {
@@ -881,10 +914,10 @@ fn workspace_vectors(
         conn.prepare_cached(
             "SELECT e.memory_id, e.embedding FROM memory_embeddings e
                JOIN memories m ON m.id = e.memory_id
-              WHERE m.level = 'workspace' AND m.owner_id = ?1 AND e.model_id = ?2
+              WHERE m.level = ?4 AND m.owner_id = ?1 AND e.model_id = ?2
                 AND mc_memory_visible(m.category, m.sensitive, ?3)",
         )?
-        .query_map(params![workspace, model, reader.sql_arg()], |row| {
+        .query_map(params![owner, model, reader.sql_arg(), level], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?
         .collect()
@@ -944,22 +977,36 @@ fn rank_neighbours(
 fn neighbours(
     conn: &Connection,
     lexical_source: &Connection,
-    project: &str,
+    job: &Job,
     workspace: Option<&str>,
     fact: &str,
     query: Option<(&[f32], &str)>,
     reader: &Reader,
 ) -> rusqlite::Result<(Vec<Neighbour>, bool)> {
-    let mut lexical = crate::search::sources::memory_words(
-        lexical_source,
-        project,
-        fact,
-        NEIGHBOUR_SHORTLIST_CAP,
-        reader,
-    );
-    if let Some(workspace) = workspace {
-        lexical.extend(workspace_words(
+    let project = &job.project;
+    let agent = job.own_agent();
+    let mut lexical = if let Some(agent) = agent {
+        owner_words(
             lexical_source,
+            "agent",
+            agent,
+            fact,
+            NEIGHBOUR_SHORTLIST_CAP,
+            reader,
+        )
+    } else {
+        crate::search::sources::memory_words(
+            lexical_source,
+            project,
+            fact,
+            NEIGHBOUR_SHORTLIST_CAP,
+            reader,
+        )
+    };
+    if let Some(workspace) = workspace {
+        lexical.extend(owner_words(
+            lexical_source,
+            "workspace",
             workspace,
             fact,
             NEIGHBOUR_SHORTLIST_CAP,
@@ -969,12 +1016,15 @@ fn neighbours(
     let mut semantic: Vec<i64> = Vec::new();
     let mut scores = BTreeMap::new();
     if let Some((vector, model)) = query {
-        let mut stored: Vec<(i64, Vec<f32>)> =
+        let mut stored: Vec<(i64, Vec<f32>)> = if let Some(agent) = agent {
+            owner_vectors(conn, "agent", agent, model, reader)
+        } else {
             crate::search::sources::memory_vectors(conn, project, model, reader)
                 .into_iter()
-                .collect();
+                .collect()
+        };
         if let Some(workspace) = workspace {
-            stored.extend(workspace_vectors(conn, workspace, model, reader));
+            stored.extend(owner_vectors(conn, "workspace", workspace, model, reader));
         }
         let mut scored: Vec<(i64, f64)> = stored
             .iter()
@@ -998,13 +1048,15 @@ fn neighbours(
         if ordered.len() >= cap {
             break;
         }
-        if !ordered.contains(id) && neighbour_of(conn, project, workspace, *id, reader)?.is_some() {
+        if !ordered.contains(id)
+            && neighbour_of(conn, project, workspace, agent, *id, reader)?.is_some()
+        {
             ordered.push(*id);
         }
     }
     let mut candidates = Vec::new();
     for id in ordered {
-        candidates.extend(neighbour_of(conn, project, workspace, id, reader)?);
+        candidates.extend(neighbour_of(conn, project, workspace, agent, id, reader)?);
     }
     Ok((
         rank_neighbours(fact, candidates, &scores),
@@ -1842,11 +1894,20 @@ impl<C: RunnerClient> Resolver<'_, C> {
             return None;
         }
         let refused = |why: &str| {
-            tracing::info!(
-                fact_id = %fact.id,
-                reason = %why,
-                "ck-mc: turn two: a fact asked to be stored for the workspace, but it is stored for its project"
-            );
+            if self
+                .authority
+                .as_ref()
+                .and_then(|authority| authority.staged_agent(&fact.project))
+                .is_some()
+            {
+                tracing::info!(fact_id = %fact.id, reason = %why, "ck-mc: turn two: a fact asked to be stored for the workspace, but it is stored for its Alfonso");
+            } else {
+                tracing::info!(
+                    fact_id = %fact.id,
+                    reason = %why,
+                    "ck-mc: turn two: a fact asked to be stored for the workspace, but it is stored for its project"
+                );
+            }
             None
         };
         let Some(workspace) = workspace else {
@@ -1862,7 +1923,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
         // for a workspace write: only a context that names the project can
         // vouch for its workspace, and the profile must allow the category
         // at the workspace level.
-        if authority.project_id.is_none() {
+        if authority.project_id.is_none() && authority.staged_agent(&fact.project).is_none() {
             return refused("the session's memory context names no project");
         }
         // The level is decided with the id the new row will be filed under
@@ -1899,6 +1960,9 @@ impl<C: RunnerClient> Resolver<'_, C> {
                     conn,
                     project,
                     workspace,
+                    self.authority
+                        .as_ref()
+                        .and_then(|authority| authority.staged_agent(project)),
                     id,
                     &memory_reader(&self.expected_pack),
                 )
@@ -2040,12 +2104,16 @@ impl<C: RunnerClient> Resolver<'_, C> {
             .db
             .with_connection(|conn| applier::sources(conn, &expected, Some(&reader)))
             .map_err(|error| error.to_string())?;
+        let agent = self
+            .authority
+            .as_ref()
+            .and_then(|authority| authority.staged_agent(&fact.project));
         let current = |id, rev| {
             sources.iter().find(|source| {
                 source.id == id
                     && source.revision == rev
                     && source.status != "archived"
-                    && gates::in_scope(source, &fact.project, workspace)
+                    && gates::in_scope(source, &fact.project, workspace, agent)
             })
         };
         if expected
@@ -2101,7 +2169,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
         if expected.iter().any(|(id, revision)| {
             sources.iter().any(|source| {
                 source.id == *id
-                    && gates::in_scope(source, &fact.project, workspace)
+                    && gates::in_scope(source, &fact.project, workspace, agent)
                     && (source.status == "archived" || source.revision != *revision)
             })
         }) {
@@ -2124,6 +2192,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
             anchor_known: fact.anchor_known,
             blocks: &blocks,
             sources: &sources,
+            agent,
         };
         Ok(match gates::plan(&revision, &context) {
             Ok(plan) => RevisionPreparation::Ready { revision, plan },
@@ -2456,7 +2525,7 @@ fn reserve(
         params![job.project],
         |row| row.get(0),
     )?;
-    let items = if rebuild.is_some() {
+    let items = if rebuild.is_some() || job.own_agent().is_some() {
         Vec::new()
     } else {
         due_items(&tx, &job.project, watermark, reader)?
@@ -2606,6 +2675,9 @@ fn reserve(
         "lexicalOnly": lexical_only,
         "prompt": fitted.prompt,
     });
+    if let Some(agent) = job.own_agent() {
+        request["agentMemoryOwner"] = json!(agent);
+    }
     // Resolving the reply needs to know the request showed the workspace:
     // only then may a decision store a memory there or change one of its
     // memories.
@@ -2692,9 +2764,10 @@ async fn recover<C: RunnerClient>(
                 "SELECT stage_key FROM memory_stage_attempts
                  WHERE project_path = ?1 AND stage = ?2 AND state IN ('reserved', 'sending', 'replied')
                    AND carrier = ?3 AND harness = ?4 AND session_id = ?5
+                   AND (?6 IS NULL OR json_extract(request_json, '$.agentMemoryOwner') = ?6)
                  ORDER BY started_at, stage_key",
             )?
-            .query_map(params![job.project, STAGE, format!("ck-mc:{}", job.owner.runner), job.owner.harness, job.owner.session], |row| row.get(0))?
+            .query_map(params![job.project, STAGE, format!("ck-mc:{}", job.owner.runner), job.owner.harness, job.owner.session, job.own_agent()], |row| row.get(0))?
             .collect::<Result<Vec<_>, _>>()
         })
         .map_err(|error| error.to_string())?;
@@ -2822,6 +2895,9 @@ pub(crate) async fn sweep<C: RunnerClient>(
         .scope(sessions, async {
             let mut first_error = None;
             for (stage, project) in stages {
+                if crate::memory_levels::is_agent_staging_key(&project) {
+                    continue;
+                }
                 match db.with_connection(|conn| stage_row(conn, &stage)) {
                     Ok(Some(row)) if upkeep_eligible(&row) => {}
                     Ok(_) => continue,
@@ -2939,6 +3015,9 @@ fn owned_by(row: &StageRow, job: &Job) -> bool {
         && row.session == job.owner.session
         && row.harness == job.owner.harness
         && row.carrier == format!("ck-mc:{}", job.owner.runner)
+        && job
+            .own_agent()
+            .is_none_or(|agent| row.request["agentMemoryOwner"].as_str() == Some(agent))
 }
 
 fn upkeep_eligible(row: &StageRow) -> bool {
@@ -3430,7 +3509,10 @@ async fn reattach<C: RunnerClient>(
         auto_promote: job.auto_promote,
         authority: job.authority.clone(),
         expected_pack: Expected::from_request(&row.request),
-        line: crate::memory_line::of_folder_async(job.project_root.clone()).await,
+        line: crate::memory_line::of_folder_async(
+            job.actual_project().and(job.project_root.clone()),
+        )
+        .await,
     };
     match resolver.stage(stage).await? {
         Ok(()) => {}
@@ -3574,43 +3656,82 @@ pub(crate) async fn run_live<C: RunnerClient>(
 pub(crate) fn held_at_activity(
     db: &ContextDb,
     owner: &SessionRef,
-    project: &str,
+    scope: (&str, Option<&str>),
     root: Option<&str>,
     digest: Option<&str>,
     prompts: impl FnOnce() -> Option<Arc<crate::summary::prompts::SummaryPrompts>>,
     keep_child: bool,
 ) -> rusqlite::Result<Option<(String, Continuation)>> {
+    let (project, agent) = scope;
     db.with_connection(|conn| {
-        let rows: Vec<(String, String)> = conn.prepare_cached(
-            "SELECT stage_key, publication_id FROM memory_stage_attempts
+        let rows: Vec<(String, String)> = conn
+            .prepare_cached(
+                "SELECT stage_key, publication_id FROM memory_stage_attempts
                WHERE project_path = ?1 AND carrier = ?2 AND harness = ?3 AND session_id = ?4
-                 AND stage = ?5 AND state IN ('reserved', 'sending', 'replied') ORDER BY started_at, stage_key",
-        )?.query_map(params![project, format!("ck-mc:{}", owner.runner), owner.harness, owner.session, STAGE],
-            |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+                 AND stage = ?5 AND state IN ('reserved', 'sending', 'replied')
+                 AND (?6 IS NULL OR json_extract(request_json, '$.agentMemoryOwner') = ?6)
+               ORDER BY started_at, stage_key",
+            )?
+            .query_map(
+                params![
+                    project,
+                    format!("ck-mc:{}", owner.runner),
+                    owner.harness,
+                    owner.session,
+                    STAGE,
+                    agent
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect::<Result<_, _>>()?;
         for (stage, publication_id) in rows {
-            let Some(_working) = Working::claim(db, &stage) else { continue };
-            let Some(mut row) = stage_row(conn, &stage)?.filter(stage_open) else { continue };
+            let Some(_working) = Working::claim(db, &stage) else {
+                continue;
+            };
+            let Some(mut row) = stage_row(conn, &stage)?.filter(stage_open) else {
+                continue;
+            };
             let now = crate::memory_writes::now_ms();
             start_interruption_clock(conn, &stage, &mut row, now)?;
             if row.state != "replied" {
                 // Only recovery during a later turn two may reattach a send
                 // without a recorded process token.
                 if row.request.get("visibilityProcess").is_none()
-                    || row.request["visibilityCheckAfter"].as_i64().is_some_and(|after| now < after)
-                    || (!is_ready(&row) && row.request["visibilityProcess"].as_str() == Some(visibility::process_token())
-                        && row.request["visibilityGeneration"].as_u64() == Some(visibility::generation())
+                    || row.request["visibilityCheckAfter"]
+                        .as_i64()
+                        .is_some_and(|after| now < after)
+                    || (!is_ready(&row)
+                        && row.request["visibilityProcess"].as_str()
+                            == Some(visibility::process_token())
+                        && row.request["visibilityGeneration"].as_u64()
+                            == Some(visibility::generation())
                         && row.request[READER_DIGEST].as_str() == digest)
                 {
                     continue;
                 }
             }
-            let Some(carrier) = Carrier::from_stage(&row, root.map(str::to_owned), keep_child) else { continue; };
-            let Some(prompts) = prompts() else { return Ok(None); };
-            return Ok(Some((stage, Continuation {
-                child: carrier.child(&carrier.child), telemetry: None, model: carrier.model,
-                decision_id: carrier.decision_id, output_tokens: carrier.output_tokens,
-                history: None, language: carrier.language, publication_id, prompts, keep_child,
-            })));
+            let Some(carrier) = Carrier::from_stage(&row, root.map(str::to_owned), keep_child)
+            else {
+                continue;
+            };
+            let Some(prompts) = prompts() else {
+                return Ok(None);
+            };
+            return Ok(Some((
+                stage,
+                Continuation {
+                    child: carrier.child(&carrier.child),
+                    telemetry: None,
+                    model: carrier.model,
+                    decision_id: carrier.decision_id,
+                    output_tokens: carrier.output_tokens,
+                    history: None,
+                    language: carrier.language,
+                    publication_id,
+                    prompts,
+                    keep_child,
+                },
+            )));
         }
         Ok(None)
     })
@@ -3800,10 +3921,14 @@ async fn workspace_rule_for<C: RunnerClient>(
                 .expect("logged workspaces")
                 .insert(workspace.clone());
             if first {
-                tracing::warn!(
-                    %workspace,
-                    "ck-mc: turn two: Entorhinal did not say which projects the workspace holds; the second turn offers no workspace level, so new memories stay with their project"
-                );
+                if job.own_agent().is_some() {
+                    tracing::warn!(%workspace, "ck-mc: turn two: Entorhinal did not say which projects the workspace holds; the second turn offers no workspace level, so new memories stay with their Alfonso");
+                } else {
+                    tracing::warn!(
+                        %workspace,
+                        "ck-mc: turn two: Entorhinal did not say which projects the workspace holds; the second turn offers no workspace level, so new memories stay with their project"
+                    );
+                }
             }
             None
         }
@@ -3824,6 +3949,7 @@ fn turn_facts(db: &ContextDb, job: &Job) -> Result<Vec<FactRow>, String> {
             crate::memory_levels::categories(job.authority.as_ref()),
             required,
             compiled.ok().flatten().as_deref(),
+            job.own_agent(),
         )
     })
     .map_err(|error| error.to_string())
@@ -3963,7 +4089,7 @@ async fn prepare_for(
                     neighbours(
                         conn,
                         lexical_source.as_ref().unwrap_or(conn),
-                        &job.project,
+                        job,
                         workspace,
                         &fact.content,
                         query,
@@ -4205,7 +4331,10 @@ async fn send_claimed<C: RunnerClient>(
         auto_promote: job.auto_promote,
         authority: job.authority.clone(),
         expected_pack: Expected::from_prompts(&job.continuation.prompts),
-        line: crate::memory_line::of_folder_async(job.project_root.clone()).await,
+        line: crate::memory_line::of_folder_async(
+            job.actual_project().and(job.project_root.clone()),
+        )
+        .await,
     };
     let done = resolver.stage(&reserved.stage).await?;
     if let Err(Stopped::AccountWait(wait)) = done {

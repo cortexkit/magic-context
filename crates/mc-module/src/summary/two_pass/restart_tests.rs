@@ -309,7 +309,7 @@ async fn saved_non_coding_reply_waits_for_activity_or_expires() {
             let (stage, continuation) = held_at_activity(
                 &db,
                 &job.owner,
-                &job.project,
+                (&job.project, None),
                 None,
                 None,
                 || Some(job.continuation.prompts.clone()),
@@ -456,7 +456,7 @@ async fn restart_before_or_after_recording_the_id_rebuilds_only_held_facts_after
         let (stage, continuation) = held_at_activity(
             &db,
             &job.owner,
-            &job.project,
+            (&job.project, None),
             job.project_root.as_deref(),
             None,
             || Some(job.continuation.prompts.clone()),
@@ -511,7 +511,7 @@ async fn failed_restart_lookups_are_throttled_and_upkeep_abandons_a_quiet_chat()
     assert!(held_at_activity(
         &db,
         &job.owner,
-        &job.project,
+        (&job.project, None),
         None,
         None,
         || Some(job.continuation.prompts.clone()),
@@ -673,7 +673,7 @@ async fn an_unstamped_legacy_stage_still_replays_the_same_id_and_prompt() {
     assert!(held_at_activity(
         &db,
         &job.owner,
-        &job.project,
+        (&job.project, None),
         job.project_root.as_deref(),
         None,
         || Some(job.continuation.prompts.clone()),
