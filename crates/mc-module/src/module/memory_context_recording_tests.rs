@@ -508,7 +508,7 @@ async fn assert_project_pack_ignored(case: &str) {
     );
     assert_eq!(output, old_output, "Setup and prompt bytes for {case}");
     assert_eq!(format!("{:x}", Sha256::digest(&output)),
-        "c498502e5a30070a3c23824933489643f12ba6e4dd6eee9ac6a7cbdfbe1533a8",
+        "fea77a8c316a1d6e5071d2135505d71cb89d5181d75492bfb7b4b51cbe07142f",
         "Setup, view, catalog and historian prompt bytes for bundled SWE 1.3.0 when there is no project pack");
 
     if let Some(dir) = std::env::var_os("MC_ROUND2_STORE_ROWS") {

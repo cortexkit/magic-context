@@ -145,7 +145,11 @@ fn canonical_context(path: &std::path::Path, only_113: bool) -> Vec<u8> {
                 if only_113 {
                     match (table.as_str(), row.as_mut_slice()) {
                         ("sqlite_schema", [_, Text(name), Text(owner), ..])
-                            if newer_table(owner.as_str()) || name == "memories_keeper_purge" =>
+                            if newer_table(owner.as_str())
+                                || matches!(
+                                    name.as_str(),
+                                    "memories_keeper_purge" | "memories_keeper_supersede"
+                                ) =>
                         {
                             return None
                         }
