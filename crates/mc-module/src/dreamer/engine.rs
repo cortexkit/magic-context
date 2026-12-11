@@ -2188,7 +2188,10 @@ impl Engine {
             return end;
         }
         let embedding = match (&owner, &self.embedding) {
-            (Owner::Project { root, .. }, Some(source)) => source(root),
+            (Owner::Project { root, id }, Some(source)) => source(root).map(|mut provider| {
+                provider.set_spend_project(Some(id));
+                provider
+            }),
             _ => None,
         };
         // Asked once per run, and not again within it whatever core answers:

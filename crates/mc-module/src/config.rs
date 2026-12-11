@@ -164,7 +164,7 @@ impl Config {
                         loader.user_tier()
                     });
                 (
-                    loader.resolve_tiers(tiers, model_key, usable),
+                    loader.resolve_tiers(tiers, project_id, model_key, usable),
                     project_consulted,
                 )
             }
@@ -181,7 +181,7 @@ impl Config {
         #[cfg(feature = "managed-settings")]
         if let Some(loader) = self.loader().filter(|loader| loader.managed.is_some()) {
             let (tiers, consulted) = loader.managed_fit_tiers(id, _now)?;
-            return Some((loader.resolve_tiers(tiers, "", 0), consulted));
+            return Some((loader.resolve_tiers(tiers, Some(id), "", 0), consulted));
         }
         Some(self.resolve_for_project_with_tier_status(root, Some(id), "", 0))
     }
@@ -203,7 +203,7 @@ impl Config {
             )),
             Self::Files(loader) => {
                 let tiers = loader.project_tiers_if_ready(Path::new(project_root), project_id)?;
-                Some(loader.resolve_tiers(tiers, model_key, usable))
+                Some(loader.resolve_tiers(tiers, Some(project_id), model_key, usable))
             }
         }
     }
@@ -420,6 +420,7 @@ pub struct Loader {
     initial_dreamer_enabled: bool,
     /// Where `{vault:…}` keys in the user file are read.
     vault: std::sync::Arc<Vault>,
+    spend: Option<crate::spend::Reporter>,
     /// How a Synapse embedding provider calls Synapse; `None` outside the
     /// module, where nothing is embedded.
     synapse: Option<std::sync::Arc<embedding::synapse::Link>>,
@@ -470,6 +471,7 @@ impl Loader {
             cache: Mutex::new(HashMap::new()),
             initial_dreamer_enabled: true,
             vault: Vault::none(),
+            spend: None,
             synapse: None,
             #[cfg(feature = "managed-settings")]
             managed: None,
@@ -489,6 +491,12 @@ impl Loader {
         let user = self.user_tier_now();
         register_vault_keys(user.as_ref(), &self.vault);
         self.initial_dreamer_enabled = dreamer_enabled(user.as_ref().map(UserTier::value));
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_spend_reporter(mut self, reporter: crate::spend::Reporter) -> Self {
+        self.spend = Some(reporter);
         self
     }
 
@@ -547,10 +555,21 @@ impl Loader {
         model_key: &str,
         usable: u64,
     ) -> Settings {
-        self.resolve_tiers(self.tiers(project_root, project_id), model_key, usable)
+        self.resolve_tiers(
+            self.tiers(project_root, project_id),
+            project_id,
+            model_key,
+            usable,
+        )
     }
 
-    fn resolve_tiers(&self, tiers: Tiers, model_key: &str, usable: u64) -> Settings {
+    fn resolve_tiers(
+        &self,
+        tiers: Tiers,
+        project_id: Option<&str>,
+        model_key: &str,
+        usable: u64,
+    ) -> Settings {
         let mut settings = resolve_layers(
             tiers.user.as_ref().map(UserTier::value),
             &tiers.overlays.iter().flatten().collect::<Vec<_>>(),
@@ -562,6 +581,21 @@ impl Loader {
             settings.embedding = settings
                 .embedding
                 .map(|provider| provider.with_synapse_link(link));
+        }
+        if let Some(reporter) = &self.spend {
+            let context = crate::spend::Context {
+                reporter: Some(reporter.clone()),
+                owner: crate::spend::Owner {
+                    project_id: project_id.map(str::to_owned),
+                    agent_id: None,
+                },
+            };
+            if let Some(embedding) = &mut settings.embedding {
+                embedding.set_spend_context(context.clone());
+            }
+            if let crate::search::rerank::Reranker::Remote(remote) = &mut settings.rerank {
+                remote.spend = context;
+            }
         }
         settings
     }

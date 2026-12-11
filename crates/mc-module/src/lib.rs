@@ -152,6 +152,8 @@ pub mod search_write_timing;
 /// One module process serves a store pair at a time.
 pub mod serving_lock;
 pub mod session;
+#[doc(hidden)]
+pub mod spend;
 mod spoken;
 pub(crate) mod sqlite_checkpoint;
 /// What a module process does, in order, before it serves.

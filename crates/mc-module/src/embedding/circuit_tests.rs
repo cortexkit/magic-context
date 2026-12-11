@@ -101,7 +101,7 @@ impl Endpoint {
             .expect("HTTP fixture stopped reading");
     }
 
-    fn respond(&self, status: u16, body: &'static str, stalled: bool) {
+    pub(crate) fn respond(&self, status: u16, body: &'static str, stalled: bool) {
         *self.reply.lock().unwrap() = Some((status, body, stalled));
     }
 }

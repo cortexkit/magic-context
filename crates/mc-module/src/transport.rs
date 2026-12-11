@@ -34,8 +34,8 @@ use subc_client_rs::{
     RequestCtx, RouteBindRequest, SubcConsumer,
 };
 use subc_protocol::manifest::{
-    CapabilityDeclarations, Concurrency, ExecutionMode, IdentityScope, LaunchNonceSource,
-    ModuleManifest, OperationDelivery, ProviderRole, Tool,
+    CapabilityDeclarations, Concurrency, ConsumerRole, ExecutionMode, IdentityScope,
+    LaunchNonceSource, ModuleManifest, OperationDelivery, ProviderRole, Tool,
 };
 use subc_protocol::provider_declarations::ProviderDeclarations;
 use subc_protocol::scope::ScopeSelector;
@@ -356,6 +356,9 @@ fn build_manifest(
         .registration_channel(true)
         .hosts_third_party_code(false)
         .provides(provides)
+        .consumes(vec![ConsumerRole::ServiceClient {
+            of: vec![crate::spend::MODULE.to_owned()],
+        }])
         // Callosum uses this hint to keep the subscription open rather than
         // treating it as a unary query.
         .operation_delivery(std::collections::BTreeMap::from([(
@@ -437,6 +440,11 @@ pub struct SharedConsumer {
 }
 
 impl SharedConsumer {
+    #[doc(hidden)]
+    pub fn start_spend_reports(&self, reporter: crate::spend::Reporter) {
+        tokio::spawn(reporter.drain(self.clone()));
+    }
+
     /// The connection, made now if no caller has made it yet. Under a daemon
     /// that hands ck-mc a registration channel, call this only after ck-mc
     /// has registered (`serve_with_handle`): the connection is bound with a
@@ -461,6 +469,44 @@ impl SharedConsumer {
             .map_err(|error| format!("connect interrupted: {error}"))?
             .map_err(|error| format!("connect: {error:?}"))?;
         Ok(self.cell.get().expect("connected consumer"))
+    }
+}
+
+#[async_trait]
+impl crate::spend::Route for SharedConsumer {
+    async fn push(&self, body: Vec<u8>) -> crate::spend::Delivery {
+        use crate::spend::Delivery;
+        let Ok(consumer) = self.get().await else {
+            return Delivery::Retry;
+        };
+        let wire = RunnerConsumer {
+            consumer,
+            runtime: &self.runtime,
+        };
+        match wire
+            .call(
+                RouteTarget::ManagementSurface {
+                    module_id: crate::spend::MODULE.to_owned(),
+                },
+                BindIdentity::new("magic-context", "spend"),
+                body,
+                CallOptions {
+                    timeout: crate::spend::PUSH_TIMEOUT,
+                    ..CallOptions::default()
+                },
+            )
+            .await
+        {
+            Ok(bytes) => Delivery::reply(&bytes),
+            Err(error)
+                if error
+                    .established_refusal()
+                    .is_some_and(|body| body.code == "malformed") =>
+            {
+                Delivery::Dropped("malformed")
+            }
+            Err(_) => Delivery::Retry,
+        }
     }
 }
 

@@ -79,6 +79,7 @@ pub struct Remote {
     pub timeout_ms: u64,
     /// The most candidates sent, 1..=20; default 20.
     pub top_n: usize,
+    pub(crate) spend: crate::spend::Context,
 }
 
 impl std::fmt::Debug for Remote {
@@ -146,6 +147,7 @@ impl Reranker {
                 top_n: crate::config::integer(&rerank["top_n"])
                     .filter(|n| (1..=20).contains(n))
                     .map_or(POOL, |n| n as usize),
+                spend: Default::default(),
             }),
             _ => Self::Synapse(
                 rerank["module"]
@@ -1278,29 +1280,46 @@ pub async fn remote_scores(
                 };
                 request = request.header(reqwest::header::AUTHORIZATION, authorization);
             }
-            let response = match request.body(body.clone()).send().await {
+            let response = match remote
+                .spend
+                .send(
+                    endpoint,
+                    remote.model.as_deref(),
+                    remote.api_key.as_ref(),
+                    request.body(body.clone()),
+                )
+                .await
+            {
                 Ok(response) => response,
                 Err(error) if error.is_timeout() => return Sent::Answered(Err(skipped("timeout"))),
                 Err(_) => return Sent::Answered(Err(skipped("remote_error"))),
             };
-            let status = response.status().as_u16();
+            let status = response.status();
             if status == 401 {
+                response.discard();
                 return Sent::Unauthorized;
             }
             if !(200..300).contains(&status) {
+                response.discard();
                 return Sent::Answered(Err(Skipped(format!("http_{status}"))));
             }
-            Sent::Answered(response.bytes().await.map_err(|_| skipped("invalid_reply")))
+            Sent::Answered(
+                response
+                    .json()
+                    .await
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| skipped("invalid_reply")),
+            )
         }
     })
     .await;
-    let bytes = match sent {
-        Keyed::Answered(bytes) => bytes?,
+    let raw = match sent {
+        Keyed::Answered(raw) => raw?,
         // A vault key ck-mc holds no value for yet: nothing was sent.
         Keyed::NoKey => return Err(skipped("key_unavailable")),
         Keyed::Unauthorized => return Err(skipped("http_401")),
     };
-    let raw: Value = serde_json::from_slice(&bytes).map_err(|_| skipped("invalid_reply"))?;
     let rows = if tei {
         &raw
     } else if raw["results"].is_null() {
@@ -1728,6 +1747,7 @@ mod tests {
             api_key: None,
             timeout_ms: 5_000,
             top_n: POOL,
+            spend: Default::default(),
         };
         let texts = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
         let scores = remote_scores(&remote, "q", &texts).await.unwrap();
@@ -1743,6 +1763,7 @@ mod tests {
             api_key: None,
             timeout_ms: 5_000,
             top_n: POOL,
+            spend: Default::default(),
         };
         let texts = ["one result".to_owned()];
         for query in ["first search", "second search"] {

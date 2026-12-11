@@ -524,6 +524,14 @@ pub enum ApiKey {
 }
 
 impl ApiKey {
+    /// The vault id, never the secret value or an id made from it.
+    pub(crate) fn credential_id(&self) -> Option<&str> {
+        match self {
+            Self::Text(_) => None,
+            Self::Vault(held) => Some(&held.id),
+        }
+    }
+
     /// The key to send now; `None` while a vault key has no value ck-mc may
     /// send.
     pub(crate) fn current(&self) -> Option<KeyInUse> {

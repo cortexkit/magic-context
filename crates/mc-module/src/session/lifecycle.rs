@@ -522,6 +522,10 @@ impl Session {
         self.project.as_ref().map(|project| project.id.as_str())
     }
 
+    pub(crate) fn owner_agent(&self) -> Option<&str> {
+        self.agent_id.as_deref()
+    }
+
     /// What must survive a restart, with the summary witness brought up to
     /// date first. A save that follows a moved cut then holds the new cut
     /// and its witness together, and the end-of-job save finds nothing new.

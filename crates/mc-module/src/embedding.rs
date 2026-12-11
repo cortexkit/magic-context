@@ -110,6 +110,24 @@ pub(crate) fn remote_selected(embedding: &Value) -> bool {
 }
 
 impl Provider {
+    pub(crate) fn set_spend_context(&mut self, context: crate::spend::Context) {
+        if let Self::Http(http) = self {
+            http.spend = context;
+        }
+    }
+
+    pub(crate) fn set_spend_project(&mut self, project_id: Option<&str>) {
+        if let Self::Http(http) = self {
+            http.spend.owner.project_id = project_id.map(str::to_owned);
+        }
+    }
+
+    pub(crate) fn set_spend_agent(&mut self, agent_id: Option<&str>) {
+        if let Self::Http(http) = self {
+            http.spend.owner.agent_id = agent_id.map(str::to_owned);
+        }
+    }
+
     /// The provider from the two configuration tiers, or `None` when search
     /// has no embedding. The user tier arrives with `{env:}`/`{file:}`
     /// already expanded. A project may tune the model's request, but where
@@ -355,6 +373,7 @@ pub struct Http {
     dimensions: Option<u64>,
     max_input_tokens: Option<u64>,
     circuit: Arc<Mutex<Circuit>>,
+    spend: crate::spend::Context,
     fetch_timeout: Duration,
     query_timeout: Duration,
 }
@@ -390,6 +409,7 @@ impl Http {
         };
         Some(Self {
             circuit: Circuit::for_endpoint(&endpoint),
+            spend: Default::default(),
             fetch_timeout: FETCH_TIMEOUT,
             query_timeout: QUERY_EMBEDDING_TIMEOUT,
             endpoint,
@@ -414,6 +434,7 @@ impl Http {
     pub(crate) fn for_test(endpoint: &str, model: &str) -> Self {
         Self {
             circuit: Circuit::for_endpoint(endpoint),
+            spend: Default::default(),
             fetch_timeout: FETCH_TIMEOUT,
             query_timeout: QUERY_EMBEDDING_TIMEOUT,
             endpoint: endpoint.to_owned(),
@@ -684,25 +705,30 @@ impl Http {
             let authorization = key.authorization().ok_or(RequestFailure::Unavailable)?;
             request = request.header(reqwest::header::AUTHORIZATION, authorization);
         }
-        let response = request
-            .body(body.to_string())
-            .send()
+        let response = self
+            .spend
+            .send(
+                &self.endpoint,
+                Some(&self.model),
+                self.api_key.as_ref(),
+                request.body(body.to_string()),
+            )
             .await
             .map_err(RequestFailure::of)?;
-        let status = response.status().as_u16();
-        // A 429 is healthy backpressure, even if its body never finishes.
-        if status == 429 {
-            return Err(RequestFailure::RateLimited);
-        }
-        if status == 401 {
-            return Err(RequestFailure::Unauthorized);
-        }
+        let status = response.status();
         if status != 200 {
-            return Err(RequestFailure::Unavailable);
+            response.discard();
+            return Err(match status {
+                // A 429 is healthy backpressure, even if its body never finishes.
+                429 => RequestFailure::RateLimited,
+                401 => RequestFailure::Unauthorized,
+                _ => RequestFailure::Unavailable,
+            });
         }
-        let raw = response.bytes().await.map_err(RequestFailure::of)?;
-        let vectors =
-            parse_response(&raw, &self.model, count).ok_or(RequestFailure::Unavailable)?;
+        let body = response.json().await.map_err(RequestFailure::of)?;
+        let vectors = body
+            .and_then(|body| parse_vectors(&body, &self.model, count))
+            .ok_or(RequestFailure::Unavailable)?;
         // A gateway may ignore dimensions and return the model's default
         // subspace. Never store those vectors under a requested-width identity.
         if let Some(dimensions) = self.dimensions {
@@ -786,8 +812,7 @@ fn cap_input(input: &mut String, budget: u64) {
 /// and all resolved indices must be in range and unique.
 /// Returns `None` when the envelope is malformed or names a different model
 /// than requested; a `None` slot means the vector is missing, empty or not finite.
-fn parse_response(raw: &[u8], requested: &str, count: usize) -> Option<Vec<Option<Vec<f32>>>> {
-    let body: Value = serde_json::from_slice(raw).ok()?;
+fn parse_vectors(body: &Value, requested: &str, count: usize) -> Option<Vec<Option<Vec<f32>>>> {
     if let Some(served) = body["model"].as_str().filter(|served| !served.is_empty()) {
         if !models_match(served, requested) {
             tracing::warn!(
@@ -826,6 +851,11 @@ fn parse_response(raw: &[u8], requested: &str, count: usize) -> Option<Vec<Optio
             .filter(|vector| !vector.is_empty() && vector.iter().all(|value| value.is_finite()));
     }
     Some(slots)
+}
+
+#[cfg(test)]
+fn parse_response(raw: &[u8], requested: &str, count: usize) -> Option<Vec<Option<Vec<f32>>>> {
+    parse_vectors(&serde_json::from_slice(raw).ok()?, requested, count)
 }
 
 /// The plugin's substitution guard: equal names, or one name extending the

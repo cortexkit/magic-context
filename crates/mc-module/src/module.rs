@@ -3675,9 +3675,20 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         let session = session.as_mut().expect("tool session");
                         let (root, model, usable) = session.config_inputs();
                         let project = session.config_project_id();
-                        let settings = inner
+                        let mut settings = inner
                             .config
                             .resolve_for_project(root, project, &model, usable);
+                        if name == "ctx_search" {
+                            let agent = route.agent_id.as_deref().or_else(|| session.owner_agent());
+                            if let Some(embedding) = &mut settings.embedding {
+                                embedding.set_spend_agent(agent);
+                            }
+                            if let crate::search::rerank::Reranker::Remote(remote) =
+                                &mut settings.rerank
+                            {
+                                remote.spend.owner.agent_id = agent.map(str::to_owned);
+                            }
+                        }
                         let config = inner.config.catalog_for_tool_call(root, project);
                         timing.mark("config");
                         let answer = if !session.serves_tool(&name, &config) {

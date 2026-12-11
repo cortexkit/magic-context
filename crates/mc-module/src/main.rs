@@ -616,6 +616,7 @@ async fn serve(
     let vault = mc_module::vault::Vault::new(Arc::new(mc_module::vault::Claustrum::over(
         client.shared_consumer(),
     )));
+    let spend = mc_module::spend::Reporter::default();
     #[cfg(not(feature = "managed-settings"))]
     let settings = Loader::from_environment();
     // The retire's fence, the move journal, the sweep of ended cuts and the
@@ -634,7 +635,11 @@ async fn serve(
         }
         Module::with_journal(
             client,
-            Config::Files(settings.with_vault(Arc::clone(&vault))),
+            Config::Files(
+                settings
+                    .with_vault(Arc::clone(&vault))
+                    .with_spend_reporter(spend.clone()),
+            ),
             Some(db),
             Some(store),
             journal,
@@ -668,6 +673,7 @@ async fn serve(
     child_scopes.install(handle);
     // Registered, so the connection the vault reads go over can be bound.
     vault.start();
+    replica_consumer.start_spend_reports(spend);
     module.spawn_upkeep();
     module.spawn_quiet_carry_sweep();
     module.publish_docs_notices_with(mc_module::bus::DocsNotices::over(Arc::clone(&bus)));
