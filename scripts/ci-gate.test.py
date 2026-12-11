@@ -22,13 +22,20 @@ SLOW_JOBS = [{"name": f"Slow unit ({mode})", "status": "completed", "conclusion"
 
 
 class GateTests(unittest.TestCase):
+    def setUp(self):
+        # These tests cover the CI lane without the standalone native workflows.
+        native = patch.object(gate, "native_workflows_for_branch", return_value=[])
+        native.start()
+        self.addCleanup(native.stop)
+
     def test_ck_mc_verifies_named_jobs_on_exact_branch_push(self):
         branch = "release-line"
         ci = {"id": 1, "name": "CI", "head_sha": SHA, "head_branch": branch, "event": "push",
               "status": "completed", "conclusion": "success"}
         smoke = dict(ci, id=2, name="Smoke (opencode bring-up on Linux)")
         macos = dict(ci, id=6, name="CI (macOS native)")
-        runs = [ci, smoke, macos, dict(ci, id=3, event="pull_request"), dict(smoke, id=4, head_sha="b" * 40),
+        windows = dict(ci, id=7, name="CI (Windows Rust)")
+        runs = [ci, smoke, macos, windows, dict(ci, id=3, event="pull_request"), dict(smoke, id=4, head_sha="b" * 40),
                 dict(ci, id=5, head_branch="master")]
         ci_jobs = [{"status": "completed", "conclusion": "success", "name": name} for name in (
             "CI (required)", "Rust (mc-module integration)", "Rust (mc-module lib 1/4)",
@@ -51,8 +58,8 @@ class GateTests(unittest.TestCase):
                 jobs = {gate.jobs_route(1): ci_jobs, gate.jobs_route(2): smoke_jobs, gate.jobs_route(6): macos_jobs}
                 if route:
                     jobs[route] = bad_jobs
-                with patch.object(gate, "inventory", side_effect=lambda path, key, **_: (
-                        runs if key == "workflow_runs" else jobs[path])):
+                with patch.object(gate, "workflow_runs", return_value=runs), \
+                        patch.object(gate, "inventory", side_effect=lambda path, key, **_: jobs[path]):
                     if failing_job:
                         with self.assertRaises(RuntimeError) as error:
                             gate.verify_ck_mc(SHA, branch)
@@ -65,8 +72,24 @@ class GateTests(unittest.TestCase):
         runs = [good, dict(good, id=2), dict(good, id=3, head_sha="b" * 40),
                 dict(good, id=4, head_branch="master"), dict(good, id=5, event="pull_request"),
                 dict(good, id=6, name="Smoke")]
-        with patch.object(gate, "inventory", return_value=runs):
-            self.assertEqual(gate.latest_run(SHA, "CI", "train/check-pr-123"), dict(good, id=2))
+        self.assertEqual(gate.latest_run(runs, SHA, "CI", "train/check-pr-123"), dict(good, id=2))
+
+    def test_ck_mc_refuses_missing_running_or_red_native_workflow(self):
+        for required, other in ((MACOS, WINDOWS), (WINDOWS, MACOS)):
+            for candidate, reason in (
+                (dict(required, head_sha="b" * 40), "missing or not completed"),
+                (dict(required, status="in_progress", conclusion=None), "missing or not completed"),
+                (dict(required, conclusion="failure"), "failure"),
+                (dict(required, conclusion="cancelled"), "cancelled"),
+            ):
+                with self.subTest(workflow=required["name"], candidate=candidate), \
+                        patch.object(gate, "workflow_runs", return_value=[GREEN, SMOKE, other, candidate]), \
+                        patch.object(gate, "inventory") as jobs:
+                    with self.assertRaises(RuntimeError) as error:
+                        gate.verify_ck_mc(SHA, GREEN["head_branch"])
+                    self.assertIn(required["name"], str(error.exception))
+                    self.assertIn(reason, str(error.exception))
+                    jobs.assert_not_called()
 
     def test_failed_job_on_later_page_is_not_hidden(self):
         pages = '[{"jobs": []}, {"jobs": [{"name": "late job", "conclusion": "failure"}]}]'
@@ -78,7 +101,7 @@ class GateTests(unittest.TestCase):
 
     def test_missing_run_times_out_instead_of_passing(self):
         now = [0]
-        with patch.object(gate, "latest_run", return_value=None), \
+        with patch.object(gate, "workflow_runs", return_value=[]), patch.object(gate, "latest_run", return_value=None), \
                 patch.object(gate.time, "monotonic", side_effect=lambda: now[0]), \
                 patch.object(gate.time, "sleep", side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds)):
             with self.assertRaisesRegex(RuntimeError, "timed out after 23s"):
@@ -145,8 +168,7 @@ class GateTests(unittest.TestCase):
         candidate = {"id": 1, "name": "CI", "head_sha": SHA, "head_branch": "train/check-pr-123", "event": "push"}
         runs = [candidate, dict(candidate, id=3, head_branch="master"),
                 dict(candidate, id=2, conclusion="failure"), dict(candidate, id=4, head_sha="b" * 40)]
-        with patch.object(gate, "inventory", return_value=runs):
-            self.assertEqual(gate.latest_run(SHA, "CI", slow_only=True), dict(candidate, id=2, conclusion="failure"))
+        self.assertEqual(gate.latest_run(runs, SHA, "CI", "train/check-pr-123"), dict(candidate, id=2, conclusion="failure"))
 
     def test_check_branch_success_requires_both_slow_modes(self):
         for jobs in ([], SLOW_JOBS[:1], [dict(job, conclusion="skipped") for job in SLOW_JOBS]):
@@ -163,6 +185,9 @@ class GateTests(unittest.TestCase):
 GREEN = {"id": 7, "name": "CI", "head_sha": SHA, "head_branch": "train/check-pr-123",
          "event": "push", "status": "completed", "conclusion": "success"}
 SMOKE = dict(GREEN, id=8, name="Smoke (opencode bring-up on Linux)")
+MACOS = dict(GREEN, id=9, name="CI (macOS native)")
+WINDOWS = dict(GREEN, id=10, name="CI (Windows Rust)")
+NATIVE_PATHS = (".github/workflows/ci-macos-native.yml", ".github/workflows/ci-rust-windows.yml")
 RUNS_ROUTE = f"actions/runs?head_sha={SHA}&per_page=100"
 JOBS_ROUTE = "actions/runs/7/jobs?filter=latest&per_page=50"
 GREEN_RUNS = json.dumps([{"workflow_runs": [GREEN]}])
@@ -175,12 +200,25 @@ def http_error(status, body, headers=""):
         1, "gh", output=f"[HTTP/2.0 {status}\n{headers}\r\n{body}]\n", stderr=f"gh: HTTP {status}\n")
 
 
-class WaitRetryTests(unittest.TestCase):
-    def run_wait(self, replies, timeout=300, interval=10):
+class WaitTests(unittest.TestCase):
+    def run_wait(self, replies, timeout=300, interval=10, *, branch=GREEN["head_branch"],
+                 native_paths=(), mode="wait"):
         remaining_replies = iter(replies)
         self.now, self.sleeps, self.call_timeouts = 0, [], []
 
-        def gh(args, **kwargs):
+        def command(args, **kwargs):
+            if args[0] == "git":
+                if args[1] == "ls-tree":
+                    self.assertEqual(args[2:], ["--full-tree", "--name-only", SHA, "--", *NATIVE_PATHS])
+                    stdout = "\n".join(native_paths)
+                else:
+                    self.assertEqual(args[1], "show")
+                    revision, path = args[2].split(":", 1)
+                    self.assertEqual(revision, SHA)
+                    self.assertIn(path, native_paths)
+                    stdout = (Path(__file__).resolve().parents[1] / path).read_text()
+                return gate.subprocess.CompletedProcess(args, 0, stdout=stdout)
+            self.assertEqual(args[0], "gh")
             expected_route, reply = next(remaining_replies)
             self.assertEqual(args[-1], f"repos/cortexkit/magic-context/{expected_route}")
             self.assertIn("--paginate", args)
@@ -198,10 +236,10 @@ class WaitRetryTests(unittest.TestCase):
             self.now += seconds
 
         script = str(Path(__file__).with_name("ci-gate.py"))
-        argv = [script, "wait", SHA, "--branch", GREEN["head_branch"],
+        argv = [script, mode, SHA, "--branch", branch,
                 "--timeout", str(timeout), "--interval", str(interval)]
         stderr, stdout = StringIO(), StringIO()
-        with patch.object(gate.subprocess, "run", side_effect=gh), patch.object(sys, "argv", argv), \
+        with patch.object(gate.subprocess, "run", side_effect=command), patch.object(sys, "argv", argv), \
                 patch.object(gate.time, "monotonic", side_effect=lambda: self.now), \
                 patch.object(gate.time, "sleep", side_effect=sleep), redirect_stderr(stderr), redirect_stdout(stdout):
             try:
@@ -214,9 +252,80 @@ class WaitRetryTests(unittest.TestCase):
                     code = 1
             else:
                 code = 0
-        if code == 0:
-            self.assertIsNone(next(remaining_replies, None), stderr.getvalue())
         return code, stderr.getvalue().splitlines()
+
+    def test_wait_passes_after_both_native_workflows_are_green(self):
+        ci = dict(GREEN, run_attempt=1)
+        running = dict(WINDOWS, status="in_progress", conclusion=None)
+        code, lines = self.run_wait([
+            (RUNS_ROUTE, json.dumps([{"workflow_runs": [ci, MACOS, running]}])),
+            (JOBS_ROUTE, GREEN_JOBS),
+            (RUNS_ROUTE, json.dumps([{"workflow_runs": [ci, MACOS, WINDOWS]}])),
+        ], native_paths=NATIVE_PATHS)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(self.sleeps, [10])
+        self.assertEqual(len(self.call_timeouts), 3)  # two polls, one CI job inventory
+
+    def test_wait_rechecks_primary_jobs_if_ci_reruns_while_native_workflow_is_pending(self):
+        ci = dict(GREEN, run_attempt=1)
+        rerun = dict(ci, run_attempt=2)
+        code, lines = self.run_wait([
+            (RUNS_ROUTE, json.dumps([{"workflow_runs": [ci, MACOS]}])),
+            (JOBS_ROUTE, GREEN_JOBS),
+            (RUNS_ROUTE, json.dumps([{"workflow_runs": [rerun, MACOS, WINDOWS]}])),
+            (JOBS_ROUTE, json.dumps([{"jobs": SLOW_JOBS[:1]}])),
+        ], native_paths=NATIVE_PATHS)
+        self.assertEqual(code, 1, lines)
+        self.assertIn("required slow lane did not succeed", lines[-1])
+        self.assertEqual(self.sleeps, [10])
+
+    def test_wait_fails_for_either_native_workflow_even_with_older_success(self):
+        for workflow in (MACOS, WINDOWS):
+            for conclusion in ("failure", "cancelled"):
+                with self.subTest(workflow=workflow["name"], conclusion=conclusion):
+                    red = dict(workflow, id=21, conclusion=conclusion)
+                    reply = json.dumps([{"workflow_runs": [GREEN, MACOS, WINDOWS, red]}])
+                    code, lines = self.run_wait([(RUNS_ROUTE, reply)], native_paths=NATIVE_PATHS)
+                    self.assertEqual(code, 1, lines)
+                    self.assertIn(f"{workflow['name']} run 21: {conclusion}", lines[-1])
+                    self.assertEqual(self.sleeps, [])
+
+    def test_wait_times_out_when_required_native_workflow_is_missing(self):
+        impostors = [dict(WINDOWS, head_branch="master"), dict(WINDOWS, head_sha="b" * 40),
+                     dict(WINDOWS, event="workflow_dispatch")]
+        reply = json.dumps([{"workflow_runs": [dict(GREEN, run_attempt=1), MACOS, *impostors]}])
+        code, lines = self.run_wait([(RUNS_ROUTE, reply), (JOBS_ROUTE, GREEN_JOBS),
+                                     (RUNS_ROUTE, reply), (RUNS_ROUTE, reply)], timeout=23, native_paths=NATIVE_PATHS)
+        self.assertEqual(code, 3, lines)
+        self.assertIn(f"CI (Windows Rust) for {SHA}", lines[-1])
+        self.assertIn("timed out after 23s", lines[-1])
+        self.assertEqual(self.sleeps, [10, 10, 3])
+
+    def test_wait_skips_native_workflows_outside_their_push_filters(self):
+        for branch, paths in (("feature/example", NATIVE_PATHS), ("master", ())):
+            with self.subTest(branch=branch):
+                reply = json.dumps([{"workflow_runs": [dict(GREEN, head_branch=branch)]}])
+                code, lines = self.run_wait([(RUNS_ROUTE, reply), (JOBS_ROUTE, GREEN_JOBS)],
+                                            branch=branch, native_paths=paths)
+                self.assertEqual(code, 0, lines)
+                self.assertEqual(self.sleeps, [])
+
+    def test_wait_applies_push_filters_for_each_workflow(self):
+        branch = "0.50"  # Windows lists it; macOS does not.
+        reply = json.dumps([{"workflow_runs": [dict(run, head_branch=branch) for run in (GREEN, WINDOWS)]}])
+        code, lines = self.run_wait([(RUNS_ROUTE, reply), (JOBS_ROUTE, GREEN_JOBS)],
+                                    branch=branch, native_paths=NATIVE_PATHS)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(self.sleeps, [])
+
+    def test_wait_smoke_stays_independent_of_native_workflows(self):
+        reply = json.dumps([{"workflow_runs": [SMOKE, dict(WINDOWS, conclusion="failure")]}])
+        jobs = [{"name": f"opencode HTTP probe ({host})", "status": "completed", "conclusion": "success"}
+                for host in ("127.0.0.1", "0.0.0.0")]
+        code, lines = self.run_wait([(RUNS_ROUTE, reply), (gate.jobs_route(8), json.dumps([{"jobs": jobs}]))],
+                                    native_paths=NATIVE_PATHS, mode="wait-smoke")
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(self.sleeps, [])
 
     def test_wait_retries_jobs_timeout_then_succeeds(self):
         code, lines = self.run_wait([(RUNS_ROUTE, GREEN_RUNS), (JOBS_ROUTE, None),
@@ -315,12 +424,26 @@ class WaitRetryTests(unittest.TestCase):
 
 
 class ReleaseEvidenceTests(unittest.TestCase):
-    def verify(self, runs):
+    def verify(self, runs, native=()):
         def inventory(route, key, *, deadline=None):
             return runs if key == "workflow_runs" else SLOW_JOBS
 
-        with patch.object(gate, "inventory", side_effect=inventory):
+        with patch.object(gate, "inventory", side_effect=inventory), \
+                patch.object(gate, "native_workflows_for_branch", return_value=native) as selection:
             gate.verify_release(SHA, sleep=lambda seconds: None)
+            selection.assert_called_once_with(SHA, GREEN["head_branch"])
+
+    def test_release_requires_native_pushes_on_the_selected_slow_branch(self):
+        fast = dict(GREEN, id=22, head_branch="master")
+        native = (MACOS["name"], WINDOWS["name"])
+        self.verify([GREEN, SMOKE, fast, MACOS, WINDOWS], native)
+        for outcome in ({"conclusion": "failure"}, {"conclusion": "cancelled"},
+                        {"status": "in_progress", "conclusion": None}):
+            with self.subTest(outcome=outcome):
+                with self.assertRaisesRegex(RuntimeError, r"CI \(Windows Rust\)"):
+                    self.verify([GREEN, SMOKE, fast, MACOS, WINDOWS, dict(WINDOWS, id=23, **outcome)], native)
+        with self.assertRaisesRegex(RuntimeError, r"CI \(Windows Rust\).*missing"):
+            self.verify([GREEN, SMOKE, fast, MACOS, dict(WINDOWS, head_branch="master")], native)
 
     def test_green_check_run_survives_queued_push_and_in_progress_schedule(self):
         runs = [GREEN, SMOKE,
@@ -366,19 +489,14 @@ class ReleaseEvidenceTests(unittest.TestCase):
 
 
 class ReleaseRetryTests(unittest.TestCase):
-    """verify_release looks again for a run GitHub's list has not shown yet, and only for that."""
+    """verify_release refreshes the shared inventory only for missing evidence."""
 
-    def verify(self, lookups):
-        calls = []
+    def verify(self, replies):
         sleeps = []
 
-        def matching_runs(sha, name):
-            calls.append(name)
-            run = lookups(name, calls.count(name))
-            return [run] if run else []
-
-        with patch.object(gate, "matching_runs", side_effect=matching_runs), \
+        with patch.object(gate, "workflow_runs", side_effect=replies) as calls, \
                 patch.object(gate, "inventory", return_value=SLOW_JOBS), \
+                patch.object(gate, "native_workflows_for_branch", return_value=[]), \
                 patch.dict(gate.os.environ, {}, clear=False):
             gate.os.environ.pop("CI_GATE_MISSING_RUN_RETRY_SECONDS", None)
             try:
@@ -386,36 +504,35 @@ class ReleaseRetryTests(unittest.TestCase):
                 error = None
             except RuntimeError as raised:
                 error = raised
-        return calls, sleeps, error
+        return calls.call_count, sleeps, error
 
     def test_run_missing_on_first_lookup_and_green_on_second_passes(self):
-        calls, sleeps, error = self.verify(
-            lambda name, attempt: None if name == "Smoke" and attempt == 1 else GREEN)
+        calls, sleeps, error = self.verify([[GREEN], [GREEN, SMOKE]])
         self.assertIsNone(error)
-        self.assertEqual(calls, ["CI", "Smoke", "Smoke"])
+        self.assertEqual(calls, 2)
         self.assertEqual(sleeps, [15])
 
     def test_run_missing_every_time_refuses_after_the_retries(self):
-        calls, sleeps, error = self.verify(lambda name, attempt: None if name == "Smoke" else GREEN)
+        calls, sleeps, error = self.verify([[GREEN]] * 5)
         self.assertIsNotNone(error)
         self.assertIn(f"Smoke for {SHA}: missing, not completed/success", str(error))
-        self.assertEqual(calls, ["CI"] + ["Smoke"] * 5)
+        self.assertEqual(calls, 5)
         self.assertEqual(sleeps, [15] * 4)
 
     def test_present_but_unsuccessful_run_refuses_without_retry(self):
         for status, conclusion in (("completed", "failure"), ("completed", "cancelled"), ("in_progress", None)):
             with self.subTest(status=status, conclusion=conclusion):
-                run = {"id": 8, "status": status, "conclusion": conclusion}
-                calls, sleeps, error = self.verify(lambda name, attempt: run if name == "CI" else GREEN)
+                run = dict(GREEN, status=status, conclusion=conclusion)
+                calls, sleeps, error = self.verify([[run, SMOKE]])
                 self.assertIsNotNone(error)
                 self.assertIn(f"CI for {SHA}: {status}/{conclusion}, not completed/success", str(error))
-                self.assertEqual(calls, ["CI"])
+                self.assertEqual(calls, 1)
                 self.assertEqual(sleeps, [])
 
     def test_release_refuses_skipped_missing_or_failed_slow_mode(self):
         for jobs in ([], SLOW_JOBS[:1], [dict(job, conclusion="failure") for job in SLOW_JOBS],
                      [dict(job, conclusion="skipped") for job in SLOW_JOBS]):
-            with self.subTest(jobs=jobs), patch.object(gate, "matching_runs", return_value=[GREEN]), \
+            with self.subTest(jobs=jobs), patch.object(gate, "workflow_runs", return_value=[GREEN, SMOKE]), \
                     patch.object(gate, "inventory", return_value=jobs):
                 with self.assertRaisesRegex(RuntimeError, "required slow lane"):
                     gate.verify_release(SHA)

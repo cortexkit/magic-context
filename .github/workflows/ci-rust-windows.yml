@@ -1,8 +1,8 @@
 name: CI (Windows Rust)
 
-# Keep this separate while Windows is not required: the release gate checks
-# the conclusion of the main CI workflow, not only its aggregate jobs.
-#
+# Keep Windows separate so Linux CI can report earlier. scripts/ci-gate.py
+# requires this workflow to pass before landing a change, installing a ck-mc
+# build, or cutting a release.
 # Normal jobs exercise both feature sets on native x64 and ARM64 runners.
 # The separate timing and trace diagnostics run only by manual request.
 on:

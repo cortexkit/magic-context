@@ -2,10 +2,10 @@ name: CI (macOS native)
 
 # The module's tests on a native macOS arm64 runner. They live in their own
 # workflow because GitHub's standard macOS runner (3 cores, 7 GB) needs well
-# over an hour to compile the mc-module test binaries, which would hold every
-# push's CI result for that long. The ck-mc release check requires this
-# workflow green on the released commit (scripts/ci-gate.py), and placing a
-# ck-mc build on a Mac runs the same tests on a remote macOS build server first.
+# over an hour to compile the mc-module test binaries. Keeping it separate
+# lets Linux CI report earlier. scripts/ci-gate.py still requires this workflow
+# to pass before landing a change, installing a ck-mc build, or cutting a release.
+# Installing a ck-mc build on a Mac also runs these tests on a macOS build server.
 on:
   push:
     branches: [master, main, mode3-clean, "train/**"]

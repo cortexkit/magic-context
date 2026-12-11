@@ -90,7 +90,7 @@ if [[ -n "$CI_GATE_SHA" ]]; then
     CI_GATE_SHA=""
   else
     python3 "$SCRIPT_DIR/ci-gate.py" release "$CI_GATE_SHA"
-    echo "  CI and Smoke certify $CI_GATE_SHA; skipping all local test, lint and typecheck gates."
+    echo "  Required GitHub workflows certify $CI_GATE_SHA; skipping all local test, lint and typecheck gates."
   fi
 fi
 

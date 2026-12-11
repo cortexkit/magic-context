@@ -28,6 +28,10 @@ WAIT_ITEM_TYPES = {
                       "event": (str,), "status": (str,), "conclusion": (str, type(None))},
     "jobs": {"name": (str,), "status": (str,), "conclusion": (str, type(None))},
 }
+NATIVE_WORKFLOW_FILES = {
+    "CI (macOS native)": ".github/workflows/ci-macos-native.yml",
+    "CI (Windows Rust)": ".github/workflows/ci-rust-windows.yml",
+}
 CK_MC_REQUIRED_JOBS = {
     "CI": ("CI (required)", "Rust (mc-module integration)",
            *(f"Rust (mc-module lib {shard}/4)" for shard in range(1, 5)),
@@ -113,18 +117,57 @@ def slow_required(run):
     return run.get("event") == "schedule" or str(run.get("head_branch", "")).startswith("train/check-")
 
 
-def matching_runs(sha, name, branch=None, slow_only=False, *, deadline=None):
-    runs = inventory(f"actions/runs?head_sha={sha}&per_page=100", "workflow_runs", deadline=deadline)
+def push_branches(source, path):
+    # These workflows use an inline list of literal branches and /** prefixes.
+    # Refuse other trigger syntax rather than accidentally treating it as optional.
+    source = re.sub(r"(?m)^ *#.*\n", "", source) + "\n"
+    triggers = re.search(r"(?m)^on:\n((?: +[^\n]*\n|\n)*)", source)
+    push = re.search(r"(?m)^  push:\n((?: {4}[^\n]*\n|\n)*)", triggers[1]) if triggers else None
+    branches = re.fullmatch(r"    branches: *\[(.*)\] *", push[1].strip("\n")) if push else None
+    if not branches:
+        raise RuntimeError(f"Unsupported push filters in {path}; expected an inline branches list")
+    for item in branches[1].split(","):
+        pattern = item.strip()
+        if pattern and pattern[0] in "\"'" and pattern[-1] == pattern[0]:
+            pattern = pattern[1:-1]
+        if not re.fullmatch(r"[A-Za-z0-9._/-]+(?:/\*\*)?", pattern):
+            raise RuntimeError(f"Unsupported push branch pattern {item.strip()!r} in {path}")
+        yield pattern
+
+
+def native_workflows_for_branch(sha, branch):
+    # Inspect the candidate tree, not the current checkout or what GitHub has
+    # happened to index so far. The 0.49 line predates both workflows.
+    paths = subprocess.run(["git", "ls-tree", "--full-tree", "--name-only", sha, "--",
+                            *NATIVE_WORKFLOW_FILES.values()],
+                           check=True, capture_output=True, text=True, timeout=GH_TIMEOUT).stdout.splitlines()
+    required = []
+    for workflow, path in NATIVE_WORKFLOW_FILES.items():
+        if path not in paths:
+            continue
+        source = subprocess.run(["git", "show", f"{sha}:{path}"], check=True, capture_output=True,
+                                text=True, timeout=GH_TIMEOUT).stdout
+        patterns = tuple(push_branches(source, path))
+        if any(branch == pattern or (pattern.endswith("/**") and branch.startswith(pattern[:-2]))
+               for pattern in patterns):
+            required.append(workflow)
+    return required
+
+
+def workflow_runs(sha, *, deadline=None):
+    return inventory(f"actions/runs?head_sha={sha}&per_page=100", "workflow_runs", deadline=deadline)
+
+
+def matching_runs(runs, sha, name, branch=None):
     names = {name}
     if name == "Smoke":
         names.add("Smoke (opencode bring-up on Linux)")
     return [run for run in runs if run.get("head_sha") == sha and run.get("name") in names
-            and (branch is None or (run.get("head_branch") == branch and run.get("event") == "push"))
-            and (not slow_only or slow_required(run))]
+            and (branch is None or (run.get("head_branch") == branch and run.get("event") == "push"))]
 
 
-def latest_run(sha, name, branch=None, slow_only=False, *, deadline=None):
-    matches = matching_runs(sha, name, branch, slow_only, deadline=deadline)
+def latest_run(runs, sha, name, branch):
+    matches = matching_runs(runs, sha, name, branch)
     # Waiting for a branch push follows its newest run, not older evidence.
     return max(matches, key=lambda run: int(run["id"])) if matches else None
 
@@ -153,17 +196,25 @@ def verify_slow_jobs(jobs):
 
 def verify_release(sha, sleep=time.sleep):
     delay = missing_run_retry_seconds()
-    successful_ci = []
-    for name in ("CI", "Smoke"):
-        runs = matching_runs(sha, name)
+    runs = workflow_runs(sha)
+
+    def find_with_retry(name):
+        nonlocal runs
+        matches = matching_runs(runs, sha, name)
         for attempt in range(MISSING_RUN_RETRIES):
-            if runs:
+            if matches:
                 break
             print(f"{name} for {sha}: missing, looking again in {delay:g}s "
                   f"(retry {attempt + 1}/{MISSING_RUN_RETRIES})", flush=True)
             sleep(delay)
-            runs = matching_runs(sha, name)
-        completed = [run for run in runs if run.get("status") == "completed"]
+            runs = workflow_runs(sha)
+            matches = matching_runs(runs, sha, name)
+        return matches
+
+    successful_ci = []
+    for name in ("CI", "Smoke"):
+        matches = find_with_retry(name)
+        completed = [run for run in matches if run.get("status") == "completed"]
         failed = [run for run in completed
                   if run.get("conclusion") not in ("success", "cancelled", "neutral", "skipped")]
         if failed:
@@ -172,7 +223,7 @@ def verify_release(sha, sleep=time.sleep):
                                f"not completed/success (run {run['id']})")
         successful = [run for run in completed if run.get("conclusion") == "success"]
         if not successful:
-            run = max(runs, key=lambda run: int(run["id"])) if runs else None
+            run = max(matches, key=lambda run: int(run["id"])) if matches else None
             state = f"{run.get('status')}/{run.get('conclusion')}" if run else "missing"
             raise RuntimeError(f"{name} for {sha}: {state}, not completed/success")
         # Unfinished or cancelled reruns do not invalidate completed successes.
@@ -187,6 +238,35 @@ def verify_release(sha, sleep=time.sleep):
         raise RuntimeError(f"CI slow lane for {sha}: no completed/success nightly or train/check-* run")
     verify_slow_jobs(inventory(jobs_route(slow["id"]), "jobs"))
     print(f"Slow unit: completed/success for {sha} (run {slow['id']})", flush=True)
+    branch = slow.get("head_branch")
+    if not branch:
+        raise RuntimeError(f"CI slow lane for {sha}: run {slow['id']} has no branch")
+    native = native_workflows_for_branch(sha, branch)
+    if native:
+        verify_native_release(sha, branch, native, runs, sleep, delay)
+
+
+def verify_native_release(sha, branch, workflows, runs, sleep, delay):
+    for attempt in range(MISSING_RUN_RETRIES + 1):
+        missing, finished = [], {}
+        for name in workflows:
+            run = latest_run(runs, sha, name, branch)
+            if run is None:
+                missing.append(name)
+            elif require_success_if_completed(name, run, sha):
+                finished[name] = run
+            else:
+                raise RuntimeError(f"{name} push for {sha} on {branch}: {run['status']}, not completed/success")
+        if not missing:
+            for name, run in finished.items():
+                print(f"{name}: completed/success for {sha} (run {run['id']})", flush=True)
+            return
+        if attempt == MISSING_RUN_RETRIES:
+            raise RuntimeError(f"{', '.join(missing)} push for {sha} on {branch}: missing, not completed/success")
+        print(f"{', '.join(missing)} for {sha}: missing, looking again in {delay:g}s "
+              f"(retry {attempt + 1}/{MISSING_RUN_RETRIES})", flush=True)
+        sleep(delay)
+        runs = workflow_runs(sha)
 
 
 def verify_ck_mc_jobs(workflow, run, jobs):
@@ -198,24 +278,50 @@ def verify_ck_mc_jobs(workflow, run, jobs):
 
 
 def verify_ck_mc(sha, branch):
+    runs = workflow_runs(sha)
+    for workflow in NATIVE_WORKFLOW_FILES:
+        run = latest_run(runs, sha, workflow, branch)
+        if run is None or not require_success_if_completed(workflow, run, sha):
+            raise RuntimeError(f"{workflow} push for {sha} on {branch} is missing or not completed")
+        if workflow not in CK_MC_REQUIRED_JOBS:
+            print(f"{workflow}: completed/success for {sha} (run {run['id']})", flush=True)
     for workflow in CK_MC_REQUIRED_JOBS:
-        run = latest_run(sha, workflow, branch)
+        run = latest_run(runs, sha, workflow, branch)
         if run is None or run.get("status") != "completed":
             raise RuntimeError(f"{workflow} push for {sha} on {branch} is missing or not completed")
         verify_ck_mc_jobs(workflow, run, inventory(jobs_route(run["id"]), "jobs"))
         print(f"{workflow}: required release jobs succeeded for {sha} (run {run['id']})", flush=True)
 
 
+def require_success_if_completed(workflow, run, sha):
+    if run is None or run.get("status") != "completed":
+        return False
+    if run.get("conclusion") != "success":
+        raise RuntimeError(f"{workflow} run {run['id']}: {run.get('conclusion')} ({sha})")
+    return True
+
+
 def wait_ci(sha, branch, timeout, interval, workflow="CI"):
     deadline = time.monotonic() + timeout
+    native = native_workflows_for_branch(sha, branch) if workflow == "CI" else []
+    pending = [workflow, *native]
+    checked_attempt = None
     retry_delay = READ_RETRY_SECONDS
     client_errors = 0
     last_error = None
     while time.monotonic() < deadline:
         try:
-            run = latest_run(sha, workflow, branch, deadline=deadline)
+            runs = workflow_runs(sha, deadline=deadline)
+            run = latest_run(runs, sha, workflow, branch)
+            finished = {}
+            for name in native:
+                candidate = latest_run(runs, sha, name, branch)
+                if candidate is not None and require_success_if_completed(name, candidate, sha):
+                    finished[name] = candidate
             jobs = []
-            if run:
+            attempt = (run["id"], run["run_attempt"]) if run and "run_attempt" in run else None
+            if run and (attempt is None or checked_attempt != attempt or run["status"] != "completed"):
+                checked_attempt = None
                 jobs = inventory(jobs_route(run["id"]), "jobs", deadline=deadline)
         except GitHubReadError as error:
             last_error = error
@@ -241,18 +347,25 @@ def wait_ci(sha, branch, timeout, interval, workflow="CI"):
             for job in jobs:
                 if job.get("conclusion") not in (None, "success", "skipped", "neutral"):
                     raise RuntimeError(f"{workflow} job {job['name']}: {job['conclusion']} (run {run['id']}, {sha})")
-            if run.get("status") == "completed":
-                if run.get("conclusion") != "success":
-                    raise RuntimeError(f"{workflow} run {run['id']}: {run.get('conclusion')} ({sha})")
-                if workflow == "Smoke":
-                    verify_ck_mc_jobs(workflow, run, jobs)
-                elif branch.startswith("train/check-"):
-                    verify_slow_jobs(jobs)
-                print(f"{workflow}: completed/success for {sha} (run {run['id']})", flush=True)
-                return
+            if require_success_if_completed(workflow, run, sha):
+                if attempt is None or checked_attempt != attempt:
+                    if workflow == "Smoke":
+                        verify_ck_mc_jobs(workflow, run, jobs)
+                    elif branch.startswith("train/check-"):
+                        verify_slow_jobs(jobs)
+                    # Completed jobs do not need another API read unless the
+                    # run is retried while a standalone workflow is pending.
+                    checked_attempt = attempt
+                finished[workflow] = run
+        pending = [name for name in (workflow, *native) if name not in finished]
+        if not pending:
+            for name in (workflow, *native):
+                print(f"{name}: completed/success for {sha} (run {finished[name]['id']})", flush=True)
+            return
         time.sleep(min(interval, max(0, deadline - time.monotonic())))
     detail = f"; last GitHub read: {last_error}" if last_error else ""
-    raise Undetermined(f"{workflow} for {sha}: could not determine the result (timed out after {timeout:g}s){detail}")
+    raise Undetermined(f"{', '.join(pending)} for {sha}: could not determine the result "
+                       f"(timed out after {timeout:g}s){detail}")
 
 
 def main():

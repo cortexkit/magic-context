@@ -126,10 +126,10 @@ class ReleaseTests(unittest.TestCase):
         run = self.run_script()
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("Smoke for " + self.base + ": missing", run.stderr)
-        # CI is found at once; Smoke is looked up once and then
-        # retried four times before the release is refused.
+        # CI and Smoke share the first inventory; retry it four times
+        # for the missing Smoke before refusing the release.
         lookups = [args for args in self.commands("gh") if any("/actions/runs?head_sha=" in arg for arg in args)]
-        self.assertEqual(len(lookups), 1 + 1 + 4)
+        self.assertEqual(len(lookups), 1 + 4)
         self.assert_no_publish()
 
     def test_newer_failed_run_cannot_reuse_older_success(self):

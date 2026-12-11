@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_branch:
-        description: Branch with exact-commit CI and Smoke results (blank uses the release branch)
+        description: Branch with exact-commit CI, macOS, Windows and Smoke results (blank uses the release branch)
         type: string
 
 permissions:
@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Verify release version, source, CI and Smoke
+    name: Verify release version, source, CI, macOS, Windows and Smoke
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
