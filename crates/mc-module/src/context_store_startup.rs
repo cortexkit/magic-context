@@ -62,6 +62,19 @@ fn open_with_boundary(
 }
 
 pub(crate) fn read_version(path: &Path) -> io::Result<i64> {
+    #[cfg(unix)]
+    let path = &{
+        // SQLite's NOFOLLOW rejects directory aliases too, including macOS's
+        // /var. Resolve only the directory so NOFOLLOW still checks the file.
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("store path has no file name"))?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        parent.canonicalize()?.join(name)
+    };
     let wal = sidecar(path, "-wal");
     // A plain read-only connection can create an otherwise absent WAL. Read
     // the main file alone when there is no WAL, but let SQLite read under WAL
@@ -244,6 +257,47 @@ mod tests {
         for suffix in ["-wal", "-shm"] {
             assert!(!sidecar(&old, suffix).exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adoption_opens_a_closed_store_through_a_directory_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("store #?");
+        fs::create_dir(&real).unwrap();
+        let alias = dir.path().join("data");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let old = real.join(PREVIOUS_CONTEXT_DB);
+        let db = ContextDb::create_for_tests(&old).unwrap();
+        db.with_connection(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE adoption_witness(value TEXT);
+                 INSERT INTO adoption_witness VALUES ('committed in the WAL');",
+            )
+            .unwrap();
+        });
+        drop(db);
+        assert!(!sidecar(&old, "-wal").exists());
+
+        assert_witness(&open(&alias.join(crate::storage_paths::CONTEXT_DB)).unwrap());
+        assert!(!old.exists());
+        assert!(real.join(crate::storage_paths::CONTEXT_DB).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_store_with_a_symlinked_filename_is_still_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.db");
+        drop(ContextDb::create_for_tests(&target).unwrap());
+        let old = dir.path().join(PREVIOUS_CONTEXT_DB);
+        std::os::unix::fs::symlink(&target, &old).unwrap();
+        let new = dir.path().join(crate::storage_paths::CONTEXT_DB);
+
+        assert!(read_version(&old).is_err());
+        assert!(open(&new).is_err());
+        assert!(!new.exists());
+        assert!(!sidecar(&target, "-wal").exists());
     }
 
     #[test]

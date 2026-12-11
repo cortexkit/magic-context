@@ -38,7 +38,16 @@ fn pin_completion_field(machine: &Machine, cut: &str) {
 fn normalize_seed(machine: &Machine) {
     machine.conn().execute_batch(
         "UPDATE replica_state SET store_id='12345678901234567890123456789012' WHERE id=1;
+         BEGIN;
          UPDATE schema_migrations SET applied_at=0;
+         -- ANALYZE writes its rows in a platform-dependent order.
+         CREATE TEMP TABLE fixture_stats AS
+             SELECT tbl, idx, stat FROM sqlite_stat1 ORDER BY tbl, idx, stat;
+         DELETE FROM sqlite_stat1;
+         INSERT INTO sqlite_stat1 (tbl, idx, stat)
+             SELECT tbl, idx, stat FROM fixture_stats ORDER BY rowid;
+         DROP TABLE fixture_stats;
+         COMMIT;
          CREATE TRIGGER fixture_generation AFTER INSERT ON compartment_history_versions BEGIN
              UPDATE compartment_history_versions SET generation='fixture-generation' WHERE session_id=NEW.session_id;
          END;
