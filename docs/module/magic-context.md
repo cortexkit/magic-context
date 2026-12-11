@@ -667,9 +667,11 @@ Default: `"0 4 * * 0"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/keeper/projects`
 
-**Memory keeper projects.** Projects whose keeper runs on this computer; an empty list disables it on this computer.
+**Memory keeper projects.** Projects whose keeper runs on this computer. Unset means every project maintenance runs for; an empty list switches the keeper off on this computer. A list can narrow [`/dreamer/projects`](#/dreamer/projects), but cannot add projects excluded from maintenance.
 
-Default: `[]`. Set by: you. Level: Expert.
+Choose `{"kind":"all"}` to follow maintenance, or `{"kind":"listed","projects":["project-id"]}` to restrict the keeper. To switch it off on this computer, choose `{"kind":"listed","projects":[]}`.
+
+Set by: you. Level: Expert.
 
 ### `/dreamer/tasks/keeper/schedule`
 

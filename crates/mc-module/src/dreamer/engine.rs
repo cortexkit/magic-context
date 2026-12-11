@@ -90,8 +90,9 @@ pub struct Settings {
     /// the person's own tasks carried by one of them, and the shared tasks
     /// of their workspaces.
     pub projects: Option<BTreeSet<String>>,
-    /// Projects this computer keeps. An empty list switches the keeper off.
-    pub keeper_projects: Vec<String>,
+    /// Restrict the keeper to these projects. `None` follows the dreamer;
+    /// an empty list switches the keeper off.
+    pub keeper_projects: Option<Vec<String>>,
     /// Each project's live branches besides its default branch, by project
     /// id: the other lines of the project that people run, such as a
     /// release line kept beside the main one. `verify` never rewrites or
@@ -106,7 +107,7 @@ impl Default for Settings {
             schedules: HashMap::new(),
             budget_tokens: DEFAULT_BUDGET_TOKENS,
             projects: None,
-            keeper_projects: Vec::new(),
+            keeper_projects: None,
             branches: HashMap::new(),
         }
     }
@@ -246,6 +247,15 @@ impl Settings {
         self.projects
             .as_ref()
             .is_none_or(|projects| projects.contains(project))
+    }
+
+    /// The keeper's list can narrow the dreamer's project list, not widen it.
+    pub fn keeper_runs_for(&self, project: &str) -> bool {
+        self.runs_for(project)
+            && self
+                .keeper_projects
+                .as_ref()
+                .is_none_or(|projects| projects.iter().any(|id| id == project))
     }
 
     fn schedule(&self, kind: &str) -> String {
@@ -999,7 +1009,7 @@ impl Engine {
                 };
                 let schedule = if kind == keeper::KIND
                     && (crate::memory_levels::is_agent_staging_key(project)
-                        || !settings.keeper_projects.iter().any(|id| id == project))
+                        || !settings.keeper_runs_for(project))
                 {
                     String::new()
                 } else {

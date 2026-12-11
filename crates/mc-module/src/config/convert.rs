@@ -528,7 +528,7 @@ impl Converter {
                 },
                 "max_tokens" if budget.is_some() => {}
                 "max_tokens" => self.leaf(&member_at, value, |v| integer(v, 1, None)),
-                "projects" => self.leaf(&member_at, value, projects),
+                "projects" => self.leaf(&member_at, value, |value| projects(value, "dreamer")),
                 "branches" => self.leaf(&member_at, value, branches),
                 "tasks" => self.tasks(&member_at, value),
                 _ => self.unknown(&member_at),
@@ -564,15 +564,9 @@ impl Converter {
                     Some(_) => Drop("not a five-field cron expression".into()),
                     None => Drop("not text".into()),
                 }),
-                "projects" if kind == "keeper" => this.leaf(at, value, |v| {
-                    if v.as_array()
-                        .is_some_and(|ids| ids.iter().all(Value::is_string))
-                    {
-                        Keep
-                    } else {
-                        Drop("not a list of project ids".into())
-                    }
-                }),
+                "projects" if kind == "keeper" => {
+                    this.leaf(at, value, |value| projects(value, "keeper"))
+                }
                 _ => this.unknown(at),
             });
         });
@@ -669,7 +663,7 @@ fn protected_tokens(value: &Value) -> Verdict {
     }
 }
 
-fn projects(value: &Value) -> Verdict {
+fn projects(value: &Value, task: &str) -> Verdict {
     if value == &json!({"kind": "all"}) {
         return Keep;
     }
@@ -690,10 +684,9 @@ fn projects(value: &Value) -> Verdict {
         Some(ids) => Replace(json!({"kind": "listed", "projects": ids}), None),
         None => Replace(
             json!({"kind": "listed", "projects": []}),
-            Some(
-                "not a list of project ids, so the dreamer ran for no project; now an empty list"
-                    .into(),
-            ),
+            Some(format!(
+                "not a list of project ids, so the {task} ran for no project; now an empty list"
+            )),
         ),
     }
 }

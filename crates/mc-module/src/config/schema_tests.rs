@@ -1122,7 +1122,7 @@ fn the_schema_defaults_are_the_readers_defaults() {
 #[test]
 fn keeper_projects_survive_conversion_without_changing_other_task_settings() {
     let user = json!({"dreamer":{"tasks":{
-        "keeper":{"projects":["one", "two"], "schedule":"0 1 * * *"},
+        "keeper":{"projects":{"kind":"listed", "projects":["one", "two"]}, "schedule":"0 1 * * *"},
         "curate":{"schedule":"0 4 * * 0"},
         "verify":{"schedule":""}
     }}});
@@ -1130,17 +1130,78 @@ fn keeper_projects_survive_conversion_without_changing_other_task_settings() {
     let checked = review(user).unwrap();
     let tier = super::UserTier::from_view(&checked.effective, &checked.sources);
     let settings = super::dreamer_settings(Some(tier.value())).unwrap();
-    assert_eq!(settings.keeper_projects, ["one", "two"]);
+    assert_eq!(
+        settings.keeper_projects,
+        Some(vec!["one".into(), "two".into()])
+    );
     assert_eq!(settings.schedules["keeper"], "0 1 * * *");
     assert_eq!(settings.schedules["curate"], "0 4 * * 0");
     assert_eq!(settings.schedules["verify"], "");
-    let invalid = json!({"dreamer":{"tasks":{"keeper":{"projects":["one", 2]}}}});
+    let invalid = json!({"dreamer":{"tasks":{"keeper":{"projects":{"kind":"listed", "projects":["one", 2]}}}}});
     assert!(review(invalid.clone()).is_err());
-    assert!(!super::convert::convert_0_49(&invalid).0.is_empty());
-    assert!(super::dreamer_settings(Some(&invalid))
-        .unwrap()
-        .keeper_projects
-        .is_empty());
+    let (edits, _) = super::convert::convert_0_49(&invalid);
+    assert_eq!(
+        edits,
+        [super::edit::Edit::set(
+            "/dreamer/tasks/keeper/projects",
+            json!({"kind":"listed", "projects":[]})
+        )]
+    );
+}
+
+#[test]
+fn absent_and_empty_keeper_projects_stay_distinct_through_managed_settings() {
+    let path = "/dreamer/tasks/keeper/projects";
+    for (user, expected) in [
+        (
+            json!({"dreamer":{"tasks":{"keeper":{"schedule":"0 1 * * *"}}}}),
+            None,
+        ),
+        (
+            json!({"dreamer":{"tasks":{"keeper":{"projects":{"kind":"all"}}}}}),
+            None,
+        ),
+        (
+            json!({"dreamer":{"tasks":{"keeper":{"projects":{"kind":"listed", "projects":[]}}}}}),
+            Some(json!([])),
+        ),
+    ] {
+        assert!(super::convert::convert_0_49(&user).0.is_empty());
+        let file_tier =
+            super::UserTier::from_file(user.clone(), std::path::Path::new("user.jsonc"));
+        assert_eq!(file_tier.value().pointer(path), expected.as_ref());
+        let selection = user.pointer(path).cloned();
+        let view = review(user).unwrap();
+        assert_eq!(view.effective.pointer(path), selection.as_ref());
+        let tier = super::UserTier::from_view(&view.effective, &view.sources);
+        assert_eq!(tier.value().pointer(path), expected.as_ref());
+        let settings = super::dreamer_settings(Some(tier.value())).unwrap();
+        assert_eq!(settings.keeper_runs_for("a-project"), expected.is_none());
+    }
+}
+
+#[test]
+fn unreadable_keeper_projects_disable_the_keeper_and_warn() {
+    for unreadable in [
+        json!("one"),
+        json!({"kind":"listed", "projects":["one", 2]}),
+        json!({"kind":"all", "projects":[]}),
+        json!({"kind":"listed"}),
+        Value::Null,
+    ] {
+        let user = json!({"dreamer":{"tasks":{"keeper":{"projects":unreadable}}}});
+        let (settings, logs) = crate::test_log::logged(|| {
+            let tier = super::UserTier::from_file(user, std::path::Path::new("user.jsonc"));
+            super::dreamer_settings(Some(tier.value())).unwrap()
+        });
+        assert!(!settings.keeper_runs_for("one"));
+        assert!(!settings.keeper_runs_for("another"));
+        assert!(logs.lines().any(|line| {
+            line.trim_start().starts_with("WARN ") && line.contains(
+                "ck-mc: dreamer.tasks.keeper.projects is not a list of project ids; the keeper runs for no project",
+            )
+        }), "{unreadable}: {logs}");
+    }
 }
 
 /// Each ranged field's bounds against the conversion: at the bounds the

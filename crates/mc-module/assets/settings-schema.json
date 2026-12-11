@@ -1620,18 +1620,66 @@
                   "x-ck-layers": ["user"]
                 },
                 "projects": {
-                  "type": "array",
-                  "default": [],
-                  "items": {
-                    "type": "string",
-                    "default": "",
-                    "title": "Project ID",
-                    "description": "A project id.",
-                    "x-ck-apply": "live",
-                    "x-ck-layers": ["user"]
-                  },
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "unevaluatedProperties": false,
+                      "required": ["kind"],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "default": "all",
+                          "const": "all",
+                          "title": "Project selection mode",
+                          "description": "Selects every project maintenance runs for.",
+                          "x-ck-apply": "live",
+                          "x-ck-layers": ["user"]
+                        }
+                      },
+                      "title": "All maintained projects",
+                      "description": "every project maintenance runs for",
+                      "x-ck-apply": "live",
+                      "x-ck-layers": ["user"]
+                    },
+                    {
+                      "type": "object",
+                      "unevaluatedProperties": false,
+                      "required": ["kind", "projects"],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "default": "listed",
+                          "const": "listed",
+                          "title": "Project selection mode",
+                          "description": "Selects only the listed projects that maintenance runs for.",
+                          "x-ck-apply": "live",
+                          "x-ck-layers": ["user"]
+                        },
+                        "projects": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "default": "",
+                            "title": "Project ID",
+                            "description": "A project id.",
+                            "x-ck-apply": "live",
+                            "x-ck-layers": ["user"]
+                          },
+                          "title": "Project IDs",
+                          "description": "The project ids.",
+                          "x-ck-apply": "live",
+                          "x-ck-layers": ["user"],
+                          "x-ck-required": true
+                        }
+                      },
+                      "title": "Listed projects",
+                      "description": "An empty list switches the keeper off on this computer.",
+                      "x-ck-apply": "live",
+                      "x-ck-layers": ["user"]
+                    }
+                  ],
                   "title": "Memory keeper projects",
-                  "description": "Projects whose keeper runs on this computer; an empty list disables it on this computer.",
+                  "description": "Projects whose keeper runs on this computer. Unset means every project maintenance runs for; an empty list switches the keeper off on this computer.",
                   "x-ck-level": "expert",
                   "x-ck-apply": "live",
                   "x-ck-layers": ["user"]

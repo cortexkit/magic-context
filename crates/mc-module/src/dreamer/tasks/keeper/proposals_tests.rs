@@ -733,3 +733,82 @@ async fn project_settings_admit_the_printed_call_from_the_head_or_another_sessio
         assert_eq!(f.row(id).content, format!("New text for {id}."));
     }
 }
+
+#[tokio::test]
+async fn keeper_answers_with_no_keeper_list_follow_the_dreamer_projects() {
+    use crate::config::ToolOptions;
+    use crate::context_db::ContextDb;
+    use crate::dreamer::engine::Settings;
+    use crate::route::{Project, Route};
+    use crate::session::Session;
+    use crate::tool_timing::ToolTiming;
+    use cortexkit_role_compaction::read::SessionRef;
+    use std::sync::Arc;
+
+    let f = Fixture::new();
+    let root = f._root.path();
+    let db = Arc::new(ContextDb::open(&root.join("context.db")).unwrap());
+    let client = crate::transport::SubcRunnerClient::new(
+        root.join("no-daemon.json"),
+        Arc::new(crate::child_scopes::ChildScopes::new("keeper-test")),
+    );
+    let route = Route {
+        session: SessionRef::new("test", "mock", "head"),
+        project: Some(Project {
+            id: PROJECT.into(),
+            root: root.to_str().unwrap().into(),
+        }),
+        workdir: None,
+        agent_id: None,
+    };
+    let mut session = Session::tools_only(&route, Some(db));
+    let on = Settings {
+        projects: Some([PROJECT.into()].into()),
+        ..Settings::default()
+    };
+    let off = Settings {
+        projects: Some(["another-project".into()].into()),
+        ..Settings::default()
+    };
+    let pass = crate::pass::Settings::default();
+    let mut timing = ToolTiming::new(std::time::Instant::now());
+    for (id, input_for, expected) in [
+        (1, accept_call as fn(i64, i64) -> Value, "accepted"),
+        (2, keep_call, "declined"),
+    ] {
+        f.memory(id, "swe:architecture", &format!("Memory {id}."));
+        let number = f.proposal(id, "rewrite", json!({"new_text":"New text."}), &[]);
+        let input = input_for(id, number);
+        let options = |settings| ToolOptions {
+            fork: false,
+            dreamer: Some(settings),
+        };
+        assert_eq!(
+            session
+                .tool_timed(
+                    &client,
+                    &pass,
+                    "ctx_memory",
+                    &input,
+                    options(&off),
+                    &mut timing
+                )
+                .await
+                .unwrap_err(),
+            OTHER_COMPUTER
+        );
+        assert_eq!(f.status(number), "open");
+        session
+            .tool_timed(
+                &client,
+                &pass,
+                "ctx_memory",
+                &input,
+                options(&on),
+                &mut timing,
+            )
+            .await
+            .unwrap();
+        assert_eq!(f.status(number), expected);
+    }
+}

@@ -115,10 +115,8 @@ impl Engine {
             return false;
         }
         match &self.keeper_settings {
-            Some(read) => {
-                read().is_some_and(|current| current.keeper_projects.iter().any(|id| id == project))
-            }
-            None => fallback.keeper_projects.iter().any(|id| id == project),
+            Some(read) => read().is_some_and(|current| current.keeper_runs_for(project)),
+            None => fallback.keeper_runs_for(project),
         }
     }
 
@@ -448,17 +446,105 @@ mod tests {
             .timestamp_millis()
     }
 
+    fn assert_keeper_projects(settings: Settings, expected: &[&str]) {
+        let staging = crate::memory_levels::agent_staging_key("worker");
+        let candidates = ["first", "second", "outside", staging.as_str()];
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let engine = Engine::new("keeper", crate::dreamer::tasks());
+        let profile = Arc::new(crate::memory_profile::bundled_swe().unwrap());
+        let now = at(10, 0);
+        for project in candidates {
+            engine.see_project(
+                &db,
+                project,
+                dir.path().to_str().unwrap(),
+                profile.clone(),
+                &settings,
+                now,
+            );
+        }
+        let scheduled: Vec<String> = db.with_connection(|conn| {
+            conn.prepare(
+                "SELECT owner_id FROM dream_schedules
+                 WHERE task = 'swe:keeper' AND next_due_at IS NOT NULL ORDER BY owner_id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+        });
+        assert_eq!(scheduled, expected, "scheduled keeper projects");
+
+        let live_settings = settings.clone();
+        let live = Engine::new("keeper", crate::dreamer::tasks())
+            .with_keeper_settings(move || Some(live_settings.clone()));
+        for project in candidates {
+            let eligible = expected.contains(&project);
+            assert_eq!(
+                engine.keeper_listed(project, &settings),
+                eligible,
+                "fallback: {project}"
+            );
+            assert_eq!(
+                live.keeper_listed(project, &Settings::default()),
+                eligible,
+                "live: {project}"
+            );
+        }
+    }
+
+    #[test]
+    fn absent_keeper_projects_follow_the_dreamer() {
+        assert_keeper_projects(Settings::default(), &["first", "outside", "second"]);
+        assert_keeper_projects(
+            Settings {
+                projects: Some(["first".into(), "second".into()].into()),
+                ..Settings::default()
+            },
+            &["first", "second"],
+        );
+    }
+
+    #[test]
+    fn listed_keeper_projects_intersect_the_dreamer_list() {
+        assert_keeper_projects(
+            Settings {
+                projects: Some(["first".into(), "second".into()].into()),
+                keeper_projects: Some(vec!["first".into(), "outside".into()]),
+                ..Settings::default()
+            },
+            &["first"],
+        );
+    }
+
+    #[test]
+    fn empty_keeper_projects_disable_the_keeper() {
+        assert_keeper_projects(
+            Settings {
+                keeper_projects: Some(vec![]),
+                ..Settings::default()
+            },
+            &[],
+        );
+    }
+
     #[test]
     fn keeper_disabled_does_not_change_other_tasks_startup_or_due_dispatch() {
         let dir = tempfile::tempdir().unwrap();
-        let settings = Settings::default();
+        let settings = Settings {
+            keeper_projects: Some(vec![]),
+            ..Settings::default()
+        };
         let other_tasks = crate::dreamer::tasks()
             .into_iter()
             .filter(|task| task.kind() != KIND)
             .collect();
         let old = Engine::new("plain", other_tasks);
+        let live_settings = settings.clone();
         let current = Engine::new("keeper", crate::dreamer::tasks())
-            .with_keeper_settings(|| Some(Settings::default()));
+            .with_keeper_settings(move || Some(live_settings.clone()));
         let profile = Arc::new(crate::memory_profile::bundled_swe().unwrap());
         let now = at(10, 0);
         let capture = |engine: &Engine, name: &str| {
@@ -485,7 +571,7 @@ mod tests {
         let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
         let engine = Engine::new("keeper", crate::dreamer::tasks());
         let settings = Settings {
-            keeper_projects: vec!["coding".into(), "older-pack".into()],
+            keeper_projects: Some(vec!["coding".into(), "older-pack".into()]),
             ..Settings::default()
         };
         let now = at(10, 0);
@@ -565,7 +651,9 @@ mod tests {
             let engine =
                 Engine::new("keeper", crate::dreamer::tasks()).with_keeper_settings(move || {
                     Some(Settings {
-                        keeper_projects: enabled.then(|| "p".to_owned()).into_iter().collect(),
+                        keeper_projects: Some(
+                            enabled.then(|| "p".to_owned()).into_iter().collect(),
+                        ),
                         ..Settings::default()
                     })
                 });
@@ -609,7 +697,7 @@ mod tests {
         )).unwrap();
         let engine = Engine::new("keeper", crate::dreamer::tasks()).with_keeper_settings(|| {
             Some(Settings {
-                keeper_projects: vec!["p".into()],
+                keeper_projects: Some(vec!["p".into()]),
                 ..Settings::default()
             })
         });
@@ -662,7 +750,7 @@ mod tests {
         let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
         let engine = Arc::new(Engine::new("keeper", Vec::new()));
         let settings = Settings {
-            keeper_projects: vec!["p".into()],
+            keeper_projects: Some(vec!["p".into()]),
             ..Settings::default()
         };
         let client = Arc::new(Client::new(&[], &[]));

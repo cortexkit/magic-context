@@ -344,16 +344,7 @@ fn read_dreamer_settings(user: Option<&Value>) -> crate::dreamer::engine::Settin
     let dreamer = user.and_then(|user| user.get("dreamer"));
     let mut settings = crate::dreamer::engine::Settings {
         projects: dreamer_projects(dreamer),
-        keeper_projects: dreamer
-            .and_then(|dreamer| dreamer.pointer("/tasks/keeper/projects"))
-            .and_then(Value::as_array)
-            .and_then(|ids| {
-                ids.iter()
-                    .map(|id| id.as_str().map(|id| id.trim().to_owned()))
-                    .filter(|id| id.as_ref().is_none_or(|id| !id.is_empty()))
-                    .collect()
-            })
-            .unwrap_or_default(),
+        keeper_projects: keeper_projects(dreamer),
         ..Default::default()
     };
     if let Some(budget) = dreamer
@@ -422,6 +413,23 @@ fn dreamer_projects(dreamer: Option<&Value>) -> Option<BTreeSet<String>> {
     if listed.is_none() {
         tracing::warn!(
             "ck-mc: dreamer.projects is not a list of project ids; the dreamer runs for no project"
+        );
+    }
+    Some(listed.unwrap_or_default())
+}
+
+fn keeper_projects(dreamer: Option<&Value>) -> Option<Vec<String>> {
+    let projects = dreamer?.pointer("/tasks/keeper/projects")?;
+    let listed = projects.as_array().and_then(|ids| {
+        ids.iter()
+            .map(|id| id.as_str().map(|id| id.trim().to_owned()))
+            .filter(|id| id.as_ref().is_none_or(|id| !id.is_empty()))
+            .collect()
+    });
+    // An unreadable list must not widen where the keeper runs.
+    if listed.is_none() {
+        tracing::warn!(
+            "ck-mc: dreamer.tasks.keeper.projects is not a list of project ids; the keeper runs for no project"
         );
     }
     Some(listed.unwrap_or_default())

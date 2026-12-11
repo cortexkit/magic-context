@@ -11,7 +11,7 @@ async fn keeper_answers_refuse_a_listed_project_whose_pack_has_no_keeper() {
     context.project_id = Some("own".into());
     session.set_memory_context(context);
     let dreamer = crate::dreamer::engine::Settings {
-        keeper_projects: vec!["own".into()],
+        keeper_projects: Some(vec!["own".into()]),
         ..Default::default()
     };
 

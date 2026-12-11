@@ -118,7 +118,7 @@ impl Session {
                 let keeper = project.filter(|_| keeper_action).and_then(|project| {
                     options
                         .dreamer
-                        .filter(|settings| settings.keeper_projects.contains(&project.id))
+                        .filter(|settings| settings.keeper_runs_for(&project.id))
                         .map(|settings| (project, settings))
                 });
                 if keeper.is_some() {

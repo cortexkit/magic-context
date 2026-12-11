@@ -32,6 +32,12 @@ impl UserTier {
         let value = super::expand_user(value, user_path);
         #[cfg(feature = "managed-settings")]
         let value = Self::from_managed(value).0;
+        #[cfg(not(feature = "managed-settings"))]
+        let value = {
+            let mut value = value;
+            normalize_keeper_projects(&mut value);
+            value
+        };
         Self(value)
     }
 
@@ -55,6 +61,7 @@ impl UserTier {
     /// still in the 0.49 shape reads as before.
     #[cfg(any(test, feature = "managed-settings"))]
     pub(crate) fn from_managed(mut value: Value) -> Self {
+        normalize_keeper_projects(&mut value);
         let Some(root) = value.as_object_mut() else {
             return Self(Value::Object(Map::new()));
         };
@@ -142,6 +149,35 @@ impl UserTier {
             value = Value::Object(Map::new());
         }
         Self::from_managed(value)
+    }
+}
+
+/// Keep legacy arrays as written. Only a well-formed `all` may drop the
+/// setting: malformed values must reach the reader so it can warn and switch
+/// the keeper off rather than following the dreamer.
+fn normalize_keeper_projects(value: &mut Value) {
+    let Some(keeper) = value
+        .pointer_mut("/dreamer/tasks/keeper")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let Some(selection) = keeper.get("projects").and_then(Value::as_object) else {
+        return;
+    };
+    match (
+        selection.get("kind").and_then(Value::as_str),
+        selection.len(),
+    ) {
+        (Some("all"), 1) => {
+            keeper.remove("projects");
+        }
+        (Some("listed"), 2) => {
+            if let Some(projects) = selection.get("projects").filter(|value| value.is_array()) {
+                keeper.insert("projects".into(), projects.clone());
+            }
+        }
+        _ => {}
     }
 }
 

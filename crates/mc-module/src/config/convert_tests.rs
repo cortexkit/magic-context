@@ -234,6 +234,14 @@ fn each_reshape_converts_as_the_design_table_says() {
             json!({"dreamer": {"projects": {"kind": "listed", "projects": ["git:abc", "dir:def"]}}}),
         ),
         (
+            json!({"dreamer":{"tasks":{"keeper":{"projects":[" git:abc ", "dir:def"]}}}}),
+            json!({"dreamer":{"tasks":{"keeper":{"projects":{"kind":"listed", "projects":["git:abc", "dir:def"]}}}}}),
+        ),
+        (
+            json!({"dreamer":{"tasks":{"keeper":{"projects":[]}}}}),
+            json!({"dreamer":{"tasks":{"keeper":{"projects":{"kind":"listed", "projects":[]}}}}}),
+        ),
+        (
             json!({"dreamer": {"tasks": {"verify": {"schedule": "0 4 * * *"}, "retrospective": {"schedule": "0 5 * * *"}}}}),
             json!({"dreamer": {"tasks": {"verify": {"schedule": "0 4 * * *"}}}}),
         ),
