@@ -270,6 +270,8 @@ export function tryMessagesTransformLkgReplay(args: {
     entry?: ReturnType<typeof noteEntry> | null;
     /** Host-owned envelope validation, before adopting any saved messages. */
     replayFits?: (messages: MessageLike[]) => boolean;
+    /** When true, use the host's final replay fit in place of the shared TypeScript fit. */
+    replayFitIncludesHostChanges?: boolean;
 }): boolean {
     const { output, sessionId, error, agent } = args;
     const slotAtEntry = getSlot(sessionId);
@@ -353,7 +355,13 @@ export function tryMessagesTransformLkgReplay(args: {
                 // same fit check as Rust mode: measured size of the saved
                 // request plus an estimate for the messages added since.
                 let tsFit = true;
-                if (replay.ok && !rust && keys.providerKey && keys.modelKey) {
+                if (
+                    replay.ok &&
+                    !rust &&
+                    !(args.replayFits && args.replayFitIncludesHostChanges) &&
+                    keys.providerKey &&
+                    keys.modelKey
+                ) {
                     const model = {
                         providerID: keys.providerKey,
                         modelID: keys.modelKey.slice(keys.providerKey.length + 1),
@@ -493,6 +501,7 @@ export function createMessagesTransformHandler(args: {
     onRefusal?: (sessionId: string, message: string, refusal: Error) => Promise<void>;
     /** Fit saved messages against the host's current tools and paired system prompt. */
     replayFits?: (messages: MessageLike[]) => boolean;
+    replayFitIncludesHostChanges?: boolean;
     /** Validate and restore host-owned prompt segments before adopting replayed messages. */
     onLkgReplay?: () => void;
     internalChildSessions?: Set<string>;
@@ -595,6 +604,8 @@ export function createMessagesTransformHandler(args: {
                                         rust: resolveRust(sessionId),
                                         agent,
                                         replayFits: args.replayFits,
+                                        replayFitIncludesHostChanges:
+                                            args.replayFitIncludesHostChanges,
                                         onLkgReplay: args.onLkgReplay,
                                     })
                                 )
@@ -683,6 +694,7 @@ export function createMessagesTransformHandler(args: {
                     rust: resolveRust(sessionId),
                     agent,
                     replayFits: args.replayFits,
+                    replayFitIncludesHostChanges: args.replayFitIncludesHostChanges,
                     onLkgReplay: args.onLkgReplay,
                 })
             ) {

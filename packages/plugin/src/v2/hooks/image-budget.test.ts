@@ -1,13 +1,21 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Media } from "@opencode/ai/media";
+import { Message } from "@opencode/ai/schema/messages";
 import versions from "../../../../e2e-tests/opencode2-versions.json";
+import { recordOverflowDetected } from "../../features/magic-context/storage-meta-persisted";
+import * as wire from "../../hooks/magic-context/final-wire-token-estimate";
+import * as compartments from "../../hooks/magic-context/transform-compartment-phase";
+import * as postprocess from "../../hooks/magic-context/transform-postprocess-phase";
+import * as models from "../../shared/models-dev-cache";
+import { rememberHostMedia, resetHostMediaForTests } from "../fold/host-media";
 import { largePngBase64 } from "./__tests__/large-png.fixture";
-import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
+import { installBusyAdmission, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 import {
     budgetImageSizingMessages,
     hasPostHookImageBudget,
     IMAGE_REMOVED_NOTICE,
 } from "./image-budget";
+import { HEAD_IDS } from "./payload";
 import type { SessionContext, V2Message } from "./types";
 
 test("every pinned OpenCode version using the post-hook image budget has been checked upstream", () => {
@@ -30,6 +38,201 @@ function fiveImages() {
         media: Media.base64(largePng!, "image/png"),
         filename: `image-${i}.png`,
     }));
+}
+
+const attachHeavyHistory = (draft: SessionContext, tiny = tinyImages(500)) => {
+    const [older, newer] = fiveImages();
+    draft.messages.find((m) => m.role === "user")!.content.push(...tiny, older!);
+    draft.messages.at(-1)!.content.push(newer!);
+};
+
+for (const [seed, guard, log] of [
+    [255, "unresolved boundary", "history boundary unresolved:"],
+    [256, "degraded pass", "degraded pass over the context limit:"],
+    [257, "historian wait", "transform: historian join refusal:"],
+    [258, "emergency admission", "transform: bumping percentage to 95%"],
+    [263, "signed thinking fit", "over the model window after stripping signed thinking"],
+] as const) {
+    test(`the ${guard} sizes the post-budget request before admission`, async () => {
+        const f = await imageFixture(seed, "2.5.1");
+        const runPostprocess = postprocess.runPostTransformPhase;
+        const runCompartments = compartments.runCompartmentPhase;
+        const admission = spyOn(postprocess, "evaluateEmergencyFailClosed");
+        let applyFault = false;
+        const post = spyOn(postprocess, "runPostTransformPhase").mockImplementation(
+            async (args) => {
+                const result = await runPostprocess(args);
+                if (!applyFault) return result;
+                // Hold the real rendered draft fixed while selecting the final guard.
+                if (guard === "unresolved boundary")
+                    return { ...result, prefixTrimStatus: "refused" };
+                if (guard === "degraded pass") args.passOutcome.record("image-strip-exception");
+                if (guard === "historian wait") return { ...result, bustedThisPass: true };
+                if (guard === "signed thinking fit")
+                    return { ...result, bustedThisPass: true, thinkingReleasedForFit: true };
+                return result;
+            },
+        );
+        const history = spyOn(compartments, "runCompartmentPhase").mockImplementation(
+            async (args) => {
+                const result = await runCompartments(args);
+                return applyFault && guard === "historian wait"
+                    ? { ...result, historianJoinTimedOut: true }
+                    : result;
+            },
+        );
+        try {
+            await f.pass();
+            f.respond(1, 10_000);
+            f.user("Review the attachments.", 1000);
+            if (guard === "emergency admission")
+                recordOverflowDetected(f.db, f.session, 20_000, "openai/image-budget-model");
+            applyFault = true;
+            const turn = await f.attempt((draft) => attachHeavyHistory(draft));
+            expect(turn.logs).toContainEqual(expect.stringContaining(log));
+            if (guard === "emergency admission") {
+                const request = admission.mock.calls.at(-1)?.[0].recoveryServedRequest;
+                expect(request?.tokens).toBeGreaterThan(
+                    request?.lineTokens ?? Number.POSITIVE_INFINITY,
+                );
+                expect(turn.error).toBeDefined();
+            }
+        } finally {
+            admission.mockRestore();
+            post.mockRestore();
+            history.mockRestore();
+            await f.cleanup();
+        }
+    });
+}
+
+const tinyPng =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+function tinyImages(count: number) {
+    return Array.from({ length: count }, () => ({
+        type: "media",
+        media: Media.base64(tinyPng, "image/png"),
+    }));
+}
+
+function imageFixture(seed: number, version: string | undefined) {
+    return oc2ContextFixture(seed, {
+        area: "issue-1117",
+        appVersion: version,
+        model: "image-budget-model",
+        limit: { context: 20_000, output: 1_024 },
+    });
+}
+
+test("OpenCode 2.4.4 serves the same bytes as the legacy sizing path", async () => {
+    const render = async (version: string | undefined) => {
+        const f = await imageFixture(264, version);
+        try {
+            const attach = (draft: SessionContext) =>
+                draft.messages.find((m) => m.role === "user")!.content.push(...tinyImages(3));
+            const first = await f.pass(attach);
+            f.respond(1, 10_000);
+            f.user("Review this image.", 1000);
+            const warm = await f.pass(attach);
+            const replay = await f.generate("And which of these is newest?", attach);
+            return [first.bytes, warm.bytes, JSON.stringify(replay.messages)];
+        } finally {
+            await f.cleanup();
+        }
+    };
+    expect(await render("2.4.4")).toEqual(await render(undefined));
+});
+
+function textAndImageTokens(messages: V2Message[]) {
+    return messages.reduce(
+        (sum, { role, content }) =>
+            sum + wire.estimateMessageTokens({ info: { role }, parts: content }).conversation,
+        0,
+    );
+}
+
+for (const [seed, version] of [
+    [250, "2.4.4"],
+    [251, "2.5.1"],
+] as const) {
+    test(`MC-H06 final fit on OpenCode ${version} counts the tags that the request sends`, async () => {
+        const f = await imageFixture(seed, version);
+        const count = spyOn(wire, "estimateFinalWireInputTokens");
+        try {
+            f.respond();
+            f.user("Count these images.", 1000);
+            const turn = await f.attempt((draft) => {
+                draft.tools.ctx_reduce = {
+                    description: "Reduce context",
+                    input: { type: "object" },
+                };
+                draft.messages = draft.messages.slice(-3);
+                draft.messages.at(-1)!.content.push(...fiveImages());
+            });
+            expect(turn.logs).toContainEqual(
+                expect.stringContaining("transform: over-window first pass"),
+            );
+            const fit = count.mock.calls
+                .filter(([input]) =>
+                    input.messages.some((m) =>
+                        (m.parts as V2Message["content"]).some((p) =>
+                            version === "2.5.1"
+                                ? p.text === IMAGE_REMOVED_NOTICE
+                                : p.type === "media",
+                        ),
+                    ),
+                )
+                .at(-1)?.[0];
+            const assistant = fit?.messages.find((m) => m.info.role === "assistant");
+            const assistantText = (assistant?.parts as V2Message["content"] | undefined)?.at(
+                -1,
+            )?.text;
+            expect(assistantText).toMatch(/^§\d+§/);
+            if (version === "2.5.1") {
+                expect(turn.error).toBeUndefined();
+                expect(assistantText).toBe(
+                    turn.draft.messages.find((m) => m.role === "assistant")?.content.at(-1)?.text,
+                );
+            } else {
+                expect(turn.error).toBeDefined();
+                expect(turn.logs).toContainEqual(expect.stringContaining("(MC-H06)"));
+            }
+        } finally {
+            count.mockRestore();
+            await f.cleanup();
+        }
+    });
+
+    test(`warm append on OpenCode ${version} fits the request after the host image budget`, async () => {
+        const f = await imageFixture(seed + 2, version);
+        try {
+            const [older, newer] = fiveImages();
+            const tiny = tinyImages(500);
+            const attachHistory = (draft: SessionContext) => {
+                draft.messages.find((m) => m.role === "user")!.content.push(...tiny, older!);
+            };
+            await f.pass(attachHistory);
+            f.respond(1, 10_000);
+            f.user("Count the new image. ".repeat(300), 1000);
+            const turn = await f.attempt((draft) => {
+                attachHistory(draft);
+                draft.messages.at(-1)!.content.push(newer!);
+            });
+            if (turn.error) {
+                expect(version).toBe("2.5.1");
+                expect(turn.logs).toContainEqual(expect.stringContaining("(MC-H06)"));
+            } else {
+                const sent =
+                    version === "2.5.1"
+                        ? budgetImageSizingMessages(turn.draft.messages)
+                        : turn.draft.messages;
+                expect(textAndImageTokens(sent)).toBeLessThanOrEqual(20_000);
+            }
+        } finally {
+            await f.cleanup();
+        }
+    });
 }
 
 test("the rolling byte budget replaces four of five 16 MiB images, keeping the newest", () => {
@@ -174,6 +377,128 @@ test("the generate checkpoint guard budgets images without replacing the draft a
                 .filter((part) => part.type === "media"),
         ).toEqual(images);
     } finally {
+        await f.cleanup();
+    }
+});
+
+test("the checkpoint guard sizes the exact assistant text and budgeted attachments", async () => {
+    const f = await imageFixture(259, "2.5.1");
+    const count = spyOn(wire, "estimateFinalWireInputTokens");
+    try {
+        const assistant = "§41§ Count the tags as well as this prose.";
+        const returned = await f.generate("How many images were sent?", (draft) => {
+            draft.messages = [
+                {
+                    role: "user",
+                    content: [
+                        {
+                            type: "text",
+                            text: "<conversation-checkpoint>Stored history</conversation-checkpoint>",
+                        },
+                    ],
+                },
+                { role: "assistant", content: [{ type: "text", text: assistant }] },
+                { role: "user", content: fiveImages() },
+            ];
+        });
+        const counted = count.mock.calls.at(-1)?.[0].messages;
+        expect(counted?.find((m) => m.info.role === "assistant")?.parts).toEqual([
+            { type: "text", text: assistant },
+        ]);
+        expect(counted?.flatMap((m) => m.parts)).toContainEqual({
+            type: "text",
+            text: IMAGE_REMOVED_NOTICE,
+        });
+        expect(returned.messages[2]?.content).toEqual(fiveImages());
+    } finally {
+        count.mockRestore();
+        await f.cleanup();
+    }
+});
+
+test("a side question without a checkpoint is refused when its replayed history grows after budgeting", async () => {
+    const f = await imageFixture(260, "2.5.1");
+    try {
+        await f.pass();
+        const [older, newer] = fiveImages();
+        const attach = (draft: SessionContext) => {
+            draft.messages.find((m) => m.role === "user")!.content.push(...tinyImages(500), older!);
+        };
+        f.respond(1, 10_000);
+        f.user("Review these images.", 1000);
+        await f.pass(attach);
+        const generated = f.generate("And this one?", (draft) => {
+            attach(draft);
+            draft.messages.push({ role: "user", content: [newer!] });
+        });
+        await expect(generated).rejects.toThrow("over the model's context window");
+        expect(f.sessionLogs()).toContainEqual(
+            expect.stringContaining("arm=generate-replay-over-window"),
+        );
+    } finally {
+        await f.cleanup();
+    }
+});
+
+test("last-good replay can serve when only the budgeted request fits", async () => {
+    const f = await imageFixture(261, "2.5.1");
+    const admission = installBusyAdmission();
+    const limit = spyOn(models, "getSdkContextLimit").mockReturnValue(20_000);
+    try {
+        const original = await f.pass();
+        f.respond(1, 10_000);
+        f.user("Review these images.", 1000);
+        admission.state.exhaustNext = true;
+        const turn = await f.attempt((draft) =>
+            draft.messages.at(-1)!.content.push(...fiveImages()),
+        );
+        expect(turn.error).toBeUndefined();
+        expect(turn.logs).toContainEqual(expect.stringContaining("lkg_replay_served"));
+        expect(turn.draft.messages.slice(0, original.draft.messages.length)).toEqual(
+            original.draft.messages,
+        );
+        expect(turn.draft.messages.at(-1)?.content.filter((p) => p.type === "media")).toEqual(
+            fiveImages(),
+        );
+    } finally {
+        limit.mockRestore();
+        admission.restore();
+        await f.cleanup();
+    }
+});
+
+test("warm admission sees a mural that makes the host evict images", async () => {
+    const f = await imageFixture(262, "2.5.1");
+    const run = postprocess.runPostTransformPhase;
+    const muralURL = `data:image/png;base64,${fiveImages()[0]!.media.source.data}`;
+    let addMural = false;
+    const post = spyOn(postprocess, "runPostTransformPhase").mockImplementation(async (args) => {
+        const result = await run(args);
+        if (addMural) {
+            const head = args.messages.find((m) => m.info.syntheticHead);
+            expect(head).toBeDefined();
+            head!.parts.push({ type: "file", mime: "image/png", url: muralURL });
+        }
+        return result;
+    });
+    try {
+        rememberHostMedia([Message.make({ role: "user", content: [fiveImages()[0]!] })]);
+        await f.pass();
+        f.respond(1, 10_000);
+        f.user("Review this image.", 1000);
+        addMural = true;
+        const turn = await f.attempt((draft) => {
+            draft.messages.find((m) => m.role === "user")!.content.push(...tinyImages(500));
+            draft.messages.at(-1)!.content.push(fiveImages()[0]!);
+        });
+        expect(turn.draft.messages.find((m) => m.id === HEAD_IDS[0])?.content).toContainEqual(
+            expect.objectContaining({ type: "media" }),
+        );
+        expect(turn.error).toBeDefined();
+        expect(turn.logs).toContainEqual(expect.stringContaining("arm=image-budget-over-window"));
+    } finally {
+        resetHostMediaForTests();
+        post.mockRestore();
         await f.cleanup();
     }
 });

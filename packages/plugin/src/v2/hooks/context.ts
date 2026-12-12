@@ -305,7 +305,7 @@ import {
     warmModelLimitCacheFromCatalog,
 } from "./model-limit-cache";
 import { notifyV2ProviderOverflow, V2OverflowRecovery } from "./overflow-recovery";
-import { adaptPayload, HEAD_IDS } from "./payload";
+import { adaptPayload, HEAD_IDS, projectRequestSizingMessages } from "./payload";
 import { interruptBeforeProvider, V2ContextRefusal } from "./refusal";
 import { RestoredRowCache } from "./restore-rows";
 import { V2RevertMessageCleanup } from "./revert-message-state";
@@ -378,6 +378,18 @@ function applyCheckpointHead(draft: SessionContext, head: V2LkgCheckpointHead): 
         ...draft.messages.filter((message) => message !== first),
     );
     return true;
+}
+
+/** Use the same head replacement as delivery without editing the saved checkpoint. */
+function renderCheckpointForSizing(
+    draft: SessionContext,
+    messages: V2Message[],
+    head: V2LkgCheckpointHead | null | undefined,
+) {
+    const sizingDraft = { ...draft, messages };
+    if (head)
+        applyCheckpointHead(sizingDraft, { ...head, checkpoint: structuredClone(head.checkpoint) });
+    return sizingDraft;
 }
 
 /**
@@ -565,18 +577,18 @@ function latestDraftAssistantID(messages: readonly V2Message[]): string | undefi
     }
 }
 
-function adaptSizingMessages(draft: SessionContext, messages = draft.messages) {
+function adaptSizingMessages(draft: SessionContext) {
     return adaptPayload({
         ...draft,
         // The adapter excludes the synthetic heads by ID. Count them in the
         // sizing copy, since OpenCode still sends their content.
-        messages: messages.map((message) =>
+        messages: draft.messages.map((message) =>
             HEAD_IDS.some((id) => message.id === id) ? { ...message, id: undefined } : message,
         ),
     }).messages;
 }
 
-function checkpointRequestSizingInput(draft: SessionContext, applyImageBudget = false) {
+function requestSizingInput(draft: SessionContext, budgetedMessages?: V2Message[]) {
     let toolDefinitionTokens = 0;
     for (const tool of Object.values(draft.tools)) {
         const schema = JSON.stringify(tool.input);
@@ -585,10 +597,9 @@ function checkpointRequestSizingInput(draft: SessionContext, applyImageBudget = 
         toolDefinitionTokens += estimateTokens(tool.description) + estimateTokens(schema);
     }
     return {
-        messages: adaptSizingMessages(
-            draft,
-            applyImageBudget ? budgetImageSizingMessages(draft.messages) : draft.messages,
-        ),
+        messages: budgetedMessages
+            ? projectRequestSizingMessages(draft, budgetedMessages)
+            : adaptSizingMessages(draft),
         toolDefinitionTokens,
         systemPromptTokens: estimateTokens(JSON.stringify(draft.system)),
         providerID: draft.model.providerID,
@@ -598,8 +609,8 @@ function checkpointRequestSizingInput(draft: SessionContext, applyImageBudget = 
     };
 }
 
-function estimateCheckpointRequest(draft: SessionContext, applyImageBudget = false) {
-    return estimateFinalWireInputTokens(checkpointRequestSizingInput(draft, applyImageBudget));
+function estimateCheckpointRequest(draft: SessionContext, budgetedMessages?: V2Message[]) {
+    return estimateFinalWireInputTokens(requestSizingInput(draft, budgetedMessages));
 }
 
 /**
@@ -3715,56 +3726,76 @@ async function setupContext(
             isSmartNoteSurfaceAvailable(config),
         );
         const admissionDb = db ?? storage.current();
-        const replayFits: NonNullable<
-            Parameters<typeof tryMessagesTransformLkgReplay>[0]["replayFits"]
-        > = (messages) => {
-            // Every recovery path fits this draft's tools and the system paired
-            // with the saved messages, never the previous turn's tool counts.
-            // The pairing is looked up by the system the host sent: by the time
-            // a pass fails inside the transform, draft.system already carries
-            // Magic Context's own guidance and never equals the saved input.
-            const system: SessionContext["system"] = [];
-            const input = hostInput();
-            if (
-                !admissionDb ||
-                !draft.tools ||
-                !input ||
-                !lkgSystems.restore(draft.sessionID, getSlot(draft.sessionID), input, system)
-            )
-                return false;
-            const limit = lkgReplayLimit({
-                db: admissionDb,
-                sessionId: draft.sessionID,
-                model: {
-                    providerID: draft.model.providerID,
-                    modelID: draft.model.id,
-                },
-                modelKey: `${draft.model.providerID}/${draft.model.id}`,
-            });
-            if (limit === undefined) return false;
-            let toolDefinitionTokens = 0;
-            for (const tool of Object.values(draft.tools)) {
-                if (!tool || typeof tool.description !== "string" || !tool.input) return false;
-                const schema = JSON.stringify(tool.input);
-                if (!schema) return false;
-                toolDefinitionTokens += estimateTokens(tool.description) + estimateTokens(schema);
-            }
-            return (
-                measureLkgReplay({
-                    messages,
-                    limit,
-                    estimate: () =>
-                        estimateFinalWireInputTokens({
-                            messages,
-                            toolDefinitionTokens,
-                            systemPromptTokens: estimateTokens(JSON.stringify(system)),
-                            providerID: draft.model.providerID,
-                            modelID: draft.model.id,
-                            agentName: draft.agent,
-                        }),
-                }).fit === "under"
-            );
-        };
+        const replayFits =
+            (
+                mapped: ReturnType<typeof adaptPayload>,
+            ): NonNullable<Parameters<typeof tryMessagesTransformLkgReplay>[0]["replayFits"]> =>
+            (messages) => {
+                // Fit the replay with the current tools and its paired system.
+                // Look up that system using the host input captured at entry:
+                // draft.system may already include Magic Context's guidance.
+                const system: SessionContext["system"] = [];
+                const input = hostInput();
+                if (!admissionDb || !draft.tools || !input) return false;
+                const restored = lkgSystems.restore(
+                    draft.sessionID,
+                    getSlot(draft.sessionID),
+                    input,
+                    system,
+                );
+                if (!restored) return false;
+                const limit = lkgReplayLimit({
+                    db: admissionDb,
+                    sessionId: draft.sessionID,
+                    model: {
+                        providerID: draft.model.providerID,
+                        modelID: draft.model.id,
+                    },
+                    modelKey: `${draft.model.providerID}/${draft.model.id}`,
+                });
+                if (limit === undefined) return false;
+                if (applyImageBudget) {
+                    const sizingDraft = renderCheckpointForSizing(
+                        { ...draft, system },
+                        mapped.render(false, messages),
+                        restored.head,
+                    );
+                    const sizing = requestSizingInput(
+                        sizingDraft,
+                        budgetImageSizingMessages(sizingDraft.messages),
+                    );
+                    return (
+                        measureLkgReplay({
+                            messages: sizing.messages,
+                            limit,
+                            estimate: () => estimateFinalWireInputTokens(sizing),
+                        }).fit === "under"
+                    );
+                }
+                let toolDefinitionTokens = 0;
+                for (const tool of Object.values(draft.tools)) {
+                    if (!tool || typeof tool.description !== "string" || !tool.input) return false;
+                    const schema = JSON.stringify(tool.input);
+                    if (!schema) return false;
+                    toolDefinitionTokens +=
+                        estimateTokens(tool.description) + estimateTokens(schema);
+                }
+                return (
+                    measureLkgReplay({
+                        messages,
+                        limit,
+                        estimate: () =>
+                            estimateFinalWireInputTokens({
+                                messages,
+                                toolDefinitionTokens,
+                                systemPromptTokens: estimateTokens(JSON.stringify(system)),
+                                providerID: draft.model.providerID,
+                                modelID: draft.model.id,
+                                agentName: draft.agent,
+                            }),
+                    }).fit === "under"
+                );
+            };
         /**
          * The transform input this pass would build from the host's messages,
          * built without writing anything, for a replay that runs before the
@@ -3928,7 +3959,8 @@ async function setupContext(
                                 error,
                                 agent: draft.agent,
                                 rust: transform?.getRustReplayParticipant() ?? undefined,
-                                replayFits,
+                                replayFits: replayFits(mapped),
+                                replayFitIncludesHostChanges: applyImageBudget,
                                 onLkgReplay: restoreLkgSystem,
                             })
                         ) {
@@ -4420,15 +4452,49 @@ async function setupContext(
                 anchorTimesOnly,
                 instructionRows,
             );
+            const checkpointCovered = () => {
+                if (upgradeCheckpointSequence === undefined) return true;
+                const boundary = db
+                    ?.prepare(
+                        "SELECT cached_m0_last_baseline_end_message_id AS id FROM session_meta WHERE session_id=?",
+                    )
+                    .get(draft.sessionID) as { id: string | null } | undefined;
+                const source = openStoreReader();
+                try {
+                    const last = source
+                        .rowStampsThrough(draft.sessionID, upgradeCheckpointSequence - 1)
+                        .filter((row) =>
+                            (RAW_MESSAGE_TYPES as readonly string[]).includes(row.type),
+                        )
+                        .at(-1)?.seq;
+                    const end = boundary?.id
+                        ? source.sequenceForId(draft.sessionID, boundary.id)
+                        : undefined;
+                    return last === undefined || (end !== undefined && end >= last);
+                } finally {
+                    source.close();
+                }
+            };
             const transformInput = applyImageBudget
                 ? {
                       ...mapped,
-                      messagesForFinalFit: () => {
-                          const rendered = mapped.render(false);
-                          const budgeted = budgetImageSizingMessages(rendered);
-                          return budgeted === rendered
-                              ? undefined
-                              : adaptSizingMessages(draft, budgeted);
+                      inputForFinalFit: (checkpointRebuildPermitted: boolean) => {
+                          let head: V2LkgCheckpointHead | undefined;
+                          if (checkpoint && submitted !== undefined) {
+                              const rendered = structuredClone(checkpoint);
+                              if (rendered.id && checkpointRebuildPermitted && checkpointCovered())
+                                  stripCheckpointRecentContext(rendered, submitted);
+                              head = { checkpoint: rendered, submitted, head: recordedHead };
+                          }
+                          const sizingDraft = renderCheckpointForSizing(
+                              draft,
+                              mapped.render(false),
+                              head,
+                          );
+                          return requestSizingInput(
+                              sizingDraft,
+                              budgetImageSizingMessages(sizingDraft.messages),
+                          );
                       },
                   }
                 : mapped;
@@ -4464,7 +4530,8 @@ async function setupContext(
                 // This hook changes the request after the wrapper (the
                 // checkpoint head) and records what it returns itself.
                 recordServed: false,
-                replayFits,
+                replayFits: replayFits(mapped),
+                replayFitIncludesHostChanges: applyImageBudget,
                 onLkgReplay: restoreLkgSystem,
                 rustReplayParticipant: () => transform?.getRustReplayParticipant() ?? null,
             })(
@@ -4541,31 +4608,7 @@ async function setupContext(
             checkpointPassPermissions.delete(draft.sessionID);
             checkpointInputEstimates.delete(draft.sessionID);
             if (checkpoint?.id && checkpointPermission && replayHead === undefined) {
-                let covered = upgradeCheckpointSequence === undefined;
-                if (upgradeCheckpointSequence !== undefined) {
-                    const boundary = db
-                        .prepare(
-                            "SELECT cached_m0_last_baseline_end_message_id AS id FROM session_meta WHERE session_id=?",
-                        )
-                        .get(draft.sessionID) as { id: string | null } | undefined;
-                    const source = openStoreReader();
-                    try {
-                        const through = upgradeCheckpointSequence - 1;
-                        const last = source
-                            .rowStampsThrough(draft.sessionID, through)
-                            .filter((row) =>
-                                (RAW_MESSAGE_TYPES as readonly string[]).includes(row.type),
-                            )
-                            .at(-1)?.seq;
-                        const end = boundary?.id
-                            ? source.sequenceForId(draft.sessionID, boundary.id)
-                            : undefined;
-                        covered = last === undefined || (end !== undefined && end >= last);
-                    } finally {
-                        source.close();
-                    }
-                }
-                if (covered) {
+                if (checkpointCovered()) {
                     const checkpointID = checkpoint.id;
                     const stripped = await folds.stripRecentContext(draft.sessionID, checkpointID);
                     if (stripped?.rendered) {
@@ -4682,7 +4725,8 @@ async function setupContext(
                         await createMessagesTransformHandler({
                             ...wrapperStorageGuard,
                             recordServed: false,
-                            replayFits,
+                            replayFits: replayFits(mapped),
+                            replayFitIncludesHostChanges: applyImageBudget,
                             onLkgReplay: restoreLkgSystem,
                             rustReplayParticipant: () =>
                                 transform?.getRustReplayParticipant() ?? null,
@@ -4806,7 +4850,10 @@ async function setupContext(
             sessionLog(draft.sessionID, "served check skipped:", error);
         }
     };
-    const refuseOversizedCheckpoint = async (draft: SessionContext) => {
+    const refuseOversizedRequest = async (
+        draft: SessionContext,
+        { managedContext = false, generateReplay = false } = {},
+    ) => {
         const hasCheckpoint = draft.messages.some((message) =>
             message.content.some(
                 (part) =>
@@ -4816,36 +4863,53 @@ async function setupContext(
             ),
         );
         const limit = draft.model.limit?.input ?? draft.model.limit?.context;
-        // Removing a checkpoint's duplicated transcript does not ensure the request
-        // fits: a generate hook can append a large user question after replay.
-        // Size every request that contains a checkpoint, whether or not it also
-        // carries the duplicated transcript block.
-        if (!hasCheckpoint || !limit) return;
+        if (!limit || (!hasCheckpoint && !(applyImageBudget && (managedContext || generateReplay))))
+            return;
+        const kind = hasCheckpoint
+            ? "checkpoint"
+            : generateReplay
+              ? "generate-replay"
+              : "image-budget";
         let estimate: ReturnType<typeof estimateCheckpointRequest>;
         try {
-            estimate = estimateCheckpointRequest(draft, applyImageBudget);
+            const budgeted = applyImageBudget
+                ? budgetImageSizingMessages(draft.messages)
+                : undefined;
+            // A healthy main request needs a new check only when OpenCode will
+            // change its size. Replays must also fit the appended side question.
+            if (!hasCheckpoint && !generateReplay && budgeted === draft.messages) return;
+            estimate = estimateCheckpointRequest(draft, budgeted);
         } catch (cause) {
             await refuseBeforeProvider(
                 context.session,
                 draft.sessionID,
-                "checkpoint-fit-estimate",
+                `${kind}-fit-estimate`,
                 cause,
             );
-            throw new V2ContextRefusal("Magic Context could not size the host checkpoint.", {
-                cause,
-            });
+            throw new V2ContextRefusal(
+                hasCheckpoint
+                    ? "Magic Context could not size the host checkpoint."
+                    : "Magic Context could not size the outgoing request.",
+                {
+                    cause,
+                },
+            );
         }
         const measured = estimate.refusalGrade ? estimate.refusalTokens : undefined;
         // Without measured counts for this provider and model, the widened
-        // estimate alone does not show overflow. Still stop a checkpoint whose
+        // estimate alone does not show overflow. Still stop a request whose
         // unscaled count is clearly over the window.
         const oversized =
             measured !== undefined && Number.isFinite(measured)
                 ? measured > limit
                 : isClearlyOverWindow(estimate.rawTokens ?? 0, limit);
         if (!oversized) return;
-        await refuseBeforeProvider(context.session, draft.sessionID, "checkpoint-over-window");
-        throw new V2ContextRefusal("Magic Context refused an oversized host checkpoint.");
+        await refuseBeforeProvider(context.session, draft.sessionID, `${kind}-over-window`);
+        throw new V2ContextRefusal(
+            hasCheckpoint
+                ? "Magic Context refused an oversized host checkpoint."
+                : "Magic Context refused a request over the model's context window.",
+        );
     };
     const withContextHold = (
         draft: SessionContext,
@@ -4910,7 +4974,10 @@ async function setupContext(
                     returned = true;
                     return;
                 }
-                if (!compactionOff) await refuseOversizedCheckpoint(draft);
+                if (!compactionOff)
+                    await refuseOversizedRequest(draft, {
+                        managedContext: outcome === "managed" && !hiddenChild,
+                    });
                 if (
                     !deletedSessions.has(draft.sessionID) &&
                     admissionRebuildPasses.has(draft.sessionID)
@@ -5017,7 +5084,14 @@ async function setupContext(
             ) {
                 const saved = { ...draft };
                 refusalPass.freeze(`${saved.model.providerID}/${saved.model.id}`, () =>
-                    estimateFrozenRequestInputTokens(checkpointRequestSizingInput(saved)),
+                    estimateFrozenRequestInputTokens(
+                        requestSizingInput(
+                            saved,
+                            applyImageBudget
+                                ? budgetImageSizingMessages(saved.messages)
+                                : undefined,
+                        ),
+                    ),
                 );
             }
         }),
@@ -5026,7 +5100,7 @@ async function setupContext(
         const managed = !compactionOff && !deletedSessions.has(draft.sessionID);
         // The replay anchor describes the host's original history. Strip after
         // matching it so notices appended to the tail cannot reach the provider.
-        if (managed) generateReplay.apply(draft);
+        const replayed = managed && generateReplay.apply(draft);
         try {
             await dropRequestStorageNotices(draft);
         } catch (error) {
@@ -5036,7 +5110,7 @@ async function setupContext(
                 error,
             );
         }
-        if (managed) await refuseOversizedCheckpoint(draft);
+        if (managed) await refuseOversizedRequest(draft, { generateReplay: replayed });
     });
     // Warm eagerly for cold sidebar/status reads; a failed startup warm releases
     // its latch and the context hook above retries after the host catalog settles.
