@@ -44,7 +44,9 @@ pub fn start<C: RunnerClient + Router + Send + Sync + 'static>(
     start_with_busy_limit(db, context_path, agent_data, build, START_BUSY_LIMIT)
 }
 
-pub(crate) fn start_with_busy_limit<C: RunnerClient + Router + Send + Sync + 'static>(
+/// Same startup as [`start`], with a shorter busy budget for tests of refusal.
+#[doc(hidden)]
+pub fn start_with_busy_limit<C: RunnerClient + Router + Send + Sync + 'static>(
     db: ContextDb,
     context_path: &Path,
     agent_data: bool,

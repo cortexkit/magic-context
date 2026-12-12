@@ -292,7 +292,7 @@ pub struct ContextDb {
     pub(crate) path: std::path::PathBuf,
     connection: Mutex<Connection>,
     /// Project pack reads can finish out of order across different chats.
-    /// Guard the last accepted read together with its turn-two release.
+    /// Order only the project's turn-two releases, not each chat's pack adoption.
     pub(crate) turn_two_pack_reads: Mutex<HashMap<String, u64>>,
     /// In-memory startup decision: rewrite only when this build owns the marks.
     /// An unknown or newer epoch forbids rewrites: they spend money and clear marks they cannot restore.

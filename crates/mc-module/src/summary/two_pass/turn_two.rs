@@ -2484,10 +2484,8 @@ fn reserve(
     if let Some(rule) = rule {
         request["workspace"] = json!(rule.workspace);
     }
-    // The memory pack (the package that declares the categories and prompts
-    // a session writes memories with) this session's categories come from:
-    // the stage was built from its prompts, so only a stage of the compiled
-    // coding pack is applied after a module restart.
+    // Record the memory pack and reader that supplied the prompt so a
+    // same-process send can be released if its authority changes.
     request[PACK_NAME] = json!(crate::memory_levels::categories(job.authority.as_ref()).pack());
     request[PACK_DIGEST] = json!(job.continuation.prompts.digest);
     request[READER_DIGEST] = json!(stamp.0);
@@ -2617,19 +2615,21 @@ fn log_pack_release(carrier: &Carrier, refusal: &str, facts: Charged) {
     log_release(&carrier.owner, facts, RELEASED_ON_PACK_CHANGE);
 }
 
-/// A project outcome is shared by the project's chats. Close its stale
-/// stages in one transaction, even if the chats that own them are quiet.
+/// A matching stamped project outcome can close the project's stale stages,
+/// even if their owners are quiet. Older project reads cannot release stages.
 pub(crate) fn release_on_project_pack(
     db: &ContextDb,
     project: &str,
     read: u64,
     context: &crate::memory_profile::MemoryContext,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<()> {
     let current = Current::of_context(context, None);
     let mut reads = db.turn_two_pack_reads.lock().expect("project pack reads");
     if reads.get(project).is_some_and(|latest| read < *latest) {
-        return Ok(false);
+        return Ok(());
     }
+    // Even if this release fails, an older answer cannot speak for the project.
+    reads.insert(project.to_owned(), read);
     let released = write(db, |tx, _| -> rusqlite::Result<_> {
         let stages = tx
             .prepare_cached(
@@ -2680,7 +2680,6 @@ pub(crate) fn release_on_project_pack(
         }
         Ok(released)
     })?;
-    reads.insert(project.to_owned(), read);
     drop(reads);
     if !released.is_empty() {
         db.changed(crate::app_read::Change::project_memories(project));
@@ -2688,7 +2687,7 @@ pub(crate) fn release_on_project_pack(
     for (session, facts) in released {
         log_release(&session, facts, RELEASED_ON_PACK_CHANGE);
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Release a stage of this process whose memory pack changed

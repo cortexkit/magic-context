@@ -646,10 +646,10 @@ async fn serve(
     let spend = mc_module::spend::Reporter::default();
     #[cfg(not(feature = "managed-settings"))]
     let settings = Loader::from_environment();
-    // The retire's fence, the move journal, the sweep of ended cuts and the
-    // chats a retire closed, in the order the tests' restart uses too
-    // ([`mc_module::start::start`]); an error there stops the module before
-    // it serves.
+    // Settle the write guard for chats being deleted, return facts held by
+    // interrupted second turns to the backlog, read the move journal,
+    // sweep ended cuts and hold closed chats. Restart tests use the same
+    // order; any startup error stops the module before it serves.
     let module = mc_module::start::start(db, &context_path, agent_data, |db, journal| {
         if let Err(error) = db.mark_stretch_rewrites(mc_module::summary::account_wait::now_ms()) {
             tracing::error!(
@@ -1151,11 +1151,12 @@ mod tests {
         blocker
             .execute_batch("DROP TRIGGER retire_fence_tags; BEGIN IMMEDIATE;")
             .unwrap();
-        let started = mc_module::start::start(
+        let started = mc_module::start::start_with_busy_limit(
             ContextDb::open(&path).unwrap(),
             &path,
             false,
             |_, _| -> Module<SubcRunnerClient> { unreachable!("the module is never built") },
+            std::time::Duration::from_millis(100),
         );
         let error = started.err().expect("the start is refused");
         assert!(error.contains("could not be settled"), "{error}");

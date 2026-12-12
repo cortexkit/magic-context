@@ -337,23 +337,22 @@ impl Session {
         &mut self,
         read: u64,
         context: crate::memory_profile::MemoryContext,
+        stamped_project: Option<&str>,
     ) -> bool {
         self.note_project_read(read);
+        // A folder read can name a project without speaking for its chats.
         if let Some((db, project)) = self
             .db
             .as_ref()
-            .zip(context.project_id.as_deref())
-            .filter(|_| !context.loading)
+            .zip(stamped_project)
+            .filter(|(_, project)| {
+                !context.loading && context.project_id.as_deref() == Some(*project)
+            })
         {
-            match crate::summary::two_pass::turn_two::release_on_project_pack(
+            if let Err(error) = crate::summary::two_pass::turn_two::release_on_project_pack(
                 db, project, read, &context,
             ) {
-                Ok(true) => {}
-                Ok(false) => return false,
-                Err(error) => {
-                    tracing::warn!(%project, %error, "ck-mc: turn two: could not release held stages for a project pack update; keeping the previous memory context");
-                    return false;
-                }
+                tracing::warn!(%project, %error, "ck-mc: turn two: could not release held stages for a project pack update; leaving them for the owning chats or the next module start");
             }
         }
         let same_outcome = self
@@ -405,7 +404,7 @@ impl Session {
         next.session_read_incomplete = old.session_read_incomplete;
         next.catalog_generations = old.catalog_generations.clone();
         next.ignored_project_pins = old.ignored_project_pins.clone();
-        self.apply_project_context(read, next)
+        self.apply_project_context(read, next, outcome.project_id.as_deref())
     }
 
     /// Whether the summarizer may read and admit memories: configured, and

@@ -511,7 +511,7 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
         if lookup_agent.is_some() {
             session.note_memory_context_agent(lookup_agent);
         }
-        session.apply_project_context(read, outcome);
+        session.apply_project_context(read, outcome, stamped);
     };
     if let Some(load) = load {
         match start_load(inner, load, &context).await {

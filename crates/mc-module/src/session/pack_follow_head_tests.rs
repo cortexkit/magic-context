@@ -300,7 +300,7 @@ fn probe_pack_change_serves_identical_view_bytes_until_a_fold() {
     desk.workspace_id = coding.workspace_id.clone();
     assert_ne!(desk.profile.name, coding.profile.name);
     assert!(
-        changed.apply_project_context(1, desk),
+        changed.apply_project_context(1, desk, None),
         "the pack change is taken"
     );
 
@@ -393,15 +393,16 @@ fn a_queued_pack_answer_still_reaches_a_chat_after_another_chat_read_later() {
     assert!(Arc::ptr_eq(a.db.as_ref().unwrap(), b.db.as_ref().unwrap()));
     let mut old = coding_context();
     old.project_id = a.config_project_id().map(str::to_owned);
-    assert!(a.apply_project_context(1, old.clone()));
-    assert!(b.apply_project_context(1, old.clone()));
+    let stamped = old.project_id.as_deref();
+    assert!(a.apply_project_context(1, old.clone(), stamped));
+    assert!(b.apply_project_context(1, old.clone(), stamped));
 
     let mut new = crate::memory_profile::desk_tests::context();
     new.project_id = old.project_id.clone();
     new.workspace_id = old.workspace_id.clone();
     assert_ne!(new.profile.digest, old.profile.digest);
     assert!(
-        b.apply_project_context(3, new.clone()),
+        b.apply_project_context(3, new.clone(), stamped),
         "chat B's Setup takes the new pack"
     );
     assert!(
@@ -412,4 +413,141 @@ fn a_queued_pack_answer_still_reaches_a_chat_after_another_chat_read_later() {
         a.current_memory_context().unwrap().profile.digest,
         new.profile.digest
     );
+}
+
+fn hold_stale_stage(session: &Session) {
+    let project = session.config_project_id().unwrap();
+    let db = session.db.as_ref().unwrap();
+    db.with_connection(|conn| {
+        let request = serde_json::json!({
+            "memoryPackDigest": "obsolete-pack",
+            "visibilityProcess": crate::memory_profile::visibility::process_token(),
+        });
+        conn.execute(
+            "INSERT INTO memory_publications(publication_id, project_path, source_session_id)
+             VALUES ('held', ?1, 'quiet')",
+            [project],
+        )?;
+        conn.execute(
+            "INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt,
+                 stage, session_id, harness, carrier, state, request_json, started_at)
+             VALUES ('held', ?1, 'held', 1, 'turn_two', 'quiet', 'mock', 'ck-mc:runner', 'sending', ?2, 1)",
+            rusqlite::params![project, request.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO memory_pending_facts(project_path, publication_id, fact_index, category, content, state, reserved_stage_key)
+             VALUES (?1, 'held', 0, 'CONSTRAINTS', 'A held fact.', 'in_flight', 'held')",
+            [project],
+        )?;
+        Ok::<_, rusqlite::Error>(())
+    })
+    .unwrap();
+}
+
+fn held_stage(session: &Session) -> (String, String, i64, Option<String>) {
+    session
+        .db
+        .as_ref()
+        .unwrap()
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT s.state, f.state, f.fact_attempts, f.reserved_stage_key
+             FROM memory_stage_attempts s JOIN memory_pending_facts f USING (publication_id)
+             WHERE s.stage_key = 'held'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+        })
+        .unwrap()
+}
+
+#[test]
+fn an_unstamped_setup_does_not_use_the_chats_previous_project_stamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, _) = super::head_bytes_tests::head(dir.path());
+    let stamp = chat.config_project_id().unwrap().to_owned();
+    let mut answer = coding_context();
+    answer.project_id = Some(stamp.clone());
+    hold_stale_stage(&chat);
+    let held = held_stage(&chat);
+
+    // Setup can read the incoming route before replacing the worker's old route.
+    assert!(chat.apply_project_context(1, answer.clone(), None));
+    assert_eq!(held_stage(&chat), held);
+    chat.apply_project_context(2, answer, Some(&stamp));
+    assert_eq!(
+        held_stage(&chat),
+        (
+            "released_on_pack_change".into(),
+            "retryable".into(),
+            1,
+            None
+        )
+    );
+}
+
+#[test]
+fn an_older_project_answer_skips_release_but_the_chat_adopts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, _) = super::head_bytes_tests::head(dir.path());
+    let mut b = a.clone();
+    let stamp = a.config_project_id().unwrap().to_owned();
+    let mut old = coding_context();
+    old.project_id = Some(stamp.clone());
+    let mut new = crate::memory_profile::desk_tests::context();
+    new.project_id = Some(stamp.clone());
+    assert_ne!(old.profile.digest, new.profile.digest);
+    assert!(a.apply_project_context(1, new.clone(), Some(&stamp)));
+    b.apply_project_context(3, new, Some(&stamp));
+    hold_stale_stage(&a);
+    let held = held_stage(&a);
+
+    assert!(
+        a.follow_project_pack(2, &old),
+        "chat A must adopt its new answer"
+    );
+    assert_eq!(
+        a.current_memory_context().unwrap().profile.digest,
+        old.profile.digest
+    );
+    assert_eq!(held_stage(&a), held, "read 2 is too old to release stages");
+}
+
+#[test]
+fn a_busy_project_release_still_lets_the_chat_adopt_its_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, _) = super::head_bytes_tests::head(dir.path());
+    let mut b = a.clone();
+    let stamp = a.config_project_id().unwrap().to_owned();
+    let mut new = crate::memory_profile::desk_tests::context();
+    new.project_id = Some(stamp.clone());
+    let mut old = coding_context();
+    old.project_id = Some(stamp.clone());
+    hold_stale_stage(&a);
+    let held = held_stage(&a);
+    let db = a.db.as_ref().unwrap().clone();
+    db.with_connection(|conn| conn.busy_timeout(std::time::Duration::ZERO))
+        .unwrap();
+    let writer = rusqlite::Connection::open(&db.path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let log = crate::test_log::capture();
+
+    assert!(a.apply_project_context(3, new.clone(), Some(&stamp)));
+    assert_eq!(
+        a.current_memory_context().unwrap().profile.digest,
+        new.profile.digest
+    );
+    let logs = log.text();
+    assert!(
+        logs.lines().any(|line| line.contains("WARN")
+            && line.contains("could not release held stages for a project pack update")
+            && line.contains("database is locked")),
+        "{logs}"
+    );
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(held_stage(&a), held);
+
+    // Releasing the lock must not let an older answer speak for the project.
+    assert!(b.apply_project_context(2, old, Some(&stamp)));
+    assert_eq!(held_stage(&b), held);
 }

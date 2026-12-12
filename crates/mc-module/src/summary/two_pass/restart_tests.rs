@@ -356,7 +356,6 @@ async fn restart_does_not_leave_earlier_process_facts_reserved_after_a_busy_writ
     let saved = reserved(&db, &job).await;
     from_earlier_process(&db, &saved.stage);
     let restarting = ContextDb::open(&db.path).unwrap();
-    restarting.with_connection(|conn| conn.busy_timeout(std::time::Duration::ZERO).unwrap());
 
     let (release, wait) = std::sync::mpsc::channel();
     let writer = Connection::open(&db.path).unwrap();
