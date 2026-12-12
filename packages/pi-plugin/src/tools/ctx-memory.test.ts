@@ -1,4 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DREAMER_AGENT } from "@magic-context/core/agents/dreamer";
 import { writeTaskStateJson } from "@magic-context/core/features/magic-context/dreamer/storage-task-schedule";
 import { V2_MEMORY_CATEGORIES } from "@magic-context/core/features/magic-context/memory/constants";
 import { _resetProjectEmbeddingRegistryForTests } from "@magic-context/core/features/magic-context/memory/embedding";
@@ -7,6 +10,12 @@ import {
 	getMemoryById,
 	insertMemory,
 } from "@magic-context/core/features/magic-context/memory/storage-memory";
+import {
+	applyWorkline,
+	createWorklineVisibility,
+	resolveBoundWorkline,
+	setWorklineStorePathForTests,
+} from "@magic-context/core/features/magic-context/session-worklines";
 import { getMemoryMutationsForRender } from "@magic-context/core/features/magic-context/storage";
 import { handleUntrustedLoad } from "@magic-context/core/plugin/embedding-bootstrap-helpers";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
@@ -37,7 +46,7 @@ describe("createCtxMemoryTool", () => {
 			});
 			const result = await tool.execute(
 				"call-untrusted",
-				{ action: "get", ids: [1] },
+				{ action: "write", ids: [], content: "x", category: "PROJECT_RULES" },
 				new AbortController().signal,
 				undefined,
 				ctx as never,
@@ -139,17 +148,35 @@ describe("createCtxMemoryTool", () => {
 			// A replayed older primary call that still carries `limit` must stay
 			// valid: the schema tolerates unknown fields rather than rejecting them.
 			// The replayed call carries the now-required action-irrelevant filler
-			// a provider would send (issue 793); `get` still ignores it.
+			// a provider would send (issue 793); `write` still ignores it.
 			expect(primary.parameters.additionalProperties).toBe(true);
 			expect(
 				Value.Check(primary.parameters, {
-					action: "get",
-					ids: [1],
-					content: "",
+					action: "write",
+					ids: [],
+					content: "A filler fact.",
 					category: "PROJECT_RULES",
 					limit: 5,
 				}),
 			).toBe(true);
+			// The primary surface is write + update only. Consolidation (archive,
+			// merge) and the id lookup (get) belong to the dreamer's registration.
+			const primaryActions = (
+				primary.parameters.properties.action as {
+					anyOf?: Array<{ const?: string }>;
+				}
+			).anyOf?.map((option) => option.const);
+			expect(primaryActions).toEqual(["write", "update"]);
+			for (const action of ["archive", "merge", "get"] as const) {
+				expect(
+					Value.Check(primary.parameters, {
+						action,
+						ids: [1],
+						content: "",
+						category: "PROJECT_RULES",
+					}),
+				).toBe(false);
+			}
 		} finally {
 			closeQuietly(db);
 		}
@@ -298,46 +325,6 @@ describe("createCtxMemoryTool", () => {
 		}
 	});
 
-	it("allows a primary agent to archive (no longer dreamer-only)", async () => {
-		const db = createTestDb();
-		try {
-			const primary = createCtxMemoryTool({
-				db,
-				memoryEnabled: true,
-				embeddingEnabled: false,
-				allowDreamerActions: false,
-			});
-			const ctx = fakeContext("ses-memory") as never;
-
-			// write a memory as the primary agent, then archive it as the same
-			// primary agent — archive replaced the old `delete` alias and is no
-			// longer gated behind allowDreamerActions.
-			const written = await primary.execute(
-				"call-w",
-				{ action: "write", category: "ARCHITECTURE", content: "Stale fact." },
-				new AbortController().signal,
-				undefined,
-				ctx,
-			);
-			expect(written.isError).toBeUndefined();
-			const idMatch = written.content[0]?.text?.match(/ID:\s*(\d+)/);
-			const id = idMatch ? Number(idMatch[1]) : Number.NaN;
-			expect(Number.isInteger(id)).toBe(true);
-
-			const archived = await primary.execute(
-				"call-a",
-				{ action: "archive", ids: [id] },
-				new AbortController().signal,
-				undefined,
-				ctx,
-			);
-			expect(archived.isError).toBeUndefined();
-			expect(archived.content[0]?.text).toContain("Archived memory");
-		} finally {
-			closeQuietly(db);
-		}
-	});
-
 	it("refuses a curate user-profile archive without a surviving successor", async () => {
 		const db = createTestDb();
 		try {
@@ -423,298 +410,6 @@ describe("createCtxMemoryTool", () => {
 			expect(
 				getMemoryMutationsForRender(db, "git:foreign", 0, [foreign.id]),
 			).toHaveLength(0);
-		} finally {
-			closeQuietly(db);
-		}
-	});
-
-	it("rejects archiving a foreign workspace memory even when the category is shared", async () => {
-		const db = createTestDb();
-		try {
-			const primary = createCtxMemoryTool({
-				db,
-				memoryEnabled: true,
-				embeddingEnabled: false,
-				allowDreamerActions: false,
-			});
-			const ctx = fakeContext("ses-memory") as never;
-			const ownIdentity = resolveProjectIdentity((ctx as { cwd: string }).cwd);
-			db.exec(`
-				INSERT INTO workspaces (id, name, created_at, updated_at) VALUES (1, 'ws', 1, 1);
-				INSERT INTO workspace_members (workspace_id, project_path, display_name, display_path, added_at)
-				VALUES (1, '${ownIdentity}', 'Own', '${ownIdentity}', 1),
-				       (1, 'git:foreign', 'Foreign', '/foreign', 1);
-			`);
-			const foreign = insertMemory(db, {
-				projectPath: "git:foreign",
-				category: "CONSTRAINTS",
-				content: "Foreign shared constraint.",
-			});
-
-			const result = await primary.execute(
-				"call-a",
-				{ action: "archive", ids: [foreign.id] },
-				new AbortController().signal,
-				undefined,
-				ctx,
-			);
-
-			expect(result.isError).toBe(true);
-			expect(result.content[0]?.text).toBe(
-				`Error: Memory with ID ${foreign.id} was not found.`,
-			);
-			expect(getMemoryById(db, foreign.id)?.status).toBe("active");
-			expect(
-				getMemoryMutationsForRender(db, "git:foreign", 0, [foreign.id]),
-			).toHaveLength(0);
-		} finally {
-			closeQuietly(db);
-		}
-	});
-
-	it("REFUSES to archive a foreign memory in a NON-shared category (P0 parity)", async () => {
-		const db = createTestDb();
-		try {
-			const primary = createCtxMemoryTool({
-				db,
-				memoryEnabled: true,
-				embeddingEnabled: false,
-				allowDreamerActions: false,
-			});
-			const ctx = fakeContext("ses-memory") as never;
-			const ownIdentity = resolveProjectIdentity((ctx as { cwd: string }).cwd);
-			// Workspace shares only CONSTRAINTS; a foreign ARCHITECTURE memory is
-			// invisible in the render and must not be mutable by the tool either.
-			db.exec(`
-				INSERT INTO workspaces (id, name, created_at, updated_at, share_categories) VALUES (1, 'ws', 1, 1, '["CONSTRAINTS"]');
-				INSERT INTO workspace_members (workspace_id, project_path, display_name, display_path, added_at)
-				VALUES (1, '${ownIdentity}', 'Own', '${ownIdentity}', 1),
-				       (1, 'git:foreign', 'Foreign', '/foreign', 1);
-			`);
-			const foreignHidden = insertMemory(db, {
-				projectPath: "git:foreign",
-				category: "ARCHITECTURE",
-				content: "Foreign architecture detail not shared.",
-			});
-
-			const result = await primary.execute(
-				"call-block",
-				{ action: "archive", ids: [foreignHidden.id] },
-				new AbortController().signal,
-				undefined,
-				ctx,
-			);
-
-			expect(String(result)).not.toContain("Archived memory");
-			expect(getMemoryById(db, foreignHidden.id)?.status).toBe("active");
-		} finally {
-			closeQuietly(db);
-		}
-	});
-
-	it("rejects archiving a foreign memory in a SHARED category", async () => {
-		const db = createTestDb();
-		try {
-			const primary = createCtxMemoryTool({
-				db,
-				memoryEnabled: true,
-				embeddingEnabled: false,
-				allowDreamerActions: false,
-			});
-			const ctx = fakeContext("ses-memory") as never;
-			const ownIdentity = resolveProjectIdentity((ctx as { cwd: string }).cwd);
-			db.exec(`
-				INSERT INTO workspaces (id, name, created_at, updated_at, share_categories) VALUES (1, 'ws', 1, 1, '["CONSTRAINTS"]');
-				INSERT INTO workspace_members (workspace_id, project_path, display_name, display_path, added_at)
-				VALUES (1, '${ownIdentity}', 'Own', '${ownIdentity}', 1),
-				       (1, 'git:foreign', 'Foreign', '/foreign', 1);
-			`);
-			const foreignShared = insertMemory(db, {
-				projectPath: "git:foreign",
-				category: "CONSTRAINTS",
-				content: "Foreign constraint shared with this project.",
-			});
-
-			const result = await primary.execute(
-				"call-ok",
-				{ action: "archive", ids: [foreignShared.id] },
-				new AbortController().signal,
-				undefined,
-				ctx,
-			);
-
-			expect(result.isError).toBe(true);
-			expect(result.content[0]?.text).toBe(
-				`Error: Memory with ID ${foreignShared.id} was not found.`,
-			);
-			expect(getMemoryById(db, foreignShared.id)?.status).toBe("active");
-		} finally {
-			closeQuietly(db);
-		}
-	});
-
-	it("rejects a primary-agent merge that includes another project's memory", async () => {
-		const db = createTestDb();
-		try {
-			const primary = createCtxMemoryTool({
-				db,
-				memoryEnabled: true,
-				embeddingEnabled: false,
-				allowDreamerActions: false,
-			});
-			const ctx = fakeContext("ses-memory") as never;
-
-			// One memory in THIS project's identity (resolved from ctx.cwd) and
-			// one under a foreign project path. Cross-identity merge is a
-			// dreamer-only capability; a primary agent must get the same opaque
-			// "not found" reply update/archive use (no existence oracle).
-			const written = await primary.execute(
-				"call-w",
-				{
-					action: "write",
-					category: "CONSTRAINTS",
-					content: "Use bun for scripts.",
-				},
-				new AbortController().signal,
-				undefined,
-				ctx,
-			);
-			expect(written.isError).toBeUndefined();
-			const idMatch = written.content[0]?.text?.match(/ID:\s*(\d+)/);
-			const ownId = idMatch ? Number(idMatch[1]) : Number.NaN;
-			expect(Number.isInteger(ownId)).toBe(true);
-
-			const foreign = insertMemory(db, {
-				projectPath: "/repo/other-project",
-				category: "CONSTRAINTS",
-				content: "Use bun for build scripts.",
-			});
-
-			const result = await primary.execute(
-				"call-m",
-				{
-					action: "merge",
-					ids: [ownId, foreign.id],
-					content: "Use bun for all scripts in this repository.",
-				},
-				new AbortController().signal,
-				undefined,
-				ctx,
-			);
-
-			expect(result.isError).toBe(true);
-			expect(result.content[0]?.text).toBe(
-				`Error: Memory with ID ${foreign.id} was not found.`,
-			);
-			expect(getMemoryById(db, ownId)?.status).toBe("active");
-			expect(getMemoryById(db, foreign.id)?.status).toBe("active");
-		} finally {
-			closeQuietly(db);
-		}
-	});
-
-	it("REFUSES a PRIMARY merge pulling in a foreign NON-shared-category memory (P0 parity)", async () => {
-		const db = createTestDb();
-		try {
-			const primary = createCtxMemoryTool({
-				db,
-				memoryEnabled: true,
-				embeddingEnabled: false,
-				allowDreamerActions: false,
-			});
-			const ctx = fakeContext("ses-memory") as never;
-			const ownIdentity = resolveProjectIdentity((ctx as { cwd: string }).cwd);
-			// Workspace shares only CONSTRAINTS; a foreign ARCHITECTURE memory is
-			// invisible in the render and must not be mergeable by a primary agent.
-			db.exec(`
-				INSERT INTO workspaces (id, name, created_at, updated_at, share_categories) VALUES (1, 'ws', 1, 1, '["CONSTRAINTS"]');
-				INSERT INTO workspace_members (workspace_id, project_path, display_name, display_path, added_at)
-				VALUES (1, '${ownIdentity}', 'Own', '${ownIdentity}', 1),
-				       (1, 'git:foreign', 'Foreign', '/foreign', 1);
-			`);
-			const own = insertMemory(db, {
-				projectPath: ownIdentity,
-				category: "ARCHITECTURE",
-				content: "Own architecture detail A.",
-			});
-			const foreignHidden = insertMemory(db, {
-				projectPath: "git:foreign",
-				category: "ARCHITECTURE", // foreign, NON-shared category
-				content: "Foreign architecture not shared with this project.",
-			});
-
-			const result = await primary.execute(
-				"call-block",
-				{
-					action: "merge",
-					ids: [own.id, foreignHidden.id],
-					content: "Merged architecture detail.",
-					category: "ARCHITECTURE",
-				},
-				new AbortController().signal,
-				undefined,
-				ctx,
-			);
-
-			// Primary agents get the opaque "not found" reply (no existence oracle).
-			expect(result.isError).toBe(true);
-			expect(result.content[0]?.text).toBe(
-				`Error: Memory with ID ${foreignHidden.id} was not found.`,
-			);
-			expect(getMemoryById(db, own.id)?.status).toBe("active");
-			expect(getMemoryById(db, foreignHidden.id)?.status).toBe("active");
-		} finally {
-			closeQuietly(db);
-		}
-	});
-
-	it("rejects a PRIMARY merge of a foreign SHARED-category memory", async () => {
-		const db = createTestDb();
-		try {
-			const primary = createCtxMemoryTool({
-				db,
-				memoryEnabled: true,
-				embeddingEnabled: false,
-				allowDreamerActions: false,
-			});
-			const ctx = fakeContext("ses-memory") as never;
-			const ownIdentity = resolveProjectIdentity((ctx as { cwd: string }).cwd);
-			db.exec(`
-				INSERT INTO workspaces (id, name, created_at, updated_at, share_categories) VALUES (1, 'ws', 1, 1, '["CONSTRAINTS"]');
-				INSERT INTO workspace_members (workspace_id, project_path, display_name, display_path, added_at)
-				VALUES (1, '${ownIdentity}', 'Own', '${ownIdentity}', 1),
-				       (1, 'git:foreign', 'Foreign', '/foreign', 1);
-			`);
-			const own = insertMemory(db, {
-				projectPath: ownIdentity,
-				category: "CONSTRAINTS",
-				content: "Own constraint A.",
-			});
-			const foreignShared = insertMemory(db, {
-				projectPath: "git:foreign",
-				category: "CONSTRAINTS", // shared
-				content: "Foreign constraint shared with this project.",
-			});
-
-			const result = await primary.execute(
-				"call-ok",
-				{
-					action: "merge",
-					ids: [own.id, foreignShared.id],
-					content: "Merged shared constraint.",
-					category: "CONSTRAINTS",
-				},
-				new AbortController().signal,
-				undefined,
-				ctx,
-			);
-
-			expect(result.isError).toBe(true);
-			expect(result.content[0]?.text).toBe(
-				`Error: Memory with ID ${foreignShared.id} was not found.`,
-			);
-			expect(getMemoryById(db, own.id)?.status).toBe("active");
-			expect(getMemoryById(db, foreignShared.id)?.status).toBe("active");
 		} finally {
 			closeQuietly(db);
 		}
@@ -921,152 +616,6 @@ describe("createCtxMemoryTool", () => {
 		}
 	});
 
-	it("rejects malformed ids and duplicate merge ids for primary agents", async () => {
-		const db = createTestDb();
-		try {
-			const primary = createCtxMemoryTool({
-				db,
-				memoryEnabled: true,
-				embeddingEnabled: false,
-				allowDreamerActions: false,
-			});
-			const ctx = fakeContext("ses-memory") as never;
-			const projectIdentity = resolveProjectIdentity(process.cwd());
-			const first = insertMemory(db, {
-				projectPath: projectIdentity,
-				category: "CONSTRAINTS",
-				content: "Use bun for scripts.",
-			});
-			const second = insertMemory(db, {
-				projectPath: projectIdentity,
-				category: "CONSTRAINTS",
-				content: "Use bun for tests.",
-			});
-
-			const malformedArchive = await primary.execute(
-				"call-a",
-				{ action: "archive", ids: [first.id, second.id + 0.5] },
-				new AbortController().signal,
-				undefined,
-				ctx,
-			);
-			const malformedUpdate = await primary.execute(
-				"call-u",
-				{ action: "update", ids: [first.id + 0.5], content: "Use pnpm." },
-				new AbortController().signal,
-				undefined,
-				ctx,
-			);
-			const duplicateMerge = await primary.execute(
-				"call-m",
-				{ action: "merge", ids: [first.id, first.id], content: "Use bun." },
-				new AbortController().signal,
-				undefined,
-				ctx,
-			);
-
-			expect(malformedArchive.isError).toBe(true);
-			expect(malformedArchive.content[0]?.text).toContain("integer memory ID");
-			expect(malformedUpdate.isError).toBe(true);
-			expect(malformedUpdate.content[0]?.text).toContain("integer memory ID");
-			expect(duplicateMerge.isError).toBe(true);
-			expect(duplicateMerge.content[0]?.text).toContain("distinct memory IDs");
-			expect(getMemoryById(db, first.id)?.status).toBe("active");
-			expect(getMemoryById(db, second.id)?.status).toBe("active");
-		} finally {
-			closeQuietly(db);
-		}
-	});
-
-	it("rejects archived memories for primary update and merge", async () => {
-		const db = createTestDb();
-		try {
-			const primary = createCtxMemoryTool({
-				db,
-				memoryEnabled: true,
-				embeddingEnabled: false,
-				allowDreamerActions: false,
-			});
-			const ctx = fakeContext("ses-memory") as never;
-			const projectIdentity = resolveProjectIdentity(process.cwd());
-			const archived = insertMemory(db, {
-				projectPath: projectIdentity,
-				category: "CONSTRAINTS",
-				content: "Use bun for scripts.",
-			});
-			const active = insertMemory(db, {
-				projectPath: projectIdentity,
-				category: "CONSTRAINTS",
-				content: "Use bun for tests.",
-			});
-			db.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(
-				archived.id,
-			);
-
-			const update = await primary.execute(
-				"call-u",
-				{ action: "update", ids: [archived.id], content: "Use pnpm." },
-				new AbortController().signal,
-				undefined,
-				ctx,
-			);
-			const merge = await primary.execute(
-				"call-m",
-				{ action: "merge", ids: [archived.id, active.id], content: "Use bun." },
-				new AbortController().signal,
-				undefined,
-				ctx,
-			);
-
-			expect(update.isError).toBe(true);
-			expect(update.content[0]?.text).toContain("restore it before updating");
-			expect(merge.isError).toBe(true);
-			expect(merge.content[0]?.text).toContain("restore it before merging");
-			expect(getMemoryById(db, archived.id)?.status).toBe("archived");
-			expect(getMemoryById(db, active.id)?.status).toBe("active");
-		} finally {
-			closeQuietly(db);
-		}
-	});
-
-	it("rejects archived memories for primary archive too", async () => {
-		const db = createTestDb();
-		try {
-			const primary = createCtxMemoryTool({
-				db,
-				memoryEnabled: true,
-				embeddingEnabled: false,
-				allowDreamerActions: false,
-			});
-			const ctx = fakeContext("ses-memory") as never;
-			const projectIdentity = resolveProjectIdentity(process.cwd());
-			const archived = insertMemory(db, {
-				projectPath: projectIdentity,
-				category: "CONSTRAINTS",
-				content: "Use bun for scripts.",
-			});
-			db.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(
-				archived.id,
-			);
-
-			const archivedAgain = await primary.execute(
-				"call-a",
-				{ action: "archive", ids: [archived.id] },
-				new AbortController().signal,
-				undefined,
-				ctx,
-			);
-
-			expect(archivedAgain.isError).toBe(true);
-			expect(archivedAgain.content[0]?.text).toContain(
-				"restore it before archiving",
-			);
-			expect(getMemoryById(db, archived.id)?.status).toBe("archived");
-		} finally {
-			closeQuietly(db);
-		}
-	});
-
 	it("keeps dreamer able to curate archived memories during merge", async () => {
 		const db = createTestDb();
 		try {
@@ -1132,7 +681,7 @@ describe("createCtxMemoryTool", () => {
 					db,
 					memoryEnabled: true,
 					embeddingEnabled: false,
-					allowDreamerActions: false,
+					allowDreamerActions: true,
 				});
 
 				const result = await primary.execute(
@@ -1172,7 +721,7 @@ describe("createCtxMemoryTool", () => {
 					db,
 					memoryEnabled: true,
 					embeddingEnabled: false,
-					allowDreamerActions: false,
+					allowDreamerActions: true,
 				});
 
 				const result = await primary.execute(
@@ -1217,7 +766,7 @@ describe("createCtxMemoryTool", () => {
 					db,
 					memoryEnabled: true,
 					embeddingEnabled: false,
-					allowDreamerActions: false,
+					allowDreamerActions: true,
 				});
 
 				const result = await primary.execute(
@@ -1248,7 +797,7 @@ describe("createCtxMemoryTool", () => {
 					db,
 					memoryEnabled: true,
 					embeddingEnabled: false,
-					allowDreamerActions: false,
+					allowDreamerActions: true,
 				});
 				const ids = Array.from({ length: 21 }, (_, i) => i + 1);
 
@@ -1284,7 +833,7 @@ describe("createCtxMemoryTool", () => {
 					db,
 					memoryEnabled: true,
 					embeddingEnabled: false,
-					allowDreamerActions: false,
+					allowDreamerActions: true,
 				});
 
 				const result = await primary.execute(
@@ -1325,11 +874,11 @@ describe("createCtxMemoryTool", () => {
 					second.createdAt + 1000,
 					second.id,
 				);
-				const primary = createCtxMemoryTool({
+				const dreamer = createCtxMemoryTool({
 					db,
 					memoryEnabled: true,
 					embeddingEnabled: false,
-					allowDreamerActions: false,
+					allowDreamerActions: true,
 				});
 				const openCode = createOpenCodeMemoryTools({
 					db,
@@ -1342,7 +891,7 @@ describe("createCtxMemoryTool", () => {
 					action: "get" as const,
 					ids: [second.id, 999_001, first.id, 999_002],
 				};
-				const result = await primary.execute(
+				const result = await dreamer.execute(
 					"call-get-table",
 					args,
 					new AbortController().signal,
@@ -1352,7 +901,7 @@ describe("createCtxMemoryTool", () => {
 				const openCodeText = await openCode.ctx_memory.execute(args, {
 					directory: ctx.cwd,
 					sessionID: "ses-get-table",
-					agent: "general",
+					agent: DREAMER_AGENT,
 				} as never);
 
 				const text = result.content[0]?.text ?? "";
@@ -1386,7 +935,7 @@ describe("createCtxMemoryTool", () => {
 					db,
 					memoryEnabled: true,
 					embeddingEnabled: false,
-					allowDreamerActions: false,
+					allowDreamerActions: true,
 				});
 				const result = await tool.execute(
 					"call-write",
@@ -1423,53 +972,6 @@ describe("createCtxMemoryTool", () => {
 			expect(filler).toBe(clean);
 			expect(zeroIds).toBe(clean);
 			expect(clean).toContain("Saved memory [ID:");
-		});
-
-		it("archive with empty reason and unused-field filler matches a clean archive", async () => {
-			const run = async (archiveArgs: Record<string, unknown>) => {
-				const db = createTestDb();
-				try {
-					const tool = createCtxMemoryTool({
-						db,
-						memoryEnabled: true,
-						embeddingEnabled: false,
-						allowDreamerActions: false,
-					});
-					const ctx = fakeContext("ses-memory") as never;
-					await tool.execute(
-						"call-write",
-						{
-							action: "write",
-							category: "PROJECT_RULES",
-							content: "Archive this fact.",
-						},
-						new AbortController().signal,
-						undefined,
-						ctx,
-					);
-					const result = await tool.execute(
-						"call-archive",
-						archiveArgs,
-						new AbortController().signal,
-						undefined,
-						ctx,
-					);
-					return textOf(result);
-				} finally {
-					closeQuietly(db);
-				}
-			};
-			const clean = await run({ action: "archive", ids: [1] });
-			const filler = await run({
-				action: "archive",
-				ids: [1],
-				content: "",
-				category: "PROJECT_RULES",
-				limit: 0,
-				reason: "",
-			});
-			expect(filler).toBe(clean);
-			expect(clean).toContain("Archived");
 		});
 
 		it("update/get/merge ignore unused-field filler and match the clean call", async () => {
@@ -1801,57 +1303,6 @@ describe("createCtxMemoryTool", () => {
 			}
 		});
 
-		it.each(
-			V2_MEMORY_CATEGORIES,
-		)("archive with empty content and category %s validates and archives", async (category) => {
-			const db = createTestDb();
-			try {
-				const tool = createCtxMemoryTool({
-					db,
-					memoryEnabled: true,
-					embeddingEnabled: false,
-					allowDreamerActions: false,
-				});
-				const ctx = fakeContext("ses-memory") as never;
-				const signal = new AbortController().signal;
-				await tool.execute(
-					"call-seed",
-					{
-						action: "write",
-						category: "PROJECT_RULES",
-						content: "Archivable filler fact.",
-					},
-					signal,
-					undefined,
-					ctx,
-				);
-				const params = {
-					action: "archive",
-					ids: [1],
-					content: "",
-					category,
-				};
-				expect(Value.Check(tool.parameters, params)).toBe(true);
-				const archived = textOf793(
-					await tool.execute(
-						"call-archive-filler",
-						params,
-						signal,
-						undefined,
-						ctx,
-					),
-				);
-				expect(archived).toContain("Archived memory [ID: 1]");
-				expect(getMemoryById(db, 1)).toMatchObject({
-					content: "Archivable filler fact.",
-					category: "PROJECT_RULES",
-					status: "archived",
-				});
-			} finally {
-				closeQuietly(db);
-			}
-		});
-
 		it("write succeeds with an empty ids list and still rejects empty content", async () => {
 			const db = createTestDb();
 			try {
@@ -1895,92 +1346,6 @@ describe("createCtxMemoryTool", () => {
 				expect(empty).toBe(
 					"Error: 'content' is required when action is 'write'.",
 				);
-			} finally {
-				closeQuietly(db);
-			}
-		});
-
-		it.each(
-			V2_MEMORY_CATEGORIES,
-		)("get succeeds with empty content and category %s and still rejects empty ids", async (category) => {
-			const db = createTestDb();
-			try {
-				const tool = createCtxMemoryTool({
-					db,
-					memoryEnabled: true,
-					embeddingEnabled: false,
-					allowDreamerActions: false,
-				});
-				const ctx = fakeContext("ses-memory") as never;
-				const signal = new AbortController().signal;
-				await tool.execute(
-					"call-seed",
-					{ action: "write", category: "PROJECT_RULES", content: "Seed fact." },
-					signal,
-					undefined,
-					ctx,
-				);
-				const filler = textOf793(
-					await tool.execute(
-						"call-get-filler",
-						{ action: "get", ids: [1], content: "", category },
-						signal,
-						undefined,
-						ctx,
-					),
-				);
-				expect(filler).toContain("Seed fact.");
-				expect(filler).toContain("PROJECT_RULES");
-				const empty = textOf793(
-					await tool.execute(
-						"call-get-empty",
-						{ action: "get", ids: [], content: "", category: "PROJECT_RULES" },
-						signal,
-						undefined,
-						ctx,
-					),
-				);
-				expect(empty).toBe(
-					"Error: 'ids' must contain at least one integer memory ID when action is 'get'.",
-				);
-			} finally {
-				closeQuietly(db);
-			}
-		});
-
-		it("archive succeeds with content/category filler", async () => {
-			const db = createTestDb();
-			try {
-				const tool = createCtxMemoryTool({
-					db,
-					memoryEnabled: true,
-					embeddingEnabled: false,
-					allowDreamerActions: false,
-				});
-				const ctx = fakeContext("ses-memory") as never;
-				const signal = new AbortController().signal;
-				await tool.execute(
-					"call-seed",
-					{ action: "write", category: "PROJECT_RULES", content: "Seed fact." },
-					signal,
-					undefined,
-					ctx,
-				);
-				const filler = textOf793(
-					await tool.execute(
-						"call-archive-filler",
-						{
-							action: "archive",
-							ids: [1],
-							content: "",
-							category: "PROJECT_RULES",
-						},
-						signal,
-						undefined,
-						ctx,
-					),
-				);
-				expect(filler).toContain("Archived memory [ID: 1]");
 			} finally {
 				closeQuietly(db);
 			}
@@ -2043,69 +1408,6 @@ describe("createCtxMemoryTool", () => {
 			}
 		});
 
-		it("merge keeps the sent source category and still rejects empty content", async () => {
-			const db = createTestDb();
-			try {
-				const tool = createCtxMemoryTool({
-					db,
-					memoryEnabled: true,
-					embeddingEnabled: false,
-					allowDreamerActions: false,
-				});
-				const ctx = fakeContext("ses-memory") as never;
-				const signal = new AbortController().signal;
-				for (const content of ["First merge fact.", "Second merge fact."]) {
-					await tool.execute(
-						"call-seed",
-						{ action: "write", category: "PROJECT_RULES", content },
-						signal,
-						undefined,
-						ctx,
-					);
-				}
-				const merged = textOf793(
-					await tool.execute(
-						"call-merge-filler",
-						{
-							action: "merge",
-							ids: [1, 2],
-							category: "PROJECT_RULES",
-							content: "Merged filler fact.",
-						},
-						signal,
-						undefined,
-						ctx,
-					),
-				);
-				expect(merged).toContain("in PROJECT_RULES");
-				const empty = textOf793(
-					await tool.execute(
-						"call-merge-empty",
-						{
-							action: "merge",
-							ids: [1, 2],
-							category: "PROJECT_RULES",
-							content: "",
-						},
-						signal,
-						undefined,
-						ctx,
-					),
-				);
-				expect(empty).toBe(
-					"Error: 'content' is required when action is 'merge'.",
-				);
-			} finally {
-				closeQuietly(db);
-			}
-		});
-	});
-
-	// pi validates with @earendil-works/pi-schema, which coerces these raw
-	// shapes before validation: null content becomes the string "null" and a
-	// null ids array becomes [0]. prepareArguments runs first, so the tool
-	// rejects them before a memory is written with either.
-	describe("prepareArguments rejects arguments that schema coercion would mangle", () => {
 		it("throws when content is null", () => {
 			const db = createTestDb();
 			try {
@@ -2211,113 +1513,8 @@ describe("createCtxMemoryTool", () => {
 			}
 		});
 
-		it("rejects invalid raw reasons before conversion without archiving", async () => {
-			for (const allowDreamerActions of [false, true]) {
-				const db = createTestDb();
-				try {
-					const tool = createCtxMemoryTool({
-						db,
-						memoryEnabled: true,
-						embeddingEnabled: false,
-						allowDreamerActions,
-					});
-					const prepareArguments = tool.prepareArguments;
-					if (!prepareArguments) throw new Error("prepareArguments is missing");
-					const ctx = fakeContext("ses-reason-memory");
-					const projectPath = resolveProjectIdentity(ctx.cwd);
-					const successor = insertMemory(db, {
-						projectPath,
-						category: "PROJECT_RULES",
-						content: "A surviving project fact.",
-					});
-					const target = insertMemory(db, {
-						projectPath,
-						category: "PROJECT_RULES",
-						content: "A redundant project fact.",
-					});
-					db.prepare("UPDATE memories SET metadata_json = ? WHERE id = ?").run(
-						JSON.stringify({ archive_reason: "existing reason" }),
-						target.id,
-					);
-					const base = {
-						action: "archive" as const,
-						category: "PROJECT_RULES" as const,
-						content: "",
-						ids: [target.id],
-						...(allowDreamerActions ? { superseded_by: successor.id } : {}),
-					};
-					const before = db
-						.prepare("SELECT * FROM memories WHERE id = ?")
-						.get(target.id);
-					const mutations = db
-						.prepare("SELECT * FROM memory_mutation_log ORDER BY id")
-						.all();
-					let converted = false;
-					const invoke = async (raw: unknown) => {
-						const prepared = prepareArguments(raw);
-						converted = true;
-						const args = Value.Convert(
-							tool.parameters,
-							prepared,
-						) as typeof prepared;
-						return tool.execute(
-							"archive-reason",
-							args,
-							new AbortController().signal,
-							undefined,
-							ctx as never,
-						);
-					};
-					for (const reason of [null, 42, false, [], {}]) {
-						await expect(invoke({ ...base, reason })).rejects.toThrow(
-							"Error: 'reason' must be a string.",
-						);
-						expect(converted).toBe(false);
-						expect(getMemoryById(db, target.id)?.status).toBe("active");
-						expect(
-							db.prepare("SELECT * FROM memories WHERE id = ?").get(target.id),
-						).toEqual(before);
-						expect(
-							db.prepare("SELECT * FROM memory_mutation_log ORDER BY id").all(),
-						).toEqual(mutations);
-					}
-					const validReasons: Array<{ reason?: string }> = [
-						{},
-						{ reason: undefined },
-						{ reason: "" },
-						{ reason: "example" },
-						{ reason: "null" },
-					];
-					for (const [index, extra] of validReasons.entries()) {
-						const memory = insertMemory(db, {
-							projectPath,
-							category: "PROJECT_RULES",
-							content: `A redundant fact number ${index}.`,
-						});
-						const args = { ...base, ids: [memory.id], ...extra };
-						expect(prepareArguments(args)).toBe(args);
-						const result = await invoke(args);
-						expect(result.content[0]?.text).toContain("Archived memory");
-						expect(getMemoryById(db, memory.id)?.status).toBe("archived");
-						const row = db
-							.prepare("SELECT metadata_json FROM memories WHERE id = ?")
-							.get(memory.id) as { metadata_json: string | null };
-						const metadata = row.metadata_json
-							? JSON.parse(row.metadata_json)
-							: {};
-						expect(metadata.archive_reason).toBe(extra.reason || undefined);
-						expect(
-							db.prepare("SELECT * FROM memory_mutation_log ORDER BY id").all(),
-						).toHaveLength(mutations.length + index + 1);
-					}
-				} finally {
-					closeQuietly(db);
-				}
-			}
-		});
-
 		it("rejects invalid raw IDs before conversion without changing memories or mutations", async () => {
-			for (const allowDreamerActions of [false, true]) {
+			for (const allowDreamerActions of [true]) {
 				const db = createTestDb();
 				try {
 					const tool = createCtxMemoryTool({
@@ -2435,7 +1632,7 @@ describe("createCtxMemoryTool", () => {
 		it("keeps the provider schema unchanged for memory IDs", () => {
 			const db = createTestDb();
 			try {
-				const tool = createCtxMemoryTool({ db });
+				const tool = createCtxMemoryTool({ db, allowDreamerActions: true });
 				const prepareArguments = tool.prepareArguments;
 				if (!prepareArguments) throw new Error("prepareArguments is missing");
 				const base = {
@@ -2462,5 +1659,454 @@ describe("createCtxMemoryTool", () => {
 				closeQuietly(db);
 			}
 		});
+	});
+});
+
+describe("createCtxMemoryTool — workline ownership", () => {
+	it("a bound primary session cannot update another lane's memory even with the id", async () => {
+		const storeFile = join(
+			tmpdir(),
+			`ctx-memory-workline-${process.pid}-${Date.now()}`,
+			"worklines.json",
+		);
+		setWorklineStorePathForTests(storeFile);
+		const db = createTestDb();
+		try {
+			const ctx = fakeContext("ses-lane-two") as never;
+			const identity = resolveProjectIdentity((ctx as { cwd: string }).cwd);
+			applyWorkline({
+				directory: (ctx as { cwd: string }).cwd,
+				sessionId: "ses-lane-one",
+				name: "one",
+				categories: ["A", "B", "C", "D", "E"],
+			});
+			applyWorkline({
+				directory: (ctx as { cwd: string }).cwd,
+				sessionId: "ses-lane-two",
+				name: "two",
+				categories: ["A", "B", "C", "D", "E"],
+			});
+			const foreign = insertMemory(db, {
+				projectPath: identity ?? "dir:test",
+				category: "CONSTRAINTS",
+				content: "Lane one keeps this to itself.",
+				sourceSessionId: "ses-lane-one",
+			});
+			const tool = createCtxMemoryTool({
+				db,
+				memoryEnabled: true,
+				embeddingEnabled: false,
+			});
+			const result = await tool.execute(
+				"call-update-foreign",
+				{
+					action: "update",
+					ids: [foreign.id],
+					content: "Rewritten by lane two.",
+					category: "CONSTRAINTS",
+				},
+				new AbortController().signal,
+				undefined,
+				ctx,
+			);
+			expect(result.isError).toBe(true);
+			expect(result.content[0]?.text).toContain("was not found");
+			expect(getMemoryById(db, foreign.id)?.content).toBe(
+				"Lane one keeps this to itself.",
+			);
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
+	});
+});
+
+describe("createCtxMemoryTool — dreamer merge keeps lane ownership", () => {
+	it("a canonical memory merged from one lane's memories is claimed into that lane, not shared", async () => {
+		const storeFile = join(
+			tmpdir(),
+			`ctx-memory-merge-lane-${process.pid}-${Date.now()}`,
+			"worklines.json",
+		);
+		setWorklineStorePathForTests(storeFile);
+		const db = createTestDb();
+		try {
+			const ctx = fakeContext("ses-dreamer-child") as never;
+			const cwd = (ctx as { cwd: string }).cwd;
+			const identity = resolveProjectIdentity(cwd);
+			if (!identity) throw new Error("no identity");
+			applyWorkline({
+				directory: cwd,
+				sessionId: "ses-lane-one",
+				name: "one",
+				categories: ["A", "B", "C", "D", "E"],
+			});
+			applyWorkline({
+				directory: cwd,
+				sessionId: "ses-lane-two",
+				name: "two",
+				categories: ["A", "B", "C", "D", "E"],
+			});
+			const a = insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "Lane one fact, first half.",
+				sourceSessionId: "ses-lane-one",
+			});
+			const b = insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "Lane one fact, second half.",
+				sourceSessionId: "ses-lane-one",
+			});
+			const dreamer = createCtxMemoryTool({
+				db,
+				memoryEnabled: true,
+				embeddingEnabled: false,
+				allowDreamerActions: true,
+			});
+			const merged = await dreamer.execute(
+				"merge",
+				{
+					action: "merge",
+					ids: [a.id, b.id],
+					content: "Lane one fact, whole.",
+					category: "CONSTRAINTS",
+				},
+				new AbortController().signal,
+				undefined,
+				ctx,
+			);
+			expect(merged.isError).toBeUndefined();
+			const canonicalId = Number(
+				/canonical memory \[ID: (\d+)\]/.exec(
+					merged.content[0]?.text ?? "",
+				)?.[1],
+			);
+			expect(Number.isInteger(canonicalId)).toBe(true);
+
+			const laneTwo = createWorklineVisibility(
+				resolveBoundWorkline(cwd, "ses-lane-two"),
+			);
+			const laneOne = createWorklineVisibility(
+				resolveBoundWorkline(cwd, "ses-lane-one"),
+			);
+			const canonical = {
+				id: canonicalId,
+				sourceSessionId: "ses-dreamer-child",
+			};
+			expect(laneTwo(canonical)).toBe(false);
+			expect(laneOne(canonical)).toBe(true);
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
+	});
+});
+
+describe("createCtxMemoryTool — workline categories", () => {
+	const lane = ["FRONTEND_ROUTES", "UI_RULES", "PORTS", "TOOLING", "TESTS"];
+
+	it("a bound session writes with one of its lane's categories; an unbound session cannot", async () => {
+		const storeFile = join(
+			tmpdir(),
+			`ctx-memory-lane-cat-${process.pid}-${Date.now()}`,
+			"worklines.json",
+		);
+		setWorklineStorePathForTests(storeFile);
+		const db = createTestDb();
+		try {
+			const cwd = process.cwd();
+			applyWorkline({
+				directory: cwd,
+				sessionId: "ses-lane",
+				name: "front",
+				categories: lane,
+			});
+			const tool = createCtxMemoryTool({
+				db,
+				memoryEnabled: true,
+				embeddingEnabled: false,
+			});
+			const write = (sessionId: string, category: string) =>
+				tool.execute(
+					"w",
+					{
+						action: "write",
+						ids: [],
+						content: `fact in ${category}`,
+						category,
+					},
+					new AbortController().signal,
+					undefined,
+					fakeContext(sessionId, cwd) as never,
+				);
+			const bound = await write("ses-lane", "PORTS");
+			expect(bound.isError).toBeUndefined();
+			expect(bound.content[0]?.text).toMatch(
+				/Saved memory \[ID: \d+\] in PORTS/,
+			);
+			const defaultToo = await write("ses-lane", "CONSTRAINTS");
+			expect(defaultToo.isError).toBeUndefined();
+			const unbound = await write("ses-unbound", "PORTS");
+			expect(unbound.isError).toBe(true);
+			expect(unbound.content[0]?.text).toContain("Unknown category 'PORTS'");
+			expect(unbound.content[0]?.text).toContain(
+				"PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING",
+			);
+			expect(unbound.content[0]?.text).not.toContain("FRONTEND_ROUTES");
+			const nonsense = await write("ses-lane", "NOT_A_CATEGORY");
+			expect(nonsense.isError).toBe(true);
+			expect(nonsense.content[0]?.text).toContain("FRONTEND_ROUTES");
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
+	});
+});
+
+/**
+ * ctx_memory update and write dedup under workline ownership. All cases share
+ * one project identity (process.cwd()) and the default category set so the
+ * (project, category, hash) dedup key is the same for every session.
+ */
+describe("createCtxMemoryTool — workline update and dedup edges", () => {
+	const LANE_ONE = ["ONE_A", "ONE_B", "ONE_C", "ONE_D", "ONE_E"];
+	const LANE_TWO = ["TWO_A", "TWO_B", "TWO_C", "TWO_D", "TWO_E"];
+	const cwd = process.cwd();
+
+	type Fixture = Awaited<ReturnType<typeof createCtxMemoryTool>>;
+
+	/** Applies lane one (ses-one) and lane two (ses-two), returns a primary tool and a runner. */
+	const setup = () => {
+		const storeFile = join(
+			tmpdir(),
+			`ctx-memory-workline-edges-${process.pid}-${Date.now()}-${Math.random()}`,
+			"worklines.json",
+		);
+		setWorklineStorePathForTests(storeFile);
+		const db = createTestDb();
+		applyWorkline({
+			directory: cwd,
+			sessionId: "ses-one",
+			name: "one",
+			categories: LANE_ONE,
+		});
+		applyWorkline({
+			directory: cwd,
+			sessionId: "ses-two",
+			name: "two",
+			categories: LANE_TWO,
+		});
+		const tool = createCtxMemoryTool({
+			db,
+			memoryEnabled: true,
+			embeddingEnabled: false,
+		});
+		const run = (sessionId: string, params: Record<string, unknown>) =>
+			tool.execute(
+				"call",
+				params as never,
+				new AbortController().signal,
+				undefined,
+				fakeContext(sessionId, cwd) as never,
+			);
+		const text = (r: Awaited<ReturnType<typeof run>>) =>
+			r.content[0]?.text ?? "";
+		return { db, tool: tool as Fixture, run, text };
+	};
+
+	it("update: a bound session updates its own lane's memory and a shared memory, and is refused on another lane's", async () => {
+		const { db, run, text } = setup();
+		try {
+			const identity = resolveProjectIdentity(cwd);
+			if (!identity) throw new Error("no identity");
+			const own = insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "lane two's own fact",
+				sourceSessionId: "ses-two",
+			});
+			const shared = insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "a shared fact",
+				sourceSessionId: null,
+			});
+			const foreign = insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "lane one's private fact",
+				sourceSessionId: "ses-one",
+			});
+
+			const ownResult = await run("ses-two", {
+				action: "update",
+				ids: [own.id],
+				content: "lane two rewrote its own fact",
+				category: "CONSTRAINTS",
+			});
+			expect(ownResult.isError).toBeUndefined();
+			expect(text(ownResult)).toBe(
+				`Updated memory [ID: ${own.id}] in CONSTRAINTS.`,
+			);
+			expect(getMemoryById(db, own.id)?.content).toBe(
+				"lane two rewrote its own fact",
+			);
+
+			const sharedResult = await run("ses-two", {
+				action: "update",
+				ids: [shared.id],
+				content: "a shared fact, edited from lane two",
+				category: "CONSTRAINTS",
+			});
+			expect(sharedResult.isError).toBeUndefined();
+			expect(text(sharedResult)).toBe(
+				`Updated memory [ID: ${shared.id}] in CONSTRAINTS.`,
+			);
+			expect(getMemoryById(db, shared.id)?.content).toBe(
+				"a shared fact, edited from lane two",
+			);
+			// Editing a shared memory does NOT move it into the editor's lane: ownership stays derived from the author.
+			expect(
+				createWorklineVisibility(resolveBoundWorkline(cwd, "ses-one"))({
+					id: shared.id,
+					sourceSessionId: null,
+				}),
+			).toBe(true);
+
+			const foreignResult = await run("ses-two", {
+				action: "update",
+				ids: [foreign.id],
+				content: "lane two tries to rewrite lane one's fact",
+				category: "CONSTRAINTS",
+			});
+			expect(foreignResult.isError).toBe(true);
+			expect(text(foreignResult)).toBe(
+				`Error: Memory with ID ${foreign.id} was not found.`,
+			);
+			expect(getMemoryById(db, foreign.id)?.content).toBe(
+				"lane one's private fact",
+			);
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
+	});
+
+	it("update: recategorizing to a category of ANOTHER lane is refused with Unknown category (only own lane + default five are accepted)", async () => {
+		const { db, run, text } = setup();
+		try {
+			const identity = resolveProjectIdentity(cwd);
+			if (!identity) throw new Error("no identity");
+			const own = insertMemory(db, {
+				projectPath: identity,
+				category: "TWO_A",
+				content: "lane two fact in a lane category",
+				sourceSessionId: "ses-two",
+			});
+			const toForeignCategory = await run("ses-two", {
+				action: "update",
+				ids: [own.id],
+				content: "lane two fact in a lane category",
+				category: "ONE_A",
+			});
+			expect(toForeignCategory.isError).toBe(true);
+			expect(text(toForeignCategory)).toBe(
+				`Error: Unknown category 'ONE_A'. Use one of: ${[...V2_MEMORY_CATEGORIES, ...LANE_TWO].join(", ")}.`,
+			);
+			// The refusal lists the caller's own lane categories and never the other lane's.
+			expect(text(toForeignCategory)).toContain("TWO_A");
+			expect(text(toForeignCategory)).not.toContain("ONE_B");
+			expect(getMemoryById(db, own.id)?.category).toBe("TWO_A");
+
+			// Moving within the own lane's categories and to a default category both work.
+			const withinLane = await run("ses-two", {
+				action: "update",
+				ids: [own.id],
+				content: "lane two fact in a lane category",
+				category: "TWO_B",
+			});
+			expect(withinLane.isError).toBeUndefined();
+			expect(getMemoryById(db, own.id)?.category).toBe("TWO_B");
+			const toDefault = await run("ses-two", {
+				action: "update",
+				ids: [own.id],
+				content: "lane two fact in a lane category",
+				category: "NAMING",
+			});
+			expect(toDefault.isError).toBeUndefined();
+			expect(getMemoryById(db, own.id)?.category).toBe("NAMING");
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
+	});
+
+	it("write dedup: a second lane writing identical content is told it exists but is not visible, without leaking the id; an unbound session gets the id", async () => {
+		const { db, run, text } = setup();
+		try {
+			const first = await run("ses-one", {
+				action: "write",
+				ids: [],
+				content: "The build port is 4321.",
+				category: "CONSTRAINTS",
+			});
+			expect(first.isError).toBeUndefined();
+			const firstId = Number(
+				/Saved memory \[ID: (\d+)\]/.exec(text(first))?.[1],
+			);
+			expect(Number.isInteger(firstId)).toBe(true);
+			expect(firstId).toBeGreaterThan(0);
+
+			const fromTwo = await run("ses-two", {
+				action: "write",
+				ids: [],
+				content: "The build port is 4321.",
+				category: "CONSTRAINTS",
+			});
+			expect(fromTwo.isError).toBe(true);
+			expect(text(fromTwo)).toBe(
+				"Error: A memory with this content already exists in this project but is not visible from this workline.",
+			);
+			expect(text(fromTwo)).not.toMatch(/\d{3,}/);
+			expect(text(fromTwo)).not.toContain(String(firstId));
+			expect(text(fromTwo)).not.toContain("[ID:");
+
+			// No second row was inserted: the store still holds exactly one copy.
+			const identity = resolveProjectIdentity(cwd);
+			if (!identity) throw new Error("no identity");
+			const rows = db
+				.prepare(
+					"SELECT COUNT(*) AS n FROM memories WHERE project_path = ? AND content = ?",
+				)
+				.get(identity, "The build port is 4321.") as { n: number };
+			expect(rows.n).toBe(1);
+
+			const unbound = await run("ses-unbound", {
+				action: "write",
+				ids: [],
+				content: "The build port is 4321.",
+				category: "CONSTRAINTS",
+			});
+			expect(unbound.isError).toBeUndefined();
+			expect(text(unbound)).toBe(
+				`Memory already exists [ID: ${firstId}] in CONSTRAINTS (seen count incremented).`,
+			);
+
+			// The same lane's second write also gets the id (it is visible to itself).
+			const sameLane = await run("ses-one", {
+				action: "write",
+				ids: [],
+				content: "The build port is 4321.",
+				category: "CONSTRAINTS",
+			});
+			expect(text(sameLane)).toBe(
+				`Memory already exists [ID: ${firstId}] in CONSTRAINTS (seen count incremented).`,
+			);
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
 	});
 });

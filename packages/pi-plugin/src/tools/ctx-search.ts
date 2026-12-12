@@ -16,6 +16,7 @@
 
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { getLastCompartmentEndMessage } from "@magic-context/core/features/magic-context/compartment-storage";
+import { getMemoriesByIds } from "@magic-context/core/features/magic-context/memory";
 import {
 	embedTextForProject,
 	getProjectEmbeddingSnapshot,
@@ -32,6 +33,10 @@ import {
 	resolveMemoriesByIdsForSearch,
 	unifiedSearch,
 } from "@magic-context/core/features/magic-context/search";
+import {
+	createWorklineVisibility,
+	resolveBoundWorkline,
+} from "@magic-context/core/features/magic-context/session-worklines";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import { getVisibleMemoryIds } from "@magic-context/core/hooks/magic-context/inject-compartments";
 import { CTX_SEARCH_DESCRIPTION } from "@magic-context/core/tools/ctx-search/constants";
@@ -201,6 +206,37 @@ export function createCtxSearchTool(
 			// Hard-filter memories already rendered in <session-history>.
 			const visibleMemoryIds = getVisibleMemoryIds(deps.db, sessionId);
 			const diagnostics = createUnifiedSearchDiagnostics();
+			// A workline-bound session must not reach another lane's memories through
+			// search either. Applied at each exit so the id-shaped, lexical and
+			// semantic lanes are all covered; withheld ids are reported, never dropped.
+			const boundWorkline = resolveBoundWorkline(ctx.cwd, sessionId);
+			const worklineVisible = boundWorkline
+				? createWorklineVisibility(boundWorkline)
+				: null;
+			const withoutForeignWorklineMemories = <
+				T extends { source: string; memoryId?: number },
+			>(
+				items: T[],
+			): T[] => {
+				if (!worklineVisible) return items;
+				const memoryIds = items.flatMap((item) =>
+					item.source === "memory" && typeof item.memoryId === "number"
+						? [item.memoryId]
+						: [],
+				);
+				if (memoryIds.length === 0) return items;
+				const byId = new Map(
+					getMemoriesByIds(deps.db, memoryIds).map((m) => [m.id, m]),
+				);
+				return items.filter((item) => {
+					if (item.source !== "memory" || typeof item.memoryId !== "number")
+						return true;
+					const memory = byId.get(item.memoryId);
+					if (!memory || worklineVisible(memory)) return true;
+					diagnostics.withheldWorklineMemoryIds.push(item.memoryId);
+					return false;
+				});
+			};
 
 			// ID-shaped short-circuit (parity with OpenCode ctx_search): when the
 			// whole query is one or more memory ids, bypass the lexical+semantic
@@ -218,9 +254,12 @@ export function createCtxSearchTool(
 					diagnostics,
 					...dateRange,
 				});
+				const idResultsVisible =
+					idResults === null ? null : withoutForeignWorklineMemories(idResults);
 				if (
-					idResults !== null ||
-					diagnostics.suppressedVisibleMemoryIds.length > 0
+					idResultsVisible !== null ||
+					diagnostics.suppressedVisibleMemoryIds.length > 0 ||
+					diagnostics.withheldWorklineMemoryIds.length > 0
 				) {
 					return {
 						content: [
@@ -228,7 +267,7 @@ export function createCtxSearchTool(
 								type: "text",
 								text: formatSearchResults(
 									query,
-									idResults ?? [],
+									idResultsVisible ?? [],
 									sessionId,
 									diagnostics,
 								),
@@ -291,8 +330,12 @@ export function createCtxSearchTool(
 					{
 						type: "text",
 						text:
-							formatSearchResults(query, results, sessionId, diagnostics) +
-							(rerankSkipped ? `\n${rerankSkipped}` : ""),
+							formatSearchResults(
+								query,
+								withoutForeignWorklineMemories(results),
+								sessionId,
+								diagnostics,
+							) + (rerankSkipped ? `\n${rerankSkipped}` : ""),
 					},
 				],
 				details: undefined,

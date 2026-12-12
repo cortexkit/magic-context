@@ -28,13 +28,18 @@ describe("historian category vocabulary drift", () => {
         expect([...list!.matchAll(/"([A-Z][A-Z0-9_]*)"/g)].map((m) => m[1])).toEqual(names);
     });
 
-    it("uses the shared list in both ctx_memory schema enums", () => {
+    it("keeps ctx_memory's category a run-time check against the shared list", () => {
+        // A workline's own category names are writable, so no schema can
+        // enumerate the accepted set. The host emits one schema for every agent
+        // (primary and dreamer share the shape), so the argument is a string
+        // everywhere and the accepted set is enforced when the action runs.
         const source = read("packages/plugin/src/tools/ctx-memory/tools.ts");
-        const enumExpressions = [
-            ...source.matchAll(/category: tool\.schema\s*\.enum\(([^)]+)\)/g),
-        ].map((match) => match[1]);
-        expect(enumExpressions).toEqual(["[...V2_MEMORY_CATEGORIES]", "[...V2_MEMORY_CATEGORIES]"]);
-        expect(source).toContain('category: { type: "enum", values: V2_MEMORY_CATEGORIES }');
+        expect(source).not.toMatch(/category: tool\.schema\s*\.enum\(/);
+        expect(source).toContain(
+            "const MEMORY_CATEGORIES = new Set<string>(CATEGORY_PRIORITY)",
+        );
+        expect(source).toContain("acceptedCategoriesFor(");
+        expect(source).toContain("...bound.workline.categories");
     });
 
     it("uses the shared PROJECT_RULES identity in the directive guard", () => {

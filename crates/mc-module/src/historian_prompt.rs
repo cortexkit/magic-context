@@ -506,6 +506,23 @@ pub fn build_reference_blocks_from_stored(
     build_reference_blocks(session_id, chunk_start, &refs)
 }
 
+/// Every category to render, in render order: the fixed priority list first,
+/// then any other category present (a workline's own category names), sorted.
+/// Mirrors `historianCategoryOrder` in inject-compartments.ts.
+fn historian_category_order(present: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut extra: Vec<String> = present
+        .into_iter()
+        .filter(|category| !HISTORIAN_MEMORY_CATEGORY_PRIORITY.contains(&category.as_str()))
+        .collect();
+    extra.sort();
+    extra.dedup();
+    HISTORIAN_MEMORY_CATEGORY_PRIORITY
+        .iter()
+        .map(|category| (*category).to_string())
+        .chain(extra)
+        .collect()
+}
+
 /// Return the memories that [`render_historian_memory_block`] renders, in the order
 /// it renders them (by category priority, then input order). Rendering any prefix
 /// of this list reproduces the first lines of the full block, so a caller that must
@@ -513,7 +530,9 @@ pub fn build_reference_blocks_from_stored(
 /// a shorter prefix.
 pub fn order_historian_memories(memories: &[StoredMemory]) -> Vec<StoredMemory> {
     let mut ordered = Vec::new();
-    for category in HISTORIAN_MEMORY_CATEGORY_PRIORITY {
+    let categories =
+        historian_category_order(memories.iter().map(|memory| memory.category.clone()));
+    for category in &categories {
         ordered.extend(
             memories
                 .iter()
@@ -543,8 +562,10 @@ pub fn render_historian_memory_block(memories: &[StoredMemory]) -> String {
     }
 
     let mut sections = Vec::new();
-    for category in HISTORIAN_MEMORY_CATEGORY_PRIORITY {
-        let Some(category_memories) = by_category.get(category) else {
+    let categories =
+        historian_category_order(by_category.keys().map(|category| (*category).to_string()));
+    for category in &categories {
+        let Some(category_memories) = by_category.get(category.as_str()) else {
             continue;
         };
         if category_memories.is_empty() {

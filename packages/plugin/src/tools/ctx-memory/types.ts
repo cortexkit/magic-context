@@ -3,19 +3,14 @@ import type { RustToolBackends } from "../../plugin/rust-tool-backends";
 import type { Database } from "../../shared/sqlite";
 import type { ImitatedReducedArgs } from "../unwrap-imitated-reduced-args";
 
-// Actions a PRIMARY (non-dreamer) agent may run. Primary agents see active
-// memories — with their ids — in the injected <project-memory> block, so they
-// can target a specific memory to archive/update/merge in-session without
-// waiting for the dreamer. `archive` is the single soft-remove action (sets
-// status='archived'); the former `delete` action was an exact alias of it and
-// was removed. `list` (bulk enumeration) stays dreamer-only. `get` is the
-// id-shaped read that the user-facing <project-memory> ids imply but no
-// dreamer-only-free action covered — the agent is given a memory id
-// (dashboard, guidance, this very block) and there is no other way to look
-// it up. Memory verification (file mapping) and classification
-// (importance/scope/shareable) are no longer tool actions — the verify and
-// classify dreamer tasks apply them host-side from a manifest, so the agent
-// never calls a tool for them.
+// Actions a DREAMER (curator) run may use. The primary agent's surface is the
+// smaller `CTX_MEMORY_PRIMARY_ACTIONS` in constants.ts (write + update):
+// consolidation is the dreamer's job. The dreamer keeps `archive` (the single
+// soft-remove action, status='archived'; the former `delete` was an exact alias
+// and was removed), `merge`, `get` (the id-shaped read the dreamer's manifests
+// need) and, through ctx_memory_list, `list`. Memory verification (file
+// mapping) and classification (importance/scope/shareable) are not tool
+// actions — the verify and classify tasks apply them host-side.
 export const CTX_MEMORY_ACTIONS = ["write", "update", "archive", "merge", "get"] as const;
 
 export const CTX_MEMORY_DREAMER_ACTIONS = [...CTX_MEMORY_ACTIONS, "list"] as const;

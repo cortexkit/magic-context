@@ -154,13 +154,7 @@ describe("createToolRegistry — memory gating", () => {
             tool.schema.object(tools.ctx_memory?.args ?? {}),
         ) as { properties?: { action?: { enum?: string[] } } };
         expect(memorySchema.properties).not.toHaveProperty("superseded_by");
-        expect(memorySchema.properties?.action?.enum).toEqual([
-            "write",
-            "update",
-            "archive",
-            "merge",
-            "get",
-        ]);
+        expect(memorySchema.properties?.action?.enum).toEqual(["write", "update"]);
     });
 
     it("registers ctx_memory_list only for the permission-filtered runtime map", () => {

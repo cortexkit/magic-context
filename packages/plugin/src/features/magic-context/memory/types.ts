@@ -17,7 +17,10 @@ export type MemoryCategory =
     | "USER_DIRECTIVES"
     | "ENVIRONMENT"
     | "WORKFLOW_RULES"
-    | "KNOWN_ISSUES";
+    | "KNOWN_ISSUES"
+    // A session workline may name its own five categories (ctx_workline apply).
+    // They are stored and rendered as-is; ordering falls to the unknown bucket.
+    | (string & {});
 
 export type MemoryStatus = "active" | "permanent" | "archived";
 export type MemoryScope = "project" | "ecosystem" | "universe";

@@ -223,9 +223,18 @@ export function getMemorySelectColumns(db: Database, tableName = "memories"): st
         .join(", ");
 }
 
+/**
+ * A known category, or a workline's own category name: UPPER_SNAKE_CASE like
+ * the default five, so a stored row is never mistaken for a malformed one.
+ */
 function isMemoryCategory(value: unknown): value is MemoryCategory {
-    return typeof value === "string" && value in MEMORY_CATEGORY_LOOKUP;
+    return (
+        typeof value === "string" &&
+        (value in MEMORY_CATEGORY_LOOKUP || WORKLINE_CATEGORY_PATTERN.test(value))
+    );
 }
+
+const WORKLINE_CATEGORY_PATTERN = /^[A-Z][A-Z0-9_]{0,47}$/;
 
 function isMemoryStatus(value: unknown): value is MemoryStatus {
     return typeof value === "string" && value in MEMORY_STATUS_LOOKUP;

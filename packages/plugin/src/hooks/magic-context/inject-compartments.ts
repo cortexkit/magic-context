@@ -279,7 +279,7 @@ export function renderMemoryBlock(memories: Memory[]): string | null {
  */
 export function orderHistorianMemories(memories: Memory[]): Memory[] {
     const ordered: Memory[] = [];
-    for (const category of CATEGORY_PRIORITY) {
+    for (const category of historianCategoryOrder(memories.map((memory) => memory.category))) {
         for (const memory of memories) {
             if (memory.category === category) ordered.push(memory);
         }
@@ -288,10 +288,22 @@ export function orderHistorianMemories(memories: Memory[]): Memory[] {
 }
 
 /**
+ * CATEGORY_PRIORITY first, then every other category present, alphabetically.
+ * A workline's own category names are not in the fixed order; without this the
+ * historian would not see those memories and distil the same fact again.
+ */
+function historianCategoryOrder(present: Iterable<string>): string[] {
+    const known = new Set<string>(CATEGORY_PRIORITY);
+    const laneCategories = [...new Set(present)].filter((category) => !known.has(category)).sort();
+    return [...CATEGORY_PRIORITY, ...laneCategories];
+}
+
+/**
  * The historian's `<project-memory>` block. Canonical form: category-grouped
  * `- <fact>` lines WITHOUT memory ids, ordered by CATEGORY_PRIORITY (v2
  * taxonomy first, then the legacy categories so pre-v2 rows remain visible);
- * categories outside the priority list are not rendered.
+ * categories outside the priority list follow it, alphabetically (a
+ * workline's own category names).
  *
  * Why this differs from the agent-facing wire (`renderMemoryBlockV2`, which
  * emits `#id: fact`): the historian system prompt uses this block only for
@@ -317,7 +329,7 @@ export function renderHistorianMemoryBlock(memories: Memory[]): string | null {
     }
 
     const sections: string[] = [];
-    for (const category of CATEGORY_PRIORITY) {
+    for (const category of historianCategoryOrder(byCategory.keys())) {
         const categoryMemories = byCategory.get(category);
         if (!categoryMemories || categoryMemories.length === 0) {
             continue;

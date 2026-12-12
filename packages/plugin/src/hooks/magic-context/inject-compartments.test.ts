@@ -438,13 +438,14 @@ describe("historian project-memory block", () => {
     // canonical form is the category-grouped `- fact` line. The Rust port
     // (crates/mc-module historian_prompt.rs) renders the same bytes and the
     // historian prompt golden pins both lanes to it.
-    it("renders id-free fact lines grouped by the 12-category historian priority", () => {
+    it("renders id-free fact lines grouped by the 12-category historian priority, then workline categories alphabetically", () => {
         const memories = [
             renderMemory(1, "NAMING", "Use Foo & Bar <Baz> in examples"),
             renderMemory(2, "PROJECT_RULES", "Never rewrite generated files > their source"),
             renderMemory(3, "ARCHITECTURE", "Core path is crates/mc-module"),
             renderMemory(4, "USER_DIRECTIVES", "Legacy user directive survives"),
-            renderMemory(5, "UNKNOWN", "unknown category is not rendered"),
+            renderMemory(5, "PORTS", "Frontend listens on 4321"),
+            renderMemory(6, "ALPHA", "An arbitrary category sorts after the priority list"),
         ];
 
         const block = renderHistorianMemoryBlock(memories);
@@ -462,12 +463,17 @@ describe("historian project-memory block", () => {
 <USER_DIRECTIVES>
 - Legacy user directive survives
 </USER_DIRECTIVES>
+<ALPHA>
+- An arbitrary category sorts after the priority list
+</ALPHA>
+<PORTS>
+- Frontend listens on 4321
+</PORTS>
 </project-memory>`);
     });
 
-    it("returns null when no memory survives the category filter", () => {
+    it("returns null when there are no memories", () => {
         expect(renderHistorianMemoryBlock([])).toBeNull();
-        expect(renderHistorianMemoryBlock([renderMemory(1, "UNKNOWN", "not rendered")])).toBeNull();
     });
 });
 

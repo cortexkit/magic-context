@@ -133,6 +133,8 @@ export interface CapturedQueryEmbedding {
 
 export interface UnifiedSearchDiagnostics {
     suppressedVisibleMemoryIds: number[];
+    /** Memory ids hidden from this session by its workline binding. */
+    withheldWorklineMemoryIds: number[];
     suppressedLiveMessageMatches: number;
     gitCommitUnavailable: "no_git_repository" | null;
 }
@@ -140,6 +142,7 @@ export interface UnifiedSearchDiagnostics {
 export function createUnifiedSearchDiagnostics(): UnifiedSearchDiagnostics {
     return {
         suppressedVisibleMemoryIds: [],
+        withheldWorklineMemoryIds: [],
         suppressedLiveMessageMatches: 0,
         gitCommitUnavailable: null,
     };
@@ -2991,6 +2994,12 @@ function formatSearchDiagnosticLines(
         const count = diagnostics.suppressedLiveMessageMatches;
         lines.push(
             `Message history: ${count} raw-message ${count === 1 ? "match is" : "matches are"} newer than the last compartment boundary (already in your context).`,
+        );
+    }
+    if (diagnostics.withheldWorklineMemoryIds.length > 0) {
+        const count = diagnostics.withheldWorklineMemoryIds.length;
+        lines.push(
+            `Memories: ${count} ${count === 1 ? "match belongs" : "matches belong"} to another workline and ${count === 1 ? "is" : "are"} withheld from this session (ids ${diagnostics.withheldWorklineMemoryIds.join(", ")}).`,
         );
     }
     if (diagnostics.gitCommitUnavailable === "no_git_repository") {

@@ -38,6 +38,10 @@ import { resolveProjectIdentityForSession } from "../../features/magic-context/m
 import { getMemoriesForList } from "../../features/magic-context/memory/storage-memory";
 import * as memoryEmbeddings from "../../features/magic-context/memory/storage-memory-embeddings";
 import { unifiedSearch } from "../../features/magic-context/search";
+import {
+    applyWorkline,
+    setWorklineStorePathForTests,
+} from "../../features/magic-context/session-worklines";
 import { handleUntrustedLoad } from "../../plugin/embedding-bootstrap-helpers";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
@@ -408,7 +412,10 @@ describe("createCtxMemoryTools", () => {
             recoveredTopLevelKeys: ["embedding"],
             recoveredFieldPaths: ["embedding.model", "embedding.endpoint"],
         });
-        const result = await tools.ctx_memory.execute({ action: "get", ids: [1] }, toolContext());
+        const result = await tools.ctx_memory.execute(
+            { action: "get", ids: [1] },
+            toolContext("ses-dream", DREAMER_AGENT),
+        );
         expect(result).toBe(
             "Cross-session memory is off for this project because magic-context.jsonc has invalid embedding or project identity settings: embedding.endpoint, embedding.model.",
         );
@@ -424,6 +431,7 @@ describe("createCtxMemoryTools", () => {
             embeddingEnabled: false,
         });
         const homeContext = { ...toolContext(), directory: homedir() } as never;
+        const homeDreamerContext = dreamerToolContext(homedir());
 
         const write = await homeTools.ctx_memory.execute(
             {
@@ -440,7 +448,7 @@ describe("createCtxMemoryTools", () => {
         expect(memory.content).toBe("Retain global troubleshooting context.");
         const read = await homeTools.ctx_memory.execute(
             { action: "get", ids: [memory.id] },
-            homeContext,
+            homeDreamerContext,
         );
         expect(read).toContain("Retain global troubleshooting context.");
     });
@@ -716,11 +724,16 @@ describe("createCtxMemoryTools", () => {
         });
     });
 
-    describe("#given archive action by a PRIMARY agent", () => {
-        // archive is now a primary action (it replaced the redundant `delete`
-        // alias). A primary agent — no DREAMER_AGENT context — must be able to
-        // soft-remove a memory it sees in the injected project-memory block.
-        it("archives the memory by ID", async () => {
+    describe("#given archive action by a DREAMER agent", () => {
+        // archive is a dreamer-only consolidation action, and the dreamer's
+        // curate preflight only passes an archive that names an active
+        // same-category survivor (superseded_by). A primary agent is refused
+        // with "not allowed" (see #given restricted actions).
+        const survivorFor = (category: string, content: string) =>
+            insertMemory(db, { projectPath: "/repo/project", category, content });
+
+        it("archives the memory by ID and chains it to the named survivor", async () => {
+            const survivor = survivorFor("KNOWN_ISSUES", "Parser handles malformed XML now.");
             const memory = insertMemory(db, {
                 projectPath: "/repo/project",
                 category: "KNOWN_ISSUES",
@@ -728,21 +741,26 @@ describe("createCtxMemoryTools", () => {
             });
 
             const result = await tools.ctx_memory.execute(
-                { action: "archive", ids: [memory.id] },
-                toolContext(),
+                { action: "archive", ids: [memory.id], superseded_by: survivor.id },
+                dreamerToolContext("/repo/project"),
             );
             const updated = getMemoryById(db, memory.id);
 
             expect(result).toContain("Archived memory");
             expect(updated?.status).toBe("archived");
+            expect(updated?.supersededByMemoryId).toBe(survivor.id);
             expect(getProjectMemoryEpoch(db, "/repo/project")).toBe(0);
             expect(getMutationRows(db, "/repo/project", [memory.id])).toMatchObject([
-                { mutationType: "archive", targetMemoryId: memory.id },
+                {
+                    mutationType: "superseded",
+                    targetMemoryId: memory.id,
+                    supersededById: survivor.id,
+                },
             ]);
             // The get header must not call an archived row "active"; the STATUS column tells the truth.
             const fetched = await tools.ctx_memory.execute(
                 { action: "get", ids: [memory.id] },
-                toolContext(),
+                dreamerToolContext("/repo/project"),
             );
             expect(fetched).toContain("Found 1 memory:");
             expect(fetched).not.toContain("active memory");
@@ -750,6 +768,7 @@ describe("createCtxMemoryTools", () => {
         });
 
         it("archives a batch of memories in one call, all-or-nothing", async () => {
+            const survivor = survivorFor("KNOWN_ISSUES", "Current issue tracker entry.");
             const first = insertMemory(db, {
                 projectPath: "/repo/project",
                 category: "KNOWN_ISSUES",
@@ -761,13 +780,25 @@ describe("createCtxMemoryTools", () => {
                 content: "Stale issue two.",
             });
 
+            // One survivor serves the whole batch.
             const batch = await tools.ctx_memory.execute(
-                { action: "archive", ids: [first.id, second.id], reason: "obsolete" },
-                toolContext(),
+                {
+                    action: "archive",
+                    ids: [first.id, second.id],
+                    reason: "obsolete",
+                    superseded_by: survivor.id,
+                },
+                dreamerToolContext("/repo/project"),
             );
             expect(batch).toContain(`Archived memories [ID: ${first.id}, ${second.id}]`);
-            expect(getMemoryById(db, first.id)?.status).toBe("archived");
-            expect(getMemoryById(db, second.id)?.status).toBe("archived");
+            expect(getMemoryById(db, first.id)).toMatchObject({
+                status: "archived",
+                supersededByMemoryId: survivor.id,
+            });
+            expect(getMemoryById(db, second.id)).toMatchObject({
+                status: "archived",
+                supersededByMemoryId: survivor.id,
+            });
 
             // A bad id anywhere in the batch must archive NOTHING.
             const third = insertMemory(db, {
@@ -776,14 +807,18 @@ describe("createCtxMemoryTools", () => {
                 content: "Still active.",
             });
             const failed = await tools.ctx_memory.execute(
-                { action: "archive", ids: [third.id, 99_999] },
-                toolContext(),
+                { action: "archive", ids: [third.id, 99_999], superseded_by: survivor.id },
+                dreamerToolContext("/repo/project"),
             );
             expect(failed).toContain("Error");
-            expect(getMemoryById(db, third.id)?.status).toBe("active");
+            expect(getMemoryById(db, third.id)).toMatchObject({
+                status: "active",
+                supersededByMemoryId: null,
+            });
         });
 
-        it("rejects archived memories with the same inactive-memory error used by update and merge", async () => {
+        it("keeps an already archived memory archived without queuing a second mutation", async () => {
+            const survivor = survivorFor("KNOWN_ISSUES", "Current curated entry.");
             const archived = insertMemory(db, {
                 projectPath: "/repo/project",
                 category: "KNOWN_ISSUES",
@@ -792,13 +827,36 @@ describe("createCtxMemoryTools", () => {
             db.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(archived.id);
 
             const result = await tools.ctx_memory.execute(
-                { action: "archive", ids: [archived.id] },
-                toolContext(),
+                { action: "archive", ids: [archived.id], superseded_by: survivor.id },
+                dreamerToolContext("/repo/project"),
             );
 
-            expect(result).toContain("restore it before archiving");
+            expect(result).toContain("Archived memory");
             expect(getMemoryById(db, archived.id)?.status).toBe("archived");
-            expect(getMutationRows(db, "/repo/project", [archived.id])).toHaveLength(0);
+            expect(getMutationRows(db, "/repo/project", [archived.id])).toHaveLength(1);
+        });
+
+        it("refuses a bare archive that names no survivor (curate preflight)", async () => {
+            const memory = insertMemory(db, {
+                projectPath: "/repo/project",
+                category: "KNOWN_ISSUES",
+                content: "Bare archive must be refused by the dreamer preflight.",
+            });
+
+            const result = await tools.ctx_memory.execute(
+                { action: "archive", ids: [memory.id] },
+                dreamerToolContext("/repo/project", "ses-bare-archive"),
+            );
+
+            expect(result).toContain(
+                "curate safety refusal (missing-active-same-category-successor)",
+            );
+            expect(result).toContain("Use ctx_memory_curate to name the survivor");
+            expect(getMemoryById(db, memory.id)).toMatchObject({
+                status: "active",
+                supersededByMemoryId: null,
+            });
+            expect(getMutationRows(db, "/repo/project", [memory.id])).toHaveLength(0);
         });
 
         it("rejects a non-integer archive id without mutating", async () => {
@@ -810,7 +868,7 @@ describe("createCtxMemoryTools", () => {
 
             const result = await tools.ctx_memory.execute(
                 { action: "archive", ids: [memory.id, memory.id + 0.5] },
-                toolContext(),
+                dreamerToolContext("/repo/project"),
             );
 
             expect(result).toContain("integer memory ID");
@@ -826,7 +884,7 @@ describe("createCtxMemoryTools", () => {
 
             const result = await tools.ctx_memory.execute(
                 { action: "archive", ids: [memory.id, memory.id + 0.5] },
-                toolContext(),
+                dreamerToolContext("/repo/project"),
             );
 
             expect(result).toContain("integer memory ID");
@@ -834,7 +892,10 @@ describe("createCtxMemoryTools", () => {
         });
 
         it("returns error when ID is missing", async () => {
-            const result = await tools.ctx_memory.execute({ action: "archive" }, toolContext());
+            const result = await tools.ctx_memory.execute(
+                { action: "archive" },
+                dreamerToolContext("/repo/project"),
+            );
 
             expect(result).toContain("Error");
             expect(result).toContain("'ids' must contain at least one integer memory ID");
@@ -843,7 +904,7 @@ describe("createCtxMemoryTools", () => {
         it("returns error when memory not found", async () => {
             const result = await tools.ctx_memory.execute(
                 { action: "archive", ids: [999] },
-                toolContext(),
+                dreamerToolContext("/repo/project"),
             );
 
             expect(result).toContain("Error");
@@ -889,13 +950,18 @@ describe("createCtxMemoryTools", () => {
             content: "Foreign shared constraint is readable but not mutable.",
         });
 
+        // The dreamer can read a foreign shared-category memory, but the curate
+        // preflight never finds a same-project survivor for it: no archive.
         const result = await tools.ctx_memory.execute(
             { action: "archive", ids: [memory.id] },
-            toolContext(),
+            dreamerToolContext("/repo/project", "ses-foreign-shared"),
         );
 
-        expect(result).toBe(`Error: Memory with ID ${memory.id} was not found.`);
-        expect(getMemoryById(db, memory.id)?.status).toBe("active");
+        expect(result).toContain("curate safety refusal (missing-active-same-category-successor)");
+        expect(getMemoryById(db, memory.id)).toMatchObject({
+            status: "active",
+            supersededByMemoryId: null,
+        });
         expect(getMemoryMutationsForRender(db, "/repo/foreign", 0, [memory.id])).toHaveLength(0);
     });
 
@@ -917,7 +983,7 @@ describe("createCtxMemoryTools", () => {
 
         const result = await tools.ctx_memory.execute(
             { action: "archive", ids: [foreignHidden.id] },
-            toolContext(),
+            dreamerToolContext("/repo/project", "ses-foreign-hidden"),
         );
 
         expect(result).not.toContain("Archived memory");
@@ -940,11 +1006,14 @@ describe("createCtxMemoryTools", () => {
 
         const result = await tools.ctx_memory.execute(
             { action: "archive", ids: [foreignShared.id] },
-            toolContext(),
+            dreamerToolContext("/repo/project", "ses-foreign-shared-2"),
         );
 
-        expect(result).toBe(`Error: Memory with ID ${foreignShared.id} was not found.`);
-        expect(getMemoryById(db, foreignShared.id)?.status).toBe("active");
+        expect(result).not.toContain("Archived memory");
+        expect(getMemoryById(db, foreignShared.id)).toMatchObject({
+            status: "active",
+            supersededByMemoryId: null,
+        });
     });
 
     it("always allows mutating OWN-project memory regardless of share categories", async () => {
@@ -960,18 +1029,26 @@ describe("createCtxMemoryTools", () => {
             category: "ARCHITECTURE", // own project, non-shared category — still mutable
             content: "Own architecture detail.",
         });
+        const survivor = insertMemory(db, {
+            projectPath: "/repo/project",
+            category: "ARCHITECTURE",
+            content: "Own architecture detail, kept current.",
+        });
 
         const result = await tools.ctx_memory.execute(
-            { action: "archive", ids: [own.id] },
-            toolContext(),
+            { action: "archive", ids: [own.id], superseded_by: survivor.id },
+            dreamerToolContext("/repo/project"),
         );
 
         expect(result).toContain("Archived memory");
-        expect(getMemoryById(db, own.id)?.status).toBe("archived");
+        expect(getMemoryById(db, own.id)).toMatchObject({
+            status: "archived",
+            supersededByMemoryId: survivor.id,
+        });
     });
 
-    it("REFUSES a PRIMARY merge that pulls in a foreign memory in a NON-shared category", async () => {
-        // Primary mutations require ownership, not workspace visibility. A shared
+    it("REFUSES a DREAMER merge that pulls in a foreign memory in a NON-shared category", async () => {
+        // Mutations require ownership, not workspace visibility. A shared
         // workspace may make foreign memories readable, but the caller may only
         // update, archive, or merge memories from its own project identity set.
         db.exec(`
@@ -999,15 +1076,17 @@ describe("createCtxMemoryTools", () => {
                 content: "Merged architecture detail.",
                 category: "ARCHITECTURE",
             },
-            toolContext(),
+            dreamerToolContext("/repo/project"),
         );
 
-        expect(result).toContain(`Memory with ID ${foreignHidden.id} was not found`);
+        expect(result).toBe(
+            `Error: Memory with ID ${foreignHidden.id} is in a category not shared with this workspace member and cannot be merged.`,
+        );
         expect(getMemoryById(db, own.id)?.status).toBe("active");
         expect(getMemoryById(db, foreignHidden.id)?.status).toBe("active");
     });
 
-    it("rejects a PRIMARY merge of a foreign memory in a SHARED category", async () => {
+    it("rejects a DREAMER merge of a foreign memory in a SHARED category", async () => {
         db.exec(`
                 INSERT INTO workspaces (id, name, created_at, updated_at, share_categories)
                 VALUES (1, 'ws', 1, 1, '["CONSTRAINTS"]');
@@ -1033,10 +1112,12 @@ describe("createCtxMemoryTools", () => {
                 content: "Merged shared constraint.",
                 category: "CONSTRAINTS",
             },
-            toolContext(),
+            dreamerToolContext("/repo/project"),
         );
 
-        expect(result).toBe(`Error: Memory with ID ${foreignShared.id} was not found.`);
+        expect(result).toBe(
+            `Error: Memory with ID ${foreignShared.id} is in a category not shared with this workspace member and cannot be merged.`,
+        );
         expect(getMemoryById(db, own.id)?.status).toBe("active");
         expect(getMemoryById(db, foreignShared.id)?.status).toBe("active");
     });
@@ -1818,7 +1899,7 @@ describe("createCtxMemoryTools", () => {
             ]);
         });
 
-        it("keeps the current category when update receives an invalid category", async () => {
+        it("refuses an update that names a category the caller may not use, leaving the memory untouched", async () => {
             const memory = insertMemory(db, {
                 projectPath: "/repo/project",
                 category: "CONFIG_VALUES",
@@ -1835,14 +1916,17 @@ describe("createCtxMemoryTools", () => {
                 toolContext("ses-primary", "general"),
             );
 
-            expect(result).toBe(`Updated memory [ID: ${memory.id}] in CONFIG_VALUES.`);
+            expect(result).toContain(
+                "Error: Unknown memory category 'NOT_A_CATEGORY'. Use one of: PROJECT_RULES",
+            );
+            // A request that names a category the caller may not use is refused
+            // as a whole: the content is not written under the old category either,
+            // because the caller meant it for the category it named.
             expect(getMemoryById(db, memory.id)).toMatchObject({
                 category: "CONFIG_VALUES",
-                content: "cache_ttl=10m",
+                content: "cache_ttl=5m",
             });
-            expect(getMutationRows(db, "/repo/project", [memory.id])).toMatchObject([
-                { mutationType: "update", category: "CONFIG_VALUES" },
-            ]);
+            expect(getMutationRows(db, "/repo/project", [memory.id])).toEqual([]);
         });
 
         it("still rewrites content when recategorizing or omitting category", async () => {
@@ -2181,7 +2265,7 @@ describe("createCtxMemoryTools", () => {
             );
             const fetched = await tools.ctx_memory.execute(
                 { action: "get", ids: [canonical.id] },
-                toolContext(),
+                toolContext("ses-dreamer", DREAMER_AGENT),
             );
             expect(fetched).toContain(
                 `${new Date(canonical.createdAt).toISOString()} | ${canonical.content}`,
@@ -2248,10 +2332,9 @@ describe("createCtxMemoryTools", () => {
                 toolContext("ses-primary", "general"),
             );
 
-            // Cross-identity merge is dreamer-only; a primary agent must not
-            // be able to mutate another project's memories. Same opaque
-            // "not found" reply as update/archive (no existence oracle).
-            expect(result).toBe(`Error: Memory with ID ${foreign.id} was not found.`);
+            // Cross-identity consolidation is the dreamer's job; a primary agent
+            // is refused before any id is inspected (no existence oracle).
+            expect(result).toBe("Error: Action 'merge' is not allowed in this context.");
             expect(getMemoryById(db, own.id)?.status).toBe("active");
             expect(getMemoryById(db, foreign.id)?.status).toBe("active");
             expect(getMutationRows(db, "/repo/other-project", [foreign.id])).toHaveLength(0);
@@ -2279,9 +2362,7 @@ describe("createCtxMemoryTools", () => {
                 toolContext("ses-primary", "general"),
             );
 
-            expect(result).toBe(
-                `Error: Memory with ID ${archived.id} is archived or superseded; restore it before merging.`,
-            );
+            expect(result).toBe("Error: Action 'merge' is not allowed in this context.");
             expect(getMemoryById(db, archived.id)?.status).toBe("archived");
             expect(getMemoryById(db, active.id)?.status).toBe("active");
         });
@@ -2331,7 +2412,7 @@ describe("createCtxMemoryTools", () => {
                     ids: [first.id, second.id + 0.5],
                     content: "Use bun for all scripts.",
                 },
-                toolContext("ses-primary", "general"),
+                toolContext("ses-dreamer", DREAMER_AGENT),
             );
             const duplicate = await tools.ctx_memory.execute(
                 {
@@ -2339,7 +2420,7 @@ describe("createCtxMemoryTools", () => {
                     ids: [first.id, first.id],
                     content: "Use bun for scripts.",
                 },
-                toolContext("ses-primary", "general"),
+                toolContext("ses-dreamer", DREAMER_AGENT),
             );
 
             expect(malformed).toContain("integer memory IDs");
@@ -2388,7 +2469,12 @@ describe("createCtxMemoryTools", () => {
     });
 
     describe("#given archive action", () => {
-        it("lets a primary agent archive a memory and stores the reason in metadata", async () => {
+        it("lets the dreamer archive a memory and stores the reason in metadata", async () => {
+            const survivor = insertMemory(db, {
+                projectPath: "/repo/project",
+                category: "KNOWN_ISSUES",
+                content: "Current issue entry",
+            });
             const memory = insertMemory(db, {
                 projectPath: "/repo/project",
                 category: "KNOWN_ISSUES",
@@ -2400,36 +2486,47 @@ describe("createCtxMemoryTools", () => {
                     action: "archive",
                     ids: [memory.id],
                     reason: "Removed subsystem no longer exists",
+                    superseded_by: survivor.id,
                 },
-                toolContext("ses-primary", "general"),
+                toolContext("ses-dreamer", DREAMER_AGENT),
             );
 
             expect(result).toContain("Archived memory");
             expect(getMemoryById(db, memory.id)?.metadataJson).toContain(
                 "Removed subsystem no longer exists",
             );
+            expect(getMemoryById(db, memory.id)?.supersededByMemoryId).toBe(survivor.id);
             expect(getProjectMemoryEpoch(db, "/repo/project")).toBe(0);
             expect(getMutationRows(db, "/repo/project", [memory.id])).toMatchObject([
-                { mutationType: "archive", targetMemoryId: memory.id },
+                {
+                    mutationType: "superseded",
+                    targetMemoryId: memory.id,
+                    supersededById: survivor.id,
+                },
             ]);
         });
     });
 
     describe("#given disabled memory", () => {
-        it("returns disabled message for all actions", async () => {
-            const disabledTools = createCtxMemoryTools({
-                db,
-                resolveProjectPath: () => "/repo/project",
-                memoryEnabled: false,
-                embeddingEnabled: false,
-            });
+        const disabledDeps = () => ({
+            db,
+            resolveProjectPath: () => "/repo/project",
+            memoryEnabled: false,
+            embeddingEnabled: false,
+        });
+
+        it("returns disabled message for all primary actions (write + update)", async () => {
+            const disabledTools = createCtxMemoryTools(disabledDeps());
 
             const results = await Promise.all([
                 disabledTools.ctx_memory.execute(
                     { action: "write", category: "USER_DIRECTIVES", content: "x" },
                     toolContext(),
                 ),
-                disabledTools.ctx_memory.execute({ action: "archive", ids: [1] }, toolContext()),
+                disabledTools.ctx_memory.execute(
+                    { action: "update", ids: [1], content: "x" },
+                    toolContext(),
+                ),
             ]);
 
             expect(results).toEqual([
@@ -2437,11 +2534,36 @@ describe("createCtxMemoryTools", () => {
                 "Cross-session memory is disabled for this project.",
             ]);
         });
+
+        it("returns disabled message for all dreamer actions (archive + merge + get)", async () => {
+            const disabledTools = createCtxMemoryTools(disabledDeps());
+
+            const results = await Promise.all([
+                disabledTools.ctx_memory.execute(
+                    { action: "archive", ids: [1] },
+                    toolContext("ses-dream", DREAMER_AGENT),
+                ),
+                disabledTools.ctx_memory.execute(
+                    { action: "merge", ids: [1, 2], content: "x" },
+                    toolContext("ses-dream", DREAMER_AGENT),
+                ),
+                disabledTools.ctx_memory.execute(
+                    { action: "get", ids: [1] },
+                    toolContext("ses-dream", DREAMER_AGENT),
+                ),
+            ]);
+
+            expect(results).toEqual([
+                "Cross-session memory is disabled for this project.",
+                "Cross-session memory is disabled for this project.",
+                "Cross-session memory is disabled for this project.",
+            ]);
+        });
     });
 
     describe("#given restricted actions", () => {
-        // Primary set = write/archive/update/merge. list/verified/classify are dreamer-only.
-        const PRIMARY_ACTIONS = ["write", "archive", "update", "merge"] as const;
+        // Primary set = write/update. archive/merge/get/list are dreamer-only.
+        const PRIMARY_ACTIONS = ["write", "update"] as const;
 
         it("keeps the dreamer-only `list` action in the schema so OpenCode can deliver it to execute", () => {
             const primaryTools = createCtxMemoryTools({
@@ -2457,7 +2579,11 @@ describe("createCtxMemoryTools", () => {
             };
 
             expect(actionSchema.safeParse("list").success).toBe(false);
-            expect(actionSchema.safeParse("merge").success).toBe(true);
+            expect(actionSchema.safeParse("archive").success).toBe(false);
+            expect(actionSchema.safeParse("merge").success).toBe(false);
+            expect(actionSchema.safeParse("get").success).toBe(false);
+            expect(actionSchema.safeParse("write").success).toBe(true);
+            expect(actionSchema.safeParse("update").success).toBe(true);
             // verified/classify are no longer tool actions (host-applied tasks).
             expect(actionSchema.safeParse("classify").success).toBe(false);
             expect(actionSchema.safeParse("verified").success).toBe(false);
@@ -2477,7 +2603,11 @@ describe("createCtxMemoryTools", () => {
             expect(result).toContain("not allowed");
         });
 
-        it("allows primary agents to use archive/update/merge (no longer dreamer-only)", async () => {
+        it.each([
+            "archive",
+            "merge",
+            "get",
+        ] as const)("rejects %s for a PRIMARY agent (write + update only)", async (action) => {
             const memory = insertMemory(db, {
                 projectPath: "/repo/project",
                 category: "KNOWN_ISSUES",
@@ -2491,13 +2621,13 @@ describe("createCtxMemoryTools", () => {
                 allowedActions: [...PRIMARY_ACTIONS],
             });
 
-            // archive by a primary agent (no dreamer context) must succeed.
             const result = await primaryTools.ctx_memory.execute(
-                { action: "archive", ids: [memory.id] },
+                { action, ids: [memory.id], content: "x" },
                 toolContext(),
             );
 
-            expect(result).toContain("Archived memory");
+            expect(result).toContain("not allowed");
+            expect(getMemoryById(db, memory.id)?.status).toBe("active");
         });
 
         it("allows dreamer sessions to use the dreamer-only `list` action on the shared tool", async () => {
@@ -2544,28 +2674,28 @@ describe("createCtxMemoryTools", () => {
             // OpenCode wraps plugin args in a non-strict object schema, so an
             // unknown `limit` from a replayed call must not fail validation. The
             // replayed call carries the now-required action-irrelevant filler a
-            // provider would send (issue 793); `get` still ignores it.
+            // provider would send (issue 793); `write` still ignores limit.
             const hostSchema = tool.schema.object(tools.ctx_memory.args);
             expect(
                 hostSchema.safeParse({
-                    action: "get",
-                    ids: [first.id],
-                    content: "",
+                    action: "write",
+                    ids: [],
+                    content: "Replayed durable constraint.",
                     category: "CONSTRAINTS",
                     limit: 5,
                 }).success,
             ).toBe(true);
             const replayed = await tools.ctx_memory.execute(
                 {
-                    action: "get",
-                    ids: [first.id],
-                    content: "",
+                    action: "write",
+                    ids: [],
+                    content: "Replayed durable constraint.",
                     category: "CONSTRAINTS",
                     limit: 5,
                 },
                 toolContext(),
             );
-            expect(replayed).toContain("First durable constraint.");
+            expect(replayed).toContain("Saved memory [ID: 3] in CONSTRAINTS.");
 
             const listed = await listTools.ctx_memory_list.execute(
                 { limit: 1 },
@@ -2615,7 +2745,10 @@ describe("createCtxMemoryTools", () => {
                     content: "Keep the lantern switch accessible.",
                 });
                 const get = () =>
-                    tools.ctx_memory.execute({ action: "get", ids: [memory.id] }, toolContext());
+                    tools.ctx_memory.execute(
+                        { action: "get", ids: [memory.id] },
+                        toolContext("ses-dream", DREAMER_AGENT),
+                    );
                 const before = await get();
 
                 clock.mockReturnValue(Date.parse(retrieved));
@@ -2671,7 +2804,7 @@ describe("createCtxMemoryTools", () => {
             });
             const result = await tools.ctx_memory.execute(
                 { action: "get", ids: [memory.id] },
-                toolContext(),
+                toolContext("ses-dream", DREAMER_AGENT),
             );
             expect(result).toContain(`Found 1 active memory`);
             expect(result).toContain(String(memory.id));
@@ -2686,18 +2819,18 @@ describe("createCtxMemoryTools", () => {
             });
             const plain = await tools.ctx_memory.execute(
                 { action: "get", ids: [memory.id] },
-                toolContext(),
+                toolContext("ses-dream", DREAMER_AGENT),
             );
             const imitated = await tools.ctx_memory.execute(
                 {
                     reduced: true,
                     summary: JSON.stringify({ action: "get", ids: [memory.id] }),
                 },
-                toolContext(),
+                toolContext("ses-dream", DREAMER_AGENT),
             );
             const malformed = await tools.ctx_memory.execute(
                 { reduced: true, summary: "not JSON" },
-                toolContext(),
+                toolContext("ses-dream", DREAMER_AGENT),
             );
             const realArguments = await tools.ctx_memory.execute(
                 {
@@ -2706,7 +2839,7 @@ describe("createCtxMemoryTools", () => {
                     reduced: true,
                     summary: JSON.stringify({ action: "archive", ids: [memory.id] }),
                 },
-                toolContext(),
+                toolContext("ses-dream", DREAMER_AGENT),
             );
 
             expect(imitated).toBe(plain);
@@ -2725,7 +2858,7 @@ describe("createCtxMemoryTools", () => {
 
             const result = await tools.ctx_memory.execute(
                 { action: "get", ids: [memory.id] },
-                toolContext(),
+                toolContext("ses-dream", DREAMER_AGENT),
             );
             expect(result).toContain(String(memory.id));
             expect(result).toContain("archived");
@@ -2751,7 +2884,7 @@ describe("createCtxMemoryTools", () => {
             );
             const result = await tools.ctx_memory.execute(
                 { action: "get", ids: [foreign.id] },
-                toolContext(),
+                toolContext("ses-dream", DREAMER_AGENT),
             );
             expect(result).toContain(String(foreign.id));
             expect(result).toContain("Foreign shared constraint.");
@@ -2788,7 +2921,7 @@ describe("createCtxMemoryTools", () => {
             ).run(expired.id);
             const result = await tools.ctx_memory.execute(
                 { action: "get", ids: [privateMemory.id, archived.id, expired.id] },
-                toolContext(),
+                toolContext("ses-dream", DREAMER_AGENT),
             );
             for (const memory of [privateMemory, archived, expired]) {
                 expect(result).toContain(
@@ -2814,7 +2947,7 @@ describe("createCtxMemoryTools", () => {
 
             const result = await tools.ctx_memory.execute(
                 { action: "get", ids: [foreign.id] },
-                toolContext(),
+                toolContext("ses-dream", DREAMER_AGENT),
             );
             // The id must be reported as not visible, NOT as a normal hit.
             expect(result).toContain(
@@ -2825,7 +2958,10 @@ describe("createCtxMemoryTools", () => {
 
         it("rejects >20 ids with a clear error and emits nothing", async () => {
             const ids = Array.from({ length: 21 }, (_, i) => i + 1);
-            const result = await tools.ctx_memory.execute({ action: "get", ids }, toolContext());
+            const result = await tools.ctx_memory.execute(
+                { action: "get", ids },
+                toolContext("ses-dream", DREAMER_AGENT),
+            );
             expect(result).toContain("at most 20");
         });
 
@@ -2839,7 +2975,7 @@ describe("createCtxMemoryTools", () => {
 
             const result = await tools.ctx_memory.execute(
                 { action: "get", ids: [own.id, missing] },
-                toolContext(),
+                toolContext("ses-dream", DREAMER_AGENT),
             );
             expect(result).toContain(String(own.id));
             expect(result).toContain("Own constraint present.");
@@ -2861,7 +2997,7 @@ describe("createCtxMemoryTools", () => {
             const result = String(
                 await tools.ctx_memory.execute(
                     { action: "get", ids: [second.id, 999_001, first.id, 999_002] },
-                    toolContext(),
+                    toolContext("ses-dream", DREAMER_AGENT),
                 ),
             );
             expect(result.startsWith("Found 2 active memories:\n\nID")).toBe(true);
@@ -2922,7 +3058,7 @@ describe("createCtxMemoryTools", () => {
             expect(clean).toContain("Saved memory [ID: 1] in PROJECT_RULES.");
         });
 
-        it("archive with empty reason and unused-field filler matches a clean archive", async () => {
+        it("archive with empty reason and unused-field filler matches a clean dreamer archive", async () => {
             const run = async (archiveArgs: Record<string, unknown>) => {
                 const isolated = createTestDb();
                 try {
@@ -2941,12 +3077,20 @@ describe("createCtxMemoryTools", () => {
                         toolContext(),
                     );
                     expect(created).toContain("Saved memory [ID: 1]");
-                    return await isolatedTools.ctx_memory.execute(archiveArgs, toolContext());
+                    // The dreamer's archive needs a same-category survivor (id 2).
+                    await isolatedTools.ctx_memory.execute(
+                        { action: "write", category: "PROJECT_RULES", content: "Survivor fact." },
+                        toolContext(),
+                    );
+                    return await isolatedTools.ctx_memory.execute(
+                        archiveArgs,
+                        toolContext("ses-dream", DREAMER_AGENT),
+                    );
                 } finally {
                     closeQuietly(isolated);
                 }
             };
-            const clean = await run({ action: "archive", ids: [1] });
+            const clean = await run({ action: "archive", ids: [1], superseded_by: 2 });
             const filler = await run({
                 action: "archive",
                 ids: [1],
@@ -2954,6 +3098,7 @@ describe("createCtxMemoryTools", () => {
                 category: "PROJECT_RULES",
                 limit: 0,
                 reason: "",
+                superseded_by: 2,
             });
             expect(filler).toBe(clean);
             expect(clean).toContain("Archived memory [ID: 1]");
@@ -3011,7 +3156,7 @@ describe("createCtxMemoryTools", () => {
                 );
                 const getClean = await getCleanDb.isolatedTools.ctx_memory.execute(
                     { action: "get", ids: [1] },
-                    toolContext(),
+                    toolContext("ses-dream", DREAMER_AGENT),
                 );
                 const getFiller = await getFillerDb.isolatedTools.ctx_memory.execute(
                     {
@@ -3022,7 +3167,7 @@ describe("createCtxMemoryTools", () => {
                         limit: 0,
                         reason: "",
                     },
-                    toolContext(),
+                    toolContext("ses-dream", DREAMER_AGENT),
                 );
                 const mergeClean = await mergeCleanDb.isolatedTools.ctx_memory.execute(
                     {
@@ -3030,7 +3175,7 @@ describe("createCtxMemoryTools", () => {
                         ids: [1, 2],
                         content: "Merged standalone fact.",
                     },
-                    toolContext(),
+                    toolContext("ses-dream", DREAMER_AGENT),
                 );
                 const mergeFiller = await mergeFillerDb.isolatedTools.ctx_memory.execute(
                     {
@@ -3041,7 +3186,7 @@ describe("createCtxMemoryTools", () => {
                         limit: 0,
                         reason: "",
                     },
-                    toolContext(),
+                    toolContext("ses-dream", DREAMER_AGENT),
                 );
                 const stamp = /\d{4}-\d{2}-\d{2}T[\d:.]+Z/g;
                 expect(updateFiller).toBe(updateClean);
@@ -3202,7 +3347,9 @@ describe("createCtxMemoryTools", () => {
             for (const field of ["content", "category", "ids"]) {
                 expect(jsonSchema.properties?.[field]?.description).toContain("Send on every call");
             }
-            expect(jsonSchema.properties?.content?.description).toContain("empty string");
+            // write|update are the only advertised actions, so the content
+            // description names them and `ids` documents the write empty list.
+            expect(jsonSchema.properties?.content?.description).toContain("write and update");
             expect(jsonSchema.properties?.ids?.description).toContain("empty list");
         });
 
@@ -3222,13 +3369,18 @@ describe("createCtxMemoryTools", () => {
 
         it.each(
             V2_MEMORY_CATEGORIES,
-        )("archive with empty content and category %s validates and archives", async (category) => {
+        )("archive with empty content and category %s validates and archives (dreamer)", async (category) => {
             await tools.ctx_memory.execute(
                 {
                     action: "write",
-                    category: "PROJECT_RULES",
+                    category,
                     content: "Archivable filler fact.",
                 },
+                toolContext(),
+            );
+            // Same-category survivor the dreamer's archive must name.
+            await tools.ctx_memory.execute(
+                { action: "write", category, content: "Survivor filler fact." },
                 toolContext(),
             );
             const params: {
@@ -3236,15 +3388,30 @@ describe("createCtxMemoryTools", () => {
                 ids: number[];
                 content: string;
                 category: string;
-            } = { action: "archive", ids: [1], content: "", category };
-            const hostSchema = tool.schema.object(tools.ctx_memory.args ?? {});
-            expect(hostSchema.safeParse(params).success).toBe(true);
-            const result = await tools.ctx_memory.execute(params, toolContext());
+                superseded_by: number;
+            } = { action: "archive", ids: [1], content: "", category, superseded_by: 2 };
+            // archive is only in the dreamer's curate schema; the primary one
+            // no longer parses it.
+            const primarySchema = tool.schema.object(tools.ctx_memory.args);
+            expect(primarySchema.safeParse(params).success).toBe(false);
+            const { ctx_memory_curate } = createDreamerMemoryTools({
+                db,
+                resolveProjectPath: () => "/repo/project",
+                memoryEnabled: true,
+                embeddingEnabled: false,
+            });
+            const curateSchema = tool.schema.object(ctx_memory_curate.args ?? {});
+            expect(curateSchema.safeParse(params).success).toBe(true);
+            const result = await tools.ctx_memory.execute(
+                params,
+                toolContext("ses-dream", DREAMER_AGENT),
+            );
             expect(result).toContain("Archived memory [ID: 1]");
             expect(getMemoryById(db, 1)).toMatchObject({
                 content: "Archivable filler fact.",
-                category: "PROJECT_RULES",
+                category,
                 status: "archived",
+                supersededByMemoryId: 2,
             });
         });
 
@@ -3273,7 +3440,7 @@ describe("createCtxMemoryTools", () => {
 
         it.each(
             V2_MEMORY_CATEGORIES,
-        )("get succeeds with empty content and category %s and still rejects empty ids", async (category) => {
+        )("get succeeds with empty content and category %s and still rejects empty ids (dreamer)", async (category) => {
             await tools.ctx_memory.execute(
                 {
                     action: "write",
@@ -3284,20 +3451,20 @@ describe("createCtxMemoryTools", () => {
             );
             const filler = await tools.ctx_memory.execute(
                 { action: "get", ids: [1], content: "", category },
-                toolContext(),
+                toolContext("ses-dream", DREAMER_AGENT),
             );
             expect(filler).toContain("Gettable fact.");
             expect(filler).toContain("PROJECT_RULES");
             const emptyIds = await tools.ctx_memory.execute(
                 { action: "get", ids: [], content: "", category: "PROJECT_RULES" },
-                toolContext(),
+                toolContext("ses-dream", DREAMER_AGENT),
             );
             expect(emptyIds).toBe(
                 "Error: 'ids' must contain at least one integer memory ID when action is 'get'.",
             );
         });
 
-        it("archive succeeds with content/category filler and still rejects empty ids", async () => {
+        it("archive succeeds with content/category filler and still rejects empty ids (dreamer)", async () => {
             await tools.ctx_memory.execute(
                 {
                     action: "write",
@@ -3306,11 +3473,30 @@ describe("createCtxMemoryTools", () => {
                 },
                 toolContext(),
             );
-            const filler = await tools.ctx_memory.execute(
-                { action: "archive", ids: [1], content: "", category: "PROJECT_RULES" },
+            await tools.ctx_memory.execute(
+                { action: "write", category: "PROJECT_RULES", content: "Survivor fact." },
                 toolContext(),
             );
+            // The sent category is filler: it must not relabel the memory.
+            const filler = await tools.ctx_memory.execute(
+                {
+                    action: "archive",
+                    ids: [1],
+                    content: "",
+                    category: "CONSTRAINTS",
+                    superseded_by: 2,
+                },
+                toolContext("ses-dream", DREAMER_AGENT),
+            );
             expect(filler).toContain("Archived memory [ID: 1]");
+            expect(getMemoryById(db, 1)?.category).toBe("PROJECT_RULES");
+            const emptyIds = await tools.ctx_memory.execute(
+                { action: "archive", ids: [], content: "", category: "PROJECT_RULES" },
+                toolContext("ses-dream", DREAMER_AGENT),
+            );
+            expect(emptyIds).toBe(
+                "Error: 'ids' must contain at least one integer memory ID when action is 'archive'.",
+            );
         });
 
         it("update keeps the category callers send back and changes it when they send another", async () => {
@@ -3351,7 +3537,7 @@ describe("createCtxMemoryTools", () => {
             expect(emptyContent).toBe("Error: 'content' is required when action is 'update'.");
         });
 
-        it("merge keeps the sent source category and still rejects empty filler", async () => {
+        it("merge keeps the sent source category and still rejects empty filler (dreamer)", async () => {
             await tools.ctx_memory.execute(
                 {
                     action: "write",
@@ -3375,7 +3561,7 @@ describe("createCtxMemoryTools", () => {
                     category: "PROJECT_RULES",
                     content: "Merged filler fact.",
                 },
-                toolContext(),
+                toolContext("ses-dream", DREAMER_AGENT),
             );
             expect(merged).toContain("in PROJECT_RULES");
             const emptyContent = await tools.ctx_memory.execute(
@@ -3385,9 +3571,99 @@ describe("createCtxMemoryTools", () => {
                     category: "PROJECT_RULES",
                     content: "",
                 },
-                toolContext(),
+                toolContext("ses-dream", DREAMER_AGENT),
             );
             expect(emptyContent).toBe("Error: 'content' is required when action is 'merge'.");
         });
+    });
+});
+
+describe("createCtxMemoryTools — workline categories", () => {
+    it("a bound session writes with a category of its lane; an unbound session is refused and told what it may use", async () => {
+        _resetProjectEmbeddingRegistryForTests();
+        const db = createTestDb();
+        const storeFile = join(
+            tmpdir(),
+            `opencode-lane-category-${process.pid}-${Date.now()}`,
+            "worklines.json",
+        );
+        setWorklineStorePathForTests(storeFile);
+        try {
+            applyWorkline({
+                directory: "/repo/project",
+                sessionId: "ses-lane",
+                name: "front",
+                categories: ["FRONTEND_ROUTES", "UI_RULES", "PORTS", "TOOLING", "TESTS"],
+            });
+            const tools = createCtxMemoryTools({
+                db,
+                resolveProjectPath: () => "/repo/project",
+                memoryEnabled: true,
+                embeddingEnabled: false,
+            });
+            const write = (sessionID: string, category: string) =>
+                tools.ctx_memory.execute(
+                    { action: "write", ids: [], content: `fact about ${category}`, category },
+                    { sessionID, agent: "general", directory: "/repo/project" } as never,
+                );
+            expect(await write("ses-lane", "PORTS")).toContain("Saved memory");
+            expect(await write("ses-lane", "CONSTRAINTS")).toContain("Saved memory");
+            const unbound = await write("ses-unbound", "PORTS");
+            expect(unbound).toContain("Unknown memory category 'PORTS'. Use one of:");
+            expect(unbound).toContain("CONSTRAINTS");
+            expect(unbound).not.toContain("FRONTEND_ROUTES");
+        } finally {
+            setWorklineStorePathForTests(null);
+            closeQuietly(db);
+        }
+    });
+});
+
+describe("createCtxMemoryTools — update into a workline category", () => {
+    it("a bound session recategorizes into its lane's category; an unbound session is refused", async () => {
+        _resetProjectEmbeddingRegistryForTests();
+        const db = createTestDb();
+        setWorklineStorePathForTests(
+            join(tmpdir(), `opencode-lane-update-${process.pid}-${Date.now()}`, "worklines.json"),
+        );
+        try {
+            applyWorkline({
+                directory: "/repo/project",
+                sessionId: "ses-lane",
+                name: "front",
+                categories: ["FRONTEND_ROUTES", "UI_RULES", "PORTS", "TOOLING", "TESTS"],
+            });
+            const memory = insertMemory(db, {
+                projectPath: "/repo/project",
+                category: "CONSTRAINTS",
+                content: "The dev server proxies /api.",
+            });
+            const tools = createCtxMemoryTools({
+                db,
+                resolveProjectPath: () => "/repo/project",
+                memoryEnabled: true,
+                embeddingEnabled: false,
+            });
+            const update = (sessionID: string, category: string) =>
+                tools.ctx_memory.execute(
+                    {
+                        action: "update",
+                        ids: [memory.id],
+                        content: "The dev server proxies /api.",
+                        category,
+                    },
+                    { sessionID, agent: "general", directory: "/repo/project" } as never,
+                );
+            const refused = await update("ses-unbound", "PORTS");
+            expect(refused).toContain("Error: Unknown memory category 'PORTS'. Use one of:");
+            expect(getMemoryById(db, memory.id)?.category).toBe("CONSTRAINTS");
+            expect(await update("ses-lane", "PORTS")).toBe(
+                `Updated memory [ID: ${memory.id}] in PORTS.`,
+            );
+            expect(getMemoryById(db, memory.id)?.category).toBe("PORTS");
+        } finally {
+            setWorklineStorePathForTests(null);
+            closeQuietly(db);
+        }
     });
 });

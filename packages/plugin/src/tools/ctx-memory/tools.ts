@@ -40,6 +40,7 @@ import {
     hasMemoryClassifiedAtColumn,
     hasMemoryShareableColumn,
 } from "../../features/magic-context/memory/storage-memory";
+import { resolveBoundWorkline } from "../../features/magic-context/session-worklines";
 import {
     normalizeStoredProjectPath,
     queueMemoryMutation,
@@ -53,11 +54,14 @@ import { unwrapImitatedReducedArgs } from "../unwrap-imitated-reduced-args";
 import {
     CTX_MEMORY_CURATE_TOOL_NAME,
     CTX_MEMORY_DESCRIPTION,
+    CTX_MEMORY_DREAMER_DESCRIPTION,
     CTX_MEMORY_LIST_DESCRIPTION,
     CTX_MEMORY_LIST_TOOL_NAME,
+    CTX_MEMORY_PRIMARY_ACTIONS,
     CTX_MEMORY_TOOL_NAME,
     DEFAULT_SEARCH_LIMIT,
 } from "./constants";
+
 import {
     CTX_MEMORY_ACTIONS,
     CTX_MEMORY_DREAMER_ACTIONS,
@@ -72,8 +76,11 @@ export { CTX_MEMORY_LIGHT_DESCRIPTION } from "../light-descriptions";
 const MEMORY_CATEGORIES = new Set<string>(CATEGORY_PRIORITY);
 
 function isMemoryCategory(value: string): value is MemoryCategory {
-    return MEMORY_CATEGORIES.has(value);
+    return MEMORY_CATEGORIES.has(value) || WORKLINE_CATEGORY_PATTERN.test(value);
 }
+
+/** A workline's category name: UPPER_SNAKE_CASE like the default categories. */
+const WORKLINE_CATEGORY_PATTERN = /^[A-Z][A-Z0-9_]{0,47}$/;
 
 function normalizeLimit(limit?: number): number {
     if (typeof limit !== "number" || !Number.isFinite(limit) || limit === 0) {
@@ -86,13 +93,14 @@ function normalizeLimit(limit?: number): number {
 // When a caller omits `allowedActions`, fall back
 // to the least-privileged set instead of the dreamer's full action list. The
 // only production caller (`tool-registry.ts`) passes the primary set
-// (`CTX_MEMORY_ACTIONS`) explicitly, and dreamer child sessions are gated by the
-// runtime `toolContext.agent === DREAMER_AGENT` check below — they bypass
-// `allowedActions` entirely. A future caller that forgets the field would
-// previously have inadvertently let primary agents run the dreamer-only `list`;
-// fail-closed default prevents that class of regression.
+// (`CTX_MEMORY_PRIMARY_ACTIONS`: write + update) explicitly, and dreamer child
+// sessions are gated by the runtime `toolContext.agent === DREAMER_AGENT` check
+// below — they bypass `allowedActions` entirely. A future caller that forgets
+// the field would otherwise have let primary agents run the dreamer-only
+// `list`; fail-closed default prevents that class of regression.
 function getAllowedActions(deps: CtxMemoryToolDeps): [CtxMemoryAction, ...CtxMemoryAction[]] {
-    const allowed = deps.allowedActions?.length ? deps.allowedActions : CTX_MEMORY_ACTIONS;
+    // Primary agents write and rewrite only; consolidation is the dreamer's job.
+    const allowed = deps.allowedActions?.length ? deps.allowedActions : CTX_MEMORY_PRIMARY_ACTIONS;
     return [...allowed] as [CtxMemoryAction, ...CtxMemoryAction[]];
 }
 
@@ -239,7 +247,11 @@ function queueMemoryEmbedding(args: {
     });
 }
 
-function getValidatedCategory(category: string | undefined): MemoryCategory | null {
+function getValidatedCategory(
+    category: string | undefined,
+    accepted: ReadonlySet<string>,
+    confined = true,
+): MemoryCategory | null {
     const trimmedCategory = category?.trim();
 
     if (!trimmedCategory) {
@@ -250,7 +262,38 @@ function getValidatedCategory(category: string | undefined): MemoryCategory | nu
         return null;
     }
 
+    // A workline category is writable only by a session bound to a lane naming
+    // it; the dreamer, which maintains every lane, is not confined.
+    if (confined && !accepted.has(trimmedCategory)) {
+        return null;
+    }
+
     return trimmedCategory;
+}
+
+/**
+ * The categories a session may write. A bound session: the default twelve plus
+ * its lane's five. An unbound session: the default twelve only. Never "anything":
+ * the set is smallest where identity is weakest, so a call with no directory or
+ * session cannot smuggle a lane category in.
+ */
+function acceptedCategoriesFor(
+    directory: string | undefined,
+    sessionId: string | undefined,
+): ReadonlySet<string> {
+    if (!directory || !sessionId) return MEMORY_CATEGORIES;
+    const bound = resolveBoundWorkline(directory, sessionId);
+    if (!bound) return MEMORY_CATEGORIES;
+    return new Set([...MEMORY_CATEGORIES, ...bound.workline.categories]);
+}
+
+/**
+ * Whether a caller is confined to `accepted`. The dreamer maintains every lane
+ * and has none of its own, so it may write any category (it is gated by the
+ * runtime agent check before any action runs).
+ */
+function confinedToAccepted(toolContext: { agent?: string }): boolean {
+    return toolContext.agent !== DREAMER_AGENT;
 }
 
 function getDisabledMessage(): string {
@@ -417,41 +460,46 @@ function updateMemoryContentInCurrentTransaction(
 }
 
 const ctxMemoryArgsShape = {
-    // Advertise only primary actions. The separate ctx_memory_list tool reuses this
-    // handler with the internal list action, while passthrough parsing keeps older
-    // callers compatible without publishing that action here.
-    action: tool.schema
-        .enum([...CTX_MEMORY_ACTIONS])
-        .describe("write | update | archive | merge | get"),
+    // Advertise only primary actions (write/update). The dreamer's curate tool
+    // (ctx_memory_curate) widens the enum with its own shape; this one stays
+    // narrow because the schema is what the model sees. The internal list action
+    // stays unpublished here and is reused by ctx_memory_list.
+    action: tool.schema.enum([...CTX_MEMORY_PRIMARY_ACTIONS]).describe("write | update"),
     content: tool.schema
         .string()
-        .describe(
-            "Send on every call — the memory text for write, update and merge; pass an empty string for archive and get.",
-        ),
+        .describe("Send on every call — the memory text for write and update."),
+    // A string, not an enum: a session may name its own categories through a
+    // workline. The accepted set (default five plus the caller's lane) is enforced
+    // when the action runs, so one schema serves every session.
     category: tool.schema
-        .enum([...V2_MEMORY_CATEGORIES])
+        .string()
         .describe(
-            "Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it; archive and get ignore it, so pass any valid category.",
+            "Send on every call — the fact's kind for write; on update, the memory's current category to keep or a new one to recategorize. One of the five default categories (PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING) or one of the session's workline categories.",
         ),
     ids: tool.schema
         .array(tool.schema.number())
-        .describe(
-            "Send on every call — one id for update, one or more for archive, two or more distinct ids of memories in the same category for merge, 1–20 for get; write takes an empty list.",
-        ),
-    reason: tool.schema.string().optional().describe("Why it is being archived (optional)."),
+        .describe("Send on every call — one id for update; write takes an empty list."),
+    reason: tool.schema
+        .string()
+        .optional()
+        .describe("Why it is being archived (optional; archive is a dreamer-only action)."),
 };
 const ctxMemoryListArgsShape = {
     category: tool.schema
-        .enum([...V2_MEMORY_CATEGORIES])
+        .string()
         .optional()
         .describe("Filter listed memories to this category (optional)."),
     limit: tool.schema.number().optional().describe("Max results for list (default 10)."),
 };
 
 // The host gives all agents the same schema for a tool id. Curate has a
-// separate id so it can name a successor without changing primary tools.
+// separate id so it can name a successor without changing primary tools, and
+// it advertises the full consolidation surface (archive/merge/get).
 const ctxMemoryCurateArgsShape = {
     ...ctxMemoryArgsShape,
+    action: tool.schema
+        .enum([...CTX_MEMORY_ACTIONS])
+        .describe("write | update | archive | merge | get"),
     superseded_by: tool.schema
         .number()
         .optional()
@@ -476,12 +524,24 @@ function createCtxMemoryTool(
     toolName = CTX_MEMORY_TOOL_NAME,
 ): ToolDefinition {
     const allowedActions = getAllowedActions(deps);
+    // Curate (the dreamer's registration) parses against its own full schema so
+    // archive/merge/get validate; the primary registration parses the narrow one.
+    const isCurate = toolName === CTX_MEMORY_CURATE_TOOL_NAME;
+    const argsShape = isCurate ? ctxMemoryCurateArgsShape : ctxMemoryArgsShape;
+    const argsSchema = isCurate
+        ? tool.schema
+              .object({
+                  ...ctxMemoryCurateArgsShape,
+                  limit: tool.schema.number().optional(),
+              })
+              .passthrough()
+        : ctxMemoryArgsSchema;
 
     return tool({
-        description: CTX_MEMORY_DESCRIPTION,
-        args: ctxMemoryArgsShape,
+        description: isCurate ? CTX_MEMORY_DREAMER_DESCRIPTION : CTX_MEMORY_DESCRIPTION,
+        args: argsShape,
         async execute(rawArgs: CtxMemoryArgs, toolContext) {
-            const parsedArgs = ctxMemoryArgsSchema.safeParse(rawArgs);
+            const parsedArgs = argsSchema.safeParse(rawArgs);
             let args = (parsedArgs.success ? parsedArgs.data : rawArgs) as CtxMemoryArgs;
             args = unwrapImitatedReducedArgs(args, ["action"], {
                 action: { type: "enum", values: CTX_MEMORY_DREAMER_ACTIONS },
@@ -582,9 +642,17 @@ function createCtxMemoryTool(
                     return "Error: 'category' is required when action is 'write'.";
                 }
 
-                const category = getValidatedCategory(rawCategory);
+                const accepted = acceptedCategoriesFor(
+                    toolContext.directory,
+                    toolContext.sessionID,
+                );
+                const category = getValidatedCategory(
+                    rawCategory,
+                    accepted,
+                    confinedToAccepted(toolContext),
+                );
                 if (!category) {
-                    return `Error: Unknown memory category '${rawCategory}'.`;
+                    return `Error: Unknown memory category '${rawCategory}'. Use one of: ${[...accepted].join(", ")}.`;
                 }
 
                 const existingMemory = getMemoryByHash(
@@ -689,11 +757,26 @@ function createCtxMemoryTool(
                 }
 
                 const normalizedHash = computeNormalizedHash(content);
-                const targetCategory =
-                    args.category &&
-                    (V2_MEMORY_CATEGORIES as readonly string[]).includes(args.category)
-                        ? (args.category as MemoryCategory)
-                        : memory.category;
+                // A recategorization is honoured only into a category this
+                // caller may write; any other request is refused, never silently
+                // dropped (Pi refuses the same way).
+                let targetCategory: MemoryCategory = memory.category;
+                const requestedCategory = args.category?.trim();
+                if (requestedCategory && requestedCategory !== memory.category) {
+                    const accepted = acceptedCategoriesFor(
+                        toolContext.directory,
+                        toolContext.sessionID,
+                    );
+                    const validated = getValidatedCategory(
+                        requestedCategory,
+                        accepted,
+                        confinedToAccepted(toolContext),
+                    );
+                    if (!validated) {
+                        return `Error: Unknown memory category '${requestedCategory}'. Use one of: ${[...accepted].join(", ")}.`;
+                    }
+                    targetCategory = validated;
+                }
                 // UNIQUE(project_path, category, normalized_hash) is on the
                 // stored path, which UPDATE leaves unchanged (legacy raw paths
                 // stay raw). Lookup with that same identity so a recategorize
@@ -782,8 +865,9 @@ function createCtxMemoryTool(
                 // Cross-identity consolidation is a DREAMER-ONLY capability: the
                 // loop below supersedes each source under ITS OWN project identity
                 // and queues a per-project supersede-delta row, so every affected
-                // project's m[1] reconciles. But `merge` is now in the primary
-                // action set too, and a primary agent must not be able to reach
+                // project's m[1] reconciles. `merge` is a dreamer action on both hosts,
+                // but the code path is shared and a non-dreamer caller (any future
+                // registration that widens the primary set) must not be able to reach
                 // into ANOTHER project's memories. So mirror update/archive: a
                 // non-dreamer caller may only merge memories that all belong to
                 // its own resolved project. The dreamer keeps the cross-identity
@@ -825,7 +909,13 @@ function createCtxMemoryTool(
                 }
 
                 const category =
-                    getValidatedCategory(args.category) ?? sourceMemories[0]?.category ?? null;
+                    getValidatedCategory(
+                        args.category,
+                        acceptedCategoriesFor(toolContext.directory, toolContext.sessionID),
+                        confinedToAccepted(toolContext),
+                    ) ??
+                    sourceMemories[0]?.category ??
+                    null;
                 if (!category) {
                     return "Error: A valid category is required when action is 'merge'.";
                 }

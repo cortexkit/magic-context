@@ -135,21 +135,36 @@ describe("parameter descriptions match runtime behavior", () => {
         expect(hostArgs.note_ids?.description).toBe(FULL_PARAMETER_DESCRIPTIONS.ctx_note.note_ids);
     });
 
-    it("ctx_memory: action-irrelevant arguments have explicit filler values", () => {
+    it("ctx_memory: every argument has a description for write and update", () => {
+        // The primary surface is write + update only; consolidation is the
+        // dreamer's, so no filler wording for archive/merge/get remains.
         expect(FULL_PARAMETER_DESCRIPTIONS.ctx_memory).toMatchObject({
-            content:
-                "Send on every call — the memory text for write, update and merge; pass an empty string for archive and get.",
-            category:
-                "Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it; archive and get ignore it, so pass any valid category.",
-            ids: "Send on every call — one id for update, one or more for archive, two or more distinct ids of memories in the same category for merge, 1–20 for get; write takes an empty list.",
+            action: "write | update",
+            content: "Send on every call — the memory text for write and update.",
+            ids: "Send on every call — one id for update; write takes an empty list.",
         });
+        expect(FULL_PARAMETER_DESCRIPTIONS.ctx_memory.category).toContain(
+            "this session's workline categories",
+        );
         expect(LIGHT_PARAMETER_DESCRIPTIONS.ctx_memory).toMatchObject({
-            content:
-                "Send on every call: the fact (write, update, merge); empty string for archive/get.",
-            category:
-                "Send on every call: kind for write; current category for update/merge; any category for archive/get (ignored).",
-            ids: "Send on every call: one id for update, 1+ for archive, 2+ distinct same-category ids for merge, 1–20 for get; write: empty list.",
+            action: "write | update",
+            content: "Send on every call: the fact for write and update.",
+            ids: "Send on every call: one id for update; write: empty list.",
         });
+        expect(LIGHT_PARAMETER_DESCRIPTIONS.ctx_memory.category).toContain("workline categories");
+        expect(FULL_PARAMETER_DESCRIPTIONS.ctx_memory).not.toHaveProperty("reason");
+        expect(LIGHT_PARAMETER_DESCRIPTIONS.ctx_memory).not.toHaveProperty("reason");
+    });
+
+    it("ctx_workline: every argument is described for the prompt surface", () => {
+        for (const descriptions of Object.values(PRESETS)) {
+            expect(Object.keys(descriptions.ctx_workline).sort()).toEqual([
+                "action",
+                "categories",
+                "ids",
+                "name",
+            ]);
+        }
     });
 
     it("ctx_memory: fillers are described as the portable call form, not a schema requirement", () => {
@@ -162,11 +177,11 @@ describe("parameter descriptions match runtime behavior", () => {
             }
             expect(descriptions.ctx_memory.content).toContain("Send on every call");
         }
-        // Enum-bearing schemas refuse category="", so the portable filler has to
-        // be a valid category. The full text covered this; the light one must
-        // say it as well.
-        expect(FULL_PARAMETER_DESCRIPTIONS.ctx_memory.category).toContain("any valid category");
-        expect(LIGHT_PARAMETER_DESCRIPTIONS.ctx_memory.category).toContain("any category");
+        // category is a plain string on every host, so an empty filler passes
+        // the schema; the text names the default and workline categories instead
+        // of promising an ignored value.
+        expect(FULL_PARAMETER_DESCRIPTIONS.ctx_memory.category).toContain("default category");
+        expect(LIGHT_PARAMETER_DESCRIPTIONS.ctx_memory.category).toContain("default");
         // The original regression was "category optional" in the update bullet;
         // guard that wording directly so it cannot come back.
         for (const descriptions of Object.values(PRESETS)) {
@@ -176,15 +191,13 @@ describe("parameter descriptions match runtime behavior", () => {
         // light text must say the agent should not have to find it again.
         expect(CTX_MEMORY_LIGHT_DESCRIPTION).toContain("you must not have to find again");
         expect(CTX_MEMORY_LIGHT_DESCRIPTION).not.toContain("must not be found again");
-        // merge refuses duplicate ids and cross-category sources, so "two or
-        // more ids" alone is not the contract.
+        // merge is a dreamer action now: the primary descriptions no longer
+        // mention it, and must not promise the old "distinct same-category ids"
+        // contract either.
         for (const descriptions of Object.values(PRESETS)) {
-            expect(descriptions.ctx_memory.ids).toContain("distinct");
-            expect(descriptions.ctx_memory.ids).toMatch(/same.category/);
+            expect(descriptions.ctx_memory.ids).not.toContain("merge");
         }
         for (const description of [CTX_MEMORY_DESCRIPTION, CTX_MEMORY_LIGHT_DESCRIPTION]) {
-            expect(description).toContain("distinct");
-            expect(description).toMatch(/same.category/);
             expect(description).not.toContain("category optional");
             expect(description).not.toContain("category required");
         }

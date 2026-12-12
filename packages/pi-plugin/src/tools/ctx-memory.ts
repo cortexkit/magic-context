@@ -6,11 +6,12 @@
  *
  *  Primary (for any agent that can call ctx_memory):
  *    - write: insert a new memory (or no-op + bump seenCount on dedup hit)
- *    - archive: soft-delete a memory (status = 'archived'), optional reason
  *    - update: rewrite a memory's content (recomputes normalized_hash + queues re-embed)
- *    - merge: combine N memories into one canonical, supersede the rest
  *
- *  Dreamer-only:
+ *  Dreamer-only (the dreamer curates the pool during its scheduled window):
+ *    - archive: soft-delete a memory (status = 'archived'), optional reason
+ *    - merge: combine N memories into one canonical, supersede the rest
+ *    - get: look memories up by id
  *    - ctx_memory_list: list active memories for the current project through a separate tool
  *  (memory verification + classification are no longer tool actions — the verify
  *   and classify dreamer tasks apply them host-side from a manifest.)
@@ -72,6 +73,30 @@ import {
 	storedPathBelongsToIdentity,
 } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
+	claimMemories,
+	createWorklineVisibility,
+	recordMemoryAuthorship,
+	resolveBoundWorkline,
+	worklineOwningMemory,
+} from "@magic-context/core/features/magic-context/session-worklines";
+
+/**
+ * The one lane every memory belongs to, or null when they do not share a lane
+ * (mixed lanes, or all shared). Uses the same ownership rules as visibility.
+ */
+function sharedWorklineOf(
+	memories: Memory[],
+	directory: string,
+): string | null {
+	const lanes = new Set(
+		memories
+			.map((memory) => worklineOwningMemory(directory, memory))
+			.filter((lane): lane is string => lane !== null),
+	);
+	return lanes.size === 1 ? ([...lanes][0] ?? null) : null;
+}
+
+import {
 	type ContextDatabase,
 	queueMemoryMutation,
 } from "@magic-context/core/features/magic-context/storage";
@@ -85,6 +110,7 @@ import {
 import { log } from "@magic-context/core/shared/logger";
 import {
 	CTX_MEMORY_DESCRIPTION,
+	CTX_MEMORY_DREAMER_DESCRIPTION,
 	CTX_MEMORY_LIST_DESCRIPTION,
 } from "@magic-context/core/tools/ctx-memory/constants";
 import { runImmediateTransaction } from "@magic-context/core/tools/ctx-memory/verification-recording";
@@ -93,52 +119,47 @@ import { type Static, Type } from "typebox";
 
 const DEFAULT_LIST_LIMIT = 10;
 
-// Mirrors OpenCode's internal action vocabulary. `delete` was removed — it was
-// an exact alias of `archive` (both soft-archive); `archive` is the single
-// soft-remove action. ctx_memory advertises write/update/archive/merge/get on the
-// memories agents already see; `list` remains internal so ctx_memory_list can
-// reuse the handler without advertising bulk enumeration on ctx_memory. `get` is the id-shaped read
-// that the user-facing <project-memory> ids imply but no other primary action
-// covered — the agent is given a memory id (dashboard, guidance) and there is
-// no other way to look it up. Memory verification (file mapping) and
-// classification are no longer tool actions — the verify and classify dreamer
-// tasks apply them host-side from a manifest.
-const PRIMARY_ACTIONS = ["write", "update", "archive", "merge", "get"] as const;
-const ALL_ACTIONS = [...PRIMARY_ACTIONS, "list"] as const;
-type CtxMemoryAction = (typeof ALL_ACTIONS)[number];
-
-const DREAMER_ONLY_ACTIONS: ReadonlySet<CtxMemoryAction> = new Set(["list"]);
+// Primary agents write and rewrite memories. Archive, merge and get stay on the
+// dreamer's registration (allowDreamerActions): consolidation is the dreamer's
+// job, and an agent that needs a memory it cannot see asks ctx_search. `list`
+// remains internal so ctx_memory_list can reuse the handler.
+const DREAMER_ACTIONS = ["write", "update", "archive", "merge", "get"] as const;
+const PRIMARY_ACTIONS = ["write", "update"] as const;
+const ALL_ACTIONS = [...DREAMER_ACTIONS, "list"] as const;
 
 const GET_MAX_IDS = 20;
 
-const ParamsShape = {
-	action: Type.Union(
-		PRIMARY_ACTIONS.map((a) => Type.Literal(a)),
-		{
-			description: "write | update | archive | merge | get",
-		},
-	),
-	content: Type.String({
-		description:
-			"Send on every call — the memory text for write, update and merge; pass an empty string for archive and get.",
-	}),
-	category: Type.Union(
-		V2_MEMORY_CATEGORIES.map((c) => Type.Literal(c)),
-		{
-			description:
-				"Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it; archive and get ignore it, so pass any valid category.",
-		},
-	),
-	ids: Type.Array(Type.Number(), {
-		description:
-			"Send on every call — one id for update, one or more for archive, two or more distinct ids of memories in the same category for merge, 1–20 for get; write takes an empty list.",
-	}),
-	reason: Type.Optional(
-		Type.String({
-			description: "Why it is being archived (optional).",
+/** The action enum a registration advertises: primary sessions get write/update only. */
+function paramsShapeFor(actions: readonly string[]) {
+	return {
+		action: Type.Union(
+			actions.map((a) => Type.Literal(a)),
+			{ description: actions.join(" | ") },
+		),
+		content: Type.String({
+			description: "Send on every call — the memory text for write and update.",
 		}),
-	),
-};
+		// A string, not an enum: a session bound to a workline may use that
+		// lane's own five category names. The accepted set is enforced in execute
+		// (default five plus the caller's lane), so one schema serves every session.
+		category: Type.String({
+			description:
+				"Send on every call — the fact's kind for write; on update, the memory's current category to keep it or a new one to recategorize. One of the five default categories (PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING) or, for a session bound to a workline, one of that workline's categories.",
+		}),
+		ids: Type.Array(Type.Number(), {
+			description:
+				"Send on every call — one id for update; write takes an empty list.",
+		}),
+		reason: Type.Optional(
+			Type.String({
+				description: "Why it is being archived (optional, dreamer only).",
+			}),
+		),
+	};
+}
+
+const ParamsShape = paramsShapeFor(PRIMARY_ACTIONS);
+const DreamerParamsShape = paramsShapeFor(DREAMER_ACTIONS);
 const ListParamsSchema = Type.Object(
 	{
 		category: Type.Optional(
@@ -165,7 +186,7 @@ const PrimaryParamsSchema = Type.Object(ParamsShape, {
 // keeps older calls that still carry `limit` valid. The dreamer schema keeps it.
 const DreamerParamsSchema = Type.Object(
 	{
-		...ParamsShape,
+		...DreamerParamsShape,
 		limit: Type.Optional(
 			Type.Number({
 				description: "Max results for list (default 10).",
@@ -409,12 +430,17 @@ export function createCtxMemoryTool(
 	deps: CtxMemoryToolDeps,
 ): ToolDefinition<typeof PrimaryParamsSchema | typeof DreamerParamsSchema> {
 	const dreamerAllowed = deps.allowDreamerActions === true;
+	const allowedActions: ReadonlySet<string> = dreamerAllowed
+		? new Set<string>(ALL_ACTIONS)
+		: new Set<string>(PRIMARY_ACTIONS);
 	const resolveProject =
 		deps.resolveProjectIdentity ?? resolveProjectIdentityForSession;
 	return {
 		name: "ctx_memory",
 		label: "Magic Context: Memory",
-		description: CTX_MEMORY_DESCRIPTION,
+		description: dreamerAllowed
+			? CTX_MEMORY_DREAMER_DESCRIPTION
+			: CTX_MEMORY_DESCRIPTION,
 		parameters: dreamerAllowed ? DreamerParamsSchema : PrimaryParamsSchema,
 		prepareArguments(args) {
 			rejectInvalidMemoryArguments(args);
@@ -432,7 +458,7 @@ export function createCtxMemoryTool(
 			params = unwrapImitatedReducedArgs(params, ["action"], {
 				action: { type: "enum", values: ALL_ACTIONS },
 				content: "string",
-				category: { type: "enum", values: V2_MEMORY_CATEGORIES },
+				category: "string",
 				ids: { type: "array", items: "number", maxItems: 100 },
 				limit: "number",
 				reason: "string",
@@ -441,9 +467,9 @@ export function createCtxMemoryTool(
 			if (params.action === undefined) {
 				return err("Error: Action 'undefined' is not allowed in this context.");
 			}
-			// Gate dreamer-only actions on the allowlist flag. Mirrors
-			// OpenCode's `if (toolContext.agent !== DREAMER_AGENT && !allowedActions.includes(args.action))`.
-			if (!dreamerAllowed && DREAMER_ONLY_ACTIONS.has(params.action)) {
+			// Primary sessions may only write and rewrite. Consolidation (archive,
+			// merge) and id lookups belong to the dreamer's registration.
+			if (!allowedActions.has(params.action)) {
 				return err(
 					`Error: Action '${params.action}' is not allowed in this context.`,
 				);
@@ -557,6 +583,19 @@ export function createCtxMemoryTool(
 				);
 			}
 			const sessionId = ctx.sessionManager.getSessionId();
+			// The categories this session may write: the default five, plus its own
+			// lane's five when it is bound to a workline.
+			const boundWorklineForCategories = dreamerAllowed
+				? null
+				: resolveBoundWorkline(ctx.cwd, sessionId);
+			const acceptedCategories = new Set<string>([
+				...V2_MEMORY_CATEGORIES,
+				...(boundWorklineForCategories?.workline.categories ?? []),
+			]);
+			const categoryRefusal = (category: string): string | null =>
+				acceptedCategories.has(category)
+					? null
+					: `Error: Unknown category '${category}'. Use one of: ${[...acceptedCategories].join(", ")}.`;
 			let curateSuccessor: Memory | null = null;
 			if (
 				dreamerAllowed &&
@@ -620,6 +659,8 @@ export function createCtxMemoryTool(
 				if (!rawCategory) {
 					return err("Error: 'category' is required when action is 'write'.");
 				}
+				const writeCategoryRefusal = categoryRefusal(rawCategory);
+				if (writeCategoryRefusal) return err(writeCategoryRefusal);
 
 				const existing = getMemoryByHash(
 					deps.db,
@@ -627,13 +668,27 @@ export function createCtxMemoryTool(
 					rawCategory,
 					computeNormalizedHash(content),
 				);
-				if (existing) {
+				// A duplicate owned by another lane is not this session's to see: naming
+				// its id would be an existence oracle for a hidden memory.
+				const existingVisible =
+					existing && !dreamerAllowed
+						? (() => {
+								const bound = resolveBoundWorkline(ctx.cwd, sessionId);
+								return !bound || createWorklineVisibility(bound)(existing);
+							})()
+						: Boolean(existing);
+				if (existing && existingVisible) {
 					updateMemorySeenCount(deps.db, existing.id);
 					return ok(
 						`Memory already exists [ID: ${existing.id}] in ${rawCategory} (seen count incremented).`,
 					);
 				}
 
+				if (existing && !existingVisible) {
+					return err(
+						"Error: A memory with this content already exists in this project but is not visible from this workline.",
+					);
+				}
 				const memory = insertMemory(deps.db, {
 					projectPath: projectIdentity,
 					category: rawCategory,
@@ -651,6 +706,11 @@ export function createCtxMemoryTool(
 				// session_meta), defeating the whole additive/non-additive split and
 				// busting unrelated projects. Matches OpenCode's write path, which
 				// likewise does no cache invalidation.
+				// Ownership is pinned to the lane this session is on now, so leaving or
+				// changing lanes later does not turn this memory shared.
+				if (boundWorklineForCategories) {
+					recordMemoryAuthorship({ directory: ctx.cwd, sessionId });
+				}
 				return ok(`Saved memory [ID: ${memory.id}] in ${rawCategory}.`);
 			}
 
@@ -713,10 +773,17 @@ export function createCtxMemoryTool(
 				}
 
 				const memory = getMemoryById(deps.db, updateId);
+				// A primary session may rewrite only what it owns AND what its workline
+				// lets it see: a lane must not edit another lane's memory by id.
+				const boundWorkline = dreamerAllowed
+					? null
+					: resolveBoundWorkline(ctx.cwd, sessionId);
+				const worklineAllows = (candidate: Memory): boolean =>
+					!boundWorkline || createWorklineVisibility(boundWorkline)(candidate);
 				const updateAllowed = memory
 					? dreamerAllowed
 						? memoryVisibleToTool(memory)
-						: memoryOwnedByTool(memory)
+						: memoryOwnedByTool(memory) && worklineAllows(memory)
 					: false;
 				if (!memory || !updateAllowed) {
 					return err(`Error: Memory with ID ${updateId} was not found.`);
@@ -727,6 +794,8 @@ export function createCtxMemoryTool(
 
 				const normalizedHash = computeNormalizedHash(content);
 				const targetCategory = params.category ?? memory.category;
+				const updateCategoryRefusal = categoryRefusal(targetCategory);
+				if (updateCategoryRefusal) return err(updateCategoryRefusal);
 				const targetIdentity = targetIdentityForStoredPath(memory.projectPath);
 				const duplicate = getMemoryByHash(
 					deps.db,
@@ -986,6 +1055,19 @@ export function createCtxMemoryTool(
 				const supersededIds = sourceMemories
 					.map((memory) => memory.id)
 					.filter((id) => id !== canonicalMemory.id);
+				// The canonical memory is written under this (short-lived dreamer)
+				// session id, so ownership by author binding would make it shared —
+				// exposing a lane's private fact to every other lane. When all sources
+				// belonged to one lane, the canonical memory is claimed into it.
+				const inheritedLane = sharedWorklineOf(sourceMemories, ctx.cwd);
+				if (inheritedLane) {
+					claimMemories({
+						directory: ctx.cwd,
+						sessionId,
+						ids: [canonicalMemory.id],
+						workline: inheritedLane,
+					});
+				}
 				return ok(
 					`Merged memories [${ids.join(", ")}] into canonical memory [ID: ${canonicalMemory.id}] in ${category}; superseded [${supersededIds.join(", ")}].`,
 				);
