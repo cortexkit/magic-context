@@ -228,6 +228,8 @@ impl RunnerClient for Runner {
 
 #[path = "capacity_refusal_tests.rs"]
 mod capacity_refusal_tests;
+#[path = "persistent_reasoning_samples_tests.rs"]
+mod persistent_reasoning_samples_tests;
 #[path = "queued_send_recovery_tests.rs"]
 mod queued_send_recovery_tests;
 #[path = "restart_resume_tests.rs"]
