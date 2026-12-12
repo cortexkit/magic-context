@@ -310,6 +310,8 @@ const PREFIX = `[magic-context][${PI_HARNESS_KIND}]`;
 let databaseExitHookRegistered = false;
 const activePiRuntimes = new Set<object>();
 const PI_BOOT_DEADLINE_MS = 15_000;
+// Match the shutdown-drain bound so an unresponsive host cannot hang startup.
+const TOOL_ACTIVATION_TIMEOUT_MS = 5_000;
 
 // ---------------------------------------------------------------------------
 // In-process child guard (issue #247)
@@ -2018,7 +2020,25 @@ async function startPiMagicContextRuntime(
 		activeModelChainContext = ctx;
 		reportPiModelChains(ctx, current);
 		if (ctx.hasUI) syncDreamerProjectRegistration(current, ctx.modelRegistry);
-		syncCtxMemoryToolEnabled(pi, current.config.memory.enabled);
+		const activation = syncCtxMemoryToolEnabled(
+			pi,
+			current.config.memory.enabled,
+		);
+		// A pending tool rebuild can leave the first request with the old roster.
+		if (activation && typeof activation.then === "function") {
+			try {
+				const activated = await withTimeout(
+					Promise.resolve(activation).then(() => true),
+					TOOL_ACTIVATION_TIMEOUT_MS,
+				);
+				if (!activated)
+					warn(
+						`session_start: tool activation timed out after ${TOOL_ACTIVATION_TIMEOUT_MS}ms`,
+					);
+			} catch (error) {
+				warn("session_start: tool activation failed:", error);
+			}
+		}
 
 		const failuresToShow = claimConfigParseFailuresOnce(
 			"pi",

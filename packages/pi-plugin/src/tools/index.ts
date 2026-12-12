@@ -54,14 +54,16 @@ function setOmpEssentialLoadMode<T extends ToolDefinition>(
  * restarting the Pi process; the ctx_memory call-time guard remains in place.
  */
 export function syncCtxMemoryToolEnabled(
-	pi: Pick<ExtensionAPI, "getActiveTools" | "setActiveTools">,
+	pi: Pick<ExtensionAPI, "getActiveTools"> & {
+		setActiveTools(names: string[]): void | PromiseLike<void>;
+	},
 	memoryEnabled: boolean,
-): void {
+): void | PromiseLike<void> {
 	const activeTools = pi.getActiveTools();
 	const isActive = activeTools.includes(CTX_MEMORY_TOOL_NAME);
 	if (memoryEnabled === isActive) return;
 
-	pi.setActiveTools(
+	return pi.setActiveTools(
 		memoryEnabled
 			? [...activeTools, CTX_MEMORY_TOOL_NAME]
 			: activeTools.filter((toolName) => toolName !== CTX_MEMORY_TOOL_NAME),
