@@ -61,6 +61,7 @@ import {
 import { detectOverflow } from "@magic-context/core/features/magic-context/overflow-detection";
 import { resolveSessionCacheTtl } from "@magic-context/core/features/magic-context/session-cache-ttl";
 import { runSessionProjectBackfill } from "@magic-context/core/features/magic-context/session-project-backfill";
+import { inheritWorkline } from "@magic-context/core/features/magic-context/session-worklines";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import {
 	getOrCreateSessionMeta,
@@ -1986,6 +1987,26 @@ async function startPiMagicContextRuntime(
 		db,
 		signalPendingMarker: signalPiDeferredCompactionMarkerDrain,
 		onInherited: (sessionId) => prewarmPiTagSnapshot(db, sessionId, "pass"),
+		// A forked or cloned session takes over its parent's place in the project:
+		// same workline binding, same authorship record. Without this the fork
+		// would be unbound and see every lane, and what it writes would be shared.
+		// Runs on recognition, not on a successful copy: a fork with nothing else to
+		// inherit still takes over the lane.
+		onCloneRecognised: (sessionId, sourceSessionId) => {
+			if (sourceSessionId === sessionId) return;
+			const identity = resolveProjectIdentityForSession(process.cwd());
+			if (!identity) return;
+			const inherited = inheritWorkline({
+				projectPath: identity,
+				parentSessionId: sourceSessionId,
+				sessionId,
+			});
+			if (inherited) {
+				log(
+					`${PREFIX} clone-inheritance: workline '${inherited.workline}' inherited source=${sourceSessionId} dest=${sessionId}`,
+				);
+			}
+		},
 	};
 	registerPiCloneSessionTransitions(
 		pi.on.bind(pi) as unknown as PiCloneTransitionRegistrar,

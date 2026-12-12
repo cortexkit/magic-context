@@ -368,6 +368,29 @@ export function joinWorkline(args: {
     }).result;
 }
 
+/**
+ * A forked or cloned session takes over its parent's place in the project: same
+ * lane binding, same authorship record. Without this the fork would be unbound
+ * (project-wide view of every lane) and the memories it writes would be shared.
+ * Returns what was inherited, or null when the parent had nothing to pass on.
+ */
+export function inheritWorkline(args: {
+    projectPath: string;
+    parentSessionId: string;
+    sessionId: string;
+}): { workline: string; authored: boolean } | null {
+    const { projectPath, parentSessionId, sessionId } = args;
+    if (parentSessionId === sessionId) return null;
+    return mutate(projectPath, (entry) => {
+        const lane = entry.bindings[parentSessionId];
+        const authored = entry.authorLanes[parentSessionId];
+        if (!lane && !authored) return null;
+        if (lane) entry.bindings[sessionId] = lane;
+        if (authored) entry.authorLanes[sessionId] = authored;
+        return { workline: lane ?? authored, authored: Boolean(authored) };
+    }).result;
+}
+
 export function leaveWorkline(args: { projectPath: string; sessionId: string }): string {
     const { projectPath, sessionId } = args;
     return mutate(projectPath, (entry) => {

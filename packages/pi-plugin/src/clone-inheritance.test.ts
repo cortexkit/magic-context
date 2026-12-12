@@ -211,12 +211,15 @@ async function transitionFixture() {
 	await writeFile(file, '{"type":"session","id":"source"}\n');
 	const handlers = new Map<string, Parameters<PiCloneTransitionRegistrar>[1]>();
 	const logs: string[] = [];
+	const recognised: Array<[string, string]> = [];
 	registerPiCloneSessionTransitions(
 		(name, handler) => handlers.set(name, handler),
 		{
 			db: database,
 			signalPendingMarker: () => {},
 			writeLog: (line) => logs.push(line),
+			onCloneRecognised: (destination, source) =>
+				recognised.push([destination, source]),
 		},
 	);
 	const emit = async (name: string, reason: string, destination = "clone") => {
@@ -231,10 +234,22 @@ async function transitionFixture() {
 			},
 		);
 	};
-	return { database, logs, emit };
+	return { database, logs, emit, recognised };
 }
 
 describe("OMP clone transitions", () => {
+	it("a fork reports both session ids on recognition, before any state is copied", async () => {
+		const { emit, recognised } = await transitionFixture();
+		await emit("session_switch", "fork");
+		expect(recognised).toEqual([["clone", "source"]]);
+	});
+
+	it("resume, new and tree are not a clone: nothing is recognised", async () => {
+		const { emit, recognised } = await transitionFixture();
+		await emit("session_switch", "resume");
+		await emit("session_switch", "new");
+		expect(recognised).toEqual([]);
+	});
 	it("session_switch fork inherits retained tag gaps before the next context pass", async () => {
 		const { database, emit } = await transitionFixture();
 		await emit("session_switch", "fork");

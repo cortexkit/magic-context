@@ -6,6 +6,7 @@ import {
     applyWorkline,
     claimMemories,
     createWorklineVisibility,
+    inheritWorkline,
     joinWorkline,
     leaveWorkline,
     listWorklines,
@@ -187,6 +188,22 @@ describe.serial("session-worklines", () => {
     );
 
     it.serial(
+        "claim requires a bound session and assigns ids to its lane; release hands them back",
+        store((file) => {
+            expect(
+                applyWorkline({
+                    projectPath: "  ",
+                    sessionId: "s1",
+                    name: "lane",
+                    categories: FIVE,
+                }),
+            ).toContain("could not resolve the project identity");
+            // Refused before any write: the store file is never created.
+            expect(existsSync(file)).toBe(false);
+        }),
+    );
+
+    it.serial(
         "a blank project identity is refused and leaves no store key behind",
         store((file) => {
             expect(
@@ -199,6 +216,41 @@ describe.serial("session-worklines", () => {
             ).toContain("could not resolve the project identity");
             // Refused before any write: the store file is never created.
             expect(existsSync(file)).toBe(false);
+        }),
+    );
+
+    it.serial(
+        "a forked session inherits its parent's binding and authorship; a parent with neither passes nothing on",
+        store((file) => {
+            applyWorkline({
+                projectPath: PROJECT,
+                sessionId: "parent",
+                name: "lane",
+                categories: FIVE,
+            });
+            recordMemoryAuthorship({ projectPath: PROJECT, sessionId: "parent" });
+            expect(
+                inheritWorkline({
+                    projectPath: PROJECT,
+                    parentSessionId: "parent",
+                    sessionId: "child",
+                }),
+            ).toEqual({ workline: "lane", authored: true });
+            const entry = JSON.parse(readFileSync(file, "utf8")).projects[PROJECT];
+            expect(entry.bindings).toEqual({ parent: "lane", child: "lane" });
+            expect(entry.authorLanes).toEqual({ parent: "lane", child: "lane" });
+            // The parent leaving afterwards does not take the fork's binding with it.
+            leaveWorkline({ projectPath: PROJECT, sessionId: "parent" });
+            expect(resolveBoundWorkline(PROJECT, "child")?.name).toBe("lane");
+            // Nothing to inherit: no binding is invented.
+            expect(
+                inheritWorkline({
+                    projectPath: PROJECT,
+                    parentSessionId: "stranger",
+                    sessionId: "child2",
+                }),
+            ).toBeNull();
+            expect(resolveBoundWorkline(PROJECT, "child2")).toBeNull();
         }),
     );
 

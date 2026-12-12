@@ -48,6 +48,14 @@ export type PiCloneTransitionRegistrar = (
 ) => void;
 
 export interface PiCloneInheritanceDeps {
+	/**
+	 * Fires as soon as a fork/clone is recognised, with both session ids, before
+	 * any state is copied — even when the copy is skipped or fails. A forked
+	 * session takes over its parent's place in the project, so anything
+	 * session-keyed that should follow it (the workline binding) hooks here.
+	 */
+	onCloneRecognised?: (sessionId: string, sourceSessionId: string) => void;
+	/** Fires after the child's state was copied. */
 	onInherited?: (sessionId: string) => void;
 	db: ContextDatabase;
 	signalPendingMarker: (sessionId: string) => void;
@@ -653,6 +661,7 @@ function publishCloneCopy(
 	copy: CloneCopy,
 ): CopySessionStateForCloneResult | null {
 	const { sourceSessionId, destinationSessionId, isStartup, reason } = plan;
+	deps.onCloneRecognised?.(destinationSessionId, sourceSessionId);
 	if (copy.kind === "failure") {
 		logCloneFailure(
 			deps,
