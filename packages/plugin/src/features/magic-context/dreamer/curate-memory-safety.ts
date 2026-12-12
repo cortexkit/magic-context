@@ -6,7 +6,7 @@ import { isDirectiveShapedProjectRule } from "./memory-claim-safety";
 const PROJECT_SCOPED_CATEGORIES: ReadonlySet<string> = new Set(V2_MEMORY_CATEGORIES);
 const USER_PROFILE_REFERENCE = /\buser(?:[\s_-]+)(?:profile|preferences?)\b|\bU\d+\b/i;
 
-export type CurateMutationVerdict = "archive" | "update";
+export type CurateMutationVerdict = "archive" | "update" | "merge";
 const CURATE_SAFETY_REFUSAL_REASONS = [
     "missing-active-same-category-successor",
     "user-profile-is-not-project-memory",
@@ -22,10 +22,10 @@ export function parseCurateSafetyRefusal(
     action: unknown,
     output: string,
 ): CurateSafetyRefusalReason[] | null {
-    if (action !== "archive" && action !== "update") return null;
+    if (action !== "archive" && action !== "update" && action !== "merge") return null;
     // The first line carries the verdict; later lines tell the model how to proceed.
     const refusal =
-        /^Skipped (archive|update) for memory \[ID: -?\d+(?:, -?\d+)*\]: curate safety refusal \(([a-z,-]+)\); refused=[1-9]\d*\.$/.exec(
+        /^Skipped (archive|update|merge) for memory \[ID: -?\d+(?:, -?\d+)*\]: curate safety refusal \(([a-z,-]+)\); refused=[1-9]\d*\.$/.exec(
             output.split("\n", 1)[0] ?? "",
         );
     if (refusal?.[1] !== action || !refusal[2]) return null;
@@ -68,17 +68,21 @@ function isSurvivingConsolidationTarget(
     );
 }
 
-export function assessCurateMutationSafety(args: {
-    memory: Memory;
-    verdict: CurateMutationVerdict;
-    reason?: string;
-    replacementContent?: string;
-    successor: Memory | null;
-    projectIdentity: (memory: Memory) => string;
-}): CurateSafetyRefusal | null {
-    const { memory, successor, verdict } = args;
+export function assessCurateMutationSafety(
+    args: { memory: Memory } & (
+        | { verdict: "merge" }
+        | {
+              verdict: "archive" | "update";
+              reason?: string;
+              replacementContent?: string;
+              successor: Memory | null;
+              projectIdentity: (memory: Memory) => string;
+          }
+    ),
+): CurateSafetyRefusal | null {
+    const { memory, verdict } = args;
     if (verdict === "archive") {
-        if (!isSurvivingConsolidationTarget(memory, successor, args.projectIdentity)) {
+        if (!isSurvivingConsolidationTarget(memory, args.successor, args.projectIdentity)) {
             return {
                 memoryId: memory.id,
                 verdict,
@@ -110,7 +114,7 @@ export function assessCurateMutationSafety(args: {
         const replacementChars = args.replacementContent?.trim().length ?? 0;
         if (
             replacementChars * 2 < originalChars &&
-            !isSurvivingConsolidationTarget(memory, successor, args.projectIdentity)
+            !isSurvivingConsolidationTarget(memory, args.successor, args.projectIdentity)
         ) {
             return {
                 memoryId: memory.id,
@@ -123,6 +127,37 @@ export function assessCurateMutationSafety(args: {
     }
 
     return null;
+}
+
+export function formatCurateSafetyRefusal(
+    verdict: CurateMutationVerdict,
+    refusals: readonly CurateSafetyRefusal[],
+    count: number,
+): string {
+    const memoryIds = refusals.map((refusal) => refusal.memoryId).join(", ");
+    const reasons = [...new Set(refusals.map((refusal) => refusal.reason))].join(",");
+    return `Skipped ${verdict} for memory [ID: ${memoryIds}]: curate safety refusal (${reasons}); refused=${count}.`;
+}
+
+export function preflightCurateMerge(sources: readonly Memory[], sessionId: string): string | null {
+    // A reused canonical is still a source: merging can change its content and lineage.
+    const refusals = sources.flatMap((memory) => {
+        const refusal = assessCurateMutationSafety({ memory, verdict: "merge" });
+        return refusal ? [refusal] : [];
+    });
+    if (refusals.length === 0) return null;
+
+    let count = 0;
+    const guidance: string[] = [];
+    for (const refusal of refusals) {
+        count = recordCurateSafetyRefusal(sessionId, refusal);
+        if (curateSafetyRefusalsForMemory(sessionId, refusal.memoryId) >= 3) {
+            guidance.push(
+                `Memory [ID: ${refusal.memoryId}] is left as it is for this run. Do not try it again.`,
+            );
+        }
+    }
+    return [formatCurateSafetyRefusal("merge", refusals, count), ...guidance].join("\n");
 }
 
 export function recordCurateSafetyRefusal(sessionId: string, refusal: CurateSafetyRefusal): number {

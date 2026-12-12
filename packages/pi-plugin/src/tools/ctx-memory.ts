@@ -40,6 +40,8 @@ import {
 } from "@magic-context/core/features/magic-context/dreamer/curate-category-rotation";
 import {
 	assessCurateMutationSafety,
+	formatCurateSafetyRefusal,
+	preflightCurateMerge,
 	recordCurateSafetyRefusal,
 } from "@magic-context/core/features/magic-context/dreamer/curate-memory-safety";
 import {
@@ -597,15 +599,7 @@ export function createCtxMemoryTool(
 							for (const refusal of refusals) {
 								refused = recordCurateSafetyRefusal(sessionId, refusal);
 							}
-							const memoryIds = refusals
-								.map((refusal) => refusal.memoryId)
-								.join(", ");
-							const reasons = [
-								...new Set(refusals.map((refusal) => refusal.reason)),
-							].join(",");
-							return ok(
-								`Skipped ${verdict} for memory [ID: ${memoryIds}]: curate safety refusal (${reasons}); refused=${refused}.`,
-							);
+							return ok(formatCurateSafetyRefusal(verdict, refusals, refused));
 						}
 					}
 				}
@@ -850,6 +844,11 @@ export function createCtxMemoryTool(
 					return err(
 						"Error: A valid category is required when action is 'merge'.",
 					);
+				}
+
+				if (dreamerAllowed) {
+					const refusal = preflightCurateMerge(sourceMemories, sessionId);
+					if (refusal) return ok(refusal);
 				}
 
 				const normalizedHash = computeNormalizedHash(content);

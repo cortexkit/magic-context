@@ -2134,6 +2134,99 @@ describe("createCtxMemoryTools", () => {
     });
 
     describe("#given merge action", () => {
+        const projectPath = "/repo/project";
+        const category = "PROJECT_RULES";
+        const directive = "Always check the backup before deploying.";
+        const fact = "The deployment job reads the backup manifest.";
+        const mergedFact = "The deployment job reads and validates the backup manifest.";
+        const seed = (content: string) => insertMemory(db, { projectPath, category, content });
+
+        it.each([
+            "first",
+            "last",
+            "canonical",
+        ] as const)("refuses automated merge with a protected source as %s", async (position) => {
+            const rule = seed(directive);
+            const ordinary = seed(fact);
+            const ids = position === "first" ? [rule.id, ordinary.id] : [ordinary.id, rule.id];
+            const context = dreamerToolContext(projectPath, `ses-curate-merge-${position}`);
+
+            const result = await tools.ctx_memory.execute(
+                {
+                    action: "merge",
+                    ids,
+                    content: position === "canonical" ? directive.toUpperCase() : mergedFact,
+                },
+                context,
+            );
+
+            expect(result).toBe(
+                `Skipped merge for memory [ID: ${rule.id}]: curate safety refusal (directive-shaped-project-rule); refused=1.`,
+            );
+            expect(getMemoryById(db, rule.id)).toEqual(rule);
+            expect(getMemoryById(db, ordinary.id)).toEqual(ordinary);
+            expect(getMemoriesByProject(db, projectPath)).toHaveLength(2);
+            expect(getMutationRows(db, projectPath, ids)).toEqual([]);
+            expect(takeCurateSafetyRefusalCount(context.sessionID)).toBe(1);
+        });
+
+        it("counts refused automated merge sources with update and archive refusals", async () => {
+            const rule = seed(directive);
+            const otherRule = seed("Never deploy without review.");
+            const ordinary = seed(fact);
+            const context = dreamerToolContext(projectPath, "ses-curate-merge-accounting");
+            for (const [action, refused] of [
+                ["update", 1],
+                ["archive", 2],
+            ] as const) {
+                const output = await tools.ctx_memory.execute(
+                    { action, ids: [rule.id], content: fact, superseded_by: ordinary.id },
+                    context,
+                );
+                expect(output).toContain(`refused=${refused}.`);
+            }
+            const result = String(
+                await tools.ctx_memory.execute(
+                    {
+                        action: "merge",
+                        ids: [rule.id, ordinary.id, otherRule.id],
+                        content: mergedFact,
+                    },
+                    context,
+                ),
+            );
+            expect(result).toBe(
+                `Skipped merge for memory [ID: ${rule.id}, ${otherRule.id}]: curate safety refusal (directive-shaped-project-rule); refused=4.\n` +
+                    `Memory [ID: ${rule.id}] is left as it is for this run. Do not try it again.`,
+            );
+            expect(parseCurateSafetyRefusal("merge", result)).toEqual([
+                "directive-shaped-project-rule",
+            ]);
+            expect(takeCurateSafetyRefusalCount(context.sessionID)).toBe(4);
+        });
+
+        it.each([DREAMER_AGENT, "general"])("allows an unblocked merge for %s", async (agent) => {
+            const first = seed(
+                agent === DREAMER_AGENT ? "The deployment job reads backups." : directive,
+            );
+            const second = seed(fact);
+
+            const result = await tools.ctx_memory.execute(
+                { action: "merge", ids: [first.id, second.id], content: mergedFact },
+                toolContext("ses-project-rule-merge", agent),
+            );
+
+            expect(result).toContain("Merged memories");
+            const [canonical] = getMemoriesByProject(db, projectPath);
+            expect(canonical?.content).toBe(mergedFact);
+            for (const memory of [first, second]) {
+                expect(getMemoryById(db, memory.id)).toMatchObject({
+                    status: "archived",
+                    supersededByMemoryId: canonical?.id,
+                });
+            }
+        });
+
         it("creates a canonical merged memory and archives source memories", async () => {
             const first = insertMemory(db, {
                 projectPath: "/repo/project",

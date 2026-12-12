@@ -1,9 +1,14 @@
 import { describe, expect, it } from "bun:test";
+import {
+	parseCurateSafetyRefusal,
+	takeCurateSafetyRefusalCount,
+} from "@magic-context/core/features/magic-context/dreamer/curate-memory-safety";
 import { writeTaskStateJson } from "@magic-context/core/features/magic-context/dreamer/storage-task-schedule";
 import { V2_MEMORY_CATEGORIES } from "@magic-context/core/features/magic-context/memory/constants";
 import { _resetProjectEmbeddingRegistryForTests } from "@magic-context/core/features/magic-context/memory/embedding";
 import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
+	getMemoriesByProject,
 	getMemoryById,
 	insertMemory,
 } from "@magic-context/core/features/magic-context/memory/storage-memory";
@@ -1113,6 +1118,143 @@ describe("createCtxMemoryTool", () => {
 		} finally {
 			closeQuietly(db);
 		}
+	});
+
+	describe("automated merge safety", () => {
+		const directive = "Always check the backup before deploying.";
+		const fact = "The deployment job reads the backup manifest.";
+		const mergedFact =
+			"The deployment job reads and validates the backup manifest.";
+		function setupMerge(allowDreamerActions = true) {
+			const db = createTestDb();
+			const sessionId = "ses-curate-merge";
+			const ctx = fakeContext(sessionId);
+			const projectIdentity = resolveProjectIdentity(ctx.cwd);
+			const tool = createCtxMemoryTool({
+				db,
+				embeddingEnabled: false,
+				allowDreamerActions,
+			});
+			const seed = (content: string) =>
+				insertMemory(db, {
+					projectPath: projectIdentity,
+					category: "PROJECT_RULES",
+					content,
+				});
+			const execute = async (params: Parameters<typeof tool.execute>[1]) => {
+				const result = await tool.execute(
+					"call-merge-safety",
+					params,
+					ctx.signal,
+					undefined,
+					ctx as never,
+				);
+				expect(result.isError).toBeUndefined();
+				return result.content[0]?.text ?? "";
+			};
+			return { db, sessionId, projectIdentity, seed, execute };
+		}
+
+		it.each([
+			"first",
+			"last",
+			"canonical",
+		] as const)("refuses automated merge with a protected source as %s", async (position) => {
+			const { db, sessionId, projectIdentity, seed, execute } = setupMerge();
+			try {
+				const rule = seed(directive);
+				const ordinary = seed(fact);
+				const ids =
+					position === "first"
+						? [rule.id, ordinary.id]
+						: [ordinary.id, rule.id];
+				const result = await execute({
+					action: "merge",
+					ids,
+					content:
+						position === "canonical" ? directive.toUpperCase() : mergedFact,
+				});
+
+				expect(result).toBe(
+					`Skipped merge for memory [ID: ${rule.id}]: curate safety refusal (directive-shaped-project-rule); refused=1.`,
+				);
+				expect(getMemoryById(db, rule.id)).toEqual(rule);
+				expect(getMemoryById(db, ordinary.id)).toEqual(ordinary);
+				expect(getMemoriesByProject(db, projectIdentity)).toHaveLength(2);
+				expect(
+					getMemoryMutationsForRender(db, projectIdentity, 0, ids),
+				).toEqual([]);
+				expect(takeCurateSafetyRefusalCount(sessionId)).toBe(1);
+			} finally {
+				closeQuietly(db);
+			}
+		});
+
+		it("counts refused automated merge sources with update and archive refusals", async () => {
+			const { db, sessionId, seed, execute } = setupMerge();
+			try {
+				const rule = seed(directive);
+				const otherRule = seed("Never deploy without review.");
+				const ordinary = seed(fact);
+				for (const [action, refused] of [
+					["update", 1],
+					["archive", 2],
+				] as const) {
+					const result = await execute({
+						action,
+						ids: [rule.id],
+						content: fact,
+						superseded_by: ordinary.id,
+					});
+					expect(result).toContain(`refused=${refused}.`);
+				}
+				const result = await execute({
+					action: "merge",
+					ids: [rule.id, ordinary.id, otherRule.id],
+					content: mergedFact,
+				});
+				expect(result).toBe(
+					`Skipped merge for memory [ID: ${rule.id}, ${otherRule.id}]: curate safety refusal (directive-shaped-project-rule); refused=4.\n` +
+						`Memory [ID: ${rule.id}] is left as it is for this run. Do not try it again.`,
+				);
+				expect(parseCurateSafetyRefusal("merge", result)).toEqual([
+					"directive-shaped-project-rule",
+				]);
+				expect(takeCurateSafetyRefusalCount(sessionId)).toBe(4);
+			} finally {
+				closeQuietly(db);
+			}
+		});
+
+		it.each([
+			true,
+			false,
+		])("allows an unblocked merge with dreamer actions=%s", async (dreamer) => {
+			const { db, projectIdentity, seed, execute } = setupMerge(dreamer);
+			try {
+				const first = seed(
+					dreamer ? "The deployment job reads backups." : directive,
+				);
+				const second = seed(fact);
+				const result = await execute({
+					action: "merge",
+					ids: [first.id, second.id],
+					content: mergedFact,
+				});
+
+				expect(result).toContain("Merged memories");
+				const [canonical] = getMemoriesByProject(db, projectIdentity);
+				expect(canonical?.content).toBe(mergedFact);
+				for (const memory of [first, second]) {
+					expect(getMemoryById(db, memory.id)).toMatchObject({
+						status: "archived",
+						supersededByMemoryId: canonical?.id,
+					});
+				}
+			} finally {
+				closeQuietly(db);
+			}
+		});
 	});
 
 	describe("get action", () => {

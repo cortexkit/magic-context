@@ -8,6 +8,8 @@ import {
 import {
     assessCurateMutationSafety,
     curateSafetyRefusalsForMemory,
+    formatCurateSafetyRefusal,
+    preflightCurateMerge,
     recordCurateSafetyRefusal,
 } from "../../features/magic-context/dreamer/curate-memory-safety";
 import {
@@ -345,8 +347,6 @@ function preflightCurateMutation(args: {
             steer = true;
         }
     }
-    const memoryIds = refusals.map((refusal) => refusal.memoryId).join(", ");
-    const reasons = [...new Set(refusals.map((refusal) => refusal.reason))].join(",");
     const guidance = [
         ...(steer
             ? [`Use ${CTX_MEMORY_CURATE_TOOL_NAME} to name the survivor with superseded_by.`]
@@ -356,10 +356,7 @@ function preflightCurateMutation(args: {
         ),
     ];
     return {
-        skip: [
-            `Skipped ${params.action} for memory [ID: ${memoryIds}]: curate safety refusal (${reasons}); refused=${refused}.`,
-            ...guidance,
-        ].join("\n"),
+        skip: [formatCurateSafetyRefusal(params.action, refusals, refused), ...guidance].join("\n"),
         successor,
     };
 }
@@ -828,6 +825,11 @@ function createCtxMemoryTool(
                     getValidatedCategory(args.category) ?? sourceMemories[0]?.category ?? null;
                 if (!category) {
                     return "Error: A valid category is required when action is 'merge'.";
+                }
+
+                if (toolContext.agent === DREAMER_AGENT) {
+                    const refusal = preflightCurateMerge(sourceMemories, toolContext.sessionID);
+                    if (refusal) return refusal;
                 }
 
                 const normalizedHash = computeNormalizedHash(content);
