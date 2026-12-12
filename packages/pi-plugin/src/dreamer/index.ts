@@ -53,6 +53,8 @@ export interface PiDreamerOptions {
 	/** Resolved runnable DreamerConfig from loadPiConfig(). When disable=true, the caller does not register. */
 	config: DreamerConfig;
 	modelRegistry?: { find(provider: string, modelId: string): unknown };
+	/** The host's explicit history directory; null means the native nested tree. */
+	sessionDir?: string | null;
 	sampleDreamRun?: () => {
 		dreamerConfig?: DreamerConfig;
 		mural?: { enabled: boolean };
@@ -315,6 +317,9 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 	let cleanup: (() => void) | undefined;
 	let cancelled = false;
 	const modelRegistry = opts.modelRegistry;
+	// This owner can switch sessions without replacing the project timer.
+	const scheduledSessionDir = () =>
+		owners.get(opts.registrationOwner)?.sessionDir;
 	void startDreamScheduleTimerFn({
 		directory: opts.projectDir,
 		projectIdentity: opts.projectIdentity,
@@ -339,11 +344,15 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 			new PiRetrospectiveRawProvider({
 				projectCwd: opts.projectDir,
 				contextDb: opts.db,
+				sessionDir: scheduledSessionDir(),
 			}),
 		// SCHEDULED refresh-primers likewise needs the Pi JSONL factory so its
 		// open-book seed renders raw U:/TC: lines; without it the scheduled task
 		// silently ran closed-book (the manual /ctx-dream path already wires this).
-		primerRawProviderFactory: createPiPrimerRawProviderFactory(),
+		primerRawProviderFactory: (sessionId) =>
+			createPiPrimerRawProviderFactory({ sessionDir: scheduledSessionDir() })(
+				sessionId,
+			),
 	}).then((timerCleanup) => {
 		if (cancelled) {
 			// A stale registration must release its timer resource even when a newer
@@ -422,8 +431,11 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 				retrospectiveRawProvider: new PiRetrospectiveRawProvider({
 					projectCwd: manualOpts.projectDir,
 					contextDb: manualOpts.db,
+					sessionDir: manualOpts.sessionDir,
 				}),
-				primerRawProviderFactory: createPiPrimerRawProviderFactory(),
+				primerRawProviderFactory: createPiPrimerRawProviderFactory({
+					sessionDir: manualOpts.sessionDir,
+				}),
 				userMemoryCollectionEnabled: userMemoryCollectionEnabled(dreamerConfig),
 				ensureProjectRegistered: ensureProjectRegisteredFromPiDirectory,
 				language: manualOpts.language,

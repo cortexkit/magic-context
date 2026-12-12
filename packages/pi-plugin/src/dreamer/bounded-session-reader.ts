@@ -241,11 +241,13 @@ export async function* asyncSessionEntries(
 async function* asyncSessionFiles(
 	directory: string,
 	nested: boolean,
+	onOpenError?: (error: unknown) => void,
 ): AsyncGenerator<string> {
 	let dir: Awaited<ReturnType<typeof opendir>>;
 	try {
 		dir = await opendir(directory);
-	} catch {
+	} catch (error) {
+		onOpenError?.(error);
 		return;
 	}
 	for await (const entry of dir) {
@@ -259,8 +261,9 @@ async function* asyncSessionFiles(
 export async function* asyncSessionHeaders(
 	directory: string,
 	nested: boolean,
+	onOpenError?: (error: unknown) => void,
 ): AsyncGenerator<Record<string, unknown> & { path: string }> {
-	for await (const path of asyncSessionFiles(directory, nested)) {
+	for await (const path of asyncSessionFiles(directory, nested, onOpenError)) {
 		try {
 			for await (const line of asyncLines(path)) {
 				const header = record(JSON.parse(line));

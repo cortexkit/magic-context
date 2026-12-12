@@ -1881,7 +1881,10 @@ async function startPiMagicContextRuntime(
 
 	function syncDreamerProjectRegistration(
 		current: ResolvedPiProjectDeps,
-		modelRegistry?: { find(provider: string, modelId: string): unknown },
+		ctx: {
+			modelRegistry?: { find(provider: string, modelId: string): unknown };
+			sessionManager?: unknown;
+		},
 	): void {
 		if (sessionShuttingDown) return;
 		// No identity means this directory is not a project (for example the home
@@ -1900,13 +1903,24 @@ async function startPiMagicContextRuntime(
 			});
 			return;
 		}
+		// Pi exposes the concrete manager at runtime. getSessionDir() alone also
+		// returns the current project's native folder, not the nested history root.
+		const manager = ctx.sessionManager as
+			| { getCustomSessionDir?: () => string | undefined }
+			| undefined;
+		const sessionDir =
+			PI_HARNESS_KIND === "pi" &&
+			typeof manager?.getCustomSessionDir === "function"
+				? (manager.getCustomSessionDir() ?? null)
+				: undefined;
 		registerPiDreamerProject({
 			db,
 			projectDir: current.projectDir,
 			projectIdentity: current.projectIdentity,
 			registrationOwner: dreamerRegistrationOwner,
 			config: timerConfig,
-			modelRegistry,
+			modelRegistry: ctx.modelRegistry,
+			sessionDir,
 			sampleDreamRun: () => {
 				const fresh = liveReaderFor(current.projectDir, current.config).poll()
 					.effective;
@@ -2019,7 +2033,7 @@ async function startPiMagicContextRuntime(
 		activeModelRegistry = ctx.modelRegistry;
 		activeModelChainContext = ctx;
 		reportPiModelChains(ctx, current);
-		if (ctx.hasUI) syncDreamerProjectRegistration(current, ctx.modelRegistry);
+		if (ctx.hasUI) syncDreamerProjectRegistration(current, ctx);
 		const activation = syncCtxMemoryToolEnabled(
 			pi,
 			current.config.memory.enabled,
@@ -2362,10 +2376,7 @@ async function startPiMagicContextRuntime(
 		onProjectSeen: (identity) => seenDreamerProjectIdentities.add(identity),
 		ensureRegistered: (ctx) => {
 			if ((ctx as typeof ctx & { hasUI?: boolean }).hasUI)
-				syncDreamerProjectRegistration(
-					resolveCurrentProjectDeps(ctx),
-					ctx.modelRegistry,
-				);
+				syncDreamerProjectRegistration(resolveCurrentProjectDeps(ctx), ctx);
 		},
 		registrationOwner: dreamerRegistrationOwner,
 	});
@@ -2487,10 +2498,7 @@ async function startPiMagicContextRuntime(
 				activeModelRegistry = ctx.modelRegistry;
 				activeModelChainContext = ctx;
 				if (ctx.hasUI)
-					syncDreamerProjectRegistration(
-						effectiveProjectDeps,
-						ctx.modelRegistry,
-					);
+					syncDreamerProjectRegistration(effectiveProjectDeps, ctx);
 			} catch (err) {
 				warn("before_agent_start: dreamer registration sync threw:", err);
 			}

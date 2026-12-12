@@ -909,6 +909,7 @@ const TEMPLATE_DATA = [
 "[magic-context] registered auto-search hint: DISABLED (memory.auto_search.enabled=false)",
 "[magic-context] registered dreamer: DISABLED (dreamer.disable=true or no dreamer config)",
 "[magic-context] v2 hidden output subscription ended unexpectedly; retrying while watched",
+"[pi-session-history] The explicit Pi session directory does not exist; no sessions found",
 "latest-turn thinking recovery: refused locally (the thinking removal could not be saved)",
 "retired instruction rows: value from the checkpoint not saved; a later pass tries again:",
 "v2 refusal: interrupting the turn before the provider request arm=checkpoint-over-window",

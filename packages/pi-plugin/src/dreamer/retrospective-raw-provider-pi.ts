@@ -9,11 +9,8 @@ import { readSessionActivity } from "@magic-context/core/features/magic-context/
 import { cleanUserText } from "@magic-context/core/hooks/magic-context/read-session-chunk";
 import { sameProjectDirectory } from "@magic-context/core/shared/project-directory-key";
 import type { Database } from "@magic-context/core/shared/sqlite";
-import {
-	asyncSessionEntries,
-	asyncSessionHeaders,
-} from "./bounded-session-reader";
-import { defaultPiSessionHeaders } from "./pi-session-history";
+import { asyncSessionEntries } from "./bounded-session-reader";
+import { piSessionHeaders } from "./pi-session-history";
 
 interface PiSessionInfoLike {
 	id?: unknown;
@@ -37,7 +34,7 @@ interface PiUserMessageLike {
 export interface PiRetrospectiveRawProviderDeps {
 	projectCwd: string;
 	contextDb?: Database;
-	sessionDir?: string;
+	sessionDir?: string | null;
 	listSessions?: (sessionDir?: string) => unknown[] | Promise<unknown[]>;
 	loadEntriesFromFile?: (filePath: string) => unknown[] | Promise<unknown[]>;
 }
@@ -50,12 +47,12 @@ export class PiRetrospectiveRawProvider implements RetrospectiveRawProvider {
 	async listProjectSessions(
 		_projectIdentity: string,
 	): Promise<RetrospectiveProjectSession[]> {
-		const directory = this.deps.sessionDir;
 		const sessions = this.deps.listSessions
-			? await this.deps.listSessions(directory)
-			: directory
-				? asyncSessionHeaders(directory, false)
-				: defaultPiSessionHeaders();
+			? await this.deps.listSessions(this.deps.sessionDir ?? undefined)
+			: piSessionHeaders(this.deps.sessionDir);
+		const subagent = this.deps.contextDb?.prepare(
+			"SELECT is_subagent FROM session_meta WHERE session_id = ?",
+		);
 		const projectCwd = this.deps.projectCwd;
 		const result: RetrospectiveProjectSession[] = [];
 		this.sessionPathById.clear();
@@ -80,6 +77,10 @@ export class PiRetrospectiveRawProvider implements RetrospectiveRawProvider {
 					? info.modified
 					: undefined;
 			if (this.deps.contextDb && activity === undefined) continue;
+			const meta = subagent?.get(info.id) as
+				| { is_subagent: number }
+				| undefined;
+			if (meta?.is_subagent === 1) continue;
 			this.sessionPathById.set(info.id, info.path);
 			result.push({
 				sessionId: info.id,

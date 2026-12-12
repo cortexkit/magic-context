@@ -1,7 +1,7 @@
 import type { Dirent, Stats } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getHarness } from "@magic-context/core/shared/harness";
 import { log } from "@magic-context/core/shared/logger";
@@ -15,6 +15,7 @@ import {
 } from "./pi-session-api";
 
 const SESSION_FOLDER = "sessions";
+const reportedMissingSessionDirs = new Set<string>();
 
 function normalizePiPath(input: string): string {
 	if (
@@ -148,8 +149,29 @@ async function* fileSessionHeaders(
 	}
 }
 
-/** Keep bounded header discovery for raw providers even when the SDK resolves. */
-export async function* defaultPiSessionHeaders() {
+/** Use the host's decision if known (null means native storage). */
+export async function* piSessionHeaders(sessionDir?: string | null) {
+	const explicitDir =
+		sessionDir === undefined && getHarness() === "pi"
+			? process.env.PI_CODING_AGENT_SESSION_DIR
+			: sessionDir;
+	if (explicitDir) {
+		const directory = resolve(normalizePiPath(explicitDir));
+		yield* asyncSessionHeaders(directory, false, (error) => {
+			if (
+				(error as NodeJS.ErrnoException).code === "ENOENT" &&
+				!reportedMissingSessionDirs.has(directory)
+			) {
+				reportedMissingSessionDirs.add(directory);
+				log(
+					"[pi-session-history] The explicit Pi session directory does not exist; no sessions found",
+				);
+			}
+		});
+		return;
+	}
+
+	// Keep bounded header discovery for native storage even when the SDK resolves.
 	let sdk: { getAgentDir?: () => string };
 	try {
 		sdk = (await resolvePiCodingAgentModule()) as typeof sdk;
