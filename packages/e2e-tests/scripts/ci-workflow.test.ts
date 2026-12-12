@@ -141,6 +141,8 @@ test("same-run artifact downloads retry transient failures and guard consumers",
         "ci.yml:e2e-rust-hermetic",
         "ci.yml:rust-mc-module-lib",
         "ci.yml:rust-raw-replay-review",
+        "ck-mc-release.yml:assemble",
+        "ck-mc-release.yml:publish",
         "release.yml:e2e-rust-hermetic",
     ]);
     for (const { workflow: current } of allWorkflowDocuments) {
