@@ -807,7 +807,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest@0.9.138
+          tool: cargo-nextest@0.9.152
       - name: Compile the complete lib once and prove inventory equality
         run: bash scripts/ci/rust-lib-archive-compile-the-complete-lib-once-and-prove-inventory-equality.sh
       - name: Publish CI artifact
@@ -833,7 +833,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest@0.9.138
+          tool: cargo-nextest@0.9.152
       - uses: ./.github/actions/wait-ci-artifact
         id: archive
         with:

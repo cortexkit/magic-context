@@ -29,7 +29,7 @@ function host(overrides: Partial<ToolHost> = {}) {
             calls.push([...args]);
             if (args[0] === "node") return { code: 0, stdout: "v24.21.0\n", stderr: "" };
             if (args[0] === "cargo")
-                return { code: 0, stdout: "cargo-nextest 0.9.138\n", stderr: "" };
+                return { code: 0, stdout: "cargo-nextest 0.9.152\n", stderr: "" };
             if (args[0] === "ldd")
                 return { code: 0, stdout: "libtirpc.so.3 => /lib/libtirpc.so.3\n", stderr: "" };
             return { code: 0, stdout: "", stderr: "lsof version information: revision: 4.95.0\n" };
