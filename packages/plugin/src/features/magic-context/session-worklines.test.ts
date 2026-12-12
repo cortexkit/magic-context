@@ -171,9 +171,9 @@ describe.serial("session-worklines", () => {
             expect(claimMemories({ directory: PROJECT, sessionId: "s1", ids: [1, 2] })).toContain(
                 "Assigned 2 memories to workline 'lane'",
             );
-            expect(releaseMemories({ directory: PROJECT, ids: [1, 2, 3] })).toContain(
-                "Released 2 of 3",
-            );
+            expect(
+                releaseMemories({ directory: PROJECT, sessionId: "s1", ids: [1, 2, 3] }),
+            ).toContain("Released 2 of 3");
             expect(releaseMemories({ directory: PROJECT, ids: [1] })).toContain("Released 0 of 1");
         }),
     );
@@ -518,9 +518,18 @@ describe.serial("session-worklines", () => {
                 expect(createWorklineVisibility(resolveBoundWorkline(PROJECT, "s2"))(written)).toBe(
                     true,
                 );
-                expect(releaseMemories({ directory: PROJECT, ids: [21] })).toContain(
-                    "Released 1 of 1",
-                );
+                // Only the lane holding the claim may release it: lane "one"
+                // cannot free lane "two"'s claim, and an unbound session cannot either.
+                expect(
+                    releaseMemories({ directory: PROJECT, sessionId: "s1", ids: [21] }),
+                ).toContain("belongs to workline 'two', not 'one'");
+                expect(
+                    releaseMemories({ directory: PROJECT, sessionId: "s-out", ids: [21] }),
+                ).toContain("this session is not bound to it");
+                expect(worklineOwningMemory(PROJECT, written)).toBe("two");
+                expect(
+                    releaseMemories({ directory: PROJECT, sessionId: "s2", ids: [21] }),
+                ).toContain("Released 1 of 1");
                 expect(worklineOwningMemory(PROJECT, written)).toBe("one");
                 expect(createWorklineVisibility(resolveBoundWorkline(PROJECT, "s1"))(written)).toBe(
                     true,
@@ -788,6 +797,28 @@ describe.serial("session-worklines", () => {
                     "A",
                     "B",
                 ]);
+            }),
+        );
+    });
+
+    describe("no-op changes do not touch the store", () => {
+        it(
+            "a binding probe and a release of unclaimed ids leave the file byte-identical",
+            store((file) => {
+                applyWorkline({
+                    directory: PROJECT,
+                    sessionId: "s1",
+                    name: "one",
+                    categories: FIVE,
+                });
+                const before = readFileSync(file, "utf8");
+                expect(claimMemories({ directory: PROJECT, sessionId: "s1", ids: [] })).toContain(
+                    "nothing to claim",
+                );
+                expect(
+                    releaseMemories({ directory: PROJECT, sessionId: "s1", ids: [1, 2] }),
+                ).toContain("Released 0 of 2");
+                expect(readFileSync(file, "utf8")).toBe(before);
             }),
         );
     });

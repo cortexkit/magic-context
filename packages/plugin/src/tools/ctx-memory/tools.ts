@@ -249,7 +249,8 @@ function queueMemoryEmbedding(args: {
 
 function getValidatedCategory(
     category: string | undefined,
-    accepted?: ReadonlySet<string>,
+    accepted: ReadonlySet<string>,
+    confined = true,
 ): MemoryCategory | null {
     const trimmedCategory = category?.trim();
 
@@ -262,23 +263,37 @@ function getValidatedCategory(
     }
 
     // A workline category is writable only by a session bound to a lane naming
-    // it; the dreamer and callers that pass no set accept every category.
-    if (accepted && !accepted.has(trimmedCategory)) {
+    // it; the dreamer, which maintains every lane, is not confined.
+    if (confined && !accepted.has(trimmedCategory)) {
         return null;
     }
 
     return trimmedCategory;
 }
 
-/** The categories a session may write: the default twelve plus its lane's five. */
+/**
+ * The categories a session may write. A bound session: the default twelve plus
+ * its lane's five. An unbound session: the default twelve only. Never "anything":
+ * the set is smallest where identity is weakest, so a call with no directory or
+ * session cannot smuggle a lane category in.
+ */
 function acceptedCategoriesFor(
     directory: string | undefined,
     sessionId: string | undefined,
-): ReadonlySet<string> | undefined {
-    if (!directory || !sessionId) return undefined;
+): ReadonlySet<string> {
+    if (!directory || !sessionId) return MEMORY_CATEGORIES;
     const bound = resolveBoundWorkline(directory, sessionId);
     if (!bound) return MEMORY_CATEGORIES;
     return new Set([...MEMORY_CATEGORIES, ...bound.workline.categories]);
+}
+
+/**
+ * Whether a caller is confined to `accepted`. The dreamer maintains every lane
+ * and has none of its own, so it may write any category (it is gated by the
+ * runtime agent check before any action runs).
+ */
+function confinedToAccepted(toolContext: { agent?: string }): boolean {
+    return toolContext.agent !== DREAMER_AGENT;
 }
 
 function getDisabledMessage(): string {
@@ -631,9 +646,13 @@ function createCtxMemoryTool(
                     toolContext.directory,
                     toolContext.sessionID,
                 );
-                const category = getValidatedCategory(rawCategory, accepted);
+                const category = getValidatedCategory(
+                    rawCategory,
+                    accepted,
+                    confinedToAccepted(toolContext),
+                );
                 if (!category) {
-                    return `Error: Unknown memory category '${rawCategory}'. Use one of: ${[...(accepted ?? MEMORY_CATEGORIES)].join(", ")}.`;
+                    return `Error: Unknown memory category '${rawCategory}'. Use one of: ${[...accepted].join(", ")}.`;
                 }
 
                 const existingMemory = getMemoryByHash(
@@ -738,11 +757,26 @@ function createCtxMemoryTool(
                 }
 
                 const normalizedHash = computeNormalizedHash(content);
-                const targetCategory =
-                    args.category &&
-                    (V2_MEMORY_CATEGORIES as readonly string[]).includes(args.category)
-                        ? (args.category as MemoryCategory)
-                        : memory.category;
+                // A recategorization is honoured only into a category this
+                // caller may write; any other request is refused, never silently
+                // dropped (Pi refuses the same way).
+                let targetCategory: MemoryCategory = memory.category;
+                const requestedCategory = args.category?.trim();
+                if (requestedCategory && requestedCategory !== memory.category) {
+                    const accepted = acceptedCategoriesFor(
+                        toolContext.directory,
+                        toolContext.sessionID,
+                    );
+                    const validated = getValidatedCategory(
+                        requestedCategory,
+                        accepted,
+                        confinedToAccepted(toolContext),
+                    );
+                    if (!validated) {
+                        return `Error: Unknown memory category '${requestedCategory}'. Use one of: ${[...accepted].join(", ")}.`;
+                    }
+                    targetCategory = validated;
+                }
                 // UNIQUE(project_path, category, normalized_hash) is on the
                 // stored path, which UPDATE leaves unchanged (legacy raw paths
                 // stay raw). Lookup with that same identity so a recategorize
@@ -875,7 +909,13 @@ function createCtxMemoryTool(
                 }
 
                 const category =
-                    getValidatedCategory(args.category) ?? sourceMemories[0]?.category ?? null;
+                    getValidatedCategory(
+                        args.category,
+                        acceptedCategoriesFor(toolContext.directory, toolContext.sessionID),
+                        confinedToAccepted(toolContext),
+                    ) ??
+                    sourceMemories[0]?.category ??
+                    null;
                 if (!category) {
                     return "Error: A valid category is required when action is 'merge'.";
                 }

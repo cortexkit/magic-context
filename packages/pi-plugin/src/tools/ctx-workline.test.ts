@@ -209,10 +209,17 @@ describe("ctx_workline", () => {
 			);
 			// A missing id refuses the whole call: no partial claim, no record for
 			// an id that does not exist.
-			expect(claimed).toContain("999001 is not in the memory store; nothing was claimed");
+			expect(claimed).toContain(
+				"999001 is not in the memory store; nothing was claimed",
+			);
 			expect(
 				textOf(
-					await call({ action: "claim", ids: [memory.id], name: "", categories: [] }),
+					await call({
+						action: "claim",
+						ids: [memory.id],
+						name: "",
+						categories: [],
+					}),
 				),
 			).toContain(`Assigned 1 memor`);
 			expect(
@@ -693,6 +700,63 @@ describe("ctx_workline — validation refusals", () => {
 			).toBe("This session is not bound to a workline.");
 		} finally {
 			setWorklineStorePathForTests(null);
+		}
+	});
+});
+
+describe("ctx_workline — claim refuses archived ids", () => {
+	it("a claim naming an archived memory is refused as a whole and records nothing", async () => {
+		const db = createTestDb();
+		setWorklineStorePathForTests(
+			join(
+				tmpdir(),
+				`ctx-workline-archived-${process.pid}-${Date.now()}`,
+				"worklines.json",
+			),
+		);
+		try {
+			const ctx = fakeContext("ses-archived", "/repo/project");
+			const bound = createCtxWorklineTool({ db, invalidateSessions: () => {} });
+			const call = (params: Record<string, unknown>) =>
+				bound.execute(
+					"call",
+					params as never,
+					new AbortController().signal,
+					undefined,
+					ctx as never,
+				);
+			await call({ action: "apply", name: "lane", categories: FIVE, ids: [] });
+			const projectPath =
+				resolveProjectIdentity("/repo/project") ?? "/repo/project";
+			const live = insertMemory(db, {
+				projectPath,
+				category: "CONSTRAINTS",
+				content: "Live.",
+			});
+			const gone = insertMemory(db, {
+				projectPath,
+				category: "CONSTRAINTS",
+				content: "Gone.",
+			});
+			db.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(
+				gone.id,
+			);
+			const refused = textOf(
+				await call({
+					action: "claim",
+					ids: [live.id, gone.id],
+					name: "",
+					categories: [],
+				}),
+			);
+			expect(refused).toContain(`${gone.id} is archived; nothing was claimed`);
+			const listed = textOf(
+				await call({ action: "list", name: "", categories: [], ids: [] }),
+			);
+			expect(listed).toContain("(0 claimed)");
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
 		}
 	});
 });

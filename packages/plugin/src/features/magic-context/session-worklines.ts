@@ -27,13 +27,7 @@
  * project.
  */
 
-import {
-	existsSync,
-	mkdirSync,
-	readFileSync,
-	renameSync,
-	writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { getMagicContextStorageDir } from "../../shared/data-path";
 import { log } from "../../shared/logger";
@@ -41,46 +35,46 @@ import { log } from "../../shared/logger";
 export const WORKLINE_CATEGORY_COUNT = 5;
 
 export interface Workline {
-	name: string;
-	/** The lane's own five category names, in the order the session declared them. */
-	categories: string[];
-	createdAt: number;
+    name: string;
+    /** The lane's own five category names, in the order the session declared them. */
+    categories: string[];
+    createdAt: number;
 }
 
 export interface ProjectWorklineEntry {
-	worklines: Record<string, Workline>;
-	/** sessionId -> workline name. */
-	bindings: Record<string, string>;
-	/** memoryId -> workline name. */
-	claims: Record<string, string>;
+    worklines: Record<string, Workline>;
+    /** sessionId -> workline name. */
+    bindings: Record<string, string>;
+    /** memoryId -> workline name. */
+    claims: Record<string, string>;
 }
 
 export interface WorklineStore {
-	version: 1;
-	projects: Record<string, ProjectWorklineEntry>;
+    version: 1;
+    projects: Record<string, ProjectWorklineEntry>;
 }
 
 export interface BoundWorkline {
-	name: string;
-	workline: Workline;
-	projectKey: string;
+    name: string;
+    workline: Workline;
+    projectKey: string;
 }
 
 const EMPTY_ENTRY: ProjectWorklineEntry = {
-	worklines: {},
-	bindings: {},
-	claims: {},
+    worklines: {},
+    bindings: {},
+    claims: {},
 };
 
 /** Tests redirect the single process-wide store file so parallel test files cannot share it. */
 let storePathOverride: string | null = null;
 
 export function setWorklineStorePathForTests(path: string | null): void {
-	storePathOverride = path;
+    storePathOverride = path;
 }
 
 function emptyStore(): WorklineStore {
-	return { version: 1, projects: {} };
+    return { version: 1, projects: {} };
 }
 
 /**
@@ -89,58 +83,56 @@ function emptyStore(): WorklineStore {
  * good, so mutations refuse until the file is readable again.
  */
 export class WorklineStoreUnavailableError extends Error {
-	constructor(
-		readonly file: string,
-		readonly cause: unknown,
-	) {
-		super(
-			`The workline store at ${file} is unreadable (${describeCause(cause)}); nothing was changed. Repair or remove the file to use worklines again.`,
-		);
-		this.name = "WorklineStoreUnavailableError";
-	}
+    constructor(
+        readonly file: string,
+        readonly cause: unknown,
+    ) {
+        super(
+            `The workline store at ${file} is unreadable (${describeCause(cause)}); nothing was changed. Repair or remove the file to use worklines again.`,
+        );
+        this.name = "WorklineStoreUnavailableError";
+    }
 }
 
 function describeCause(cause: unknown): string {
-	if (cause instanceof SyntaxError) return "invalid JSON";
-	return cause instanceof Error ? cause.message : String(cause);
+    if (cause instanceof SyntaxError) return "invalid JSON";
+    return cause instanceof Error ? cause.message : String(cause);
 }
 
 function storePath(): string {
-	return (
-		storePathOverride ?? join(getMagicContextStorageDir(), "worklines.json")
-	);
+    return storePathOverride ?? join(getMagicContextStorageDir(), "worklines.json");
 }
 
 function readStoreRaw(): string {
-	const file = storePath();
-	if (!existsSync(file)) return "";
-	return readFileSync(file, "utf8");
+    const file = storePath();
+    if (!existsSync(file)) return "";
+    return readFileSync(file, "utf8");
 }
 
 function parseStore(raw: string): WorklineStore {
-	if (raw === "") return emptyStore();
-	const file = storePath();
-	try {
-		const parsed = JSON.parse(raw) as Partial<WorklineStore>;
-		if (
-			parsed.version !== 1 ||
-			typeof parsed.projects !== "object" ||
-			parsed.projects === null ||
-			Array.isArray(parsed.projects)
-		) {
-			throw new SyntaxError("not a version 1 workline store");
-		}
-		return { version: 1, projects: parsed.projects };
-	} catch (cause) {
-		// Never write over a store that could not be read: the next write would
-		// replace every project's lanes with a near-empty file. Reads stay
-		// fail-open (no lanes known), writes fail closed.
-		throw new WorklineStoreUnavailableError(file, cause);
-	}
+    if (raw === "") return emptyStore();
+    const file = storePath();
+    try {
+        const parsed = JSON.parse(raw) as Partial<WorklineStore>;
+        if (
+            parsed.version !== 1 ||
+            typeof parsed.projects !== "object" ||
+            parsed.projects === null ||
+            Array.isArray(parsed.projects)
+        ) {
+            throw new SyntaxError("not a version 1 workline store");
+        }
+        return { version: 1, projects: parsed.projects };
+    } catch (cause) {
+        // Never write over a store that could not be read: the next write would
+        // replace every project's lanes with a near-empty file. Reads stay
+        // fail-open (no lanes known), writes fail closed.
+        throw new WorklineStoreUnavailableError(file, cause);
+    }
 }
 
 function readStore(): WorklineStore {
-	return parseStore(readStoreRaw());
+    return parseStore(readStoreRaw());
 }
 
 /**
@@ -151,53 +143,50 @@ function readStore(): WorklineStore {
 let warnedUnreadableStore = false;
 
 function readStoreForVisibility(): WorklineStore {
-	try {
-		return readStore();
-	} catch (error) {
-		// Fail open, but never silently: the session now sees every lane.
-		if (!warnedUnreadableStore) {
-			warnedUnreadableStore = true;
-			log(
-				`[magic-context] ${error instanceof Error ? error.message : String(error)} Showing every memory this session.`,
-			);
-		}
-		return emptyStore();
-	}
+    try {
+        return readStore();
+    } catch (error) {
+        // Fail open, but never silently: the session now sees every lane.
+        if (!warnedUnreadableStore) {
+            warnedUnreadableStore = true;
+            log(
+                `[magic-context] ${error instanceof Error ? error.message : String(error)} Showing every memory this session.`,
+            );
+        }
+        return emptyStore();
+    }
 }
 
 /**
  * Write only if the file still holds `expectedRaw`. Returns false when another
  * writer got there first, so the caller can redo its change on the new store.
  */
-function writeStoreIfUnchanged(
-	store: WorklineStore,
-	expectedRaw: string,
-): boolean {
-	if (readStoreRaw() !== expectedRaw) return false;
-	writeStore(store);
-	return true;
+function writeStoreIfUnchanged(store: WorklineStore, expectedRaw: string): boolean {
+    if (readStoreRaw() !== expectedRaw) return false;
+    writeStore(store);
+    return true;
 }
 
 function writeStore(store: WorklineStore): void {
-	const file = storePath();
-	mkdirSync(dirname(file), { recursive: true });
-	const tmp = `${file}.${process.pid}.tmp`;
-	writeFileSync(tmp, JSON.stringify(store, null, 2), "utf8");
-	renameSync(tmp, file);
+    const file = storePath();
+    mkdirSync(dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(store, null, 2), "utf8");
+    renameSync(tmp, file);
 }
 
 /** Directory -> store key. One spelling per directory regardless of separators or case. */
 export function worklineProjectKey(directory: string): string {
-	return resolve(directory).replace(/\\/g, "/").toLowerCase();
+    return resolve(directory).replace(/\\/g, "/").toLowerCase();
 }
 function entryAt(store: WorklineStore, key: string): ProjectWorklineEntry {
-	const entry = store.projects[key];
-	if (!entry) return EMPTY_ENTRY;
-	return {
-		worklines: entry.worklines ?? {},
-		bindings: entry.bindings ?? {},
-		claims: entry.claims ?? {},
-	};
+    const entry = store.projects[key];
+    if (!entry) return EMPTY_ENTRY;
+    return {
+        worklines: entry.worklines ?? {},
+        bindings: entry.bindings ?? {},
+        claims: entry.claims ?? {},
+    };
 }
 
 /**
@@ -205,18 +194,18 @@ function entryAt(store: WorklineStore, key: string): ProjectWorklineEntry {
  * a subdirectory of a registered project shares that project's lanes.
  */
 function resolveProjectEntry(
-	store: WorklineStore,
-	directory: string,
+    store: WorklineStore,
+    directory: string,
 ): { key: string; entry: ProjectWorklineEntry } | null {
-	let dir = resolve(directory);
-	for (;;) {
-		const key = worklineProjectKey(dir);
-		const entry = store.projects[key];
-		if (entry) return { key, entry: entryAt(store, key) };
-		const parent = dirname(dir);
-		if (parent === dir) return null;
-		dir = parent;
-	}
+    let dir = resolve(directory);
+    for (;;) {
+        const key = worklineProjectKey(dir);
+        const entry = store.projects[key];
+        if (entry) return { key, entry: entryAt(store, key) };
+        const parent = dirname(dir);
+        if (parent === dir) return null;
+        dir = parent;
+    }
 }
 
 /**
@@ -225,13 +214,13 @@ function resolveProjectEntry(
  * forking a private set), or a fresh entry under the directory itself.
  */
 function entryToWrite(
-	store: WorklineStore,
-	directory: string,
+    store: WorklineStore,
+    directory: string,
 ): { key: string; entry: ProjectWorklineEntry } {
-	const found = resolveProjectEntry(store, directory);
-	if (found) return { key: found.key, entry: found.entry };
-	const key = worklineProjectKey(directory);
-	return { key, entry: { worklines: {}, bindings: {}, claims: {} } };
+    const found = resolveProjectEntry(store, directory);
+    if (found) return { key: found.key, entry: found.entry };
+    const key = worklineProjectKey(directory);
+    return { key, entry: { worklines: {}, bindings: {}, claims: {} } };
 }
 
 /**
@@ -243,227 +232,218 @@ function entryToWrite(
  * top of the fresh store. Refused changes write nothing.
  */
 function mutate<T>(
-	directory: string,
-	change: (entry: ProjectWorklineEntry) => T,
+    directory: string,
+    change: (entry: ProjectWorklineEntry) => T,
 ): { result: T; key: string } {
-	for (let attempt = 0; attempt < MUTATE_ATTEMPTS; attempt += 1) {
-		let raw: string;
-		let store: WorklineStore;
-		try {
-			raw = readStoreRaw();
-			store = parseStore(raw);
-		} catch (error) {
-			// The mutation functions return the user-facing message, so an
-			// unreadable store surfaces as that message, not as a tool error.
-			return {
-				result:
-					`Error: ${error instanceof Error ? error.message : String(error)}` as T,
-				key: "",
-			};
-		}
-		const { key, entry } = entryToWrite(store, directory);
-		const result = change(entry);
-		// A refused change (its message starts with "Error:") must leave no
-		// trace: writing anyway would persist an empty project entry for a
-		// path that was never allowed to register one.
-		if (typeof result === "string" && result.startsWith("Error:")) {
-			return { result, key };
-		}
-		store.projects[key] = entry;
-		// Test seam: lets a test act as a second process inside the race window.
-		if (hooks.betweenReadAndWrite) hooks.betweenReadAndWrite();
-		if (writeStoreIfUnchanged(store, raw)) return { result, key };
-		// Lost the race: re-read and re-apply on top of the other writer's store.
-	}
-	return {
-		result:
-			"Error: the workline store kept changing while this call ran; nothing was changed. Try again." as T,
-		key: "",
-	};
+    for (let attempt = 0; attempt < MUTATE_ATTEMPTS; attempt += 1) {
+        let raw: string;
+        let store: WorklineStore;
+        try {
+            raw = readStoreRaw();
+            store = parseStore(raw);
+        } catch (error) {
+            // The mutation functions return the user-facing message, so an
+            // unreadable store surfaces as that message, not as a tool error.
+            return {
+                result: `Error: ${error instanceof Error ? error.message : String(error)}` as T,
+                key: "",
+            };
+        }
+        const { key, entry } = entryToWrite(store, directory);
+        const before = JSON.stringify(entry);
+        const result = change(entry);
+        // A refused change (its message starts with "Error:") must leave no
+        // trace: writing anyway would persist an empty project entry for a
+        // path that was never allowed to register one.
+        if (typeof result === "string" && result.startsWith("Error:")) {
+            return { result, key };
+        }
+        // A change that altered nothing (a binding probe, leaving when unbound,
+        // releasing ids nobody claimed) must not rewrite the file either: a
+        // pointless rename inside another process's read-write window makes
+        // that process's compare-and-swap fail for no reason.
+        if (JSON.stringify(entry) === before) return { result, key };
+        store.projects[key] = entry;
+        // Test seam: lets a test act as a second process inside the race window.
+        if (hooks.betweenReadAndWrite) hooks.betweenReadAndWrite();
+        if (writeStoreIfUnchanged(store, raw)) return { result, key };
+        // Lost the race: re-read and re-apply on top of the other writer's store.
+    }
+    return {
+        result: "Error: the workline store kept changing while this call ran; nothing was changed. Try again." as T,
+        key: "",
+    };
 }
 
 const MUTATE_ATTEMPTS = 5;
 
 /** Test-only hooks into the race window; production code never sets them. */
 export const worklineStoreHooks = {
-	betweenReadAndWrite: undefined as (() => void) | undefined,
+    betweenReadAndWrite: undefined as (() => void) | undefined,
 };
 const hooks = worklineStoreHooks;
 
 export function validateWorklineName(name: unknown): string | null {
-	if (typeof name !== "string") return "Error: 'name' must be a string.";
-	const trimmed = name.trim();
-	if (trimmed.length === 0) return "Error: 'name' must not be empty.";
-	if (trimmed.length > 64)
-		return "Error: 'name' must be at most 64 characters.";
-	return null;
+    if (typeof name !== "string") return "Error: 'name' must be a string.";
+    const trimmed = name.trim();
+    if (trimmed.length === 0) return "Error: 'name' must not be empty.";
+    if (trimmed.length > 64) return "Error: 'name' must be at most 64 characters.";
+    return null;
 }
 
-export function validateWorklineCategories(
-	categories: unknown,
-): string[] | string {
-	if (
-		!Array.isArray(categories) ||
-		categories.length !== WORKLINE_CATEGORY_COUNT
-	) {
-		return `Error: 'categories' must list exactly ${WORKLINE_CATEGORY_COUNT} names.`;
-	}
-	const names: string[] = [];
-	for (const category of categories) {
-		if (typeof category !== "string")
-			return "Error: every category name must be a string.";
-		const trimmed = category.trim();
-		if (trimmed.length === 0) return "Error: category names must not be empty.";
-		if (trimmed.length > 48)
-			return "Error: category names must be at most 48 characters.";
-		if (!/^[A-Z][A-Z0-9_]*$/.test(trimmed))
-			return `Error: category name '${trimmed}' must be UPPER_SNAKE_CASE (letters, digits, underscores), like the default categories.`;
-		if (names.includes(trimmed))
-			return `Error: category name '${trimmed}' is repeated.`;
-		names.push(trimmed);
-	}
-	return names;
+export function validateWorklineCategories(categories: unknown): string[] | string {
+    if (!Array.isArray(categories) || categories.length !== WORKLINE_CATEGORY_COUNT) {
+        return `Error: 'categories' must list exactly ${WORKLINE_CATEGORY_COUNT} names.`;
+    }
+    const names: string[] = [];
+    for (const category of categories) {
+        if (typeof category !== "string") return "Error: every category name must be a string.";
+        const trimmed = category.trim();
+        if (trimmed.length === 0) return "Error: category names must not be empty.";
+        if (trimmed.length > 48) return "Error: category names must be at most 48 characters.";
+        if (!/^[A-Z][A-Z0-9_]*$/.test(trimmed))
+            return `Error: category name '${trimmed}' must be UPPER_SNAKE_CASE (letters, digits, underscores), like the default categories.`;
+        if (names.includes(trimmed)) return `Error: category name '${trimmed}' is repeated.`;
+        names.push(trimmed);
+    }
+    return names;
 }
 
 /** Create a lane and bind the calling session to it. */
 export function applyWorkline(args: {
-	directory: string;
-	sessionId: string;
-	name: string;
-	categories: string[];
+    directory: string;
+    sessionId: string;
+    name: string;
+    categories: string[];
 }): string {
-	const { directory, sessionId, name, categories } = args;
-	return mutate(directory, (entry) => {
-		if (entry.worklines[name]) {
-			return `Error: a workline named '${name}' already exists in this project. Use action="join" to bind this session to it.`;
-		}
-		entry.worklines[name] = { name, categories, createdAt: Date.now() };
-		entry.bindings[sessionId] = name;
-		return `Created and bound workline '${name}'. Its categories: ${categories.join(" / ")}.`;
-	}).result;
+    const { directory, sessionId, name, categories } = args;
+    return mutate(directory, (entry) => {
+        if (entry.worklines[name]) {
+            return `Error: a workline named '${name}' already exists in this project. Use action="join" to bind this session to it.`;
+        }
+        entry.worklines[name] = { name, categories, createdAt: Date.now() };
+        entry.bindings[sessionId] = name;
+        return `Created and bound workline '${name}'. Its categories: ${categories.join(" / ")}.`;
+    }).result;
 }
 
-export function joinWorkline(args: {
-	directory: string;
-	sessionId: string;
-	name: string;
-}): string {
-	const { directory, sessionId, name } = args;
-	return mutate(directory, (entry) => {
-		if (!entry.worklines[name]) {
-			return `Error: no workline named '${name}' in this project. Use action="list" to see the lanes.`;
-		}
-		entry.bindings[sessionId] = name;
-		return `Bound this session to workline '${name}'.`;
-	}).result;
+export function joinWorkline(args: { directory: string; sessionId: string; name: string }): string {
+    const { directory, sessionId, name } = args;
+    return mutate(directory, (entry) => {
+        if (!entry.worklines[name]) {
+            return `Error: no workline named '${name}' in this project. Use action="list" to see the lanes.`;
+        }
+        entry.bindings[sessionId] = name;
+        return `Bound this session to workline '${name}'.`;
+    }).result;
 }
 
-export function leaveWorkline(args: {
-	directory: string;
-	sessionId: string;
-}): string {
-	const { directory, sessionId } = args;
-	return mutate(directory, (entry) => {
-		const previous = entry.bindings[sessionId];
-		if (previous === undefined)
-			return "This session is not bound to a workline.";
-		delete entry.bindings[sessionId];
-		return `Left workline '${previous}'. This session sees every memory in the project again.`;
-	}).result;
+export function leaveWorkline(args: { directory: string; sessionId: string }): string {
+    const { directory, sessionId } = args;
+    return mutate(directory, (entry) => {
+        const previous = entry.bindings[sessionId];
+        if (previous === undefined) return "This session is not bound to a workline.";
+        delete entry.bindings[sessionId];
+        return `Left workline '${previous}'. This session sees every memory in the project again.`;
+    }).result;
 }
 
 export function claimMemories(args: {
-	directory: string;
-	sessionId: string;
-	ids: number[];
-	workline?: string;
+    directory: string;
+    sessionId: string;
+    ids: number[];
+    workline?: string;
 }): string {
-	const { directory, sessionId, ids } = args;
-	return mutate(directory, (entry) => {
-		const target = args.workline ?? entry.bindings[sessionId];
-		if (!target)
-			return "Error: this session is not bound to a workline. Apply or join one first.";
-		if (!entry.worklines[target])
-			return `Error: workline '${target}' no longer exists.`;
-		// An empty id list only checks the binding (the tool uses it to refuse
-		// an unbound session before looking ids up); it changes nothing.
-		if (ids.length === 0) return "This session is bound; nothing to claim.";
-		for (const id of ids) entry.claims[String(id)] = target;
-		return `Assigned ${ids.length} ${ids.length === 1 ? "memory" : "memories"} to workline '${target}': ${ids.join(", ")}.`;
-	}).result;
+    const { directory, sessionId, ids } = args;
+    return mutate(directory, (entry) => {
+        const target = args.workline ?? entry.bindings[sessionId];
+        if (!target)
+            return "Error: this session is not bound to a workline. Apply or join one first.";
+        if (!entry.worklines[target]) return `Error: workline '${target}' no longer exists.`;
+        // An empty id list only checks the binding (the tool uses it to refuse
+        // an unbound session before looking ids up); it changes nothing.
+        if (ids.length === 0) return "This session is bound; nothing to claim.";
+        for (const id of ids) entry.claims[String(id)] = target;
+        return `Assigned ${ids.length} ${ids.length === 1 ? "memory" : "memories"} to workline '${target}': ${ids.join(", ")}.`;
+    }).result;
 }
 
 export function releaseMemories(args: {
-	directory: string;
-	ids: number[];
+    directory: string;
+    sessionId: string;
+    ids: number[];
 }): string {
-	const { directory, ids } = args;
-	return mutate(directory, (entry) => {
-		let released = 0;
-		for (const id of ids) {
-			if (entry.claims[String(id)] !== undefined) {
-				delete entry.claims[String(id)];
-				released += 1;
-			}
-		}
-		return `Released ${released} of ${ids.length} ${ids.length === 1 ? "memory" : "memories"} back to shared.`;
-	}).result;
+    const { directory, sessionId, ids } = args;
+    return mutate(directory, (entry) => {
+        const caller = entry.bindings[sessionId];
+        // Only the lane that holds a claim may give it up. Without this a
+        // session on lane A could release lane B's claim on a shared-authored
+        // memory, turning it shared and pulling it into A's own view.
+        for (const id of ids) {
+            const owner = entry.claims[String(id)];
+            if (owner !== undefined && owner !== caller) {
+                return caller
+                    ? `Error: memory ${id} belongs to workline '${owner}', not '${caller}'; nothing was released.`
+                    : `Error: memory ${id} belongs to workline '${owner}'; this session is not bound to it, so it cannot release it.`;
+            }
+        }
+        let released = 0;
+        for (const id of ids) {
+            if (entry.claims[String(id)] !== undefined) {
+                delete entry.claims[String(id)];
+                released += 1;
+            }
+        }
+        return `Released ${released} of ${ids.length} ${ids.length === 1 ? "memory" : "memories"} back to shared.`;
+    }).result;
 }
 
 export function listWorklines(directory: string, sessionId: string): string {
-	const store = readStoreForVisibility();
-	const found = resolveProjectEntry(store, directory);
-	if (!found)
-		return 'This project directory has no worklines yet. Use action="apply" to create the first.';
-	const names = Object.keys(found.entry.worklines).sort();
-	const bound = found.entry.bindings[sessionId];
-	const lines = [`Worklines in this project (${names.length}):`];
-	for (const name of names) {
-		const workline = found.entry.worklines[name];
-		const claimed = Object.values(found.entry.claims).filter(
-			(owner) => owner === name,
-		).length;
-		const marker = name === bound ? "  <- this session" : "";
-		lines.push(
-			`- ${name}: ${workline.categories.join(" / ")} (${claimed} claimed)${marker}`,
-		);
-	}
-	if (bound === undefined)
-		lines.push(
-			"This session is not bound to a workline and sees every memory.",
-		);
-	return lines.join("\n");
+    const store = readStoreForVisibility();
+    const found = resolveProjectEntry(store, directory);
+    if (!found)
+        return 'This project directory has no worklines yet. Use action="apply" to create the first.';
+    const names = Object.keys(found.entry.worklines).sort();
+    const bound = found.entry.bindings[sessionId];
+    const lines = [`Worklines in this project (${names.length}):`];
+    for (const name of names) {
+        const workline = found.entry.worklines[name];
+        const claimed = Object.values(found.entry.claims).filter((owner) => owner === name).length;
+        const marker = name === bound ? "  <- this session" : "";
+        lines.push(`- ${name}: ${workline.categories.join(" / ")} (${claimed} claimed)${marker}`);
+    }
+    if (bound === undefined)
+        lines.push("This session is not bound to a workline and sees every memory.");
+    return lines.join("\n");
 }
 
 /** The lane a session is bound to right now, or null when it sees the whole project. */
 export function resolveBoundWorkline(
-	directory: string | undefined,
-	sessionId: string | null | undefined,
+    directory: string | undefined,
+    sessionId: string | null | undefined,
 ): BoundWorkline | null {
-	// No session or no directory to resolve against: there is nothing to bind
-	// to, so the caller sees the whole project (fail-open).
-	if (!sessionId || !directory) return null;
-	const store = readStoreForVisibility();
-	const found = resolveProjectEntry(store, directory);
-	if (!found) return null;
-	const name = found.entry.bindings[sessionId];
-	if (name === undefined) return null;
-	const workline = found.entry.worklines[name];
-	if (!workline) return null;
-	return { name, workline, projectKey: found.key };
+    // No session or no directory to resolve against: there is nothing to bind
+    // to, so the caller sees the whole project (fail-open).
+    if (!sessionId || !directory) return null;
+    const store = readStoreForVisibility();
+    const found = resolveProjectEntry(store, directory);
+    if (!found) return null;
+    const name = found.entry.bindings[sessionId];
+    if (name === undefined) return null;
+    const workline = found.entry.worklines[name];
+    if (!workline) return null;
+    return { name, workline, projectKey: found.key };
 }
 
 /** Explicit claim first, then the lane the author's session is bound to. */
 function ownerOfMemory(
-	entry: ProjectWorklineEntry,
-	memory: { id: number; sourceSessionId: string | null },
+    entry: ProjectWorklineEntry,
+    memory: { id: number; sourceSessionId: string | null },
 ): string | undefined {
-	return (
-		entry.claims[String(memory.id)] ??
-		(memory.sourceSessionId
-			? entry.bindings[memory.sourceSessionId]
-			: undefined)
-	);
+    return (
+        entry.claims[String(memory.id)] ??
+        (memory.sourceSessionId ? entry.bindings[memory.sourceSessionId] : undefined)
+    );
 }
 
 /**
@@ -471,15 +451,15 @@ function ownerOfMemory(
  * owner is a DIFFERENT lane; an unbound session hides nothing.
  */
 export function createWorklineVisibility(
-	bound: BoundWorkline | null,
+    bound: BoundWorkline | null,
 ): (memory: { id: number; sourceSessionId: string | null }) => boolean {
-	if (!bound) return () => true;
-	const store = readStoreForVisibility();
-	const entry = entryAt(store, bound.projectKey);
-	return (memory) => {
-		const owner = ownerOfMemory(entry, memory);
-		return owner === undefined || owner === bound.name;
-	};
+    if (!bound) return () => true;
+    const store = readStoreForVisibility();
+    const entry = entryAt(store, bound.projectKey);
+    return (memory) => {
+        const owner = ownerOfMemory(entry, memory);
+        return owner === undefined || owner === bound.name;
+    };
 }
 
 /**
@@ -487,12 +467,12 @@ export function createWorklineVisibility(
  * shared. Resolved against the project at or above `directory`.
  */
 export function worklineOwningMemory(
-	directory: string,
-	memory: { id: number; sourceSessionId: string | null },
+    directory: string,
+    memory: { id: number; sourceSessionId: string | null },
 ): string | null {
-	const found = resolveProjectEntry(readStoreForVisibility(), directory);
-	if (!found) return null;
-	return ownerOfMemory(found.entry, memory) ?? null;
+    const found = resolveProjectEntry(readStoreForVisibility(), directory);
+    if (!found) return null;
+    return ownerOfMemory(found.entry, memory) ?? null;
 }
 
 /**
@@ -500,24 +480,21 @@ export function worklineOwningMemory(
  * is in, which category names that lane uses, and how many foreign memories
  * were withheld so an empty-looking board is not mistaken for a lost store.
  */
-export function renderWorklineAddendum(
-	bound: BoundWorkline,
-	hiddenCount: number,
-): string {
-	return [
-		"<memory-workline>",
-		`This session works in the workline '${bound.name}', one of several independent lines of work sharing this project directory. ${hiddenCount} ${hiddenCount === 1 ? "memory belongs" : "memories belong"} to other worklines and ${hiddenCount === 1 ? "is" : "are"} not shown here (counted when this block was rendered; ctx_workline list shows the lanes as they are now).`,
-		`Categories of this workline (prefer these when writing memories; the default five also work): ${bound.workline.categories.join(", ")}. Memories in a workline category are not tidied by the dreamer's curation pass.`,
-		"Memories this session writes belong to this workline: other worklines do not see them. Ownership follows this session's CURRENT binding: if it later joins another workline, the memories it wrote here follow it there; if it leaves, they become shared. Use ctx_workline to list, claim, join or leave worklines.",
-		"</memory-workline>",
-	].join("\n");
+export function renderWorklineAddendum(bound: BoundWorkline, hiddenCount: number): string {
+    return [
+        "<memory-workline>",
+        `This session works in the workline '${bound.name}', one of several independent lines of work sharing this project directory. ${hiddenCount} ${hiddenCount === 1 ? "memory belongs" : "memories belong"} to other worklines and ${hiddenCount === 1 ? "is" : "are"} not shown here (counted when this block was rendered; ctx_workline list shows the lanes as they are now).`,
+        `Categories of this workline (prefer these when writing memories; the default five also work): ${bound.workline.categories.join(", ")}. Memories in a workline category are not tidied by the dreamer's curation pass.`,
+        "Memories this session writes belong to this workline: other worklines do not see them. Ownership follows this session's CURRENT binding: if it later joins another workline, the memories it wrote here follow it there; if it leaves, they become shared. Use ctx_workline to list, claim, join or leave worklines.",
+        "</memory-workline>",
+    ].join("\n");
 }
 
 /** The sessions bound to any lane of the project at or above `directory`. */
 export function boundSessionIds(directory: string): string[] {
-	const found = resolveProjectEntry(readStoreForVisibility(), directory);
-	if (!found) return [];
-	return Object.entries(found.entry.bindings)
-		.filter(([, lane]) => found.entry.worklines[lane] !== undefined)
-		.map(([sessionId]) => sessionId);
+    const found = resolveProjectEntry(readStoreForVisibility(), directory);
+    if (!found) return [];
+    return Object.entries(found.entry.bindings)
+        .filter(([, lane]) => found.entry.worklines[lane] !== undefined)
+        .map(([sessionId]) => sessionId);
 }

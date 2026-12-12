@@ -1899,7 +1899,7 @@ describe("createCtxMemoryTools", () => {
             ]);
         });
 
-        it("keeps the current category when update receives an invalid category", async () => {
+        it("refuses an update that names a category the caller may not use, leaving the memory untouched", async () => {
             const memory = insertMemory(db, {
                 projectPath: "/repo/project",
                 category: "CONFIG_VALUES",
@@ -1916,14 +1916,17 @@ describe("createCtxMemoryTools", () => {
                 toolContext("ses-primary", "general"),
             );
 
-            expect(result).toBe(`Updated memory [ID: ${memory.id}] in CONFIG_VALUES.`);
+            expect(result).toContain(
+                "Error: Unknown memory category 'NOT_A_CATEGORY'. Use one of: PROJECT_RULES",
+            );
+            // A request that names a category the caller may not use is refused
+            // as a whole: the content is not written under the old category either,
+            // because the caller meant it for the category it named.
             expect(getMemoryById(db, memory.id)).toMatchObject({
                 category: "CONFIG_VALUES",
-                content: "cache_ttl=10m",
+                content: "cache_ttl=5m",
             });
-            expect(getMutationRows(db, "/repo/project", [memory.id])).toMatchObject([
-                { mutationType: "update", category: "CONFIG_VALUES" },
-            ]);
+            expect(getMutationRows(db, "/repo/project", [memory.id])).toEqual([]);
         });
 
         it("still rewrites content when recategorizing or omitting category", async () => {
@@ -3609,6 +3612,55 @@ describe("createCtxMemoryTools — workline categories", () => {
             expect(unbound).toContain("Unknown memory category 'PORTS'. Use one of:");
             expect(unbound).toContain("CONSTRAINTS");
             expect(unbound).not.toContain("FRONTEND_ROUTES");
+        } finally {
+            setWorklineStorePathForTests(null);
+            closeQuietly(db);
+        }
+    });
+});
+
+describe("createCtxMemoryTools — update into a workline category", () => {
+    it("a bound session recategorizes into its lane's category; an unbound session is refused", async () => {
+        _resetProjectEmbeddingRegistryForTests();
+        const db = createTestDb();
+        setWorklineStorePathForTests(
+            join(tmpdir(), `opencode-lane-update-${process.pid}-${Date.now()}`, "worklines.json"),
+        );
+        try {
+            applyWorkline({
+                directory: "/repo/project",
+                sessionId: "ses-lane",
+                name: "front",
+                categories: ["FRONTEND_ROUTES", "UI_RULES", "PORTS", "TOOLING", "TESTS"],
+            });
+            const memory = insertMemory(db, {
+                projectPath: "/repo/project",
+                category: "CONSTRAINTS",
+                content: "The dev server proxies /api.",
+            });
+            const tools = createCtxMemoryTools({
+                db,
+                resolveProjectPath: () => "/repo/project",
+                memoryEnabled: true,
+                embeddingEnabled: false,
+            });
+            const update = (sessionID: string, category: string) =>
+                tools.ctx_memory.execute(
+                    {
+                        action: "update",
+                        ids: [memory.id],
+                        content: "The dev server proxies /api.",
+                        category,
+                    },
+                    { sessionID, agent: "general", directory: "/repo/project" } as never,
+                );
+            const refused = await update("ses-unbound", "PORTS");
+            expect(refused).toContain("Error: Unknown memory category 'PORTS'. Use one of:");
+            expect(getMemoryById(db, memory.id)?.category).toBe("CONSTRAINTS");
+            expect(await update("ses-lane", "PORTS")).toBe(
+                `Updated memory [ID: ${memory.id}] in PORTS.`,
+            );
+            expect(getMemoryById(db, memory.id)?.category).toBe("PORTS");
         } finally {
             setWorklineStorePathForTests(null);
             closeQuietly(db);
