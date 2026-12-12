@@ -214,7 +214,8 @@ fn a_write_waiting_on_another_connection_during_an_apply_is_still_captured() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     drop(ContextDb::create_for_tests(&path).unwrap());
-    let mut applying = Connection::open(&path).unwrap();
+    let mut applying =
+        crate::sqlite_checkpoint::open_context(&path, rusqlite::OpenFlags::default()).unwrap();
     let tx = applying
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
@@ -230,7 +231,8 @@ fn a_write_waiting_on_another_connection_during_an_apply_is_still_captured() {
     let (tried, waiting) = mpsc::channel();
     let (commit, committed) = mpsc::channel();
     let writer = std::thread::spawn(move || {
-        let mut conn = Connection::open(&path).unwrap();
+        let mut conn =
+            crate::sqlite_checkpoint::open_context(&path, rusqlite::OpenFlags::default()).unwrap();
         BUSY.with(|busy| busy.replace(Some(Busy { tried, committed })));
         conn.busy_handler(Some(wait_for_apply)).unwrap();
         conn.execute(

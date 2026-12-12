@@ -34,6 +34,7 @@ fn rollback_context_114_arguments_follow_the_command_table() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("context.db");
     drop(mc_module::context_db::ContextDb::create(&store).unwrap());
+    mc_module::context_db::rollback_context_117(&store).unwrap();
     rusqlite::Connection::open(&store)
         .unwrap()
         .execute_batch(include_str!("fixtures/context-114-from-current.sql"))

@@ -215,6 +215,7 @@ fn make_pin(path: &Path) {
         Ok(())
     }).unwrap();
     drop(db);
+    crate::context_migrations::cjk_117::rollback_context_117(&staging).unwrap();
     crate::context_migrations::rollback_context_116(&staging, false).unwrap();
     let conn = Connection::open(staging).unwrap();
     conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])

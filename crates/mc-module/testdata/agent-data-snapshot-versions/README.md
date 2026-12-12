@@ -15,3 +15,11 @@ current store.
 - `context-db-115.snapshot`: chat `s1` from the same fixture, archived on
   the build server by the receiver test at `5ad4d5676` (store version 115),
   before migration 116 added the local keeper tables.
+- `context-db-116.snapshot`: recorded on the Linux build server from
+  `6c629a38381c32bc3c12ad3a7568affb8aa27590`. In the receiver tests' synthetic
+  `machines(&["s1"])` store, call `seed(&conn, "s1", PROJECT)`, insert history
+  row `(19, "s1", 1, "cjk-witness", "user", "a中文b")`, and record
+  `snapshot::read(&mut conn, &key("s1")).unwrap().bytes`. The wire format
+  leaves the machine-local index row out. The 117 restore test checks
+  that the ordinary writer indexes the original text for phrase search
+  after restoring the chat, even if the receiver's history walk is done.

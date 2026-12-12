@@ -81,7 +81,13 @@ impl PersonSnapshot {
                 let id: String = row.get(3).map_err(show)?;
                 let time: Option<i64> = row.get(5).map_err(show)?;
                 insert
-                    .execute(params![rowid, session, number, id, content])
+                    .execute(params![
+                        rowid,
+                        session,
+                        number,
+                        id,
+                        crate::cjk::cjk_split(&content).as_ref()
+                    ])
                     .map_err(show)?;
                 map.execute(params![session, number, rowid, time])
                     .map_err(show)?;
@@ -102,7 +108,7 @@ impl PersonSnapshot {
 }
 
 fn clean(content: &str) -> String {
-    text::remove_system_reminders(content)
+    text::remove_system_reminders(&crate::cjk::original(content))
         .lines()
         .filter(|line| !tool_output(line.trim()))
         .collect::<Vec<_>>()

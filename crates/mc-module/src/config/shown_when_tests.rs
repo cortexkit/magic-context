@@ -267,7 +267,7 @@ async fn assert_disabled_auto_search_option_unused(pointer: &str, a: Value, b: V
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     let db = Arc::new(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-    rusqlite::Connection::open(path)
+    crate::sqlite_checkpoint::open_context(&path, rusqlite::OpenFlags::default())
         .unwrap()
         .execute(
             "INSERT INTO memories(id, level, owner_id, category, origin_category, content,

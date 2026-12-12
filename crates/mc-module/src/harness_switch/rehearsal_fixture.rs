@@ -754,7 +754,7 @@ fn harness_switch_rehearsal_compares_global_memory_citations() -> Result<()> {
         {"session_id": format!("{}-other", LARGE.1), "source_compartment_start": 1, "source_compartment_end": 1},
         {"session_id": LARGE.1, "source_compartment_start": 1, "source_compartment_end": 1}
     ]);
-    Connection::open(&pair.context)?.execute(
+    super::fts::open("context", &pair.context)?.execute(
         "INSERT INTO memories(level,owner_id,category,origin_category,content,normalized_hash,source_session_id,first_seen_at,created_at,updated_at,last_seen_at,metadata_json)
          VALUES ('global','self','swe:project-rules','PROJECT_RULES','Fixture citation',?1,NULL,1,1,1,1,?2)",
         params![

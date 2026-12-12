@@ -589,8 +589,8 @@ async fn an_older_store_version_installs_only_with_the_current_shape() {
 
 /// Every older store version `describe` lists as readable has a recorded
 /// snapshot of that version, which installs into a current store. The
-/// product table lists store 113 (recorded from the build before migration
-/// 114); the test makes an added entry without its recording fail.
+/// test makes an added entry without its recording fail. The fixture README
+/// records the source build and how to reproduce the schema-116 witness.
 #[tokio::test]
 async fn every_older_readable_version_has_a_recorded_snapshot_that_installs() {
     let current = i64::from(SCHEMA_VERSION);
@@ -615,6 +615,9 @@ async fn every_older_readable_version_has_a_recorded_snapshot_that_installs() {
         assert_eq!(header.schema_version, version);
         let (a, c) = machines(&[header.session.as_str()]);
         let session = header.session.clone();
+        if version == 116 {
+            crate::upkeep::cjk_reindex::run(&c.db).unwrap();
+        }
         a.shared.bindings.lock().unwrap().get_mut(&session).unwrap()["runner"] =
             json!(header.runner);
         seal_snapshot(&a.shared, RESTORE, &session, &bytes);
@@ -624,6 +627,33 @@ async fn every_older_readable_version_has_a_recorded_snapshot_that_installs() {
         c.restore("activate", RESTORE, None, &[session.as_str()])
             .await
             .unwrap();
+        if version == 116 {
+            use cortexkit_role_compaction::{
+                part::{Part, PartBody},
+                read::{Entry, Role},
+            };
+
+            // Search rows are machine-local. After restoring the older
+            // archive, the ordinary writer indexes the runner's original text.
+            let mut conn = c.conn();
+            assert!(!header.rows.contains_key("message_history_fts"));
+            assert!(crate::search::messages::app_page(&conn, &session, "中文", 0, 10).is_empty());
+            let entry = Entry::new(
+                1,
+                "cjk-witness",
+                Role::User,
+                1,
+                vec![Part::new(
+                    "p",
+                    PartBody::Text {
+                        text: "a中文b".into(),
+                    },
+                )],
+            );
+            crate::search::messages::index(&mut conn, &header.harness, &session, &[entry]).unwrap();
+            let hits = crate::search::messages::app_page(&conn, &session, "中文", 0, 10);
+            assert!(hits.iter().any(|hit| hit.content == "a中文b"), "{hits:?}");
+        }
     }
 }
 

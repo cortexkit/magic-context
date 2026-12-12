@@ -59,7 +59,7 @@ fn copy(source: &Connection, module_path: &Path) -> Result<Snapshot, Refusal> {
     Ok(snapshot)
 }
 
-fn create(module_path: &Path) -> Result<Snapshot, Refusal> {
+pub(crate) fn create(module_path: &Path) -> Result<Snapshot, Refusal> {
     let (dir, prefix) = location(module_path).map_err(snapshot_failed)?;
     let file = tempfile::Builder::new()
         .prefix(&prefix)

@@ -169,7 +169,7 @@ impl Readers {
 /// schema version this build reads and in WAL mode, where readers and
 /// writers never wait for each other.
 fn open(path: &Path) -> Result<Connection, String> {
-    let conn = Connection::open_with_flags(
+    let conn = crate::sqlite_checkpoint::open_context(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )

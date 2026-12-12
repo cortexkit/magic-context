@@ -65,7 +65,8 @@ pub(crate) fn install_after_lazy_open(conn: &Connection) {
 }
 
 pub(crate) fn open(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
-    let conn = Connection::open(path)?;
+    let conn =
+        crate::sqlite_checkpoint::open_context(path.as_ref(), rusqlite::OpenFlags::default())?;
     install_after_lazy_open(&conn);
     Ok(conn)
 }

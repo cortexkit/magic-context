@@ -25,8 +25,8 @@ async fn first_message(fixture: &Fixture, spec: Value) -> String {
 async fn findings_precede_all_lists_and_later_overlaps_point_to_their_text() {
     let fixture = Fixture::new();
     add_related_rows(&fixture);
-    rusqlite::Connection::open(&fixture.frozen)
-        .unwrap()
+    fixture
+        .open_frozen()
         .execute("UPDATE memories SET created_at = 2000 WHERE id = 7", [])
         .unwrap();
     let mut spec = spec(&fixture);
@@ -208,7 +208,7 @@ async fn findings_refuse_clauses_over_200_trimmed_characters() {
 #[tokio::test]
 async fn findings_refuse_more_than_eight_distinct_ids() {
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     let ids = (20..=28).collect::<Vec<_>>();
     for id in &ids {
         conn.execute(

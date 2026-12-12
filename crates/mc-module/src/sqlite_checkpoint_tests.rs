@@ -40,6 +40,42 @@ fn checkpoint_flush_readback_for_context_openers() {
     assert_readback(&agent_data, "agent-data context writer");
 }
 
+#[test]
+fn cjk_function_is_installed_on_every_context_open_path() {
+    fn check(conn: &rusqlite::Connection) {
+        let split: String = conn
+            .query_row("SELECT mc_cjk_split('a中文b')", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(split, "a\u{2063}中\u{2063}文\u{2063}b");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mc.db");
+    ContextDb::create(&path)
+        .unwrap()
+        .with_connection(|conn| check(conn));
+    for open in [
+        ContextDb::open as fn(&Path) -> _,
+        ContextDb::open_background,
+        ContextDb::open_for_move,
+    ] {
+        open(&path).unwrap().with_connection(|conn| check(conn));
+    }
+    ContextDb::open(&path)
+        .unwrap()
+        .with_search_reader(|conn, _| {
+            assert!(conn.is_readonly("main").unwrap());
+            check(conn);
+        });
+    check(&ContextDb::fresh_in_memory());
+    ContextDb::in_memory_lab()
+        .unwrap()
+        .with_connection(|conn| check(conn));
+    check(&crate::agent_data::source::connect(&path).unwrap());
+    check(crate::import::snapshot::create(&path).unwrap().connection());
+    check(&crate::harness_switch::rehearsal_tests::fts::open("context", &path).unwrap());
+}
+
 fn closing(bytes: &[u8], open: usize, left: u8, right: u8) -> usize {
     let mut depth = 1;
     open + 1

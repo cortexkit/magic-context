@@ -75,7 +75,7 @@ fn single_transaction(conn: &mut Connection, entries: &[Entry]) {
             [ordinal],
         )
         .unwrap();
-        insert(&tx, "mock", "s", entry, &content_of(entry)).unwrap();
+        insert(&tx, "mock", "s", &PreparedEntry::new(entry)).unwrap();
     }
     tx.commit().unwrap();
 }

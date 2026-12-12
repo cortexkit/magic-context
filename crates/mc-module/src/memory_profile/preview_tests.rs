@@ -70,7 +70,7 @@ fn database() -> (tempfile::TempDir, Connection) {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("context.db");
     crate::context_db::ContextDb::create_for_tests(&path).unwrap();
-    let conn = Connection::open(path).unwrap();
+    let conn = crate::sqlite_checkpoint::open_context(&path, OpenFlags::default()).unwrap();
     (temp, conn)
 }
 

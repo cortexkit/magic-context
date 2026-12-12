@@ -68,6 +68,39 @@ fn begin_indexed_move() -> (Fixture, MoveRequest) {
 }
 
 #[test]
+fn cjk_reindex_between_plan_and_commit_is_not_a_chat_edit() {
+    let (fixture, request) = begin_indexed_move();
+    // Keep the rowid and metadata from the indexer, but model a row that
+    // migration 117 has not reached yet.
+    fixture.context().execute(
+        "UPDATE message_history_fts SET content='a中文b' WHERE session_id=?1 AND message_ordinal=3",
+        [SOURCE],
+    ).unwrap();
+    let path = fixture.path("context.db");
+    crate::move_batches::BEFORE_MOVE_START.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            crate::upkeep::cjk_reindex::run(&path).unwrap();
+            let body: String = Connection::open(&path).unwrap().query_row(
+                "SELECT content FROM message_history_fts WHERE session_id=?1 AND message_ordinal=3",
+                [SOURCE], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(body, "a\u{2063}中\u{2063}文\u{2063}b");
+        }));
+    });
+    let moved = fixture.run(&request).unwrap();
+    assert!(!moved.source_advanced);
+    let result: String = fixture
+        .context()
+        .query_row(
+            "SELECT content FROM message_history_fts WHERE session_id=?1 AND message_id='cc-c'",
+            [&request.session.session],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(result, "a\u{2063}中\u{2063}文\u{2063}b");
+}
+
+#[test]
 fn move_can_carry_two_grown_rows_after_a_pre_activation_rewind() {
     let (fixture, _) = begin_indexed_move();
     fixture.context().execute(

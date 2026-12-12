@@ -19,9 +19,21 @@ const LEGACY_PUBLIC_UPDATE: &str =
     "UPDATE message_history_fts SET message_ordinal = ?1 WHERE rowid = ?2";
 const LEGACY_CONTENT_UPDATE: &str = "UPDATE message_history_fts_content SET c1 = ?1 WHERE id = ?2";
 const BODY_BYTES_BY_ROWID: &str =
-    "SELECT COALESCE(length(CAST(content AS BLOB)),0) FROM message_history_fts WHERE rowid=?1";
-const MATCHED_BODY_BYTES: &str = "SELECT COALESCE(length(CAST(content AS BLOB)),0)
+    "SELECT COALESCE(length(CAST(mc_cjk_split(content) AS BLOB)),0) FROM message_history_fts WHERE rowid=?1";
+const MATCHED_BODY_BYTES: &str = "SELECT COALESCE(length(CAST(mc_cjk_split(content) AS BLOB)),0)
     FROM message_history_fts WHERE rowid=?1 AND session_id=?2 AND message_id=?3 AND message_ordinal=?4";
+
+/// Saved moves name the original statements. Keep their spellings readable,
+/// but normalize the indexed text when a replay carries it to its new owner.
+pub(super) fn split_rekey(sql: &str) -> Option<&'static str> {
+    match sql {
+        REKEY => Some("UPDATE message_history_fts SET session_id=?1, message_ordinal=?2, message_id=?3, content=mc_cjk_split(content)
+                     WHERE rowid=?4 AND session_id=?5 AND message_id=?6 AND message_ordinal=?7"),
+        REKEY_CONTENT => Some("UPDATE message_history_fts SET session_id=?1,message_ordinal=?2,message_id=?3,content=mc_cjk_split(?4)
+                     WHERE rowid=?5 AND session_id=?6 AND message_id=?7 AND message_ordinal=?8"),
+        _ => None,
+    }
+}
 
 pub(super) fn is_ordinal_update(sql: &str) -> bool {
     matches!(
@@ -91,7 +103,7 @@ pub(super) fn replay_body_bytes(
     match (sql, len) {
         (REKEY_CONTENT, Some(_)) => args[3]
             .as_str()
-            .map(|text| Some(text.len()))
+            .map(|text| Some(crate::cjk::cjk_split(text).len()))
             .ok_or_else(invalid),
         (_, len) => Ok(Some(len.unwrap_or(0))),
     }

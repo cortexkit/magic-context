@@ -19,7 +19,8 @@ fn database() -> (tempfile::TempDir, Connection) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-    let conn = Connection::open(path).unwrap();
+    let conn =
+        crate::sqlite_checkpoint::open_context(&path, rusqlite::OpenFlags::default()).unwrap();
     crate::memory_profile::visibility::install_sql(&conn).unwrap();
     (dir, conn)
 }

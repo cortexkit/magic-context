@@ -18,7 +18,9 @@ fn checkpoint_pragma_statements(os: &str, store: StoreFile) -> &'static [&'stati
 }
 
 pub(crate) fn open_context(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
-    open(path, flags, StoreFile::Context)
+    let conn = open(path, flags, StoreFile::Context)?;
+    crate::cjk::register(&conn)?;
+    Ok(conn)
 }
 
 pub(crate) fn open_sessions(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {

@@ -237,6 +237,28 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 }
             }
         }
+        Command::Rollback117 => {
+            let (path, check) = match rollback_args(args.iter().cloned()) {
+                Ok(parsed) => parsed,
+                Err(error) => return Ok(usage_error(command, error)),
+            };
+            use mc_module::context_db;
+            let result = if check {
+                context_db::check_rollback_context_117(&path)
+            } else {
+                context_db::rollback_context_117(&path)
+            };
+            match result {
+                Ok(()) if check => {
+                    println!("{}: would downgrade schema 117 to 116", path.display())
+                }
+                Ok(()) => println!("{}: downgraded schema 117 to 116", path.display()),
+                Err(error) => {
+                    eprintln!("ck-mc rollback-context-117: {}: {error}", path.display());
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+        }
         Command::Doctor | Command::DoctorManifest | Command::DoctorCheck | Command::DoctorFix => {
             return Ok(mc_module::doctor::run(&original_args[1..]))
         }
@@ -936,6 +958,7 @@ mod rollback_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mc.db");
         drop(ContextDb::create(&path).unwrap());
+        mc_module::context_db::rollback_context_117(&path).unwrap();
         rusqlite::Connection::open(&path)
             .unwrap()
             .execute_batch(include_str!(
@@ -1049,6 +1072,7 @@ mod tests {
             "run",
             "summary",
             "history",
+            "rollback-context-117",
             "rollback-context-116",
             "rollback-context-115",
             "rollback-context-114",

@@ -1548,14 +1548,14 @@ async fn audit_q5_describe_no_runner_bytes_and_live_db_version_mismatch() {
     *b.shared.ready_participants.lock().unwrap() = vec!["thalamus-harness".into()];
     let good = b.call("agent_data.describe", json!({})).await.unwrap();
     let current = formats::format(i64::from(SCHEMA_VERSION));
-    // Archives from schema versions 113 through 115 still install here:
-    // none of the intervening migrations changed a table included in the archive.
+    // Older archives still install: the carried table shapes are unchanged.
     assert_eq!(
         good["formats"]["reads"],
         json!([
             formats::format(113),
             formats::format(114),
             formats::format(115),
+            formats::format(116),
             current
         ])
     );

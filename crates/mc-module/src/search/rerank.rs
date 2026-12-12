@@ -480,7 +480,7 @@ pub(super) fn candidate_texts(
                         .optional()
                         .ok()
                         .flatten();
-                    let body = body.unwrap_or_else(|| message.content.clone());
+                    let body = body.map(crate::cjk::restore).unwrap_or_else(|| message.content.clone());
                     let body = if message.role == "user" {
                         crate::pre_user::without_normalized_hint(&body).into_owned()
                     } else {
@@ -560,6 +560,7 @@ fn chunk_text(conn: &Connection, session: &str, start: i64, end: i64) -> String 
             "assistant" => 'A',
             _ => continue,
         };
+        let content = crate::cjk::original(&content);
         let content = content.split_whitespace().collect::<Vec<_>>().join(" ");
         if ordinal <= 0 || content.is_empty() {
             continue;

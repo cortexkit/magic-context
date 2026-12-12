@@ -69,7 +69,7 @@ fn keeper_migration_round_trips_a_populated_store_copy() {
         })
         .collect();
 
-    assert_eq!(upgrade(&mut conn, 115).unwrap(), 116);
+    assert_eq!(upgrade_through(&mut conn, 115, 116).unwrap(), 116);
     let after = schema(&conn);
     assert_eq!(
         after
@@ -198,7 +198,7 @@ fn keeper_migration_guards_receipts_proposals_and_slot_charges() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mc.db");
     drop(crate::context_db::ContextDb::create(&path).unwrap());
-    let conn = Connection::open(&path).unwrap();
+    let conn = crate::sqlite_checkpoint::open_context(&path, OpenFlags::default()).unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     populate_115(&conn);
     populate_116(&conn);
@@ -258,7 +258,7 @@ fn keeper_migration_purges_memory_references_without_releasing_a_charged_slot() 
     let path = dir.path().join("mc.db");
     let mut conn = store_at_115(&path);
     populate_115(&conn);
-    upgrade(&mut conn, 115).unwrap();
+    upgrade_through(&mut conn, 115, 116).unwrap();
     populate_116(&conn);
     conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
     let receipts_before = read_rows(&conn, "SELECT * FROM keeper_receipts ORDER BY memory_id");
@@ -315,7 +315,7 @@ fn keeper_rollback_with_data_is_guarded_and_atomic() {
     let mut conn = store_at_115(&path);
     populate_115(&conn);
     let schema_115 = schema(&conn);
-    upgrade(&mut conn, 115).unwrap();
+    upgrade_through(&mut conn, 115, 116).unwrap();
     populate_116(&conn);
     let memories = read_rows(&conn, "SELECT * FROM memories ORDER BY id");
     conn.execute_batch(

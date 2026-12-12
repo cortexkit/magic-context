@@ -16,7 +16,7 @@ fn stored_summary(
 fn history_search_fuses_words_and_meaning_without_hiding_the_persons_message() {
     use crate::search::{lab::History, sources::Semantic};
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     let query = "How does the scheduler prevent duplicating periodic cleanup requests?";
     stored_summary(&conn, "session-p", 20, 21, "Conjecture", (query, ""));
     stored_summary(
@@ -78,7 +78,7 @@ fn history_search_fuses_words_and_meaning_without_hiding_the_persons_message() {
 fn ordinary_message_lane_and_fused_history_keep_their_fixture_output() {
     use crate::search::{self, messages, sources::Semantic};
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     index_message(&conn, "session-p", 2, "assistant", "sharedterm advice", 900);
     let vector = [1.0, 0.0];
     conn.execute("INSERT INTO compartment_chunk_embeddings (compartment_id,session_id,project_path,harness,window_index,start_ordinal,end_ordinal,chunk_hash,model_id,dims,vector,created_at)
@@ -150,7 +150,7 @@ fn ordinary_message_lane_and_fused_history_keep_their_fixture_output() {
 #[tokio::test]
 async fn history_read_round_trips_short_refs_and_dates_in_a_single_session() {
     let fixture = Fixture::new();
-    let frozen = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let frozen = fixture.open_frozen();
     frozen
         .execute(
             "UPDATE compartments SET p1='Frozen detailed tier' WHERE session_id='session-p'",
@@ -201,7 +201,7 @@ async fn history_read_round_trips_short_refs_and_dates_in_a_single_session() {
 async fn history_references_stay_short_from_prompt_to_saved_verdict() {
     for mode in ["single", "explicit", "implicit"] {
         let fixture = Fixture::new();
-        let db = rusqlite::Connection::open(&fixture.frozen).unwrap();
+        let db = fixture.open_frozen();
         db.execute_batch(
             "UPDATE session_projects SET session_id = CASE session_id WHEN 'session-p' THEN 'ses_Z' ELSE 'ses_A' END WHERE project_path = 'p';
              UPDATE compartments SET session_id = 'ses_Z', created_at = 1000, content = 'sharedterm early summary' WHERE session_id = 'session-p';
@@ -369,7 +369,7 @@ async fn history_read_rejects_unlabelled_unknown_and_old_refs_in_a_labelled_scop
 #[tokio::test]
 async fn history_read_caps_pages_and_continues_long_unicode_summaries() {
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     let long = format!("{}\n{}", "é".repeat(15_850), "雪".repeat(650));
     for (start, text) in [(20, "Second"), (21, "Third"), (22, "Fourth")] {
         stored_summary(&conn, "session-p", start, start, text, (text, ""));
@@ -412,7 +412,7 @@ async fn history_read_caps_pages_and_continues_long_unicode_summaries() {
 #[tokio::test]
 async fn lab_memory_blocks_locate_origins_by_ordinals_then_time_and_omit_unattributable_sources() {
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     for (ordinal, timestamp) in [(1, 1000), (4, 2000), (5, 4000), (8, 5000)] {
         index_message(
             &conn,
@@ -675,7 +675,7 @@ async fn submit_confirmation_off_preserves_the_reply_and_file_shape() {
 #[tokio::test]
 async fn submit_record_challenges_include_bounded_origins_and_relevant_summaries_and_settle_once() {
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     let origin = format!("Origin detail {} not sent", "é".repeat(4050));
     conn.execute(
         "UPDATE compartments SET p1=?1 WHERE session_id='session-p'",

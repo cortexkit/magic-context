@@ -774,7 +774,7 @@ impl Chat<'_, '_> {
                 lines.push(text);
             }
             let content = lines.join("\n");
-            let hash = crate::search::messages::content_hash(&content);
+            let hash = crate::search::messages::content_hash(&crate::cjk::original(&content));
             Ok((
                 ordinal,
                 content,
@@ -792,7 +792,7 @@ impl Chat<'_, '_> {
         let mut indexed = BTreeMap::new();
         batches(db, prepared, |tx, (ordinal, content, mut row)| {
             tx.execute("INSERT INTO message_history_fts(session_id,message_ordinal,message_id,role,content)
-                         VALUES (?1,?2,?3,?4,?5)", params![self.target().session, ordinal, row.mid, row.role, content])?;
+                         VALUES (?1,?2,?3,?4,?5)", params![self.target().session, ordinal, row.mid, row.role, crate::cjk::cjk_split(&content).as_ref()])?;
             row.id = tx.last_insert_rowid();
             indexed.insert(ordinal, row);
             Ok(())

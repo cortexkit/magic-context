@@ -2,9 +2,9 @@
   "external": [],
   "items": [
     {
-      "digest": "114eacaab0eec2c099fdd3d52e8877790071a37ff38281e104f43c0495da5c89",
+      "digest": "2eafa684aa147f4efdc737055173600939bc07f8ca86029010661b0100897f6a",
       "endOffset": 2286,
-      "format": "mc-agent-data-session/1+context.db/116",
+      "format": "mc-agent-data-session/1+context.db/117",
       "frozen": true,
       "ref": "sample-head",
       "ref_kind": "pi-session",

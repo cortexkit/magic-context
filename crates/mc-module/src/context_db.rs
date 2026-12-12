@@ -19,6 +19,7 @@ use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use crate::summary::two_pass::turn_one;
 use crate::summary::validate::ValidatedCompartment;
 
+pub use crate::context_migrations::cjk_117::{check_rollback_context_117, rollback_context_117};
 pub use crate::context_migrations::retire_114::Fence as RetireFence;
 pub use crate::context_migrations::{
     check_rollback_context_113, check_rollback_context_114, check_rollback_context_114_with,
@@ -540,6 +541,7 @@ impl ContextDb {
 
     fn in_memory_connection() -> Result<Connection, String> {
         let mut connection = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        crate::cjk::register(&connection).map_err(|error| error.to_string())?;
         initialize_fresh_schema(&mut connection, &FRESH_SCHEMA.replace(":applied_at", "0"))
             .map_err(|error| error.to_string())?;
         crate::context_migrations::upgrade(&mut connection, i64::from(PLUGIN_SCHEMA_VERSION))?;
@@ -919,7 +921,7 @@ impl ContextDb {
     pub(crate) fn legacy_project_keys(
         &self,
     ) -> rusqlite::Result<std::collections::BTreeSet<String>> {
-        let mut conn = Connection::open_with_flags(
+        let mut conn = crate::sqlite_checkpoint::open_context(
             &self.path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;

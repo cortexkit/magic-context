@@ -248,7 +248,7 @@ async fn fact_ref_keeps_its_bytes_on_disk_but_cannot_start_a_new_prompt_line() {
 #[tokio::test]
 async fn second_look_narrows_by_rank_liveness_and_later_verdict_and_renders_reasons() {
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     for id in 10..=40 {
         let text = if id == 38 {
             "release stopped branch renamed"
@@ -348,7 +348,7 @@ async fn second_look_narrows_by_rank_liveness_and_later_verdict_and_renders_reas
 #[tokio::test]
 async fn second_look_caps_by_newest_fact_and_search_rank_then_displays_id_order() {
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     let mut facts = Vec::new();
     let mut ids = Vec::new();
     for group in 0..12 {

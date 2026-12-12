@@ -560,10 +560,10 @@ fn reconcile_batches(
             let mut rows = 0;
             let mut text_bytes = 0;
             while rows < count {
-                let PreparedEntry { entry, content } = prepared.pop_front().unwrap();
-                index_changed |= replace_reconciled(tx, harness, session, entry, &content)?;
+                let prepared = prepared.pop_front().unwrap();
+                index_changed |= replace_reconciled(tx, harness, session, &prepared)?;
                 rows += 1;
-                text_bytes += content.len();
+                text_bytes += prepared.indexed().len();
                 if reconcile_budget_used(started) {
                     break;
                 }
@@ -616,9 +616,9 @@ fn replace_reconciled(
     tx: &Connection,
     harness: &str,
     session: &str,
-    entry: &Entry,
-    content: &str,
+    prepared: &PreparedEntry<'_>,
 ) -> rusqlite::Result<bool> {
+    let entry = prepared.entry;
     let number = entry.ordinal as i64;
     let mut index_changed = delete_fts_range(tx, session, number, number, -1)?.1;
     index_changed |= tx.execute(
@@ -629,16 +629,17 @@ fn replace_reconciled(
         "DELETE FROM message_history_source WHERE session_id=?1 AND message_ordinal=?2",
         params![session, number],
     )?;
-    Ok(index_changed | insert(tx, harness, session, entry, content)?)
+    Ok(index_changed | insert(tx, harness, session, prepared)?)
 }
 
 fn insert(
     conn: &Connection,
     harness: &str,
     session: &str,
-    entry: &Entry,
-    content: &str,
+    prepared: &PreparedEntry<'_>,
 ) -> rusqlite::Result<bool> {
+    let entry = prepared.entry;
+    let content = &prepared.content;
     let number = entry.ordinal as i64;
     let role = role_name(entry);
     // Each statement is prepared once per connection and reused: preparing
@@ -665,7 +666,13 @@ fn insert(
         "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content)
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?
-    .execute(params![session, number, entry.mid, role, content])?;
+    .execute(params![
+        session,
+        number,
+        entry.mid,
+        role,
+        prepared.indexed()
+    ])?;
     drop(fts_timing);
     let _timing = crate::notice_cost_timing::span("search.rowid_insert");
     let rowid = conn.last_insert_rowid();
@@ -865,7 +872,8 @@ fn index_batches(
         #[cfg(any(test, feature = "context-db-timing"))]
         let (mut rows, mut text_bytes) = (0, 0);
         let mut mark = watermark(&tx, session)?;
-        for PreparedEntry { entry, content } in prepared.drain(..count) {
+        for prepared in prepared.drain(..count) {
+            let entry = prepared.entry;
             let number = entry.ordinal as i64;
             if number < mark {
                 continue;
@@ -894,17 +902,19 @@ fn index_batches(
                     .optional()?;
                 drop(lookup_timing);
                 if stored.is_some_and(|(mid, hash, role)| {
-                    mid == entry.mid && role == role_name(entry) && hash == content_hash(&content)
+                    mid == entry.mid
+                        && role == role_name(entry)
+                        && hash == content_hash(&prepared.content)
                 }) {
                     continue;
                 }
                 index_changed |= delete_from(&tx, session, number)?;
             }
-            index_changed |= insert(&tx, harness, session, entry, &content)?;
+            index_changed |= insert(&tx, harness, session, &prepared)?;
             #[cfg(any(test, feature = "context-db-timing"))]
             {
                 rows += 1;
-                text_bytes += content.len();
+                text_bytes += prepared.indexed().len();
             }
             mark = number;
         }
@@ -929,14 +939,25 @@ fn index_batches(
 struct PreparedEntry<'a> {
     entry: &'a Entry,
     content: String,
+    split: Option<String>,
 }
 
 impl<'a> PreparedEntry<'a> {
     fn new(entry: &'a Entry) -> Self {
+        let content = content_of(entry);
+        let split = match crate::cjk::cjk_split(&content) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(split) => Some(split),
+        };
         Self {
             entry,
-            content: content_of(entry),
+            content,
+            split,
         }
+    }
+
+    fn indexed(&self) -> &str {
+        self.split.as_deref().unwrap_or(&self.content)
     }
 }
 
@@ -954,7 +975,7 @@ fn fill_batch<'a>(
         let Some(next) = prepared.get(count).or_else(|| pending.peek()) else {
             break;
         };
-        let next_bytes = bytes.saturating_add(next.content.len());
+        let next_bytes = bytes.saturating_add(next.indexed().len());
         if count > 0 && next_bytes > byte_limit {
             break;
         }
@@ -1401,11 +1422,12 @@ fn query_raw_after(
                 rusqlite::types::Value::Text(text) => text.trim().parse().unwrap_or(-1),
                 _ => -1,
             };
+            let content: String = row.get(3)?;
             Ok(Row {
                 number,
                 message_id: row.get(1)?,
                 role: row.get(2)?,
-                content: row.get(3)?,
+                content: crate::cjk::restore(content),
                 bm25: row.get(4)?,
                 rowid: row.get(5)?,
             })
@@ -1471,7 +1493,10 @@ fn matches_without_hint(
     }
     let conn = index.as_ref().expect("candidate index");
     conn.execute("DELETE FROM candidate", [])?;
-    conn.execute("INSERT INTO candidate(content) VALUES (?1)", [content])?;
+    conn.execute(
+        "INSERT INTO candidate(content) VALUES (?1)",
+        [crate::cjk::cjk_split(content).as_ref()],
+    )?;
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM candidate WHERE candidate MATCH ?1)",
         [fts],
@@ -1639,6 +1664,7 @@ fn count_matches(conn: &Connection, within: Within, fts: &str, visible_count: bo
                 row.get::<_, Option<String>>(0)
             })? {
                 if let Some(content) = content? {
+                    let content = crate::cjk::original(&content);
                     if let Cow::Owned(cleaned) = crate::pre_user::without_normalized_hint(&content)
                     {
                         if !matches_without_hint(&mut recheck, &cleaned, fts)? {

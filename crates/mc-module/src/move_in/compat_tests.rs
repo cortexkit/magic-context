@@ -88,12 +88,20 @@ fn runner_name_change_with_same_ids_matches_base_except_the_reply_receipt() {
             ("fence", serde_json::to_vec::<Value>(&fence).unwrap()),
         ],
     );
+    // Compare the old layout on a copy: rolling back restores the older
+    // index definitions while the full-store pin still covers schema 117.
+    let restored = temp.path().join("context-for-legacy-pin.db");
+    Connection::open(&context)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [restored.to_str().unwrap()])
+        .unwrap();
+    crate::context_db::rollback_context_117(&restored).unwrap();
     compare_pin(
         "MC_CAPTURE_SAME_ID_113",
         include_str!("../../testdata/harness-change-move/same-id-113.sha256"),
         [(
             "context.db projected rows",
-            canonical_context(&context, true),
+            canonical_context(&restored, true),
         )],
     );
 }

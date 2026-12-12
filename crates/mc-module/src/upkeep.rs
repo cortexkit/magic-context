@@ -39,6 +39,8 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use crate::context_db::ContextDb;
 use crate::embedding::{encode, Provider};
 
+pub(crate) mod cjk_reindex;
+
 /// How often a project's upkeep runs: the plugin's maintenance cadence.
 pub const INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// How long after start the first run waits, so a restart's Setups and their

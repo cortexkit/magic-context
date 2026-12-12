@@ -1247,6 +1247,8 @@ fn replay(
                     }
                     if fts::is_ordinal_update(&write.sql) {
                         write.sql = fts::replay_ordinal_update(&write.sql, ordinal_update).into();
+                    } else if let Some(sql) = fts::split_rekey(&write.sql) {
+                        write.sql = sql.into();
                     }
                     let args = write.args.into_iter().map(|value| match value {
                         Value::Null => rusqlite::types::Value::Null,

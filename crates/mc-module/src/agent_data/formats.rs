@@ -51,6 +51,11 @@ pub const SHAPES: &[(i64, &str)] = &[
         116,
         "9379372e26279c1c05a2591182723ffc957e1daeacf1c302b18080ae86c8f43f",
     ),
+    // The full-text indexes are machine-local, so their rebuild changes no carried table.
+    (
+        117,
+        "9379372e26279c1c05a2591182723ffc957e1daeacf1c302b18080ae86c8f43f",
+    ),
 ];
 
 /// The door item format of a snapshot read at store `version`, as `prepare`

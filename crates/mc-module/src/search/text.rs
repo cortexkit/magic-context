@@ -237,9 +237,13 @@ pub fn sanitize_fts_query(query: &str) -> String {
         .replace('\0', " ")
         .split(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
         .filter(|token| !token.is_empty())
-        .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
+        .map(quote_fts_term)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+pub(crate) fn quote_fts_term(term: &str) -> String {
+    format!("\"{}\"", crate::cjk::cjk_split(term).replace('"', "\"\""))
 }
 
 fn word_regex() -> &'static Regex {
@@ -248,16 +252,20 @@ fn word_regex() -> &'static Regex {
 }
 
 /// For a query whose ANDed form found nothing: up to 16 distinct words
-/// longer than two characters (or holding a digit), ORed.
+/// longer than two characters (or holding a digit or a CJK phrase), ORed.
 pub fn relaxed_fts_query(query: &str) -> String {
     let mut seen = HashSet::new();
     word_regex()
         .find_iter(query)
         .map(|found| found.as_str())
         .filter(|token| seen.insert(*token))
-        .filter(|token| utf16_len(token) > 2 || token.chars().any(|ch| ch.is_ascii_digit()))
+        .filter(|token| {
+            utf16_len(token) > 2
+                || token.chars().any(|ch| ch.is_ascii_digit())
+                || crate::cjk::has_cjk_phrase(token)
+        })
         .take(16)
-        .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
+        .map(quote_fts_term)
         .collect::<Vec<_>>()
         .join(" OR ")
 }

@@ -29,7 +29,7 @@ async fn no_related_keeps_the_first_message_byte_for_byte() {
 }
 
 pub(super) fn add_related_rows(fixture: &Fixture) {
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     conn.execute_batch(
         "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES (1, 'Own', 1, 1), (2, 'Outside', 1, 1);
          INSERT INTO workspace_members (workspace_id, project_path, display_name, display_path, added_at)
@@ -66,7 +66,7 @@ pub(super) fn add_related_rows(fixture: &Fixture) {
 async fn related_render_in_spec_order_with_one_full_text_and_a_pointer() {
     let fixture = Fixture::new();
     add_related_rows(&fixture);
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     for id in 10..=67 {
         conn.execute(
             "INSERT INTO memories (id, level, owner_id, category, origin_category, content,
@@ -364,7 +364,7 @@ fn newer_spec(fixture: &Fixture) -> Value {
 async fn newer_renders_after_twins_and_related_with_full_text_and_marks() {
     let fixture = Fixture::new();
     add_related_rows(&fixture);
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     conn.execute_batch(
         "UPDATE memories SET created_at = 1001 WHERE id = 2;
          INSERT INTO memories (id, level, owner_id, category, origin_category, content,
@@ -497,7 +497,7 @@ async fn newer_refuses_missing_memories() {
 async fn newer_refuses_memories_outside_the_project_and_workspace() {
     let fixture = Fixture::new();
     add_related_rows(&fixture);
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     conn.execute(
         "UPDATE memories SET created_at = 1001 WHERE id IN (5, 6, 9)",
         [],

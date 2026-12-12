@@ -1785,11 +1785,29 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         tokio::spawn(async move {
             tokio::time::sleep(crate::upkeep::BOOT_QUIET).await;
             let mut stalled = crate::move_in::stalled::Warnings::default();
+            let mut reindex_pending = true;
             loop {
                 stalled
                     .check(path.clone(), now_ms(), std::time::Instant::now)
                     .await;
-                module.run_upkeep().await;
+                if reindex_pending {
+                    let db_path = path.clone();
+                    let reindex = tokio::task::spawn_blocking(move || {
+                        crate::upkeep::cjk_reindex::run(&db_path)
+                    });
+                    let (_, result) = tokio::join!(module.run_upkeep(), reindex);
+                    match result
+                        .map_err(|error| error.to_string())
+                        .and_then(|result| result)
+                    {
+                        Ok(()) => reindex_pending = false,
+                        Err(error) => {
+                            tracing::warn!(%error, "ck-mc: CJK history reindex will retry")
+                        }
+                    }
+                } else {
+                    module.run_upkeep().await;
+                }
                 tokio::time::sleep(crate::upkeep::INTERVAL).await;
             }
         });

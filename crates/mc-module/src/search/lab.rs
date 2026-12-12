@@ -1103,6 +1103,7 @@ fn raw_hits(
                 .optional()
                 .map_err(show)?
                 .unwrap_or_else(|| (None, hit.content.clone()));
+            let content = crate::cjk::original(&content);
             Ok(Evidence {
                 date: EvidenceDate::Instant(time),
                 headline: Some(text::preview(content.lines().next().unwrap_or(""))),
@@ -1984,12 +1985,12 @@ impl Evidence {
                     .optional()
                     .ok()
                     .flatten();
-                let body = body.as_deref().unwrap_or(&hit.content);
+                let body = crate::cjk::original(body.as_deref().unwrap_or(&hit.content));
                 let first_line = body.split('\n').next().unwrap_or("");
                 Ok(rerank::candidate_text(
                     &format!("message {}", self.reference(scope)),
                     &format!("{}: {first_line}", hit.role),
-                    body,
+                    &body,
                 ))
             }
             Hit::Commit(_) => Ok(rerank::candidate_texts(

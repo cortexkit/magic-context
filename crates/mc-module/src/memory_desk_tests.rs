@@ -1001,7 +1001,11 @@ async fn a_merge_without_a_category_keeps_its_sources_unmapped_id() {
         .await;
         assert!(saved.starts_with("Saved memory"), "{saved}");
     }
-    let conn = rusqlite::Connection::open(dir.path().join("context.db")).unwrap();
+    let conn = crate::sqlite_checkpoint::open_context(
+        &dir.path().join("context.db"),
+        rusqlite::OpenFlags::default(),
+    )
+    .unwrap();
     conn.execute(
         "UPDATE memories SET category = 'mc:unmapped', origin_category = 'OLD_UNRECOGNIZED_TAG'",
         [],

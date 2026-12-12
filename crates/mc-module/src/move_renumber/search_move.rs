@@ -80,14 +80,21 @@ impl Rewrite<'_> {
                     [survivor.id],
                     |row| row.get(0),
                 )?;
-                joined.insert(entry, (crate::search::messages::content_hash(&text), role));
+                joined.insert(
+                    entry,
+                    (
+                        crate::search::messages::content_hash(&crate::cjk::original(&text)),
+                        role,
+                    ),
+                );
+                let text = crate::cjk::cjk_split(&text);
                 self.plan.execute_search(
                     move_batches::FTS_REKEY_CONTENT,
                     params![
                         session,
                         entry as i64,
                         mid,
-                        text,
+                        text.as_ref(),
                         survivor.id,
                         self.session,
                         survivor.mid,

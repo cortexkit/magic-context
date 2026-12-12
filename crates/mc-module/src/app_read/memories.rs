@@ -222,8 +222,8 @@ fn search_predicate(words: &[&str], indexed: bool, sql: &mut String, binds: &mut
                     " OR m.id IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?)",
                 );
                 binds.push(Sql::Text(format!(
-                    "content : \"{}\"",
-                    word.replace('"', "\"\"")
+                    "content : {}",
+                    crate::search::text::quote_fts_term(word)
                 )));
             }
             sql.push(')');

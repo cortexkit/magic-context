@@ -20,6 +20,12 @@ use crate::memory_writes::normalized_hash;
 
 #[path = "context_catch_up.rs"]
 mod catch_up;
+#[path = "context_migrations_117.rs"]
+pub(crate) mod cjk_117;
+
+#[cfg(test)]
+#[path = "context_migrations_117_tests.rs"]
+mod cjk_117_tests;
 
 #[cfg(test)]
 #[path = "context_catch_up_tests.rs"]
@@ -37,7 +43,7 @@ pub(crate) use catch_up::RELEASED_PLUGIN_VERSION as OLDEST_PLUGIN_SCHEMA;
 pub(crate) const FIRST_MODULE_VERSION: u32 = 106;
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = KEEPER_VERSION as u32;
+pub const SCHEMA_VERSION: u32 = cjk_117::VERSION as u32;
 
 const HISTORY_STRETCHES_VERSION: i64 = 113;
 const SESSION_AGENT_VERSION: i64 = 114;
@@ -142,6 +148,12 @@ const MIGRATIONS: &[Migration] = &[
         description: "local memory keeper state",
         rebuilds_referenced_table: false,
         up: keeper_116,
+    },
+    Migration {
+        version: cjk_117::VERSION as u32,
+        description: "CJK token boundaries in word search",
+        rebuilds_referenced_table: false,
+        up: cjk_117::upgrade,
     },
 ];
 
@@ -587,6 +599,11 @@ fn upgrade_through(connection: &mut Connection, found: i64, last: u32) -> Result
 }
 
 fn apply(connection: &mut Connection, migration: &Migration) -> rusqlite::Result<()> {
+    // Migration fixtures can pass a raw connection instead of opening a store.
+    #[cfg(test)]
+    if migration.version == cjk_117::VERSION as u32 {
+        crate::cjk::register(connection)?;
+    }
     let foreign_keys: bool = connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
     if migration.rebuilds_referenced_table && foreign_keys {
         connection.execute_batch("PRAGMA foreign_keys=OFF")?;

@@ -81,7 +81,8 @@ fn first_write_reads(seeded: &Path, old: &str, limit: usize, reading: bool) -> u
     let db = ContextDb::open(&path).unwrap();
     let mut movement = joins::Move::new(&db, std::slice::from_ref(&stamp)).unwrap();
     drop(db);
-    let mut conn = Connection::open(&path).unwrap();
+    let mut conn =
+        crate::sqlite_checkpoint::open_context(&path, rusqlite::OpenFlags::default()).unwrap();
     conn.execute_batch("PRAGMA synchronous=NORMAL;").unwrap();
     movement.set_reading(reading);
     assert!(matches!(

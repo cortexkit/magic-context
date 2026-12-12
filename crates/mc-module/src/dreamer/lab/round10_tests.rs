@@ -5,7 +5,7 @@ const UNOPENED: &str = "you cited history ref";
 
 async fn fixture_with_history(confirmation: bool) -> (Fixture, Arc<Lab>) {
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     conn.execute("UPDATE memories SET source_session_id='session-p', source_ordinals_json='[[1,4]]', created_at=0, updated_at=86401000 WHERE id=7", []).unwrap();
     index_message(&conn, "session-p", 3, "user", "<system-reminder>secretneedle</system-reminder>\nThe person said publicneedle.\n{\"jsonneedle\":true}\n…,\"tailneedle\":false}", 1000);
     conn.execute("UPDATE memories SET created_at=2000 WHERE id=2", [])
@@ -310,7 +310,7 @@ async fn round10_search_refuses_order_marks_age_and_logs_every_search() {
 #[tokio::test]
 async fn round10_history_read_opening_begins_at_offset_zero() {
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     conn.execute(
         "UPDATE compartments SET p1=?1 WHERE session_id='session-p'",
         ["é".repeat(17_000)],
@@ -348,7 +348,7 @@ async fn round10_history_read_opening_begins_at_offset_zero() {
 #[tokio::test]
 async fn round10_history_read_by_dates_opens_every_returned_body() {
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     conn.execute("INSERT INTO compartments (session_id, harness, sequence, start_message, end_message, title, content, created_at) VALUES ('session-p', 'mock', 2, 5, 8, 'Second summary', 'Second body', 1000)", []).unwrap();
     for n in [3, 6] {
         index_message(&conn, "session-p", n, "user", "Dated fixture message", 1000);

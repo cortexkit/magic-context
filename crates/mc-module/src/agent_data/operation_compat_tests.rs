@@ -132,12 +132,13 @@ async fn quiet_operation_stores_match_base() {
     pin_completion_field(&a, RESTORE);
     if std::env::var_os("MC_CAPTURE_QUIET_OPERATIONS_BASE").is_none() {
         // The temporary outgoing owner used a rowid before these two
-        // records were allocated. Its removal does not renumber them.
+        // records were allocated. Its removal does not renumber them. The
+        // history reindex cursor already occupies one row in the seed store.
         let conn = a.conn();
         let restored = completion_row(RESTORE);
         for (key, rowid) in [
-            (crate::retire::rows::PLAN_EPOCH_KEY, 5),
-            (restored.as_str(), 32),
+            (crate::retire::rows::PLAN_EPOCH_KEY, 6),
+            (restored.as_str(), 33),
         ] {
             let actual: i64 = conn
                 .query_row(

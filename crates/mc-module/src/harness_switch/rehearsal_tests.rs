@@ -54,7 +54,7 @@ mod compare;
 #[path = "rehearsal_fixture.rs"]
 mod fixture;
 #[path = "rehearsal_fts.rs"]
-mod fts;
+pub(crate) mod fts;
 #[path = "rehearsal_migration_115_tests.rs"]
 mod migration_115;
 #[path = "rehearsal_selection.rs"]

@@ -46,7 +46,8 @@ pub(crate) fn reopen(conn: Connection, dir: &tempfile::TempDir) -> Connection {
 }
 
 fn open_test_connection(path: std::path::PathBuf) -> Connection {
-    let conn = Connection::open(path).unwrap();
+    let conn =
+        crate::sqlite_checkpoint::open_context(&path, rusqlite::OpenFlags::default()).unwrap();
     crate::memory_profile::visibility::install_sql(&conn).unwrap();
     conn
 }

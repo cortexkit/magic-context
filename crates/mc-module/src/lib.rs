@@ -62,6 +62,7 @@ mod category_names_tests;
 pub mod caveman;
 pub mod child_scopes;
 mod chunk_embedding;
+mod cjk;
 pub mod client;
 pub mod clock_note;
 pub mod config;

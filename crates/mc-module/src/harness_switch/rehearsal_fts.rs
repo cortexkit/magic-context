@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 
 use super::{millis, Pair, Result};
@@ -46,13 +46,16 @@ impl Kind {
 /// Verify the actual declarations before using a consistency command that
 /// assumes a content layout. A new or contentless index needs its own rule.
 pub(super) fn inventory(conn: &Connection, store: &str) -> Result<BTreeMap<&'static str, Kind>> {
+    let contentful = store == "context"
+        && crate::context_db::live_schema_version(conn)?
+            >= crate::context_migrations::cjk_117::VERSION;
     let mut statement = conn.prepare("SELECT name,sql FROM main.sqlite_schema WHERE type='table' AND upper(sql) LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name")?;
     let mut rows = statement.query([])?;
     let mut known = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let name: String = row.get(0)?;
         let sql: String = row.get(1)?;
-        let Some(&(table, kind)) = INDEXES
+        let Some(&(table, mut kind)) = INDEXES
             .iter()
             .find(|(table, _)| store == "context" && *table == name)
         else {
@@ -63,6 +66,9 @@ pub(super) fn inventory(conn: &Connection, store: &str) -> Result<BTreeMap<&'sta
             .chars()
             .filter(|ch| !ch.is_whitespace())
             .collect();
+        if contentful {
+            kind = Kind::Internal;
+        }
         let matches_layout = compact.contains("usingfts5(")
             && match kind {
                 Kind::Internal => !compact.contains("content="),
@@ -82,7 +88,7 @@ pub(super) fn inventory(conn: &Connection, store: &str) -> Result<BTreeMap<&'sta
 pub(super) fn consistency(pair: &Pair) -> Result<f64> {
     let started = Instant::now();
     for (store, path) in [("context", &pair.context), ("sessions", &pair.sessions)] {
-        let conn = Connection::open(path)?;
+        let conn = open(store, path)?;
         for (table, kind) in inventory(&conn, store)? {
             let quoted = crate::move_batches::quoted(table);
             let sql = match kind {
@@ -99,4 +105,12 @@ pub(super) fn consistency(pair: &Pair) -> Result<f64> {
         }
     }
     Ok(millis(started.elapsed()))
+}
+
+pub(crate) fn open(store: &str, path: &std::path::Path) -> rusqlite::Result<Connection> {
+    if store == "context" {
+        crate::sqlite_checkpoint::open_context(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+    } else {
+        Connection::open(path)
+    }
 }

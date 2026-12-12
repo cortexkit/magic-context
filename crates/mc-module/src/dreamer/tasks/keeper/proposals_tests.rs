@@ -36,7 +36,8 @@ impl Fixture {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("context.db");
         drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-        let conn = Connection::open(path).unwrap();
+        let conn =
+            crate::sqlite_checkpoint::open_context(&path, rusqlite::OpenFlags::default()).unwrap();
         crate::memory_profile::visibility::install_sql(&conn).unwrap();
         Self { _root: root, conn }
     }

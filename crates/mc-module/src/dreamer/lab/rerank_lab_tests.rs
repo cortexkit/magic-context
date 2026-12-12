@@ -8,7 +8,7 @@ async fn lab_history_scores_prose_groups_and_logs_group_local_fallbacks() {
     const QUERY: &str = "How does sharedterm work here?";
     const CUDA: &str = "gte-reranker-modernbert-base-cuda";
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     conn.execute(
         "UPDATE compartments SET p1=?1 WHERE id=2",
         [format!("Full second tier {}", "é".repeat(800))],
@@ -176,7 +176,7 @@ async fn lab_scores_people_then_summaries_before_the_shared_deadline_cuts_commit
     use tokio::time::{self, Duration};
     const QUERY: &str = "How does sharedterm work here?";
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     conn.execute("INSERT INTO git_commits (sha,project_path,short_sha,message,author,committed_at,indexed_at)
         VALUES ('old','p','old',?1,'author',1000,1)", [QUERY]).unwrap();
     drop(conn);
@@ -335,7 +335,7 @@ async fn lab_scores_the_budget_cut_without_a_skip_and_caps_the_retry_queue() {
 async fn confirmation_evidence_uses_the_same_prose_reranker_and_log() {
     const QUERY: &str = "Why did we change sharedterm in the project?";
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     conn.execute("UPDATE memories SET content=?1 WHERE id=7", [QUERY])
         .unwrap();
     drop(conn);

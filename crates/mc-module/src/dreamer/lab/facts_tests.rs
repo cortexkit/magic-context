@@ -99,7 +99,7 @@ async fn facts_subject_and_change_admit_the_bound_but_not_blank_or_multiline() {
 #[tokio::test]
 async fn facts_when_requires_a_calendar_date_with_fixed_width_and_bounds() {
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     index_message(
         &conn,
         "session-p",
@@ -147,7 +147,7 @@ async fn facts_when_requires_a_calendar_date_with_fixed_width_and_bounds() {
 #[tokio::test]
 async fn facts_when_has_no_upper_bound_without_dated_messages() {
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     conn.execute("UPDATE message_fts_rowid_map SET message_time_ms=0", [])
         .unwrap();
     drop(conn);

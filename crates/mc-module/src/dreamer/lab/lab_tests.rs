@@ -83,6 +83,11 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn open_frozen(&self) -> rusqlite::Connection {
+        crate::sqlite_checkpoint::open_context(&self.frozen, rusqlite::OpenFlags::default())
+            .unwrap()
+    }
+
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap().join("lab-root");
@@ -1393,7 +1398,7 @@ async fn frozen_search_history_lists_sections_and_refuses_obsolete_order() {
 async fn frozen_search_history_sorts_newest_after_the_relevant_page() {
     const DAY: i64 = 86_400_000;
     let fixture = Fixture::new();
-    let db = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let db = fixture.open_frozen();
     for (session, start, start_at, end_at, full_summary, repetitions, padding) in [
         ("session-p", 20, DAY, DAY, true, 8, 0),
         ("session-p", 22, 2 * DAY, 2 * DAY, true, 3, 5),
@@ -1536,8 +1541,8 @@ async fn memory_search_does_not_use_history_session_selection() {
 #[tokio::test]
 async fn frozen_memory_search_keeps_the_operators_unchecked_pack_rows() {
     let fixture = Fixture::new();
-    rusqlite::Connection::open(&fixture.frozen)
-        .unwrap()
+    fixture
+        .open_frozen()
         .execute(
             "UPDATE memories SET category='unknown-lab-pack:invariant', sensitive=1 WHERE id=7",
             [],
@@ -1575,7 +1580,7 @@ async fn frozen_search_memory_only_even_when_messages_outranked_it() {
 #[tokio::test]
 async fn frozen_search_agent_messages_require_opt_in_and_get_their_own_group() {
     let fixture = Fixture::new();
-    let db = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let db = fixture.open_frozen();
     index_message(
         &db,
         "session-p",
@@ -1610,7 +1615,7 @@ async fn frozen_search_agent_messages_require_opt_in_and_get_their_own_group() {
 #[tokio::test]
 async fn frozen_search_sizes_multiply_independently_per_group() {
     let fixture = Fixture::new();
-    let db = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let db = fixture.open_frozen();
     for n in 20..34 {
         index_message(&db, "session-p", n, "user", "groupterm human", 1000);
         index_message(
@@ -1680,7 +1685,7 @@ async fn frozen_search_sizes_multiply_independently_per_group() {
 #[tokio::test]
 async fn frozen_search_user_role_system_reminders_do_not_take_slots() {
     let fixture = Fixture::new();
-    let db = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let db = fixture.open_frozen();
     for n in 20..35 {
         index_message(
             &db,
@@ -1714,7 +1719,7 @@ async fn frozen_search_user_role_system_reminders_do_not_take_slots() {
 #[tokio::test]
 async fn frozen_search_dated_messages_use_inclusive_utc_bounds_and_total_tie_order() {
     let fixture = Fixture::new();
-    let db = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let db = fixture.open_frozen();
     for (session, n, at) in [
         ("session-p", 16, 86_399_999),
         ("session-p2", 15, 86_399_999),
@@ -1746,7 +1751,7 @@ async fn frozen_search_dated_messages_use_inclusive_utc_bounds_and_total_tie_ord
 #[tokio::test]
 async fn frozen_search_summary_dates_come_from_indexed_messages_inside_the_range() {
     let fixture = Fixture::new();
-    let db = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let db = fixture.open_frozen();
     let ms = |time| {
         chrono::DateTime::parse_from_rfc3339(time)
             .unwrap()
@@ -1797,7 +1802,7 @@ async fn frozen_search_summary_dates_come_from_indexed_messages_inside_the_range
 #[tokio::test]
 async fn frozen_search_summary_dates_of_empty_ranges_use_neighbouring_messages() {
     let fixture = Fixture::new();
-    let db = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let db = fixture.open_frozen();
     db.execute(
         "INSERT INTO compartments (session_id, harness, sequence, start_message, end_message, title, content, created_at)
          VALUES ('session-p', 'mock', 2, 8, 11, 'A frozen summary', 'sharedterm', 900000000)",
@@ -1831,7 +1836,7 @@ async fn frozen_search_summary_dates_of_empty_ranges_use_neighbouring_messages()
 #[tokio::test]
 async fn frozen_search_summary_dates_are_unknown_without_a_usable_session_time() {
     let fixture = Fixture::new();
-    let db = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let db = fixture.open_frozen();
     db.execute(
         "UPDATE message_fts_rowid_map SET message_time_ms = 0 WHERE session_id = 'session-p'",
         [],
@@ -1861,7 +1866,7 @@ async fn frozen_search_summary_dates_are_unknown_without_a_usable_session_time()
 #[tokio::test]
 async fn frozen_search_archived_memory_follows_active_and_is_citable_by_id() {
     let fixture = Fixture::new();
-    let db = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let db = fixture.open_frozen();
     let words = format!("{} an ending beyond the character cap", "é".repeat(600));
     db.execute(
         "UPDATE memories SET content=?1, status='archived' WHERE id=2",
@@ -1983,7 +1988,7 @@ fn review_client(registry: &Arc<Registry>, ends: &[Ends]) -> Client {
 #[tokio::test]
 async fn lab_review_only_mapped_harness_contributes_history_for_shared_ids() {
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     conn.execute("INSERT INTO compartments (session_id, harness, sequence, start_message, end_message, title, content, created_at)
         VALUES ('session-p', 'unknown', 2, 3, 5, 'private sharedterm', 'not mapped in this project', 2000)", []).unwrap();
     conn.execute("UPDATE compartments SET harness='mock' WHERE session_id IN ('session-p','session-p2') AND sequence=1", []).unwrap();
@@ -2020,7 +2025,7 @@ async fn lab_review_only_mapped_harness_contributes_history_for_shared_ids() {
 #[tokio::test]
 async fn history_omits_sessions_mapped_to_multiple_harnesses_in_the_same_project() {
     let fixture = Fixture::new();
-    let db = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let db = fixture.open_frozen();
     db.execute_batch(
         "INSERT INTO session_projects (session_id, harness, project_path, updated_at)
              VALUES ('session-p', 'other', 'p', 1);
@@ -2216,7 +2221,7 @@ async fn lab_review_usage_reports_known_missing_steps() {
 #[tokio::test]
 async fn lab_review_merge_requires_an_active_project_destination_outside_or_inside_sample() {
     let fixture = Fixture::new();
-    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    let conn = fixture.open_frozen();
     for (id, status) in [(50, "active"), (51, "inactive")] {
         conn.execute("INSERT INTO memories (id,level,owner_id,category,origin_category,content,normalized_hash,first_seen_at,created_at,updated_at,last_seen_at,status)
            VALUES (?1,'project','p','swe:architecture','ARCHITECTURE',?1,?1,1,1,1,1,?2)", params![id,status]).unwrap();
@@ -2324,7 +2329,7 @@ async fn lab_review_submit_saves_valid_verdicts_and_accepts_only_the_retry() {
     let fixture = Fixture::new();
     let clean = Fixture::new();
     for fixture in [&fixture, &clean] {
-        let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+        let conn = fixture.open_frozen();
         for id in [3, 4] {
             conn.execute("INSERT INTO memories (id,level,owner_id,category,origin_category,content,normalized_hash,first_seen_at,created_at,updated_at,last_seen_at)
                 VALUES (?1,'project','p','swe:architecture','ARCHITECTURE',?2,?2,1,1,1,1)", params![id, format!("Extra memory {id}")]).unwrap();

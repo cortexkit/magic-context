@@ -53,6 +53,7 @@ fn rollback_context_115_cli_requires_consent_to_discard_project_receipts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mc.db");
     drop(mc_module::context_db::ContextDb::create(&path).unwrap());
+    mc_module::context_db::rollback_context_117(&path).unwrap();
     mc_module::context_db::rollback_context_116(&path, false).unwrap();
     rusqlite::Connection::open(&path)
         .unwrap()
@@ -87,6 +88,7 @@ fn rollback_context_116_cli_requires_consent_to_discard_keeper_state() {
     let path = dir.path().join("mc.db");
     let db = path.to_str().unwrap();
     drop(mc_module::context_db::ContextDb::create(&path).unwrap());
+    mc_module::context_db::rollback_context_117(&path).unwrap();
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute_batch(
@@ -108,4 +110,28 @@ fn rollback_context_116_cli_requires_consent_to_discard_keeper_state() {
     assert!(done.status.success(), "{done:?}");
     assert!(String::from_utf8_lossy(&done.stdout).contains("downgraded schema 116 to 115"));
     mc_module::context_db::check_rollback_context_115(&path).unwrap();
+}
+
+#[test]
+fn rollback_context_117_cli_checks_and_restores_a_fixture_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.db");
+    let path = dir.path().join("mc.db");
+    let db = mc_module::context_db::ContextDb::create(&source).unwrap();
+    db.with_connection(|conn| {
+        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+    });
+    let rollback = |args: &[&str]| run_command(dir.path(), "rollback-context-117", args);
+    let path_arg = path.to_str().unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let check = rollback(&["--db", path_arg, "--check"]);
+    assert!(check.status.success(), "{check:?}");
+    assert!(String::from_utf8_lossy(&check.stdout).contains("would downgrade schema 117 to 116"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let done = rollback(&["--db", path_arg]);
+    assert!(done.status.success(), "{done:?}");
+    assert!(String::from_utf8_lossy(&done.stdout).contains("downgraded schema 117 to 116"));
+    mc_module::context_db::check_rollback_context_116(&path, false).unwrap();
+    mc_module::context_db::check_rollback_context_117(&source).unwrap();
 }

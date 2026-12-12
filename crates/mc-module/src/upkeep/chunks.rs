@@ -84,7 +84,7 @@ fn source(conn: &Connection, id: i64) -> rusqlite::Result<Option<Source>> {
                 Ok(FtsRow {
                     ordinal: row.get(0)?,
                     role: row.get(1)?,
-                    content: row.get(2)?,
+                    content: crate::cjk::restore(row.get(2)?),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
