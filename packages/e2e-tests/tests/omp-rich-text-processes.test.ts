@@ -10,6 +10,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { normalizeOmpAnthropicSystem } from "../src/cache-analysis";
 import { MockProvider } from "../src/mock-provider/server";
 import {
 	PiRpcClient,
@@ -19,6 +20,7 @@ import {
 	createPiIsolatedEnv,
 	resolvePiPackageJson,
 } from "../src/pi-runner/spawn";
+import { openTestDb } from "../src/test-db";
 
 /*
  * Real Oh My Pi hosts over the repository's Anthropic Messages mock, with a
@@ -33,9 +35,9 @@ import {
  *   `continuationOf`). Magic Context then sees two sessions, and a drop made
  *   in one does not apply in the other. On 18.2.6 both processes share the
  *   session, and the other process sends the drop's placeholder.
- * - A host restart. The first request after it replays the conversation. When
- *   OMP stores rich-text rows, Magic Context 0.50 strips kept reasoning rather
- *   than accepting a partial match to the saved request.
+ * - A host restart with unchanged history. Hosts that store rich-text rows
+ *   also exercise strict replay with and without a served-prefix record,
+ *   a history edit, and a system-prompt change.
  *
  * Everything runs under a throwaway root; `lsof -p` checks that every store
  * the host holds open is inside it.
@@ -53,7 +55,11 @@ const ownedSessions = (() => {
 const richHost = existsSync(join(dirname(manifest), "src/atoms/format.ts"));
 const MODEL = { id: "claude-opus-5-5", name: "Mock Opus 5.5" };
 const usage = { input_tokens: 100, output_tokens: 8 };
-type Body = { messages?: { role: string; content: unknown }[] };
+type Body = {
+	messages?: { role: string; content: unknown }[];
+	system?: unknown;
+};
+const SYSTEM_PROMPT = "Reply with a short acknowledgement.";
 
 const textOf = (content: unknown): string =>
 	typeof content === "string"
@@ -108,6 +114,7 @@ interface Session {
 	bodies(): Body[];
 	logText(): string;
 	state(rpc: PiRpcClient): Promise<{ sessionFile: string; sessionId: string }>;
+	hasServedPrefix(sessionId: string): boolean;
 }
 
 async function withSession(name: string, run: (s: Session) => Promise<void>) {
@@ -167,13 +174,14 @@ async function withSession(name: string, run: (s: Session) => Promise<void>) {
 				mockProviderURL: baseURL,
 				ompMockModels: [MODEL],
 				env,
+				...extra,
 				magicContextConfig: {
 					auto_update: false,
 					memory: { enabled: false },
 					compressor: { enabled: false },
 					dreamer: { disable: true },
+					...extra.magicContextConfig,
 				},
-				...extra,
 			} as PiRpcClientOptions);
 			clients.push(rpc);
 			if (wait) await waitForNoOmpDaemon();
@@ -198,6 +206,22 @@ async function withSession(name: string, run: (s: Session) => Promise<void>) {
 		},
 		bodies: () => mock.requests().map((request) => request.body as Body),
 		logText: () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : ""),
+		hasServedPrefix(sessionId) {
+			const file = join(env.dataDir, "cortexkit", "magic-context", "context.db");
+			expect(realpathSync(file).startsWith(`${root}/`)).toBe(true);
+			const db = openTestDb(file, { readonly: true });
+			try {
+				const row = db
+					.query<{ served_prefix: string | null }, [string]>(
+						"SELECT served_prefix FROM session_meta WHERE session_id = ?",
+					)
+					.get(sessionId);
+				expect(row).not.toBeNull();
+				return typeof row?.served_prefix === "string";
+			} finally {
+				db.close();
+			}
+		},
 		async state(rpc) {
 			const state = (await rpc.sendCommand("get_state", {})) as {
 				data?: { sessionFile?: string; sessionId?: string };
@@ -328,16 +352,48 @@ describe(`OMP ${hostVersion}: rich-text rows across processes`, () => {
 		});
 	}, 900_000);
 
-	// Before 19.4.2 no message has a rich copy, so the first-pass comparison
-	// does not run; the changed-byte case is a rich-host case.
-	for (const changed of richHost ? [false, true] : [false])
-		test(changed
-			? "after a restart, edited rich-row history is sent without any kept reasoning"
-			: richHost
-				? "after a restart, unchanged rich-row history is sent without any kept reasoning"
-				: "after a restart, kept reasoning in front of bytes identical to the saved request is kept", async () => {
-			await withSession(changed ? "restart-changed" : "restart", async (s) => {
-				const rpc = await s.start();
+	const restartCases = [
+		[
+			"unchanged",
+			richHost
+				? "after a restart, a verified unchanged prefix keeps its reasoning"
+				: "after a restart, native reasoning survives with unchanged history",
+		],
+		[
+			"strict",
+			"after a restart, strict policy keeps reasoning with a verified served-prefix record",
+		],
+		[
+			"missing-witness",
+			"after a restart, strict policy strips reasoning without a served-prefix record",
+		],
+		[
+			"history",
+			"after a restart, editing history strips subsequent reasoning",
+		],
+		[
+			"system",
+			"after a restart, changing the system prompt strips all kept reasoning",
+		],
+	] as const;
+	// Unchanged history also exercises native thinking replay on older OMP,
+	// where the host stores no rich-text rows for Magic Context to compare.
+	for (const [scenario, name] of richHost
+		? restartCases
+		: restartCases.slice(0, 1))
+		test(name, async () => {
+			await withSession(`restart-${scenario}`, async (s) => {
+				const strictBefore = scenario === "strict";
+				// The missing-witness case enables strict only on restart.
+				const strictAfter = strictBefore || scenario === "missing-witness";
+				// Only the system-prompt case should change the prompt across
+				// restart. A literal prompt removes OMP's default tool roster.
+				const rpc = await s.start({
+					hostArgs: ["--system-prompt", SYSTEM_PROMPT],
+					magicContextConfig: {
+						signed_thinking_hold: strictBefore ? "on" : "off",
+					},
+				});
 				const before: Body[] = [];
 				for (const text of ["RT_FIRST", RICH, "RT_SECOND", "RT_THIRD"])
 					before.push(...(await s.turn(rpc, text)));
@@ -346,49 +402,53 @@ describe(`OMP ${hostVersion}: rich-text rows across processes`, () => {
 				expect(keptBefore.length).toBeGreaterThan(1);
 				const { sessionFile, sessionId } = await s.state(rpc);
 				await rpc.shutdown();
-				if (changed) {
+				if (strictAfter) expect(s.hasServedPrefix(sessionId)).toBe(strictBefore);
+				if (scenario === "history") {
 					// One byte of a typed message that kept reasoning stands
 					// behind, changed while the host is stopped.
 					const file = readFileSync(sessionFile, "utf8");
 					expect(file.split("RT_SECOND").length).toBeGreaterThan(1);
 					writeFileSync(sessionFile, file.replaceAll("RT_SECOND", "RT_SECONd"));
 				}
-				const again = await s.start({ hostArgs: ["--session", sessionFile] });
+				const nextSystem =
+					scenario === "system" ? "Reply with one sentence." : SYSTEM_PROMPT;
+				const again = await s.start({
+					hostArgs: ["--session", sessionFile, "--system-prompt", nextSystem],
+					magicContextConfig: {
+						signed_thinking_hold: strictAfter ? "on" : "off",
+					},
+				});
 				const after = await s.turn(again, "RT_AFTER_RESTART");
 				expect(after).toHaveLength(1);
 				expect((await s.state(again)).sessionId).toBe(sessionId);
 				const firstAfter = after[0];
 				expect(userTexts(firstAfter).at(-1)).toContain("RT_AFTER_RESTART");
+				const beforeSystem = normalizeOmpAnthropicSystem(last?.system);
+				const afterSystem = normalizeOmpAnthropicSystem(firstAfter?.system);
+				expect(textOf(beforeSystem)).toContain(SYSTEM_PROMPT);
+				expect(textOf(afterSystem)).toContain(nextSystem);
+				if (scenario === "system") expect(afterSystem).not.toEqual(beforeSystem);
+				else expect(afterSystem).toEqual(beforeSystem);
 				const keptAfter = keptSignatures(firstAfter);
 				const log = s.logText();
 				console.info(
-					`restart${changed ? " (one byte changed)" : ""}: kept before ${JSON.stringify(keptBefore)}, kept after ${JSON.stringify(keptAfter)}; ${JSON.stringify(
+					`restart (${scenario}): kept before ${JSON.stringify(keptBefore)}, kept after ${JSON.stringify(keptAfter)}; ${JSON.stringify(
 						log
 							.split("\n")
-							.filter((line) => line.includes("first pass of this process"))
-							.map((line) => line.slice(-160)),
+							.filter((line) => line.includes("first pass of this process")),
 					)}`,
 				);
-				if (!changed) {
-					if (richHost) {
-						// The legacy Magic Context policy on master keeps reasoning
-						// up to the first changed message. Magic Context 0.50 strips
-						// it all here: unchanged user text does not prove the full
-						// prefix required by the strict served-prefix policy.
-						expect(
-							userTexts(firstAfter).some((text) => text.includes("RT_SECOND")),
-						).toBe(true);
-						expect(keptAfter).toEqual([]);
+				if (scenario !== "history") {
+					expect(
+						userTexts(firstAfter).some((text) => text.includes("RT_SECOND")),
+					).toBe(true);
+					if (scenario === "unchanged" || scenario === "strict") {
+						expect(keptAfter).toEqual([...keptBefore, "SIG4"]);
 					} else {
-						expect(keptAfter.slice(0, keptBefore.length)).toEqual(keptBefore);
-						expect(keptAfter.length).toBe(keptBefore.length + 1);
+						expect(keptAfter).toEqual([]);
 					}
 					return;
 				}
-				// The legacy Magic Context policy on master keeps reasoning
-				// up to the first changed message. Magic Context 0.50 strips
-				// it all when the resumed history cannot prove the complete
-				// prefix required by the strict served-prefix policy.
 				const messages = firstAfter?.messages ?? [];
 				const changedAt = messages.findIndex(
 					(message) =>
@@ -396,7 +456,12 @@ describe(`OMP ${hostVersion}: rich-text rows across processes`, () => {
 						textOf(message.content).includes("RT_SECONd"),
 				);
 				expect(changedAt).toBeGreaterThan(0);
-				expect(keptAfter).toEqual([]);
+				expect(
+					keptSignatures({ messages: messages.slice(changedAt) }),
+				).toEqual([]);
+				expect(
+					keptSignatures({ messages: messages.slice(0, changedAt) }),
+				).toEqual([keptBefore[0]]);
 			});
 		}, 900_000);
 });
