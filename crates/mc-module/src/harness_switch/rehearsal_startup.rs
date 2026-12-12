@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::Serialize;
 
 use super::{
@@ -21,6 +21,7 @@ pub(super) struct Audit {
     pub view_decisions_cutoff_ms: u64,
     pub journal_copy: bool,
     pub longest_hold_ms: f64,
+    pub turn_two_release_changes: u64,
     pub rows: Vec<Delta>,
 }
 
@@ -72,19 +73,21 @@ fn open(pair: &Pair, runner: PageRunner, clock: u64) -> Result<(Module<PageRunne
     let store = crate::app_read::with_frozen_now(clock, || Store::open(&pair.sessions))?;
     let session_changes = store.rehearsal_total_changes();
     let mut context_changes = 0;
-    let module = crate::start::start(db, &pair.context, false, |db, journal| {
-        // Startup has already settled the retire write-blocking triggers
-        // and reconciled outgoing hold records. Module construction and
-        // the final load of closed chats only read the stores.
-        context_changes = db.with_connection(|conn| conn.total_changes());
-        Module::with_journal(
-            runner,
-            Settings::default(),
-            Some(db),
-            Some(store),
-            journal,
-            false,
-        )
+    let module = crate::app_read::with_frozen_now(clock, || {
+        crate::start::start(db, &pair.context, false, |db, journal| {
+            // Startup has settled the retire write guard, released earlier
+            // second turns and reconciled outgoing holds. Construction and
+            // the final load of closed chats only read the stores.
+            context_changes = db.with_connection(|conn| conn.total_changes());
+            Module::with_journal(
+                runner,
+                Settings::default(),
+                Some(db),
+                Some(store),
+                journal,
+                false,
+            )
+        })
     })?;
     Ok((
         module,
@@ -166,8 +169,35 @@ fn expired(pair: &Pair, cutoff: u64) -> Result<u64> {
     )?)
 }
 
-/// Compare the raw clone to what real startup produced. Capture the full
-/// post-start digest here so the per-chat comparisons reuse it unchanged.
+/// Predict the release on the working copy and roll it back before startup.
+/// Snapshot the resulting rows through the trial transaction, so the audit
+/// still checks the exact facts, stages and receipts rather than excluding
+/// every row from the tables the release writes.
+fn predict_startup(pair: &Pair, level: Level, clock: u64, cutoff: u64) -> Result<(Snapshot, u64)> {
+    let db = ContextDb::open_for_move(&pair.context)?;
+    db.with_connection(|conn| {
+        let before = conn.total_changes();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::app_read::with_frozen_now(clock, || {
+            crate::summary::two_pass::turn_two::predict_restart_release(&tx)
+        })?;
+        let changes = tx.total_changes() - before;
+        let snapshot = Snapshot::read_with_startup_rules(
+            pair,
+            level,
+            &[],
+            false,
+            "predicted startup input",
+            Some(cutoff),
+            Some(&tx),
+        )?;
+        tx.rollback()?;
+        Ok((snapshot, changes))
+    })
+}
+
+/// Compare the predicted startup to what real startup produced. Capture the
+/// full post-start digest so the per-chat comparisons reuse it unchanged.
 pub(super) fn normalize(
     pair: &Pair,
     runner: PageRunner,
@@ -182,14 +212,7 @@ pub(super) fn normalize(
         (outgoing_rows(&conn)?, expected_outgoing(&conn, pair)?)
     };
     let to_expire = expired(pair, cutoff)?;
-    let raw = Snapshot::read_with_startup_rules(
-        pair,
-        level,
-        &[],
-        false,
-        "raw startup input",
-        Some(cutoff),
-    )?;
+    let (predicted, turn_two_release_changes) = predict_startup(pair, level, clock, cutoff)?;
     let (module, effects) = open(pair, runner, clock)?;
     drop(module);
     after_open(pair)?;
@@ -200,8 +223,9 @@ pub(super) fn normalize(
         false,
         "normalized input",
         Some(cutoff),
+        None,
     )?;
-    raw.same_outside_startup(&normalized, level)?;
+    predicted.same_outside_startup(&normalized, level)?;
     if expired(pair, cutoff)? != 0 {
         return Err("startup did not prune every expired view decision".into());
     }
@@ -223,7 +247,7 @@ pub(super) fn normalize(
         .count() as u64;
     if !effects.schema_unchanged
         || !effects.journal_unchanged
-        || effects.context_changes != added + updated + removed
+        || effects.context_changes != added + updated + removed + turn_two_release_changes
         || effects.session_changes != to_expire
     {
         return Err("startup wrote outside the audited maintenance rules".into());
@@ -234,6 +258,7 @@ pub(super) fn normalize(
             view_decisions_cutoff_ms: cutoff,
             journal_copy: pair.journal.is_some(),
             longest_hold_ms: effects.longest_hold_ms,
+            turn_two_release_changes,
             rows: vec![
                 Delta {
                     table: "sessions.view_decisions",
@@ -303,6 +328,69 @@ pub(super) fn rehearse_pair(pair: Pair, level: Level, clock: u64) -> Result<(Aud
             Err("timed out waiting for the first-start audit and idempotence check".into())
         }
     }
+}
+
+#[test]
+fn harness_switch_rehearsal_audits_an_earlier_process_turn_two_release() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = Pair {
+        context: dir.path().join("context.db"),
+        sessions: dir.path().join("sessions.db"),
+        journal: None,
+    };
+    let db = ContextDb::create(&input.context)?;
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "INSERT INTO memory_publications(publication_id, project_path, source_session_id)
+             VALUES ('publication', 'project', 'chat');
+             INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt,
+                 stage, session_id, harness, carrier, state, request_json, started_at)
+             VALUES ('held', 'project', 'publication', 1, 'turn_two', 'chat', 'mock', 'ck-mc:runner',
+                     'sending', '{\"visibilityProcess\":\"earlier process\"}', 1);
+             INSERT INTO memory_pending_facts(project_path, publication_id, fact_index, category, content, state, reserved_stage_key)
+             VALUES ('project', 'publication', 0, 'CONSTRAINTS', 'A held fact.', 'in_flight', 'held');",
+        )
+    })?;
+    drop(db);
+    drop(Store::open(&input.sessions)?);
+    let working = input.copy_to(&dir.path().join("working"))?;
+    let working_path = working.context.clone();
+    let clock = crate::app_read::now_ms();
+    let (audit, second) = rehearse_pair(working, Level::Content, clock)?;
+    second?;
+    // Close the stage, charge and unreserve the fact, and record the receipt.
+    assert_eq!(audit.turn_two_release_changes, 4);
+    let state = |path: &Path| -> Result<_> {
+        Ok(read_db(path)?.query_row(
+            "SELECT s.state, f.state, f.fact_attempts, f.reserved_stage_key
+             FROM memory_stage_attempts s JOIN memory_pending_facts f USING (publication_id)
+             WHERE s.stage_key = 'held'",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )?)
+    };
+    assert_eq!(
+        state(&input.context)?,
+        ("sending".into(), "in_flight".into(), 0, Some("held".into()))
+    );
+    assert_eq!(
+        state(&working_path)?,
+        ("released_at_restart".into(), "retryable".into(), 1, None)
+    );
+    let resolved_at: i64 = read_db(&working_path)?.query_row(
+        "SELECT resolved_at FROM memory_decision_receipts",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(resolved_at as u64, clock);
+    Ok(())
 }
 
 #[test]

@@ -278,7 +278,7 @@ impl Snapshot {
         capture: bool,
         phase: &str,
     ) -> Result<Self> {
-        Self::read_with_startup_rules(pair, level, names, capture, phase, None)
+        Self::read_with_startup_rules(pair, level, names, capture, phase, None, None)
     }
 
     pub(super) fn read_with_startup_rules(
@@ -288,6 +288,7 @@ impl Snapshot {
         capture: bool,
         phase: &str,
         decision_cutoff: Option<u64>,
+        reference_context: Option<&Connection>,
     ) -> Result<Self> {
         let started = Instant::now();
         let mut tick = ScanTick {
@@ -300,11 +301,17 @@ impl Snapshot {
         let mut result = BTreeMap::new();
         for (name, path) in [("context", &pair.context), ("sessions", &pair.sessions)] {
             audit.file_bytes += std::fs::metadata(path)?.len();
-            let conn = read_db(path)?;
+            let file_connection;
+            let conn = if let Some(conn) = reference_context.filter(|_| name == "context") {
+                conn
+            } else {
+                file_connection = read_db(path)?;
+                &file_connection
+            };
             let owners = if name == "context" {
                 names
                     .iter()
-                    .map(|one| Owners::read(&conn, one))
+                    .map(|one| Owners::read(conn, one))
                     .collect::<Result<Vec<_>>>()?
             } else {
                 Vec::new()
@@ -316,7 +323,7 @@ impl Snapshot {
                 documents: BTreeMap::new(),
                 decision_cutoff,
             };
-            let mut inventory = tables(&conn, name, level)?;
+            let mut inventory = tables(conn, name, level)?;
             inventory.extend([
                 ("sqlite_schema".into(), Scope::Schema),
                 ("user_version".into(), Scope::UserVersion),
@@ -330,8 +337,7 @@ impl Snapshot {
                     Scope::Document(_) => ("documents", &mut audit.documents),
                     _ => ("ordinary", &mut audit.ordinary),
                 };
-                let rows =
-                    scan.table(&conn, &table, rule, meter, |bytes| tick.row(group, bytes))?;
+                let rows = scan.table(conn, &table, rule, meter, |bytes| tick.row(group, bytes))?;
                 result.insert(format!("{name}.{table}"), rows);
             }
         }
@@ -346,12 +352,9 @@ impl Snapshot {
         self.compare(other, level, "all rows", |a, b| a.all == b.all)
     }
 
-    /// Compare every row except the two kinds the module's own start-up may
-    /// change: view decisions older than the pruning cutoff in the session
-    /// store, and the records that hold a chat for an outgoing move, which
-    /// start-up rebuilds from the move journal. The start-up audit checks
-    /// those two against their own rules. Comparisons made after a move
-    /// finishes still include them.
+    /// Compare every row of the startup prediction and result, except for
+    /// expired view decisions and outgoing move holds. The audit checks
+    /// those against the retention cutoff and move journal separately.
     pub(super) fn same_outside_startup(&self, other: &Self, level: Level) -> Result<()> {
         self.compare(other, level, "rows outside startup maintenance", |a, b| {
             a.all.without(&a.startup_rows) == b.all.without(&b.startup_rows)

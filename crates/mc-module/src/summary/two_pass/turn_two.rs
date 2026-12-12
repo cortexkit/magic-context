@@ -2724,6 +2724,21 @@ fn release_on_pack_change(
 /// applied: only a live chat can establish its settings and memory authority.
 pub(crate) fn release_at_restart(conn: &mut Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let released = release_at_restart_in(&tx)?;
+    tx.commit()?;
+    for (session, facts) in released {
+        log_release(&session, facts, RELEASED_AT_RESTART);
+    }
+    Ok(())
+}
+
+/// Let the startup rehearsal read the results before rolling back its trial.
+#[cfg(test)]
+pub(crate) fn predict_restart_release(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    release_at_restart_in(tx).map(drop)
+}
+
+fn release_at_restart_in(tx: &Transaction<'_>) -> rusqlite::Result<Vec<(String, Charged)>> {
     let stages = {
         tx.prepare_cached(
             "SELECT stage_key, session_id FROM memory_stage_attempts
@@ -2739,15 +2754,11 @@ pub(crate) fn release_at_restart(conn: &mut Connection) -> rusqlite::Result<()> 
     };
     let mut released = Vec::new();
     for (stage, session) in stages {
-        if let Some(facts) = release_in(&tx, &stage, RELEASED_AT_RESTART)? {
+        if let Some(facts) = release_in(tx, &stage, RELEASED_AT_RESTART)? {
             released.push((session, facts));
         }
     }
-    tx.commit()?;
-    for (session, facts) in released {
-        log_release(&session, facts, RELEASED_AT_RESTART);
-    }
-    Ok(())
+    Ok(released)
 }
 
 /// Recover this chat's open second turns that no job is working on. Every

@@ -152,7 +152,9 @@ fn record_in_scope(
     // The fact stays in its staging scope even when the write belongs to
     // the workspace and must survive cleanup of the agent's staging.
     let json = serde_json::to_string(&receipt).expect("receipts serialize");
-    let now = now_ms();
+    // The startup rehearsal freezes this clock so predicted and committed
+    // release receipts have the same timestamp.
+    let now = crate::app_read::now_ms() as i64;
     tx.execute(
         "INSERT INTO memory_decision_receipts(decision_key, project_path, fact_id, receipt_json, resolved_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
