@@ -33,8 +33,7 @@ R2MOVE stable a.table schema_migrations_meta 5:65ccd928b5113af1
 R2MOVE stable a.table session_projects 1:c2bc0657d57353c9
 R2MOVE stable a.table single_store_state 1:42517c4d030e9dd1
 R2MOVE stable a.table sqlite_sequence 5:53a202eba3ea1625
-R2MOVE stable a.table sqlite_stat1 22:a8760988331408f9
-R2MOVE stable a.table sqlite_stat4 1:3b4b4d51b198a603
+R2MOVE stable a.table sqlite_stat1 20:cebbd75e8d49abb3
 R2MOVE stable b.journal 4909f9c1f7227319b24458a65eb49b05a8a9d2122f0124b438d3ac49e4d67bdf
 R2MOVE stable b.table compartments 2:b7fab3f94133f338
 R2MOVE stable b.table git_commits_fts_config 1:066613613a17a30f
@@ -57,8 +56,7 @@ R2MOVE stable b.table schema_migrations_meta 5:aaf4440b81f8609f
 R2MOVE stable b.table session_projects 1:c2bc0657d57353c9
 R2MOVE stable b.table single_store_state 1:42517c4d030e9dd1
 R2MOVE stable b.table sqlite_sequence 5:07ab2970f6e8c27e
-R2MOVE stable b.table sqlite_stat1 22:a8760988331408f9
-R2MOVE stable b.table sqlite_stat4 1:3b4b4d51b198a603
+R2MOVE stable b.table sqlite_stat1 20:cebbd75e8d49abb3
 R2MOVE stable back.activate {}
 R2MOVE stable back.diverged ["at_cut"]
 R2MOVE stable back.import {"items":[{"digest":"45044db3d7e4bc791cc47e47de9d57fe0573df3952d2fa495907ede32667af0f","endOffset":7200,"sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f"}]}
