@@ -9,9 +9,11 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use rusqlite::{params, Connection};
 
+use super::lab::HistorySearchTiming;
 use super::messages::{DateRange, Query};
 use super::text::{preview, relaxed_fts_query, sanitize_fts_query};
 use crate::embedding;
@@ -811,12 +813,13 @@ pub fn search_commits(
     semantic: Option<Semantic<'_>>,
     halves: Option<&mut Halves<CommitHit>>,
 ) -> Vec<CommitHit> {
-    let mut hits = ranked_commits(conn, project, query, limit, dates, semantic, halves);
+    let mut hits = ranked_commits(conn, project, query, limit, dates, semantic, halves, None);
     hits.truncate(limit);
     hits
 }
 
 /// The commit ranking before the page cutoff, for the lab's date ordering.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn ranked_commits(
     conn: &Connection,
     project: &str,
@@ -825,6 +828,7 @@ pub(super) fn ranked_commits(
     dates: Option<DateRange>,
     semantic: Option<Semantic<'_>>,
     halves: Option<&mut Halves<CommitHit>>,
+    mut timing: Option<&mut HistorySearchTiming>,
 ) -> Vec<CommitHit> {
     let trimmed = query.trim();
     if trimmed.is_empty() || limit == 0 {
@@ -833,6 +837,7 @@ pub(super) fn ranked_commits(
     let fetch = (limit * 3).max(30) as i64;
     let (from, to) = dates.map_or((i64::MIN, i64::MAX), |dates| (dates.from, dates.to));
     type Row = (String, String, String, i64);
+    let words_started = timing.as_ref().map(|_| Instant::now());
     let read = |sql: &str, needle: &str| -> Vec<Row> {
         let run = || -> rusqlite::Result<Vec<Row>> {
             let mut statement = conn.prepare_cached(sql)?;
@@ -882,7 +887,14 @@ pub(super) fn ranked_commits(
         .map(|(sha, short_sha, message, committed_at)| (sha, (short_sha, message, committed_at)))
         .collect();
     let mut meaning: BTreeMap<String, f64> = BTreeMap::new();
+    if let (Some(timing), Some(started)) = (timing.as_deref_mut(), words_started) {
+        timing.fts += started.elapsed();
+        if timing.check().is_err() {
+            return Vec::new();
+        }
+    }
     if let Some(semantic) = semantic {
+        let meaning_started = timing.as_ref().map(|_| Instant::now());
         let stored: BTreeMap<String, Vec<f32>> = vectors(
             conn,
             "SELECT e.sha, e.embedding FROM git_commit_embeddings e
@@ -890,7 +902,14 @@ pub(super) fn ranked_commits(
               WHERE c.project_path = ?1 AND e.model_id = ?2",
             params![project, semantic.model_id],
         );
-        for (sha, vector) in &stored {
+        for (index, (sha, vector)) in stored.iter().enumerate() {
+            if index.is_multiple_of(128)
+                && timing
+                    .as_ref()
+                    .is_some_and(|timing| timing.check().is_err())
+            {
+                break;
+            }
             let similarity = embedding::similarity(semantic.vector, vector);
             if similarity > 0.0 {
                 meaning.insert(sha.clone(), similarity);
@@ -898,7 +917,9 @@ pub(super) fn ranked_commits(
         }
         // Commits found by meaning alone, read in one statement as the plugin
         // does; the date range applies to them too.
-        if meaning.keys().any(|sha| !commits.contains_key(sha)) {
+        if timing.as_ref().is_none_or(|timing| timing.check().is_ok())
+            && meaning.keys().any(|sha| !commits.contains_key(sha))
+        {
             let read_all = || -> rusqlite::Result<Vec<Row>> {
                 let mut statement = conn.prepare_cached(
                     "SELECT sha, short_sha, message, committed_at FROM git_commits
@@ -913,6 +934,12 @@ pub(super) fn ranked_commits(
                 if meaning.contains_key(&sha) && !commits.contains_key(&sha) {
                     commits.insert(sha, (short_sha, message, committed_at));
                 }
+            }
+        }
+        if let (Some(timing), Some(started)) = (timing, meaning_started) {
+            timing.vector += started.elapsed();
+            if timing.check().is_err() {
+                return Vec::new();
             }
         }
     }

@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
@@ -938,20 +938,8 @@ impl ContextDb {
         &self,
         read: impl FnOnce(&Connection, &mut crate::search::messages::Coverage) -> T,
     ) -> T {
-        if let Some(mut lease) = self.readers.lease(&self.path) {
-            let (conn, coverage) = lease.parts();
-            let (generation, began) = self.message_index.snapshot(|| begin_read(conn));
-            if began {
-                coverage.for_snapshot(generation);
-                #[cfg(test)]
-                self.pause_search_read();
-                let value = read(conn, coverage);
-                if !end_read(conn) {
-                    lease.discard();
-                }
-                return value;
-            }
-            lease.discard();
+        if let Some(lease) = self.search_snapshot(None) {
+            return self.read_snapshot(lease, |conn, coverage| read(conn, coverage));
         }
         self.with_connection(|conn| {
             let began = conn.is_autocommit() && conn.execute_batch("BEGIN DEFERRED").is_ok();
@@ -963,6 +951,46 @@ impl ContextDb {
             }
             value
         })
+    }
+
+    /// Wait for a search snapshot until `deadline`, without ever falling
+    /// back to the shared connection. The caller bounds its SQL separately.
+    pub(crate) fn with_search_reader_until<T>(
+        &self,
+        deadline: Instant,
+        read: impl FnOnce(&mut Connection, &mut crate::search::messages::Coverage) -> T,
+    ) -> Option<T> {
+        let lease = self.search_snapshot(Some(deadline))?;
+        Some(self.read_snapshot(lease, read))
+    }
+
+    fn search_snapshot(&self, deadline: Option<Instant>) -> Option<readers::Lease<'_>> {
+        let mut lease = self.readers.lease(&self.path, deadline)?;
+        let (conn, coverage) = lease.parts();
+        let (generation, began) = self
+            .message_index
+            .snapshot(|| deadline.is_none_or(|at| Instant::now() < at) && begin_read(conn));
+        if !began {
+            lease.discard();
+            return None;
+        }
+        coverage.for_snapshot(generation);
+        Some(lease)
+    }
+
+    fn read_snapshot<T>(
+        &self,
+        mut lease: readers::Lease<'_>,
+        read: impl FnOnce(&mut Connection, &mut crate::search::messages::Coverage) -> T,
+    ) -> T {
+        let (conn, coverage) = lease.parts();
+        #[cfg(test)]
+        self.pause_search_read();
+        let value = read(conn, coverage);
+        if !end_read(conn) {
+            lease.discard();
+        }
+        value
     }
 
     /// Hold the next search read until the returned handle releases it.

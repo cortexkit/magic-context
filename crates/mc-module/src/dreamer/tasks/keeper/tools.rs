@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use cortexkit_role_compaction::read::SessionRef;
 use cortexkit_role_tool_provider::catalog::{composition_digest, CatalogRequest, SystemTextItem};
-use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
@@ -21,7 +22,8 @@ use crate::dreamer::plan::{self, ReaderTool};
 use crate::dreamer::ChildRouteMiss;
 use crate::embedding::Provider;
 use crate::route::Route;
-use crate::search::lab::{self as search, History, PersonSnapshot};
+use crate::search::lab::{self as search, History, HistorySearchTiming, PersonSnapshot};
+use crate::search::messages::Coverage;
 use crate::summary::run::PlanRun;
 
 pub(super) struct Handoff<'a> {
@@ -154,6 +156,49 @@ pub(crate) struct Attempt {
     pub(super) ids: Vec<i64>,
 }
 
+const HISTORY_SEARCH_TIMEOUT: &str = "history_search timed out";
+
+struct HistorySteps {
+    started: Instant,
+    embed: Duration,
+    reader_wait: Duration,
+    person_snapshot: Duration,
+    lanes: HistorySearchTiming,
+    render: Duration,
+}
+
+impl HistorySteps {
+    fn new(started: Instant, deadline: Instant) -> Self {
+        Self {
+            started,
+            embed: Duration::ZERO,
+            reader_wait: Duration::ZERO,
+            person_snapshot: Duration::ZERO,
+            lanes: HistorySearchTiming::new(deadline.into_std()),
+            render: Duration::ZERO,
+        }
+    }
+
+    fn log(&self, session: &SessionRef) {
+        let elapsed = self.started.elapsed();
+        if elapsed > Duration::from_secs(2) {
+            tracing::warn!(
+                op = "history_search",
+                session = session.session.as_str(),
+                caller = session.runner.as_str(),
+                elapsed_ms = elapsed.as_millis(),
+                embed_ms = self.embed.as_millis(),
+                reader_wait_ms = self.reader_wait.as_millis(),
+                person_snapshot_ms = self.person_snapshot.as_millis(),
+                fts_ms = self.lanes.fts.as_millis(),
+                vector_ms = self.lanes.vector.as_millis(),
+                render_ms = self.render.as_millis(),
+                "ck-mc slow tool steps"
+            );
+        }
+    }
+}
+
 impl Attempt {
     pub(super) fn new(
         session: &Session,
@@ -249,14 +294,24 @@ impl Attempt {
             let _current = self.admit()?;
             self.called_tool.store(true, Ordering::Release);
         }
-        let deadline = self.deadline.min(Instant::now() + frozen::SEARCH_LIMIT);
+        let started = Instant::now();
+        let deadline = self.deadline.min(started + frozen::SEARCH_LIMIT);
+        let mut history_steps =
+            (name == "history_search").then(|| HistorySteps::new(started, deadline));
         let embedded = if matches!(name, "memory_search" | "history_search") {
-            tokio::time::timeout_at(
+            // Embedding has the same deadline as the SQL and does not lease a reader.
+            let embedded = tokio::time::timeout_at(
                 deadline,
                 lab::embed(self.embedding.as_ref(), lab::query_text(&args)),
             )
-            .await
-            .map_err(display)?
+            .await;
+            if let Some(steps) = history_steps.as_mut() {
+                steps.embed = started.elapsed();
+                if embedded.is_err() {
+                    steps.log(session);
+                }
+            }
+            embedded.map_err(|_| format!("{name} timed out"))?
         } else {
             None
         };
@@ -290,9 +345,15 @@ impl Attempt {
         }
         let name = name.to_owned();
         let work = tokio::task::spawn_blocking(move || match name.as_str() {
-            "submit" => self.submit(args),
+            "submit" => self.submit(args, deadline),
             "memory_search" => self.memory_search(&args, lab::semantic(&embedded), deadline),
-            "history_search" => self.history_search(&args, lab::semantic(&embedded), deadline),
+            "history_search" => {
+                let mut steps = history_steps.expect("history search timing");
+                let result =
+                    self.history_search(&args, lab::semantic(&embedded), deadline, &mut steps);
+                steps.log(&self.child.session);
+                result
+            }
             "history_read" => self.history_read(&args, deadline),
             _ => Err(format!("unknown keeper tool {name}")),
         });
@@ -302,42 +363,54 @@ impl Attempt {
             .map_err(display)?
     }
 
+    fn read_until<T>(
+        &self,
+        deadline: Instant,
+        timed_out: &str,
+        read: impl FnOnce(&Connection, &mut Coverage) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.db
+            .with_search_reader_until(deadline.into_std(), |conn, coverage| {
+                frozen::search_until(conn, deadline.into_std(), timed_out, |conn| {
+                    read(conn, coverage)
+                })
+            })
+            .unwrap_or_else(|| {
+                Err(if Instant::now() >= deadline {
+                    timed_out.into()
+                } else {
+                    "keeper search reader unavailable".into()
+                })
+            })
+    }
+
     fn memory_search(
         &self,
         args: &Value,
         semantic: Option<crate::search::sources::Semantic<'_>>,
         deadline: Instant,
     ) -> Result<String, String> {
-        let (text, revisions) = self.db.with_connection(|conn| {
-            frozen::search_with_limit(
-                conn,
-                deadline.saturating_duration_since(Instant::now()),
-                "memory_search timed out",
-                |conn| {
-                    let snapshot = conn.unchecked_transaction().map_err(display)?;
-                    let (text, ids) = search::memory_search_served(
-                        &snapshot,
-                        &self.pass.project,
-                        args,
-                        semantic,
-                        &self.memory_reader,
-                    )?;
-                    let revisions = ids
-                        .into_iter()
-                        .map(|id| {
-                            snapshot
-                                .query_row(
-                                    "SELECT revision FROM memories WHERE id=?1",
-                                    [id],
-                                    |row| Ok((id, row.get(0)?)),
-                                )
-                                .map_err(display)
+        let (text, revisions) =
+            self.read_until(deadline, "memory_search timed out", |conn, _| {
+                // Hits and their revisions must describe the same reader snapshot.
+                let (text, ids) = search::memory_search_served(
+                    conn,
+                    &self.pass.project,
+                    args,
+                    semantic,
+                    &self.memory_reader,
+                )?;
+                let revisions = ids
+                    .into_iter()
+                    .map(|id| {
+                        conn.query_row("SELECT revision FROM memories WHERE id=?1", [id], |row| {
+                            Ok((id, row.get(0)?))
                         })
-                        .collect::<Result<Vec<_>, String>>()?;
-                    Ok((text, revisions))
-                },
-            )
-        })?;
+                        .map_err(display)
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok((text, revisions))
+            })?;
         self.write_while_current(|tx| {
             for (id, revision) in revisions {
                 record_revision(tx, &self.key, id, revision)?;
@@ -371,6 +444,7 @@ impl Attempt {
         args: &Value,
         semantic: Option<crate::search::sources::Semantic<'_>>,
         deadline: Instant,
+        steps: &mut HistorySteps,
     ) -> Result<String, String> {
         let created = args
             .get("about_memory")
@@ -381,32 +455,67 @@ impl Attempt {
             })
             .transpose()?
             .filter(|created| *created != 0);
-        let result = self.db.with_connection(|conn| {
-            let people = PersonSnapshot::build(conn, &self.history, || Instant::now() >= deadline)?;
-            self.history
-                .prepare(conn, args, semantic, None, false, &people.index)
-        })?;
-        drop(self.admit()?);
-        Ok(result
-            .render(
-                &self.history.scope,
-                None,
-                false,
-                created,
-                |_| "",
-                "disabled",
+        let waiting = Instant::now();
+        let prepared = self.read_until(deadline, HISTORY_SEARCH_TIMEOUT, |conn, coverage| {
+            steps.reader_wait = waiting.elapsed();
+            let started = Instant::now();
+            let people = PersonSnapshot::build(conn, &self.history, || Instant::now() >= deadline);
+            steps.person_snapshot = started.elapsed();
+            let mut people = people?;
+            frozen::search_until(
+                &mut people.index,
+                deadline.into_std(),
+                HISTORY_SEARCH_TIMEOUT,
+                |index| {
+                    self.history.prepare_for_keeper(
+                        conn,
+                        args,
+                        semantic,
+                        index,
+                        coverage,
+                        &mut steps.lanes,
+                    )
+                },
             )
-            .text)
+        });
+        if steps.reader_wait.is_zero() {
+            steps.reader_wait = waiting.elapsed();
+        }
+        let prepared = prepared?;
+        drop(self.admit()?);
+        let started = Instant::now();
+        let result = prepared.render(
+            &self.history.scope,
+            None,
+            false,
+            created,
+            |_| "",
+            "disabled",
+        );
+        steps.render = started.elapsed();
+        if Instant::now() >= deadline {
+            return Err(HISTORY_SEARCH_TIMEOUT.into());
+        }
+        Ok(result.text)
+    }
+
+    #[cfg(test)]
+    pub(super) fn history_search_until_for_test(
+        &self,
+        args: &Value,
+        deadline: Instant,
+    ) -> Result<String, String> {
+        self.history_search(
+            args,
+            None,
+            deadline,
+            &mut HistorySteps::new(Instant::now(), deadline),
+        )
     }
 
     fn history_read(&self, args: &Value, deadline: Instant) -> Result<String, String> {
-        let result = self.db.with_connection(|conn| {
-            frozen::search_with_limit(
-                conn,
-                deadline.saturating_duration_since(Instant::now()),
-                "history_read timed out",
-                |conn| search::history_read(conn, &self.pass.project, &self.history.scope, args),
-            )
+        let result = self.read_until(deadline, "history_read timed out", |conn, _| {
+            search::history_read(conn, &self.pass.project, &self.history.scope, args)
         })?;
         let _current = self.admit()?;
         let mut opened = self.opened.lock().expect("opened keeper history");
@@ -415,7 +524,7 @@ impl Attempt {
         Ok(result.text)
     }
 
-    fn submit(&self, input: Value) -> Result<String, String> {
+    fn submit(&self, input: Value, deadline: Instant) -> Result<String, String> {
         let fields = input
             .as_object()
             .filter(|fields| {
@@ -446,7 +555,7 @@ impl Attempt {
         let mut errors = Vec::new();
         for item in verdicts {
             let id = item["id"].as_i64();
-            match self.save_verdict(item, &mut current) {
+            match self.save_verdict(item, &mut current, deadline) {
                 Ok((id, true)) => replaced.push(id),
                 Ok((id, false)) => accepted.push(id),
                 Err(error) => errors.push(json!({"id":id,"error":error})),
@@ -459,7 +568,7 @@ impl Attempt {
                 Err(error) => errors.push(json!({"fact":item["subject"],"error":error})),
             }
         }
-        let remaining = self.db.with_connection(|conn| conn.query_row(
+        let remaining = self.read_until(deadline, "submit timed out", |conn, _| conn.query_row(
             "SELECT COUNT(*) FROM keeper_session_memories m WHERE m.run_id=?1 AND m.session_index=?2 AND m.shown=1
                 AND NOT EXISTS (SELECT 1 FROM keeper_verdicts v WHERE v.run_id=m.run_id AND v.session_index=m.session_index AND v.memory_id=m.memory_id)",
             params![self.key.run,self.key.index],|r| r.get::<_,i64>(0),
@@ -475,13 +584,14 @@ impl Attempt {
         &self,
         item: &Value,
         current: &mut Option<Lines>,
+        deadline: Instant,
     ) -> Result<(i64, bool), String> {
         let id = item["id"]
             .as_i64()
             .filter(|id| self.ids.contains(id))
             .ok_or_else(|| format!("memory {} is outside the shown set", item["id"]))?;
-        self.db.with_connection(|conn| {
-            let opened = self.opened.lock().expect("opened keeper history");
+        self.read_until(deadline, "submit timed out", |conn, _| {
+            let opened = self.opened.lock().expect("opened keeper history").clone();
             verdicts::check_keeper(
                 item,
                 &self.ids,

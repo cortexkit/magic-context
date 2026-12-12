@@ -4,6 +4,7 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -19,6 +20,46 @@ pub(crate) use people::PersonSnapshot;
 const NEWEST_RANK_LIMIT: usize = 30;
 pub(crate) const MEMORY_SEARCH_DEFAULT_LIMIT: usize = 10;
 pub(crate) const ORDER_REMOVED: &str = "order was removed; every result now lists the most relevant hits and, under them, the newest hits that are about the subject";
+
+pub(crate) struct HistorySearchTiming {
+    deadline: Instant,
+    pub(crate) fts: Duration,
+    pub(crate) vector: Duration,
+}
+
+impl HistorySearchTiming {
+    pub(crate) fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            fts: Duration::ZERO,
+            vector: Duration::ZERO,
+        }
+    }
+
+    pub(super) fn check(&self) -> Result<(), String> {
+        if Instant::now() >= self.deadline {
+            Err("history_search timed out".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn measure<T>(
+        timing: Option<&mut Self>,
+        step: impl FnOnce(&mut Self) -> &mut Duration,
+        work: impl FnOnce() -> T,
+    ) -> T {
+        match timing {
+            Some(timing) => {
+                let start = Instant::now();
+                let result = work();
+                *step(timing) += start.elapsed();
+                result
+            }
+            None => work(),
+        }
+    }
+}
 
 pub(crate) fn memory_search(
     frozen: crate::dreamer::lab::FrozenMemoryRead<'_>,
@@ -552,6 +593,51 @@ impl History {
         summaries_only: bool,
         person_index: &Connection,
     ) -> Result<PreparedHistory, String> {
+        self.prepare_inner(
+            conn,
+            input,
+            semantic,
+            rerank_pool,
+            summaries_only,
+            person_index,
+            None,
+            None,
+        )
+    }
+
+    pub(crate) fn prepare_for_keeper(
+        &self,
+        conn: &Connection,
+        input: &Value,
+        semantic: Option<sources::Semantic<'_>>,
+        person_index: &Connection,
+        coverage: &mut messages::Coverage,
+        timing: &mut HistorySearchTiming,
+    ) -> Result<PreparedHistory, String> {
+        self.prepare_inner(
+            conn,
+            input,
+            semantic,
+            None,
+            false,
+            person_index,
+            Some(coverage),
+            Some(timing),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_inner(
+        &self,
+        conn: &Connection,
+        input: &Value,
+        semantic: Option<sources::Semantic<'_>>,
+        rerank_pool: Option<usize>,
+        summaries_only: bool,
+        person_index: &Connection,
+        coverage: Option<&mut messages::Coverage>,
+        mut timing: Option<&mut HistorySearchTiming>,
+    ) -> Result<PreparedHistory, String> {
         if input.get("order").is_some() {
             return Err(ORDER_REMOVED.into());
         }
@@ -577,9 +663,16 @@ impl History {
         let mut agents = Vec::new();
         let mut summaries = Vec::new();
         let mut skipped = self.scope.skipped;
-        let mut coverage = self.coverage.lock().expect("lab history coverage");
+        let mut lab_coverage = coverage
+            .is_none()
+            .then(|| self.coverage.lock().expect("lab history coverage"));
+        let coverage =
+            coverage.unwrap_or_else(|| lab_coverage.as_deref_mut().expect("lab coverage"));
         let probes = text::literal_probes(query);
         for session in &self.sessions {
+            if let Some(timing) = timing.as_ref() {
+                timing.check()?;
+            }
             if session.ambiguous {
                 skipped += 1;
             } else if !summaries_only {
@@ -590,27 +683,43 @@ impl History {
                     dates,
                     visible: None,
                 };
-                people.extend(raw_hits(
-                    person_index,
-                    session,
-                    &raw,
-                    &messages::Reach::Mapped,
-                    messages::LabRole::Person,
-                )?);
-                if include_agent {
-                    let reach = messages::reach(conn, &mut coverage, &session.id, dates);
-                    agents.extend(raw_hits(
-                        conn,
-                        session,
-                        &raw,
-                        &reach,
-                        messages::LabRole::Agent,
-                    )?);
-                }
+                HistorySearchTiming::measure(
+                    timing.as_deref_mut(),
+                    |t| &mut t.fts,
+                    || {
+                        people.extend(raw_hits(
+                            person_index,
+                            session,
+                            &raw,
+                            &messages::Reach::Mapped,
+                            messages::LabRole::Person,
+                        )?);
+                        if include_agent {
+                            let reach = messages::reach(conn, coverage, &session.id, dates);
+                            agents.extend(raw_hits(
+                                conn,
+                                session,
+                                &raw,
+                                &reach,
+                                messages::LabRole::Agent,
+                            )?);
+                        }
+                        Ok::<_, String>(())
+                    },
+                )?;
             }
-            summaries.extend(summary_hits(conn, project, session, &summary_query)?);
+            summaries.extend(summary_hits(
+                conn,
+                project,
+                session,
+                &summary_query,
+                timing.as_deref_mut(),
+            )?);
         }
-        drop(coverage);
+        drop(lab_coverage);
+        if let Some(timing) = timing.as_ref() {
+            timing.check()?;
+        }
         rank_across_sessions(&mut summaries);
         rank_across_sessions(&mut people);
         rank_across_sessions(&mut agents);
@@ -627,6 +736,7 @@ impl History {
                 dates,
                 semantic,
                 halves.as_mut(),
+                timing,
             )
         };
         let keep = NEWEST_RANK_LIMIT.max(rerank_pool.unwrap_or(0));
@@ -1630,6 +1740,7 @@ fn summary_hits(
     project: &str,
     session: &HistorySession,
     query: &SummaryQuery<'_>,
+    mut timing: Option<&mut HistorySearchTiming>,
 ) -> Result<Vec<Evidence>, String> {
     let SummaryQuery {
         query,
@@ -1640,23 +1751,36 @@ fn summary_hits(
     if dates.is_some() && session.times.0.is_empty() {
         return Ok(Vec::new());
     }
-    let (words, excluded) = lexical_summaries(conn, project, session, query, limit, dates)?;
+    let (words, excluded) = HistorySearchTiming::measure(
+        timing.as_deref_mut(),
+        |t| &mut t.fts,
+        || lexical_summaries(conn, project, session, query, limit, dates),
+    )?;
+    if let Some(timing) = timing.as_ref() {
+        timing.check()?;
+    }
     let meaning = semantic.map_or_else(Vec::new, |semantic| {
-        // The shared search would require exact boundary times. Filter by the
-        // lab's ranges instead, allowing one extra slot per excluded summary.
-        sources::search_chunks_in_project(
-            conn,
-            &session.id,
-            project,
-            limit + excluded,
-            None,
-            semantic,
-            None,
+        HistorySearchTiming::measure(
+            timing,
+            |t| &mut t.vector,
+            || {
+                // The standard chunk search filters by exact boundary times.
+                // Use the history ranges instead, with one extra slot per excluded summary.
+                sources::search_chunks_in_project(
+                    conn,
+                    &session.id,
+                    project,
+                    limit + excluded,
+                    None,
+                    semantic,
+                    None,
+                )
+                .into_iter()
+                .filter(|hit| session.times.matches(hit.start, hit.end, dates))
+                .take(limit)
+                .collect()
+            },
         )
-        .into_iter()
-        .filter(|hit| session.times.matches(hit.start, hit.end, dates))
-        .take(limit)
-        .collect()
     });
     let mut fused = BTreeMap::<_, (sources::ChunkHit, f64)>::new();
     for lane in [meaning, words] {

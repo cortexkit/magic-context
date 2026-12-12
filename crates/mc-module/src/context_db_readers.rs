@@ -58,9 +58,9 @@ pub(super) struct Lease<'a> {
 }
 
 impl Lease<'_> {
-    pub(super) fn parts(&mut self) -> (&Connection, &mut Coverage) {
+    pub(super) fn parts(&mut self) -> (&mut Connection, &mut Coverage) {
         let reader = self.reader.as_mut().expect("a lease holds its reader");
-        (&reader.conn, &mut reader.coverage)
+        (&mut reader.conn, &mut reader.coverage)
     }
 
     /// Close the connection instead of giving it back.
@@ -87,10 +87,17 @@ impl Readers {
     }
 
     /// An idle connection, a new one, or, when [`READERS`] are in use, the
-    /// next one given back. `None` when no connection can be opened.
-    pub(super) fn lease(&self, path: &Path) -> Option<Lease<'_>> {
+    /// next one given back. `None` when no connection can be opened or the
+    /// caller's deadline expires while waiting.
+    pub(super) fn lease(&self, path: &Path, deadline: Option<Instant>) -> Option<Lease<'_>> {
         let mut pool = self.lock();
         loop {
+            if deadline.is_some_and(|at| Instant::now() >= at) {
+                if !pool.idle.is_empty() || pool.open < READERS {
+                    self.returned.notify_one();
+                }
+                return None;
+            }
             if let Some(reader) = pool.idle.pop() {
                 return Some(Lease {
                     readers: self,
@@ -132,10 +139,16 @@ impl Readers {
                     }
                 };
             }
-            pool = self
-                .returned
-                .wait(pool)
-                .unwrap_or_else(PoisonError::into_inner);
+            pool = if let Some(at) = deadline {
+                self.returned
+                    .wait_timeout(pool, at.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            } else {
+                self.returned
+                    .wait(pool)
+                    .unwrap_or_else(PoisonError::into_inner)
+            };
         }
     }
 }

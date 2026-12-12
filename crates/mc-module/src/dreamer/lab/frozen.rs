@@ -605,10 +605,18 @@ pub(crate) fn search_with_limit<T>(
     timed_out: &str,
     work: impl FnOnce(&Connection) -> Result<T, String>,
 ) -> Result<T, String> {
-    if limit.is_zero() {
+    search_until(conn, Instant::now() + limit, timed_out, work)
+}
+
+pub(crate) fn search_until<T>(
+    conn: &mut Connection,
+    deadline: Instant,
+    timed_out: &str,
+    work: impl FnOnce(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    if Instant::now() >= deadline {
         return Err(timed_out.into());
     }
-    let deadline = Instant::now() + limit;
     conn.progress_handler(1000, Some(move || Instant::now() >= deadline))
         .map_err(|error| error.to_string())?;
     let answer = work(conn);

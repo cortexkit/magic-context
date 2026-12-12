@@ -1011,6 +1011,137 @@ fn opaque_history_refs_do_not_need_a_separate_session_field() {
     });
 }
 
+async fn history_attempt(scratch: &Path) -> (Arc<ContextDb>, Arc<Attempt>, Child) {
+    let pass = pass(scratch, false).await;
+    let db = store(scratch);
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES ('history','mock',?1,1)",
+            [&pass.project],
+        )
+    }).unwrap();
+    let child = Child {
+        session: cortexkit_role_compaction::read::SessionRef::new(
+            "broca",
+            "broca",
+            scratch.to_str().unwrap(),
+        ),
+        project_root: None,
+    };
+    let history = db
+        .with_connection(|conn| History::for_keeper(conn, &pass.project))
+        .unwrap();
+    let session = Session {
+        db: db.clone(),
+        pass,
+        key: Key {
+            run: "history".into(),
+            index: 0,
+        },
+        options: options(),
+        bench: None,
+        deadline: tokio::time::Instant::now() + DEADLINE,
+        deadline_ms: i64::MAX,
+    };
+    let memories = frozen::Memories {
+        text: String::new(),
+        origins: BTreeMap::new(),
+        created: BTreeMap::new(),
+        origins_outside_scope: 0,
+    };
+    let attempt = Arc::new(Attempt::new(
+        &session,
+        child.clone(),
+        json!({}),
+        Vec::new(),
+        history,
+        memories,
+        Vec::new(),
+    ));
+    (db, attempt, child)
+}
+
+#[tokio::test]
+async fn keeper_history_search_does_not_hold_the_shared_connection() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (db, attempt, child) = history_attempt(scratch.path()).await;
+    let _active = attempt.register(&child).unwrap();
+    let pause = db.pause_next_search_read();
+    let search = tokio::spawn(async move {
+        attempt
+            .tool(&child.session, "history_search", json!({"query": "ruling"}))
+            .await
+    });
+    tokio::task::spawn_blocking(move || {
+        pause
+            .reached
+            .recv_timeout(Duration::from_secs(2))
+            .expect("keeper history_search did not reach the search reader");
+        let (send, received) = std::sync::mpsc::channel();
+        let shared = std::thread::spawn(move || {
+            let value = db
+                .with_connection(|conn| conn.query_row("SELECT 7", [], |row| row.get::<_, i64>(0)));
+            let _ = send.send(value);
+        });
+        let value = received.recv_timeout(Duration::from_secs(2));
+        drop(pause.release);
+        shared.join().unwrap();
+        assert_eq!(
+            value
+                .expect("the shared connection waited for keeper history_search")
+                .unwrap(),
+            7
+        );
+    })
+    .await
+    .unwrap();
+    search.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn keeper_history_search_interrupts_sql_and_returns_its_reader() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (db, attempt, child) = history_attempt(scratch.path()).await;
+    let _active = attempt.register(&child).unwrap();
+    // The person snapshot queries this watermark. The view spends its time in
+    // one SQLite statement, so checks between rows cannot stop it.
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "DROP TABLE message_history_index;
+         CREATE VIEW message_history_index AS SELECT 'history' AS session_id,
+          (WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<50000000)
+           SELECT sum(x) FROM n) AS last_indexed_ordinal;",
+        )
+    })
+    .unwrap();
+    db.with_search_reader_until(
+        std::time::Instant::now() + Duration::from_secs(2),
+        |conn, _| {
+            // Mark this connection so the follow-up read cannot pass on a new one.
+            conn.pragma_update(None, "cache_size", -1234).unwrap();
+        },
+    )
+    .unwrap();
+    let timeout = Duration::from_millis(250);
+    let elapsed = tokio::task::spawn_blocking(move || {
+        let start = tokio::time::Instant::now();
+        let result =
+            attempt.history_search_until_for_test(&json!({"query":"ruling"}), start + timeout);
+        assert_eq!(result, Err("history_search timed out".into()));
+        start.elapsed()
+    })
+    .await
+    .unwrap();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "SQLite did not stop at the deadline: {elapsed:?}"
+    );
+    let read = db.with_search_reader_until(std::time::Instant::now() + timeout, |conn, _| {
+        conn.pragma_query_one::<i64>(None, "cache_size")
+    });
+    assert_eq!(read.expect("reader was not returned").unwrap(), -1234);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn deadline_cancels_the_child_and_keeps_its_last_submit() {
