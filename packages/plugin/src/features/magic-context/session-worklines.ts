@@ -1,7 +1,7 @@
 /**
- * Session worklines: independent lines of work that share ONE project projectPath.
+ * Session worklines: independent lines of work that share ONE project identity.
  *
- * A project projectPath can host several unrelated efforts (two tools, a migration
+ * A project can host several unrelated efforts (two tools, a migration
  * and a rewrite). Every session on that projectPath used to see every project
  * memory, so the lines bled into each other's context. A workline is a named
  * lane a session binds itself to; it carries its own five category names and
@@ -508,7 +508,7 @@ export function worklineOwningMemory(
 export function renderWorklineAddendum(bound: BoundWorkline, hiddenCount: number): string {
     return [
         "<memory-workline>",
-        `This session works in the workline '${bound.name}', one of several independent lines of work sharing this project projectPath. ${hiddenCount} ${hiddenCount === 1 ? "memory belongs" : "memories belong"} to other worklines and ${hiddenCount === 1 ? "is" : "are"} not shown here (counted when this block was rendered; ctx_workline list shows the lanes as they are now).`,
+        `This session works in the workline '${bound.name}', one of several independent lines of work sharing this project. ${hiddenCount} ${hiddenCount === 1 ? "memory belongs" : "memories belong"} to other worklines and ${hiddenCount === 1 ? "is" : "are"} not shown here (counted when this block was rendered; ctx_workline list shows the lanes as they are now).`,
         `Categories of this workline (prefer these when writing memories; the default five also work): ${bound.workline.categories.join(", ")}. Memories in a workline category are not tidied by the dreamer's curation pass.`,
         "Memories this session writes belong to this workline: other worklines do not see them. Ownership follows this session's CURRENT binding: if it later joins another workline, the memories it wrote here follow it there; if it leaves, they become shared. Use ctx_workline to list, claim, join or leave worklines.",
         "</memory-workline>",
