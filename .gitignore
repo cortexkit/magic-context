@@ -42,11 +42,11 @@ packages/plugin/docs/animation[0-9]*/
 
 .pi/
 
-# Only public release notes and shareable agent skills/rules belong in Git.
+# Only public release notes and shareable agent rules belong in Git. Agent skills
+# live in .agents/skills/ (the Agent Skills standard location), not here.
 # Internal documents and tool state stay on disk and are backed up by Engram.
 /.cortexkit/*
 !/.cortexkit/release-notes/
-!/.cortexkit/skills/
 !/.cortexkit/rules/
 !/.cortexkit/WORKER.md
 

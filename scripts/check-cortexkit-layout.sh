@@ -3,7 +3,7 @@
 #
 # The fleet layout keeps internal material (design notes, investigations, tool state)
 # under .cortexkit/, ignored by git. Only these are tracked there: release-notes/,
-# skills/, rules/, WORKER.md, and the top-level project settings files
+# rules/, WORKER.md, and the top-level project settings files
 # (<module>.jsonc, which the daemon reads). The check lists every tracked file under
 # .cortexkit/ and fails on any other.
 #
@@ -34,7 +34,7 @@ if ! all="$(git ls-files -- .cortexkit)"; then
   echo "BLIND: git ls-files failed" >&2
   exit 2
 fi
-bad="$(printf '%s\n' "$all" | grep -vE '^\.cortexkit/(release-notes/|skills/|rules/|WORKER\.md$|[a-z0-9-]+\.jsonc$)' | grep -v '^$')"
+bad="$(printf '%s\n' "$all" | grep -vE '^\.cortexkit/(release-notes/|rules/|WORKER\.md$|[a-z0-9-]+\.jsonc$)' | grep -v '^$')"
 if [ -n "$bad" ]; then
   echo "tracked files under .cortexkit/ that the layout keeps out of git:" >&2
   printf '%s\n' "$bad" | sed 's/^/  /' >&2
