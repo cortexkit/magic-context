@@ -323,6 +323,98 @@ async fn a_journaled_reply_of_another_pack_is_released_not_applied() {
 }
 
 #[tokio::test]
+async fn restart_releases_a_reply_without_a_recorded_pack_digest() {
+    let (_dir, db, job) = store_with_candidates();
+    let before = memories(&db);
+    let saved = reserved(&db, &job).await;
+    update(&db, &saved.stage, |request| {
+        request.as_object_mut().unwrap().remove(PACK_DIGEST);
+    });
+    journal_reply(&db, &job, &saved.stage);
+    from_earlier_process(&db, &saved.stage);
+
+    assert_no_runner_call(&restart(&db));
+
+    assert_eq!(memories(&db), before);
+    assert_eq!(row(&db, &saved.stage).state, RELEASED_AT_RESTART);
+    assert_eq!(fact_states(&db), vec![("retryable".into(), 1); 2]);
+}
+
+#[tokio::test]
+async fn restart_does_not_leave_earlier_process_facts_reserved_after_a_busy_write() {
+    let (_dir, db, job) = store_with_candidates();
+    let saved = reserved(&db, &job).await;
+    from_earlier_process(&db, &saved.stage);
+    let restarting = ContextDb::open(&db.path).unwrap();
+    restarting.with_connection(|conn| conn.busy_timeout(std::time::Duration::ZERO).unwrap());
+
+    let writer = Connection::open(&db.path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let module = restart_with(restarting);
+    writer.execute_batch("ROLLBACK").unwrap();
+
+    assert_no_runner_call(&module);
+    let client = module.runner_client();
+    assert_eq!(recover(client, &db, &job).await.unwrap(), None);
+    assert_no_runner_call(&module);
+    assert_eq!(fact_states(&db), vec![("retryable".into(), 1); 2]);
+    assert_eq!(row(&db, &saved.stage).state, RELEASED_AT_RESTART);
+}
+
+#[tokio::test]
+async fn repeated_restarts_charge_each_released_fact_up_to_its_attempt_cap() {
+    let (_dir, db, job) = store_with_candidates();
+    for attempts in 1..=MAX_STAGE2_ATTEMPTS {
+        let saved = reserved(&db, &job).await;
+        from_earlier_process(&db, &saved.stage);
+        assert_no_runner_call(&restart(&db));
+        let state = if attempts < MAX_STAGE2_ATTEMPTS {
+            "retryable"
+        } else {
+            "decided_pending"
+        };
+        assert_eq!(row(&db, &saved.stage).state, RELEASED_AT_RESTART);
+        assert_eq!(fact_states(&db), vec![(state.into(), attempts); 2]);
+    }
+    assert!(turn_facts(&db, &job).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restart_respects_the_projects_disabled_auto_promotion() {
+    let (dir, db, mut job) = store_with_candidates();
+    let project = dir.path().join("project");
+    let project_config = project.join(".cortexkit");
+    std::fs::create_dir_all(&project_config).unwrap();
+    std::fs::write(
+        project_config.join("magic-context.json"),
+        br#"{"memory":{"auto_promote":false}}"#,
+    )
+    .unwrap();
+    job.project_root = Some(project.to_str().unwrap().into());
+    let config = crate::config::Config::Files(crate::config::Loader::with_user_path(
+        dir.path().join("user.json"),
+    ));
+    job.auto_promote = config
+        .resolve_for_project(job.project_root.as_deref(), Some(&job.project), "", 0)
+        .auto_promote;
+    assert!(!job.auto_promote);
+    let before = memories(&db);
+    let saved = reserved(&db, &job).await;
+    journal_reply(&db, &job, &saved.stage);
+    from_earlier_process(&db, &saved.stage);
+
+    let module = crate::module::Module::new(
+        Client::new(vec![active()], vec![]),
+        config,
+        Some(ContextDb::open(&db.path).unwrap()),
+        None,
+    );
+
+    assert_no_runner_call(&module);
+    assert_eq!(memories(&db), before);
+}
+
+#[tokio::test]
 async fn a_late_reply_from_the_old_child_changes_nothing() {
     let (_dir, db, job) = store_with_candidates();
     let before = memories(&db);

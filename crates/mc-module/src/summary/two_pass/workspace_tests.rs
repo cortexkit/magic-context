@@ -521,6 +521,55 @@ async fn a_new_memory_for_the_workspace_is_owned_by_it_with_this_project_as_sour
 }
 
 #[tokio::test]
+async fn restart_does_not_file_a_workspace_decision_in_the_project() {
+    let (_dir, db, _, _) = store("ws-restart");
+    let client = client(Some(entorhinal("ws-restart", &["one", "two"])), None);
+    let job = job(Some(authority(Some("ws-restart"))));
+    let carrier = Carrier::of(&job);
+    let rule = workspace_rule(&client, &job).await.unwrap();
+    let saved = prepare(
+        &db,
+        &job,
+        &carrier,
+        &turn_facts(&db, &job).unwrap(),
+        Some(&rule),
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts
+             SET request_json = json_remove(request_json, '$.visibilityProcess')
+             WHERE stage_key = ?1",
+            [&saved.stage],
+        )?;
+        record_reply(
+            conn,
+            &saved.stage,
+            &carrier,
+            &run::Reply {
+                text: reply(json!({"action": "new", "level": "workspace"})).to_string(),
+                length_capped: false,
+                steps: None,
+            },
+        )
+    })
+    .unwrap();
+
+    release_at_restart::<Client>(&db, |_| (true, true));
+
+    // At start we have no live workspace authority. The fact must stay
+    // available for a later turn rather than be stored at a different level.
+    let (state, reason, id) = fact(&db);
+    assert_eq!(
+        (state.as_str(), reason.as_str(), id),
+        ("retryable", RELEASED_AT_RESTART, None)
+    );
+}
+
+#[tokio::test]
 async fn without_the_rule_a_new_memory_asking_for_the_workspace_stays_with_the_project() {
     let (_dir, db, _, _) = store("ws-single");
     let client = client(

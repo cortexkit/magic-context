@@ -105,6 +105,55 @@ async fn live_turn_two_rechecks_the_pack_after_its_reply_and_counts_skips() {
 }
 
 #[tokio::test]
+async fn a_dispatched_turn_two_releases_on_pack_change_before_applying_the_reply() {
+    assert_dispatched_turn_two_releases(other_choice_with_the_same_tags()).await;
+}
+
+#[tokio::test]
+async fn a_dispatched_turn_two_releases_on_reader_change_before_applying_the_reply() {
+    let context = coding_choice();
+    let live = Live::default();
+    let expected = Expected::from_prompts(&crate::summary::prompts::SummaryPrompts::bundled());
+    let before = live.read().reader_digest.clone();
+    live.update(
+        &context,
+        crate::memory_levels::Authority::from_context(&context).as_ref(),
+    );
+    assert!(live.read().refusal(&expected).is_none());
+    assert_ne!(before, live.read().reader_digest);
+    assert_dispatched_turn_two_releases(context).await;
+}
+
+async fn assert_dispatched_turn_two_releases(context: crate::memory_profile::MemoryContext) {
+    use crate::summary::run::never_ran_tests::{active, completed, Client};
+
+    let (_dir, db, job) = store_with_candidates();
+    let reply = json!({"result":{"step":"turn_two","decisions":[
+        {"fact_id":1,"action":"new","check":"new fact"},
+        {"fact_id":2,"action":"new","check":"new fact"},
+    ]}})
+    .to_string();
+    let mut client = Client::new(vec![active()], vec![completed(reply)]);
+    client.hold_result = true;
+    let live = Live::default();
+    let mut turn = Box::pin(run_live(&client, &db, &job, Arc::default(), live.clone()));
+    tokio::select! {
+        () = client.read_started.notified() => {},
+        result = &mut turn => panic!("the turn must be waiting for its reply: {result:?}"),
+    }
+    live.update(
+        &context,
+        crate::memory_levels::Authority::from_context(&context).as_ref(),
+    );
+    client.result_release.notify_one();
+    turn.await;
+    assert_eq!(client.sends.lock().unwrap().len(), 1);
+    let (facts, stages) = ledger(&db);
+    assert_eq!(facts, vec![("retryable".into(), 1, None); 2]);
+    assert_eq!(stages, [RELEASED_ON_PACK_CHANGE]);
+}
+
+#[tokio::test]
 async fn a_new_second_turn_cannot_send_facts_from_the_previous_pack() {
     let (_dir, db, job) = store_with_candidates();
     let client = crate::summary::run::never_ran_tests::Client::new(
