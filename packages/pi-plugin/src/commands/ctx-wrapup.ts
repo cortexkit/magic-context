@@ -78,6 +78,7 @@ export interface RegisterCtxWrapupDeps {
 	memoryEnabled: boolean;
 	memoryInjectionBudgetTokens?: number;
 	autoPromote: boolean;
+	foldIntoCategoryEntry: boolean;
 	userMemoriesEnabled?: boolean;
 	/** False when the dreamer is not runnable; the historian then skips user observations. */
 	userObservationsRequested?: boolean;
@@ -512,6 +513,7 @@ export async function runPiWrapup(
 						memoryEnabled: deps.memoryEnabled,
 						memoryInjectionBudgetTokens: deps.memoryInjectionBudgetTokens,
 						autoPromote: deps.autoPromote,
+						foldIntoCategoryEntry: deps.foldIntoCategoryEntry,
 						userMemoriesEnabled: deps.userMemoriesEnabled,
 						userObservationsRequested: deps.userObservationsRequested,
 						language: deps.language,

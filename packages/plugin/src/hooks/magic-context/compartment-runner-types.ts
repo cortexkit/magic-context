@@ -220,6 +220,9 @@ export interface CompartmentRunnerDeps<
      * memories explicitly via `ctx_memory write`. Issue #44.
      */
     autoPromote?: boolean;
+    /** Fold promoted facts into the newest active memory of their category
+     * (). */
+    foldIntoCategoryEntry?: boolean;
     /**
      * Called after compartment state is published. The runner marks the active
      * run as published before invoking this callback.

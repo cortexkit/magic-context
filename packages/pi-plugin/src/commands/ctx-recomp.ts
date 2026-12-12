@@ -65,6 +65,7 @@ export interface CtxRecompRuntimeDeps {
 	language?: string;
 	memoryEnabled: boolean;
 	autoPromote: boolean;
+	foldIntoCategoryEntry: boolean;
 	compactionOff?: boolean;
 }
 
@@ -306,6 +307,7 @@ export function registerCtxRecompCommand(
 							historianTimeoutMs: currentDeps.historianTimeoutMs,
 							memoryEnabled: currentDeps.memoryEnabled,
 							autoPromote: currentDeps.autoPromote,
+							foldIntoCategoryEntry: currentDeps.foldIntoCategoryEntry,
 							// Embedding substrate: register before the recomp publish
 							// path computes chunk embeddings, else rebuilt rows get
 							// none and drop out of ctx_search semantic results.

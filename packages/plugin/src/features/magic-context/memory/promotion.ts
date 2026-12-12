@@ -6,7 +6,9 @@ import { computeNormalizedHash } from "./normalize-hash";
 import {
     getMemoryByHash,
     getMemoryById,
+    getNewestVisibleMemoryByCategory,
     insertMemory,
+    updateMemoryContent,
     updateMemorySeenCount,
 } from "./storage-memory";
 import { saveEmbeddingIfHashMatches } from "./storage-memory-embeddings";
@@ -51,6 +53,12 @@ export function promoteSessionFactsDurable(
     sessionId: string,
     projectPath: string,
     facts: SessionFact[],
+    options: {
+        foldIntoCategoryEntry?: boolean;
+        /** Mirrors the lane a bound session may write to: a fold target the
+         *  caller cannot see (another lane's memory) must not receive the fact. */
+        canSee?: (memory: { id: number; sourceSessionId: string | null }) => boolean;
+    } = {},
 ): PromoteSessionFactsDurableResult {
     const newMemoryRefs: PromotedMemoryRef[] = [];
     let factsPromoted = 0;
@@ -84,6 +92,28 @@ export function promoteSessionFactsDurable(
             sourceType: "historian",
             expiresAt: resolveExpiresAt(fact.category),
         };
+
+        // Projects kept to one entry per category: the fact joins the newest
+        // active memory of its category instead of becoming a row of its own.
+        // The entry is the unit of curation downstream (injection groups by
+        // category, curate rotates over categories), so this keeps the layout
+        // at one entry without a separate cleanup pass.
+        if (options.foldIntoCategoryEntry) {
+            const foldTarget = getNewestVisibleMemoryByCategory(
+                db,
+                projectPath,
+                fact.category,
+                options.canSee,
+            );
+            if (foldTarget) {
+                const folded = `${foldTarget.content}\n■ ${fact.content}`;
+                updateMemoryContent(db, foldTarget.id, folded, computeNormalizedHash(folded));
+                updateMemorySeenCount(db, foldTarget.id);
+                newMemoryRefs.push({ memoryId: foldTarget.id, content: folded });
+                factsPromoted += 1;
+                continue;
+            }
+        }
 
         const memory = insertMemory(db, memoryInput);
         newMemoryRefs.push({ memoryId: memory.id, content: memory.content });

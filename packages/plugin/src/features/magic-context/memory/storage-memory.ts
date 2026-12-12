@@ -699,6 +699,34 @@ export function getMemoryByHash(
     return toMemory(result);
 }
 
+/**
+ * The project's newest active (or permanent) memory in one category that the
+ * caller may see — the entry a folded fact joins. `canSee` is the lane
+ * visibility of the writing session; null when the category has no visible
+ * entry yet.
+ */
+export function getNewestVisibleMemoryByCategory(
+    db: Database,
+    projectPath: string,
+    category: MemoryCategory,
+    canSee?: (memory: { id: number; sourceSessionId: string | null }) => boolean,
+): Memory | null {
+    // A lane sees a subset of the project's entries, so the newest VISIBLE one
+    // is not necessarily the newest one: scan newest-first until one passes.
+    const rows = db
+        .prepare(
+            `SELECT ${getMemorySelectColumns(db)} FROM memories WHERE project_path = ? AND category = ? AND status IN ('active', 'permanent')
+              AND (expires_at IS NULL OR expires_at > ?) ORDER BY id DESC`,
+        )
+        .all(projectPath, category, Date.now()) as Memory[];
+    for (const row of rows) {
+        if (!isMemoryRow(row)) continue;
+        const memory = toMemory(row);
+        if (!canSee || canSee(memory)) return memory;
+    }
+    return null;
+}
+
 export function getMemoriesByProject(
     db: Database,
     projectPath: string,

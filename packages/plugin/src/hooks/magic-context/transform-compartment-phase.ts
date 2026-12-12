@@ -165,6 +165,7 @@ interface RunCompartmentPhaseArgs {
     memoryEnabled?: boolean;
     /** Auto-promotion gate (`memory.auto_promote`). Issue #44. */
     autoPromote?: boolean;
+    foldIntoCategoryEntry?: boolean;
     /** Forwarded to compartment runner — see CompartmentRunnerDeps.onCompartmentStatePublished. */
     onCompartmentStatePublished?: (sessionId: string) => void;
     /**
@@ -504,6 +505,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
             memoryInjectionBudgetTokens: args.injectionBudgetTokens,
             memoryProjectPath: args.projectPath ?? null,
             autoPromote: args.autoPromote,
+            foldIntoCategoryEntry: args.foldIntoCategoryEntry,
             onCompartmentStatePublished: args.onCompartmentStatePublished,
             preserveInjectionCacheUntilConsumed: true,
         };
@@ -738,6 +740,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
                     memoryInjectionBudgetTokens: args.injectionBudgetTokens,
                     memoryProjectPath: args.projectPath ?? null,
                     autoPromote: args.autoPromote,
+                    foldIntoCategoryEntry: args.foldIntoCategoryEntry,
                     onCompartmentStatePublished: args.onCompartmentStatePublished,
                     preserveInjectionCacheUntilConsumed: true,
                 },

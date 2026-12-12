@@ -651,6 +651,7 @@ export interface TransformDeps {
          *  to project memories. When false, promotion is skipped — agents can
          *  still write memories explicitly via `ctx_memory write`. Issue #44. */
         autoPromote: boolean;
+        foldIntoCategoryEntry?: boolean;
     };
     /** Defaults true. When false, m[0] omits the <project-docs> block and docs hash. */
     injectDocs?: boolean;
@@ -683,6 +684,7 @@ export interface TransformDeps {
         twoPass: boolean;
         expandTools?: Record<string, string | false>;
         autoPromote: boolean;
+        foldIntoCategoryEntry?: boolean;
         userMemoriesEnabled: boolean;
         /** False when the dreamer is not runnable; see userObservationsRequested(). */
         userObservationsRequested?: boolean;
@@ -2645,6 +2647,10 @@ export function createTransform(deps: TransformDeps) {
                     memoryInjectionBudgetTokens: deps.memoryConfig?.injectionBudgetTokens,
                     memoryProjectPath: projectIdentity ?? null,
                     autoPromote: historianRun?.autoPromote ?? deps.memoryConfig?.autoPromote,
+                    foldIntoCategoryEntry:
+                        historianRun?.foldIntoCategoryEntry ??
+                        deps.memoryConfig?.foldIntoCategoryEntry ??
+                        false,
                     ensureProjectRegistered: deps.ensureProjectRegistered,
                     // Historian publication invalidates the injection cache AND
                     // changes compartments/facts that render into message[0]. We

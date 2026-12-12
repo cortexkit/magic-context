@@ -158,6 +158,101 @@ afterEach(() => {
 });
 
 describe("promotion", () => {
+    describe("#given fold_into_category_entry with a lane visibility", () => {
+        it("folds past another lane's newer entry into the newest one the session may see", () => {
+            db = makeMemoryDatabase();
+            const mine = promoteSessionFactsDurable(db, "me", "/repo/project", [
+                { category: "CONSTRAINTS", content: "mine" },
+            ]).newMemoryRefs[0].memoryId;
+            // Another lane's entry, newer than mine, invisible to this session.
+            promoteSessionFactsDurable(db, "other-lane", "/repo/project", [
+                { category: "CONSTRAINTS", content: "theirs" },
+            ]);
+            const canSee = (m: { id: number; sourceSessionId: string | null }) =>
+                m.sourceSessionId !== "other-lane";
+
+            const result = promoteSessionFactsDurable(
+                db,
+                "me",
+                "/repo/project",
+                [{ category: "CONSTRAINTS", content: "learned" }],
+                { foldIntoCategoryEntry: true, canSee },
+            );
+
+            expect(result.newMemoryRefs.map((r) => r.memoryId)).toEqual([mine]);
+            const rows = getMemoriesByProject(db, "/repo/project");
+            expect(rows.find((r) => r.id === mine)?.content).toBe("mine\n■ learned");
+            expect(rows.find((r) => r.id !== mine)?.content).toBe("theirs");
+        });
+
+        it("no visible entry in the category: a new row, not a fold into an invisible one", () => {
+            db = makeMemoryDatabase();
+            promoteSessionFactsDurable(db, "other-lane", "/repo/project", [
+                { category: "NAMING", content: "theirs" },
+            ]);
+            const result = promoteSessionFactsDurable(
+                db,
+                "me",
+                "/repo/project",
+                [{ category: "NAMING", content: "mine" }],
+                { foldIntoCategoryEntry: true, canSee: () => false },
+            );
+            expect(result.newMemoryRefs).toHaveLength(1);
+            expect(getMemoriesByProject(db, "/repo/project")).toHaveLength(2);
+        });
+    });
+    describe("#given fold_into_category_entry", () => {
+        it("a fact joins the newest active memory of its category instead of a new row", () => {
+            db = makeMemoryDatabase();
+            const first = promoteSessionFactsDurable(db, "ses-1", "/repo/project", [
+                { category: "CONSTRAINTS", content: "first rule" },
+            ]).newMemoryRefs[0].memoryId;
+
+            const result = promoteSessionFactsDurable(
+                db,
+                "ses-1",
+                "/repo/project",
+                [{ category: "CONSTRAINTS", content: "second rule" }],
+                { foldIntoCategoryEntry: true },
+            );
+
+            expect(result.factsPromoted).toBe(1);
+            expect(result.newMemoryRefs.map((r) => r.memoryId)).toEqual([first]);
+            const rows = getMemoriesByProject(db, "/repo/project");
+            expect(rows).toHaveLength(1);
+            expect(rows[0].content).toBe("first rule\n■ second rule");
+            expect(rows[0].seenCount).toBe(2);
+        });
+
+        it("a category with no entry yet still gets a new row", () => {
+            db = makeMemoryDatabase();
+            promoteSessionFactsDurable(db, "ses-1", "/repo/project", [
+                { category: "CONSTRAINTS", content: "rule" },
+            ]);
+            promoteSessionFactsDurable(
+                db,
+                "ses-1",
+                "/repo/project",
+                [{ category: "NAMING", content: "name" }],
+                { foldIntoCategoryEntry: true },
+            );
+            const categories = getMemoriesByProject(db, "/repo/project")
+                .map((m) => m.category)
+                .sort();
+            expect(categories).toEqual(["CONSTRAINTS", "NAMING"]);
+        });
+
+        it("the fold is off by default: every fact is its own memory", () => {
+            db = makeMemoryDatabase();
+            promoteSessionFactsDurable(db, "ses-1", "/repo/project", [
+                { category: "CONSTRAINTS", content: "one" },
+            ]);
+            promoteSessionFactsDurable(db, "ses-1", "/repo/project", [
+                { category: "CONSTRAINTS", content: "two" },
+            ]);
+            expect(getMemoriesByProject(db, "/repo/project")).toHaveLength(2);
+        });
+    });
     describe("#given promotable facts", () => {
         it("promotes a new ARCHITECTURE_DECISIONS fact", () => {
             db = makeMemoryDatabase();

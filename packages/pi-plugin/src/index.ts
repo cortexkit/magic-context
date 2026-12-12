@@ -1120,6 +1120,7 @@ export function resolveHistorianFromConfig(
 		memoryEnabled: config.memory.enabled,
 		memoryInjectionBudgetTokens: config.memory.injection_budget_tokens,
 		autoPromote: config.memory.auto_promote,
+		foldIntoCategoryEntry: config.memory.fold_into_category_entry,
 		userMemoriesEnabled: userObservationCollectionEnabled(config.dreamer),
 		userObservationsRequested: userObservationsRequested(config.dreamer),
 		language: config.language,
@@ -2248,6 +2249,8 @@ async function startPiMagicContextRuntime(
 		language: bootProjectDeps.config.language,
 		memoryEnabled: bootProjectDeps.config.memory.enabled,
 		autoPromote: bootProjectDeps.config.memory.auto_promote,
+		foldIntoCategoryEntry:
+			bootProjectDeps.config.memory.fold_into_category_entry,
 		compactionOff,
 		resolveRuntimeDeps: (ctx) => {
 			const current = resolveCurrentProjectDeps(ctx);
@@ -2267,6 +2270,7 @@ async function startPiMagicContextRuntime(
 				language: current.config.language,
 				memoryEnabled: current.config.memory.enabled,
 				autoPromote: fresh.memory.auto_promote,
+				foldIntoCategoryEntry: fresh.memory.fold_into_category_entry,
 				compactionOff,
 			};
 		},
@@ -2286,6 +2290,8 @@ async function startPiMagicContextRuntime(
 		memoryInjectionBudgetTokens:
 			bootProjectDeps.config.memory.injection_budget_tokens,
 		autoPromote: bootProjectDeps.config.memory.auto_promote,
+		foldIntoCategoryEntry:
+			bootProjectDeps.config.memory.fold_into_category_entry,
 		compactionOff,
 		userMemoriesEnabled: userObservationCollectionEnabled(
 			bootProjectDeps.config.dreamer,
@@ -2316,6 +2322,7 @@ async function startPiMagicContextRuntime(
 				memoryInjectionBudgetTokens:
 					current.config.memory.injection_budget_tokens,
 				autoPromote: fresh.memory.auto_promote,
+				foldIntoCategoryEntry: fresh.memory.fold_into_category_entry,
 				compactionOff,
 				userMemoriesEnabled: userObservationCollectionEnabled(
 					current.config.dreamer,

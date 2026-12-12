@@ -1174,6 +1174,10 @@ export interface MagicContextConfig {
         enabled: boolean;
         injection_budget_tokens: number;
         auto_promote: boolean;
+        /** Fold each promoted fact into the project's newest active memory of
+         *  the same category instead of inserting a new row. For projects kept
+         *  to one entry per category (the five-category layout); off by default. */
+        fold_into_category_entry: boolean;
         retrieval_count_promotion_threshold: number;
         /** Appends a compact hint to new user messages when ctx_search finds
          *  highly-related memories, conversation, or git commits. Does NOT
@@ -1621,6 +1625,12 @@ export const MagicContextConfigSchema = z
                     .describe(
                         "Automatically promote eligible session facts into memory (default: true). No effect while memory.enabled is false.",
                     ),
+                fold_into_category_entry: z
+                    .boolean()
+                    .default(false)
+                    .describe(
+                        "Fold each promoted fact into the project's newest active memory of the same category (append to its content) instead of inserting a new row. For projects kept to one entry per category; off by default, so every fact still becomes its own memory.",
+                    ),
                 retrieval_count_promotion_threshold: z
                     .number()
                     .min(1)
@@ -1691,6 +1701,7 @@ export const MagicContextConfigSchema = z
                 enabled: true,
                 injection_budget_tokens: 4000,
                 auto_promote: true,
+                fold_into_category_entry: false,
                 retrieval_count_promotion_threshold: 3,
                 auto_search: { enabled: true, score_threshold: 0.6, min_prompt_chars: 20 },
                 git_commit_indexing: { enabled: false, since_days: 365, max_commits: 2000 },

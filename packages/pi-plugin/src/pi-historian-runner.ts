@@ -56,6 +56,10 @@ import {
 } from "@magic-context/core/features/magic-context/memory";
 import { resolveProjectIdentityForSession } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
+	createWorklineVisibility,
+	resolveBoundWorkline,
+} from "@magic-context/core/features/magic-context/session-worklines";
+import {
 	clearEmergencyDrainLatch,
 	clearEmergencyRecovery,
 	clearHistorianDrainFailure,
@@ -496,6 +500,9 @@ export interface PiHistorianDeps {
 	allowHomeProject?: boolean;
 	/** Automatic-promotion gate (`memory.auto_promote`). */
 	autoPromote?: boolean;
+	/** Fold promoted facts into the project's newest active memory of the same
+	 * category (`memory.fold_into_category_entry`). */
+	foldIntoCategoryEntry?: boolean;
 	/** User-memory feature gate (`dreamer.user_memories.enabled`). Gates whether
 	 *  historian-extracted user observations are persisted as candidates. */
 	userMemoriesEnabled?: boolean;
@@ -588,6 +595,7 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 		memoryEnabled,
 		allowHomeProject,
 		autoPromote,
+		foldIntoCategoryEntry,
 		userMemoriesEnabled,
 		userObservationsRequested,
 		onPublished,
@@ -1797,11 +1805,19 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				// renderer's m[1] new-memories watermark. Promotion is in the SAME
 				// transaction as the boundary floor below, so both commit or both roll back.
 				if (promotionActive && publishableFacts.length > 0) {
+					// The lane the writing session is bound to decides which
+					// entries a fact may fold into — same rule as ctx_memory.
+					const bound = resolveBoundWorkline(projectPath, sessionId);
+					const canSee = createWorklineVisibility(bound);
 					const promotion = promoteSessionFactsDurable(
 						db,
 						sessionId,
 						projectPath,
 						publishableFacts,
+						{
+							foldIntoCategoryEntry: foldIntoCategoryEntry === true,
+							canSee,
+						},
 					);
 					promotedFactRefs = promotion.newMemoryRefs;
 					promotedFactCount = promotion.factsPromoted;

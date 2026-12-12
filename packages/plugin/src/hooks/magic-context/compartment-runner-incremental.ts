@@ -21,6 +21,10 @@ import {
 } from "../../features/magic-context/memory/project-identity";
 import { ModuleMemoryAuthorityError } from "../../features/magic-context/memory/storage-memory";
 import {
+    createWorklineVisibility,
+    resolveBoundWorkline,
+} from "../../features/magic-context/session-worklines";
+import {
     clearEmergencyDrainLatch,
     clearEmergencyRecovery,
     clearHistorianDrainFailure,
@@ -1589,6 +1593,12 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                         sessionId,
                         promotionProjectIdentity,
                         publishableFacts,
+                        {
+                            foldIntoCategoryEntry: deps.foldIntoCategoryEntry === true,
+                            canSee: createWorklineVisibility(
+                                resolveBoundWorkline(promotionProjectIdentity, sessionId),
+                            ),
+                        },
                     );
                     promotedFactRefs = promotion.newMemoryRefs;
                     promotedFactCount = promotion.factsPromoted;

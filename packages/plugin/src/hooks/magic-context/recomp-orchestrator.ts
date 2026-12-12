@@ -56,6 +56,7 @@ export interface ManagedRecompContext {
     historianTimeoutMs: number;
     memoryEnabled: boolean;
     autoPromote: boolean;
+    foldIntoCategoryEntry?: boolean;
     /** Active OpenCode historian entry, including its outbound request variant. */
     historianModel?: ModelInput;
     historianContextLimit?: number;

@@ -1987,6 +1987,7 @@ export interface PiHistorianOptions {
 	allowHomeProject?: boolean;
 	/** Automatic-promotion gate (`memory.auto_promote`). */
 	autoPromote?: boolean;
+	foldIntoCategoryEntry?: boolean;
 	/** User-memory feature gate (`dreamer.user_memories.enabled`). Gates whether
 	 *  historian user observations are persisted as candidates. */
 	userMemoriesEnabled?: boolean;
@@ -9355,6 +9356,7 @@ function spawnPiHistorianRun(args: {
 					recoveryTriggerReason,
 					allowHomeProject: historian.allowHomeProject,
 					autoPromote: historian.autoPromote,
+					foldIntoCategoryEntry: historian.foldIntoCategoryEntry,
 					userMemoriesEnabled: historian.userMemoriesEnabled,
 					userObservationsRequested: historian.userObservationsRequested,
 					language: historian.language,

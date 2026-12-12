@@ -164,6 +164,8 @@ export interface MagicContextDeps {
             /** When true, historian/recomp auto-promote eligible session facts
              *  to project memories. When false, promotion is skipped. Issue #44. */
             auto_promote?: boolean;
+            /** Fold promoted facts into the newest active memory of their category. */
+            fold_into_category_entry?: boolean;
             /** Graduated from experimental.auto_search; now memory-scoped. */
             auto_search?: {
                 enabled: boolean;
@@ -322,6 +324,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
             twoPass: config.historian?.two_pass === true,
             expandTools: config.historian?.expand_tools,
             autoPromote: config.memory?.auto_promote ?? true,
+            foldIntoCategoryEntry: config.memory?.fold_into_category_entry ?? false,
             userMemoriesEnabled: userObservationCollectionEnabled(config.dreamer),
             userObservationsRequested: userObservationsRequested(config.dreamer),
             commitClusterTrigger: config.commit_cluster_trigger,
@@ -495,6 +498,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
             historianTimeoutMs: historianRun.timeoutMs,
             memoryEnabled: deps.config.memory?.enabled ?? true,
             autoPromote: historianRun.autoPromote,
+            foldIntoCategoryEntry: historianRun.foldIntoCategoryEntry,
             historianModel: historianRun.model,
             historianContextLimit: historianRun.contextLimit,
             historianMaxOutputTokens: historianRun.maxOutputTokens,
@@ -710,6 +714,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
                   // Issue #44: thread auto_promote through. Default true to
                   // preserve historical behavior when the field is missing.
                   autoPromote: deps.config.memory.auto_promote ?? true,
+                  foldIntoCategoryEntry: deps.config.memory.fold_into_category_entry ?? false,
               }
             : undefined,
         ensureProjectRegistered: ensureProjectRegisteredFromOpenCodeDirectory,
