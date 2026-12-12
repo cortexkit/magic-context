@@ -820,21 +820,20 @@ impl Host {
         Ok(reply)
     }
 
-    /// Read the bound chat's send ledger, including a summarizer child's sends.
+    /// Read the configured provider's reminder record on the bound chat.
     pub fn send_status(&self, bound_session: &str, send_id: &str) -> Result<SendReply, Refusal> {
         let state = self.lock();
-        let reply = if bound_session == state.config.session.session {
-            state.reminder_replies.get(send_id).cloned()
-        } else {
-            state.runs.send_status(bound_session, send_id)
-        };
-        reply.ok_or_else(|| {
-            Refusal::new(
-                cortexkit_role_llm_runner::errors::UNKNOWN_SEND,
-                "no record of the send",
-                None,
-            )
-        })
+        (bound_session == state.config.session.session)
+            .then(|| state.reminder_replies.get(send_id))
+            .flatten()
+            .cloned()
+            .ok_or_else(|| {
+                Refusal::new(
+                    cortexkit_role_llm_runner::errors::UNKNOWN_SEND,
+                    "no record of the send",
+                    None,
+                )
+            })
     }
 
     /// `run.result`.

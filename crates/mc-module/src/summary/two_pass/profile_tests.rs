@@ -552,12 +552,14 @@ async fn a_scoring_only_stage_of_another_pack_is_left_as_it_is() {
 }
 
 /// A stage that records no pack was built before stages recorded one, when
-/// the bundled coding pack was the only pack: its owner can reattach it
-/// using that pack, not a different one.
+/// the bundled coding pack was the only pack. It records no process either,
+/// so it was built by an earlier module process: no chat reattaches it, its
+/// owner included, and a module start applies its saved reply as the
+/// coding pack's.
 #[tokio::test]
 async fn a_stage_that_records_no_pack_counts_as_the_coding_packs() {
-    let legacy = || {
-        let (dir, db, stage) = foreign_stage("sending", None, true);
+    let legacy = |state: &str, reply: Option<&str>| {
+        let (dir, db, stage) = foreign_stage(state, reply, true);
         db.with_connection(|conn| -> rusqlite::Result<()> {
             conn.execute(
                 "UPDATE memory_pending_facts
@@ -576,7 +578,7 @@ async fn a_stage_that_records_no_pack_counts_as_the_coding_packs() {
         (dir, db, stage)
     };
 
-    let (_dir, db, stage) = legacy();
+    let (_dir, db, stage) = legacy("sending", None);
     let before = stage_snapshot(&db, &stage);
     let desk = client(None, Some(new_for(1)));
     let owner = SessionRef::new("runner", "pi", "desk-head");
@@ -587,33 +589,27 @@ async fn a_stage_that_records_no_pack_counts_as_the_coding_packs() {
     run(&desk, &db, &desk_owner).await;
     assert!(desk.sends.lock().unwrap().is_empty());
     assert_eq!(stage_snapshot(&db, &stage), before);
-
-    let (_dir, db, stage) = legacy();
     let coding = client(None, Some(new_for(1)));
     let coding_job = job(Some(authority(None)));
-    let before = stage_snapshot(&db, &stage);
-    run(&coding, &db, &coding_job).await;
-    assert!(coding.sends.lock().unwrap().is_empty());
-    assert_eq!(stage_snapshot(&db, &stage), before);
-    run(
-        &coding,
-        &db,
-        &Job {
-            owner,
-            ..coding_job
-        },
-    )
-    .await;
-    let children: Vec<String> = coding
-        .sends
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(child, _)| child.session.session.clone())
-        .collect();
-    assert_eq!(children, ["desk-child"]);
+    for owner in [coding_job.owner.clone(), owner] {
+        run(
+            &coding,
+            &db,
+            &Job {
+                owner,
+                ..coding_job.clone()
+            },
+        )
+        .await;
+        assert!(coding.sends.lock().unwrap().is_empty());
+        assert_eq!(stage_snapshot(&db, &stage), before);
+    }
+
+    let replied = new_for(1).to_string();
+    let (_dir, db, stage) = legacy("replied", Some(&replied));
+    release_at_restart::<crate::summary::run::session_class_tests::Client>(&db, |_| (true, true));
     assert_eq!(fact_state(&db, 1).0, "applied");
-    assert_ne!(stage_row_now(&db, &stage).0, "sending");
+    assert_eq!(stage_row_now(&db, &stage).0, "resolved");
 }
 
 /// Every coding session records one pack name, so a coding stage is

@@ -10,17 +10,20 @@
 //!
 //! What spends one of a fact's three attempts: a send that fails, a reply
 //! that is no valid envelope (every fact of the send), a check that fails
-//! to send, a source that moved since the decision read it, and giving up
-//! on a send whose outcome stays unknown. A decision that is malformed,
-//! refused by a gate or a check, or abstains leaves its fact pending at
-//! once.
+//! to send, a source that moved since the decision read it, giving up on a
+//! send whose outcome stays unknown, and a release: a stage left open by an
+//! earlier module process, or one whose memory pack changed, hands its held
+//! facts back to the backlog. A decision that is malformed, refused by a
+//! gate or a check, or abstains leaves its fact pending at once.
 //!
 //! Differences from the plugin: every call names its model, and the runner
 //! reports none back, so the second turn and its checks run on the first
 //! turn's model and settings and no reply is matched against a frozen
-//! identity. A send whose outcome is unknown is reattached by sending it
-//! again under the same send id, which a runner answers with the run it
-//! already started.
+//! identity. Within one module process, a send whose outcome is unknown is
+//! reattached by sending it again under the same send id, which a runner
+//! answers with the run it already started. A send of an earlier process is
+//! never resumed: module start applies what its journaled reply can settle
+//! without a runner and releases the rest ([`release_at_restart`]).
 //!
 //! Workspace level: a project in a workspace of two or more projects (its
 //! memory context's workspace, as Entorhinal lists that workspace's
@@ -53,7 +56,6 @@ use super::text::{
 use crate::client::{Child, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::memory_profile::visibility::{self, Reader};
-use crate::module::ProjectStamp;
 use crate::stop_session::{self, Kind, MemoryJob, Sessions};
 use crate::summary::account_wait::{AccountWait, SendKind};
 use crate::summary::prompts::WorkspaceRule;
@@ -79,88 +81,27 @@ const TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const CHECK_CHILD: &str = "mc-check";
 /// The neighbours a fact is shown at most (`TURN_TWO_NEIGHBOUR_LIMIT`).
 const NEIGHBOUR_LIMIT: usize = 3;
-const STATUS_RETRY_MS: i64 = 30 * 60 * 1000;
-const STATUS_ABANDON_MS: i64 = 6 * 60 * 60 * 1000;
 
 tokio::task_local! {
     static SESSION_STOPS: Arc<Sessions>;
     static STOP_JOB: Arc<MemoryJob>;
     static LIVE_PACK: Live;
-    static RECOVERY_FENCE: Option<RecoveryFence>;
 }
 
-#[derive(Clone)]
-pub(crate) struct RecoveryFence {
-    project: ProjectStamp,
-    pack_revision: Option<u64>,
-}
-
-impl RecoveryFence {
-    pub(crate) fn new(project: ProjectStamp, pack: Option<&Live>) -> Self {
-        Self {
-            project,
-            pack_revision: pack.map(|live| live.read().revision),
-        }
-    }
-
-    fn pack_matches(&self, current: Option<&Current>) -> bool {
-        self.pack_revision
-            .is_none_or(|revision| current.is_some_and(|pack| pack.revision == revision))
-    }
-}
-
-/// A Setup or pack update cannot pass the comparison and then win before
-/// commit. Always acquire the folder map and live pack before the store.
+/// Run `apply` in one immediate transaction and commit it, handing it the
+/// live memory pack read just before the transaction started.
 fn write<T, E: From<rusqlite::Error>>(
     db: &ContextDb,
     apply: impl FnOnce(&Transaction<'_>, Option<&Current>) -> Result<T, E>,
-) -> Result<Option<T>, E> {
-    write_controlled(db, |tx, current| {
-        let result = apply(&tx, current)?;
+) -> Result<T, E> {
+    let live = LIVE_PACK.try_with(Clone::clone).ok();
+    let current = live.as_ref().map(Live::read);
+    db.with_connection(|conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = apply(&tx, current.as_deref())?;
         tx.commit()?;
         Ok(result)
     })
-}
-
-fn write_controlled<T, E: From<rusqlite::Error>>(
-    db: &ContextDb,
-    apply: impl FnOnce(Transaction<'_>, Option<&Current>) -> Result<T, E>,
-) -> Result<Option<T>, E> {
-    let live = LIVE_PACK.try_with(Clone::clone).ok();
-    let in_scope = |scope_matches: &dyn Fn() -> bool, fence: Option<&RecoveryFence>| {
-        let current = live.as_ref().map(Live::read);
-        db.with_connection(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if !scope_matches()
-                || fence.is_some_and(|fence| !fence.pack_matches(current.as_deref()))
-            {
-                return Ok(None);
-            }
-            apply(tx, current.as_deref()).map(Some)
-        })
-    };
-    let fence = RECOVERY_FENCE.try_with(Clone::clone).ok().flatten();
-    match &fence {
-        Some(fence) => fence
-            .project
-            .while_locked(|matches| in_scope(matches, Some(fence))),
-        None => in_scope(&|| true, None),
-    }
-}
-
-fn recovery_current() -> bool {
-    RECOVERY_FENCE
-        .try_with(|fence| {
-            fence.as_ref().is_none_or(|fence| {
-                fence.project.while_locked(|matches| {
-                    matches()
-                        && LIVE_PACK
-                            .try_with(|live| fence.pack_matches(Some(&live.read())))
-                            .unwrap_or_else(|_| fence.pack_matches(None))
-                })
-            })
-        })
-        .unwrap_or(true)
 }
 
 fn memory_reader(expected: &Expected) -> Reader {
@@ -238,10 +179,6 @@ fn record_transport(db: &ContextDb, stage: &str, send: &str, submission: Option<
         )
     })
     .is_ok_and(|changed| changed == 1)
-}
-
-fn log_drop(session: &str, facts: usize, reason: &str) {
-    tracing::info!(%session, fact_count = %facts, %reason, "ck-mc: turn two: dropped held facts");
 }
 
 async fn track_stage<T, E: From<String>>(
@@ -447,13 +384,6 @@ impl Carrier {
         // profile so a route change never causes the same check to be sent twice.
         model["childHarness"] = json!(self.child_harness);
         model
-    }
-
-    fn counter(&self) -> crate::count::Counter {
-        crate::count::Counter::for_model(Some(&format!(
-            "{}/{}",
-            self.model.provider, self.model.model
-        )))
     }
 
     /// The carrier a stage row and its request name, for recovery. Whether
@@ -1196,12 +1126,11 @@ struct StageRow {
     request: Value,
     reply: Option<Value>,
     state: String,
-    publication: String,
 }
 
 fn stage_row(conn: &Connection, key: &str) -> rusqlite::Result<Option<StageRow>> {
     conn.query_row(
-        "SELECT project_path, session_id, harness, carrier, child_session_id, started_at, request_json, reply_json, state, publication_id
+        "SELECT project_path, session_id, harness, carrier, child_session_id, started_at, request_json, reply_json, state
          FROM memory_stage_attempts WHERE stage_key = ?1",
         params![key],
         |row| {
@@ -1217,7 +1146,6 @@ fn stage_row(conn: &Connection, key: &str) -> rusqlite::Result<Option<StageRow>>
                     .get::<_, Option<String>>(7)?
                     .and_then(|json| serde_json::from_str(&json).ok()),
                 state: row.get(8)?,
-                publication: row.get(9)?,
             })
         },
     )
@@ -1244,22 +1172,24 @@ fn sent_items(request: &Value) -> Vec<i64> {
 }
 
 fn reserved_facts(db: &ContextDb, stage: &str) -> Result<Vec<FactRow>, String> {
-    db.with_connection(|conn| {
-        conn.prepare_cached(&format!(
-            "SELECT {FACT_COLUMNS} FROM memory_pending_facts f
-             WHERE f.state = 'in_flight' AND f.reserved_stage_key = ?1 ORDER BY f.id"
-        ))?
-        .query_map(params![stage], fact_row)?
-        .collect::<Result<Vec<_>, _>>()
-    })
-    .map_err(|error| error.to_string())
+    db.with_connection(|conn| reserved_facts_in(conn, stage))
+        .map_err(|error| error.to_string())
+}
+
+fn reserved_facts_in(conn: &Connection, stage: &str) -> rusqlite::Result<Vec<FactRow>> {
+    conn.prepare_cached(&format!(
+        "SELECT {FACT_COLUMNS} FROM memory_pending_facts f
+         WHERE f.state = 'in_flight' AND f.reserved_stage_key = ?1 ORDER BY f.id"
+    ))?
+    .query_map(params![stage], fact_row)?
+    .collect()
 }
 
 /// Charge every fact `stage` still reserves one attempt and move the stage
 /// to `state`, in one transaction (`consumeStageAttempts`). False when the
 /// stage was no longer open.
 fn charge_stage(db: &ContextDb, stage: &str, reason: &str, state: &str) -> rusqlite::Result<bool> {
-    write(db, |tx, _| charge_stage_in(tx, stage, reason, state)).map(Option::unwrap_or_default)
+    write(db, |tx, _| charge_stage_in(tx, stage, reason, state))
 }
 
 fn charge_stage_in(
@@ -1452,10 +1382,73 @@ fn decision_key(
     .to_string()
 }
 
+/// Where a resolver reads and writes.
+trait Store {
+    /// Whether the resolver may ask a runner: only with the shared
+    /// connection, which no caller holds while a check is sent.
+    const RUNNER: bool;
+    fn read<T>(&self, read: impl FnOnce(&Connection) -> rusqlite::Result<T>)
+        -> rusqlite::Result<T>;
+    fn write<T, E: From<rusqlite::Error>>(
+        &self,
+        apply: impl FnOnce(&Transaction<'_>, Option<&Current>) -> Result<T, E>,
+    ) -> Result<T, E>;
+}
+
+/// The shared connection: each write is a transaction of its own ([`write`]).
+struct Shared<'a>(&'a ContextDb);
+
+impl Store for Shared<'_> {
+    const RUNNER: bool = true;
+
+    fn read<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        self.0.with_connection(|conn| read(conn))
+    }
+
+    fn write<T, E: From<rusqlite::Error>>(
+        &self,
+        apply: impl FnOnce(&Transaction<'_>, Option<&Current>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        write(self.0, apply)
+    }
+}
+
+/// A transaction the caller opened and commits, so every write of a stage
+/// lands together or not at all.
+struct Within<'a>(&'a Transaction<'a>);
+
+impl Store for Within<'_> {
+    const RUNNER: bool = false;
+
+    fn read<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        read(self.0)
+    }
+
+    fn write<T, E: From<rusqlite::Error>>(
+        &self,
+        apply: impl FnOnce(&Transaction<'_>, Option<&Current>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let live = LIVE_PACK.try_with(Clone::clone).ok();
+        let current = live.as_ref().map(Live::read);
+        apply(self.0, current.as_deref())
+    }
+}
+
 /// What resolving a stage needs besides the store.
-struct Resolver<'a, C> {
+struct Resolver<'a, C, S = Shared<'a>> {
+    /// `None` when no runner can be asked: a decision that needs a check
+    /// with no saved reply is then left reserved ([`Stopped::NeedsRunner`]).
     client: Option<&'a C>,
     db: &'a ContextDb,
+    /// Where the resolver reads and writes the stage, its facts and the
+    /// memories it changes.
+    store: S,
     carrier: Carrier,
     memory_enabled: bool,
     auto_promote: bool,
@@ -1469,7 +1462,7 @@ struct Resolver<'a, C> {
 /// Why resolving a stage stopped before every fact was resolved.
 enum Stopped {
     Session,
-    /// Upkeep has no runner, and this decision needs a check with no saved reply.
+    /// There is no runner, and this decision needs a check with no saved reply.
     NeedsRunner,
     /// A check's outcome could not be known: the stage keeps the rest of its
     /// facts reserved for recovery.
@@ -1496,7 +1489,18 @@ enum RevisionPreparation {
     },
 }
 
-impl<C: RunnerClient> Resolver<'_, C> {
+impl<C: RunnerClient, S: Store> Resolver<'_, C, S> {
+    fn read<T>(&self, read: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, String> {
+        self.store.read(read).map_err(|error| error.to_string())
+    }
+
+    fn write<T, E: From<rusqlite::Error>>(
+        &self,
+        apply: impl FnOnce(&Transaction<'_>, Option<&Current>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.store.write(apply)
+    }
+
     /// Hold the current authority only across the database decision. The
     /// runner's send and any narrow checks can outlive a project pack.
     fn admit_fact(
@@ -1509,8 +1513,8 @@ impl<C: RunnerClient> Resolver<'_, C> {
             Option<&crate::memory_levels::Authority>,
             &Reader,
         ) -> Result<applier::Receipt, applier::Error>,
-    ) -> Result<Option<applier::Receipt>, String> {
-        write(self.db, |tx, current| {
+    ) -> Result<applier::Receipt, String> {
+        self.write(|tx, current| {
             if let Some(reason) = current.and_then(|pack| pack.refusal(&self.expected_pack)) {
                 return self.reject_pack(tx, fact, reservation, key, reason);
             }
@@ -1570,7 +1574,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
         memory: Option<i64>,
         mapping: Option<Value>,
     ) -> Result<(), String> {
-        write(self.db, |tx, _| {
+        self.write(|tx, _| {
             applier::resolve(
                 tx,
                 key,
@@ -1589,36 +1593,30 @@ impl<C: RunnerClient> Resolver<'_, C> {
     }
 
     /// Resolve every fact of a replied stage from its recorded reply
-    /// (`resolveStage`). `Err` when it stopped: a check's outcome is unknown,
-    /// or a check met an account wait.
+    /// (`resolveStage`), in reply order. `Err` when it stopped: a check's
+    /// outcome is unknown, a check met an account wait, or, with no runner,
+    /// a decision needs a check that has no saved reply. Without a runner
+    /// every other decision is still applied, and the facts that need a
+    /// check stay reserved for the caller.
     async fn stage(&self, stage: &str) -> Result<Result<(), Stopped>, String> {
-        let row = self
-            .db
-            .with_connection(|conn| stage_row(conn, stage))
-            .map_err(|error| error.to_string())?;
+        let row = self.read(|conn| stage_row(conn, stage))?;
         let Some(row) = row.filter(|row| row.reply.is_some()) else {
             return Ok(Ok(()));
         };
         let reply = row.reply.clone().unwrap_or_default();
-        let replied: bool = self
-            .db
-            .with_connection(|conn| {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM memory_stage_attempts WHERE stage_key = ?1 AND state = 'replied')",
-                    params![stage],
-                    |row| row.get(0),
-                )
-            })
-            .map_err(|error| error.to_string())?;
+        let replied: bool = self.read(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_stage_attempts WHERE stage_key = ?1 AND state = 'replied')",
+                params![stage],
+                |row| row.get(0),
+            )
+        })?;
         if !replied {
             return Ok(Ok(()));
         }
-        let intact = self
-            .db
-            .with_connection(|conn| reservations_intact(conn, stage, &row.request))
-            .map_err(|error| error.to_string())?;
+        let intact = self.read(|conn| reservations_intact(conn, stage, &row.request))?;
         if !intact {
-            write(self.db, |tx, _| revoke_in(tx, stage, None))
+            self.write(|tx, _| revoke_in(tx, stage, None))
                 .map_err(|error| error.to_string())?;
             return Ok(Ok(()));
         }
@@ -1634,13 +1632,9 @@ impl<C: RunnerClient> Resolver<'_, C> {
         let envelope = match parsed {
             Ok(envelope) => envelope,
             Err(refusal) => {
-                charge_stage(
-                    self.db,
-                    stage,
-                    &format!("envelope_{}", refusal.as_str()),
-                    "envelope_failed",
-                )
-                .map_err(|error| error.to_string())?;
+                let reason = format!("envelope_{}", refusal.as_str());
+                self.write(|tx, _| charge_stage_in(tx, stage, &reason, "envelope_failed"))
+                    .map_err(|error| error.to_string())?;
                 return Ok(Ok(()));
             }
         };
@@ -1653,58 +1647,41 @@ impl<C: RunnerClient> Resolver<'_, C> {
         if !extra.is_empty() {
             tracing::info!(extra_ids = ?extra, "ck-mc: turn two: ignored extra fact ids");
         }
-        let facts = reserved_facts(self.db, stage)?;
-        let mut needs_runner = Vec::new();
-        // Apply independent decisions before asking the runner to check a revision.
-        for fact in facts {
+        let facts = self.read(|conn| reserved_facts_in(conn, stage))?;
+        let mut stopped = None;
+        for fact in &facts {
             if stop_session::stopping() {
                 return Ok(Err(Stopped::Session));
             }
             let attempts = sent.get(&fact.id).copied().unwrap_or(fact.attempts);
-            let reservation = self.reservation(&fact, stage, attempts);
+            let reservation = self.reservation(fact, stage, attempts);
             match self
                 .fact(
-                    &fact,
+                    fact,
                     envelope.decisions.get(&fact.id),
                     &reservation,
                     stage,
                     workspace,
-                    false,
                 )
                 .await?
             {
                 Ok(()) => {}
-                Err(Stopped::NeedsRunner) => needs_runner.push((fact, reservation)),
-                Err(stopped) => return Ok(Err(stopped)),
+                // The fact stays reserved; the other decisions still apply.
+                Err(Stopped::NeedsRunner) => stopped = Some(Stopped::NeedsRunner),
+                Err(Stopped::AccountWait(wait)) => {
+                    // This refusal is for a separate check, not the prompt
+                    // that returned these scores. Save those before the
+                    // caller revokes the stage.
+                    stopped = Some(Stopped::AccountWait(wait));
+                    break;
+                }
+                Err(stopped @ (Stopped::Unknown { .. } | Stopped::Session)) => {
+                    return Ok(Err(stopped))
+                }
             }
         }
-        let settled = self.finish(stage, &row, &items, &envelope.scores)?;
-        if settled || needs_runner.is_empty() {
-            return Ok(Ok(()));
-        }
-        if self.client.is_none() {
-            return Ok(Err(Stopped::NeedsRunner));
-        }
-        for (fact, reservation) in needs_runner {
-            if !recovery_current() || stop_session::stopping() {
-                return Ok(Err(Stopped::Session));
-            }
-            if let Err(stopped) = self
-                .fact(
-                    &fact,
-                    envelope.decisions.get(&fact.id),
-                    &reservation,
-                    stage,
-                    workspace,
-                    true,
-                )
-                .await?
-            {
-                return Ok(Err(stopped));
-            }
-        }
-        self.finish(stage, &row, &[], &[])?;
-        Ok(Ok(()))
+        self.finish(stage, &row, &items, &envelope.scores)?;
+        Ok(stopped.map_or(Ok(()), Err))
     }
 
     fn finish(
@@ -1713,8 +1690,8 @@ impl<C: RunnerClient> Resolver<'_, C> {
         row: &StageRow,
         items: &[i64],
         scores: &[Score],
-    ) -> Result<bool, String> {
-        write(self.db, |tx, current| -> rusqlite::Result<bool> {
+    ) -> Result<(), String> {
+        self.write(|tx, current| -> rusqlite::Result<()> {
                 let open: Option<i64> = tx
                     .query_row(
                         "SELECT 1 FROM memory_stage_attempts WHERE stage_key = ?1 AND state = 'replied'",
@@ -1723,11 +1700,11 @@ impl<C: RunnerClient> Resolver<'_, C> {
                     )
                     .optional()?;
                 if open.is_none() {
-                    return Ok(true);
+                    return Ok(());
                 }
                 if !reservations_intact(tx, stage, &row.request)? {
                     revoke_in(tx, stage, None)?;
-                    return Ok(true);
+                    return Ok(());
                 }
                 if !scores.is_empty() && current.is_none_or(|pack| pack.refusal(&self.expected_pack).is_none()) {
                     record_scores(tx, items, scores)?;
@@ -1740,11 +1717,9 @@ impl<C: RunnerClient> Resolver<'_, C> {
                     // A retired session's material it held is gone: its
                     // copies go too.
                     crate::retire::scrub::after_close(tx, stage)?;
-                    return Ok(true);
                 }
-                Ok(false)
+                Ok(())
             })
-            .map(|wrote| wrote.unwrap_or(true))
             .map_err(|error| error.to_string())
     }
 
@@ -1757,7 +1732,6 @@ impl<C: RunnerClient> Resolver<'_, C> {
         reservation: &Reservation,
         stage: &str,
         workspace: Option<&str>,
-        run_checks: bool,
     ) -> Result<Result<(), Stopped>, String> {
         let attempts = reservation.attempts;
         if LIVE_PACK
@@ -1766,7 +1740,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
             .unwrap_or(false)
         {
             let key = decision_key(&fact.project, fact.id, attempts, None, stage);
-            write(self.db, |tx, current| {
+            self.write(|tx, current| {
                 current
                     .and_then(|pack| pack.refusal(&self.expected_pack))
                     .map(|reason| self.reject_pack(tx, fact, reservation, &key, reason))
@@ -1823,10 +1797,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                     }
                     .map(Ok);
                 }
-                let session = self
-                    .db
-                    .with_connection(|conn| publication_session(conn, &fact.publication))
-                    .map_err(|error| error.to_string())?;
+                let session = self.read(|conn| publication_session(conn, &fact.publication))?;
                 let content = if conflict {
                     fact.content.clone()
                 } else {
@@ -1857,9 +1828,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                             Some(reader),
                         )
                     })?;
-                if receipt
-                    .is_some_and(|receipt| receipt.state == "applied" && receipt.inserted.is_some())
-                {
+                if receipt.state == "applied" && receipt.inserted.is_some() {
                     if let Some(telemetry) = &self.carrier.telemetry {
                         telemetry.promoted(&fact.publication);
                     }
@@ -1870,7 +1839,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 .covered(fact, reservation, &key, decision, workspace)
                 .map(Ok),
             "edit" | "replaces" | "merge" => {
-                self.revision(fact, reservation, &key, decision, workspace, run_checks)
+                self.revision(fact, reservation, &key, decision, workspace)
                     .await
             }
             _ => self
@@ -1954,20 +1923,18 @@ impl<C: RunnerClient> Resolver<'_, C> {
         let Some(id) = id else {
             return Ok(None);
         };
-        self.db
-            .with_connection(|conn| {
-                neighbour_of(
-                    conn,
-                    project,
-                    workspace,
-                    self.authority
-                        .as_ref()
-                        .and_then(|authority| authority.staged_agent(project)),
-                    id,
-                    &memory_reader(&self.expected_pack),
-                )
-            })
-            .map_err(|error| error.to_string())
+        self.read(|conn| {
+            neighbour_of(
+                conn,
+                project,
+                workspace,
+                self.authority
+                    .as_ref()
+                    .and_then(|authority| authority.staged_agent(project)),
+                id,
+                &memory_reader(&self.expected_pack),
+            )
+        })
     }
 
     /// `covered`: an existing memory already states the fact. Only evidence
@@ -2013,10 +1980,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
         {
             return self.pending(fact, reservation, key, "covered_mapping", None, None);
         }
-        let blocks = self
-            .db
-            .with_connection(|conn| fact_blocks(conn, fact.id))
-            .map_err(|error| error.to_string())?;
+        let blocks = self.read(|conn| fact_blocks(conn, fact.id))?;
         if !fact.anchor_known || blocks.is_empty() {
             return self.pending(fact, reservation, key, "unknown_lineage", None, None);
         }
@@ -2052,7 +2016,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
         &self,
         apply: impl FnOnce(&Transaction<'_>) -> Result<applier::Receipt, applier::Error>,
     ) -> Result<(), String> {
-        write(self.db, |tx, _| apply(tx))
+        self.write(|tx, _| apply(tx))
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
@@ -2100,10 +2064,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
         // change, read at the revisions it cites. A source that moved since
         // is left to the commit, which retries it as a compare-and-swap loss.
         let reader = memory_reader(&self.expected_pack);
-        let sources = self
-            .db
-            .with_connection(|conn| applier::sources(conn, &expected, Some(&reader)))
-            .map_err(|error| error.to_string())?;
+        let sources = self.read(|conn| applier::sources(conn, &expected, Some(&reader)))?;
         let agent = self
             .authority
             .as_ref()
@@ -2156,10 +2117,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
             added,
             expires: decision.expires.clone(),
         };
-        let existing = self
-            .db
-            .with_connection(|conn| applier::read_receipt(conn, key))
-            .map_err(|error| error.to_string())?;
+        let existing = self.read(|conn| applier::read_receipt(conn, key))?;
         if existing.is_some() {
             return Ok(RevisionPreparation::AlreadyResolved);
         }
@@ -2180,9 +2138,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
             });
         }
         let blocks: Vec<EvidenceBlock> = self
-            .db
-            .with_connection(|conn| fact_blocks(conn, fact.id))
-            .map_err(|error| error.to_string())?
+            .read(|conn| fact_blocks(conn, fact.id))?
             .into_iter()
             .map(|(_, block)| block)
             .collect();
@@ -2213,7 +2169,6 @@ impl<C: RunnerClient> Resolver<'_, C> {
         key: &str,
         decision: &Decision,
         workspace: Option<&str>,
-        run_checks: bool,
     ) -> Result<Result<(), Stopped>, String> {
         let failed = |revision: &Revision, reason: &str, retryable: bool| {
             self.resolve_fact(|tx| {
@@ -2243,7 +2198,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
             RevisionPreparation::Ready { revision, plan } => (revision, plan),
         };
         for check in &plan.checks {
-            match self.check(key, check, run_checks).await? {
+            match self.check(key, check).await? {
                 Err(stopped) => return Ok(Err(stopped)),
                 Ok(Err((reason, retryable))) => return failed(&revision, &reason, retryable),
                 Ok(Ok(())) => {}
@@ -2267,32 +2222,32 @@ impl<C: RunnerClient> Resolver<'_, C> {
     /// Run one narrow check through the attempt ledger: a stored reply
     /// answers at once; otherwise the request is recorded before it goes
     /// out, in a fresh child of its own, under its key as the send id, so an
-    /// interrupted check is reattached rather than sent twice.
+    /// interrupted check is reattached rather than sent twice. With no
+    /// runner, a check with no stored reply stops at [`Stopped::NeedsRunner`].
     /// `Ok(Err((reason, retryable)))` when it sank the revision.
     async fn check(
         &self,
         decision_key: &str,
         check: &Check,
-        run_check: bool,
     ) -> Result<Result<Result<(), (String, bool)>, Stopped>, String> {
         let model = self.carrier.model_json();
         let key = gates::check_key(decision_key, check, &model);
         let system = check.kind.system();
-        let stored: Option<Option<String>> = self
-            .db
-            .with_connection(|conn| {
-                conn.query_row(
-                    "SELECT reply_json FROM memory_check_attempts WHERE check_key = ?1",
-                    params![key],
-                    |row| row.get(0),
-                )
-                .optional()
-            })
-            .map_err(|error| error.to_string())?;
+        let stored: Option<Option<String>> = self.read(|conn| {
+            conn.query_row(
+                "SELECT reply_json FROM memory_check_attempts WHERE check_key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+        })?;
         let reply: Value = match stored {
             Some(Some(json)) => serde_json::from_str(&json).unwrap_or(Value::Null),
             _ => {
-                let Some(client) = self.client.filter(|_| run_check) else {
+                // A resolver inside a caller's transaction asks no runner:
+                // the ledger writes below use the shared connection, which
+                // that transaction holds.
+                let Some(client) = self.client.filter(|_| S::RUNNER) else {
                     return Ok(Err(Stopped::NeedsRunner));
                 };
                 if stop_session::stopping() {
@@ -2455,45 +2410,12 @@ pub(in crate::summary) struct Reserved {
     generation: u64,
 }
 
-fn close_rebuilt(conn: &Connection, source: &str) -> rusqlite::Result<usize> {
-    let dropped = discard_facts(conn, source, "rebuild_does_not_fit")?;
-    conn.execute(
-        "UPDATE memory_stage_attempts SET state = 'revoked' WHERE stage_key = ?1",
-        [source],
-    )?;
-    crate::retire::scrub::after_close(conn, source)?;
-    Ok(dropped)
-}
-
-struct Rebuild<'a> {
-    source: &'a str,
-    token_limit: Option<u64>,
-    token_family: Option<&'a str>,
-}
-
-impl Rebuild<'_> {
-    fn fits(&self, prompt: &str) -> bool {
-        prompt.encode_utf16().count() <= PROMPT_MAX
-            && self.token_limit.is_none_or(|limit| {
-                let tokens = match self.token_family {
-                    Some(name) => cortexkit_tokens::Family::from_token_family(name)
-                        .filter(|(family, revision)| {
-                            family.revision() == *revision && family.is_built()
-                        })
-                        .and_then(|(family, _)| cortexkit_tokens::count(family, prompt)),
-                    None => Some(mc_tokenizer::estimate_tokens(prompt) as u64),
-                };
-                tokens.is_some_and(|tokens| tokens <= limit)
-            })
-    }
-}
-
 /// Reserve the facts and store the stage, its classification watermark and
 /// its request in one transaction before anything is sent; a fact another
 /// send reserved meanwhile is left out. `None` when nothing is left to send.
 #[allow(clippy::too_many_arguments)]
 fn reserve(
-    tx: Transaction<'_>,
+    conn: &mut Connection,
     job: &Job,
     carrier: &Carrier,
     facts: &[FactRow],
@@ -2502,16 +2424,8 @@ fn reserve(
     rule: Option<&Rule>,
     reader: &Reader,
     stamp: (Option<String>, u64),
-    rebuild: Option<&Rebuild<'_>>,
 ) -> rusqlite::Result<Option<Reserved>> {
-    if let Some(rebuild) = rebuild {
-        let Some(row) = stage_row(&tx, rebuild.source)? else {
-            return Ok(None);
-        };
-        if !is_ready(&row) || !reservations_intact(&tx, rebuild.source, &row.request)? {
-            return Ok(None);
-        }
-    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let publication = &job.continuation.publication_id;
     let attempt: i64 = tx.query_row(
         "SELECT COALESCE(MAX(run_attempt), 0) + 1 FROM memory_stage_attempts
@@ -2525,7 +2439,7 @@ fn reserve(
         params![job.project],
         |row| row.get(0),
     )?;
-    let items = if rebuild.is_some() || job.own_agent().is_some() {
+    let items = if job.own_agent().is_some() {
         Vec::new()
     } else {
         due_items(&tx, &job.project, watermark, reader)?
@@ -2555,92 +2469,47 @@ fn reserve(
     let resting = SESSION_STOPS
         .try_with(|sessions| sessions.resting_facts())
         .unwrap_or_default();
-    if rebuild.is_some() && facts.iter().any(|fact| resting.contains(&fact.id)) {
-        return Ok(None);
-    }
     for fact in facts {
         if resting.contains(&fact.id) {
             continue;
         }
-        let reserved = if let Some(rebuild) = rebuild {
-            tx.execute("UPDATE memory_pending_facts SET reserved_stage_key = ?1 WHERE id = ?2 AND state = 'in_flight' AND reserved_stage_key = ?3",
-                params![stage, fact.id, rebuild.source])?
-        } else {
-            tx.execute("UPDATE memory_pending_facts SET state = 'in_flight', reserved_stage_key = ?1 WHERE id = ?2 AND state = 'retryable'",
-                params![stage, fact.id])?
-        };
+        let reserved = tx.execute(
+            "UPDATE memory_pending_facts SET state = 'in_flight', reserved_stage_key = ?1 WHERE id = ?2 AND state = 'retryable'",
+            params![stage, fact.id],
+        )?;
         if reserved == 1 {
             available.push(fact);
         }
     }
     let item_views = prompt_items(&tx, &items, reader)?;
-    let prompt_facts = available
-        .iter()
-        .map(|fact| prompt_facts[&fact.id].clone())
-        .collect::<Vec<_>>();
-    let workspace_rule = rule.map(|rule| &rule.text);
-    let fitted = if let Some(rebuild) = rebuild {
-        // The original prompt ordered the facts before any restart. Use a
-        // prefix of that order, even when re-reading neighbors costs more.
-        let mut chosen = prompt_facts;
-        let total = chosen.len();
-        loop {
-            let deferred = (total - chosen.len(), 0);
-            let prompt = envelope::build_prompt(
-                &job.continuation.prompts,
-                &chosen,
-                &[],
-                lexical_only,
-                deferred,
-                workspace_rule,
-            );
-            if chosen.is_empty() || rebuild.fits(&prompt) {
-                break envelope::Fitted {
-                    facts: chosen,
-                    items: Vec::new(),
-                    deferred,
-                    prompt,
-                };
-            }
-            chosen.pop();
-        }
-    } else {
-        envelope::fit(
-            &job.continuation.prompts,
-            &prompt_facts,
-            &item_views,
-            lexical_only,
-            PROMPT_MAX,
-            workspace_rule,
-        )
-    };
-    if rebuild.is_none()
-        && job
-            .continuation
-            .history
-            .is_some_and(|history| !history.admits(job.continuation.output_tokens, &fitted.prompt))
+    let fitted = envelope::fit(
+        &job.continuation.prompts,
+        &available
+            .iter()
+            .map(|fact| prompt_facts[&fact.id].clone())
+            .collect::<Vec<_>>(),
+        &item_views,
+        lexical_only,
+        PROMPT_MAX,
+        rule.map(|rule| &rule.text),
+    );
+    if job
+        .continuation
+        .history
+        .is_some_and(|history| !history.admits(job.continuation.output_tokens, &fitted.prompt))
     {
         // Neither the facts nor the scored items reached a model. Roll
         // back their reservations and leave them for a later publication.
         return Ok(None);
     }
     let selected: BTreeSet<i64> = fitted.facts.iter().map(|fact| fact.fact_id).collect();
-    let mut dropped = 0;
     for fact in &available {
         if !selected.contains(&fact.id) {
-            if let Some(rebuild) = rebuild {
-                tx.execute("UPDATE memory_pending_facts SET reserved_stage_key = ?3 WHERE id = ?1 AND reserved_stage_key = ?2",
-                    params![fact.id, stage, rebuild.source])?;
-            } else {
-                tx.execute(
+            tx.execute(
                 "UPDATE memory_pending_facts SET state = 'retryable', reserved_stage_key = NULL WHERE id = ?1 AND reserved_stage_key = ?2",
                 params![fact.id, stage],
             )?;
-            }
         }
-    }
-    if let Some(rebuild) = rebuild {
-        dropped = close_rebuilt(&tx, rebuild.source)?;
     }
     if selected.is_empty() && fitted.items.is_empty() {
         tx.execute(
@@ -2648,12 +2517,9 @@ fn reserve(
             params![stage],
         )?;
         tx.commit()?;
-        if dropped != 0 {
-            log_drop(&carrier.owner, dropped, "rebuild_does_not_fit");
-        }
         return Ok(None);
     }
-    if rebuild.is_none() && fitted.deferred != (0, 0) {
+    if fitted.deferred != (0, 0) {
         tracing::info!(
             fact_count = %fitted.deferred.0,
             item_count = %fitted.deferred.1,
@@ -2668,9 +2534,6 @@ fn reserve(
     let mut request = json!({
         "model": carrier.stage_model_json(),
         "factAttempts": attempts,
-        "factOrder": fitted.facts.iter().map(|fact| fact.fact_id).collect::<Vec<_>>(),
-        "promptTokenLimit": rebuild.map_or_else(|| job.continuation.history.map(|window| window.prompt_token_limit(carrier.output_tokens)), |rebuild| rebuild.token_limit),
-        "promptTokenFamily": rebuild.map_or_else(|| job.continuation.history.and_then(|window| window.window.counter.family()).map(|family| family.token_family()), |rebuild| rebuild.token_family.map(str::to_owned)),
         "items": fitted.items.iter().map(|item| item.item).collect::<Vec<_>>(),
         "lexicalOnly": lexical_only,
         "prompt": fitted.prompt,
@@ -2686,11 +2549,13 @@ fn reserve(
     }
     // The memory pack (the package that declares the categories and prompts
     // a session writes memories with) this session's categories come from:
-    // the stage was built from its prompts, so only a session of the same
-    // pack may recover it.
+    // the stage was built from its prompts, so only a stage of the compiled
+    // coding pack is applied after a module restart.
     request[PACK_NAME] = json!(crate::memory_levels::categories(job.authority.as_ref()).pack());
     request[PACK_DIGEST] = json!(job.continuation.prompts.digest);
     request[READER_DIGEST] = json!(stamp.0);
+    // The process that built the stage: a later module process releases it
+    // at start ([`release_at_restart`]).
     request["visibilityProcess"] = json!(visibility::process_token());
     request["visibilityGeneration"] = json!(stamp.1);
     tx.execute(
@@ -2698,9 +2563,6 @@ fn reserve(
         params![stage, request.to_string()],
     )?;
     tx.commit()?;
-    if dropped != 0 {
-        log_drop(&carrier.owner, dropped, "rebuild_does_not_fit");
-    }
     Ok(Some(Reserved {
         stage,
         scoring_only: selected.is_empty(),
@@ -2711,6 +2573,8 @@ fn reserve(
     }))
 }
 
+/// Journal a stage's reply. A reply for a stage that is no longer open, such
+/// as one released at a module restart, changes nothing.
 fn record_reply(
     conn: &Connection,
     stage: &str,
@@ -2745,10 +2609,217 @@ pub(in crate::summary) fn count_visit(conn: &Connection, stage: &str) -> rusqlit
     Ok(visits)
 }
 
-/// Recover this chat's open second turns no job is working on. A recorded
-/// reply can be applied without sending. A send whose recorded reader or
-/// process changed consults the child ledger. Legacy stages without those
-/// records and same-process stages may replay a send under its original ID.
+/// The closing state of a stage an earlier module process left open.
+pub const RELEASED_AT_RESTART: &str = "released_at_restart";
+/// The closing state of a stage of this process whose memory pack, or whose
+/// pack registry generation or reader, changed before it was settled.
+pub const RELEASED_ON_PACK_CHANGE: &str = "released_on_pack_change";
+
+/// Close an open stage as `reason`: every fact it still holds goes back to
+/// the backlog as `retryable` with one attempt spent, so the attempt cap
+/// still stops a fact that keeps failing. Returns how many facts went back,
+/// or `None` when the stage was no longer open. The child's send, if any, is
+/// left alone: no runner is asked, and a reply that comes later is ignored
+/// ([`record_reply`]).
+fn release_in(tx: &Transaction<'_>, stage: &str, reason: &str) -> rusqlite::Result<Option<i64>> {
+    let held = still_reserved(tx, stage)?;
+    Ok(charge_stage_in(tx, stage, reason, reason)?.then_some(held))
+}
+
+fn log_release(session: &str, facts: i64, reason: &str) {
+    tracing::info!(%session, fact_count = %facts, %reason, "ck-mc: turn two: released held facts to the backlog");
+}
+
+/// Release a stage of this process whose memory pack changed
+/// ([`RELEASED_ON_PACK_CHANGE`]). `unsent` names where its classification
+/// items move when nothing reached a model, so they spend no send (as in
+/// [`revoke_in`]).
+fn release_on_pack_change(
+    db: &ContextDb,
+    stage: &str,
+    session: &str,
+    unsent: Option<&str>,
+) -> Result<(), String> {
+    let released = write(db, |tx, _| {
+        if let Some(unsent) = unsent {
+            tx.execute(
+                "UPDATE memory_stage_attempts
+                 SET request_json = json_set(json_remove(request_json, '$.items'),
+                                              ?2, json(json_extract(request_json, '$.items')))
+                 WHERE stage_key = ?1 AND state IN ('reserved', 'sending')
+                   AND json_type(request_json, '$.items') = 'array'",
+                params![stage, unsent],
+            )?;
+        }
+        release_in(tx, stage, RELEASED_ON_PACK_CHANGE)
+    })
+    .map_err(|error: rusqlite::Error| error.to_string())?;
+    if let Some(facts) = released {
+        log_release(session, facts, RELEASED_ON_PACK_CHANGE);
+    }
+    Ok(())
+}
+
+/// At module start, before any Setup, notice or upkeep runs: close every
+/// second-turn stage ck-mc sent from an earlier process (its request names
+/// another process, or none).
+///
+/// A stage whose reply was journaled under the compiled coding pack first
+/// has every decision applied that needs no runner: a decision that needs
+/// a check without a saved reply leaves its fact held, and the reply's
+/// classification scores are recorded. Every fact the stage still holds
+/// then goes back to the backlog with one attempt spent ([`release_in`]),
+/// and the stage closes as [`RELEASED_AT_RESTART`] (or `resolved`, when the
+/// reply settled every fact). Both happen in one transaction per stage, so
+/// a crash leaves a stage either untouched or closed. Nothing is sent and
+/// no runner is asked; the next summary's second turn decides the released
+/// facts again under the pack in force then.
+///
+/// A reply under another pack, or for an agent's own memories (a
+/// workspace head's, whose owner only its live chat can vouch for), is
+/// released without being applied. `settings` gives a project's (memory
+/// enabled, auto promote) settings.
+pub(crate) fn release_at_restart<C: RunnerClient>(
+    db: &ContextDb,
+    settings: impl Fn(&str) -> (bool, bool),
+) {
+    let stages: Vec<String> = match db.with_connection(|conn| {
+        conn.prepare_cached(
+            "SELECT stage_key FROM memory_stage_attempts
+             WHERE stage = ?1 AND carrier LIKE 'ck-mc:%' AND state IN ('reserved', 'sending', 'replied')
+               AND CASE WHEN json_valid(request_json)
+                        THEN json_extract(request_json, '$.visibilityProcess') END IS NOT ?2
+             ORDER BY started_at, stage_key",
+        )?
+        .query_map(params![STAGE, visibility::process_token()], |row| {
+            row.get(0)
+        })?
+        .collect::<rusqlite::Result<_>>()
+    }) {
+        Ok(stages) => stages,
+        Err(error) => {
+            tracing::warn!(%error, "ck-mc: turn two: could not read the stages to release at start");
+            return;
+        }
+    };
+    for stage in stages {
+        let released = LIVE_PACK.sync_scope(Live::default(), || {
+            release_stage_at_restart::<C>(db, &stage, &settings)
+        });
+        match released {
+            Ok(Some(Released {
+                project,
+                session,
+                facts,
+            })) => {
+                if !crate::memory_levels::is_agent_staging_key(&project) {
+                    db.changed(crate::app_read::Change::project_memories(&project));
+                }
+                if facts != 0 {
+                    log_release(&session, facts, RELEASED_AT_RESTART);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%stage, %error, "ck-mc: turn two: could not release a stage at start");
+            }
+        }
+    }
+}
+
+/// A stage closed at a module start.
+struct Released {
+    project: String,
+    session: String,
+    /// How many facts went back to the backlog.
+    facts: i64,
+}
+
+/// Settle and release one stage in one transaction. `None` when the stage
+/// was no longer open. When applying its reply fails, the stage is still
+/// released, with nothing applied.
+fn release_stage_at_restart<C: RunnerClient>(
+    db: &ContextDb,
+    stage: &str,
+    settings: &impl Fn(&str) -> (bool, bool),
+) -> Result<Option<Released>, String> {
+    use futures_util::FutureExt;
+
+    let Some(row) = db
+        .with_connection(|conn| stage_row(conn, stage))
+        .map_err(|error| error.to_string())?
+        .filter(stage_open)
+    else {
+        return Ok(None);
+    };
+    let expected = Expected::from_request(&row.request);
+    // Only the compiled coding pack is known before any chat is set up, and
+    // an agent's own memories need the authority its live chat carries.
+    let carrier = (row.state == "replied"
+        && LIVE_PACK.with(|live| live.read().refusal(&expected).is_none())
+        && !crate::memory_levels::is_agent_staging_key(&row.project)
+        && row.request.get("agentMemoryOwner").is_none())
+    .then(|| Carrier::from_stage(&row, None, false))
+    .flatten();
+    let (memory_enabled, auto_promote) = settings(&row.project);
+    let release = |apply: bool| {
+        db.with_connection(|conn| -> Result<Option<i64>, String> {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let mut settled = false;
+            if let Some(carrier) = carrier.clone().filter(|_| apply) {
+                let resolver = Resolver::<C, _> {
+                    client: None,
+                    db,
+                    store: Within(&tx),
+                    carrier,
+                    memory_enabled,
+                    auto_promote,
+                    authority: None,
+                    expected_pack: expected.clone(),
+                    line: None,
+                };
+                // With no runner nothing in resolving awaits, so the future
+                // is ready on its first poll. Wherever it stopped, the facts
+                // it left held are released below.
+                let _stopped: Result<(), Stopped> = resolver
+                    .stage(stage)
+                    .now_or_never()
+                    .ok_or("resolving a stage without a runner waited")??;
+                settled = true;
+            }
+            let released =
+                release_in(&tx, stage, RELEASED_AT_RESTART).map_err(|error| error.to_string())?;
+            tx.commit().map_err(|error| error.to_string())?;
+            Ok(released.or(settled.then_some(0)))
+        })
+    };
+    let released = match release(true) {
+        Ok(released) => released,
+        Err(error) if carrier.is_some() => {
+            tracing::warn!(%stage, %error, "ck-mc: turn two: could not apply a saved reply at start; releasing its facts");
+            release(false)?
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(released.map(|facts| Released {
+        project: row.project,
+        session: row.session,
+        facts,
+    }))
+}
+
+/// Recover this chat's open second turns that no job is working on. Every
+/// stage an earlier process left open was released at start
+/// ([`release_at_restart`]), so each is this process's own. A recorded
+/// reply is resolved without sending again; otherwise the send is made
+/// again under its own send id, which the runner answers with the run it
+/// already started. A stage whose memory pack, pack registry generation or
+/// reader changed is released instead ([`RELEASED_ON_PACK_CHANGE`]). A
+/// stage this session recovers doesn't keep its facts in flight for ever:
+/// an outcome still unknown after three visits, or a stage nothing can
+/// reach for a day, is given up.
 ///
 /// A send that meets an account wait revokes its stage and stops the
 /// recovery: every other stage would ask the same runner for the same
@@ -2775,16 +2846,7 @@ async fn recover<C: RunnerClient>(
         let Some(_working) = Working::claim(db, &stage) else {
             continue;
         };
-        let recovery = async {
-            if let Some(wait) = recover_one(client, db, job, &stage).await? {
-                return Ok(Some(wait));
-            }
-            match rebuild_ready(client, db, job, &stage).await? {
-                Outcome::AccountWait(wait) => Ok(Some(wait)),
-                _ => Ok(None),
-            }
-        };
-        match recovery.await {
+        match recover_one(client, db, job, &stage).await {
             Ok(None) => continue,
             Ok(Some(wait)) => return Ok(Some(wait)),
             Err(Unrecovered::Unverified(error)) => {
@@ -2798,8 +2860,6 @@ async fn recover<C: RunnerClient>(
                     }
                     Ok(false)
                 })
-                .ok()
-                .flatten()
                 .unwrap_or(false);
                 if given_up {
                     tracing::warn!(%stage, "ck-mc: turn two: gave up a stage (recovery_error)");
@@ -2825,187 +2885,6 @@ fn revoke_for_account(db: &ContextDb, stage: &str) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-fn discard_facts(conn: &Connection, stage: &str, reason: &str) -> rusqlite::Result<usize> {
-    conn.execute(
-        "UPDATE memory_pending_facts SET state = 'decided_pending', reason = ?2, reserved_stage_key = NULL
-         WHERE reserved_stage_key = ?1 AND state = 'in_flight'",
-        params![stage, reason],
-    )
-}
-
-fn discard_stage(db: &ContextDb, stage: &str, session: &str, reason: &str) -> Result<bool, String> {
-    let discarded = write(db, |tx, _| {
-        let changed = tx.execute(
-            "UPDATE memory_stage_attempts SET state = 'abandoned'
-             WHERE stage_key = ?1 AND state IN ('reserved', 'sending', 'replied')",
-            [stage],
-        )?;
-        if changed == 0 {
-            return Ok::<_, rusqlite::Error>(None);
-        }
-        let facts = discard_facts(tx, stage, reason)?;
-        crate::retire::scrub::after_close(tx, stage)?;
-        Ok(Some(facts))
-    })
-    .map_err(|error| error.to_string())?;
-    if let Some(facts) = discarded.flatten() {
-        log_drop(session, facts, reason);
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-pub(crate) enum UpkeepAuthority {
-    Live(Live),
-    CompiledCoding,
-    Unavailable,
-}
-
-pub(crate) struct UpkeepContext {
-    pub authority: UpkeepAuthority,
-    pub root: Option<String>,
-    pub memory_enabled: bool,
-    pub auto_promote: bool,
-    /// Keep a move from cutting the session while upkeep settles its stage.
-    pub running: crate::agent_data::busy::RunGuard,
-    pub fence: RecoveryFence,
-}
-
-/// Visit unfinished second turns even when none of their chats are active.
-/// Share the stage claim with activity recovery so the two cannot settle the
-/// same reservations concurrently. Upkeep has no runner to send or read with.
-pub(crate) async fn sweep<C: RunnerClient>(
-    db: &ContextDb,
-    now: i64,
-    sessions: Arc<Sessions>,
-    context: impl Fn(&SessionRef, &str) -> Option<UpkeepContext>,
-) -> Result<(), String> {
-    let stages: Vec<(String, String)> = db
-        .with_connection(|conn| {
-            conn.prepare_cached(
-                "SELECT stage_key, project_path FROM memory_stage_attempts
-                 WHERE stage = ?1 AND carrier LIKE 'ck-mc:%' AND state IN ('reserved', 'sending', 'replied')
-                 ORDER BY started_at, stage_key",
-            )?
-            .query_map([STAGE], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()
-        })
-        .map_err(|error| error.to_string())?;
-    SESSION_STOPS
-        .scope(sessions, async {
-            let mut first_error = None;
-            for (stage, project) in stages {
-                if crate::memory_levels::is_agent_staging_key(&project) {
-                    continue;
-                }
-                match db.with_connection(|conn| stage_row(conn, &stage)) {
-                    Ok(Some(row)) if upkeep_eligible(&row) => {}
-                    Ok(_) => continue,
-                    Err(error) => {
-                        first_error.get_or_insert_with(|| format!("{stage}: {error}"));
-                        continue;
-                    }
-                }
-                let Some(_working) = Working::claim(db, &stage) else {
-                    continue;
-                };
-                match sweep_stage::<C>(db, &stage, &project, now, &context).await {
-                    Ok(true) => db.changed(crate::app_read::Change::project_memories(&project)),
-                    Ok(false) => {}
-                    Err(error) => {
-                        first_error.get_or_insert_with(|| format!("{stage}: {error}"));
-                    }
-                }
-            }
-            first_error.map_or(Ok(()), Err)
-        })
-        .await
-}
-
-async fn sweep_stage<C: RunnerClient>(
-    db: &ContextDb,
-    stage: &str,
-    project: &str,
-    now: i64,
-    context: &impl Fn(&SessionRef, &str) -> Option<UpkeepContext>,
-) -> Result<bool, String> {
-    let Some(mut row) = db
-        .with_connection(|conn| stage_row(conn, stage))
-        .map_err(|error| error.to_string())?
-        .filter(stage_open)
-    else {
-        return Ok(false);
-    };
-    let Some(runner) = row.carrier.strip_prefix("ck-mc:") else {
-        return Ok(false);
-    };
-    let owner = SessionRef::new(runner, &row.harness, &row.session);
-    let Some(context) = context(&owner, project) else {
-        return Ok(false);
-    };
-    let _running = context.running;
-    let expected_pack = Expected::from_request(&row.request);
-    let usable = !matches!(context.authority, UpkeepAuthority::Unavailable);
-    let (authority, known) = match context.authority {
-        UpkeepAuthority::Live(authority) => (authority, true),
-        UpkeepAuthority::CompiledCoding | UpkeepAuthority::Unavailable => (Live::default(), false),
-    };
-    let refusal = authority.read().refusal(&expected_pack);
-    let carrier = if row.state == "replied" && usable && refusal.is_none() {
-        Carrier::from_stage(&row, context.root.clone(), false)
-    } else {
-        None
-    };
-    let resolver = match carrier {
-        Some(carrier) => Some(Resolver::<C> {
-            client: None,
-            db,
-            carrier,
-            memory_enabled: context.memory_enabled,
-            auto_promote: context.auto_promote,
-            authority: None,
-            expected_pack,
-            line: crate::memory_line::of_folder_async(context.root).await,
-        }),
-        None => None,
-    };
-    LIVE_PACK
-        .scope(
-            authority,
-            RECOVERY_FENCE.scope(Some(context.fence), async {
-                if row.request["visibilityFirstFailure"].as_i64().is_none() {
-                    write(db, |tx, _| {
-                        start_interruption_clock(tx, stage, &mut row, now)
-                    })
-                    .map_err(|error| error.to_string())?;
-                }
-                let settled = if let Some(resolver) = resolver {
-                    let result =
-                        track_stage(db, &resolver.carrier, stage, resolver.stage(stage)).await?;
-                    if !matches!(result, Some(Ok(()) | Err(Stopped::NeedsRunner))) {
-                        // A stop can interrupt local settlement. Leave the
-                        // rest for an upkeep round that can finish it.
-                        return Ok(false);
-                    }
-                    recovery_current()
-                } else {
-                    false
-                };
-                // Even the first visit after the deadline can consume saved local
-                // outcomes. Only the reservations still held can expire.
-                if let Some(reason) = expiry_reason(&row, now) {
-                    return discard_stage(db, stage, &row.session, reason)
-                        .map(|discarded| settled || discarded);
-                }
-                if known && row.state == "replied" && refusal == Some(CHANGED) {
-                    return discard_stage(db, stage, &row.session, CHANGED);
-                }
-                Ok(settled)
-            }),
-        )
-        .await
-}
-
 fn stage_open(row: &StageRow) -> bool {
     matches!(row.state.as_str(), "reserved" | "sending" | "replied")
 }
@@ -3020,53 +2899,6 @@ fn owned_by(row: &StageRow, job: &Job) -> bool {
             .is_none_or(|agent| row.request["agentMemoryOwner"].as_str() == Some(agent))
 }
 
-fn upkeep_eligible(row: &StageRow) -> bool {
-    stage_open(row)
-        && (row.state == "replied"
-            || row.request["visibilityProcess"].as_str() != Some(visibility::process_token()))
-}
-
-fn start_interruption_clock(
-    conn: &Connection,
-    stage: &str,
-    row: &mut StageRow,
-    now: i64,
-) -> rusqlite::Result<()> {
-    if row.request.is_object()
-        && row.request["visibilityFirstFailure"].as_i64().is_none()
-        && (row.state == "replied"
-            || row.request["visibilityProcess"].as_str() != Some(visibility::process_token()))
-    {
-        // Use the existing visibilityFirstFailure field so stages that already
-        // recorded a failed lookup keep their earlier deadline.
-        let first = conn.query_row(
-            "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.visibilityFirstFailure',
-                COALESCE(json_extract(request_json, '$.visibilityFirstFailure'), ?2))
-             WHERE stage_key = ?1 AND state IN ('reserved', 'sending', 'replied')
-             RETURNING json_extract(request_json, '$.visibilityFirstFailure')",
-            params![stage, now],
-            |row| row.get::<_, i64>(0),
-        ).optional()?;
-        if let Some(first) = first {
-            row.request["visibilityFirstFailure"] = json!(first);
-        }
-    }
-    Ok(())
-}
-
-fn expiry_reason(row: &StageRow, now: i64) -> Option<&'static str> {
-    row.request["visibilityFirstFailure"]
-        .as_i64()
-        .filter(|first| now >= first.saturating_add(STATUS_ABANDON_MS))
-        .map(|_| {
-            if row.state == "replied" {
-                "reply_recovery_expired"
-            } else {
-                "send_status_unknown"
-            }
-        })
-}
-
 /// Why recovering a stage stopped short.
 #[derive(Debug)]
 enum Unrecovered {
@@ -3078,181 +2910,10 @@ enum Unrecovered {
     Failed(String),
 }
 
-enum StaleDelivery {
-    Held,
-    Delivered(String),
-    Withdrawn,
-}
-
-async fn lookup_child_send<C: RunnerClient>(
-    client: &C,
-    child: &Child,
-    send_id: &str,
-) -> Result<cortexkit_role_llm_runner::send_status::SendStatusReply, StaleDelivery> {
-    use cortexkit_role_llm_runner::{errors, send_status::SendStatusRequest};
-    match tokio::time::timeout(
-        Duration::from_millis(500),
-        client.child_send_status(child, SendStatusRequest::new(send_id.to_owned())),
-    )
-    .await
-    {
-        Ok(Ok(reply)) => Ok(reply),
-        Ok(Err(error))
-            if !error.outcome_unknown
-                && matches!(
-                    error.code.as_deref(),
-                    Some(errors::UNKNOWN_SEND | errors::SEND_RETRACTED)
-                ) =>
-        {
-            Err(StaleDelivery::Withdrawn)
-        }
-        _ => Err(StaleDelivery::Held),
-    }
-}
-
-fn status_delivery(
-    reply: cortexkit_role_llm_runner::send_status::SendStatusReply,
-) -> StaleDelivery {
-    use cortexkit_role_llm_runner::send::states;
-    if let Some(receipt) = reply.delivered {
-        return reply
-            .run_id
-            .or_else(|| (receipt.r#as == "turn").then_some(receipt.r#ref).flatten())
-            .map_or(StaleDelivery::Held, StaleDelivery::Delivered);
-    }
-    match reply.state.as_str() {
-        states::NOT_DELIVERED
-        | states::EXPIRED
-        | states::SUPERSEDED
-        | states::TEMPLATE_PART_GONE => StaleDelivery::Withdrawn,
-        states::ACTIVE | states::FINISHED | states::PAUSED => reply
-            .run_id
-            .map_or(StaleDelivery::Held, StaleDelivery::Delivered),
-        _ => StaleDelivery::Held,
-    }
-}
-
-/// A saved prompt may already be queued on the runner. Do not retry its
-/// facts or replay the prompt until the runner establishes what happened.
-async fn stale_delivery<C: RunnerClient>(
-    client: &C,
-    db: &ContextDb,
-    stage: &str,
-    row: &StageRow,
-    carrier: &Carrier,
-) -> Result<StaleDelivery, Unrecovered> {
-    use cortexkit_role_llm_runner::send::states;
-    if let Some(run_id) = row.request["visibilityDeliveredRun"].as_str() {
-        return Ok(StaleDelivery::Delivered(run_id.to_owned()));
-    }
-    let Some(send_id) = row.request["transportSendId"].as_str() else {
-        // The send id is journaled before handing any request to the runner.
-        return Ok(StaleDelivery::Withdrawn);
-    };
-    let now = crate::memory_writes::now_ms();
-    if row.request["visibilityCheckAfter"]
-        .as_i64()
-        .is_some_and(|after| now < after)
-    {
-        return Ok(StaleDelivery::Held);
-    }
-    db.with_connection(|conn| conn.execute(
-        "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.visibilityCheckAfter', ?2)
-           WHERE stage_key = ?1", params![stage, now.saturating_add(STATUS_RETRY_MS)],
-    )).map_err(|error| Unrecovered::Unverified(error.to_string()))?;
-    let child = carrier.child(&carrier.child);
-    let delivery = match lookup_child_send(client, &child, send_id).await {
-        Err(delivery) => delivery,
-        Ok(reply) if reply.delivered.is_none() && reply.state == states::PENDING => {
-            let submission = reply
-                .submission_id
-                .as_deref()
-                .or_else(|| row.request["transportSubmissionId"].as_str());
-            if let Some(submission) = submission {
-                match tokio::time::timeout(
-                    Duration::from_millis(500),
-                    client.retract_child_send(&child, submission),
-                )
-                .await
-                {
-                    Ok(Ok(true)) => StaleDelivery::Withdrawn,
-                    // Admission can win the race with retraction. Read the
-                    // ledger again before going back to sleep.
-                    _ => lookup_child_send(client, &child, send_id)
-                        .await
-                        .map_or_else(|delivery| delivery, status_delivery),
-                }
-            } else {
-                StaleDelivery::Held
-            }
-        }
-        Ok(reply) => status_delivery(reply),
-    };
-    let update = match &delivery {
-        StaleDelivery::Held => Some((
-            "json_set(request_json, '$.visibilityFirstFailure', COALESCE(json_extract(request_json, '$.visibilityFirstFailure'), ?2))",
-            rusqlite::types::Value::Integer(now),
-        )),
-        StaleDelivery::Delivered(run_id) => Some((
-            "json_set(json_remove(request_json, '$.visibilityCheckAfter'), '$.visibilityDeliveredRun', ?2)",
-            rusqlite::types::Value::Text(run_id.clone()),
-        )),
-        StaleDelivery::Withdrawn => None,
-    };
-    if let Some((expression, value)) = update {
-        db.with_connection(|conn| conn.execute(
-            &format!("UPDATE memory_stage_attempts SET request_json = {expression} WHERE stage_key = ?1"),
-            params![stage, value],
-        )).map_err(|error| Unrecovered::Unverified(error.to_string()))?;
-    }
-    Ok(delivery)
-}
-
 impl From<String> for Unrecovered {
     fn from(error: String) -> Self {
         Self::Failed(error)
     }
-}
-
-fn is_ready(row: &StageRow) -> bool {
-    row.state == "reserved" && row.request["readyToRebuild"].as_i64() == Some(1)
-}
-
-fn ready_to_rebuild(db: &ContextDb, stage: &str, carrier: &Carrier) -> Result<(), String> {
-    write(db, |tx, _| -> rusqlite::Result<()> {
-        let Some(mut row) = stage_row(tx, stage)? else {
-            return Ok(());
-        };
-        if row.request.get("promptTokenLimit").is_none() {
-            // Stages saved before we stored the child window have no fit record. The original prompt
-            // already fit, so its token count is a conservative upper bound.
-            let counter = carrier.counter();
-            row.request["promptTokenLimit"] =
-                json!(counter.count(row.request["prompt"].as_str().unwrap_or("")));
-            row.request["promptTokenFamily"] =
-                json!(counter.family().map(|family| family.token_family()));
-        }
-        if let Some(request) = row.request.as_object_mut() {
-            for key in [
-                "prompt",
-                "items",
-                "transportSendId",
-                "transportSubmissionId",
-                "visibilityCheckAfter",
-            ] {
-                request.remove(key);
-            }
-            request.insert("readyToRebuild".into(), json!(1));
-        }
-        tx.execute(
-            "UPDATE memory_stage_attempts SET state = 'reserved', request_json = ?2
-                    WHERE stage_key = ?1 AND state IN ('reserved', 'sending')",
-            params![stage, row.request.to_string()],
-        )?;
-        Ok(())
-    })
-    .map(|_| ())
-    .map_err(|error| error.to_string())
 }
 
 async fn recover_one<C: RunnerClient>(
@@ -3261,22 +2922,16 @@ async fn recover_one<C: RunnerClient>(
     job: &Job,
     stage: &str,
 ) -> Result<Option<AccountWait>, Unrecovered> {
-    recover_stage(client, db, job, stage, false).await
-}
-
-async fn recover_stage<C: RunnerClient>(
-    client: &C,
-    db: &ContextDb,
-    job: &Job,
-    stage: &str,
-    at_owner_activity: bool,
-) -> Result<Option<AccountWait>, Unrecovered> {
-    let now = crate::memory_writes::now_ms();
-    let mut row = db
+    let row = db
         .with_connection(|conn| stage_row(conn, stage))
         .map_err(|error| Unrecovered::Unverified(error.to_string()))?
         .ok_or_else(|| Unrecovered::Unverified("the stage is gone".into()))?;
-    if !stage_open(&row) || !owned_by(&row, job) || !recovery_current() {
+    if !stage_open(&row) || !owned_by(&row, job) {
+        return Ok(None);
+    }
+    // A stage another process built is that process's to settle, or is
+    // released at the next module start.
+    if row.request["visibilityProcess"].as_str() != Some(visibility::process_token()) {
         return Ok(None);
     }
     if let Some(runner) = row.carrier.strip_prefix("ck-mc:") {
@@ -3288,13 +2943,6 @@ async fn recover_stage<C: RunnerClient>(
             return Ok(None);
         }
     }
-    if !row.request.is_object() {
-        return Err(Unrecovered::Unverified(
-            "the stage's request is not a JSON object".into(),
-        ));
-    }
-    // A stage saved without a digest can be recovered only with the matching
-    // bundled memory pack.
     let expected = Expected::from_request(&row.request);
     let refusal = LIVE_PACK
         .try_with(|live| live.read().refusal(&expected))
@@ -3305,34 +2953,18 @@ async fn recover_stage<C: RunnerClient>(
             let recovering = crate::memory_levels::categories(job.authority.as_ref()).pack();
             (recovering.is_none() || stage_pack(&row.request) != recovering).then_some(CHANGED)
         });
-    if at_owner_activity && row.state == "replied" && refusal == Some(CHANGED) {
-        discard_stage(db, stage, &row.session, CHANGED)?;
-        return Ok(None);
-    }
-    if is_ready(&row) {
-        if refusal == Some(CHANGED) {
-            discard_stage(db, stage, &row.session, CHANGED)?;
-        } else if refusal.is_none() {
-            write(db, |tx, _| {
-                start_interruption_clock(tx, stage, &mut row, now)
-            })
-            .map_err(|error| Unrecovered::Unverified(error.to_string()))?;
-        }
-        return Ok(None);
-    }
     let generation = visibility::generation();
+    // An unanswered send whose input authority changed since it was built.
     let stale = row.reply.is_none()
-        && row.request.get("visibilityProcess").is_some()
-        && (row.request["visibilityProcess"].as_str() != Some(visibility::process_token())
-            || row.request["visibilityGeneration"].as_u64() != Some(generation)
+        && (row.request["visibilityGeneration"].as_u64() != Some(generation)
             || !may_send(&expected, row.request[READER_DIGEST].as_str(), generation));
-    if refusal.is_some() && !stale {
+    if stale || refusal == Some(CHANGED) {
+        release_on_pack_change(db, stage, &row.session, None)?;
         return Ok(None);
     }
-    write(db, |tx, _| {
-        start_interruption_clock(tx, stage, &mut row, now)
-    })
-    .map_err(|error| Unrecovered::Unverified(error.to_string()))?;
+    if refusal.is_some() {
+        return Ok(None);
+    }
     let give_up = |reason: &str, state: &str| {
         charge_stage(db, stage, reason, state)
             .map(|given_up| {
@@ -3351,45 +2983,16 @@ async fn recover_stage<C: RunnerClient>(
         return Ok(None);
     };
     carrier.attribute_for(job);
-    let mut delivered = None;
-    if stale {
-        match stale_delivery(client, db, stage, &row, &carrier).await? {
-            StaleDelivery::Held => return Ok(None),
-            StaleDelivery::Withdrawn => {
-                ready_to_rebuild(db, stage, &carrier)?;
-                if refusal == Some(CHANGED) {
-                    discard_stage(db, stage, &carrier.owner, CHANGED)?;
-                }
-                return Ok(None);
-            }
-            StaleDelivery::Delivered(_) if refusal == Some(CHANGED) => {
-                discard_stage(db, stage, &carrier.owner, CHANGED)?;
-                return Ok(None);
-            }
-            StaleDelivery::Delivered(_) if refusal.is_some() => return Ok(None),
-            StaleDelivery::Delivered(run_id) => delivered = Some(run_id),
-        }
-    }
     track_stage(
         db,
         &carrier,
         stage,
-        reattach(
-            client,
-            db,
-            job,
-            stage,
-            &row,
-            carrier.clone(),
-            give_up,
-            delivered,
-        ),
+        reattach(client, db, job, stage, &row, carrier.clone(), give_up),
     )
     .await
     .map(Option::flatten)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn reattach<C: RunnerClient>(
     client: &C,
     db: &ContextDb,
@@ -3398,65 +3001,49 @@ async fn reattach<C: RunnerClient>(
     row: &StageRow,
     carrier: Carrier,
     give_up: impl Fn(&str, &str) -> Result<(), String>,
-    delivered: Option<String>,
 ) -> Result<Option<AccountWait>, Unrecovered> {
     if stop_session::stopping() {
         return Ok(None);
     }
     if row.reply.is_none() {
-        let following = delivered.is_some();
-        let reply = if let Some(run_id) = delivered {
-            follow_delivery(client, &carrier, run_id, row).await
-        } else {
-            let prompt = row.request["prompt"].as_str().unwrap_or("").to_owned();
-            let system = run::two_pass_system(
-                &job.continuation.prompts.system,
-                carrier.language.as_deref(),
-                &job.continuation.prompts.categories,
-            );
-            let expected = Expected::from_request(&row.request);
-            let legacy_digest = reader_for_send(&expected)
-                .ok()
-                .and_then(|(_, digest)| digest);
-            let digest = row
-                .request
-                .get(READER_DIGEST)
-                .map_or(legacy_digest, |value| value.as_str().map(str::to_owned));
-            let generation = visibility::generation();
-            let authorize = dispatch_check(expected, digest, generation);
-            let record = |send: &str, submission: Option<&str>| {
-                record_transport(db, stage, send, submission)
-            };
-            let mut fence = run::SendFence::new(authorize);
-            fence.record = Some(&record);
-            carrier
-                .send_guarded(
-                    client,
-                    db,
-                    &carrier.child,
-                    row.request["transportSendId"].as_str().unwrap_or(stage),
-                    FollowUp {
-                        text: &prompt,
-                        scoring_only: row.request["factAttempts"]
-                            .as_object()
-                            .is_some_and(|facts| facts.is_empty()),
-                    },
-                    &system,
-                    Some(fence),
-                )
-                .await
-        };
-        if following
-            && LIVE_PACK
-                .try_with(|live| live.read().refusal(&Expected::from_request(&row.request)))
-                .ok()
-                .flatten()
-                == Some(CHANGED)
+        let prompt = row.request["prompt"].as_str().unwrap_or("").to_owned();
+        let system = run::two_pass_system(
+            &job.continuation.prompts.system,
+            carrier.language.as_deref(),
+            &job.continuation.prompts.categories,
+        );
+        let expected = Expected::from_request(&row.request);
+        let legacy_digest = reader_for_send(&expected)
+            .ok()
+            .and_then(|(_, digest)| digest);
+        let digest = row
+            .request
+            .get(READER_DIGEST)
+            .map_or(legacy_digest, |value| value.as_str().map(str::to_owned));
+        let generation = visibility::generation();
+        let authorize = dispatch_check(expected, digest, generation);
+        let record =
+            |send: &str, submission: Option<&str>| record_transport(db, stage, send, submission);
+        let mut fence = run::SendFence::new(authorize);
+        fence.record = Some(&record);
+        match carrier
+            .send_guarded(
+                client,
+                db,
+                &carrier.child,
+                row.request["transportSendId"].as_str().unwrap_or(stage),
+                FollowUp {
+                    text: &prompt,
+                    scoring_only: row.request["factAttempts"]
+                        .as_object()
+                        .is_some_and(|facts| facts.is_empty()),
+                },
+                &system,
+                Some(fence),
+            )
+            .await
+            .map_err(SummaryError::split_stop)
         {
-            discard_stage(db, stage, &carrier.owner, CHANGED)?;
-            return Ok(None);
-        }
-        match reply.map_err(SummaryError::split_stop) {
             Ok(reply) => db
                 .with_connection(|conn| record_reply(conn, stage, &carrier, &reply))
                 .map_err(|error| error.to_string())?,
@@ -3470,7 +3057,7 @@ async fn reattach<C: RunnerClient>(
                 }
                 let visits =
                     write(db, |tx, _| count_visit(tx, stage)).map_err(|error| error.to_string())?;
-                if visits.is_some_and(|visits| visits >= UNKNOWN_MAX_VISITS) {
+                if visits >= UNKNOWN_MAX_VISITS {
                     give_up(
                         if by_stop {
                             "stopped"
@@ -3484,8 +3071,8 @@ async fn reattach<C: RunnerClient>(
             }
             Err((SummaryError::StoppedBeforeSend, _)) => return Ok(None),
             Err((SummaryError::PackChanged, _)) => {
-                // This was an existing send. Its earlier delivery may still
-                // need withdrawal; the next activity checks the receipt.
+                // The input authority changed before the send went out again.
+                release_on_pack_change(db, stage, &carrier.owner, None)?;
                 return Ok(None);
             }
             Err((_, by_stop)) => {
@@ -3504,6 +3091,7 @@ async fn reattach<C: RunnerClient>(
     let resolver = Resolver {
         client: Some(client),
         db,
+        store: Shared(db),
         carrier,
         memory_enabled: job.memory_enabled,
         auto_promote: job.auto_promote,
@@ -3524,7 +3112,7 @@ async fn reattach<C: RunnerClient>(
         Err(Stopped::Unknown { by_stop }) => {
             let visits =
                 write(db, |tx, _| count_visit(tx, stage)).map_err(|error| error.to_string())?;
-            if visits.is_some_and(|visits| visits >= UNKNOWN_MAX_VISITS) {
+            if visits >= UNKNOWN_MAX_VISITS {
                 give_up(
                     if by_stop {
                         "stopped"
@@ -3537,46 +3125,6 @@ async fn reattach<C: RunnerClient>(
         }
     }
     Ok(None)
-}
-
-async fn follow_delivery<C: RunnerClient>(
-    client: &C,
-    carrier: &Carrier,
-    run_id: String,
-    row: &StageRow,
-) -> Result<run::Reply, SummaryError> {
-    let reading = stop_session::Reading::start().map_err(|()| SummaryError::StoppedBeforeSend)?;
-    let mut usage = None;
-    let result = run::follow_named_run(
-        client,
-        &carrier.child(&carrier.child),
-        run_id,
-        run::RunWait {
-            deadline: tokio::time::Instant::now() + TIMEOUT,
-            send: SendKind::TurnTwo,
-            reading: reading.as_ref(),
-        },
-        &mut usage,
-        None,
-    )
-    .await;
-    let result = match result {
-        Ok(ended) => ended.completed(),
-        Err(run::CallError::Summary(error) | run::CallError::HostRefused(error)) => Err(error),
-        Err(run::CallError::RetryAt { next_ms, .. }) => Err(SummaryError::AccountWait(
-            AccountWait::retry_at(next_ms, SendKind::TurnTwo, run::now_ms()),
-        )),
-    };
-    if let Some(usage) = usage.as_ref().filter(|_| !matches!(result, Err(ref error) if matches!(error.bookkeeping(), SummaryError::Uncertain(_)))) {
-        use cortexkit_role_routing::report::Outcome;
-        let root = run::summary_run_id(&carrier.child);
-        let suffix = if sent_attempts(&row.request).is_empty() { "score" } else { "turn2" };
-        client.report_child_usage(crate::routing::report(&carrier.decision_id,
-            if result.is_ok() { Outcome::Completed } else { Outcome::Cancelled },
-            Some((&format!("{root}:{suffix}"), usage)),
-        )).await;
-    }
-    result
 }
 
 /// Run the second turn for the publication the first turn just committed
@@ -3617,7 +3165,7 @@ pub async fn run<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Outc
         Ok(Some(wait)) => return Outcome::after_wait(wait),
         Err(error) => tracing::warn!(%error, "ck-mc: turn two: recovery failed"),
     }
-    match RECOVERY_FENCE.scope(None, send(client, db, job)).await {
+    match send(client, db, job).await {
         Ok(outcome) => outcome,
         Err(error) => Outcome::Failed(error),
     }
@@ -3641,234 +3189,11 @@ pub(crate) async fn run_live<C: RunnerClient>(
     job: &Job,
     sessions: Arc<Sessions>,
     authority: Live,
-    fence: Option<RecoveryFence>,
 ) -> Outcome {
     LIVE_PACK
-        .scope(
-            authority,
-            RECOVERY_FENCE.scope(fence, run_tracked(client, db, job, sessions)),
-        )
+        .scope(authority, run_tracked(client, db, job, sessions))
         .await
 }
-
-/// A chat can finish a saved reply or resume checking a held send even if
-/// its next activity does not need another summary.
-pub(crate) fn held_at_activity(
-    db: &ContextDb,
-    owner: &SessionRef,
-    scope: (&str, Option<&str>),
-    root: Option<&str>,
-    digest: Option<&str>,
-    prompts: impl FnOnce() -> Option<Arc<crate::summary::prompts::SummaryPrompts>>,
-    keep_child: bool,
-) -> rusqlite::Result<Option<(String, Continuation)>> {
-    let (project, agent) = scope;
-    db.with_connection(|conn| {
-        let rows: Vec<(String, String)> = conn
-            .prepare_cached(
-                "SELECT stage_key, publication_id FROM memory_stage_attempts
-               WHERE project_path = ?1 AND carrier = ?2 AND harness = ?3 AND session_id = ?4
-                 AND stage = ?5 AND state IN ('reserved', 'sending', 'replied')
-                 AND (?6 IS NULL OR json_extract(request_json, '$.agentMemoryOwner') = ?6)
-               ORDER BY started_at, stage_key",
-            )?
-            .query_map(
-                params![
-                    project,
-                    format!("ck-mc:{}", owner.runner),
-                    owner.harness,
-                    owner.session,
-                    STAGE,
-                    agent
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?
-            .collect::<Result<_, _>>()?;
-        for (stage, publication_id) in rows {
-            let Some(_working) = Working::claim(db, &stage) else {
-                continue;
-            };
-            let Some(mut row) = stage_row(conn, &stage)?.filter(stage_open) else {
-                continue;
-            };
-            let now = crate::memory_writes::now_ms();
-            start_interruption_clock(conn, &stage, &mut row, now)?;
-            if row.state != "replied" {
-                // Only recovery during a later turn two may reattach a send
-                // without a recorded process token.
-                if row.request.get("visibilityProcess").is_none()
-                    || row.request["visibilityCheckAfter"]
-                        .as_i64()
-                        .is_some_and(|after| now < after)
-                    || (!is_ready(&row)
-                        && row.request["visibilityProcess"].as_str()
-                            == Some(visibility::process_token())
-                        && row.request["visibilityGeneration"].as_u64()
-                            == Some(visibility::generation())
-                        && row.request[READER_DIGEST].as_str() == digest)
-                {
-                    continue;
-                }
-            }
-            let Some(carrier) = Carrier::from_stage(&row, root.map(str::to_owned), keep_child)
-            else {
-                continue;
-            };
-            let Some(prompts) = prompts() else {
-                return Ok(None);
-            };
-            return Ok(Some((
-                stage,
-                Continuation {
-                    child: carrier.child(&carrier.child),
-                    telemetry: None,
-                    model: carrier.model,
-                    decision_id: carrier.decision_id,
-                    output_tokens: carrier.output_tokens,
-                    history: None,
-                    language: carrier.language,
-                    publication_id,
-                    prompts,
-                    keep_child,
-                },
-            )));
-        }
-        Ok(None)
-    })
-}
-
-pub(crate) async fn run_held_live<C: RunnerClient>(
-    client: &C,
-    db: &ContextDb,
-    job: &Job,
-    stage: &str,
-    sessions: Arc<Sessions>,
-    authority: Live,
-    fence: Option<RecoveryFence>,
-) -> Outcome {
-    let marker = Arc::new(sessions.memory_job());
-    LIVE_PACK
-        .scope(
-            authority,
-            RECOVERY_FENCE.scope(
-                fence,
-                SESSION_STOPS.scope(
-                    sessions,
-                    STOP_JOB.scope(marker, async {
-                        let Some(_working) = Working::claim(db, stage) else {
-                            return Outcome::InFlight;
-                        };
-                        match recover_stage(client, db, job, stage, true).await {
-                            Ok(Some(wait)) => return Outcome::after_wait(wait),
-                            Err(_) => return Outcome::InFlight,
-                            Ok(None) => {}
-                        }
-                        rebuild_ready(client, db, job, stage)
-                            .await
-                            .unwrap_or_else(Outcome::Failed)
-                    }),
-                ),
-            ),
-        )
-        .await
-}
-
-/// Keep the old reservations until the replacement request and reservation
-/// transfer commit together. Nothing can top up this child's second turn.
-async fn rebuild_ready<C: RunnerClient>(
-    client: &C,
-    db: &ContextDb,
-    job: &Job,
-    stage: &str,
-) -> Result<Outcome, String> {
-    let Some(row) = db
-        .with_connection(|conn| stage_row(conn, stage))
-        .map_err(|error| error.to_string())?
-    else {
-        return Ok(Outcome::NothingToSend);
-    };
-    if !job.memory_enabled
-        || !owned_by(&row, job)
-        || !recovery_current()
-        || !is_ready(&row)
-        || row.request[PACK_DIGEST].as_str() != Some(&job.continuation.prompts.digest)
-    {
-        return Ok(Outcome::NothingToSend);
-    }
-    let Some(mut carrier) =
-        Carrier::from_stage(&row, job.project_root.clone(), job.continuation.keep_child)
-    else {
-        return Ok(Outcome::NothingToSend);
-    };
-    carrier.attribute_for(job);
-    let owner = carrier.owner_key();
-    if STOP_JOB
-        .try_with(|job| job.suppresses(&owner))
-        .unwrap_or(false)
-    {
-        return Ok(Outcome::Stopped);
-    }
-    let rebuilt = track_stage(
-        db,
-        &carrier,
-        stage,
-        rebuild(client, db, job, stage, &row, carrier.clone()),
-    )
-    .await?;
-    Ok(rebuilt.unwrap_or(Outcome::Stopped))
-}
-
-async fn rebuild<C: RunnerClient>(
-    client: &C,
-    db: &ContextDb,
-    job: &Job,
-    stage: &str,
-    row: &StageRow,
-    carrier: Carrier,
-) -> Result<Outcome, String> {
-    let mut job = job.clone();
-    job.continuation.publication_id = row.publication.clone();
-    let mut facts = reserved_facts(db, stage)?;
-    let held = sent_attempts(&row.request);
-    facts.retain(|fact| held.contains_key(&fact.id));
-    if let Some(order) = row.request["factOrder"].as_array() {
-        facts.sort_by_cached_key(|fact| order.iter().position(|id| id.as_i64() == Some(fact.id)));
-    } else {
-        // Before the prompt order was journaled, fresh facts were ordered
-        // by id, then backlog by publication commit order and id.
-        let order: Vec<i64> = db.with_connection(|conn| conn.prepare_cached(
-            "SELECT f.id FROM memory_pending_facts f JOIN memory_publications p USING(publication_id)
-             WHERE f.reserved_stage_key = ?1 ORDER BY f.publication_id <> ?2, p.commit_order, f.id",
-        )?.query_map(params![stage, row.publication], |row| row.get(0))?.collect::<rusqlite::Result<_>>())
-            .map_err(|error| error.to_string())?;
-        facts.sort_by_cached_key(|fact| order.iter().position(|id| *id == fact.id));
-    }
-    let rule = if facts.is_empty() {
-        None
-    } else {
-        workspace_rule(client, &job).await
-    };
-    let rebuild = Rebuild {
-        source: stage,
-        token_limit: row.request["promptTokenLimit"].as_u64(),
-        token_family: row.request["promptTokenFamily"].as_str(),
-    };
-    let Some(reserved) = prepare_for(
-        db,
-        &job,
-        &carrier,
-        &facts,
-        rule.as_ref(),
-        None,
-        Some(&rebuild),
-    )
-    .await?
-    else {
-        return Ok(Outcome::NothingToSend);
-    };
-    send_reserved(client, db, &job, &reserved, carrier).await
-}
-
 /// The workspace rule a send carries, and the workspace it names.
 #[derive(Clone, Debug)]
 pub(in crate::summary) struct Rule {
@@ -3993,6 +3318,7 @@ pub(in crate::summary) fn lab_verdict<C: RunnerClient>(
     let resolver = Resolver {
         client: Some(client),
         db,
+        store: Shared(db),
         carrier: Carrier::of(job),
         memory_enabled: job.memory_enabled,
         auto_promote: job.auto_promote,
@@ -4046,18 +3372,6 @@ async fn prepare(
     facts: &[FactRow],
     rule: Option<&Rule>,
     lexical_source: Option<Connection>,
-) -> Result<Option<Reserved>, String> {
-    prepare_for(db, job, carrier, facts, rule, lexical_source, None).await
-}
-
-async fn prepare_for(
-    db: &ContextDb,
-    job: &Job,
-    carrier: &Carrier,
-    facts: &[FactRow],
-    rule: Option<&Rule>,
-    lexical_source: Option<Connection>,
-    rebuild: Option<&Rebuild<'_>>,
 ) -> Result<Option<Reserved>, String> {
     let workspace = rule.as_ref().map(|rule| rule.workspace.as_str());
     let expected = Expected::from_prompts(&job.continuation.prompts);
@@ -4129,9 +3443,9 @@ async fn prepare_for(
     if !may_send(&expected, reader_digest.as_deref(), generation) {
         return Ok(None);
     }
-    write_controlled(db, |tx, _| {
+    db.with_connection(|conn| {
         reserve(
-            tx,
+            conn,
             job,
             carrier,
             facts,
@@ -4140,10 +3454,8 @@ async fn prepare_for(
             rule,
             &reader,
             (reader_digest, generation),
-            rebuild,
         )
     })
-    .map(Option::flatten)
     .map_err(|error| error.to_string())
 }
 
@@ -4167,7 +3479,7 @@ async fn send_preparing<C: RunnerClient>(
     let before = reader_for_send(&expected).ok().map(|(_, digest)| digest);
     let outcome = send_preparing_once(client, db, job).await?;
     let after = reader_for_send(&expected).ok().map(|(_, digest)| digest);
-    if matches!(outcome, Outcome::NothingToSend)
+    if matches!(outcome, Outcome::NothingToSend | Outcome::Skipped(CHANGED))
         && after.is_some()
         && (generation != visibility::generation() || before != after)
     {
@@ -4203,16 +3515,7 @@ async fn send_preparing_once<C: RunnerClient>(
             Outcome::NothingToSend
         });
     };
-    let outcome = send_reserved(client, db, job, &reserved, carrier).await?;
-    if outcome == Outcome::Skipped(CHANGED) {
-        if let Some(_working) = Working::claim(db, &reserved.stage) {
-            let rebuilt = rebuild_ready(client, db, job, &reserved.stage).await?;
-            if rebuilt != Outcome::NothingToSend {
-                return Ok(rebuilt);
-            }
-        }
-    }
-    Ok(outcome)
+    send_reserved(client, db, job, &reserved, carrier).await
 }
 
 async fn send_reserved<C: RunnerClient>(
@@ -4285,12 +3588,15 @@ async fn send_claimed<C: RunnerClient>(
     {
         Ok(reply) => reply,
         Err((SummaryError::PackChanged, _)) => {
-            ready_to_rebuild(db, &reserved.stage, &carrier)?;
-            let reason = reader_for_send(&Expected::from_prompts(&job.continuation.prompts)).err();
-            if reason == Some(CHANGED) {
-                discard_stage(db, &reserved.stage, &carrier.owner, CHANGED)?;
-            }
-            return Ok(Outcome::Skipped(reason.unwrap_or(CHANGED)));
+            // The input authority changed before the prompt was dispatched,
+            // so nothing reached a model: its items spend no send.
+            release_on_pack_change(
+                db,
+                &reserved.stage,
+                &carrier.owner,
+                Some("$.itemsHeldForPackChange"),
+            )?;
+            return Ok(Outcome::Skipped(CHANGED));
         }
         Err((SummaryError::Uncertain(_) | SummaryError::StoppedBeforeSend, _)) => {
             return Ok(Outcome::InFlight)
@@ -4326,6 +3632,7 @@ async fn send_claimed<C: RunnerClient>(
     let resolver = Resolver {
         client: Some(client),
         db,
+        store: Shared(db),
         carrier,
         memory_enabled: job.memory_enabled,
         auto_promote: job.auto_promote,

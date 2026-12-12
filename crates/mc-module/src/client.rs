@@ -310,18 +310,6 @@ pub trait RunnerClient: Send + Sync + 'static {
             self.send_child(child, request).await
         }
     }
-    /// Read the send ledger on the same scoped route that accepted the send.
-    fn child_send_status(
-        &self,
-        _child: &Child,
-        _request: SendStatusRequest,
-    ) -> impl Future<Output = Result<SendStatusReply, ClientError>> + Send {
-        async {
-            Err(ClientError::new(
-                "child session.send_status is not served here",
-            ))
-        }
-    }
     /// `run.result` on the child's route the run started on.
     fn child_result(
         &self,

@@ -1380,19 +1380,6 @@ impl RunnerClient for SubcRunnerClient {
             .await
     }
 
-    async fn child_send_status(
-        &self,
-        child: &Child,
-        request: SendStatusRequest,
-    ) -> Result<SendStatusReply, ClientError> {
-        self.child_call(
-            child,
-            cortexkit_role_llm_runner::ops::SESSION_SEND_STATUS,
-            &request,
-        )
-        .await
-    }
-
     async fn child_result(
         &self,
         child: &Child,

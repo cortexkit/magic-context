@@ -73,7 +73,7 @@ async fn live_turn_two_rechecks_the_pack_after_its_reply_and_counts_skips() {
         let live = Live::default();
         let mut run = tokio::spawn({
             let (client, db, live) = (client.clone(), db.clone(), live.clone());
-            async move { run_live(client.as_ref(), &db, &job, Arc::default(), live, None).await }
+            async move { run_live(client.as_ref(), &db, &job, Arc::default(), live).await }
         });
         tokio::select! {
             _ = client.read_started.notified() => {},
@@ -118,7 +118,7 @@ async fn a_new_second_turn_cannot_send_facts_from_the_previous_pack() {
         crate::memory_levels::Authority::from_context(&context).as_ref(),
     );
     assert_eq!(
-        run_live(&client, &db, &job, Arc::default(), live, None).await,
+        run_live(&client, &db, &job, Arc::default(), live).await,
         Outcome::Skipped("memory_pack_changed")
     );
     assert!(client.sends.lock().unwrap().is_empty());
@@ -224,7 +224,6 @@ fn stored(carrier: &Carrier) -> StageRow {
         request: json!({"model": carrier.stage_model_json()}),
         reply: None,
         state: "reserved".into(),
-        publication: "publication".into(),
     }
 }
 
@@ -1445,47 +1444,6 @@ async fn fleet_join_recovers_an_unfinished_filing_stage_by_its_original_key() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn old_process_send_is_checked_and_retracted_by_runner_submission_id() {
-    use crate::summary::run::never_ran_tests::{active, Client};
-    use cortexkit_role_llm_runner::send::SendReply;
-
-    let (_dir, db, job) = store_with_candidates();
-    let facts = turn_facts(&db, &job).unwrap();
-    let carrier = Carrier::of(&job);
-    let reserved = prepare(&db, &job, &carrier, &facts, None, None)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(record_transport(&db, &reserved.stage, "durable-send", None));
-    let row = || {
-        db.with_connection(|conn| stage_row(conn, &reserved.stage))
-            .unwrap()
-            .unwrap()
-    };
-
-    let mut client = Client::new(vec![active()], vec![]);
-    let mut queued = SendReply::new("pending");
-    queued.submission_id = Some("runner-submission".into());
-    client.recorded_send_status = Some(queued);
-    assert!(matches!(
-        stale_delivery(&client, &db, &reserved.stage, &row(), &carrier)
-            .await
-            .unwrap(),
-        StaleDelivery::Withdrawn
-    ));
-    assert_eq!(*client.status_ids.lock().unwrap(), ["durable-send"]);
-    assert_eq!(*client.retracted.lock().unwrap(), ["runner-submission"]);
-    assert!(matches!(
-        stale_delivery(&client, &db, &reserved.stage, &row(), &carrier)
-            .await
-            .unwrap(),
-        StaleDelivery::Held
-    ));
-    assert_eq!(client.status_ids.lock().unwrap().len(), 1);
-    assert!(client.sends.lock().unwrap().is_empty());
-}
-
-#[tokio::test(start_paused = true)]
 async fn send_reply_contract_recovered_fact_check_applies_the_paused_runs_verdict_once() {
     use crate::summary::run::never_ran_tests::{
         active, completed, restart_reply, restart_result, Client,
@@ -1718,6 +1676,7 @@ async fn never_ran_fact_check_forgets_its_unrun_ledger_entry() {
         let (_dir, db, job) = store_with_candidates();
         let resolver = Resolver {
             client: Some(&client),
+            store: Shared(&db),
             db: &db,
             carrier: Carrier::of(&job),
             memory_enabled: true,
@@ -1736,7 +1695,7 @@ async fn never_ran_fact_check_forgets_its_unrun_ledger_entry() {
             input: "Releases need two reviewers.".into(),
         };
         assert!(matches!(
-            resolver.check("decision", &check, true).await.unwrap(),
+            resolver.check("decision", &check).await.unwrap(),
             Err(Stopped::AccountWait(_))
         ));
         let checks: i64 = db.with_connection(|conn| {
@@ -1793,6 +1752,7 @@ async fn account_wait_fact_check_stops_the_stage_and_forgets_the_check() {
         let client = Client::new(answer);
         let resolver = Resolver {
             client: Some(&client),
+            store: Shared(&db),
             db: &db,
             carrier: Carrier::of(&job),
             memory_enabled: true,
@@ -1810,7 +1770,7 @@ async fn account_wait_fact_check_stops_the_stage_and_forgets_the_check() {
             pairs: Vec::new(),
             input: "Releases need two reviewers.".into(),
         };
-        match resolver.check("decision", &check, true).await.unwrap() {
+        match resolver.check("decision", &check).await.unwrap() {
             Err(Stopped::AccountWait(wait)) => assert_eq!(wait.send, SendKind::FactCheck),
             Err(Stopped::Unknown { .. }) => panic!("an unknown outcome"),
             Err(Stopped::Session | Stopped::NeedsRunner) => panic!("this check was not stopped"),

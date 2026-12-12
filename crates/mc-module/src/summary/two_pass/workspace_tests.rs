@@ -241,36 +241,35 @@ async fn workspace_head_facts_choose_own_or_shared_memory_and_not_a_project() {
     }
 }
 
-#[tokio::test]
-async fn workspace_head_stages_are_only_recovered_by_their_active_session() {
-    let (_dir, db, _, _) = store("wk-upkeep");
+#[test]
+fn workspace_head_stages_are_released_unapplied_at_a_module_start() {
+    let (_dir, db, _, _) = store("wk-restart");
     let scope = crate::memory_levels::agent_staging_key("agent_0000000000000002");
     db.with_connection(|conn| conn.execute("INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,session_id,carrier,state,request_json,started_at) VALUES
         ('own-stage',?1,'publication',1,'turn_two','own-chat','ck-mc:runner','replied','{}',1),
         ('project-stage','project','publication',1,'turn_two','project-chat','ck-mc:runner','replied','{}',1)", [&scope])).unwrap();
-    let visited = std::cell::RefCell::new(Vec::new());
-    sweep::<Client>(
-        &db,
-        crate::memory_writes::now_ms(),
-        Arc::default(),
-        |_, project| {
-            visited.borrow_mut().push(project.to_owned());
-            None
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(visited.into_inner(), ["project"]);
-    let state: String = db
+    // An agent's own reply needs the authority only its live chat holds,
+    // so a module start applies none of it and closes the stage.
+    let asked = std::cell::RefCell::new(Vec::new());
+    release_at_restart::<Client>(&db, |project| {
+        asked.borrow_mut().push(project.to_owned());
+        (true, true)
+    });
+    let states: Vec<(String, String)> = db
         .with_connection(|conn| {
-            conn.query_row(
-                "SELECT state FROM memory_stage_attempts WHERE stage_key='own-stage'",
-                [],
-                |row| row.get(0),
-            )
+            conn.prepare("SELECT stage_key, state FROM memory_stage_attempts ORDER BY stage_key")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()
         })
         .unwrap();
-    assert_eq!(state, "replied");
+    assert_eq!(
+        states,
+        [
+            ("own-stage".into(), RELEASED_AT_RESTART.into()),
+            ("project-stage".into(), RELEASED_AT_RESTART.into()),
+        ]
+    );
+    assert_eq!(asked.into_inner(), [scope.as_str(), "project"]);
 }
 
 #[test]
@@ -331,47 +330,6 @@ fn held_stage(db: &ContextDb, job: &Job) {
             ('held',?1,'publication',1,'turn_two',?2,?3,'ck-mc:runner','replied','{}',1)",
         params![job.project, job.owner.session, job.owner.harness],
     )).unwrap();
-}
-
-#[test]
-fn workspace_head_held_activity_does_not_touch_an_unmarked_stage() {
-    let (_dir, db, ..) = store("wk-held");
-    let job = staged_head();
-    held_stage(&db, &job);
-    let visit = || {
-        held_at_activity(
-            &db,
-            &job.owner,
-            (&job.project, job.own_agent()),
-            None,
-            None,
-            || Some(job.continuation.prompts.clone()),
-            false,
-        )
-        .unwrap()
-    };
-    let touched = || {
-        db.with_connection(|conn| {
-            Ok::<_, rusqlite::Error>(
-                stage_row(conn, "held")?.unwrap().request["visibilityFirstFailure"].is_number(),
-            )
-        })
-        .unwrap()
-    };
-    visit();
-    assert!(
-        !touched(),
-        "the interruption clock must not start for legacy work"
-    );
-    db.with_connection(|conn| {
-        conn.execute(
-            "UPDATE memory_stage_attempts SET request_json=json_object('agentMemoryOwner',?1)",
-            [AGENT],
-        )
-    })
-    .unwrap();
-    visit();
-    assert!(touched(), "the verified agent's own stage is visited");
 }
 
 #[test]

@@ -47,8 +47,6 @@ impl Session {
             reminder_counter: 0,
             reminder_records: Default::default(),
             reminder_status_log: Default::default(),
-            next_held_turn_two_check_ms: 0,
-            held_turn_two_check_generation: 0,
             render_failed: Default::default(),
             conditions: conditions_of(request),
             limits: crate::reads::Limits::from_setup(request.limits.as_ref()),
@@ -316,13 +314,6 @@ impl Session {
 
     /// Restore the stored outcome, without writing it again.
     pub fn set_memory_context(&mut self, context: crate::memory_profile::MemoryContext) {
-        if self
-            .memory_context
-            .as_ref()
-            .is_none_or(|old| !old.same_outcome(&context))
-        {
-            self.next_held_turn_two_check_ms = 0;
-        }
         self.authority = crate::memory_levels::Authority::from_context(&context);
         self.live_pack_authority
             .update(&context, self.authority.as_ref());

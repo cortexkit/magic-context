@@ -755,7 +755,6 @@ fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
         by_handle: [live_move_gate, db, store],
         not_compared: [
             view_validation, head_summaries, app_projection, live_pack_authority,
-            next_held_turn_two_check_ms, held_turn_two_check_generation,
         ],
     );
     changed

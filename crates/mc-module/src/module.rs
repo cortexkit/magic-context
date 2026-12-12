@@ -45,7 +45,6 @@ use crate::summary::run;
 use crate::summary::stretch::write::{queue, schedule};
 
 mod project_packs;
-pub(crate) use project_packs::ProjectStamp;
 #[cfg(test)]
 mod project_packs_tests;
 #[path = "summary/stretch/write/worker.rs"]
@@ -162,7 +161,7 @@ struct Inner<C> {
     attribution_events: std::sync::OnceLock<Arc<crate::bus::AttributionEvents>>,
     /// Where each live chat's memory context was read, including chats that
     /// only call tools. Nightly project discovery still uses the Setup map.
-    session_folders: Arc<Mutex<HashMap<SessionRef, project_packs::Folder>>>,
+    session_folders: Mutex<HashMap<SessionRef, project_packs::Folder>>,
     /// Whether the watch on Entorhinal's change markers is up.
     entorhinal_watch: Arc<crate::entorhinal_changes::WatchState>,
     /// The `mc-harness-switch/v1` service's checks and moves, by switch id.
@@ -224,7 +223,7 @@ enum Job {
     },
     /// The harness switch's `wrapup.start` on this chat.
     SwitchWrapup(oneshot::Sender<crate::session::wrapup_switch::SwitchWrapupAnswer>),
-    Setup(Route, SetupRequest, preset::Features, u64),
+    Setup(Route, SetupRequest, preset::Features),
     Notice(NoticeRequest),
     Ride(
         RideRequest,
@@ -501,6 +500,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let mut config: Config = config.into();
         config.link_synapse(&crate::embedding::synapse::Link::over(Arc::clone(&client)));
         let config = Arc::new(config);
+        // Before any Setup, notice or upkeep can touch them: settle and hand
+        // back the second-turn stages an earlier module process left open.
+        if let Some(db) = &db {
+            crate::summary::two_pass::turn_two::release_at_restart::<C>(db, |project| {
+                let settings = config.resolve_for_project(None, Some(project), "", 0);
+                (settings.memory_enabled, settings.auto_promote)
+            });
+        }
         let session_projects = Arc::new(Mutex::new(HashMap::new()));
         let packs = Arc::new(crate::memory_profile::Loader::default());
         let context_read = crate::context_read::ContextRead::new(
@@ -598,7 +605,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 legacy_wake: Arc::default(),
                 docs_notices: std::sync::OnceLock::new(),
                 attribution_events: std::sync::OnceLock::new(),
-                session_folders: Arc::default(),
+                session_folders: Mutex::new(HashMap::new()),
                 entorhinal_watch: Arc::default(),
                 harness_switch: Default::default(),
                 packs,
@@ -1404,8 +1411,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             self.touch(&route.session);
             self.inner.legacy_wake.saw(&project.id);
         }
-        let stamp = project_packs::remember_folder(&self.inner, &route, true)
-            .expect("Setup records a folder stamp even without a folder");
+        project_packs::remember_folder(&self.inner, &route, true);
         let key = route.session.clone();
         let epoch = request.statement_epoch.clone();
         {
@@ -1415,7 +1421,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .map_err(ModuleError::Gated)?;
             self.running(slot, &key)
                 .map_err(ModuleError::Gated)?
-                .send(Job::Setup(route, request, features, stamp))
+                .send(Job::Setup(route, request, features))
                 .map_err(|_| ModuleError::Stopped)?;
         }
         set_up.insert(key, epoch);
@@ -1609,7 +1615,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         }
         let (reply, answer) = oneshot::channel();
         if name == "ctx_memory" {
-            let _ = project_packs::remember_folder(&self.inner, route, false);
+            project_packs::remember_folder(&self.inner, route, false);
         }
         {
             let key = &route.session;
@@ -1702,27 +1708,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         self.inner.worker_stretches_quiet.load(Ordering::Relaxed)
     }
 
-    /// One upkeep round: unfinished historian memory decisions, workspace
-    /// embedding, then each project with a Setup or notice in the last hour.
-    /// Returns only the project reports.
+    /// One upkeep round: workspace embedding, then each project with a Setup
+    /// or notice in the last hour. Returns only the project reports.
     pub async fn run_upkeep(&self) -> Vec<(String, crate::upkeep::Report)> {
-        self.run_upkeep_at(now_ms()).await
-    }
-
-    pub(crate) async fn run_upkeep_at(&self, now: i64) -> Vec<(String, crate::upkeep::Report)> {
         let Some(db) = self.inner.db.clone() else {
             return Vec::new();
         };
-        if let Err(error) = crate::summary::two_pass::turn_two::sweep::<C>(
-            &db,
-            now,
-            self.inner.stop_sessions.clone(),
-            |owner, project| project_packs::turn_two_upkeep(&self.inner, owner, project),
-        )
-        .await
-        {
-            tracing::warn!(%error, "ck-mc: turn two: sweeping unfinished stages failed");
-        }
         // Workspace facts can outlive every session in their source project.
         // Use only the user's settings; a project overlay can tune its own
         // embedding requests, but must not apply to other projects' facts.
@@ -2759,7 +2750,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .as_ref()
                 .map(|search| search.session_guard(key));
             let mut session: Option<Session> = None;
-            let mut setup_stamp = None;
             let mut stretches = stretch_worker::Worker::default();
             let mut recent_restore_pending = false;
             let (mut carry, mut saved, mut subagent) = match quiet {
@@ -3151,14 +3141,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             .await
                         {
                             if let Some(job) = session.turn_two_job(settings, continuation) {
-                                start_turn_two(
-                                    &inner,
-                                    own.clone(),
-                                    job,
-                                    session,
-                                    setup_stamp,
-                                    None,
-                                );
+                                start_turn_two(&inner, own.clone(), job, session);
                             }
                         }
                         publication_settled = !session.has_pending_publication();
@@ -3195,8 +3178,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         timing.mark("activate");
                     }
                 }
-                if let Job::Setup(_, _, features, stamp) = &job {
-                    setup_stamp = Some(*stamp);
+                if let Job::Setup(_, _, features) = &job {
                     recent_restore_pending = false;
                     // Each Setup names the preset again.
                     subagent = !features.summarizer;
@@ -3401,14 +3383,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                             session.turn_two_job(settings, continuation)
                                         })
                                     {
-                                        start_turn_two(
-                                            &inner,
-                                            own.clone(),
-                                            job,
-                                            session,
-                                            setup_stamp,
-                                            None,
-                                        );
+                                        start_turn_two(&inner, own.clone(), job, session);
                                     }
                                 } else if let Some(request) =
                                     session.fire_wrapup_retry(settings, deadline, now)
@@ -3426,7 +3401,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         }
                         wrapup_stop_reply = Some((mark, reply));
                     }
-                    Job::Setup(route, request, features, _) => match &mut session {
+                    Job::Setup(route, request, features) => match &mut session {
                         // A session that so far only called tools starts
                         // afresh below, like any new one.
                         Some(existing) if existing.compacting() => {
@@ -3435,7 +3410,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             existing
                                 .setup(inner.client.as_ref(), settings, &route, &request, features)
                                 .await;
-                            project_packs::remember_turn_two(&inner, existing, setup_stamp);
                             crate::retire::record_setup(
                                 inner
                                     .search
@@ -3454,16 +3428,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 existing.restart_follow(settings, &inner.stop_sessions)
                             {
                                 start_summary(&inner, own.clone(), request, &held_key);
-                            }
-                            if let Some((stage, job)) = existing.held_turn_two_job(settings) {
-                                start_turn_two(
-                                    &inner,
-                                    own.clone(),
-                                    job,
-                                    existing,
-                                    setup_stamp,
-                                    Some(stage),
-                                );
                             }
                         }
                         _ => {
@@ -3493,7 +3457,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             fresh
                                 .setup(inner.client.as_ref(), settings, &route, &request, features)
                                 .await;
-                            project_packs::remember_turn_two(&inner, &fresh, setup_stamp);
                             crate::retire::record_setup(
                                 inner
                                     .search
@@ -3514,16 +3477,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             {
                                 start_summary(&inner, own.clone(), request, &held_key);
                             }
-                            if let Some((stage, job)) = fresh.held_turn_two_job(settings) {
-                                start_turn_two(
-                                    &inner,
-                                    own.clone(),
-                                    job,
-                                    &fresh,
-                                    setup_stamp,
-                                    Some(stage),
-                                );
-                            }
                             session = Some(fresh);
                         }
                     },
@@ -3534,16 +3487,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 .await
                             {
                                 start_summary(&inner, own.clone(), request, &held_key);
-                            }
-                            if let Some((stage, job)) = session.held_turn_two_job(settings) {
-                                start_turn_two(
-                                    &inner,
-                                    own.clone(),
-                                    job,
-                                    session,
-                                    setup_stamp,
-                                    Some(stage),
-                                );
                             }
                         }
                     }
@@ -3561,14 +3504,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             if let Some(job) = continuation.and_then(|continuation| {
                                 session.turn_two_job(settings, continuation)
                             }) {
-                                start_turn_two(
-                                    &inner,
-                                    own.clone(),
-                                    job,
-                                    session,
-                                    setup_stamp,
-                                    None,
-                                );
+                                start_turn_two(&inner, own.clone(), job, session);
                             }
                             // A run that made progress is followed at once by
                             // the next one a numbers floor or a wrap-up still
@@ -3708,7 +3644,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         } else {
                             if name == "ctx_memory" {
                                 project_packs::ensure(&inner, &route, session, None, &own).await;
-                                project_packs::remember_turn_two(&inner, session, setup_stamp);
                                 timing.mark("memory_context");
                             }
                             let dreamer = (name == "ctx_memory"
@@ -4501,8 +4436,6 @@ fn start_turn_two<C: RunnerClient + Router + Send + Sync + 'static>(
     worker: mpsc::WeakUnboundedSender<Job>,
     job: crate::summary::two_pass::turn_two::Job,
     session: &Session,
-    setup_stamp: Option<u64>,
-    held_stage: Option<String>,
 ) {
     let Some(db) = inner.db.clone() else {
         return;
@@ -4510,35 +4443,16 @@ fn start_turn_two<C: RunnerClient + Router + Send + Sync + 'static>(
     *inner.summaries_running.lock().expect("summary count") += 1;
     let counted = inner.runs.start(session.key());
     let authority = session.live_pack_authority();
-    let fence =
-        project_packs::turn_two_recovery(inner, session, &job.project, setup_stamp, &authority);
     let inner = Arc::clone(inner);
     tokio::spawn(async move {
-        let outcome = match held_stage {
-            Some(stage) => {
-                crate::summary::two_pass::turn_two::run_held_live(
-                    inner.client.as_ref(),
-                    &db,
-                    &job,
-                    &stage,
-                    inner.stop_sessions.clone(),
-                    authority,
-                    Some(fence),
-                )
-                .await
-            }
-            None => {
-                crate::summary::two_pass::turn_two::run_live(
-                    inner.client.as_ref(),
-                    &db,
-                    &job,
-                    inner.stop_sessions.clone(),
-                    authority,
-                    Some(fence),
-                )
-                .await
-            }
-        };
+        let outcome = crate::summary::two_pass::turn_two::run_live(
+            inner.client.as_ref(),
+            &db,
+            &job,
+            inner.stop_sessions.clone(),
+            authority,
+        )
+        .await;
         // Turn two reserves and settles the project's candidate facts and
         // writes its memories; one notice after it covers all of them.
         if let Some(project) = job.actual_project() {

@@ -159,14 +159,25 @@ async fn stop_session_stops_b_without_settling_a_saved_reply() {
     assert_eq!(work.await.unwrap(), Outcome::Stopped);
     assert!(runner.sends.lock().unwrap().is_empty());
     assert!(runner.cancels.lock().unwrap().is_empty());
-    assert_eq!(ledger(&db).0[0], ("in_flight".into(), 0, Some(staged)));
-    let upkeep = crate::module::Module::new(
+    assert_eq!(
+        ledger(&db).0[0],
+        ("in_flight".into(), 0, Some(staged.clone()))
+    );
+    // A's saved reply is settled at the next module start, with no runner.
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.visibilityProcess', 'an earlier process') WHERE stage_key = ?1",
+            params![staged],
+        )
+    })
+    .unwrap();
+    let restarted = crate::module::Module::new(
         Client::new(vec![active()], vec![]),
         crate::pass::Settings::default(),
         Some(ContextDb::open(&db.path).unwrap()),
         None,
     );
-    upkeep.run_upkeep_at(crate::memory_writes::now_ms()).await;
+    assert!(restarted.runner_client().sends.lock().unwrap().is_empty());
     assert_eq!(
         ledger(&db).0,
         [
@@ -628,7 +639,7 @@ async fn stop_session_reservation_rechecks_facts_selected_before_the_rest() {
             let reserved = db
                 .with_connection(|conn| {
                     reserve(
-                        conn.transaction_with_behavior(TransactionBehavior::Immediate)?,
+                        conn,
                         &job,
                         &Carrier::of(&job),
                         &selected,
@@ -637,7 +648,6 @@ async fn stop_session_reservation_rechecks_facts_selected_before_the_rest() {
                         None,
                         &Reader::default(),
                         (None, visibility::generation()),
-                        None,
                     )
                 })
                 .unwrap();
@@ -773,14 +783,11 @@ fn check_stage_reply(fact_one: bool) -> RunResult {
     completed(json!({"result":{"step":"turn_two","decisions":decisions}}).to_string())
 }
 
+/// A module start applies the decisions of an earlier process's saved
+/// reply that need no runner, and its classification scores, and hands the
+/// fact whose decision needs a check back to the backlog.
 #[tokio::test]
-async fn upkeep_keeps_only_the_reply_decision_that_needs_a_check_until_expiry() {
-    for first_visit_expired in [false, true] {
-        check_upkeep_mixed_reply(first_visit_expired).await;
-    }
-}
-
-async fn check_upkeep_mixed_reply(first_visit_expired: bool) {
+async fn restart_applies_a_mixed_reply_without_its_check_and_releases_the_rest() {
     let (_dir, db, job) = check_fixture();
     db.with_connection(|conn| {
         conn.execute_batch(
@@ -819,13 +826,13 @@ async fn check_upkeep_mixed_reply(first_visit_expired: bool) {
     };
     db.with_connection(|conn| record_reply(conn, &saved.stage, &carrier, &reply))
         .unwrap();
-    let upkeep = crate::module::Module::new(
-        Client::new(vec![active()], vec![]),
-        crate::pass::Settings::default(),
-        Some(ContextDb::open(&db.path).unwrap()),
-        None,
-    );
-    let now = crate::memory_writes::now_ms();
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.visibilityProcess', 'an earlier process') WHERE stage_key = ?1",
+            params![saved.stage],
+        )
+    })
+    .unwrap();
     let scores = || {
         db.with_connection(|conn| {
         conn.query_row("SELECT i.state, i.importance, m.importance FROM memory_classification_items i JOIN memories m ON m.id=i.memory_id",
@@ -833,43 +840,23 @@ async fn check_upkeep_mixed_reply(first_visit_expired: bool) {
     }).unwrap()
     };
     assert_eq!(scores(), ("pending".into(), None, 25));
-    if first_visit_expired {
-        db.with_connection(|conn| conn.execute(
-            "UPDATE memory_stage_attempts SET request_json=json_set(request_json, '$.visibilityFirstFailure', ?1) WHERE stage_key=?2",
-            params![now, saved.stage],
-        )).unwrap();
-    } else {
-        upkeep.run_upkeep_at(now).await;
-        assert_eq!(
-            ledger(&db),
-            (
-                vec![
-                    ("in_flight".into(), 0, Some(saved.stage)),
-                    ("applied".into(), 0, None)
-                ],
-                vec!["replied".into()],
-            )
-        );
-        assert_eq!(scores(), ("scored".into(), Some(71), 71));
-    }
-    upkeep.run_upkeep_at(now + STATUS_ABANDON_MS).await;
+    let restarted = crate::module::Module::new(
+        Client::new(vec![active()], vec![]),
+        crate::pass::Settings::default(),
+        Some(ContextDb::open(&db.path).unwrap()),
+        None,
+    );
     assert_eq!(
         ledger(&db),
         (
-            vec![
-                ("decided_pending".into(), 0, None),
-                ("applied".into(), 0, None)
-            ],
-            vec!["abandoned".into()],
+            vec![("retryable".into(), 1, None), ("applied".into(), 0, None)],
+            vec![RELEASED_AT_RESTART.into()],
         )
     );
-    assert_eq!(
-        fact_reason(&db, 1).as_deref(),
-        Some("reply_recovery_expired")
-    );
+    assert_eq!(fact_reason(&db, 1).as_deref(), Some(RELEASED_AT_RESTART));
     assert_eq!(scores(), ("scored".into(), Some(71), 71));
-    assert!(upkeep.runner_client().sends.lock().unwrap().is_empty());
-    assert!(upkeep.runner_client().reads.lock().unwrap().is_empty());
+    assert!(restarted.runner_client().sends.lock().unwrap().is_empty());
+    assert!(restarted.runner_client().reads.lock().unwrap().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1080,7 +1067,7 @@ async fn stop_session_stopped_memory_send_uses_the_same_last_attempt_limit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn stop_session_cancelling_a_check_keeps_the_independent_fact_applied() {
+async fn stop_session_resolver_leaves_later_facts_reserved_after_cancelling_a_check() {
     let (_dir, db, job) = check_fixture();
     db.with_connection(|conn| {
         conn.execute_batch(
@@ -1112,12 +1099,16 @@ async fn stop_session_cancelling_a_check_keeps_the_independent_fact_applied() {
     waiting_for(&runner, 2, &mut task).await;
     let answer = sessions.stop(key, "stop-first-check".into()).await;
     assert_eq!(answer.items[0].outcome, "stopped");
-    assert_eq!(task.await.unwrap(), Outcome::Resolved);
+    assert_eq!(task.await.unwrap(), Outcome::InFlight);
+    let stage = runner.sends.lock().unwrap()[0].1.send_id.clone();
     assert_eq!(
         ledger(&db),
         (
-            vec![("retryable".into(), 1, None), ("applied".into(), 0, None)],
-            vec!["resolved".into()]
+            vec![
+                ("retryable".into(), 1, None),
+                ("in_flight".into(), 0, Some(stage))
+            ],
+            vec!["replied".into()]
         )
     );
 }

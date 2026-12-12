@@ -1368,47 +1368,6 @@ impl Session {
             agent_id: self.agent_id.clone(),
         })
     }
-
-    pub(crate) fn held_turn_two_job(
-        &mut self,
-        settings: &Settings,
-    ) -> Option<(String, crate::summary::two_pass::turn_two::Job)> {
-        let now = crate::memory_writes::now_ms();
-        let generation = crate::memory_profile::visibility::generation();
-        if generation == self.held_turn_two_check_generation
-            && now < self.next_held_turn_two_check_ms
-        {
-            return None;
-        }
-        self.held_turn_two_check_generation = generation;
-        self.next_held_turn_two_check_ms = now.saturating_add(30 * 60 * 1000);
-        let digest = crate::memory_profile::visibility::Reader::checked_for_session(
-            self.memory_context.as_ref(),
-        )
-        .and(
-            self.memory_context
-                .as_ref()
-                .and_then(|context| context.profile.digest.as_deref()),
-        );
-        let (stage, continuation) = crate::summary::two_pass::turn_two::held_at_activity(
-            self.db.as_ref()?,
-            &self.key,
-            (
-                &self.writable_memory_level()?,
-                self.workspace_head().map(|head| head.agent.as_str()),
-            ),
-            self.workdir.as_deref(),
-            digest,
-            || {
-                crate::summary::prompts::SummaryPrompts::for_context(self.memory_context.as_ref())
-                    .ok()
-            },
-            settings.keep_subagents,
-        )
-        .ok()
-        .flatten()?;
-        Some((stage, self.turn_two_job(settings, continuation)?))
-    }
 }
 
 #[cfg(test)]
