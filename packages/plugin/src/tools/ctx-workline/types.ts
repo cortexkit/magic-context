@@ -20,7 +20,15 @@ export interface CtxWorklineToolDeps {
      * re-renders. Injected by the host registration: Pi clears its per-process
      * and DB caches here; a host without a cache may pass a no-op.
      */
-    invalidateSessions: (sessionIds: string[], reason: string) => void;
-    /** Directory -> project identity, the same resolution ctx_memory files rows under. */
+    /**
+     * Drop the cached m[0]/m[1] of the given sessions AND mark the project as
+     * changed for every other process sharing the DB (Pi bumps the project memory
+     * epoch, which the other process compares on its next pass).
+     */
+    invalidateSessions: (sessionIds: string[], projectPath: string, reason: string) => void;
+    /**
+     * Directory -> project identity, the same resolution ctx_memory files rows
+     * under. Without it the caller must pass the identity as projectPath.
+     */
     resolveProjectPath?: (directory: string) => string | undefined;
 }

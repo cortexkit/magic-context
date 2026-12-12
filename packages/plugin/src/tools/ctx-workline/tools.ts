@@ -96,7 +96,7 @@ export async function executeCtxWorkline(
     const changed = (message: string): string => {
         if (message.startsWith("Error:") || message.startsWith("This session is not bound"))
             return message;
-        deps.invalidateSessions(boundSessionIds(projectPath), "workline changed");
+        deps.invalidateSessions(boundSessionIds(projectPath), projectPath, "workline changed");
         return message;
     };
 
@@ -167,11 +167,14 @@ export function createCtxWorklineTools(deps: CtxWorklineToolDeps): Record<string
             async execute(rawArgs, context) {
                 const parsed = ctxWorklineArgsSchema.safeParse(rawArgs);
                 const args = (parsed.success ? parsed.data : rawArgs) as CtxWorklineArgs;
-                // OpenCode tool context carries the working directory; the lane is
-                // keyed by the project identity the memories are filed under.
+                // The lane is keyed by the project identity the memories are filed
+                // under (the same resolver ctx_memory uses), never by the directory.
                 const projectPath = context?.directory
-                    ? (deps.resolveProjectPath?.(context.directory) ?? context.directory)
-                    : "";
+                    ? deps.resolveProjectPath?.(context.directory)
+                    : undefined;
+                if (!projectPath) {
+                    return "Error: Could not resolve project identity for workline action.";
+                }
                 const sessionId = context?.sessionID ?? "";
                 return executeCtxWorkline(deps, args, { projectPath, sessionId });
             },

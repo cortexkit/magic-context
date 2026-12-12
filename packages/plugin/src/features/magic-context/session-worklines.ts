@@ -11,8 +11,10 @@
  * Ownership is DERIVED, not stored on the row — no schema migration, and an
  * upstream merge stays conflict-free:
  *   1. an explicit claim in the store wins (`claims[memoryId] = workline`),
- *   2. otherwise the lane that the memory's `source_session_id` is CURRENTLY
- *      bound to owns it (a memory belongs to the lane its author works in),
+ *   2. otherwise the lane the memory's `source_session_id` was bound to when it
+ *      WROTE the memory (`authorLanes`), so leaving a lane later does not make
+ *      the memories written there shared; a merge of one lane's memories claims
+ *      the canonical row into that lane
  *   3. otherwise the memory is shared and every session sees it.
  *
  * The store is one JSON file next to the context DB, keyed by the host's
@@ -135,6 +137,15 @@ function parseStore(raw: string): WorklineStore {
         ) {
             throw new SyntaxError("not a version 1 workline store");
         }
+        const stale = Object.keys(parsed.projects).filter(
+            (key) => !PROJECT_IDENTITY_KEY_PATTERN.test(key),
+        );
+        if (stale.length > 0 && !legacyKeyWarningIssued) {
+            legacyKeyWarningIssued = true;
+            log(
+                `[magic-context] workline store: ${stale.length} entr${stale.length === 1 ? "y is" : "ies are"} keyed by a working directory from an earlier build (${stale.join(", ")}). Pi reads lanes by project identity (dir:/git:) and will not find them; re-apply the workline in those projects. Nothing was deleted.`,
+            );
+        }
         return { version: 1, projects: parsed.projects };
     } catch (cause) {
         // Never write over a store that could not be read: the next write would
@@ -188,6 +199,9 @@ function writeStore(store: WorklineStore): void {
     renameSync(tmp, file);
 }
 
+const PROJECT_IDENTITY_KEY_PATTERN = /^(dir|git):/;
+let legacyKeyWarningIssued = false;
+
 /** Project identity -> store key. The identity is already canonical on every host. */
 export function worklineProjectKey(projectPath: string): string {
     return projectPath;
@@ -239,6 +253,14 @@ function mutate<T>(
     projectPath: string,
     change: (entry: ProjectWorklineEntry) => T,
 ): { result: T; key: string } {
+    // The host always resolves a real identity; a blank one means it could not,
+    // and a blank store key would be an orphan entry no reader can match.
+    if (projectPath.trim().length === 0) {
+        return {
+            result: "Error: could not resolve the project identity; nothing was changed." as T,
+            key: "",
+        };
+    }
     for (let attempt = 0; attempt < MUTATE_ATTEMPTS; attempt += 1) {
         let raw: string;
         let store: WorklineStore;
@@ -352,7 +374,13 @@ export function leaveWorkline(args: { projectPath: string; sessionId: string }):
         const previous = entry.bindings[sessionId];
         if (previous === undefined) return "This session is not bound to a workline.";
         delete entry.bindings[sessionId];
-        return `Left workline '${previous}'. This session sees every memory in the project again.`;
+        // Memories this session wrote while on the lane stay with the lane
+        // (authorLanes is kept); say so, or the model assumes they became shared.
+        const kept = Object.values(entry.authorLanes).filter((lane) => lane === previous).length;
+        const authored = entry.authorLanes[sessionId] === previous;
+        return authored
+            ? `Left workline '${previous}'. This session sees every memory in the project again. The memories it wrote while on that workline stay with '${previous}' and are now hidden from this session; use ctx_workline claim/release to move them, or join '${previous}' again to see them.`
+            : `Left workline '${previous}'. This session sees every memory in the project again.`;
     }).result;
 }
 
@@ -409,10 +437,11 @@ export function releaseMemories(args: {
 export function listWorklines(projectPath: string, sessionId: string): string {
     const store = readStoreForVisibility();
     const found = resolveProjectEntry(store, projectPath);
-    if (!found) return 'This project has no worklines yet. Use action="apply" to create the first.';
+    if (!found)
+        return 'This project has no worklines yet. Use action="apply" to create the first. (Lanes from an earlier build were keyed by working directory; if you expected one here, re-apply it — the old entries stay in the store file but are no longer matched.)';
     const names = Object.keys(found.entry.worklines).sort();
     const bound = found.entry.bindings[sessionId];
-    const lines = [`Worklines in this project (${names.length}):`];
+    const lines = [`Worklines in this project (${names.length}), project ${found.key}:`];
     for (const name of names) {
         const workline = found.entry.worklines[name];
         const claimed = Object.values(found.entry.claims).filter((owner) => owner === name).length;

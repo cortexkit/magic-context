@@ -1907,8 +1907,10 @@ async function runRetrospectiveTask(
         );
         if (leaseLost) throw new Error("Dream lease lost during retrospective");
 
-        const sourceSessionId =
-            flagged[0]?.sessionId ?? userMessages[0]?.sessionId ?? "retrospective";
+        // Author the lesson as the dreamer, never as the user session it learned
+        // from: a user session bound to a workline would otherwise own the lesson
+        // (ownership follows the author's lane) and hide it from every other lane.
+        const sourceSessionId = "retrospective";
         const learnings = parseRetrospectiveLearnings(deepenRun.validated);
         let moduleMemoryWritten = 0;
         const moduleRejected: Array<{ content: string; reason: string }> = [];

@@ -40,7 +40,13 @@ import {
     hasMemoryClassifiedAtColumn,
     hasMemoryShareableColumn,
 } from "../../features/magic-context/memory/storage-memory";
-import { resolveBoundWorkline } from "../../features/magic-context/session-worklines";
+import {
+    claimMemories,
+    createWorklineVisibility,
+    recordMemoryAuthorship,
+    resolveBoundWorkline,
+    worklineOwningMemory,
+} from "../../features/magic-context/session-worklines";
 import {
     normalizeStoredProjectPath,
     queueMemoryMutation,
@@ -292,6 +298,25 @@ function acceptedCategoriesFor(
  * and has none of its own, so it may write any category (it is gated by the
  * runtime agent check before any action runs).
  */
+/** The lane every memory belongs to, when they all share exactly one; else null. */
+function sharedWorklineOf(
+    canonicalProjectPath: string,
+    memories: Array<{
+        id: number;
+        sourceSessionId: string | null;
+        projectPath: string;
+    }>,
+): string | null {
+    // Only sources filed under the canonical's own identity can lend it a lane.
+    const lanes = new Set(
+        memories
+            .filter((memory) => memory.projectPath === canonicalProjectPath)
+            .map((memory) => worklineOwningMemory(memory.projectPath, memory))
+            .filter((lane): lane is string => lane !== null),
+    );
+    return lanes.size === 1 ? ([...lanes][0] ?? null) : null;
+}
+
 function confinedToAccepted(toolContext: { agent?: string }): boolean {
     return toolContext.agent !== DREAMER_AGENT;
 }
@@ -661,6 +686,21 @@ function createCtxMemoryTool(
                     category,
                     computeNormalizedHash(content),
                 );
+                // A memory owned by another lane is invisible to this caller, so
+                // its id must not leak through the duplicate probe either (Pi
+                // refuses the same way).
+                // The dreamer manages every lane and is never bound; a primary
+                // session is bound or unbound as the store says.
+                const boundForWrite = confinedToAccepted(toolContext)
+                    ? resolveBoundWorkline(projectPath, toolContext.sessionID)
+                    : null;
+                if (
+                    existingMemory &&
+                    boundForWrite &&
+                    !createWorklineVisibility(boundForWrite)(existingMemory)
+                ) {
+                    return `Error: a memory with this content already exists in ${category} but is not visible to workline '${boundForWrite.name}'; nothing was written. Rewrite it from this lane's point of view, or ask the other lane to release it.`;
+                }
                 if (existingMemory) {
                     updateMemorySeenCount(deps.db, existingMemory.id);
                     requestRustMemorySync(deps, toolContext.sessionID);
@@ -677,6 +717,12 @@ function createCtxMemoryTool(
                 });
                 if (!insertResult.inserted) {
                     return `Memory already exists [ID: ${insertResult.memory.id}] in ${category} (seen count incremented).`;
+                }
+
+                // Ownership is pinned to the lane this session is on now, so
+                // leaving or changing lanes later does not turn it shared.
+                if (boundForWrite) {
+                    recordMemoryAuthorship({ projectPath, sessionId: toolContext.sessionID });
                 }
 
                 queueMemoryEmbedding({
@@ -749,7 +795,15 @@ function createCtxMemoryTool(
                         ? memoryVisibleToTool(memory)
                         : memoryOwnedByTool(memory)
                     : false;
-                if (!memory || !rawProjectPath || !updateAllowed) {
+                // A lane must not edit another lane's memory by id (the refusal is
+                // the not-found one so the id is not an existence oracle).
+                const boundForUpdate =
+                    memory && toolContext.agent !== DREAMER_AGENT
+                        ? resolveBoundWorkline(projectPath, toolContext.sessionID)
+                        : null;
+                const laneAllows =
+                    !memory || !boundForUpdate || createWorklineVisibility(boundForUpdate)(memory);
+                if (!memory || !rawProjectPath || !updateAllowed || !laneAllows) {
                     return `Error: Memory with ID ${updateId} was not found.`;
                 }
                 if (toolContext.agent !== DREAMER_AGENT && !isPrimaryMutableMemory(memory)) {
@@ -1038,6 +1092,28 @@ function createCtxMemoryTool(
                 });
                 if (mergeConflict || !canonicalMemory) {
                     return mergeConflict ?? "Error: Failed to merge memories.";
+                }
+                // A merge of one lane's memories keeps the canonical memory in that
+                // lane, or it would be shared and leak to every lane. Sources are
+                // resolved under their own project identity (the dreamer may merge
+                // across identities); the claim lands under the canonical's.
+                // Rows store the identity they were filed under verbatim; that is the
+                // store key (never the mutation queue's normalized identity).
+                const sourceLane = sharedWorklineOf(
+                    canonicalMemory.projectPath,
+                    sourceMemories.map((memory) => ({
+                        id: memory.id,
+                        sourceSessionId: memory.sourceSessionId,
+                        projectPath: memory.projectPath,
+                    })),
+                );
+                if (sourceLane) {
+                    claimMemories({
+                        projectPath: canonicalMemory.projectPath,
+                        sessionId: toolContext.sessionID,
+                        ids: [canonicalMemory.id],
+                        workline: sourceLane,
+                    });
                 }
 
                 queueMemoryEmbedding({

@@ -4,7 +4,6 @@
  */
 
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { resolveProjectIdentityForSession } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
 	CTX_WORKLINE_DESCRIPTION,
 	type CtxWorklineArgs,
@@ -75,8 +74,23 @@ export function createCtxWorklineTool(
 			return args as CtxWorklineParams;
 		},
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			// The same resolver ctx_memory files memories under, so the lane is keyed
+			// by the identity the rows have — never by the working directory.
+			const projectPath = deps.resolveProjectPath?.(ctx.cwd);
+			if (!projectPath) {
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: "Error: Could not resolve project identity for workline action.",
+						},
+					],
+					details: undefined,
+					isError: true,
+				};
+			}
 			const text = await executeCtxWorkline(deps, params as CtxWorklineArgs, {
-				projectPath: resolveProjectIdentityForSession(ctx.cwd) ?? ctx.cwd,
+				projectPath,
 				sessionId: ctx.sessionManager.getSessionId(),
 			});
 			return {

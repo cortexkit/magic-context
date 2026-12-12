@@ -14,7 +14,7 @@ Actions:
 - write: new memory (content + category).
 - update: rewrite one memory whose fact changed (ids: [one], content; category: the current one to keep, a new one to recategorize).
 The call form that works on every host sends action, content, category and ids every time: argument-dropping providers only emit required fields. For write pass ids=[].
-If this project directory hosts unrelated lines of work, bind this session to one of them first with the ctx_workline tool; a bound session may then also write under its workline's own category names.
+If this project hosts unrelated lines of work, bind this session to one of them first with the ctx_workline tool; a bound session may then also write under its workline's own category names.
 Examples: category="CONFIG_VALUES", content="OpenCode source is at ~/Work/OSS/opencode" · category="CONSTRAINTS", content="Dashboard Tauri build needs RGBA PNGs, not grayscale"`;
 /** The action list the primary registration advertises: writing and rewriting only. */
 export const CTX_MEMORY_PRIMARY_ACTIONS = ["write", "update"] as const;

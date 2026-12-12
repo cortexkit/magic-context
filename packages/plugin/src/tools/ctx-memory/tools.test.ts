@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { tool } from "@opencode-ai/plugin";
@@ -40,6 +40,10 @@ import * as memoryEmbeddings from "../../features/magic-context/memory/storage-m
 import { unifiedSearch } from "../../features/magic-context/search";
 import {
     applyWorkline,
+    applyWorkline,
+    createWorklineVisibility,
+    resolveBoundWorkline,
+    setWorklineStorePathForTests,
     setWorklineStorePathForTests,
 } from "../../features/magic-context/session-worklines";
 import { handleUntrustedLoad } from "../../plugin/embedding-bootstrap-helpers";
@@ -3578,6 +3582,123 @@ describe("createCtxMemoryTools", () => {
     });
 });
 
+describe("createCtxMemoryTools — workline ownership on the OpenCode host", () => {
+    const FIVE_A = ["FRONTEND_ROUTES", "UI_RULES", "PORTS", "TOOLING", "TESTS"];
+    const FIVE_B = ["ROUTES_2", "UI_2", "PORTS_2", "TOOLING_2", "TESTS_2"];
+    const setup = (name: string) => {
+        _resetProjectEmbeddingRegistryForTests();
+        const db = createTestDb();
+        const storeFile = join(
+            tmpdir(),
+            `opencode-lane-own-${name}-${process.pid}-${Date.now()}`,
+            "worklines.json",
+        );
+        setWorklineFile = storeFile;
+        setWorklineStorePathForTests(storeFile);
+        applyWorkline({
+            projectPath: "/repo/project",
+            sessionId: "ses-a",
+            name: "front",
+            categories: FIVE_A,
+        });
+        applyWorkline({
+            projectPath: "/repo/project",
+            sessionId: "ses-b",
+            name: "api",
+            categories: FIVE_B,
+        });
+        const tools = createCtxMemoryTools({
+            db,
+            resolveProjectPath: () => "/repo/project",
+            memoryEnabled: true,
+            embeddingEnabled: false,
+        });
+        const ctx = (sessionID: string, agent = "general") =>
+            ({ sessionID, agent, directory: "/repo/project" }) as never;
+        return { db, tools, ctx };
+    };
+    let setWorklineFile = "";
+    const teardown = (db: ReturnType<typeof createTestDb>) => {
+        setWorklineStorePathForTests(null);
+        closeQuietly(db);
+    };
+
+    it("a bound lane cannot update another lane's memory by id; its own and shared ones it can", async () => {
+        const { db, tools, ctx } = setup("update");
+        try {
+            const own = insertMemory(db, {
+                projectPath: "/repo/project",
+                category: "CONSTRAINTS",
+                content: "front's own fact",
+                sourceSessionId: "ses-a",
+            });
+            const foreign = insertMemory(db, {
+                projectPath: "/repo/project",
+                category: "CONSTRAINTS",
+                content: "api's fact",
+                sourceSessionId: "ses-b",
+            });
+            const shared = insertMemory(db, {
+                projectPath: "/repo/project",
+                category: "CONSTRAINTS",
+                content: "everyone's fact",
+            });
+            const update = (id: number, content: string) =>
+                tools.ctx_memory.execute(
+                    { action: "update", ids: [id], content, category: "CONSTRAINTS" },
+                    ctx("ses-a"),
+                );
+            expect(await update(foreign.id, "rewritten foreign")).toBe(
+                `Error: Memory with ID ${foreign.id} was not found.`,
+            );
+            expect(getMemoryById(db, foreign.id)?.content).toBe("api's fact");
+            expect(await update(own.id, "rewritten own")).toContain("Updated memory");
+            expect(await update(shared.id, "rewritten shared")).toContain("Updated memory");
+        } finally {
+            teardown(db);
+        }
+    });
+
+    it("a dreamer merge of one lane's memories keeps the canonical memory in that lane", async () => {
+        const { db, tools, ctx } = setup("merge");
+        try {
+            const a1 = insertMemory(db, {
+                projectPath: "/repo/project",
+                category: "CONSTRAINTS",
+                content: "dup fact one",
+                sourceSessionId: "ses-a",
+            });
+            const a2 = insertMemory(db, {
+                projectPath: "/repo/project",
+                category: "CONSTRAINTS",
+                content: "dup fact two",
+                sourceSessionId: "ses-a",
+            });
+            const merged = await tools.ctx_memory.execute(
+                {
+                    action: "merge",
+                    ids: [a1.id, a2.id],
+                    content: "merged fact",
+                    category: "CONSTRAINTS",
+                },
+                ctx("ses-dreamer-child", DREAMER_AGENT),
+            );
+            expect(merged).toContain("canonical memory");
+            const idTag = merged.indexOf("[ID: ");
+            const canonicalId = Number(merged.slice(idTag + 5, merged.indexOf("]", idTag)));
+            const canonical = { id: canonicalId, sourceSessionId: "ses-dreamer-child" };
+            expect(
+                createWorklineVisibility(resolveBoundWorkline("/repo/project", "ses-b"))(canonical),
+            ).toBe(false);
+            expect(
+                createWorklineVisibility(resolveBoundWorkline("/repo/project", "ses-a"))(canonical),
+            ).toBe(true);
+        } finally {
+            teardown(db);
+        }
+    });
+});
+
 describe("createCtxMemoryTools — workline categories", () => {
     it("a bound session writes with a category of its lane; an unbound session is refused and told what it may use", async () => {
         _resetProjectEmbeddingRegistryForTests();
@@ -3608,6 +3729,30 @@ describe("createCtxMemoryTools — workline categories", () => {
                 );
             expect(await write("ses-lane", "PORTS")).toContain("Saved memory");
             expect(await write("ses-lane", "CONSTRAINTS")).toContain("Saved memory");
+            // Ownership is pinned at write time: the lane survives a later leave.
+            const saved = JSON.parse(readFileSync(storeFile, "utf8"));
+            expect(saved.projects["/repo/project"].authorLanes["ses-lane"]).toBe("front");
+            // A second lane cannot learn the first lane's memory id through the
+            // duplicate probe; it is told the fact is not visible, nothing more.
+            applyWorkline({
+                projectPath: "/repo/project",
+                sessionId: "ses-other",
+                name: "api",
+                categories: ["ROUTES", "HANDLERS", "SCHEMA", "AUTH", "TESTS"],
+            });
+            // Same content, same (default) category, from the other lane: the
+            // duplicate probe must refuse without naming the hidden memory.
+            const dup = await tools.ctx_memory.execute(
+                {
+                    action: "write",
+                    ids: [],
+                    content: "fact about CONSTRAINTS",
+                    category: "CONSTRAINTS",
+                },
+                { sessionID: "ses-other", agent: "general", directory: "/repo/project" } as never,
+            );
+            expect(dup).toContain("is not visible to workline 'api'");
+            expect(dup).not.toContain("[ID:");
             const unbound = await write("ses-unbound", "PORTS");
             expect(unbound).toContain("Unknown memory category 'PORTS'. Use one of:");
             expect(unbound).toContain("CONSTRAINTS");

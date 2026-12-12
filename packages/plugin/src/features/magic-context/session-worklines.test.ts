@@ -187,6 +187,22 @@ describe.serial("session-worklines", () => {
     );
 
     it.serial(
+        "a blank project identity is refused and leaves no store key behind",
+        store((file) => {
+            expect(
+                applyWorkline({
+                    projectPath: "  ",
+                    sessionId: "s1",
+                    name: "lane",
+                    categories: FIVE,
+                }),
+            ).toContain("could not resolve the project identity");
+            // Refused before any write: the store file is never created.
+            expect(existsSync(file)).toBe(false);
+        }),
+    );
+
+    it.serial(
         "claim requires a bound session and assigns ids to its lane; release hands them back",
         store(() => {
             expect(claimMemories({ projectPath: PROJECT, sessionId: "s1", ids: [1] })).toContain(

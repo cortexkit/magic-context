@@ -17,6 +17,7 @@ import type {
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
+import { bumpProjectMemoryEpoch } from "@magic-context/core/features/magic-context/storage-project-state";
 import { log } from "@magic-context/core/shared/logger";
 import type { PromptSurfaceConfig } from "@magic-context/core/shared/prompt-surface";
 import type { PromptSurfaceRuntime } from "@magic-context/core/shared/prompt-surface-runtime";
@@ -220,11 +221,21 @@ export function registerMagicContextTools(
 				surfaceTool(
 					createCtxWorklineTool({
 						db: opts.db,
+						resolveProjectPath: resolveProjectIdentity,
 						// A binding change alters which memories the bound sessions may
 						// see, so their cached m[0]/m[1] must be re-rendered, not replayed.
-						invalidateSessions: (sessionIds: string[], reason: string) => {
+						// Two layers: the in-process cache of every bound session of this
+						// project, and the project's memory epoch in the shared DB — the
+						// epoch is what another Pi process (another window on the same
+						// project) compares on its next pass, so it re-renders too.
+						invalidateSessions: (
+							sessionIds: string[],
+							projectPath: string,
+							reason: string,
+						) => {
 							for (const sessionId of sessionIds)
 								clearM0M1PiCache(opts.db, sessionId, reason);
+							bumpProjectMemoryEpoch(opts.db, projectPath);
 						},
 					}),
 				),

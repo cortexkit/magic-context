@@ -2,7 +2,10 @@ import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
+import {
+	resolveProjectIdentity,
+	resolveProjectIdentityForSession,
+} from "@magic-context/core/features/magic-context/memory/project-identity";
 import { insertMemory } from "@magic-context/core/features/magic-context/memory/storage-memory";
 import {
 	setWorklineStorePathForTests,
@@ -24,6 +27,7 @@ describe("ctx_workline", () => {
 	const tool = createCtxWorklineTool({
 		db: undefined as never,
 		invalidateSessions: (ids) => invalidated.push(ids),
+		resolveProjectPath: resolveProjectIdentityForSession,
 	});
 	const run = (
 		params: Record<string, unknown>,
@@ -129,7 +133,7 @@ describe("ctx_workline", () => {
 			const listed = textOf(
 				await run({ action: "list", name: "", categories: [], ids: [] }),
 			);
-			expect(listed).toContain("Worklines in this project (1):");
+			expect(listed).toContain("Worklines in this project (1), project dir:");
 			expect(listed).toContain(
 				`- lane: ${FIVE.join(" / ")} (0 claimed)  <- this session`,
 			);
@@ -174,7 +178,11 @@ describe("ctx_workline", () => {
 		setWorklineStorePathForTests(file);
 		try {
 			const ctx = fakeContext("ses-claim", "/repo/project");
-			const bound = createCtxWorklineTool({ db, invalidateSessions: () => {} });
+			const bound = createCtxWorklineTool({
+				db,
+				invalidateSessions: () => {},
+				resolveProjectPath: resolveProjectIdentityForSession,
+			});
 			const call = (params: Record<string, unknown>) =>
 				bound.execute(
 					"call",
@@ -260,11 +268,16 @@ describe("ctx_workline — cache invalidation", () => {
 		setWorklineStorePathForTests(file);
 		try {
 			const db = createTestDb();
-			const invalidated: Array<{ ids: string[]; reason: string }> = [];
+			const invalidated: Array<{
+				ids: string[];
+				projectPath: string;
+				reason: string;
+			}> = [];
 			const tool = createCtxWorklineTool({
 				db,
-				invalidateSessions: (ids, reason) =>
-					invalidated.push({ ids: [...ids], reason }),
+				invalidateSessions: (ids, projectPath, reason) =>
+					invalidated.push({ ids: [...ids], projectPath, reason }),
+				resolveProjectPath: resolveProjectIdentityForSession,
 			});
 			const call = (params: Record<string, unknown>, sessionId: string) =>
 				tool.execute(
@@ -275,6 +288,9 @@ describe("ctx_workline — cache invalidation", () => {
 					fakeContext(sessionId, "/repo/project") as never,
 				);
 			const ids = () => invalidated.map((entry) => entry.ids);
+			const projectPaths = () => [
+				...new Set(invalidated.map((entry) => entry.projectPath)),
+			];
 
 			await call(
 				{ action: "apply", name: "one", categories: FIVE, ids: [] },
@@ -289,6 +305,9 @@ describe("ctx_workline — cache invalidation", () => {
 			expect(ids()).toEqual([["s1"]]);
 			await call({ action: "join", name: "one", ids: [] }, "s2");
 			expect(ids()).toEqual([["s1"], ["s1", "s2"]]);
+			// Every invalidation names the project identity, so a host sharing the
+			// DB can mark the project changed for its other processes.
+			expect(projectPaths()).toEqual([resolveProjectIdentity("/repo/project")]);
 			await call({ action: "leave", name: "", categories: [], ids: [] }, "s1");
 			expect(ids()).toEqual([["s1"], ["s1", "s2"], ["s2"]]);
 			const memory = insertMemory(db, {
@@ -358,6 +377,7 @@ describe("ctx_workline — validation refusals", () => {
 			const tool = createCtxWorklineTool({
 				db: undefined as never,
 				invalidateSessions: () => {},
+				resolveProjectPath: resolveProjectIdentityForSession,
 			});
 			const result = await apply(tool, [
 				"frontend_routes",
@@ -381,6 +401,7 @@ describe("ctx_workline — validation refusals", () => {
 			const tool = createCtxWorklineTool({
 				db: undefined as never,
 				invalidateSessions: () => {},
+				resolveProjectPath: resolveProjectIdentityForSession,
 			});
 			const result = await apply(tool, [
 				"FRONTEND ROUTES",
@@ -404,6 +425,7 @@ describe("ctx_workline — validation refusals", () => {
 			const tool = createCtxWorklineTool({
 				db: undefined as never,
 				invalidateSessions: () => {},
+				resolveProjectPath: resolveProjectIdentityForSession,
 			});
 			const result = await apply(tool, [
 				"前端路由",
@@ -428,6 +450,7 @@ describe("ctx_workline — validation refusals", () => {
 			const tool = createCtxWorklineTool({
 				db: undefined as never,
 				invalidateSessions: () => {},
+				resolveProjectPath: resolveProjectIdentityForSession,
 			});
 			const tooLong = await apply(tool, [
 				"A".repeat(49),
@@ -462,6 +485,7 @@ describe("ctx_workline — validation refusals", () => {
 			const tool = createCtxWorklineTool({
 				db: undefined as never,
 				invalidateSessions: () => {},
+				resolveProjectPath: resolveProjectIdentityForSession,
 			});
 			const result = await apply(tool, [
 				"PORTS",
@@ -483,6 +507,7 @@ describe("ctx_workline — validation refusals", () => {
 			const tool = createCtxWorklineTool({
 				db: undefined as never,
 				invalidateSessions: () => {},
+				resolveProjectPath: resolveProjectIdentityForSession,
 			});
 			const four = await apply(tool, FIVE.slice(0, 4));
 			expect(four.isError).toBe(true);
@@ -505,6 +530,7 @@ describe("ctx_workline — validation refusals", () => {
 			const tool = createCtxWorklineTool({
 				db: undefined as never,
 				invalidateSessions: () => {},
+				resolveProjectPath: resolveProjectIdentityForSession,
 			});
 			const run = (name: unknown) =>
 				tool.execute(
@@ -549,6 +575,7 @@ describe("ctx_workline — validation refusals", () => {
 			const tool = createCtxWorklineTool({
 				db: undefined as never,
 				invalidateSessions: () => {},
+				resolveProjectPath: resolveProjectIdentityForSession,
 			});
 			const call = (sessionId: string, params: Record<string, unknown>) =>
 				tool.execute(
@@ -643,6 +670,7 @@ describe("ctx_workline — validation refusals", () => {
 			const tool = createCtxWorklineTool({
 				db: undefined as never,
 				invalidateSessions: () => {},
+				resolveProjectPath: resolveProjectIdentityForSession,
 			});
 			const call = (sessionId: string, params: Record<string, unknown>) =>
 				tool.execute(
@@ -719,7 +747,11 @@ describe("ctx_workline — claim refuses archived ids", () => {
 		);
 		try {
 			const ctx = fakeContext("ses-archived", "/repo/project");
-			const bound = createCtxWorklineTool({ db, invalidateSessions: () => {} });
+			const bound = createCtxWorklineTool({
+				db,
+				invalidateSessions: () => {},
+				resolveProjectPath: resolveProjectIdentityForSession,
+			});
 			const call = (params: Record<string, unknown>) =>
 				bound.execute(
 					"call",

@@ -13,6 +13,7 @@ import {
     openCurrentDatabase as openDatabase,
 } from "../features/magic-context/storage";
 import { getObservedEpochFloor } from "../features/magic-context/storage-meta-persisted";
+import { bumpProjectMemoryEpoch } from "../features/magic-context/storage-project-state";
 import { setCtxReduceRegisteredGlobally } from "../hooks/magic-context/ctx-reduce-availability";
 import { getErrorMessage } from "../shared/error-message";
 import { log } from "../shared/logger";
@@ -186,7 +187,9 @@ export function createToolRegistry(args: {
         ...(memoryEnabled
             ? createCtxWorklineTools({
                   db,
-                  invalidateSessions: () => {},
+                  invalidateSessions: (_sessionIds, projectPath) => {
+                      bumpProjectMemoryEpoch(db, projectPath);
+                  },
                   resolveProjectPath,
               })
             : {}),
