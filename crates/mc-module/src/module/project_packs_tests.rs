@@ -1087,3 +1087,97 @@ async fn resolved_catalog_rows_keep_only_the_decision_needed_by_a_rollback_reade
         std::fs::write(path.with_file_name("newer-built-in.json"), fixture.row().1).unwrap();
     }
 }
+
+/// A chat whose route names no project still reads the project's folder.
+/// It gets the folder's project ID but not the project's pack record, so its
+/// outcome does not describe the pack the project's stamped chats use. Its
+/// Setup must not release a stamped chat's send that matches the project's
+/// pack, reader and generation.
+#[tokio::test(start_paused = true)]
+async fn an_unstamped_chat_does_not_release_a_send_that_matches_the_projects_pack() {
+    use crate::memory_profile::visibility;
+    use rusqlite::params;
+
+    let fixture = Fixture::new(Reply::NoPin);
+    let pack = legal_project(|_| {});
+    fixture.record(record(&pack.pack, true));
+    fixture.serve(pack);
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let digest = saved(&module, &fixture.route.session)
+        .profile
+        .digest
+        .unwrap();
+    let db = module.context_store().unwrap();
+    let quiet = SessionRef::new("runner", "mock", "quiet");
+    let stage = "current-pack";
+    let generation = visibility::generation();
+    db.with_connection(|conn| {
+        let stamp = json!({"memoryPackDigest":digest, "memoryReaderDigest":digest,
+            "visibilityGeneration":generation, "visibilityProcess":visibility::process_token()});
+        conn.execute(
+            "INSERT INTO memory_publications(publication_id, project_path, source_session_id)
+             VALUES (?1, ?2, ?3)",
+            params![stage, PROJECT, quiet.session],
+        )?;
+        conn.execute(
+            "INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt,
+                stage, session_id, harness, carrier, state, request_json, started_at)
+             VALUES (?1, ?2, ?1, 1, 'turn_two', ?3, 'mock', 'ck-mc:runner', 'sending', ?4, 1)",
+            params![stage, PROJECT, quiet.session, stamp.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO memory_pending_facts(project_path, publication_id, fact_index, category, content, state, reserved_stage_key)
+             VALUES (?2, ?1, 0, 'CONSTRAINTS', 'A held fact.', 'in_flight', ?1)",
+            params![stage, PROJECT],
+        )?;
+        Ok::<_, rusqlite::Error>(())
+    })
+    .unwrap();
+    let held = || {
+        db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT s.state, f.state, f.fact_attempts
+                 FROM memory_stage_attempts s JOIN memory_pending_facts f USING (publication_id)
+                 WHERE s.stage_key = ?1",
+                [stage],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+        })
+        .unwrap()
+    };
+    let sending = ("sending".to_owned(), "in_flight".to_owned(), 0);
+
+    // Control: the stamped chat's own Setup sees the same pack and keeps the send.
+    fixture.setup(&module).await;
+    assert_eq!(
+        held(),
+        sending,
+        "the stamped chat's Setup releases its matching send"
+    );
+
+    let mut plain = fixture.route.clone();
+    plain.session = SessionRef::new("runner", "mock", "plain");
+    plain.project = None;
+    plain.agent_id = None;
+    fixture.setup_route(&module, &plain).await;
+    let unstamped = saved(&module, &plain.session);
+    assert_eq!(unstamped.project_id.as_deref(), Some(PROJECT));
+    assert_ne!(unstamped.profile.digest.as_deref(), Some(digest.as_str()));
+    assert_eq!(
+        visibility::generation(),
+        generation,
+        "no pack was checked meanwhile"
+    );
+    assert_eq!(
+        held(),
+        sending,
+        "an unstamped chat's Setup released a matching send"
+    );
+}

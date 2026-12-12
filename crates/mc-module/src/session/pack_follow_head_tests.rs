@@ -379,3 +379,37 @@ fn probe_pack_change_serves_identical_view_bytes_until_a_fold() {
         "a fold renders the new pack's groups"
     );
 }
+
+/// Two chats of one project follow the same pack change. A pack-notice round
+/// takes read 2 and queues its answer for both chats; chat B's own Setup then
+/// takes read 3 and is applied first. Chat A has seen only read 1, and the
+/// queued answer carries the same new pack, so chat A must still take it.
+/// Otherwise chat A keeps its old pack until its next Setup or notice.
+#[test]
+fn a_queued_pack_answer_still_reaches_a_chat_after_another_chat_read_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, _) = super::head_bytes_tests::head(dir.path());
+    let mut b = a.clone();
+    assert!(Arc::ptr_eq(a.db.as_ref().unwrap(), b.db.as_ref().unwrap()));
+    let mut old = coding_context();
+    old.project_id = a.config_project_id().map(str::to_owned);
+    assert!(a.apply_project_context(1, old.clone()));
+    assert!(b.apply_project_context(1, old.clone()));
+
+    let mut new = crate::memory_profile::desk_tests::context();
+    new.project_id = old.project_id.clone();
+    new.workspace_id = old.workspace_id.clone();
+    assert_ne!(new.profile.digest, old.profile.digest);
+    assert!(
+        b.apply_project_context(3, new.clone()),
+        "chat B's Setup takes the new pack"
+    );
+    assert!(
+        a.follow_project_pack(2, &new),
+        "chat A's queued answer is newer than anything chat A has seen"
+    );
+    assert_eq!(
+        a.current_memory_context().unwrap().profile.digest,
+        new.profile.digest
+    );
+}
