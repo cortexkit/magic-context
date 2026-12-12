@@ -170,6 +170,22 @@ pub(super) fn atomic<T>(
     })
 }
 
+pub(crate) fn daily_budget_spent(
+    db: &ContextDb,
+    project: &str,
+    date: NaiveDate,
+) -> Result<bool, String> {
+    db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM keeper_daily_slot_counts
+              WHERE project_id=?1 AND pass_date=?2 AND charged_count>=?3)",
+            params![project, date.to_string(), DAILY_LIMIT as i64],
+            |row| row.get(0),
+        )
+    })
+    .map_err(display)
+}
+
 /// The scheduler supplies candidates in selection order. Admission, the check
 /// for a later pass date, and reservation happen under the same write lock.
 pub(crate) fn reserve(
@@ -735,13 +751,17 @@ impl Session {
                 AND NOT EXISTS (SELECT 1 FROM keeper_verdicts WHERE run_id=?1 AND session_index=?2)
                 AND facts_json='[]'",params![self.key.run,self.key.index]).map_err(display)?;
             if changed == 1 {
-                tx.execute("DELETE FROM keeper_daily_slots AS d WHERE EXISTS (SELECT 1 FROM keeper_passes p WHERE p.run_id=?1
+                let released = tx.execute("DELETE FROM keeper_daily_slots AS d WHERE EXISTS (SELECT 1 FROM keeper_passes p WHERE p.run_id=?1
                      AND p.project_id=d.project_id AND p.pass_date=d.pass_date) AND d.memory_id IN
-                       (SELECT memory_id FROM keeper_session_memories WHERE run_id=?1 AND session_index=?2 AND shown=1)",params![self.key.run,self.key.index]).map_err(display)?;
-                tx.execute("DELETE FROM keeper_daily_slot_counts AS d WHERE EXISTS (SELECT 1 FROM keeper_passes p WHERE p.run_id=?1 AND p.project_id=d.project_id AND p.pass_date=d.pass_date)
-                    AND NOT EXISTS (SELECT 1 FROM keeper_daily_slots s WHERE s.project_id=d.project_id AND s.pass_date=d.pass_date)",[&self.key.run]).map_err(display)?;
-                tx.execute("UPDATE keeper_daily_slot_counts AS d SET charged_count=(SELECT COUNT(*) FROM keeper_daily_slots s WHERE s.project_id=d.project_id AND s.pass_date=d.pass_date)
-                    WHERE EXISTS (SELECT 1 FROM keeper_passes p WHERE p.run_id=?1 AND p.project_id=d.project_id AND p.pass_date=d.pass_date)",[&self.key.run]).map_err(display)?;
+                       (SELECT memory_id FROM keeper_session_memories WHERE run_id=?1 AND session_index=?2 AND shown=1)",params![self.key.run,self.key.index]).map_err(display)? as i64;
+                // Hard deletion removes the memory's slot row without refunding
+                // it. Subtract only the rows actually released by this refusal.
+                if released > 0 {
+                    tx.execute("DELETE FROM keeper_daily_slot_counts AS d WHERE charged_count=?2 AND EXISTS
+                         (SELECT 1 FROM keeper_passes p WHERE p.run_id=?1 AND p.project_id=d.project_id AND p.pass_date=d.pass_date)",params![self.key.run,released]).map_err(display)?;
+                    tx.execute("UPDATE keeper_daily_slot_counts AS d SET charged_count=charged_count-?2 WHERE EXISTS
+                         (SELECT 1 FROM keeper_passes p WHERE p.run_id=?1 AND p.project_id=d.project_id AND p.pass_date=d.pass_date)",params![self.key.run,released]).map_err(display)?;
+                }
                 tx.execute("UPDATE keeper_session_memories SET shown=0 WHERE run_id=?1 AND session_index=?2",params![self.key.run,self.key.index]).map_err(display)?;
             }
             Ok(())

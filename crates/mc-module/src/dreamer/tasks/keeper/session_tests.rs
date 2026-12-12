@@ -748,6 +748,91 @@ async fn account_wait_releases_an_unsent_plan_but_leaves_a_paid_submit_for_final
 }
 
 #[tokio::test]
+async fn keeper_refund_retains_a_charge_detached_by_hard_deletion() {
+    let scratch = tempfile::tempdir().unwrap();
+    let pass = pass(scratch.path(), false).await;
+    let db = store(scratch.path());
+    memory(
+        &db,
+        1,
+        "project",
+        &pass.project,
+        "Previously reviewed rule.",
+    );
+    memory(&db, 2, "project", &pass.project, "Rule to review.");
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO keeper_daily_slots(project_id,pass_date,memory_id) VALUES (?1,?2,1)",
+            params![pass.project, day(10).to_string()],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM memories WHERE id=1", []).unwrap();
+    });
+    let plan = reserve(&db, "refused", &pass.project, &pass.folder, day(10), [2])
+        .unwrap()
+        .remove(0);
+    let client = client(&["p/a"], &[]);
+    client
+        .send_errors
+        .lock()
+        .unwrap()
+        .push_back(crate::dreamer::run::tests::long_account_limit());
+    let end = run_session(&client, db.clone(), pass, plan.key, "aft", options())
+        .await
+        .unwrap();
+    assert!(!end.started);
+    assert!(matches!(end.result, Some(Err(TaskError::AccountWait(..)))));
+    let counts = db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT (SELECT count(*) FROM keeper_daily_slots),
+                    (SELECT COALESCE(sum(charged_count),0) FROM keeper_daily_slot_counts)",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(counts, (0, 1), "slot rows, charges");
+}
+
+#[tokio::test]
+async fn refused_fallback_does_not_refund_an_accepted_send_with_unknown_usage() {
+    use cortexkit_role_llm_runner::send::{SendReply, REASON_HOST_REFUSED};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let pass = pass(scratch.path(), false).await;
+    let db = store(scratch.path());
+    memory(&db, 1, "project", &pass.project, "Current rule.");
+    let plan = reserve(&db, "unknown", &pass.project, &pass.folder, day(10), [1])
+        .unwrap()
+        .remove(0);
+    let client = client(&["p/a", "p/b"], &[Ends::Error("usage not reported")]);
+    let mut accepted = SendReply::new("active");
+    accepted.run_id = Some("run".into());
+    let mut refused = SendReply::new("not_delivered");
+    refused.reason = Some(REASON_HOST_REFUSED.into());
+    *client.send_replies.lock().unwrap() = [accepted, refused].into();
+
+    let end = run_session(&client, db.clone(), pass, plan.key, "aft", options())
+        .await
+        .unwrap();
+    assert_eq!(client.sends.lock().unwrap().len(), 2);
+    assert!(end.started);
+    assert!(matches!(
+        end.result,
+        Some(Err(TaskError::Failed { usage: None, .. }))
+    ));
+    assert_eq!(
+        db.with_connection(|conn| conn.query_row(
+            "SELECT charged_count FROM keeper_daily_slot_counts",
+            [],
+            |row| row.get::<_, i64>(0),
+        ))
+        .unwrap(),
+        1,
+    );
+}
+
+#[tokio::test]
 async fn fallback_sees_only_unjudged_memories_and_carried_facts() {
     let scratch = tempfile::tempdir().unwrap();
     let pass = pass(scratch.path(), false).await;

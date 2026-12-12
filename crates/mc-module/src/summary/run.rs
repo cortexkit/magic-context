@@ -2440,6 +2440,9 @@ async fn send_and_wait_inner<C: RunnerClient>(
             // same refusal forever.
             if reply.reason.as_deref() == Some(cortexkit_role_llm_runner::send::REASON_HOST_REFUSED)
             {
+                if let Some(observed) = reported.as_deref_mut() {
+                    observed.never_delivered = true;
+                }
                 return Err(CallError::HostRefused(
                     format!(
                         "the host refused the {} send; it is not resent (host_refused)",

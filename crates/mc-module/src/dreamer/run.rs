@@ -233,7 +233,22 @@ pub(crate) async fn run_keeper<C: RunnerClient + Router>(
     session: &KeeperSession,
     fence: Option<SendFence<'_>>,
 ) -> Result<TaskReply, TaskError> {
-    run_inner(client, job, None, None, fence, Some(session)).await
+    let mut keeper = KeeperRun {
+        session,
+        can_release_slots: false,
+    };
+    let result = run_inner(client, job, None, None, fence, Some(&mut keeper)).await;
+    if keeper.can_release_slots && result.is_err() {
+        session
+            .never_ran()
+            .map_err(|error| keeper_failure(error, None))?;
+    }
+    result
+}
+
+struct KeeperRun<'a> {
+    session: &'a KeeperSession,
+    can_release_slots: bool,
 }
 
 pub(super) enum LabEnd {
@@ -298,13 +313,13 @@ async fn run_inner<C: RunnerClient + Router>(
     task: Option<&dyn TaskInput>,
     mut lab: Option<&mut LabRun<'_>>,
     fence: Option<SendFence<'_>>,
-    keeper: Option<&KeeperSession>,
+    mut keeper: Option<&mut KeeperRun<'_>>,
 ) -> Result<TaskReply, TaskError> {
     let deadline = lab.as_ref().map_or_else(
         || {
-            keeper.map_or_else(
+            keeper.as_ref().map_or_else(
                 || tokio::time::Instant::now() + RUN_TIMEOUT,
-                |run| run.deadline,
+                |run| run.session.deadline,
             )
         },
         |lab| lab.deadline,
@@ -317,7 +332,7 @@ async fn run_inner<C: RunnerClient + Router>(
     let mut only_request_failures = true;
     let mut reselect = Reselect::default();
     let mut next = None;
-    let keeper_bench = keeper.is_some_and(KeeperSession::is_bench);
+    let keeper_bench = keeper.as_ref().is_some_and(|run| run.session.is_bench());
     let mut selections_left = if keeper_bench { 1 } else { 1 + MAX_FALLBACKS };
     let mut decisions = 0;
     while next.is_some() || selections_left > 0 {
@@ -431,7 +446,8 @@ async fn run_inner<C: RunnerClient + Router>(
             ),
             project_root: Some(job.project_root.to_owned()),
         };
-        if let Some(keeper) = keeper {
+        if let Some(keeper_run) = keeper.as_deref_mut() {
+            let keeper = keeper_run.session;
             if !tokio::time::timeout_at(deadline, client.child_plans(&first_child))
                 .await
                 .unwrap_or(false)
@@ -518,6 +534,22 @@ async fn run_inner<C: RunnerClient + Router>(
             drop(registered);
             let mut reports = Vec::new();
             retain_usage(&mut total, &mut reports, child_id.clone(), spent);
+            let never_ran = matches!(&sent, Ok(Err(SummaryError::NeverRan(_))));
+            let refused_before_model = never_ran
+                || (!observed.accepted && observed.never_delivered)
+                || matches!(&sent, Ok(Err(SummaryError::PackChanged)))
+                || (matches!(&sent, Ok(Err(SummaryError::AccountWait(_))))
+                    && (!observed.accepted
+                        || (observed.terminal_usage
+                            && observed.usage.as_ref().is_some_and(|usage| {
+                                usage.steps == 0 && usage.unreported_steps == 0
+                            }))));
+            // Routing may try another child with the same charged cohort. Keep
+            // that charge if any attempt ran or might have run, even if a later
+            // child refuses the send before doing any work.
+            keeper_run.can_release_slots = (first || keeper_run.can_release_slots)
+                && refused_before_model
+                && !prepared.attempt.called_tool();
             let cancelled = if !observed.finished && !matches!(&sent, Ok(Ok(_))) {
                 tokio::time::timeout(Duration::from_secs(2), async {
                     if let Some(id) = &observed.run_id {
@@ -546,7 +578,6 @@ async fn run_inner<C: RunnerClient + Router>(
                     total,
                 ));
             }
-            let never_ran = matches!(&sent, Ok(Err(SummaryError::NeverRan(_))));
             if observed.accepted
                 && !observed.finished
                 && !cancelled
@@ -562,11 +593,6 @@ async fn run_inner<C: RunnerClient + Router>(
             match sent {
                 Ok(Err(SummaryError::PackChanged)) => {
                     report(Outcome::Cancelled, &reports).await;
-                    if first && !prepared.attempt.called_tool() {
-                        keeper
-                            .never_ran()
-                            .map_err(|error| keeper_failure(error, total))?;
-                    }
                     return Err(TaskError::PackChanged(total));
                 }
                 Ok(Ok(ended)) if !ended.step_capped && !ended.reply.length_capped => {
@@ -594,19 +620,6 @@ async fn run_inner<C: RunnerClient + Router>(
                 }
                 Ok(Err(SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait))) => {
                     report(Outcome::Cancelled, &reports).await;
-                    if first
-                        && !prepared.attempt.called_tool()
-                        && (never_ran
-                            || !observed.accepted
-                            || (observed.terminal_usage
-                                && observed.usage.as_ref().is_some_and(|usage| {
-                                    usage.steps == 0 && usage.unreported_steps == 0
-                                })))
-                    {
-                        keeper
-                            .never_ran()
-                            .map_err(|error| keeper_failure(error, total))?;
-                    }
                     return Err(TaskError::AccountWait(wait, total.map(Box::new)));
                 }
                 Err(_) => {

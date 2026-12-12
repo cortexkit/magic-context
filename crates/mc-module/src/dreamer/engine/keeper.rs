@@ -151,6 +151,10 @@ impl Engine {
         if let Err(error) = self.keeper_pass(&work, &mut end).await {
             end.outcome = "failed".into();
             end.error = Some(error);
+        } else if end.outcome.is_empty() {
+            end.outcome = "nothing_to_do".into();
+            end.error
+                .get_or_insert_with(|| "the keeper found no work to do".into());
         }
         end
     }
@@ -205,6 +209,16 @@ impl Engine {
         }
         close_older_passes(work.db, work.project, active.date)?;
         if session::planned(work.db, &active.run)?.is_empty() {
+            end.error = Some(
+                if session::daily_budget_spent(work.db, work.project, active.date)? {
+                    format!(
+                        "the keeper's review budget for {} is already spent",
+                        active.date
+                    )
+                } else {
+                    "there are no memories ready for keeper review".into()
+                },
+            );
             return finish_pass(work.db, &active.run);
         }
         if pass.lines.shown.is_empty() {
@@ -437,6 +451,7 @@ fn recheck_proposal_watches(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client};
     use chrono::TimeZone;
 
     fn at(day: u32, hour: u32) -> i64 {
@@ -444,6 +459,177 @@ mod tests {
             .with_ymd_and_hms(2026, 12, day, hour, 0, 0)
             .unwrap()
             .timestamp_millis()
+    }
+
+    struct KeeperFixture {
+        _dir: tempfile::TempDir,
+        db: Arc<ContextDb>,
+        engine: Arc<Engine>,
+        settings: Settings,
+        project: String,
+    }
+
+    impl KeeperFixture {
+        fn new(memories: i64) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = crate::dreamer::git_path::canonicalize_for_git(dir.path()).unwrap();
+            let project = format!(
+                "keeper-test-{}",
+                root.file_name().unwrap().to_str().unwrap()
+            );
+            let git = |args: &[&str]| {
+                use crate::dreamer::checkout::{run_git_within, GIT_TIMEOUT};
+                run_git_within(&root, args, GIT_TIMEOUT).unwrap();
+            };
+            git(&["init", "-b", "main"]);
+            git(&[
+                "-c",
+                "user.name=Keeper Test",
+                "-c",
+                "user.email=keeper@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "start keeper test",
+            ]);
+            let db = Arc::new(ContextDb::create_for_tests(&root.join("context.db")).unwrap());
+            db.with_connection(|conn| {
+                let mut insert = conn.prepare(
+                    "INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,
+                       source_type,revision,first_seen_at,created_at,updated_at,last_seen_at)
+                     VALUES (?1,'project',?2,'swe:architecture','ARCHITECTURE',?3,?3,'historian',1,1,1,1,1)",
+                ).unwrap();
+                for id in 1..=memories {
+                    insert.execute(params![id, project, format!("Rule number {id}")]).unwrap();
+                }
+            });
+            let engine = Arc::new(Engine::new("keeper", crate::dreamer::tasks()));
+            let settings = Settings::default();
+            engine.see_project(
+                &db,
+                &project,
+                root.to_str().unwrap(),
+                Arc::new(crate::memory_profile::bundled_swe().unwrap()),
+                &settings,
+                now_ms(),
+            );
+            Self {
+                _dir: dir,
+                db,
+                engine,
+                settings,
+                project,
+            }
+        }
+
+        async fn run(&self, client: &Arc<Client>) -> (String, Option<String>, Option<String>, i64) {
+            let (dispatch, fence) = DispatchFence::observe(client);
+            let (_, id) = self
+                .engine
+                .run_now(
+                    &self.db,
+                    &dispatch,
+                    &self.settings,
+                    &self.project,
+                    KIND,
+                    None,
+                )
+                .unwrap();
+            drop(dispatch);
+            fence.settled(&self.engine).await;
+            self.db.with_connection(|conn| conn.query_row(
+                "SELECT outcome, failure_class, error, input_tokens FROM dream_task_runs WHERE id=?1 AND ended_at IS NOT NULL",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_keeper_sends_release_slots_for_every_cohort() {
+        let fixture = KeeperFixture::new(240);
+        let mut client = Client::new(&["p/a", "p/b"], &[]);
+        client.plans = vec!["ra", "rb"];
+        client.catalog = Ok(vec![("read", &["code.read/v1"])]);
+        for _ in 0..8 {
+            client
+                .send_errors
+                .get_mut()
+                .unwrap()
+                .push_back(crate::client::ClientError::refused(
+                    "fetch_unavailable",
+                    "provider magic-context refused the fetch: invalid_request",
+                ));
+        }
+        let client = Arc::new(client);
+        let (outcome, failure_class, error, tokens) = fixture.run(&client).await;
+        assert_eq!(outcome, "failed");
+        assert_eq!(failure_class.as_deref(), Some("model"));
+        assert!(error.unwrap().contains("fetch_unavailable"));
+        assert_eq!(tokens, 0);
+        assert_eq!(
+            client.sends.lock().unwrap().len(),
+            8,
+            "two routes for each of four cohorts"
+        );
+        fixture.db.with_connection(|conn| {
+            let state: (i64, i64, i64, i64, i64) = conn.query_row(
+                "SELECT (SELECT count(*) FROM keeper_sessions WHERE status='closed' AND facts_json='[]'),
+                        (SELECT count(*) FROM keeper_daily_slots),
+                        (SELECT COALESCE(sum(charged_count),0) FROM keeper_daily_slot_counts),
+                        (SELECT count(*) FROM keeper_verdicts),
+                        (SELECT count(*) FROM keeper_session_memories WHERE shown=1 OR reserved=1)",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            ).unwrap();
+            assert_eq!(state, (4, 0, 0, 0, 0), "closed, charged rows, charged count, verdicts, shown or reserved");
+        });
+    }
+
+    #[tokio::test]
+    async fn keeper_records_nothing_to_do_when_the_daily_review_budget_is_spent() {
+        let fixture = KeeperFixture::new(1);
+        let date = local_date(now_ms());
+        fixture.db.with_connection(|conn| {
+            // Charge other memories, so the eligible memory is held back only by the limit.
+            // Cover midnight between setting up the store and opening the pass.
+            for date in [date, date.succ_opt().unwrap()] {
+                conn.execute(
+                    "INSERT INTO keeper_daily_slots(project_id,pass_date,memory_id)
+                     SELECT ?1,?2,CAST(value AS INTEGER)+2 FROM json_each(?3)",
+                    params![
+                        fixture.project,
+                        date.to_string(),
+                        serde_json::to_string(&(0..240).collect::<Vec<_>>()).unwrap()
+                    ],
+                )
+                .unwrap();
+            }
+        });
+        let client = Arc::new(Client::new(&[], &[]));
+        let (outcome, failure_class, error, tokens) = fixture.run(&client).await;
+        assert_eq!(outcome, "nothing_to_do");
+        assert_eq!(failure_class, None);
+        let (pass_date, charged): (String, i64) = fixture.db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT pass_date, charged_count FROM keeper_passes
+                 JOIN keeper_daily_slot_counts USING (project_id, pass_date)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        });
+        assert_eq!(charged, 240);
+        assert_eq!(
+            error,
+            Some(format!(
+                "the keeper's review budget for {pass_date} is already spent"
+            ))
+        );
+        assert_eq!(tokens, 0);
+        assert!(client.sends.lock().unwrap().is_empty());
+        assert!(client.selects.lock().unwrap().is_empty());
     }
 
     fn assert_keeper_projects(settings: Settings, expected: &[&str]) {
@@ -744,8 +930,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_empty_keeper_pass_yields_a_reask_on_the_next_tick_with_no_model_call() {
-        use crate::dreamer::run::tests::Client;
-
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
         let engine = Arc::new(Engine::new("keeper", Vec::new()));
