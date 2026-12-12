@@ -75,6 +75,7 @@ import {
 import {
 	claimMemories,
 	createWorklineVisibility,
+	recordMemoryAuthorship,
 	resolveBoundWorkline,
 	worklineOwningMemory,
 } from "@magic-context/core/features/magic-context/session-worklines";
@@ -705,6 +706,11 @@ export function createCtxMemoryTool(
 				// session_meta), defeating the whole additive/non-additive split and
 				// busting unrelated projects. Matches OpenCode's write path, which
 				// likewise does no cache invalidation.
+				// Ownership is pinned to the lane this session is on now, so leaving or
+				// changing lanes later does not turn this memory shared.
+				if (boundWorklineForCategories) {
+					recordMemoryAuthorship({ directory: ctx.cwd, sessionId });
+				}
 				return ok(`Saved memory [ID: ${memory.id}] in ${rawCategory}.`);
 			}
 

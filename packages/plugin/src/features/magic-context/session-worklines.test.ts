@@ -9,6 +9,7 @@ import {
     joinWorkline,
     leaveWorkline,
     listWorklines,
+    recordMemoryAuthorship,
     releaseMemories,
     renderWorklineAddendum,
     resolveBoundWorkline,
@@ -376,6 +377,48 @@ describe.serial("session-worklines", () => {
     });
 
     describe("ownership changes and helper", () => {
+        it(
+            "a memory stays with the lane it was written in after its author leaves",
+            store(() => {
+                // Live fire exposed this: cleaning up a test session's binding
+                // silently shared every memory that session had written. Ownership
+                // is pinned at write time, not read from the author's current binding.
+                applyWorkline({
+                    directory: PROJECT,
+                    sessionId: "s-author",
+                    name: "front",
+                    categories: FIVE,
+                });
+                expect(
+                    recordMemoryAuthorship({ directory: PROJECT, sessionId: "s-author" }),
+                ).toContain("Recorded authorship in workline 'front'");
+                const written = memory(31, "s-author");
+                applyWorkline({
+                    directory: PROJECT,
+                    sessionId: "s-other",
+                    name: "engine",
+                    categories: FIVE,
+                });
+                expect(
+                    createWorklineVisibility(resolveBoundWorkline(PROJECT, "s-other"))(written),
+                ).toBe(false);
+                leaveWorkline({ directory: PROJECT, sessionId: "s-author" });
+                expect(resolveBoundWorkline(PROJECT, "s-author")).toBeNull();
+                expect(worklineOwningMemory(PROJECT, written)).toBe("front");
+                expect(
+                    createWorklineVisibility(resolveBoundWorkline(PROJECT, "s-other"))(written),
+                ).toBe(false);
+                expect(
+                    createWorklineVisibility(resolveBoundWorkline(PROJECT, "s-author"))(written),
+                ).toBe(true);
+                // The record is not an obstacle to a deliberate hand-over: an
+                // explicit claim still wins, and a shared author stays shared.
+                expect(
+                    recordMemoryAuthorship({ directory: PROJECT, sessionId: "s-shared" }),
+                ).toContain("not bound");
+                expect(worklineOwningMemory(PROJECT, memory(32, "s-shared"))).toBeNull();
+            }),
+        );
         it(
             "when the author joins another lane its earlier memories follow it",
             store((file) => {

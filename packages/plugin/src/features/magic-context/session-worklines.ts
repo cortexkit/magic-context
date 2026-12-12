@@ -47,6 +47,13 @@ export interface ProjectWorklineEntry {
     bindings: Record<string, string>;
     /** memoryId -> workline name. */
     claims: Record<string, string>;
+    /**
+     * sessionId -> the lane that session was bound to when it last wrote a
+     * memory. Ownership is read from here, not from `bindings`: a session that
+     * later leaves or changes lanes must not turn the memories it already wrote
+     * shared, which would expose a whole lane's work to every other lane.
+     */
+    authorLanes: Record<string, string>;
 }
 
 export interface WorklineStore {
@@ -64,6 +71,7 @@ const EMPTY_ENTRY: ProjectWorklineEntry = {
     worklines: {},
     bindings: {},
     claims: {},
+    authorLanes: {},
 };
 
 /** Tests redirect the single process-wide store file so parallel test files cannot share it. */
@@ -186,6 +194,7 @@ function entryAt(store: WorklineStore, key: string): ProjectWorklineEntry {
         worklines: entry.worklines ?? {},
         bindings: entry.bindings ?? {},
         claims: entry.claims ?? {},
+        authorLanes: entry.authorLanes ?? {},
     };
 }
 
@@ -220,7 +229,7 @@ function entryToWrite(
     const found = resolveProjectEntry(store, directory);
     if (found) return { key: found.key, entry: found.entry };
     const key = worklineProjectKey(directory);
-    return { key, entry: { worklines: {}, bindings: {}, claims: {} } };
+    return { key, entry: { worklines: {}, bindings: {}, claims: {}, authorLanes: {} } };
 }
 
 /**
@@ -440,10 +449,31 @@ function ownerOfMemory(
     entry: ProjectWorklineEntry,
     memory: { id: number; sourceSessionId: string | null },
 ): string | undefined {
-    return (
-        entry.claims[String(memory.id)] ??
-        (memory.sourceSessionId ? entry.bindings[memory.sourceSessionId] : undefined)
-    );
+    // An explicit claim wins; otherwise the lane the author was writing in
+    // when it wrote this memory (recorded at write time), falling back to the
+    // author's current binding for memories written before that record existed.
+    const author = memory.sourceSessionId;
+    if (!author) return entry.claims[String(memory.id)];
+    return entry.claims[String(memory.id)] ?? entry.authorLanes[author] ?? entry.bindings[author];
+}
+
+/**
+ * Record that `sessionId` wrote a memory while on its current lane. Called by
+ * the write path after the memory row exists; a no-op for an unbound session
+ * (its memories are shared) and for a lane that no longer exists.
+ */
+export function recordMemoryAuthorship(args: {
+    directory: string;
+    sessionId: string;
+}): string {
+    const { directory, sessionId } = args;
+    return mutate(directory, (entry) => {
+        const lane = entry.bindings[sessionId];
+        if (!lane || !entry.worklines[lane]) return "This session is not bound to a workline.";
+        if (entry.authorLanes[sessionId] === lane) return "Already recorded.";
+        entry.authorLanes[sessionId] = lane;
+        return `Recorded authorship in workline '${lane}'.`;
+    }).result;
 }
 
 /**
