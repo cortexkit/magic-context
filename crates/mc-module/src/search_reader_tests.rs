@@ -4,7 +4,7 @@
 
 use super::*;
 use serde_json::json;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PROJECT: &str = "dir:search-reader-test";
 
@@ -124,4 +124,50 @@ async fn a_search_waiting_for_the_store_leaves_the_runtime_free() {
         tokio::spawn(async {}).await.unwrap();
     })
     .await;
+}
+
+#[test]
+fn keeper_saturation_leaves_two_readers_for_live_searches() {
+    let (_dir, db, _, _) = store();
+    let wait = Duration::from_secs(2);
+    std::thread::scope(|scope| {
+        let hold_read = |keeper| {
+            let (reached, entered) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let db = &db;
+            scope.spawn(move || {
+                let read = |conn: &rusqlite::Connection| {
+                    assert!(conn.is_readonly("main").unwrap());
+                    let value = conn.query_row("SELECT 7", [], |row| row.get::<_, i64>(0));
+                    reached.send(value.unwrap()).unwrap();
+                    let _ = released.recv();
+                };
+                if keeper {
+                    db.with_keeper_search_reader_until(Instant::now() + wait, |conn, _| read(conn))
+                        .expect("a keeper reader should be available");
+                } else {
+                    db.with_search_reader(|conn, _| read(conn));
+                }
+            });
+            assert_eq!(
+                entered.recv_timeout(wait).expect("reader did not answer"),
+                7
+            );
+            release
+        };
+
+        let keeper = [hold_read(true), hold_read(true)];
+        let excess = db.with_keeper_search_reader_until(
+            Instant::now() + Duration::from_millis(100),
+            |_, _| (),
+        );
+        // Both live reads must answer before any of the four leases are released.
+        let live = [hold_read(false), hold_read(false)];
+        assert!(
+            excess.is_none(),
+            "a third keeper read used a reserved reader"
+        );
+        drop(live);
+        drop(keeper);
+    });
 }

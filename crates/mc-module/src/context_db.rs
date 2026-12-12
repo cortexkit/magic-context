@@ -953,9 +953,10 @@ impl ContextDb {
         })
     }
 
-    /// Wait for a search snapshot until `deadline`, without ever falling
-    /// back to the shared connection. The caller bounds its SQL separately.
-    pub(crate) fn with_search_reader_until<T>(
+    /// Wait until `deadline` for a search reader within the memory keeper's
+    /// quota, without falling back to the shared connection. The caller bounds
+    /// its SQL separately.
+    pub(crate) fn with_keeper_search_reader_until<T>(
         &self,
         deadline: Instant,
         read: impl FnOnce(&mut Connection, &mut crate::search::messages::Coverage) -> T,

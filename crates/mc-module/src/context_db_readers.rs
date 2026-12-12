@@ -24,6 +24,8 @@ use crate::search::messages::Coverage;
 
 /// At most this many read-only connections are open at once.
 const READERS: usize = 4;
+/// Leave two places for live searches when the scheduled memory keeper is busy.
+const KEEPER_READERS: usize = 2;
 /// After a read-only connection could not be opened, searches read on the
 /// shared connection for this long before another one is tried.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -39,6 +41,8 @@ struct Pool {
     idle: Vec<Reader>,
     /// Connections open, idle or in use.
     open: usize,
+    /// Connections leased to or being opened for the memory keeper.
+    keeper_leases: usize,
     retry_at: Option<Instant>,
 }
 
@@ -55,6 +59,7 @@ pub(super) struct Readers {
 pub(super) struct Lease<'a> {
     readers: &'a Readers,
     reader: Option<Reader>,
+    keeper: bool,
 }
 
 impl Lease<'_> {
@@ -72,12 +77,15 @@ impl Lease<'_> {
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         let mut pool = self.readers.lock();
+        pool.keeper_leases -= usize::from(self.keeper);
         match self.reader.take() {
             Some(reader) if reader.conn.is_autocommit() => pool.idle.push(reader),
             _ => pool.open -= 1,
         }
         drop(pool);
-        self.readers.returned.notify_one();
+        // Waking only a keeper waiter could leave a live search asleep while
+        // the memory keeper is still at its cap.
+        self.readers.returned.notify_all();
     }
 }
 
@@ -86,29 +94,31 @@ impl Readers {
         self.pool.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// An idle connection, a new one, or, when [`READERS`] are in use, the
-    /// next one given back. `None` when no connection can be opened or the
-    /// caller's deadline expires while waiting.
-    pub(super) fn lease(&self, path: &Path, deadline: Option<Instant>) -> Option<Lease<'_>> {
+    /// An idle connection, a new one, or the next eligible one given back.
+    /// Memory keeper callers pass a deadline and share at most [`KEEPER_READERS`]
+    /// leases. `None` when no connection can be opened or the deadline expires.
+    pub(super) fn lease(&self, path: &Path, keeper_deadline: Option<Instant>) -> Option<Lease<'_>> {
+        let keeper = keeper_deadline.is_some();
         let mut pool = self.lock();
         loop {
-            if deadline.is_some_and(|at| Instant::now() >= at) {
-                if !pool.idle.is_empty() || pool.open < READERS {
-                    self.returned.notify_one();
-                }
+            if keeper_deadline.is_some_and(|at| Instant::now() >= at) {
                 return None;
             }
-            if let Some(reader) = pool.idle.pop() {
+            let eligible = !keeper || pool.keeper_leases < KEEPER_READERS;
+            if let Some(reader) = eligible.then(|| pool.idle.pop()).flatten() {
+                pool.keeper_leases += usize::from(keeper);
                 return Some(Lease {
                     readers: self,
                     reader: Some(reader),
+                    keeper,
                 });
             }
-            if pool.open < READERS {
+            if eligible && pool.open < READERS {
                 if pool.retry_at.is_some_and(|at| Instant::now() < at) {
                     return None;
                 }
                 pool.open += 1;
+                pool.keeper_leases += usize::from(keeper);
                 drop(pool);
                 let opened = open(path);
                 let mut pool = self.lock();
@@ -121,10 +131,12 @@ impl Readers {
                                 conn,
                                 coverage: Coverage::default(),
                             }),
+                            keeper,
                         })
                     }
                     Err(error) => {
                         pool.open -= 1;
+                        pool.keeper_leases -= usize::from(keeper);
                         if pool.retry_at.is_none() {
                             tracing::info!(
                                 path = %path.display(),
@@ -134,12 +146,12 @@ impl Readers {
                         }
                         pool.retry_at = Some(Instant::now() + RETRY_AFTER);
                         drop(pool);
-                        self.returned.notify_one();
+                        self.returned.notify_all();
                         None
                     }
                 };
             }
-            pool = if let Some(at) = deadline {
+            pool = if let Some(at) = keeper_deadline {
                 self.returned
                     .wait_timeout(pool, at.saturating_duration_since(Instant::now()))
                     .unwrap_or_else(PoisonError::into_inner)

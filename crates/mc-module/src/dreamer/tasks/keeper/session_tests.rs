@@ -1114,7 +1114,7 @@ async fn keeper_history_search_interrupts_sql_and_returns_its_reader() {
         )
     })
     .unwrap();
-    db.with_search_reader_until(
+    db.with_keeper_search_reader_until(
         std::time::Instant::now() + Duration::from_secs(2),
         |conn, _| {
             // Mark this connection so the follow-up read cannot pass on a new one.
@@ -1136,9 +1136,10 @@ async fn keeper_history_search_interrupts_sql_and_returns_its_reader() {
         elapsed < Duration::from_secs(2),
         "SQLite did not stop at the deadline: {elapsed:?}"
     );
-    let read = db.with_search_reader_until(std::time::Instant::now() + timeout, |conn, _| {
-        conn.pragma_query_one::<i64>(None, "cache_size")
-    });
+    let read = db
+        .with_keeper_search_reader_until(std::time::Instant::now() + timeout, |conn, _| {
+            conn.pragma_query_one::<i64>(None, "cache_size")
+        });
     assert_eq!(read.expect("reader was not returned").unwrap(), -1234);
 }
 

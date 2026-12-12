@@ -370,7 +370,7 @@ impl Attempt {
         read: impl FnOnce(&Connection, &mut Coverage) -> Result<T, String>,
     ) -> Result<T, String> {
         self.db
-            .with_search_reader_until(deadline.into_std(), |conn, coverage| {
+            .with_keeper_search_reader_until(deadline.into_std(), |conn, coverage| {
                 frozen::search_until(conn, deadline.into_std(), timed_out, |conn| {
                     read(conn, coverage)
                 })
