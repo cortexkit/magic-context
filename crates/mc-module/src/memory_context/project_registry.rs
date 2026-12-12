@@ -19,11 +19,11 @@ struct Project {
 #[derive(Debug, Deserialize)]
 struct RootRecord {
     root: String,
-    approval: Approval,
+    approval: RootApproval,
 }
 
 #[derive(Debug, Deserialize)]
-struct Approval {
+struct RootApproval {
     state: String,
 }
 
