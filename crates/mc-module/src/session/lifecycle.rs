@@ -332,7 +332,11 @@ impl Session {
 
     /// Change the data the next tool call or summary run sees. The head's
     /// categories change too, but the runner keeps its current request edits
-    /// until a normal rebuild is due.
+    /// until a normal rebuild is due. When `stamped_project` is the project
+    /// the answer names (the route was stamped with it), this also releases,
+    /// in the store, held second-turn stages of any chat in that project
+    /// whose pack or reader no longer match, sending their facts back to the
+    /// backlog with one attempt spent.
     pub(crate) fn apply_project_context(
         &mut self,
         read: u64,
@@ -340,7 +344,9 @@ impl Session {
         stamped_project: Option<&str>,
     ) -> bool {
         self.note_project_read(read);
-        // A folder read can name a project without speaking for its chats.
+        // Only a read made for a route stamped with this project may release
+        // its held stages; an unstamped route's read names the project but
+        // not its pack.
         if let Some((db, project)) = self
             .db
             .as_ref()

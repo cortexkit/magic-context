@@ -2615,8 +2615,9 @@ fn log_pack_release(carrier: &Carrier, refusal: &str, facts: Charged) {
     log_release(&carrier.owner, facts, RELEASED_ON_PACK_CHANGE);
 }
 
-/// A matching stamped project outcome can close the project's stale stages,
-/// even if their owners are quiet. Older project reads cannot release stages.
+/// An outcome whose project equals the stamp its read was made with can close
+/// that project's stale stages, even if their owners are quiet. Older project
+/// reads cannot release stages.
 pub(crate) fn release_on_project_pack(
     db: &ContextDb,
     project: &str,
