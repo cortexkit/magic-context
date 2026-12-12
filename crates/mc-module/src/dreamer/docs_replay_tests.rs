@@ -79,7 +79,7 @@ fn plan(db: &ContextDb, profile: &Profile, project: &str, checkout: &str, from: 
     let task = declaration["id"].as_str().unwrap_or(KIND).to_owned();
     db.with_connection(|conn| {
         store::ensure_schedule(conn, &OwnerKey::project(project), &task, "30 5 * * *", 0)?;
-        maintain_docs::write_commit(conn, project, &task, from)?;
+        maintain_docs::write_commit(conn, project, &task, checkout, from)?;
         conn.execute(
             "UPDATE docs_proposals SET status = 'stale' WHERE project = ?1 AND status = 'pending'",
             [project],
@@ -208,7 +208,7 @@ fn write_requests(args: &Args) -> Value {
         "model": args.model,
     });
     match planned {
-        Planned::Skip(reason) => {
+        Planned::Skip(reason) | Planned::Blocked(reason) => {
             println!("no request: {reason}");
             manifest["skipped"] = json!(reason);
         }

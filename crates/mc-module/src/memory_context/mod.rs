@@ -3,6 +3,7 @@
 //! Ported from the memory-levels card (`crates/mc-module/src/memory_context/`
 //! at `75adf757`).
 
+pub(crate) mod project_registry;
 mod snapshot;
 mod workspace_head;
 pub(crate) use workspace_head::{FleetPlacement, WorkspaceHead};
@@ -88,6 +89,7 @@ pub(crate) async fn read_project<C: RunnerClient>(
             "context.project",
             ContextProjectParams::new(folder.to_owned()),
         ),
+        decode_reply,
     )
     .await
 }
@@ -107,6 +109,7 @@ pub(crate) async fn read_agent<C: RunnerClient>(
             "context.session",
             ContextSessionParams::new(agent.to_owned()),
         ),
+        decode_reply,
     )
     .await
 }
@@ -158,14 +161,15 @@ pub(crate) fn apply_agent(
     }
 }
 
-async fn read_one<C: RunnerClient, T: ContextReply, P: Serialize>(
+async fn read_one<C: RunnerClient, T, P: Serialize>(
     client: &C,
     session: &SessionRef,
     request: Request<P>,
+    decode: fn(&[u8]) -> ContextAnswer<T>,
 ) -> ContextAnswer<T> {
     let body = serde_json::to_vec(&request).expect("context request is JSON");
     match tokio::time::timeout(DEADLINE, client.entorhinal_call(session, body)).await {
-        Ok(Some(Ok(bytes))) => decode_reply(&bytes),
+        Ok(Some(Ok(bytes))) => decode(&bytes),
         Ok(Some(Err(refusal)))
             if !matches!(refusal.code.as_str(), "unknown_module" | "unknown_method") =>
         {

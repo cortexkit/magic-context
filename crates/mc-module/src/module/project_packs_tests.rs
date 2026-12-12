@@ -963,7 +963,7 @@ async fn nightly_checks_only_due_folders_and_forgets_three_consecutive_mismatche
     ))
     .unwrap();
     let wrong = rows[3]["reply"].clone();
-    let (_, root) = module.projects_with_a_session().pop().unwrap();
+    let (_, root) = module.pack_folders_for_sessions().pop().unwrap();
     fixture.folder_reply(&root, Some(wrong.clone()));
     assert!(module
         .learn_dreamer_projects(db, &engine, &settings, now)

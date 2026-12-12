@@ -241,13 +241,17 @@ impl Run {
     /// Each message the run sent. A waiting run also records the wait it
     /// met there, which sent nothing and is not a batch.
     fn batches(&self) -> Vec<Value> {
+        self.batch_records()
+            .into_iter()
+            .filter(|batch| batch["model"].is_string())
+            .collect()
+    }
+
+    fn batch_records(&self) -> Vec<Value> {
         self.batches
             .as_deref()
             .and_then(|json| serde_json::from_str::<Vec<Value>>(json).ok())
             .unwrap_or_default()
-            .into_iter()
-            .filter(|batch| batch["model"].is_string())
-            .collect()
     }
 
     /// The run as the run list shows it.
@@ -470,7 +474,12 @@ impl Replica {
                             run.batches
                                 .as_deref()
                                 .and_then(|json| serde_json::from_str::<Vec<Value>>(json).ok())
-                                .and_then(|batches| batches.last()?["wait_until"].as_i64())
+                                .and_then(|batches| {
+                                    batches
+                                        .iter()
+                                        .rev()
+                                        .find_map(|batch| batch["wait_until"].as_i64())
+                                })
                         })
                 })
                 .flatten();
@@ -549,6 +558,14 @@ impl Replica {
         let changes = changes(conn, run.id, true)?;
         let mut row = run.summary(&changes);
         row["project"] = json!(run.owner);
+        let roots: Vec<_> = run
+            .batch_records()
+            .into_iter()
+            .filter(|batch| batch["root"].is_string())
+            .collect();
+        if !roots.is_empty() {
+            row["root_outcomes"] = Value::Array(roots);
+        }
         row["batches"] = Value::Array(
             run.batches()
                 .into_iter()

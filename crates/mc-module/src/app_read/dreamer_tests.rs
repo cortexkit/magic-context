@@ -507,6 +507,30 @@ fn one_run_shows_its_batches_dropped_proposals_and_changed_memories() {
     );
 }
 
+#[test]
+fn docs_run_detail_exposes_folder_outcomes_separately_from_model_batches() {
+    let fixture = Fixture::new();
+    let roots = json!([
+        {"root": "/projects/one", "outcome": "applied", "error": null},
+        {"root": "/projects/two", "outcome": "skipped", "error": "another folder's proposal is waiting"}
+    ]);
+    let records = json!([
+        {"model": "p/m", "input_tokens": 9, "output_tokens": 8}, roots[0], roots[1]
+    ]);
+    fixture.context().execute(
+        "INSERT INTO dream_task_runs (id, task, kind, level, owner_id, profile, started_at, ended_at, outcome, batches_json)
+         VALUES (90, 'swe:maintain-docs', 'maintain-docs', 'project', ?1, 'memory-swe', 1, 2, 'applied', ?2)",
+        rusqlite::params![PROJECT, records.to_string()],
+    ).unwrap();
+    let result = fixture
+        .replica()
+        .read("dreamer.run", &json!({"id":90}))
+        .unwrap();
+    assert_eq!(result["run"]["root_outcomes"], roots);
+    assert_eq!(result["run"]["batches"].as_array().unwrap().len(), 1);
+    assert_eq!(result["run"]["batches"][0]["model"], "p/m");
+}
+
 pub(crate) fn assert_run_dropped_kinds(
     conn: &Connection,
     task: &str,

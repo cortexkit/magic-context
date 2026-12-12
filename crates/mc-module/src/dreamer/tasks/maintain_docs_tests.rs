@@ -83,7 +83,8 @@ impl Fixture {
     /// the batch is sent.
     pub(crate) fn plan(&self) -> Planned {
         let mut plan = self.with_context(|context| self.task.planned(context).unwrap());
-        let (write, after_write) = plan.take_write(PROJECT, TASK);
+        let (write, after_write) =
+            plan.take_write(PROJECT, TASK, self.repo.path().to_str().unwrap());
         crate::dreamer::task::write_planned_for_tests(&self.db, write, after_write);
         plan.planned
     }
@@ -91,7 +92,7 @@ impl Fixture {
     /// The reason planning held the model back.
     pub(crate) fn skipped(&self) -> String {
         match self.plan() {
-            Planned::Skip(reason) => reason,
+            Planned::Skip(reason) | Planned::Blocked(reason) => reason,
             Planned::Batch(_) => panic!("the run was expected to stop before the model"),
         }
     }
@@ -99,19 +100,31 @@ impl Fixture {
     pub(crate) fn batch(&self) -> Box<DocsBatch> {
         match self.plan() {
             Planned::Batch(batch) => batch,
-            Planned::Skip(reason) => panic!("the run stopped before the model: {reason}"),
+            Planned::Skip(reason) | Planned::Blocked(reason) => {
+                panic!("the run stopped before the model: {reason}")
+            }
         }
     }
 
     pub(crate) fn commit_recorded(&self) -> Option<String> {
         self.db
-            .with_connection(|conn| stored_commit(conn, PROJECT, TASK))
+            .with_connection(|conn| {
+                stored_commit(conn, PROJECT, TASK, self.repo.path().to_str().unwrap())
+            })
             .unwrap()
     }
 
     pub(crate) fn record(&self, commit: &str) {
         self.db
-            .with_connection(|conn| write_commit(conn, PROJECT, TASK, commit))
+            .with_connection(|conn| {
+                write_commit(
+                    conn,
+                    PROJECT,
+                    TASK,
+                    self.repo.path().to_str().unwrap(),
+                    commit,
+                )
+            })
             .unwrap();
     }
 
@@ -300,6 +313,7 @@ fn the_engine_records_why_a_run_sent_nothing() {
         .task
         .skip_reason(&owner)
         .unwrap()
+        .1
         .starts_with("first run:"));
     assert_eq!(fixture.task.skip_reason(&owner), None, "taking clears it");
 }
@@ -380,6 +394,18 @@ fn the_child_reads_the_main_checkout_not_the_worktree_the_session_was_in() {
         id: PROJECT.into(),
         root: worktree.to_str().unwrap().to_owned(),
     };
+    fixture
+        .db
+        .with_connection(|conn| {
+            write_commit(
+                conn,
+                PROJECT,
+                TASK,
+                worktree.to_str().unwrap(),
+                fixture.repo.git(&["rev-parse", "HEAD~1"]).trim(),
+            )
+        })
+        .unwrap();
     let context = TaskContext {
         db: (&fixture.db).into(),
         owner: &owner,
@@ -410,6 +436,32 @@ fn the_run_reads_with_the_reader_tools_for_at_most_sixty_steps() {
 }
 
 // --- Applying an answer ---
+
+#[test]
+fn a_pending_proposal_blocks_other_checkouts_without_moving_their_watermarks() {
+    let first = Fixture::documented();
+    changed(&first);
+    let batch = first.batch();
+    assert_eq!(first.apply(&batch, &replacement()).applied, 1);
+    let proposal = first.pending().unwrap();
+    let other = Fixture::documented();
+    changed(&other);
+    other.with_context(|context| {
+        let plan = first
+            .task
+            .planned(&TaskContext {
+                db: (&first.db).into(),
+                ..*context
+            })
+            .unwrap();
+        let Planned::Blocked(reason) = plan.planned else {
+            panic!("a different checkout must not replace the pending proposal");
+        };
+        assert!(reason.contains(&proposal.checkout));
+        assert!(plan.record.is_none());
+    });
+    assert_eq!(first.pending().unwrap().id, proposal.id);
+}
 
 #[test]
 fn an_answer_becomes_the_pending_proposal_and_moves_the_watermark() {

@@ -75,13 +75,18 @@ impl PassDate {
             let before_next_slot = started
                 .and_then(|at| cron::next_due(&due.schedule, at))
                 .is_some_and(|next| due.next_due_at < next);
-            if date == today || before_next_slot {
+            if folder == root && (date == today || before_next_slot) {
                 return Ok(Self {
                     run,
                     folder: folder.into(),
                     date,
                     resume: true,
                 });
+            }
+            if folder != root {
+                // A retry must not discover lines or reopen planned sessions
+                // in the folder that was replaced in the project registry.
+                close_pass(db, &run)?;
             }
         }
         Ok(Self {
@@ -809,14 +814,21 @@ mod tests {
             .unwrap();
         let pass = PassDate::open(&db, &due, first, "/stored/project", at(10, 2)).unwrap();
         session::reserve(&db, &pass.run, "p", &pass.folder, pass.date, [1]).unwrap();
-        let resumed = PassDate::open(&db, &due, first + 1, "/other/project", at(11, 0)).unwrap();
+        let resumed = PassDate::open(&db, &due, first + 1, "/stored/project", at(11, 0)).unwrap();
         assert!(resumed.resume);
         assert_eq!(
             (resumed.run, resumed.folder, resumed.date),
-            (pass.run, pass.folder, pass.date)
+            (pass.run.clone(), pass.folder, pass.date)
         );
+        let moved = PassDate::open(&db, &due, first + 2, "/other/project", at(11, 0)).unwrap();
+        assert!(
+            !moved.resume,
+            "a retry must not reopen an old registered folder"
+        );
+        assert_eq!(moved.folder, std::path::PathBuf::from("/other/project"));
+        assert!(session::planned(&db, &pass.run).unwrap().is_empty());
         due.next_due_at = at(11, 2);
-        let next = PassDate::open(&db, &due, first + 2, "/other/project", at(11, 2)).unwrap();
+        let next = PassDate::open(&db, &due, first + 3, "/other/project", at(11, 2)).unwrap();
         assert!(!next.resume);
         assert_eq!(next.date, local_date(at(11, 2)));
     }

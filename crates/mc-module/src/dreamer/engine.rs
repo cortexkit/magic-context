@@ -48,6 +48,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 mod keeper;
 #[path = "engine/pack_round.rs"]
 mod pack_round;
+#[path = "engine/roots.rs"]
+mod roots;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -61,10 +63,12 @@ use super::task::{Batch, Owner, PlanningWrite, ReadStore, RunPlan, Task, TaskCon
 use super::{restart, tasks};
 use crate::client::RunnerClient;
 use crate::context_db::ContextDb;
+use crate::memory_context::project_registry::RegisteredRoots;
 use crate::memory_profile::Profile;
 use crate::routing::{Router, DREAM_DEMANDS};
 use crate::summary::account_wait::ROUTING_NOT_READY;
 use crate::workspace_members::{Lookup, WorkspaceMembers};
+use roots::RootProgress;
 
 /// How long a lock lasts without renewal: longer than one model batch.
 /// A stalled writer can still be alive when its lock expires.
@@ -266,8 +270,8 @@ impl Settings {
     }
 }
 
-/// A project seen in this process: where its files are, and the profile its
-/// tasks come from.
+/// A project seen in this process, its runner folder for tasks that read
+/// no code, and the profile its tasks come from.
 #[derive(Clone)]
 struct Project {
     root: String,
@@ -298,6 +302,7 @@ pub struct Engine {
     recovery: Mutex<StartupRecovery>,
     tasks: Vec<Box<dyn Task>>,
     projects: Mutex<HashMap<String, Project>>,
+    roots: Mutex<roots::Registry>,
     /// Where the person's own tasks run ([`Task::global`]): the first project
     /// seen in this process whose profile declares one, by id, with its
     /// folder and profile. Those tasks read no project files, but a runner
@@ -352,7 +357,7 @@ impl Engine {
     /// holders when they share the store across process namespaces.
     pub(crate) fn for_process(tasks: Vec<Box<dyn Task>>) -> Self {
         static HOLDER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        Self::new(
+        Self::with_holder(
             HOLDER
                 .get_or_init(|| process_holder(std::process::id()))
                 .clone(),
@@ -362,13 +367,22 @@ impl Engine {
 
     /// An engine whose runs open no lease until [`Self::with_leases`] gives
     /// it Entorhinal: until then every run is skipped as unanswered.
+    #[cfg(test)]
     pub fn new(holder: impl Into<String>, tasks: Vec<Box<dyn Task>>) -> Self {
+        let mut engine = Self::with_holder(holder, tasks);
+        // Standalone task and replay fixtures supply their checkout directly.
+        engine.roots.get_mut().unwrap().fixture = true;
+        engine
+    }
+
+    fn with_holder(holder: impl Into<String>, tasks: Vec<Box<dyn Task>>) -> Self {
         Self {
             holder: holder.into(),
             pid: std::process::id(),
             recovery: Mutex::default(),
             tasks,
             projects: Mutex::default(),
+            roots: Mutex::default(),
             global: Mutex::default(),
             workspaces: Mutex::default(),
             refused: Mutex::default(),
@@ -382,6 +396,11 @@ impl Engine {
             clock: lease::system_clock(),
             runtimes: std::sync::OnceLock::new(),
         }
+    }
+
+    pub(crate) async fn refresh_registry_roots(&self, client: &impl RunnerClient) {
+        let answer = crate::memory_context::project_registry::read(client).await;
+        self.roots.lock().expect("dreamer roots").replace(answer);
     }
 
     /// The engine with `leases` as where its runs open their role leases.
@@ -1527,6 +1546,7 @@ impl Engine {
                         &locks,
                         None,
                         &leases,
+                        &RootProgress::default(),
                     )
                     .await;
                 (Some(run_id), end)
@@ -1673,15 +1693,16 @@ impl Engine {
             });
             return;
         }
-        if let Some(missing) = folder_missing(root).or_else(|| missing_evidence(&declaration, root))
-        {
-            settle(Settled::Skipped { reason: missing });
-            return;
-        }
-        // A task that reads code needs a tool provider to read it with.
-        // Without one it can't run on this stack, and is skipped the same way
-        // as a task whose project folder is missing.
-        let reader = match reader_for(client, &kind, root).await {
+        let roots = match self.task_roots(carrier, &kind, root, true) {
+            Ok(roots) => roots,
+            Err(reason) => {
+                settle(Settled::Skipped { reason });
+                return;
+            }
+        };
+        // Check a single-folder task before recording a run. Docs record a
+        // separate outcome for each folder, including those they can't read.
+        let reader = match roots.reader(client, &kind, &declaration).await {
             Ok(reader) => reader,
             Err(missing) => {
                 settle(Settled::Skipped { reason: missing });
@@ -1759,7 +1780,7 @@ impl Engine {
         let (run, end) = match begin_run(db, &due, &kind, profile, Some((&self.holder, self.pid))) {
             Ok(run_id) => {
                 let end = self
-                    .run_task(
+                    .run_for_roots(
                         db,
                         client,
                         settings,
@@ -1767,7 +1788,7 @@ impl Engine {
                         carrier,
                         &kind,
                         &declaration,
-                        root,
+                        &roots,
                         profile,
                         run_id,
                         members.as_deref(),
@@ -1888,8 +1909,9 @@ impl Engine {
             "waiting" => Settled::Waiting {
                 until: end
                     .batches
-                    .last()
-                    .and_then(|batch| batch["wait_until"].as_i64())
+                    .iter()
+                    .rev()
+                    .find_map(|batch| batch["wait_until"].as_i64())
                     .unwrap_or_else(|| now_ms() + 5 * 60_000),
                 reason: end.error.clone().unwrap_or_default(),
             },
@@ -2001,11 +2023,9 @@ impl Engine {
             })
             .map_err(|error| RunNowRefused::Store(error.to_string()))?
             .ok_or(RunNowRefused::NotScheduled)?;
-        if let Some(missing) =
-            folder_missing(&root).or_else(|| missing_evidence(declaration, &root))
-        {
-            return Err(RunNowRefused::Evidence(missing));
-        }
+        self.task_roots(project, kind, &root, false)
+            .and_then(|roots| roots.check_evidence(declaration))
+            .map_err(RunNowRefused::Evidence)?;
         let held = db
             .with_connection(|conn| store::lock_holder(conn, &owner, now))
             .map_err(|error| RunNowRefused::Store(error.to_string()))?;
@@ -2047,6 +2067,9 @@ impl Engine {
             .find(|declaration| declaration["id"].as_str() == Some(due.task.as_str()))
             .cloned()
             .ok_or(RunNowRefused::NotDeclared)?;
+        let roots = self
+            .task_roots(project, kind, &root, false)
+            .map_err(RunNowRefused::Evidence)?;
         if !self
             .running
             .lock()
@@ -2145,11 +2168,11 @@ impl Engine {
                 .await
                 .ok()
                 .flatten();
-            let end = match reader_for(&*client, &kind, &root).await {
+            let end = match roots.reader(&*client, &kind, &declaration).await {
                 Ok(reader) => match engine.take_leases(std::slice::from_ref(&due.owner)).await {
                     Ok(leases) => {
                         let end = engine
-                            .run_task(
+                            .run_for_roots(
                                 &db,
                                 &*client,
                                 &settings,
@@ -2157,7 +2180,7 @@ impl Engine {
                                 &due.owner.owner_id,
                                 &kind,
                                 &declaration,
-                                &root,
+                                &roots,
                                 &profile,
                                 run_id,
                                 members.as_deref(),
@@ -2214,6 +2237,7 @@ impl Engine {
         locks: &[OwnerKey],
         reader: Option<&str>,
         leases: &[Lease],
+        progress: &RootProgress,
     ) -> RunEnd {
         if kind == keeper::KIND {
             return self
@@ -2364,8 +2388,12 @@ impl Engine {
         match batches {
             Ok(batches) if batches.is_empty() => {
                 end.outcome = "nothing_to_do".into();
-                // A gate that held the model back says why on the run.
-                end.error = end.error.or_else(|| task.skip_reason(&owner));
+                if end.error.is_none() {
+                    if let Some((outcome, reason)) = task.skip_reason(&owner) {
+                        end.outcome = outcome.into();
+                        end.error = Some(reason);
+                    }
+                }
             }
             Ok(batches) => {
                 self.send_batches(
@@ -2382,6 +2410,7 @@ impl Engine {
                     (&profile.digest, visibility_generation),
                     batches,
                     leases,
+                    progress,
                     &mut end,
                 )
                 .await
@@ -2447,6 +2476,7 @@ impl Engine {
         authority: (&str, u64),
         mut batches: Vec<Box<dyn Batch>>,
         leases: &[Lease],
+        progress: &RootProgress,
         end: &mut RunEnd,
     ) {
         // The pack that built these inputs may no longer be the one checked
@@ -2515,6 +2545,8 @@ impl Engine {
                 return;
             }
             let used = carried
+                .saturating_add(progress.input)
+                .saturating_add(progress.output)
                 .saturating_add(end.input_tokens)
                 .saturating_add(end.output_tokens);
             if used >= settings.budget_tokens {
@@ -2556,7 +2588,7 @@ impl Engine {
             };
             let job = TaskRun {
                 demand,
-                run_id: &format!("{name}.{index}"),
+                run_id: &format!("{name}.{}", progress.batches + index),
                 project_root: batch.folder().unwrap_or(root),
                 reader,
                 remaining_tokens: settings.budget_tokens - used,
@@ -2591,8 +2623,14 @@ impl Engine {
                             conn,
                             run_id,
                             &self.holder,
-                            end.input_tokens.saturating_add(input),
-                            end.output_tokens.saturating_add(output),
+                            progress
+                                .input
+                                .saturating_add(end.input_tokens)
+                                .saturating_add(input),
+                            progress
+                                .output
+                                .saturating_add(end.output_tokens)
+                                .saturating_add(output),
                             now_ms(),
                         )
                     })
@@ -3156,3 +3194,7 @@ mod planning_tests;
 #[cfg(test)]
 #[path = "engine_retire_tests.rs"]
 mod retire_tests;
+
+#[cfg(test)]
+#[path = "engine_roots_tests.rs"]
+mod roots_tests;

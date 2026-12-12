@@ -1,0 +1,275 @@
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Registry {
+    answer: Option<Result<RegisteredRoots, String>>,
+    reported: HashMap<(String, String), String>,
+    #[cfg(test)]
+    pub(super) fixture: bool,
+}
+
+pub(super) enum TaskRoots {
+    One(String),
+    Docs(Vec<String>),
+}
+
+/// Work already done at earlier roots of one run, so docs share a budget
+/// and no two roots use the same child identifier.
+#[derive(Default)]
+pub(super) struct RootProgress {
+    pub input: u64,
+    pub output: u64,
+    pub batches: usize,
+}
+
+impl TaskRoots {
+    pub(super) fn check_evidence(&self, declaration: &Value) -> Result<(), String> {
+        match self {
+            Self::One(root) => check_folder(root, declaration),
+            Self::Docs(_) => Ok(()),
+        }
+    }
+
+    pub(super) async fn reader<C: RunnerClient>(
+        &self,
+        client: &C,
+        kind: &str,
+        declaration: &Value,
+    ) -> Result<Option<String>, String> {
+        self.check_evidence(declaration)?;
+        match self {
+            Self::One(root) => reader_for(client, kind, root).await,
+            Self::Docs(_) => Ok(None),
+        }
+    }
+}
+
+fn check_folder(root: &str, declaration: &Value) -> Result<(), String> {
+    folder_missing(root)
+        .or_else(|| missing_evidence(declaration, root))
+        .map_or(Ok(()), Err)
+}
+
+impl Registry {
+    pub(super) fn replace(&mut self, answer: Result<RegisteredRoots, String>) {
+        self.reported.retain(|(project, kind), previous| {
+            Self::approved(&answer, project, kind).is_err_and(|reason| reason == *previous)
+        });
+        self.answer = Some(answer);
+    }
+
+    pub(super) fn select(
+        &self,
+        project: &str,
+        kind: &str,
+        runner_folder: &str,
+    ) -> Result<TaskRoots, String> {
+        if !demand(kind).is_some_and(|demand| demand.reads_code) {
+            return Ok(TaskRoots::One(runner_folder.to_owned()));
+        }
+        match &self.answer {
+            Some(answer) => Self::approved(answer, project, kind),
+            #[cfg(test)]
+            None if self.fixture => Ok(TaskRoots::One(runner_folder.to_owned())),
+            None => Err("Agents and Projects has not listed registered folders yet".into()),
+        }
+    }
+
+    fn approved(
+        answer: &Result<RegisteredRoots, String>,
+        project: &str,
+        kind: &str,
+    ) -> Result<TaskRoots, String> {
+        let roots = answer.as_ref().map_err(Clone::clone)?.for_project(project);
+        if kind == tasks::maintain_docs::KIND && !roots.is_empty() {
+            return Ok(TaskRoots::Docs(roots.to_vec()));
+        }
+        match roots {
+            [root] => Ok(TaskRoots::One(root.clone())),
+            [] => Err("this project has no approved folders".into()),
+            _ => Err(format!(
+                "this project has {} approved folders; {kind} runs only for projects with one approved folder",
+                roots.len()
+            )),
+        }
+    }
+
+    pub(super) fn first_skip(&mut self, project: &str, kind: &str, reason: &str) -> bool {
+        let previous = self
+            .reported
+            .insert((project.into(), kind.into()), reason.into());
+        previous.as_deref() != Some(reason)
+    }
+}
+
+impl Engine {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_for_roots<C: RunnerClient + Router>(
+        self: &Arc<Self>,
+        db: &Arc<ContextDb>,
+        client: &C,
+        settings: &Settings,
+        due: &store::Due,
+        carrier: &str,
+        kind: &str,
+        declaration: &Value,
+        roots: &TaskRoots,
+        profile: &Profile,
+        run_id: i64,
+        workspace: Option<&WorkspaceMembers>,
+        locks: &[OwnerKey],
+        reader: Option<&str>,
+        leases: &[Lease],
+    ) -> RunEnd {
+        let folders = match roots {
+            TaskRoots::One(root) => {
+                return self
+                    .run_task(
+                        db,
+                        client,
+                        settings,
+                        due,
+                        carrier,
+                        kind,
+                        declaration,
+                        root,
+                        profile,
+                        run_id,
+                        workspace,
+                        locks,
+                        reader,
+                        leases,
+                        &RootProgress::default(),
+                    )
+                    .await;
+            }
+            TaskRoots::Docs(folders) => folders,
+        };
+        let mut end = RunEnd::default();
+        let mut stopped = None;
+        for root in folders {
+            let progress = RootProgress {
+                input: end.input_tokens,
+                output: end.output_tokens,
+                batches: end.batches.len(),
+            };
+            let evidence = match &stopped {
+                Some(reason) => Err(format!("the run stopped before this folder: {reason}")),
+                None => match check_folder(root, declaration) {
+                    Ok(()) => reader_for(client, kind, root).await,
+                    Err(reason) => Err(reason),
+                },
+            };
+            let folder_end = match evidence {
+                Ok(reader) => {
+                    self.run_task(
+                        db,
+                        client,
+                        settings,
+                        due,
+                        carrier,
+                        kind,
+                        declaration,
+                        root,
+                        profile,
+                        run_id,
+                        workspace,
+                        locks,
+                        reader.as_deref(),
+                        leases,
+                        &progress,
+                    )
+                    .await
+                }
+                Err(reason) => RunEnd {
+                    outcome: "skipped".into(),
+                    error: Some(reason),
+                    ..RunEnd::default()
+                },
+            };
+            if matches!(
+                folder_end.outcome.as_str(),
+                "waiting"
+                    | "lock_lost"
+                    | "lease_lost"
+                    | "handed_back"
+                    | "budget_stopped"
+                    | "pack_changed"
+            ) {
+                stopped = Some(
+                    folder_end
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| folder_end.outcome.clone()),
+                );
+            }
+            record_folder_end(&mut end, folder_end, due, run_id, root);
+        }
+        end
+    }
+
+    pub(super) fn task_roots(
+        &self,
+        project: &str,
+        kind: &str,
+        runner_folder: &str,
+        log_skip: bool,
+    ) -> Result<TaskRoots, String> {
+        let mut registry = self.roots.lock().expect("dreamer roots");
+        let selected = registry.select(project, kind, runner_folder);
+        if let Err(reason) = &selected {
+            if log_skip && registry.first_skip(project, kind, reason) {
+                tracing::info!(
+                    %project,
+                    task = %kind,
+                    %reason,
+                    "ck-mc: dreamer: skipped checkout work for a project"
+                );
+            }
+        }
+        selected
+    }
+}
+
+fn record_folder_end(
+    end: &mut RunEnd,
+    mut folder: RunEnd,
+    due: &store::Due,
+    run_id: i64,
+    root: &str,
+) {
+    tracing::info!(
+        %run_id,
+        project = %due.owner.owner_id,
+        %root,
+        outcome = %folder.outcome,
+        reason = %folder.error.as_deref().unwrap_or_default(),
+        "ck-mc: dreamer: docs maintenance ended for a registered folder"
+    );
+    end.batches.append(&mut folder.batches);
+    end.batches.push(json!({
+        "root": root,
+        "outcome": folder.outcome,
+        "error": folder.error,
+    }));
+    end.input_tokens += folder.input_tokens;
+    end.output_tokens += folder.output_tokens;
+    end.proposed += folder.proposed;
+    end.applied += folder.applied;
+    end.dropped.append(&mut folder.dropped);
+    // A folder's failure must not hide an account wait or a lost lock.
+    // Ordinary successes still count even when another folder had no work.
+    let priority = |outcome: &str| match outcome {
+        "" => 0,
+        "skipped" => 1,
+        "nothing_to_do" => 2,
+        "applied" => 3,
+        "failed" => 4,
+        _ => 5,
+    };
+    if priority(&folder.outcome) > priority(&end.outcome) {
+        end.outcome = folder.outcome;
+        end.failure_class = folder.failure_class;
+        end.error = folder.error;
+    }
+}

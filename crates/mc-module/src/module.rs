@@ -2180,6 +2180,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         settings: &crate::dreamer::engine::Settings,
         now: i64,
     ) -> std::collections::BTreeSet<String> {
+        engine
+            .refresh_registry_roots(self.inner.client.as_ref())
+            .await;
         engine.retain_projects(settings);
         let due = match engine.due_packs(db, settings, now) {
             Ok(due) => due,
@@ -2188,11 +2191,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 return Default::default();
             }
         };
-        // Finding a project's checkout runs git, so keep it off the async threads.
+        // Finding the pack lookup folder can run git, so keep it off the async threads.
         let module = self.clone();
-        let projects = tokio::task::spawn_blocking(move || module.projects_with_a_session())
+        let projects = tokio::task::spawn_blocking(move || module.pack_folders_for_sessions())
             .await
-            .expect("finding the dreamer's project folders");
+            .expect("finding the dreamer's pack lookup folders");
         let projects: Vec<_> = {
             let mut folders = self.inner.dreamer_folders.lock().expect("dreamer folders");
             folders
@@ -2275,14 +2278,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         checked
     }
 
-    /// Each project with a session set up in this process, with the folder
-    /// its dreamer tasks run in. The folder is chosen again on every call
-    /// from the folders of all the project's sessions
-    /// ([`crate::dreamer::branches::project_folder`]): the main checkout of
-    /// their repository, rather than the folder of whichever session comes
-    /// first, which may be an agent's task checkout deleted since. Each call
-    /// runs git once per distinct folder.
-    fn projects_with_a_session(&self) -> Vec<(String, String)> {
+    /// Each project with a session set up in this process, with a folder to
+    /// look up its memory pack and workspace and host tasks that read no code.
+    /// Prefer a main checkout to a chat's temporary worktree. This folder does
+    /// not authorize any task to read a checkout.
+    fn pack_folders_for_sessions(&self) -> Vec<(String, String)> {
         let mut projects: std::collections::BTreeMap<String, Vec<(SessionRef, String)>> =
             std::collections::BTreeMap::new();
         for (session, project) in self

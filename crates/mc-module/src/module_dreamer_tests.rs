@@ -1,4 +1,4 @@
-//! The folder the dreamer runs a project's tasks in: the main checkout of
+//! The folder for the dreamer's pack lookup and tasks that read no code: the main checkout of
 //! the repository its sessions' folders are in, chosen again on every round,
 //! so a session's folder that was deleted is never used.
 
@@ -29,10 +29,10 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 /// A project whose first session by key worked in an agent's task checkout
-/// that has since been removed runs its tasks in the repository's main
+/// that has since been removed can still look up its pack in the repository's main
 /// checkout, found through the folder of a session that still exists.
 #[tokio::test]
-async fn a_project_runs_in_its_main_checkout_not_in_a_removed_task_checkout() {
+async fn pack_lookup_uses_the_main_checkout_not_a_removed_task_checkout() {
     let repo = Repo::on("master", &[("a.rs", "one\n")]);
     let (_task_outer, task) = repo.worktree("task");
     let (_outer, feature) = repo.worktree("feature");
@@ -40,7 +40,7 @@ async fn a_project_runs_in_its_main_checkout_not_in_a_removed_task_checkout() {
     record(&module, "a-task", "pj", &task);
     record(&module, "b-head", "pj", &feature);
     repo.git(&["worktree", "remove", "--force", task.to_str().unwrap()]);
-    let projects = module.projects_with_a_session();
+    let projects = module.pack_folders_for_sessions();
     assert_eq!(projects.len(), 1);
     let (project, folder) = &projects[0];
     assert_eq!(project, "pj");
@@ -60,7 +60,7 @@ async fn a_folder_deleted_between_rounds_is_not_chosen_again() {
     let module = module();
     record(&module, "s1", "pj", first.path());
     record(&module, "s2", "pj", second.path());
-    let folder = |module: &Module<Client>| module.projects_with_a_session()[0].1.clone();
+    let folder = |module: &Module<Client>| module.pack_folders_for_sessions()[0].1.clone();
     let chosen = canonical(Path::new(&folder(&module)));
     let (chosen_repo, other) = if chosen == canonical(first.path()) {
         (first, second)

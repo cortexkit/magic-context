@@ -1101,6 +1101,7 @@ async fn nightly_restart_pause_is_cancelled_at_the_same_deadline_as_an_active_ru
                 std::slice::from_ref(&owner),
                 None,
                 &[],
+                &RootProgress::default(),
             )
             .await;
         engine.finish_due(&db, &due, Some(run_id), &end);

@@ -235,8 +235,9 @@ pub(crate) trait Task: Send + Sync {
     }
     /// Why the run that just planned for `owner` sends nothing, when its
     /// planning ended on a reason worth recording with the run (a gate that
-    /// held the model back). Taking it clears it. The default has none.
-    fn skip_reason(&self, owner: &Owner) -> Option<String> {
+    /// held the model back), with the outcome to record. Taking it clears
+    /// it. The default has none.
+    fn skip_reason(&self, owner: &Owner) -> Option<(&'static str, String)> {
         let _ = owner;
         None
     }
