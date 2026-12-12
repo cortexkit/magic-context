@@ -62,6 +62,7 @@ pub(crate) fn original(text: &str) -> Cow<'_, str> {
     }
 }
 
+// Original U+2063 characters are indistinguishable from inserted separators.
 pub(crate) fn restore(mut text: String) -> String {
     if text.contains(SEPARATOR) {
         text.retain(|ch| ch != SEPARATOR);

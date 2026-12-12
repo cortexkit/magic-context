@@ -125,7 +125,8 @@ pub(crate) fn migrated_copy(from: &Path, to: &Path) -> i64 {
         )
         .expect("copy the store");
     drop(source);
-    let mut copy = Connection::open(to).expect("open the copy");
+    let mut copy =
+        crate::sqlite_checkpoint::open_context(to, Default::default()).expect("open the copy");
     let found = live_schema_version(&copy).expect("schema version");
     if found < i64::from(SCHEMA_VERSION) {
         assert_eq!(

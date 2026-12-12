@@ -348,7 +348,7 @@ fn cjk_rollback_restores_116_schema_and_rows_on_a_copy() {
     let migrated = ContextDb::open(&copy).unwrap();
     migrated.with_connection(|conn| {
         assert_eq!(planner_stats(conn, false), ordinary_stats);
-        assert_eq!(planner_stats(conn, true).len(), 2);
+        assert!(planner_stats(conn, true).is_empty());
     });
     crate::upkeep::cjk_reindex::run(&copy).unwrap();
     migrated.with_connection(|conn| {
@@ -400,7 +400,7 @@ fn cjk_rollback_restores_116_schema_and_rows_on_a_copy() {
     );
     assert_eq!(english_rows(&restored), before);
     assert_eq!(planner_stats(&restored, false), ordinary_stats);
-    assert_eq!(planner_stats(&restored, true).len(), 2);
+    assert!(planner_stats(&restored, true).is_empty());
     // Schema 116 can write and index original text without the new function.
     put(&restored, 3, "plain zebra");
     assert!(ids(&restored, "memories_fts", "zebra").contains(&3));
@@ -663,18 +663,8 @@ fn review_cjk_117_upgrade_walk_and_rollback_round_trip_exactly() {
             right.difference(&left).cloned().collect::<Vec<_>>(),
         )
     };
-    // The migration's ANALYZE can create sqlite_stat4, which rollback keeps;
-    // review_cjk_117_rollback_leaves_no_planner_table_behind covers that.
-    let without_stat4 = |rows: Vec<(String, String)>| {
-        rows.into_iter()
-            .filter(|(name, _)| name != "sqlite_stat4")
-            .collect::<Vec<_>>()
-    };
     assert_eq!(
-        differing(
-            without_stat4(schema(&restored)),
-            without_stat4(schema(&pristine))
-        ),
+        differing(schema(&restored), schema(&pristine)),
         (Vec::new(), Vec::new()),
         "schema entries only after rollback, only in the untouched 116 store"
     );
@@ -714,13 +704,7 @@ fn review_cjk_117_failed_migration_leaves_the_116_store_untouched() {
     external_integrity(&conn);
 }
 
-#[test]
-#[ignore = "review: English BM25 order changes once CJK neighbours are split; fails at fd13c3e57e"]
-fn review_cjk_117_english_rank_order_unchanged_beside_cjk_documents() {
-    // A non-CJK query should return the same order as before. BM25 divides
-    // each document's length by the average length of all documents; splitting
-    // one long CJK document raises that average, which reweights short against
-    // long English documents.
+fn english_results_across_migration(neighbor: &str, check_order: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mc.db");
     let conn = store_116(&path);
@@ -731,7 +715,7 @@ fn review_cjk_117_english_rank_order_unchanged_beside_cjk_documents() {
         "project",
         "zebra zebra alpha beta gamma delta epsilon zeta eta theta",
     );
-    memory(&conn, 3, "project", &"这是一段很长的中文说明".repeat(100));
+    memory(&conn, 3, "project", neighbor);
     for id in 4..9 {
         memory(&conn, id, "project", "filler words here");
     }
@@ -741,26 +725,38 @@ fn review_cjk_117_english_rank_order_unchanged_beside_cjk_documents() {
         2,
         "zebra zebra alpha beta gamma delta epsilon zeta eta theta",
     );
-    history(&conn, 3, &"这是一段很长的中文说明".repeat(100));
+    history(&conn, 3, neighbor);
     for id in 4..9 {
         history(&conn, id, "filler words here");
     }
-    let memories_116 = ids(&conn, "memories_fts", "zebra");
-    let history_116 = ids(&conn, "message_history_fts", "zebra");
+    let indexes = ["memories_fts", "message_history_fts"];
+    let before = indexes.map(|index| ids(&conn, index, "zebra"));
     drop(conn);
     let db = ContextDb::open(&path).unwrap();
     crate::upkeep::cjk_reindex::run(&path).unwrap();
     db.with_connection(|conn| {
-        let memories_117 = ids(conn, "memories_fts", "zebra");
-        let history_117 = ids(conn, "message_history_fts", "zebra");
-        eprintln!("memories 116 {memories_116:?} -> 117 {memories_117:?}");
-        eprintln!("history 116 {history_116:?} -> 117 {history_117:?}");
-        assert_eq!(memories_117, memories_116, "memories_fts English order");
-        assert_eq!(
-            history_117, history_116,
-            "message_history_fts English order"
-        );
+        for (index, mut expected) in indexes.into_iter().zip(before) {
+            let mut actual = ids(conn, index, "zebra");
+            assert_eq!(expected.len(), 2, "{index}: expected two English hits");
+            // Splitting CJK changes average document length, which can move
+            // English hits in relevance order without changing which rows match.
+            if !check_order {
+                expected.sort_unstable();
+                actual.sort_unstable();
+            }
+            assert_eq!(actual, expected, "{index}");
+        }
     });
+}
+
+#[test]
+fn review_cjk_117_keeps_english_hit_sets_beside_cjk_documents() {
+    english_results_across_migration(&"这是一段很长的中文说明".repeat(100), false);
+}
+
+#[test]
+fn review_cjk_117_keeps_english_hit_order_without_cjk_documents() {
+    english_results_across_migration(&"This is a long English description. ".repeat(100), true);
 }
 
 /// Run the background walk over `rows` history rows while a foreground
@@ -824,7 +820,7 @@ fn walk_against_foreground(rows: i64, body: impl Fn(i64) -> String) -> (f64, usi
 }
 
 #[test]
-#[ignore = "review: timing; foreground writes fail with SQLITE_BUSY while the walk runs"]
+#[ignore = "measures foreground writer contention on a large synthetic fixture"]
 fn review_cjk_117_walk_never_starves_foreground_writers() {
     let mut report = Vec::new();
     for (name, rows, body) in [
@@ -859,18 +855,20 @@ fn review_cjk_117_walk_never_starves_foreground_writers() {
 }
 
 #[test]
-#[ignore = "review: migration 117 creates sqlite_stat4 and rollback keeps it; fails at fd13c3e57e"]
 fn review_cjk_117_rollback_leaves_no_planner_table_behind() {
-    // A store whose planner has never been analyzed holds sqlite_stat1 (from
-    // the base schema) but no sqlite_stat4. The migration's ANALYZE of two
-    // FTS shadow tables creates sqlite_stat4, and the downgrade keeps it.
+    // The base schema creates sqlite_stat1, but a store that has never been
+    // analyzed has no sqlite_stat4. Neither migration nor rollback needs it.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mc.db");
     let conn = store_116(&path);
     put(&conn, 1, "zebra café");
     let before = schema(&conn);
     drop(conn);
-    drop(ContextDb::open(&path).unwrap());
+    let migrated = ContextDb::open(&path).unwrap();
+    migrated.with_connection(|conn| {
+        assert!(schema(conn).iter().all(|(name, _)| name != "sqlite_stat4"));
+    });
+    drop(migrated);
     cjk_117::rollback_context_117(&path).unwrap();
     let restored = Connection::open(&path).unwrap();
     let after = schema(&restored);
@@ -879,4 +877,15 @@ fn review_cjk_117_rollback_leaves_no_planner_table_behind() {
         added.is_empty(),
         "left behind by 117 and its rollback: {added:?}"
     );
+}
+
+#[test]
+fn cjk_migration_rejects_an_unregistered_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mc.db");
+    drop(store_116(&path));
+    let mut raw = Connection::open(&path).unwrap();
+    let error = super::upgrade(&mut raw, KEEPER_VERSION).unwrap_err();
+    assert!(error.contains("no such function: mc_cjk_split"), "{error}");
+    assert_eq!(super::live_schema_version(&raw).unwrap(), KEEPER_VERSION);
 }

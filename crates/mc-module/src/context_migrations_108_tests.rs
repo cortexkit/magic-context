@@ -17,7 +17,8 @@ const MODEL: &str = "mock-embed";
 /// The store as the module left it at 107, foreign keys on as in every
 /// ck-mc connection.
 fn store_at_107() -> Connection {
-    let mut conn = Connection::open_in_memory().unwrap();
+    let mut conn =
+        crate::sqlite_checkpoint::open_context(":memory:".as_ref(), Default::default()).unwrap();
     conn.execute_batch(&PLUGIN_SCHEMA.replace(":applied_at", "0"))
         .unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();

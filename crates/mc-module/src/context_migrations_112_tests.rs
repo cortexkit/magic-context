@@ -13,7 +13,8 @@ const PLUGIN_SCHEMA: &str = include_str!("../testdata/context-schema.sql");
 /// The store as the module left it at 111: memories, an observation, a
 /// primer, file mappings and links, and the Engram sync's rows.
 fn populated_store_at_111() -> Connection {
-    let mut conn = Connection::open_in_memory().unwrap();
+    let mut conn =
+        crate::sqlite_checkpoint::open_context(":memory:".as_ref(), Default::default()).unwrap();
     conn.execute_batch(&PLUGIN_SCHEMA.replace(":applied_at", "0"))
         .unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();

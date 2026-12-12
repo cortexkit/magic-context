@@ -183,7 +183,8 @@ fn project_of(rows: &[Map<String, Value>]) -> String {
 /// module's own migrations, as the module migrates a person's store when it
 /// first opens it.
 fn build_store(path: &Path, rows: &[Map<String, Value>]) {
-    let mut conn = Connection::open(path).expect("create the replay store");
+    let mut conn = crate::sqlite_checkpoint::open_context(path, Default::default())
+        .expect("create the replay store");
     conn.execute_batch(&PLUGIN_SCHEMA.replace(":applied_at", "0"))
         .expect("the plugin's schema");
     // The plugin's hosts run with foreign keys on, and the migration must

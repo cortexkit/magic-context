@@ -11,7 +11,8 @@ const PLUGIN_SCHEMA: &str = include_str!("../testdata/context-schema.sql");
 /// The store as the module left it at 110, with a memory and a docs
 /// proposal in it.
 fn populated_store_at_110() -> Connection {
-    let mut conn = Connection::open_in_memory().unwrap();
+    let mut conn =
+        crate::sqlite_checkpoint::open_context(":memory:".as_ref(), Default::default()).unwrap();
     conn.execute_batch(&PLUGIN_SCHEMA.replace(":applied_at", "0"))
         .unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();

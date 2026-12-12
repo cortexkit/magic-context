@@ -7,7 +7,8 @@ use super::*;
 const PLUGIN_SCHEMA: &str = include_str!("../testdata/context-schema.sql");
 
 fn plugin_store() -> Connection {
-    let connection = Connection::open_in_memory().unwrap();
+    let connection =
+        crate::sqlite_checkpoint::open_context(":memory:".as_ref(), Default::default()).unwrap();
     connection
         .execute_batch(&PLUGIN_SCHEMA.replace(":applied_at", "0"))
         .unwrap();

@@ -16,10 +16,6 @@ const DROP_SMALL_INDEXES: &str = "DROP TRIGGER memories_ai;
     DROP TABLE memories_fts;
     DROP TABLE primers_fts;";
 
-// Recreating the FTS tables drops these two shadow-table statistics. Refresh
-// them without changing the planner's statistics for any ordinary table.
-const FTS_ANALYZE: &str = "ANALYZE primers_fts_config; ANALYZE primers_fts_data;";
-
 pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(DROP_SMALL_INDEXES)?;
     tx.execute_batch(
@@ -60,7 +56,6 @@ pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
          UPDATE git_commits_fts SET message = mc_cjk_split(message)
              WHERE message <> mc_cjk_split(message);",
     )?;
-    tx.execute_batch(FTS_ANALYZE)?;
     replace_commit_write_triggers(tx, "mc_cjk_split(NEW.message)")?;
     tx.execute(
         "INSERT INTO schema_migrations_meta(key, value) VALUES (?1, '0')",
@@ -195,7 +190,6 @@ fn restore_indexes(tx: &Transaction<'_>) -> rusqlite::Result<()> {
          UPDATE git_commits_fts SET message = mc_cjk_original(message) WHERE instr(message, char(8291)) > 0;
          UPDATE message_history_fts SET content = mc_cjk_original(content) WHERE instr(content, char(8291)) > 0;",
     )?;
-    tx.execute_batch(FTS_ANALYZE)?;
     replace_commit_write_triggers(tx, "NEW.message")?;
     tx.execute(
         "DELETE FROM schema_migrations_meta WHERE key = ?1",

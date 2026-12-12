@@ -599,11 +599,6 @@ fn upgrade_through(connection: &mut Connection, found: i64, last: u32) -> Result
 }
 
 fn apply(connection: &mut Connection, migration: &Migration) -> rusqlite::Result<()> {
-    // Migration fixtures can pass a raw connection instead of opening a store.
-    #[cfg(test)]
-    if migration.version == cjk_117::VERSION as u32 {
-        crate::cjk::register(connection)?;
-    }
     let foreign_keys: bool = connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
     if migration.rebuilds_referenced_table && foreign_keys {
         connection.execute_batch("PRAGMA foreign_keys=OFF")?;
