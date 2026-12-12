@@ -476,6 +476,34 @@ fn every_lab_tool_property_has_a_description() {
     }
 }
 
+#[test]
+fn no_lab_or_keeper_tool_schema_has_a_top_level_combinator() {
+    // Anthropic refuses a tool whose input schema has a top-level oneOf,
+    // anyOf or allOf (HTTP 400, request_invalid), which ended the keeper's
+    // Claude runs on 12 Dec before any step.
+    let history = History::load(&ContextDb::fresh_in_memory(), "p", None).unwrap();
+    let keeper = keeper_tools(
+        vec![
+            "git_read",
+            "memory_search",
+            "history_search",
+            "history_read",
+            "submit",
+        ],
+        &history.scope,
+    )
+    .unwrap();
+    for tool in all_lab_tool_definitions().into_iter().chain(keeper) {
+        for combinator in ["oneOf", "anyOf", "allOf"] {
+            assert!(
+                tool["input_schema"].get(combinator).is_none(),
+                "{} has a top-level {combinator}",
+                tool["name"]
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn lab_serves_search_descriptions_as_full_sentence_questions() {
     let fixture = Fixture::new();
@@ -576,7 +604,7 @@ async fn lab_without_sidekick_keeps_its_send_and_request_bytes() {
         pins,
         [
             "d783f1e07f770e8c2cadcffddb512a7e81650db0dd661083b80121152caccbce",
-            "116180ff362bf2e37ba153580c248ab3cb8375071ec3cd522bcb190a00d15843",
+            "e8ce1b660f957bafcf96ed13e6359aa947847d41c5810f6b7ecdd18d5ecd156d",
         ]
     );
 }

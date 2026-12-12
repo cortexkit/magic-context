@@ -833,6 +833,45 @@ async fn refused_fallback_does_not_refund_an_accepted_send_with_unknown_usage() 
 }
 
 #[tokio::test]
+async fn a_run_the_provider_refused_before_any_step_gives_its_slots_back() {
+    use cortexkit_role_llm_runner::run::{states, RunError, RunResult};
+    use cortexkit_role_llm_runner::usage::RunUsage;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let pass = pass(scratch.path(), false).await;
+    let db = store(scratch.path());
+    memory(&db, 1, "project", &pass.project, "Current rule.");
+    let plan = reserve(&db, "invalid", &pass.project, &pass.folder, day(10), [1])
+        .unwrap()
+        .remove(0);
+    // The shape of the 12 Dec live failure: Anthropic refused the request
+    // (a tool schema it doesn't accept), so the run ended with zero steps.
+    let mut refused = RunResult::new("run", states::ERROR);
+    refused.error = Some(RunError::new(
+        "permanent",
+        "400: input_schema does not support oneOf at the top level",
+        "request_invalid",
+    ));
+    refused.usage = Some(RunUsage::default());
+    let client = client(&["p/a"], &[Ends::Result(Box::new(refused))]);
+
+    let end = run_session(&client, db.clone(), pass, plan.key, "aft", options())
+        .await
+        .unwrap();
+    assert!(matches!(end.result, Some(Err(_))));
+    let counts = db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT (SELECT count(*) FROM keeper_daily_slots),
+                    (SELECT COALESCE(sum(charged_count),0) FROM keeper_daily_slot_counts)",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(counts, (0, 0), "slot rows, charges");
+}
+
+#[tokio::test]
 async fn fallback_sees_only_unjudged_memories_and_carried_facts() {
     let scratch = tempfile::tempdir().unwrap();
     let pass = pass(scratch.path(), false).await;

@@ -180,14 +180,11 @@ async fn old_spec_first_message_and_other_tool_schema_bytes_are_pinned() {
         ],
         [
             "06eb782ef458dcb1a0ccf11b0f4c0b9f0b9d5408bf0e4a78128df30860db7610",
-            "ef67de06061ac1e59a8f2257fd69d8d60317b336b28748eba967ac8515bd3746"
+            "069085faf6a853d5447db35f699d6641bf60b484de93cb2deb088a0aa9516890"
         ]
     );
     assert_eq!(description, "Record verdicts for some lab memories. Every keep says in `checked` what you looked at; every other verdict gives its reasoning. You can send a verdict again; it replaces the earlier verdict for that id, and the reply lists the ids that were replaced. Use `facts` to report what you found out that other sessions should know.");
-    assert_eq!(
-        required,
-        Some(json!([{"required":["verdicts"]},{"required":["facts"]}]))
-    );
+    assert_eq!(required, None, "no top-level anyOf (Anthropic refuses one)");
     assert_eq!(
         facts.unwrap(),
         json!({"type":"array","minItems":1,

@@ -515,8 +515,9 @@ pub(super) fn schema(confirm_record_removals: bool, labelled_history: bool) -> V
         "history:165002-165159"
     };
     let mut schema = json!({
+        // At least one of verdicts and facts: the submit handler refuses an empty
+        // call. No top-level anyOf, because Anthropic refuses one in a tool schema.
         "type":"object", "additionalProperties":false,
-        "anyOf":[{"required":["verdicts"]},{"required":["facts"]}],
         "properties":{"facts":facts::schema(),"verdicts":{"type":"array","minItems":1,"description":"List of one or more verdict objects to record for lab memories.","items":{
             "type":"object","additionalProperties":false,
             "required":["id","verdict","confidence","life","proof","evidence","note"],

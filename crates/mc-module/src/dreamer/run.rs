@@ -535,15 +535,19 @@ async fn run_inner<C: RunnerClient + Router>(
             let mut reports = Vec::new();
             retain_usage(&mut total, &mut reports, child_id.clone(), spent);
             let never_ran = matches!(&sent, Ok(Err(SummaryError::NeverRan(_))));
+            // The run's own final usage proves that no model step completed:
+            // for example the provider refused the request itself (HTTP 400).
+            let no_step = observed.terminal_usage
+                && observed
+                    .usage
+                    .as_ref()
+                    .is_some_and(|usage| usage.steps == 0 && usage.unreported_steps == 0);
             let refused_before_model = never_ran
                 || (!observed.accepted && observed.never_delivered)
                 || matches!(&sent, Ok(Err(SummaryError::PackChanged)))
                 || (matches!(&sent, Ok(Err(SummaryError::AccountWait(_))))
-                    && (!observed.accepted
-                        || (observed.terminal_usage
-                            && observed.usage.as_ref().is_some_and(|usage| {
-                                usage.steps == 0 && usage.unreported_steps == 0
-                            }))));
+                    && (!observed.accepted || no_step))
+                || (matches!(&sent, Ok(Err(_))) && no_step);
             // Routing may try another child with the same charged cohort. Keep
             // that charge if any attempt ran or might have run, even if a later
             // child refuses the send before doing any work.

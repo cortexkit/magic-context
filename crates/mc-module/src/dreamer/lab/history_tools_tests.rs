@@ -291,15 +291,12 @@ async fn history_references_stay_short_from_prompt_to_saved_verdict() {
             .iter()
             .find(|tool| tool["name"] == "history_read")
             .unwrap()["input_schema"];
-        assert_eq!(schema["oneOf"][0]["required"], json!(["ref"]));
+        // The ref-or-dates rule is enforced by the handler, not the schema:
+        // Anthropic refuses a top-level oneOf in a tool's input schema.
+        assert!(schema.get("oneOf").is_none());
         if date_label.is_some() {
-            assert_eq!(
-                schema["oneOf"][1]["required"],
-                json!(["session", "from", "to"])
-            );
             assert_eq!(schema["properties"]["session"]["enum"], json!(["s1", "s2"]));
         } else {
-            assert_eq!(schema["oneOf"][1]["required"], json!(["from", "to"]));
             assert!(schema["properties"].get("session").is_none());
         }
 

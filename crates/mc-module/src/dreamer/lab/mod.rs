@@ -1488,19 +1488,16 @@ Each group lists the most relevant hits first, and under them the newest hits th
     }
     if offers(Tool::HistoryRead) {
         let mut schema = json!({"type":"object","additionalProperties":false,"properties":{
-                "ref":{"type":"string","description":format!("Reference to one summary, in the form {}.", scope.reference_form())},
-                "from":{"type":"string","description":"Inclusive start date (YYYY-MM-DD in UTC, or a full ISO datetime)."},
-                "to":{"type":"string","description":"Inclusive end date (YYYY-MM-DD in UTC, or a full ISO datetime)."},
-                "offset":{"type":"integer","minimum":0,"description":"Continue a long summary from this character position; the previous result names the value."}
-            },"oneOf":[{"required":["ref"],"not":{"anyOf":[{"required":["from"]},{"required":["to"]}]}},
-                       {"required":["from","to"],"not":{"anyOf":[{"required":["ref"]},{"required":["offset"]}]}}]});
+            "ref":{"type":"string","description":format!("Reference to one summary, in the form {}.", scope.reference_form())},
+            "from":{"type":"string","description":"Inclusive start date (YYYY-MM-DD in UTC, or a full ISO datetime)."},
+            "to":{"type":"string","description":"Inclusive end date (YYYY-MM-DD in UTC, or a full ISO datetime)."},
+            "offset":{"type":"integer","minimum":0,"description":"Continue a long summary from this character position; the previous result names the value."}
+        }});
+        // "ref" or the dates, never both: the handler refuses any other shape. The
+        // schema can't say so, because Anthropic refuses a top-level oneOf, anyOf
+        // or allOf in a tool's input schema.
         let dates = if let Some(labels) = scope.labels() {
             schema["properties"]["session"] = json!({"type":"string","enum":labels,"description":"History session label (such as s2) when reading by date."});
-            schema["oneOf"][0]["not"]["anyOf"]
-                .as_array_mut()
-                .expect("ref exclusions")
-                .push(json!({"required":["session"]}));
-            schema["oneOf"][1]["required"] = json!(["session", "from", "to"]);
             "a `session` label with `from` and `to` dates"
         } else {
             "`from` and `to` dates"
