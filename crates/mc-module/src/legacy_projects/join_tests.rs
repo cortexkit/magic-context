@@ -87,7 +87,7 @@ fn fleet_join_settle_scan_finds_a_row_inserted_behind_the_walk() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     let db = ContextDb::create_for_tests(&path).unwrap();
-    let other = Connection::open(&path).unwrap();
+    let other = crate::sqlite_checkpoint::open_context(&path, Default::default()).unwrap();
     other.execute("INSERT INTO notes (id, type, content, project_path, created_at, updated_at) VALUES (10, 'smart', 'first', ?1, 1, 1)", [OLD]).unwrap();
     let stamp = join();
     let mut movement = joins::Move::new(&db, std::slice::from_ref(&stamp)).unwrap();

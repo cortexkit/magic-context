@@ -835,7 +835,7 @@ fn review5_defect_6_concurrent_runner_move_in_changing_session_id_takes_back_con
     );
 
     // Retire now runs `delete_session` + `finish_delete` for GONE to completion.
-    let mut conn = Connection::open(&ctx_path).unwrap();
+    let mut conn = crate::sqlite_checkpoint::open_context(&ctx_path, Default::default()).unwrap();
     crate::retire::delete::delete_session(
         &mut conn,
         crate::retire::delete::Target {
@@ -1475,7 +1475,7 @@ async fn review5_control_q2_multi_agent_delete_file_bytes_and_sibling_preservati
         "Q2-BYTES before VACUUM (freed B-tree pages under default secure_delete=0): comp={}, fts_content={}, history_old_cell={}, sessions_state={}",
         freed_before_vacuum.0, freed_before_vacuum.1, freed_before_vacuum.2, freed_before_vacuum.3
     );
-    Connection::open(&ctx_path)
+    crate::sqlite_checkpoint::open_context(&ctx_path, Default::default())
         .unwrap()
         .execute_batch("VACUUM;")
         .unwrap();
@@ -1670,7 +1670,8 @@ async fn review5_control_q5_exact_statement_and_call_counts_when_nobody_is_retir
     let write_count = Arc::new(AtomicUsize::new(0));
     let txn_count = Arc::new(AtomicUsize::new(0));
     {
-        let mut conn = Connection::open(&ctx_path).unwrap();
+        let mut conn =
+            crate::sqlite_checkpoint::open_context(&ctx_path, Default::default()).unwrap();
         let (sc, wc, tc) = (
             Arc::clone(&select_count),
             Arc::clone(&write_count),

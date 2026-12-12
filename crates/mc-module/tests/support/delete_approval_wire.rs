@@ -1,4 +1,5 @@
 use super::*;
+use mc_module::context_db::open_connection;
 use rusqlite::{params, Connection};
 use subc_client_rs::{
     async_trait, BindDecision, HandlerOutcome, ModuleHandler, RequestCtx, RouteBindRequest,
@@ -170,7 +171,11 @@ async fn headless_daemon_refuses_every_delete_without_removing_a_row() {
         },
     )
     .await;
-    let db = Connection::open(stack.root().join("data/cortexkit/magic-context/mc.db")).unwrap();
+    let db = open_connection(
+        &stack.root().join("data/cortexkit/magic-context/mc.db"),
+        Default::default(),
+    )
+    .unwrap();
     let consumer = SubcConsumer::connect(&stack.connection_file, ConsumerOptions::default())
         .await
         .unwrap();

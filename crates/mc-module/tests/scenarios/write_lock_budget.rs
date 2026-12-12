@@ -15,7 +15,7 @@ const DIMENSIONS: usize = 1_024;
 
 fn seed(dir: &Path, model_id: &str) {
     drop(ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap());
-    let mut conn = Connection::open(dir.join(CONTEXT_DB)).unwrap();
+    let mut conn = open_connection(&dir.join(CONTEXT_DB), Default::default()).unwrap();
     conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
     let tx = conn.transaction().unwrap();
     let vector: Vec<u8> = (0..DIMENSIONS)

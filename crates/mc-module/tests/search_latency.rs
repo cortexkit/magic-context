@@ -32,7 +32,7 @@ use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use mc_module::context_db::ContextDb;
+use mc_module::context_db::{open_connection, ContextDb};
 use mc_module::search::{self, messages, sources, Scope};
 use rusqlite::{params, Connection};
 use serde_json::json;
@@ -246,7 +246,7 @@ fn set_indexed(tx: &Connection, session: &str, count: i64, now: i64) {
 /// `prototype`, also build a session-indexed copy of the message index.
 fn build_store(path: &Path, messages: usize, median_words: usize, prototype: bool) -> usize {
     drop(ContextDb::create_for_tests(path).unwrap());
-    let mut conn = Connection::open(path).unwrap();
+    let mut conn = open_connection(path, Default::default()).unwrap();
     // A throwaway build: no journal and no syncs. The store goes back to WAL
     // before the module opens it.
     conn.execute_batch(
@@ -1634,7 +1634,7 @@ fn ctx_memory_waits_for_ctx_search_on_its_session() {
         // The stub's model id depends on its port, so the stored vectors are
         // relabelled to it: the vector lanes then score them as they would
         // under a configured provider.
-        let conn = Connection::open(&path).unwrap();
+        let conn = open_connection(&path, Default::default()).unwrap();
         conn.execute_batch(&format!(
             "UPDATE memory_embeddings SET model_id = '{model}';
              UPDATE git_commit_embeddings SET model_id = '{model}';

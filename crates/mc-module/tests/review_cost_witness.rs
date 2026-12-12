@@ -23,7 +23,7 @@ use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 use cortexkit_role_routing::report::ReportRequest;
 use cortexkit_role_routing::select::{SelectAnswer, SelectRequest};
 use mc_module::client::{Child, ClientError, RunnerClient};
-use mc_module::context_db::ContextDb;
+use mc_module::context_db::{open_connection, ContextDb};
 use mc_module::module::Module;
 use mc_module::pass::Settings;
 use mc_module::route::Route;
@@ -381,7 +381,7 @@ async fn a_revert_removes_reverted_text_from_search_even_without_a_rowid_map_ent
     module.notice(&key, first).unwrap();
     settle_index(&module, &key, "initial indexing").await;
 
-    let conn = Connection::open(&path).unwrap();
+    let conn = open_connection(&path, Default::default()).unwrap();
     let zebra = |conn: &Connection| -> i64 {
         conn.query_row(
             "SELECT COUNT(*) FROM message_history_fts
@@ -456,7 +456,7 @@ async fn a_repeated_setup_over_an_unchanged_transcript_rewrites_no_search_rows()
     module.notice(&key, first).unwrap();
     settle_index(&module, &key, "initial indexing").await;
 
-    let conn = Connection::open(&path).unwrap();
+    let conn = open_connection(&path, Default::default()).unwrap();
     let indexed: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM message_history_source WHERE session_id = 'session'",
@@ -534,7 +534,7 @@ fn a_rollback_journal_context_db_opens_while_another_process_reads_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     drop(ContextDb::create_for_tests(&path).unwrap());
-    let reader = Connection::open(&path).unwrap();
+    let reader = open_connection(&path, Default::default()).unwrap();
     let mode: String = reader
         .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
         .unwrap();
@@ -560,7 +560,7 @@ fn control_a_wal_context_db_opens_while_another_process_holds_its_write_lock() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     drop(ContextDb::create_for_tests(&path).unwrap());
-    let writer = Connection::open(&path).unwrap();
+    let writer = open_connection(&path, Default::default()).unwrap();
     let mode: String = writer
         .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
         .unwrap();

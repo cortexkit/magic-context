@@ -5,7 +5,7 @@
 use cortexkit_role_compaction::read::{Cursor, SessionRef};
 use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
 use cortexkit_role_compaction::setup::ModelRef;
-use mc_module::context_db::ContextDb;
+use mc_module::context_db::{open_connection, ContextDb};
 use mc_module::move_in::{move_in, MoveRequest, Moved};
 use mc_module::move_renumber::HostMessage;
 use mc_module::pass::Settings;
@@ -29,7 +29,7 @@ impl Fixture {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         ContextDb::create_for_tests(&dir.join("mc.db")).unwrap();
-        let conn = Connection::open(dir.join("mc.db")).unwrap();
+        let conn = open_connection(&dir.join("mc.db"), Default::default()).unwrap();
         let row = |mid: &str, entry: Option<u64>| HostMessage {
             source_entry: None,
             source_mid: None,

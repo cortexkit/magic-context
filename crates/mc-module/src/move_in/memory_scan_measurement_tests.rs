@@ -105,7 +105,7 @@ fn measure_stage_checksum_lock(changes_name: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("context.db");
         drop(ContextDb::create_for_tests(&path).unwrap());
-        let mut conn = Connection::open(&path).unwrap();
+        let mut conn = crate::sqlite_checkpoint::open_context(&path, Default::default()).unwrap();
         let tx = conn.transaction().unwrap();
         // A same-name move can read the harnessless search copy without
         // treating its own harness-scoped rows as a destination collision.
@@ -192,7 +192,7 @@ fn runner_move_memory_scan_lock_measurement() {
         let seed = tempfile::tempdir().unwrap();
         let base = seed.path().join("context.db");
         ContextDb::create_for_tests(&base).unwrap();
-        let mut conn = Connection::open(&base).unwrap();
+        let mut conn = crate::sqlite_checkpoint::open_context(&base, Default::default()).unwrap();
         let tx = conn.transaction().unwrap();
         seed_transcript(&tx);
         seed_other_search(&tx, other_search);
@@ -221,7 +221,7 @@ fn runner_move_indirect_lock_measurement() {
     let seed = tempfile::tempdir().unwrap();
     let base = seed.path().join("context.db");
     ContextDb::create_for_tests(&base).unwrap();
-    let mut conn = Connection::open(&base).unwrap();
+    let mut conn = crate::sqlite_checkpoint::open_context(&base, Default::default()).unwrap();
     let tx = conn.transaction().unwrap();
     seed_transcript(&tx);
     tx.commit().unwrap();
@@ -253,7 +253,7 @@ fn run_measurement(
     let context = dir.path().join("context.db");
     std::fs::copy(base, &context).unwrap();
     let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-    let mut conn = Connection::open(&context).unwrap();
+    let mut conn = crate::sqlite_checkpoint::open_context(&context, Default::default()).unwrap();
     if indirect.2 != 0 {
         // Seed the worst-case count of old rescoring items without creating
         // the jobs and snapshots that the measured queries never read.
@@ -280,7 +280,7 @@ fn run_measurement(
         let path = context.clone();
         crate::move_batches::BEFORE_MOVE_START.with_borrow_mut(|slot| {
             *slot = Some(Box::new(move || {
-                Connection::open(path).unwrap().execute("INSERT INTO notes(session_id,harness,content,created_at,updated_at) VALUES ('other-chat','opencode2','Unrelated write',1,1)", []).unwrap();
+                crate::sqlite_checkpoint::open_context(&path, Default::default()).unwrap().execute("INSERT INTO notes(session_id,harness,content,created_at,updated_at) VALUES ('other-chat','opencode2','Unrelated write',1,1)", []).unwrap();
             }));
         });
     }

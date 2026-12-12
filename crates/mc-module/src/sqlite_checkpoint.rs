@@ -17,7 +17,9 @@ fn checkpoint_pragma_statements(os: &str, store: StoreFile) -> &'static [&'stati
     }
 }
 
-pub(crate) fn open_context(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
+/// Open a module context store with the checkpoint policy and SQL functions
+/// its writers need. This does not initialize or migrate the schema.
+pub fn open_context(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
     let conn = open(path, flags, StoreFile::Context)?;
     crate::cjk::register(&conn)?;
     Ok(conn)

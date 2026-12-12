@@ -29,7 +29,7 @@ use mc_mock_runner::model::Kind;
 use mc_mock_runner::runner::{CallError, Host, Provider, Runner, SessionConfig, UserEdit};
 use mc_mock_runner::script::{Step, ToolCall, Turn};
 use mc_module::client::{Child, ClientError, RunnerClient};
-use mc_module::context_db::ContextDb;
+use mc_module::context_db::{open_connection, ContextDb};
 use mc_module::index::Index;
 use mc_module::lanes::{self, placeholder, Edited, Shape};
 use mc_module::module::{Module, ModuleError};
@@ -344,7 +344,7 @@ fn scratch(name: &str) -> std::path::PathBuf {
 
 /// Store a project memory the way another session or the plugin would.
 fn insert_memory(dir: &std::path::Path, id: i64, content: &str) {
-    let connection = rusqlite::Connection::open(dir.join("context.db")).unwrap();
+    let connection = open_connection(&dir.join("context.db"), Default::default()).unwrap();
     connection
         .execute(
             "INSERT INTO memories (id, level, owner_id, category, origin_category, content, normalized_hash, importance,

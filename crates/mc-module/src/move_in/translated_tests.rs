@@ -312,7 +312,9 @@ fn translated_runner_move_leaves_pi_settled_at_rows_at_the_source_id() {
     use crate::retire::tests::fixture_tests::{pi_settled_at_rows, seed_pi_settled_at};
 
     let fixture = Fixture::new();
-    let conn = Connection::open(fixture.path("context.db")).unwrap();
+    let conn =
+        crate::sqlite_checkpoint::open_context(&fixture.path("context.db"), Default::default())
+            .unwrap();
     let expected = seed_pi_settled_at(&conn, SOURCE);
     let req = request(FORWARD);
     assert!(req.translates_ids() && req.session.session != SOURCE);

@@ -3,6 +3,7 @@
 use super::*;
 
 use mc_module::import::{IMPORT_CHECK, IMPORT_PROJECT, IMPORT_RUN, IMPORT_SCAN};
+use rusqlite::Connection;
 
 const OLD_PI: &str = "b41066f2-a457-4af0-b448-84966ac0baeb";
 const OLD_SETUP_CHAT: &str = "legacy-mock-setup";

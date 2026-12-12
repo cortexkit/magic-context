@@ -10,7 +10,7 @@ fn fit_cost_at_sixty_thousand_candidates() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-    let mut conn = Connection::open(&path).unwrap();
+    let mut conn = crate::sqlite_checkpoint::open_context(&path, Default::default()).unwrap();
     let tx = conn.transaction().unwrap();
     let content = "Keep the request independent of the application state. Read the stored record on the replica and use the exact model counter for each rendered line. The selected rows share one budget across the project, profile, and workspace. Leave enough room to preserve the most important constraints.";
     for id in 1..=60_000 {

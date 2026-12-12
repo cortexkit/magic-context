@@ -10,7 +10,7 @@ fn fixture(closed: usize) -> (tempfile::TempDir, ContextDb) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     let db = ContextDb::create_for_tests(&path).unwrap();
-    let mut conn = rusqlite::Connection::open(&path).unwrap();
+    let mut conn = crate::sqlite_checkpoint::open_context(&path, Default::default()).unwrap();
     let tx = conn.transaction().unwrap();
     for i in 0..5_000 {
         let text = format!("memory number {i}");

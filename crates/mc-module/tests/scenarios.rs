@@ -23,7 +23,7 @@ use mc_mock_runner::model::Kind;
 use mc_mock_runner::runner::{CallError, Host, Provider, Runner, SessionConfig, UserEdit};
 use mc_mock_runner::script::{Step, ToolCall, Turn};
 use mc_module::client::{Child, ClientError, RunnerClient};
-use mc_module::context_db::ContextDb;
+use mc_module::context_db::{open_connection, ContextDb};
 use mc_module::lanes::placeholder;
 use mc_module::module::{Module, ModuleError};
 use mc_module::pass::Settings;
@@ -3113,7 +3113,7 @@ async fn a_restarted_ck_mc_keeps_the_history_baseline() {
 
 /// Store a project memory the way a standalone plugin would.
 fn insert_memory(dir: &std::path::Path, id: i64, content: &str) {
-    let connection = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
+    let connection = open_connection(&dir.join(CONTEXT_DB), Default::default()).unwrap();
     connection
         .execute(
             "INSERT INTO memories (id, level, owner_id, category, origin_category, content, normalized_hash, importance,
@@ -3135,7 +3135,7 @@ fn mural_project_cued(name: &str, cue: impl Fn(i64) -> String) -> std::path::Pat
     use sha2::Digest as _;
     let dir = scratch(name);
     ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
-    let connection = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
+    let connection = open_connection(&dir.join(CONTEXT_DB), Default::default()).unwrap();
     for id in 1..=20 {
         let content =
             format!("Rule {id}: always run the parser checks before merging change {id}.");
@@ -3322,7 +3322,7 @@ async fn a_head_shows_its_docs_and_memories_first_and_every_later_memory_change_
     // next pass that builds a view states both in m[1], and m[0] stays as
     // it was.
     insert_memory(&dir, 2, "Never force-push.");
-    rusqlite::Connection::open(dir.join(CONTEXT_DB))
+    open_connection(&dir.join(CONTEXT_DB), Default::default())
         .unwrap()
         .execute(
             "UPDATE memories SET content = 'Ask before every push.' WHERE id = 1",
@@ -3463,7 +3463,7 @@ async fn ctx_note_finds_the_notes_a_standalone_session_wrote_and_keeps_new_ones(
     ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     // A note the session wrote before it moved, keyed by harness and host
     // session id.
-    rusqlite::Connection::open(dir.join(CONTEXT_DB))
+    open_connection(&dir.join(CONTEXT_DB), Default::default())
         .unwrap()
         .execute(
             "INSERT INTO notes (type, status, content, session_id, harness, created_at, updated_at)
@@ -3909,7 +3909,7 @@ async fn ctx_search_finds_commits_and_memories_by_meaning_with_one_embedding_per
     // None of these shares a word with the query; only their vectors match it.
     insert_memory(&dir, 2, "Builds verify with the gate script.");
     {
-        let db = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
+        let db = open_connection(&dir.join(CONTEXT_DB), Default::default()).unwrap();
         db.execute(
             "INSERT INTO git_commits (sha, project_path, short_sha, message, author, committed_at, indexed_at)
              VALUES (?1, 'pj-test', 'aaaaaaa', 'Pin the lockfile before bisecting', 'a', 1, 1)",
@@ -4022,7 +4022,7 @@ async fn a_persons_message_after_a_gap_gets_a_hint_of_related_memory_and_no_time
     let dir = scratch("pre-user");
     ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     {
-        let db = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
+        let db = open_connection(&dir.join(CONTEXT_DB), Default::default()).unwrap();
         db.execute(
             "INSERT INTO git_commits (sha, project_path, short_sha, message, author, committed_at, indexed_at)
              VALUES (?1, 'pj-test', 'aaaaaaa', 'Fix zebra parser crash on empty input', 'a', 1, 1)",
@@ -4474,7 +4474,7 @@ fn insert_summary(
     (end, end_id): (i64, &str),
     title: &str,
 ) {
-    let connection = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
+    let connection = open_connection(&dir.join(CONTEXT_DB), Default::default()).unwrap();
     connection
         .execute(
             "INSERT INTO compartments (session_id, sequence, start_message, end_message,
@@ -4520,7 +4520,7 @@ async fn a_fully_summarized_standalone_session_moves_in_with_its_history_and_num
         "Fixed the crash",
     );
     {
-        let db = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
+        let db = open_connection(&dir.join(CONTEXT_DB), Default::default()).unwrap();
         db.execute(
             "INSERT INTO tags (session_id, message_id, type, tag_number, harness)
              VALUES ('s1', 'msg00006', 'message', 42, 'mock')",
@@ -4662,7 +4662,7 @@ fn a_session_that_changes_harness_moves_every_row_to_the_runners_harness() {
     insert_summary(&dir, "s1", 0, (1, "msg00001"), (2, "msg00002"), "Set up");
     insert_summary(&dir, "s2", 0, (1, "msg00001"), (2, "msg00002"), "Set up");
     {
-        let db = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
+        let db = open_connection(&dir.join(CONTEXT_DB), Default::default()).unwrap();
         db.execute_batch(
             "UPDATE compartments SET harness = 'opencode';
              INSERT INTO tags (session_id, message_id, type, tag_number, harness)
@@ -5080,7 +5080,7 @@ async fn a_head_shows_its_workspaces_memories_and_follows_a_workspace_move() {
     insert_memory(&dir, 2, "Shared team constraint.");
     insert_memory(&dir, 3, "Another project's own rule.");
     insert_memory(&dir, 4, "Other team constraint.");
-    rusqlite::Connection::open(dir.join(CONTEXT_DB))
+    open_connection(&dir.join(CONTEXT_DB), Default::default())
         .unwrap()
         .execute_batch(
             "UPDATE memories SET level='workspace', owner_id='team', source_project_id='pj-other',

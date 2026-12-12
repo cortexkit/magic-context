@@ -1,7 +1,8 @@
 //! A separate host-like writer times its BEGIN IMMEDIATE wait separately from COMMIT,
 //! whose elapsed time includes any automatic PASSIVE checkpoint it performs.
 
-use rusqlite::{Connection, TransactionBehavior};
+use super::open_connection;
+use rusqlite::TransactionBehavior;
 use std::collections::BTreeMap;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -28,7 +29,7 @@ impl Writer {
         let (stop, stopping) = mpsc::channel();
         let (ready, started) = mpsc::sync_channel(0);
         let task = thread::spawn(move || -> Result<Vec<Sample>, String> {
-            let mut conn = Connection::open(path).map_err(|e| e.to_string())?;
+            let mut conn = open_connection(&path, Default::default()).map_err(|e| e.to_string())?;
             conn.busy_timeout(Duration::from_secs(5))
                 .map_err(|e| e.to_string())?;
             conn.pragma_update(None, "synchronous", "NORMAL")

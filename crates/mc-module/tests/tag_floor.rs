@@ -1,6 +1,6 @@
 //! Offline tag queries use disposable stores and never start the module.
 
-use mc_module::context_db::ContextDb;
+use mc_module::context_db::{open_connection, ContextDb};
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -98,7 +98,7 @@ fn tag_floor_leaves_database_bytes_and_modification_time_unchanged() {
     let path = fixture(root.path());
     // A rollback journal makes an accidental writable startup observable in
     // the file header, even when no session rows would need changing.
-    let conn = rusqlite::Connection::open(&path).unwrap();
+    let conn = open_connection(&path, Default::default()).unwrap();
     conn.execute_batch("PRAGMA journal_mode = DELETE;").unwrap();
     drop(conn);
     let before = std::fs::read(&path).unwrap();

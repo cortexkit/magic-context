@@ -227,7 +227,7 @@ mod tests {
         let sessions = dir.path().join("sessions.db");
         ContextDb::create_for_tests(&context).unwrap();
         Store::open(&sessions).unwrap();
-        Connection::open(&context).unwrap().execute_batch(
+        mc_module::context_db::open_connection(&context, Default::default()).unwrap().execute_batch(
             "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at)
              VALUES ('oc-synthetic','opencode2',1,1,6,'oc-1','oc-6','Sample summary','Sample text','Sample text',1);"
         ).unwrap();

@@ -3,7 +3,7 @@
 use cortexkit_role_compaction::read::{Cursor, SessionRef};
 use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
 use cortexkit_role_compaction::setup::ModelRef;
-use mc_module::context_db::ContextDb;
+use mc_module::context_db::{open_connection, ContextDb};
 use mc_module::move_in::{move_in, MoveRequest, Moved};
 use mc_module::move_renumber::{renumber, HostMessage, Numbering, PiRow};
 use mc_module::pass::Settings;
@@ -23,7 +23,7 @@ impl Fixture {
             std::env::temp_dir().join(format!("ck-mc-move-in-pi-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         ContextDb::create_for_tests(&dir.join("mc.db")).unwrap();
-        let conn = Connection::open(dir.join("mc.db")).unwrap();
+        let conn = open_connection(&dir.join("mc.db"), Default::default()).unwrap();
         let row = |mid: &str, entry: u64, role: &str| HostMessage {
             source_entry: None,
             source_mid: None,

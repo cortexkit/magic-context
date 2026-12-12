@@ -3,7 +3,7 @@
 
 use cortexkit_role_compaction::read::{Cursor, SessionRef};
 use cortexkit_role_compaction::view::EditOp;
-use mc_module::context_db::ContextDb;
+use mc_module::context_db::{open_connection, ContextDb};
 use mc_module::move_in::{move_in, MoveRequest, Moved};
 use mc_module::move_renumber::HostMessage;
 use mc_module::pass::Settings;
@@ -55,7 +55,7 @@ impl Fixture {
     fn new(host: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
-        let conn = Connection::open(dir.path().join("mc.db")).unwrap();
+        let conn = open_connection(&dir.path().join("mc.db"), Default::default()).unwrap();
         let store = Store::open(&dir.path().join("sessions.db")).unwrap();
         let rows = messages(host);
         let last = rows.iter().rev().find(|r| r.entry.is_some()).unwrap();

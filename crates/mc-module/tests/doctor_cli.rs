@@ -8,7 +8,10 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use cortexkit_doctor::{runner, CheckOutput, FixResult, Mode};
-use mc_module::{context_db::ContextDb, store::Store};
+use mc_module::{
+    context_db::{open_connection, ContextDb},
+    store::Store,
+};
 use nix::fcntl::{Flock, FlockArg};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -106,7 +109,7 @@ fn live_wal_and_shm_are_unchanged_and_an_exclusive_session_lock_does_not_block_c
                 lock_path.display()
             )
         });
-    let writer = Connection::open(h.context()).unwrap();
+    let writer = open_connection(&h.context(), Default::default()).unwrap();
     writer.execute_batch("PRAGMA journal_mode=WAL;
         UPDATE replica_state SET held_epoch=8, held_since=1, held_why='PRIVATE_WAL_CANARY' WHERE id=1;
         INSERT INTO replica_outbox(kind, local_id, revision, base_revision, change, created_at, actor)
@@ -182,7 +185,7 @@ fn startup_schema_refusals_leave_no_sidecars_for_the_next_doctor_check() {
     ] {
         let h = Homes::new();
         drop(ContextDb::create_for_tests(&h.context()).unwrap());
-        let conn = Connection::open(h.context()).unwrap();
+        let conn = open_connection(&h.context(), Default::default()).unwrap();
         if too_new {
             conn.execute("INSERT INTO schema_migrations(version, description, applied_at) VALUES (?1, 'future schema', 0)", [mc_module::context_db::SCHEMA_VERSION + 1]).unwrap();
         } else {
@@ -256,7 +259,7 @@ fn sparse_twelve_gigabyte_store_with_thirty_thousand_files_is_quick() {
 fn an_immutable_check_reads_the_ledger_without_creating_or_changing_files() {
     let h = Homes::new();
     drop(ContextDb::create_for_tests(&h.context()).unwrap());
-    let conn = Connection::open(h.context()).unwrap();
+    let conn = open_connection(&h.context(), Default::default()).unwrap();
     conn.execute(
         "INSERT INTO schema_migrations(version, description, applied_at) VALUES (?1, 'future', 0)",
         [mc_module::context_db::SCHEMA_VERSION + 1],

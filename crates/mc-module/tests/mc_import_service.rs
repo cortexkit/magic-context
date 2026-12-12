@@ -8,6 +8,7 @@ use std::{
 };
 
 use cortexkit_role_compaction::wire::Refusal;
+use mc_module::context_db::open_connection;
 use mc_module::{
     child_scopes::ChildScopes,
     context_db::ContextDb,
@@ -237,7 +238,7 @@ impl Fixture {
     }
 
     fn db(&self) -> Connection {
-        Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap()
+        open_connection(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap()
     }
 
     fn reply_count(&self) -> i64 {

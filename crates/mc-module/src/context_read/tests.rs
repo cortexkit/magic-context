@@ -200,7 +200,11 @@ fn context_read_uses_frozen_summary_attribution_after_the_stretch_row_is_gone() 
 #[ignore = "manual read-cost measurement"]
 fn folded_summary_read_cost() {
     let fixture = Fixture::new();
-    let mut db = Connection::open(fixture.reader.context.as_ref().unwrap()).unwrap();
+    let mut db = crate::sqlite_checkpoint::open_context(
+        fixture.reader.context.as_ref().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
     for count in [250, 1000, 4000] {
         let tx = db.transaction().unwrap();
         tx.execute("DELETE FROM compartments", []).unwrap();
@@ -228,7 +232,11 @@ fn folded_summary_read_cost() {
 fn context_read_unknown_session_precedes_any_other_store_or_content_read() {
     let mut fixture = Fixture::new();
     fixture.reader.store = Some(fixture._dir.path().join("does-not-exist.db"));
-    let conn = Connection::open(fixture.reader.context.as_ref().unwrap()).unwrap();
+    let conn = crate::sqlite_checkpoint::open_context(
+        fixture.reader.context.as_ref().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
     conn.execute_batch("DROP TABLE memories; DROP TABLE compartments;")
         .unwrap();
     // Only these two read context.db; context.recent asks the session's
@@ -354,7 +362,11 @@ fn context_read_plugin_summaries_use_the_folds_forms_newest_first() {
 #[test]
 fn context_read_summaries_stop_at_the_first_item_that_does_not_fit() {
     let fixture = Fixture::new();
-    let conn = Connection::open(fixture.reader.context.as_ref().unwrap()).unwrap();
+    let conn = crate::sqlite_checkpoint::open_context(
+        fixture.reader.context.as_ref().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
     conn.execute_batch("DELETE FROM compartments WHERE sequence > 2;")
         .unwrap();
     conn.execute(
@@ -385,7 +397,11 @@ fn context_read_summaries_stop_at_the_first_item_that_does_not_fit() {
 #[test]
 fn context_read_newest_summaries_are_the_newest_with_content_at_tier_one() {
     let fixture = Fixture::new();
-    let conn = Connection::open(fixture.reader.context.as_ref().unwrap()).unwrap();
+    let conn = crate::sqlite_checkpoint::open_context(
+        fixture.reader.context.as_ref().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
     // A row with no content only advances coverage, and the head skips it.
     conn.execute("INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,title,content,importance,created_at) VALUES('plugin','opencode',12,121,130,'','',50,0)", []).unwrap();
     let stored = ContextDb::read_compartments(&conn, "opencode", "plugin").unwrap();
@@ -466,7 +482,7 @@ fn context_read_newest_is_an_integer_from_1_to_16_on_summaries_only() {
 fn context_read_uses_the_recorded_plugin_model_and_never_writes() {
     let fixture = Fixture::new();
     let path = fixture.reader.context.as_ref().unwrap();
-    let conn = Connection::open(path).unwrap();
+    let conn = crate::sqlite_checkpoint::open_context(path, Default::default()).unwrap();
     conn.execute("UPDATE session_meta SET last_observed_model_key='anthropic/claude-opus-5-5', detected_context_limit=100000 WHERE session_id='plugin'", []).unwrap();
     drop(conn);
     let before = std::fs::read(path).unwrap();
@@ -491,7 +507,11 @@ fn context_read_uses_the_recorded_plugin_model_and_never_writes() {
 #[test]
 fn context_read_plugin_project_identity_is_not_a_configuration_directory() {
     let fixture = Fixture::new();
-    let conn = Connection::open(fixture.reader.context.as_ref().unwrap()).unwrap();
+    let conn = crate::sqlite_checkpoint::open_context(
+        fixture.reader.context.as_ref().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
     conn.execute("UPDATE session_projects SET project_path='git:identity-not-a-directory' WHERE session_id='plugin'", []).unwrap();
     let (snapshot, _) = fixture
         .reader
@@ -618,7 +638,11 @@ fn context_read_werni_sized_read_holds_stay_under_250_ms() {
         .unwrap();
     drop(store);
     fixture.reader.store = Some(store_path);
-    let mut conn = Connection::open(fixture.reader.context.as_ref().unwrap()).unwrap();
+    let mut conn = crate::sqlite_checkpoint::open_context(
+        fixture.reader.context.as_ref().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
     let tx = conn.transaction().unwrap();
     tx.execute_batch("DELETE FROM memories; DELETE FROM compartments;")
         .unwrap();

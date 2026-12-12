@@ -27,6 +27,7 @@ pub use crate::context_migrations::{
     rollback_context_113, rollback_context_114, rollback_context_114_with, rollback_context_115,
     rollback_context_115_with, rollback_context_116,
 };
+pub use crate::sqlite_checkpoint::open_context as open_connection;
 
 pub(crate) const STORAGE_SOURCE: &str =
     include_str!("../../../packages/plugin/src/features/magic-context/storage-db.ts");

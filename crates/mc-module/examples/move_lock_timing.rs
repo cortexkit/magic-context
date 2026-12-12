@@ -8,7 +8,7 @@
 use cortexkit_role_compaction::read::{Cursor, SessionRef};
 use cortexkit_role_compaction::rules::ProviderRules;
 use cortexkit_role_compaction::setup::ModelRef;
-use mc_module::context_db::ContextDb;
+use mc_module::context_db::{open_connection, ContextDb};
 use mc_module::move_in::{move_in, MoveRequest};
 use mc_module::move_renumber::{HostMessage, Numbering};
 use mc_module::store::Store;

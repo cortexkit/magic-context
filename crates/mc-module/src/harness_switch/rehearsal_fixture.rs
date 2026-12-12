@@ -38,7 +38,8 @@ pub(super) fn apply_control(
 ) -> Result<()> {
     match control {
         Control::ExtraOtherRow => {
-            let conn = Connection::open(&service.context)?;
+            let conn =
+                crate::sqlite_checkpoint::open_context(&service.context, Default::default())?;
             if conn.execute("INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES (?1,?2,'unexpected',1)", params![CLAUDE.1, CLAUDE.0])? != 1 {
                 return Err("other-chat control did not write its row".into());
             }
@@ -54,7 +55,8 @@ pub(super) fn apply_control(
             }
         }
         Control::StaleMemoryCitation => {
-            let conn = Connection::open(&reference.context)?;
+            let conn =
+                crate::sqlite_checkpoint::open_context(&reference.context, Default::default())?;
             // Both the old and new session IDs are in scope. A stale ID must
             // fail the moved-row comparison, not the untouched-row digest.
             let citation: String = conn.query_row(
@@ -74,7 +76,8 @@ pub(super) fn apply_control(
             }
         }
         Control::CorruptPosting | Control::ChangeDocument => {
-            let conn = Connection::open(&service.context)?;
+            let conn =
+                crate::sqlite_checkpoint::open_context(&service.context, Default::default())?;
             let doc: i64 = conn.query_row(
                 "SELECT rowid FROM message_history_fts WHERE session_id=?1 AND message_ordinal=1",
                 [CLAUDE.1],
@@ -132,7 +135,7 @@ fn populate(dir: &Path) -> Result<Pair> {
     let sessions = dir.join("sessions.db");
     let db = ContextDb::create_for_tests(&context)?;
     let store = Store::open(&sessions)?;
-    let mut conn = Connection::open(&context)?;
+    let mut conn = crate::sqlite_checkpoint::open_context(&context, Default::default())?;
     let journal_path = crate::agent_data::journal::path(&context);
     let journal = Journal::load(journal_path.clone());
     for (chat, size, ranges) in [
@@ -396,7 +399,7 @@ fn outside_input(pair: &Pair, scratch: &Path) -> Result<Pair> {
 }
 
 fn measure(pair: &Pair) -> Result<()> {
-    let mut conn = Connection::open(&pair.context)?;
+    let mut conn = crate::sqlite_checkpoint::open_context(&pair.context, Default::default())?;
     let first: i64 = conn.query_row("SELECT MAX(rowid) FROM message_history_fts", [], |r| {
         r.get(0)
     })?;

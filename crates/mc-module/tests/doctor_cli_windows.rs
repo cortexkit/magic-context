@@ -6,8 +6,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use cortexkit_doctor::{runner, CheckOutput, DecodeError, FixClass, FixOutput, FixResult, Mode};
-use mc_module::context_db::{ContextDb, SCHEMA_VERSION};
-use rusqlite::Connection;
+use mc_module::context_db::{open_connection, ContextDb, SCHEMA_VERSION};
 use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
 
 const CK_MC: &str = env!("CARGO_BIN_EXE_ck-mc");
@@ -80,7 +79,7 @@ fn windows_doctor_reads_the_context_ledger_without_offering_or_applying_a_fix() 
     fs::create_dir_all(&data).unwrap();
     let path = data.join("mc.db");
     drop(ContextDb::create_for_tests(&path).unwrap());
-    let conn = Connection::open(&path).unwrap();
+    let conn = open_connection(&path, Default::default()).unwrap();
     conn.execute(
         "INSERT INTO schema_migrations(version, description, applied_at) VALUES (?1, 'future', 0)",
         [SCHEMA_VERSION + 1],

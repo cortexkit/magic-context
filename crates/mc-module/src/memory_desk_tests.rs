@@ -932,7 +932,11 @@ async fn an_agents_merge_ends_with_the_last_of_its_sources() {
             .await;
             assert!(saved.starts_with("Saved"), "{saved}");
         }
-        let conn = rusqlite::Connection::open(dir.path().join("context.db")).unwrap();
+        let conn = crate::sqlite_checkpoint::open_context(
+            &dir.path().join("context.db"),
+            Default::default(),
+        )
+        .unwrap();
         for (id, end) in [1, 2].into_iter().zip(ends) {
             conn.execute(
                 "UPDATE memories SET expires_at = ?2 WHERE id = ?1",

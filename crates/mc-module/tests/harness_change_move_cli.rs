@@ -12,7 +12,7 @@ fn fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     context_db::ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
     store::Store::open(&dir.path().join("sessions.db")).unwrap();
-    Connection::open(dir.path().join("mc.db")).unwrap().execute_batch(
+    context_db::open_connection(&dir.path().join("mc.db"), Default::default()).unwrap().execute_batch(
         "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,created_at)
          VALUES ('oc-synthetic','opencode2',1,1,6,'oc-1','oc-6','Summary','Content',1);",
     ).unwrap();
@@ -168,7 +168,12 @@ fn host_import_is_refused_by_the_serving_lock_without_store_or_wal_writes() {
     list["before_newest"] = "oc-5".into();
     let lines = list.to_string();
     let active = ["mc.db", "sessions.db"].map(|name| {
-        let conn = Connection::open(dir.path().join(name)).unwrap();
+        let path = dir.path().join(name);
+        let conn = if name == "mc.db" {
+            context_db::open_connection(&path, Default::default()).unwrap()
+        } else {
+            Connection::open(&path).unwrap()
+        };
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
@@ -247,7 +252,8 @@ fn translated_move_command_refuses_old_and_new_schemas_without_startup_writes() 
         let dir = fixture();
         let required = context_db::SCHEMA_VERSION;
         let found = if newer { required + 1 } else { required - 1 };
-        let conn = Connection::open(dir.path().join("mc.db")).unwrap();
+        let conn =
+            context_db::open_connection(&dir.path().join("mc.db"), Default::default()).unwrap();
         conn.execute(
             "UPDATE schema_migrations SET version=?1 WHERE version=?2",
             [found, required],
@@ -330,7 +336,7 @@ fn name_change_cli_and_inspect_report_the_retire_before_the_journals_destination
     assert!(inspect()
         .iter()
         .any(|error| error.starts_with("session_moved:")));
-    Connection::open(&path).unwrap().execute(
+    context_db::open_connection(&path, Default::default()).unwrap().execute(
         "INSERT INTO retire_chats (session, agent_id, state, state_at) VALUES ('oc-synthetic', 'agent-test', 'deleted', 1)", [],
     ).unwrap();
 

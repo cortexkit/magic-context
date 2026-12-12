@@ -5,6 +5,7 @@ use std::{
 };
 
 use cortexkit_role_compaction::{read::SessionRef, view::View, wire::Refusal};
+use mc_module::context_db::open_connection;
 use mc_module::{
     agent_data::Journal,
     context_db::ContextDb,
@@ -42,7 +43,7 @@ impl Fixture {
     }
 
     fn db(&self) -> Connection {
-        Connection::open(self.root.path().join("mc.db")).unwrap()
+        open_connection(&self.root.path().join("mc.db"), Default::default()).unwrap()
     }
 
     fn sessions(&self) -> Connection {

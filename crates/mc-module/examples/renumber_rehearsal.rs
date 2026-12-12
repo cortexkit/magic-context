@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .find_map(|message| message.entry.map(|entry| (message.mid.clone(), entry)))
         .ok_or("no message has an entry")?;
     let newest = Cursor::new(newest.1, &newest.0, "");
-    let mut conn = rusqlite::Connection::open(db)?;
+    let mut conn = mc_module::context_db::open_connection(db.as_ref(), Default::default())?;
     // Pi numbering is lined up with the stored summaries first, so messages
     // the session file lost become unreachable slots. A real move does the
     // same before converting (`move_in::move_in`).

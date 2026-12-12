@@ -20,6 +20,7 @@ use cortexkit_role_compaction::{
     view::EditOp,
     wire::Refusal,
 };
+use mc_module::context_db::open_connection;
 use mc_module::{
     agent_data::Journal,
     context_db::ContextDb,
@@ -106,7 +107,7 @@ impl Fixture {
     }
 
     fn db(&self) -> Connection {
-        Connection::open(self.dir.path().join("mc.db")).unwrap()
+        open_connection(&self.dir.path().join("mc.db"), Default::default()).unwrap()
     }
 
     fn old_hashes(&self) -> [[u8; 32]; 2] {

@@ -679,7 +679,8 @@ fn paired_appends_keep_the_coverage_proof_and_match_a_fresh_search() {
     assert_eq!(ask("neighbour"), (true, 1));
     assert_eq!(ask("partly"), (false, 1));
 
-    let mut writer = Connection::open(&store.path).unwrap();
+    let mut writer =
+        crate::sqlite_checkpoint::open_context(&store.path, Default::default()).unwrap();
     let entry = Entry::new(
         51,
         "neighbour-51",
@@ -795,7 +796,8 @@ fn an_unmapped_index_commit_invalidates_the_next_readers_coverage_proof() {
     let ask = |session: &str| {
         db.with_search_reader(|conn, coverage| (coverage.complete(conn, session), coverage.scans()))
     };
-    let mut writer = Connection::open(&store.path).unwrap();
+    let mut writer =
+        crate::sqlite_checkpoint::open_context(&store.path, Default::default()).unwrap();
     assert_eq!(ask("neighbour"), (true, 1));
     // A write during this read leaves its old snapshot and proof intact.
     // The next call to with_search_reader must see the new unmapped row.

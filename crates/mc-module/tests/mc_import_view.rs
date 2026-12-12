@@ -21,6 +21,7 @@ use cortexkit_role_routing::{
     report::ReportRequest,
     select::{SelectAnswer, SelectRequest},
 };
+use mc_module::context_db::open_connection;
 use mc_module::{
     agent_data::Journal,
     client::{Child, ClientError, RunnerClient},
@@ -77,7 +78,7 @@ impl Fixture {
     }
 
     fn db(&self) -> Connection {
-        Connection::open(self.dir.path().join("mc.db")).unwrap()
+        open_connection(&self.dir.path().join("mc.db"), Default::default()).unwrap()
     }
 
     fn legacy(&self, seed: &str) {

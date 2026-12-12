@@ -343,7 +343,7 @@ fn lifecycle_move_converts_the_plugins_numbers_across_a_compaction() {
     // so the plugin's 4 and 5 are the runner's 3 and 4.
     insert_summary(&dir, "s1", 0, (1, "m1"), (3, "opener"), "Before");
     insert_summary(&dir, "s1", 1, (4, "m5"), (5, "m6"), "After");
-    rusqlite::Connection::open(dir.join("mc.db"))
+    open_connection(&dir.join("mc.db"), Default::default())
         .unwrap()
         .execute("UPDATE compartments SET harness = 'opencode'", [])
         .unwrap();

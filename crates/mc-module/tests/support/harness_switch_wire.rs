@@ -17,12 +17,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cortexkit_role_compaction::wire;
+use mc_module::context_db::open_connection;
 use mc_module::harness_switch::{
     MOVE_CHECK, MOVE_RUN, SERVICE_ID, SUMMARIZER_READ, SUMMARIZER_UNWATCH, SUMMARIZER_WATCH,
     WRAPUP_START,
 };
 use mc_module::transport::EstablishedRefusal;
-use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subc_client_rs::{
@@ -325,7 +325,7 @@ impl Machine {
         let context_db = dir.join("data/cortexkit/magic-context/mc.db");
         std::fs::create_dir_all(context_db.parent().unwrap()).unwrap();
         mc_module::context_db::ContextDb::create_for_tests(&context_db).unwrap();
-        Connection::open(&context_db).unwrap().execute_batch(
+        open_connection(&context_db, Default::default()).unwrap().execute_batch(
             "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,created_at)
              VALUES ('oc-synthetic','opencode2',1,1,6,'oc-1','oc-6','Summary','Content',1);",
         ).unwrap();

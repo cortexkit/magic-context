@@ -13,7 +13,7 @@ use cortexkit_role_compaction::view::{
 use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 use mc_module::client::{Child, ClientError, RunnerClient};
-use mc_module::context_db::ContextDb;
+use mc_module::context_db::{open_connection, ContextDb};
 use mc_module::move_in::{move_in, MoveRequest, Moved};
 use mc_module::move_renumber::HostMessage;
 use mc_module::pass::Settings;
@@ -33,7 +33,7 @@ impl Fixture {
     fn new(rows: &[(&str, Option<u64>)], ranges: &[(i64, i64)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
-        let conn = Connection::open(dir.path().join("mc.db")).unwrap();
+        let conn = open_connection(&dir.path().join("mc.db"), Default::default()).unwrap();
         for (seq, &(start, end)) in ranges.iter().enumerate() {
             conn.execute(
                 "INSERT INTO compartments (session_id, sequence, start_message, end_message,

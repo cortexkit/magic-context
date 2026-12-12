@@ -86,6 +86,42 @@ fn integrity(conn: &Connection) {
 }
 
 #[test]
+fn cjk_triggers_reject_writers_without_the_split_function() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mc.db");
+    drop(ContextDb::create(&path).unwrap());
+    let raw = Connection::open(&path).unwrap();
+    let writer = crate::context_db::open_connection(&path, Default::default()).unwrap();
+
+    for (index, insert) in [
+        (
+            "memories_fts",
+            "INSERT INTO memories(id, level, owner_id, category, origin_category, content,
+                 normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
+             VALUES (1, 'project', 'p', 'swe:project-rules', 'PROJECT_RULES', ?1, 'hash', 1, 1, 1, 1)",
+        ),
+        (
+            "primers_fts",
+            "INSERT INTO primers(id, project_path, question, answer, created_at, updated_at)
+             VALUES (1, 'p', ?1, ?1, 1, 1)",
+        ),
+        (
+            "git_commits_fts",
+            "INSERT INTO git_commits(sha, project_path, short_sha, message, author, committed_at, indexed_at)
+             VALUES ('commit', 'p', 'commit', ?1, 'Ada', 1, 1)",
+        ),
+    ] {
+        let error = raw.execute(insert, ["a中文b"]).unwrap_err();
+        assert!(
+            matches!(&error, rusqlite::Error::SqliteFailure(_, Some(message)) if message == "no such function: mc_cjk_split"),
+            "{index}: {error}"
+        );
+        writer.execute(insert, ["a中文b"]).unwrap();
+        assert_eq!(ids(&writer, index, &text::sanitize_fts_query("中文")), [1]);
+    }
+}
+
+#[test]
 fn cjk_token_phrases_match_in_all_four_indexes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mc.db");

@@ -254,7 +254,7 @@ async fn a_nightly_restart_recovery_while_a_retire_round_waits_leaves_each_other
     const DEAD_HOLDER: &str = "ck-mc:2147483647";
     let owner = OwnerKey::project("pj-nightly");
     let kind = crate::dreamer::tasks::classify::KIND;
-    let mut conn = rusqlite::Connection::open(&path).unwrap();
+    let mut conn = crate::sqlite_checkpoint::open_context(&path, Default::default()).unwrap();
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .unwrap();
     store::ensure_schedule(&conn, &owner, kind, "0 5 * * *", START).unwrap();

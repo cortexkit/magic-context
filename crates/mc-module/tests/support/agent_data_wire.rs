@@ -26,6 +26,7 @@ use mc_mock_runner::runner::Report;
 use mc_mock_runner::script::Step;
 use mc_mock_runner::subc::{PlayRequest, MOCK_PLAY};
 use mc_module::agent_data::door::{hex, unhex};
+use mc_module::context_db::open_connection;
 use mc_module::transport::EstablishedRefusal;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -614,7 +615,7 @@ fn context_db_of(dir: &Path) -> PathBuf {
 /// A connection to a `mc.db` as `ContextDb::open` leaves it, with
 /// foreign keys off: the seeds name rows that no longer exist on purpose.
 fn open(path: &Path) -> Connection {
-    let conn = Connection::open(path).unwrap();
+    let conn = open_connection(path, Default::default()).unwrap();
     conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
     conn
 }

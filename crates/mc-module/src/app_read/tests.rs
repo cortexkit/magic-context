@@ -438,7 +438,7 @@ fn search_screened_and_fallback_pages_have_identical_bytes() {
 
     // Exceed the coverage scan's limit on unmapped rows to force an
     // unscreened read without changing what matches in the test session.
-    Connection::open(dir.path().join("context.db"))
+    crate::sqlite_checkpoint::open_context(&dir.path().join("context.db"), Default::default())
         .unwrap()
         .execute(
             "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10001)
@@ -517,7 +517,7 @@ fn search_cursor_resumes_after_tied_hits_when_a_match_is_added_ahead() {
 
     // The new index row is in history that was already part of this session.
     // Equal document lengths and term frequencies keep the existing scores tied.
-    Connection::open(dir.path().join("context.db"))
+    crate::sqlite_checkpoint::open_context(&dir.path().join("context.db"), Default::default())
         .unwrap()
         .execute(
             "INSERT INTO message_history_fts(session_id,message_ordinal,message_id,role,content)
@@ -539,7 +539,7 @@ fn search_cursor_resumes_after_tied_hits_when_a_match_is_added_ahead() {
 #[test]
 fn search_cursor_keeps_the_saved_boundary_when_the_shared_corpus_rescores_hits() {
     let (_dir, path, conn) = summary_db(1);
-    let writer = Connection::open(path).unwrap();
+    let writer = crate::sqlite_checkpoint::open_context(&path, Default::default()).unwrap();
     let insert = |session: &str, ordinal: i64, content: &str| {
         writer.execute(
             "INSERT INTO message_history_fts(session_id,message_ordinal,message_id,role,content)
@@ -1898,7 +1898,7 @@ async fn archive_message_identity_survives_cut_restart_and_revert() {
     reverted.messages.retain(|_, message| message.ordinal == 1);
     reverted.compartments.clear();
     // A revert deletes the summaries it forgets from `context.db`.
-    Connection::open(&context_path)
+    crate::sqlite_checkpoint::open_context(&context_path, Default::default())
         .unwrap()
         .execute("DELETE FROM compartments", [])
         .unwrap();

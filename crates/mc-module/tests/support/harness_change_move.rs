@@ -30,7 +30,7 @@ async fn translated_move_cleans_late_search_rows_from_an_unfenced_writer() {
     seed_app_rows(&dir);
     let serving = source.provider().module();
     let req = app_request(&old_key, &target_config, app_rows(4, true, true), 5);
-    let conn = Connection::open(dir.join("mc.db")).unwrap();
+    let conn = open_connection(&dir.join("mc.db"), Default::default()).unwrap();
     conn.execute_batch(
         "CREATE TRIGGER reject_test_final_fence BEFORE INSERT ON schema_migrations_meta
         WHEN CASE WHEN json_valid(NEW.value) THEN json_extract(NEW.value,'$.state')='moved' END
@@ -97,7 +97,7 @@ async fn translated_move_stops_old_index_work_and_indexes_on_first_destination_s
     let target = app_config("app-target", "claude-code");
     let new = target.session.clone();
     let req = app_request(&old, &target, app_rows(4, true, true), 5);
-    let mut conn = Connection::open(dir.join("mc.db")).unwrap();
+    let mut conn = open_connection(&dir.join("mc.db"), Default::default()).unwrap();
     let original = indexed_row(&conn, &old.session, 4).unwrap().unwrap();
     conn.execute_batch(
         "CREATE TRIGGER reject_test_batch BEFORE UPDATE OF start_message ON compartments
@@ -166,7 +166,7 @@ async fn translated_move_repairs_a_tail_replaced_before_activation_on_first_setu
     let new = target.session.clone();
     let req = app_request(&old, &target, app_rows(4, true, true), 5);
     let path = dir.join("mc.db");
-    let conn = Connection::open(&path).unwrap();
+    let conn = open_connection(&path, Default::default()).unwrap();
     let original = indexed_row(&conn, &old.session, 4).unwrap().unwrap().0;
     // Keep a higher rowid occupied so replacing the tail cannot reuse its id.
     conn.execute("INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content) VALUES ('other','other',1,'user','unrelated')", []).unwrap();
@@ -226,7 +226,7 @@ fn replace_tail_during_staging(
     new_session: &str,
 ) -> Result<(i64, String), String> {
     let error = |e: rusqlite::Error| e.to_string();
-    let mut conn = Connection::open(path).map_err(error)?;
+    let mut conn = open_connection(path, Default::default()).map_err(error)?;
     let staged: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM schema_migrations_meta WHERE CASE WHEN json_valid(value)
          THEN json_extract(value,'$.state')='staging' AND json_extract(value,'$.target.session')=?1 END)",
@@ -509,7 +509,7 @@ async fn app_surfaces(
 }
 
 fn seed_app_rows(dir: &std::path::Path) {
-    let conn = Connection::open(dir.join("mc.db")).unwrap();
+    let conn = open_connection(&dir.join("mc.db"), Default::default()).unwrap();
     insert_summary(
         dir,
         "app-source",
@@ -921,7 +921,7 @@ async fn same_harness_and_session_runner_move_keeps_app_bytes() {
     serving.flush_app_snapshots().await;
     seed_app_rows(&dir);
     persist_app_project(&dir, &from);
-    Connection::open(dir.join("mc.db")).unwrap().execute(
+    open_connection(&dir.join("mc.db"), Default::default()).unwrap().execute(
         "UPDATE compartments SET end_message=4,end_message_id='msg00004' WHERE session_id='app-source'",
         [],
     ).unwrap();
