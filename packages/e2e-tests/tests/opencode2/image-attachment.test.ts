@@ -50,7 +50,15 @@ type Row = { type?: string; outcome?: string };
 
 const version = process.env.MC_E2E_OPENCODE2_VERSION;
 
-for (const mode of ["invalid-warm-fit", "valid-short"] as const) {
+for (const mode of [
+	"invalid-short",
+	"invalid-warm-fit",
+	"valid-short",
+	"alias-to-xai-host-only",
+	"alias-to-xai",
+	"alias-from-xai-host-only",
+	"alias-from-xai",
+] as const) {
 	test.skipIf(!["2.4.6", "2.5.0", "2.5.1"].some((checked) => checked === version))(
 		`host budget probe: ${mode}`,
 		async () => {
@@ -61,21 +69,32 @@ for (const mode of ["invalid-warm-fit", "valid-short"] as const) {
 			const modelProbe = join(plugin, "hook-model.json");
 			const marker = "Review the attachment now";
 			const valid = mode === "valid-short";
+			const aliasToXai = mode.startsWith("alias-to-xai");
+			const aliasFromXai = mode.startsWith("alias-from-xai");
+			const runtimeProvider = aliasToXai ? "xai" : aliasFromXai ? "openai" : undefined;
+			const providerID = aliasFromXai ? "xai" : "openai";
+			const includeMagicContext = !mode.endsWith("-host-only");
+			const overWindow = valid || (aliasFromXai && includeMagicContext);
 			if (valid) writeFileSync(asset, largePngBase64());
 			writeFileSync(join(plugin, "server.js"), `
 				import { readFileSync, writeFileSync } from "node:fs";
 				export default { id: "image-budget-fixture", async setup(context) {
-					await context.session.hook("context", (draft) => {
+					const canonical = ${JSON.stringify(runtimeProvider)};
+					if (canonical) await context.model.transform((editor) => {
+						editor.update(${JSON.stringify(providerID)}, "mock-model", (model) => { model.canonical = canonical; });
+					});
+					await context.session.hook("context", async (draft) => {
 						if (!draft.messages.at(-1)?.content.some((part) => part.text?.startsWith(${JSON.stringify(marker)}))) return;
-						writeFileSync(${JSON.stringify(modelProbe)}, JSON.stringify(draft.model));
+						const catalog = (await context.model.list()).data.find((row) => row.id === draft.model.id && row.providerID === draft.model.providerID);
+						writeFileSync(${JSON.stringify(modelProbe)}, JSON.stringify({ model: draft.model, canonical: catalog?.canonical, modelID: catalog?.modelID, package: catalog?.package }));
 						const older = draft.messages.find((row) => row.content.some((part) => part.type === "media"));
 						const pixel = older?.content.find((part) => part.type === "media");
 						if (!pixel) throw new Error("The warm draft lost its seed PNG");
 						const Asset = pixel.media.constructor;
-						// These invalid bytes are base64 but start with %PDF. The host
-						// replaces the asset with an unsupported-format note before budgeting.
-						const data = ${valid} ? readFileSync(${JSON.stringify(asset)}, "utf8") : "JVBERi0xLjcg" + "A".repeat(26 * 1024 * 1024);
-						const image = () => ({ type: "media", media: new Asset({ source: { type: "base64", data, mediaType: "image/png" } }) });
+						// A PDF labelled as an image is rejected on every route; a GIF
+						// is rejected before budgeting only when the runtime provider is xAI.
+						const data = ${valid} ? readFileSync(${JSON.stringify(asset)}, "utf8") : (canonical ? "R0lGODlh" : "JVBERi0xLjcg") + "A".repeat(26 * 1024 * 1024);
+						const image = () => ({ type: "media", media: new Asset({ source: { type: "base64", data, mediaType: canonical ? "image/gif" : "image/png" } }) });
 						older.content.push(...Array.from({ length: 550 }, () => ({ ...pixel })), image(), ...(${valid} ? [image()] : []));
 					});
 				} };
@@ -83,6 +102,23 @@ for (const mode of ["invalid-warm-fit", "valid-short"] as const) {
 			const host = await spawnOpencode2({
 				existingIsolation: fixture,
 				prePlugin: plugin,
+				includeMagicContext,
+				providerID,
+				...(aliasFromXai ? {
+					providerCatalog: (baseURL: string) => ({
+						xai: {
+							package: "@opencode/ai/providers/openai-compatible",
+							settings: { baseURL, apiKey: "mock-key" },
+							models: {
+								"mock-model": {
+									name: "Alias witness",
+									modalities: { input: ["text", "image"], output: ["text"] },
+									limit: { context: 20_000, output: 1024 },
+								},
+							},
+						},
+					}),
+				} : {}),
 				visionModel: true,
 				compactionAuto: false,
 				modelContextLimit: 20_000,
@@ -102,9 +138,9 @@ for (const mode of ["invalid-warm-fit", "valid-short"] as const) {
 				});
 				const session = await client.session.create({
 					location: { directory: host.cwd },
-					model: { providerID: "openai", id: "mock-model" },
+					model: { providerID, id: "mock-model" },
 				});
-				await waitForPluginActive(client, host.cwd);
+				if (includeMagicContext) await waitForPluginActive(client, host.cwd);
 				const databases = inspectOpenFiles(host.pid!, host.root, host.env).filter((path) => /\.db(?:-wal|-shm)?$/.test(path));
 				expect(databases.length).toBeGreaterThan(0);
 				expect(databases.every((path) => path.startsWith(`${host.root}/`))).toBe(true);
@@ -118,25 +154,36 @@ for (const mode of ["invalid-warm-fit", "valid-short"] as const) {
 				// without adding enough tokens to make the provider request oversized.
 				await client.session.prompt({
 					sessionID: session.id,
-					text: marker + (valid ? "." : "." + " ".repeat(30_000) + " Please respond."),
+					text: marker + (mode === "invalid-warm-fit" ? "." + " ".repeat(30_000) + " Please respond." : "."),
 				});
 				await client.session.wait({ sessionID: session.id });
 				const listed = (await client.message.list({ sessionID: session.id })) as { data: Row[] };
 				const outcome = listed.data.find((row) => row.type === "idle")?.outcome;
 				const primary = host.mock.requests().map((entry) => JSON.stringify(entry.body)).filter((body) => body.includes(marker));
 				const removals = primary[0]?.match(/was removed to reduce the request size/g)?.length;
-				const hookModel = JSON.parse(readFileSync(modelProbe, "utf8"));
+				const { model: hookModel, canonical, modelID, package: modelPackage } = JSON.parse(readFileSync(modelProbe, "utf8"));
 				expect(hookModel).not.toHaveProperty("limit");
-				console.log({ mode, outcome, primary: primary.length, removals, noticeTokens: removals === undefined ? undefined : removals * estimateTokens(IMAGE_REMOVED_NOTICE), model: hookModel });
-				if (valid) {
+				if (runtimeProvider) {
+					expect(hookModel.providerID).toBe(providerID);
+					expect(canonical).toBe(runtimeProvider);
+					expect(typeof modelID).toBe("string");
+					expect(typeof modelPackage).toBe("string");
+				}
+				console.log({ mode, outcome, primary: primary.length, removals, noticeTokens: removals === undefined ? undefined : removals * estimateTokens(IMAGE_REMOVED_NOTICE), model: hookModel, canonical });
+				if (overWindow) {
 					expect(outcome).toBe("interrupted");
 					expect(primary).toHaveLength(0);
 					expect(readPluginLog(host.env)).toContain("arm=image-budget-over-window");
 				} else {
 					expect(outcome).toBe("succeeded");
 					expect(primary).toHaveLength(1);
-					expect(primary[0]).toContain("unsupported image format: application/pdf");
-					expect(primary[0]).not.toContain(IMAGE_REMOVED_NOTICE);
+					if (aliasFromXai) {
+						expect(primary[0]).not.toContain("this model does not support image/gif input");
+						expect(primary[0]).toContain(IMAGE_REMOVED_NOTICE);
+					} else {
+						expect(primary[0]).toContain(aliasToXai ? "this model does not support image/gif input" : "unsupported image format: application/pdf");
+						expect(primary[0]).not.toContain(IMAGE_REMOVED_NOTICE);
+					}
 				}
 			} finally {
 				await host.stop();

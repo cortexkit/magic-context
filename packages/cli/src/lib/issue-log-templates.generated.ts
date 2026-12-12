@@ -1379,6 +1379,7 @@ const TEMPLATE_DATA = [
 "[dreamer] \x01: skipped (no ordinary parent session is available on this host)",
 "EMERGENCY: usage=\x01% — notified user, evaluating available emergency reclaim",
 "transform: usage=\x01% (\x01 tokens, limit=\x01) decision=\x01 EMERGENCY=true busting=true",
+"v2 image budget: runtime provider unavailable for \x01; not inferring eviction\x020m",
 "mc-module: lineage protocol error for \x01: malformed edge \x01 or target mismatch",
 "[\x01] \x01/\x01 failed validation/prompt: status=\x01 retry_after_ms=\x01 \x01; \x01 fallback(s) left\x021m,2m",
 "historian boundary moved off a row the host does not serve: \x01-\x01 -> (dropped)",

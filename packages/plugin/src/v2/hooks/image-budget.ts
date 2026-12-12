@@ -20,7 +20,7 @@ export function hasPostHookImageBudget(version: string | undefined): boolean {
 type Part = V2Message["content"][number];
 
 export interface ImageBudgetModel {
-    providerID: string;
+    runtimeProvider: string;
     imageInput: boolean;
 }
 
@@ -199,7 +199,7 @@ function imageUpdate(
         return reject(`unsupported image format: ${detected}`);
     const effective = detected ?? declared;
     if (!model.imageInput) return reject("this model does not support image input");
-    if (model.providerID === "xai" && !XAI_IMAGE_TYPES.has(effective))
+    if (model.runtimeProvider === "xai" && !XAI_IMAGE_TYPES.has(effective))
         return reject(`this model does not support ${effective} input`);
     return effective === declared ? undefined : { mime: effective };
 }

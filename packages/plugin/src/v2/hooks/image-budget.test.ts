@@ -126,7 +126,14 @@ function imageFixture(seed: number, version: string | undefined) {
         model,
         limit,
         listModels: () => [
-            { id: model, providerID: "openai", limit, capabilities: { input: ["text", "image"] } },
+            {
+                id: model,
+                modelID: model,
+                providerID: "openai",
+                package: "@opencode/ai/providers/openai",
+                limit,
+                capabilities: { input: ["text", "image"] },
+            },
         ],
     });
 }
@@ -148,6 +155,34 @@ test("OpenCode 2.4.4 serves the same bytes as the legacy sizing path", async () 
         }
     };
     expect(await render("2.4.4")).toEqual(await render(undefined));
+});
+
+test.each([
+    "2.4.4",
+    "2.5.1",
+])("OpenCode %s uses the version's checkpoint admission without a draft limit", async (version) => {
+    const f = await imageFixture(version === "2.4.4" ? 283 : 284, version);
+    const checkpoint = `<conversation-checkpoint><summary>${"checkpoint summary ".repeat(24_000)}</summary></conversation-checkpoint>`;
+    try {
+        const run = f.generate("Review the previous work.", (draft) => {
+            delete draft.model.limit;
+            draft.messages.unshift({ role: "user", content: [{ type: "text", text: checkpoint }] });
+        });
+        if (version === "2.4.4") {
+            const draft = await run;
+            expect(draft.messages[0]?.content).toEqual([{ type: "text", text: checkpoint }]);
+            expect(f.sessionLogs()).not.toContainEqual(
+                expect.stringContaining("checkpoint-over-window"),
+            );
+        } else {
+            await expect(run).rejects.toThrow("Magic Context refused an oversized host checkpoint");
+            expect(f.sessionLogs()).toContainEqual(
+                expect.stringContaining("checkpoint-over-window"),
+            );
+        }
+    } finally {
+        await f.cleanup();
+    }
 });
 
 function textAndImageTokens(messages: V2Message[]) {
@@ -278,7 +313,7 @@ test("the rolling byte budget replaces four of five 16 MiB images, keeping the n
     expect(messages[0]?.content.every((part) => part.type === "media")).toBe(true);
 });
 
-const vision = { providerID: "openai", imageInput: true };
+const vision = { runtimeProvider: "openai", imageInput: true };
 
 test("inline image validation excludes rejected bytes before applying the fixed budget", () => {
     const invalid = (data: string) => ({
@@ -323,7 +358,7 @@ test("a tool image's repaired MIME determines xAI support and the counted data U
             content: [{ type: "tool-result", result: { type: "content", value: content } }],
         },
     ];
-    const projected = projectImageBudget(draft, { providerID: "xai", imageInput: true });
+    const projected = projectImageBudget(draft, { runtimeProvider: "xai", imageInput: true });
     expect(projected.evictedImages).toBe(false);
     expect(projected.messages[0]?.content[0]?.result).toEqual({
         type: "content",
@@ -350,37 +385,105 @@ test("a text-only model cannot trigger image eviction, and an unknown model is n
 
 test.each([
     "capabilities",
+    "provider",
     "window",
 ] as const)("generate logs missing %s once and does not guess", async (missing) => {
     const model = `issue-1117-missing-${missing}`;
-    const f = await oc2ContextFixture(missing === "capabilities" ? 281 : 282, {
+    const seed = { capabilities: 281, window: 282, provider: 285 }[missing];
+    const f = await oc2ContextFixture(seed, {
         area: "issue-1117",
         appVersion: "2.5.1",
         model,
         limit: { context: 20_000 },
-        listModels: () => [
-            {
-                id: model,
-                providerID: "openai",
-                // The limit on the hook draft alone must never trigger this refusal.
-                limit: { context: missing === "window" ? 0 : 20_000 },
-                ...(missing === "window" ? { capabilities: { input: ["text", "image"] } } : {}),
-            },
-        ],
+        listModels:
+            missing === "capabilities"
+                ? undefined
+                : () => [
+                      {
+                          id: model,
+                          providerID: "openai",
+                          // The limit on the hook draft alone must never trigger this refusal.
+                          limit: { context: missing === "window" ? 0 : 20_000 },
+                          capabilities: { input: ["text", "image"] },
+                          ...(missing === "window"
+                              ? { modelID: model, package: "@opencode/ai/providers/openai" }
+                              : {}),
+                      },
+                  ],
     });
     try {
         const attach = (draft: SessionContext) =>
             draft.messages[0]!.content.push(...tinyImages(500), ...fiveImages().slice(0, 2));
-        for (let n = 0; n < 2; n++)
-            expect(
-                (await f.generate("Review these images.", attach)).messages[0]?.content.length,
-            ).toBeGreaterThan(500);
-        const diagnostic =
-            missing === "capabilities"
-                ? "catalog input capabilities unavailable"
-                : "input window unavailable";
+        // There is no prior main request for generate to replay. These images
+        // would exceed the window after eviction, if we could prove eviction.
+        for (let n = 0; n < 2; n++) {
+            const draft = await f.generate("And which of these is newest?", attach);
+            expect(draft.messages[0]?.content.filter((part) => part.type === "media")).toHaveLength(
+                502,
+            );
+            expect(textAndImageTokens(draft.messages)).toBeLessThan(20_000);
+            expect(textAndImageTokens(budgetImageSizingMessages(draft.messages))).toBeGreaterThan(
+                20_000,
+            );
+        }
+        const diagnostic = {
+            capabilities: "catalog input capabilities unavailable",
+            provider: "runtime provider unavailable",
+            window: "input window unavailable",
+        }[missing];
         expect(f.sessionLogs().filter((line) => line.includes(diagnostic))).toHaveLength(1);
+        expect(f.sessionLogs()).not.toContainEqual(
+            expect.stringContaining("arm=image-budget-over-window"),
+        );
     } finally {
+        await f.cleanup();
+    }
+});
+
+test("a model update invalidates the provider used for image eviction", async () => {
+    const update = Promise.withResolvers<void>();
+    const processed = Promise.withResolvers<void>();
+    const model = "image-budget-canonical-reload";
+    const limit = { context: 20_000, output: 1_024 };
+    let canonical = "xai";
+    const f = await oc2ContextFixture(286, {
+        area: "issue-1117",
+        appVersion: "2.5.1",
+        model,
+        limit,
+        listModels: () => [
+            {
+                id: model,
+                modelID: model,
+                package: "@opencode/ai/providers/openai",
+                providerID: "openai",
+                canonical,
+                limit,
+                capabilities: { input: ["text", "image"] },
+            },
+        ],
+        eventStream: async function* () {
+            await update.promise;
+            yield { type: "model.updated" };
+            processed.resolve();
+        },
+    });
+    try {
+        const largeGif = {
+            type: "media",
+            media: Media.base64(`R0lGODlh${"A".repeat(26 * 1024 * 1024)}`, "image/gif"),
+        };
+        const generate = () =>
+            f.generate("Review these images.", (draft) => {
+                draft.messages[0]!.content.push(...tinyImages(550), largeGif);
+            });
+        await generate();
+        canonical = "openai";
+        update.resolve();
+        await processed.promise;
+        await expect(generate()).rejects.toThrow("over the model's context window");
+    } finally {
+        update.resolve();
         await f.cleanup();
     }
 });

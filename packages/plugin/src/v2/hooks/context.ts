@@ -1425,20 +1425,48 @@ async function setupContext(
 ) {
     const directory = context.location.directory;
     const applyImageBudget = hasPostHookImageBudget(context.app?.version);
-    const imageBudgetModels = new Map<string, ImageBudgetModel>();
+    const imageBudgetModels = new Map<
+        string,
+        {
+            imageInput: boolean;
+            runtimeProvider: string | undefined;
+        }
+    >();
     const checkedFitModels = new BoundedSessionMap<true>(1000);
     const loggedUnknownImageCapabilities = new BoundedSessionMap<true>(1000);
+    const loggedUnknownImageProviders = new BoundedSessionMap<true>(1000);
     const loggedUnknownFitLimits = new BoundedSessionMap<true>(1000);
     const fitModelKey = (draft: SessionContext) => `${draft.model.providerID}/${draft.model.id}`;
-    const rememberImageBudgetModels = (catalog: ReturnType<typeof catalogProvidersPayload>) => {
-        if (!applyImageBudget) return;
+    let fitCatalogGeneration = 0;
+    const rememberImageBudgetModels = (
+        catalog: ReturnType<typeof catalogProvidersPayload>,
+        generation: number,
+    ) => {
+        if (!applyImageBudget || generation !== fitCatalogGeneration) return;
         imageBudgetModels.clear();
         for (const { id: providerID, models } of catalog) {
             for (const [id, model] of Object.entries(models)) {
                 const capabilities = model.capabilities as { input?: unknown } | undefined;
                 if (Array.isArray(capabilities?.input)) {
+                    // model.list returns the host's available Model.Info rows. Both the
+                    // native resolver and the AI SDK adapter use canonical ?? providerID.
+                    // Require routing metadata before treating the catalog alias as the
+                    // host's explicit default; the request's model ref alone cannot prove it.
+                    const hasRoute =
+                        typeof model.modelID === "string" &&
+                        model.modelID &&
+                        typeof model.package === "string" &&
+                        model.package;
+                    const canonical = model.canonical;
+                    const runtimeProvider = !hasRoute
+                        ? undefined
+                        : canonical === undefined
+                          ? providerID
+                          : typeof canonical === "string" && canonical
+                            ? canonical
+                            : undefined;
                     imageBudgetModels.set(`${providerID}/${id}`, {
-                        providerID,
+                        runtimeProvider,
                         imageInput: capabilities.input.some(
                             (item) => typeof item === "string" && item.startsWith("image"),
                         ),
@@ -1447,16 +1475,18 @@ async function setupContext(
             }
         }
     };
-    let fitCatalogInFlight: Promise<void> | undefined;
+    let fitCatalogInFlight: { generation: number; read: Promise<void> } | undefined;
     // Generate can be the first request after a reload; it does not run recordUsage.
     const prepareFitCatalog = async (draft: SessionContext) => {
         const key = fitModelKey(draft);
-        if (fitCatalogInFlight) return fitCatalogInFlight;
+        const generation = fitCatalogGeneration;
+        if (fitCatalogInFlight?.generation === generation) return fitCatalogInFlight.read;
         if (checkedFitModels.get(key)) return;
         checkedFitModels.set(key, true);
-        fitCatalogInFlight = (async () => {
+        const read = (async () => {
             const catalog = catalogProvidersPayload(await Promise.resolve(context.model.list()));
-            rememberImageBudgetModels(catalog);
+            if (generation !== fitCatalogGeneration) return;
+            rememberImageBudgetModels(catalog, generation);
             await refreshModelLimitsFromApi(
                 {
                     config: { providers: async () => ({ data: { providers: catalog } }) },
@@ -1466,15 +1496,17 @@ async function setupContext(
         })().catch(() => {
             // The guard logs missing information only when it needs it.
         });
+        fitCatalogInFlight = { generation, read };
         try {
-            await fitCatalogInFlight;
+            await read;
         } finally {
-            fitCatalogInFlight = undefined;
+            if (fitCatalogInFlight?.read === read) fitCatalogInFlight = undefined;
         }
     };
     const budgetedDraft = (draft: SessionContext) => {
         const key = fitModelKey(draft);
         const model = imageBudgetModels.get(key);
+        const runtimeProvider = model?.runtimeProvider;
         if (
             !model &&
             !loggedUnknownImageCapabilities.get(key) &&
@@ -1486,7 +1518,23 @@ async function setupContext(
                 `v2 image budget: catalog input capabilities unavailable for ${key}; not inferring eviction`,
             );
         }
-        return projectImageBudget(draft.messages, model);
+        if (
+            model &&
+            !runtimeProvider &&
+            !loggedUnknownImageProviders.get(key) &&
+            hasDeclaredImages(draft.messages)
+        ) {
+            loggedUnknownImageProviders.set(key, true);
+            sessionLog(
+                draft.sessionID,
+                `v2 image budget: runtime provider unavailable for ${key}; not inferring eviction`,
+            );
+        }
+        const sizingModel: ImageBudgetModel | undefined =
+            model && runtimeProvider
+                ? { imageInput: model.imageInput, runtimeProvider }
+                : undefined;
+        return projectImageBudget(draft.messages, sizingModel);
     };
     const liveConfigReader = pluginConfigReader(directory, config);
     const embeddings = createV2EmbeddingScope(
@@ -2285,6 +2333,7 @@ async function setupContext(
                     });
                 const draftModelKey = `${draft.model.providerID}/${draft.model.id}`;
                 if (!queriedModels.has(draftModelKey)) {
+                    const catalogGeneration = fitCatalogGeneration;
                     let catalog: unknown;
                     let catalogFailed = false;
                     try {
@@ -2306,7 +2355,7 @@ async function setupContext(
                     }
                     if (!catalogFailed) {
                         const listed = catalogProvidersPayload(catalog);
-                        rememberImageBudgetModels(listed);
+                        rememberImageBudgetModels(listed, catalogGeneration);
                         const providers = new Map(
                             listed.map((provider) => [provider.id, provider]),
                         );
@@ -2644,6 +2693,9 @@ async function setupContext(
                         // re-reads the live limit.
                         if (event.type === "provider.updated" || event.type === "model.updated") {
                             queriedModels.clear();
+                            fitCatalogGeneration++;
+                            checkedFitModels.clear();
+                            imageBudgetModels.clear();
                             continue;
                         }
                         if (!event.data?.sessionID) continue;
@@ -4956,8 +5008,13 @@ async function setupContext(
                 resolveTrustedContextLimit(providerID, id, context)
             );
         };
-        let limit = resolveLimit();
-        if (limit === undefined) {
+        // The pre-budget hosts retain the checkpoint guard's original limit
+        // source, including its decision to serve a draft with no input limit.
+        let limit = applyImageBudget
+            ? resolveLimit()
+            : (draft.model.limit?.input ?? draft.model.limit?.context);
+        if (!applyImageBudget && !limit) return;
+        if (applyImageBudget && limit === undefined) {
             await prepareFitCatalog(draft);
             limit = resolveLimit();
         }
@@ -5003,17 +5060,19 @@ async function setupContext(
         // Without measured counts for this provider and model, the widened
         // estimate alone does not show overflow. Still stop a request whose
         // unscaled count is clearly over the window.
+        const tokens = measured ?? estimate.rawTokens ?? 0;
         const oversized =
-            measured !== undefined
-                ? measured > limit
-                : isClearlyOverWindow(estimate.rawTokens ?? 0, limit);
+            measured !== undefined ? tokens > limit : isClearlyOverWindow(tokens, limit);
         if (!oversized) return;
-        const tokens = measured ?? estimate.rawTokens;
-        const detail = `estimated input ${tokens} tokens exceeds the model window of ${limit} tokens`;
+        if (!applyImageBudget) {
+            await refuseBeforeProvider(context.session, draft.sessionID, "checkpoint-over-window");
+            throw new V2ContextRefusal("Magic Context refused an oversized host checkpoint.");
+        }
+        const detail = `estimated input ${tokens} tokens exceeds the usable input limit of ${limit} tokens`;
         pushNotification(
             "toast",
             {
-                message: `Magic Context did not send the request: ${detail}. Try removing attachments or shortening the prompt.`,
+                message: `Magic Context did not send the request: about ${tokens.toLocaleString()} input tokens exceed the usable input limit of ${limit.toLocaleString()} tokens. Try removing attachments or shortening the prompt.`,
                 variant: "error",
             },
             draft.sessionID,
