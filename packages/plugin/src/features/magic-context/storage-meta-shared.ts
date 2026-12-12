@@ -73,6 +73,8 @@ export interface SessionMetaRow {
     upgrade_reminder_last_sent_at: number | null;
     upgrade_reminder_count: number | null;
     pi_stable_id_scheme: number | null;
+    /** Selected only when writer admission also needs the frozen calibration. */
+    deferred_execute_state?: string | null;
 }
 
 export const SESSION_META_SELECT_COLUMNS = [

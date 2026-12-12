@@ -1,6 +1,7 @@
 import { expect, it, mock, spyOn } from "bun:test";
 import { join } from "node:path";
 import { appendCompartments } from "@magic-context/core/features/magic-context/compartment-storage";
+import { sessionDecisionCalibration } from "@magic-context/core/features/magic-context/session-decision-calibration";
 import { getOrCreateSessionMeta } from "@magic-context/core/features/magic-context/storage";
 import * as logger from "@magic-context/core/shared/logger";
 import { Database } from "@magic-context/core/shared/sqlite";
@@ -351,6 +352,50 @@ it("does not add SQL to an ordinary primary session's writer admission", async (
 			"COMMIT",
 		]);
 		console.log(`Primary admission statements: ${admission.length}`);
+	} finally {
+		prepareSpy.mockRestore();
+		execSpy.mockRestore();
+		f.close();
+	}
+});
+
+it("adopts a switching Pi model from the single writer admission SELECT", async () => {
+	const sessionId = "switching-model-admission";
+	const f = fixture(sessionId);
+	getOrCreateSessionMeta(f.db, sessionId);
+	const prior = sessionDecisionCalibration(f.db, sessionId, {
+		bustPermitted: true,
+		modelKey: "gateway/gpt-5",
+	});
+	expect(prior.modelKey).toBe("gateway/gpt-5");
+	const reads: string[] = [];
+	let withinAdmission = false;
+	let committedModel: string | undefined;
+	const exec = f.db.exec.bind(f.db);
+	const prepare = f.db.prepare.bind(f.db);
+	const execSpy = spyOn(f.db, "exec").mockImplementation((sql, ...args) => {
+		const result = exec(sql, ...args);
+		if (sql === "BEGIN IMMEDIATE" && committedModel === undefined)
+			withinAdmission = true;
+		if (withinAdmission && sql === "COMMIT") {
+			withinAdmission = false;
+			committedModel = sessionDecisionCalibration(f.db, sessionId).modelKey;
+		}
+		return result;
+	});
+	const prepareSpy = spyOn(f.db, "prepare").mockImplementation((sql) => {
+		if (withinAdmission && /^SELECT\b/.test(sql)) reads.push(sql);
+		return prepare(sql);
+	});
+	try {
+		expect((await f.pass()).messages).toBeArray();
+		// Check the model at commit, before later passes or readers could adopt it.
+		expect(committedModel).toBe("anthropic/claude-sonnet-5.5");
+		expect(reads).toEqual([
+			expect.stringMatching(
+				/^SELECT .*deferred_execute_state FROM session_meta WHERE session_id = \?$/s,
+			),
+		]);
 	} finally {
 		prepareSpy.mockRestore();
 		execSpy.mockRestore();

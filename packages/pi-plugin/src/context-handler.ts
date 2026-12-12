@@ -5415,15 +5415,20 @@ export function registerPiContextHandler(
 							options.db,
 							sessionId,
 						);
-						const meta = getOrCreateSessionMeta(options.db, sessionId);
-						sessionDecisionCalibration(options.db, sessionId, {
-							modelKey: deliveryModelKey,
-							bustPermitted: false,
-							adoptOnModelSwitch: true,
-							bustReason: "model-switch",
-							onAdopt: (message) => sessionLog(sessionId, message),
-						});
-						return meta;
+						return getOrCreateSessionMeta(
+							options.db,
+							sessionId,
+							(admissionSnapshot) => {
+								sessionDecisionCalibration(options.db, sessionId, {
+									modelKey: deliveryModelKey,
+									bustPermitted: false,
+									adoptOnModelSwitch: true,
+									bustReason: "model-switch",
+									onAdopt: (message) => sessionLog(sessionId, message),
+									admissionSnapshot,
+								});
+							},
+						);
 					},
 					{
 						signal,

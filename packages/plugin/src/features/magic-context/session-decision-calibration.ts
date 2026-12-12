@@ -26,9 +26,12 @@ interface CalibrationStateNamespace {
     hygieneUnitsVersion?: number;
 }
 
-interface SessionCalibrationRow {
-    model_key?: string;
-    deferred_execute_state?: string | null;
+export interface SessionCalibrationSnapshot {
+    model_key: string | null;
+    deferred_execute_state: string | null;
+}
+
+interface SessionCalibrationRow extends SessionCalibrationSnapshot {
     last_nudge_undropped?: number | null;
     last_nudge_level?: string | null;
 }
@@ -39,6 +42,8 @@ export interface SessionDecisionCalibrationPass {
     adoptOnModelSwitch?: boolean;
     bustReason?: string;
     onAdopt?: (message: string) => void;
+    /** Pi admission already read the session row under its writer lock. */
+    admissionSnapshot?: SessionCalibrationSnapshot;
 }
 
 interface RequestOnlyCalibrationScope {
@@ -269,7 +274,7 @@ export function sessionDecisionCalibration(
     sessionId: string,
     pass?: SessionDecisionCalibrationPass,
 ): DecisionCalibration {
-    const row = readSessionRow(db, sessionId);
+    const row = pass?.admissionSnapshot ?? readSessionRow(db, sessionId);
     const root = parseStateRoot(row?.deferred_execute_state);
     const namespace = parseNamespace(root);
     const active = namespace.active ? thawCalibration(namespace.active) : undefined;
