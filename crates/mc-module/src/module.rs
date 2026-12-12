@@ -2423,7 +2423,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         Ok(jobs)
     }
 
-    pub(crate) fn lab_child(&self, route: &Route) -> Option<Arc<crate::dreamer::lab::Lab>> {
+    pub(crate) fn lab_child(
+        &self,
+        route: &Route,
+    ) -> Result<Arc<crate::dreamer::lab::Lab>, crate::dreamer::ChildRouteMiss> {
         self.inner.labs.get(route)
     }
 

@@ -7,7 +7,6 @@ use cortexkit_role_tool_provider::ops::TOOL_CATALOG;
 use futures_util::future::BoxFuture;
 use subc_client_rs::{ModuleHandler, RouteBindRequest, RouteHandle};
 use subc_daemon::ProjectRootId;
-use subc_protocol::scope::ScopeStamp;
 use subc_protocol::tool_call::ToolCallRequest;
 use subc_protocol::{BindIdentity, Principal, RouteTarget};
 
@@ -47,43 +46,20 @@ async fn keeper_mirror_serves_model_runner_catalog_and_tool_calls() {
     assert_ne!(child.project_root.as_deref(), pass.folder.to_str());
 }
 
-async fn mint(scopes: &ChildScopes, recorder: &Recorder, workdir: &str) -> ScopeStamp {
-    let selector = scopes.for_child(workdir).await.unwrap();
-    let published = recorder.syncs.lock().unwrap();
-    let record = published
-        .last()
-        .unwrap()
-        .1
-        .iter()
-        .find(|record| record.scope_ref == selector.scope_ref)
-        .unwrap();
-    assert_eq!(selector.scope_epoch, Some(record.scope_epoch));
-    // The daemon canonicalizes the published folder at sync and puts it on the bind stamp.
-    let root = ProjectRootId::from_path_allowing_missing(record.workdir.as_ref().unwrap()).unwrap();
-    ScopeStamp::new(
-        selector.owner,
-        record.scope_ref.clone(),
-        record.scope_epoch,
-        record.kind,
-    )
-    .with_workdir(Some(root.as_path().to_str().unwrap().to_owned()))
-    .with_project_id(record.project_id.clone())
-}
-
 fn fetch_and_call<'a>(child: &'a Child, send: &'a SendRequest) -> BoxFuture<'a, ()> {
     Box::pin(async move {
         let scopes = Arc::new(ChildScopes::new(crate::MODULE_ID));
         let recorder = Arc::new(Recorder::default());
         scopes.set_publisher(recorder.clone());
         let root = child.project_root.as_deref().unwrap();
-        let scope = mint(&scopes, &recorder, root).await;
+        let scope = recorder.mint_stamp(&scopes, root).await;
         assert_eq!(scope.workdir.as_deref(), Some(root));
         let other_root = Path::new(root).parent().unwrap().to_str().unwrap();
-        let other_scope = mint(&scopes, &recorder, other_root).await;
+        let other_scope = recorder.mint_stamp(&scopes, other_root).await;
         let foreign = ChildScopes::new("other-module");
         let foreign_recorder = Arc::new(Recorder::default());
         foreign.set_publisher(foreign_recorder.clone());
-        let foreign_scope = mint(&foreign, &foreign_recorder, root).await;
+        let foreign_scope = foreign_recorder.mint_stamp(&foreign, root).await;
         let handler = Handler::new(crate::module::Module::new(
             SubcRunnerClient::new("unused-connection-file".into(), scopes),
             crate::pass::Settings::default(),
@@ -176,17 +152,25 @@ fn fetch_and_call<'a>(child: &'a Child, send: &'a SendRequest) -> BoxFuture<'a, 
         wrong_runner.principal = Some(Principal::Reserved {
             module_id: "thalamus-harness".into(),
         });
-        for (case, mismatch) in [
-            ("session ID", wrong_session),
-            ("workdir", wrong_folder),
-            ("scope owner", wrong_owner),
-            ("harness", wrong_harness),
-            ("attested runner", wrong_runner),
+        for (case, mismatch, reason) in [
+            ("session ID", wrong_session, None),
+            ("workdir", wrong_folder, Some("workdir mismatch")),
+            ("scope owner", wrong_owner, None),
+            ("harness", wrong_harness, Some("session mismatch")),
+            ("attested runner", wrong_runner, Some("session mismatch")),
         ] {
             handler.on_bind(&mismatch).await;
-            let refusal = handler.dispatch(7, &catalog).await.expect_err(case);
+            let (reply, logs) = crate::test_log::logged_async(handler.dispatch(7, &catalog)).await;
+            let refusal = reply.expect_err(case);
             assert_eq!(refusal.code, "invalid_request", "{refusal:?}");
             assert_eq!(refusal.detail.unwrap()["field"], "composition");
+            if let Some(reason) = reason {
+                assert!(logs.contains("WARN") && logs.contains(reason), "{logs}");
+                assert!(logs.contains(&mismatch.identity.session), "{logs}");
+                assert!(logs.contains("workdir="), "{logs}");
+            } else {
+                assert!(!logs.contains("WARN"), "{logs}");
+            }
             assert!(handler.dispatch(7, &tool).await.is_err(), "{case}");
         }
     })

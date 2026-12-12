@@ -91,11 +91,22 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
-    pub(crate) fn get(&self, route: &crate::route::Route) -> Option<Arc<Lab>> {
+    pub(crate) fn get(
+        &self,
+        route: &crate::route::Route,
+    ) -> Result<Arc<Lab>, super::ChildRouteMiss> {
+        use super::ChildRouteMiss;
         let children = self.children.lock().expect("lab sessions");
-        let (child, lab) = children.get(&route.session.session)?;
-        (route.session.runner == child.session.runner && route.workdir == child.project_root)
-            .then(|| lab.clone())
+        let (child, lab) = children
+            .get(&route.session.session)
+            .ok_or(ChildRouteMiss::Unregistered)?;
+        if route.session.runner != child.session.runner {
+            return Err(ChildRouteMiss::Session);
+        }
+        if route.workdir != child.project_root {
+            return Err(ChildRouteMiss::Workdir);
+        }
+        Ok(lab.clone())
     }
 
     fn register(&self, child: Child, lab: Arc<Lab>) -> Registered<'_> {

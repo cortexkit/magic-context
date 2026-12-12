@@ -9,6 +9,7 @@ use super::*;
 use crate::child_scopes::tests::{WORK_NEW, WORK_OLD, WORK_ORDINARY};
 use crate::context_db::ContextDb;
 use crate::dreamer::run::tests::{Client, Ends};
+use crate::dreamer::ChildRouteMiss;
 
 mod facts_tests;
 mod findings_tests;
@@ -25,6 +26,35 @@ mod sidekick_catalog_tests;
 
 const SYSTEM: &str = include_str!("fixtures/PERSONA.md");
 const MESSAGE: &str = include_str!("fixtures/first-message.md");
+
+#[tokio::test]
+async fn lab_registry_distinguishes_unregistered_children_from_route_mismatches() {
+    let fixture = Fixture::new();
+    let lab = fixture.search_lab(None).await;
+    let registry = Registry::default();
+    let child = Child {
+        session: cortexkit_role_compaction::read::SessionRef::new("broca", "broca", "lab-child"),
+        project_root: Some(fixture.checkout.to_str().unwrap().into()),
+    };
+    let mut route = crate::route::Route {
+        session: child.session.clone(),
+        workdir: child.project_root.clone(),
+        project: None,
+        agent_id: None,
+    };
+    assert_eq!(
+        registry.get(&route).err(),
+        Some(ChildRouteMiss::Unregistered)
+    );
+    let _registered = lab.register(&registry, &child);
+    route.session.harness = "runner".into();
+    assert!(Arc::ptr_eq(&registry.get(&route).unwrap(), &lab));
+    route.workdir = None;
+    assert_eq!(registry.get(&route).err(), Some(ChildRouteMiss::Workdir));
+    route.workdir.clone_from(&child.project_root);
+    route.session.runner = "thalamus-harness".into();
+    assert_eq!(registry.get(&route).err(), Some(ChildRouteMiss::Session));
+}
 
 impl Start {
     async fn execute<C: RunnerClient + Router>(

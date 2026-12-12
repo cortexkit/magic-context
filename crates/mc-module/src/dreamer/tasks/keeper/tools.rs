@@ -18,6 +18,7 @@ use crate::client::{Child, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::dreamer::lab::{self, facts, frozen, git, verdicts};
 use crate::dreamer::plan::{self, ReaderTool};
+use crate::dreamer::ChildRouteMiss;
 use crate::embedding::Provider;
 use crate::route::Route;
 use crate::search::lab::{self as search, History, PersonSnapshot};
@@ -106,16 +107,16 @@ impl Handoff<'_> {
 
 static CHILDREN: LazyLock<Mutex<HashMap<String, Arc<Attempt>>>> = LazyLock::new(Mutex::default);
 
-pub(crate) fn current(route: &Route) -> Result<Arc<Attempt>, &'static str> {
+pub(crate) fn current(route: &Route) -> Result<Arc<Attempt>, ChildRouteMiss> {
     let children = CHILDREN.lock().expect("keeper child registry");
     let attempt = children
         .get(&route.session.session)
-        .ok_or("no keeper attempt registered for that session")?;
+        .ok_or(ChildRouteMiss::Unregistered)?;
     if !attempt.matches_session(&route.session) {
-        return Err("session mismatch");
+        return Err(ChildRouteMiss::Session);
     }
     if route.workdir != attempt.child.project_root {
-        return Err("workdir mismatch");
+        return Err(ChildRouteMiss::Workdir);
     }
     Ok(attempt.clone())
 }

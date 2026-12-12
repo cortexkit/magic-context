@@ -3247,31 +3247,39 @@ impl Handler {
                 let discovery = matches!(bound.role, RouteRole::Discovery);
                 let stop_route = (!discovery).then_some(&bound.route);
                 if bound.lab_scope {
-                    let reason = match crate::dreamer::tasks::keeper::tools::current(&bound.route) {
-                        Ok(keeper) => {
+                    let keeper_miss =
+                        match crate::dreamer::tasks::keeper::tools::current(&bound.route) {
+                            Ok(keeper) => {
+                                let call = tool_call(body)?;
+                                if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION
+                                {
+                                    return self.stop_session(stop_route, &call).await;
+                                }
+                                return keeper_tool(body, keeper, &bound.route, discovery).await;
+                            }
+                            Err(miss) => miss,
+                        };
+                    let lab_miss = match self.module.lab_child(&bound.route) {
+                        Ok(lab) => {
                             let call = tool_call(body)?;
                             if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
                                 return self.stop_session(stop_route, &call).await;
                             }
-                            return keeper_tool(body, keeper, &bound.route, discovery).await;
+                            return lab_tool(body, lab, discovery).await;
                         }
-                        Err(reason) => reason,
+                        Err(miss) => miss,
                     };
-                    if let Some(lab) = self.module.lab_child(&bound.route) {
-                        let call = tool_call(body)?;
-                        if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
-                            return self.stop_session(stop_route, &call).await;
-                        }
-                        return lab_tool(body, lab, discovery).await;
+                    if let Some(reason) = keeper_miss.warning_reason().or(lab_miss.warning_reason())
+                    {
+                        tracing::warn!(
+                            session = %bound.route.session.session,
+                            workdir = ?bound.route.workdir,
+                            runner = %bound.route.session.runner,
+                            harness = %bound.route.session.harness,
+                            reason,
+                            "dreamer tool route did not match a keeper attempt or lab child"
+                        );
                     }
-                    tracing::warn!(
-                        session = %bound.route.session.session,
-                        workdir = ?bound.route.workdir,
-                        runner = %bound.route.session.runner,
-                        harness = %bound.route.session.harness,
-                        reason,
-                        "dreamer tool route did not match a keeper attempt or lab child"
-                    );
                 }
                 if discovery {
                     return self.discovery(&bound.route, body, handle).await;

@@ -47,6 +47,23 @@ mod review_replay_tests;
 #[cfg(test)]
 mod verify_replay_tests;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildRouteMiss {
+    Unregistered,
+    Session,
+    Workdir,
+}
+
+impl ChildRouteMiss {
+    pub(crate) fn warning_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Unregistered => None,
+            Self::Session => Some("session mismatch"),
+            Self::Workdir => Some("workdir mismatch"),
+        }
+    }
+}
+
 /// Every task kind the module runs. A profile's task of any other kind is
 /// not scheduled.
 pub(crate) fn tasks() -> Vec<Box<dyn task::Task>> {

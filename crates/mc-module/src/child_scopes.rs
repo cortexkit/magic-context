@@ -446,6 +446,7 @@ fn hex(bytes: &[u8]) -> String {
 pub(crate) mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use subc_protocol::scope::ScopeStamp;
 
     // Windows needs a drive prefix even for an absolute fixture that only
     // labels a mock publication and never touches the filesystem.
@@ -472,6 +473,34 @@ pub(crate) mod tests {
         pub(crate) stall_workers: AtomicBool,
         pub(crate) reject_workers: AtomicBool,
         errors: Mutex<VecDeque<ScopeError>>,
+    }
+
+    impl Recorder {
+        pub(crate) async fn mint_stamp(&self, scopes: &ChildScopes, workdir: &str) -> ScopeStamp {
+            let selector = scopes.for_child(workdir).await.unwrap();
+            let published = self.syncs.lock().unwrap();
+            let record = published
+                .last()
+                .unwrap()
+                .1
+                .iter()
+                .find(|record| record.scope_ref == selector.scope_ref)
+                .unwrap();
+            assert_eq!(selector.scope_epoch, Some(record.scope_epoch));
+            // Model the daemon's bind stamp with the same folder canonicalization it uses at sync.
+            let root = subc_daemon::ProjectRootId::from_path_allowing_missing(
+                record.workdir.as_ref().unwrap(),
+            )
+            .unwrap();
+            ScopeStamp::new(
+                selector.owner,
+                record.scope_ref.clone(),
+                record.scope_epoch,
+                record.kind,
+            )
+            .with_workdir(Some(root.as_path().to_str().unwrap().to_owned()))
+            .with_project_id(record.project_id.clone())
+        }
     }
 
     fn refusal(code: &str) -> ScopeError {
