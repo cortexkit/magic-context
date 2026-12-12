@@ -163,6 +163,26 @@ The [worked percentage example](/concepts/context-reduction/#where-a-pass-lands)
 
 ---
 
+## A gateway refuses large requests below the model's window
+
+**Symptom:** a gateway or proxy refuses a request that fits the model's window, with an error such as "This request adds about 355,000 new tokens to the session at once (limit 350,000 per request)" or "This session was inactive for more than 4 hours and is too large to resume". Such gateways limit how many new, uncached tokens one request may carry. That limit is separate from the model's context window.
+
+**What Magic Context does:** it recognizes this refusal, reduces the request and retries. From then on it treats the reported limit as that model's input limit for the session.
+
+**Avoid the first refusal:** set an absolute threshold for that model below the gateway's limit, so Magic Context summarizes and reduces the session before a request can reach it:
+
+```jsonc
+{
+  "execute_threshold_tokens": {
+    "my-gateway/my-model": 300000
+  }
+}
+```
+
+The key is the model as `provider/model`. Leave a margin under the gateway's limit, because a resumed or rebuilt prompt counts in full. A lower threshold also means earlier summaries in every session on that model. See [`execute_threshold_tokens`](/reference/configuration/#context-management) for the range and how it combines with `execute_threshold_percentage`.
+
+---
+
 ## Desktop app: first-launch network request
 
 **Symptom:** On first launch, the Magic Context Desktop app makes a network request or seems slow to start.
