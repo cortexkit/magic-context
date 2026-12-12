@@ -4491,10 +4491,11 @@ async function setupContext(
                               mapped.render(false),
                               head,
                           );
-                          return requestSizingInput(
-                              sizingDraft,
-                              budgetImageSizingMessages(sizingDraft.messages),
-                          );
+                          const budgeted = budgetImageSizingMessages(sizingDraft.messages);
+                          // Without a checkpoint carrier or evicted images, the transform's
+                          // array already carries the final text, including its assistant tags.
+                          if (!head && budgeted === sizingDraft.messages) return undefined;
+                          return requestSizingInput(sizingDraft, budgeted);
                       },
                   }
                 : mapped;

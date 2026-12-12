@@ -1015,7 +1015,9 @@ export function createTransform(deps: TransformDeps) {
         output: {
             messages: unknown[];
             /** A host may provide a sizing-only view of its post-hook request for admission. */
-            inputForFinalFit?: (checkpointRebuildPermitted: boolean) => FinalWireTokenEstimateInput;
+            inputForFinalFit?: (
+                checkpointRebuildPermitted: boolean,
+            ) => FinalWireTokenEstimateInput | undefined;
         },
         warmFitRetry?: { tokens: number; limit: number },
     ): Promise<void> => {
@@ -4233,9 +4235,11 @@ export function createTransform(deps: TransformDeps) {
         const logIncompleteFinalWire = createFinalWireIncompleteLogger(sessionId);
         // Share the host's sizing snapshot when it replaces the head or
         // budgets images after the shared transform.
-        let hostFitInput: FinalWireTokenEstimateInput | undefined;
+        let hostFitInput: FinalWireTokenEstimateInput | null | undefined;
         const finalFitInput = (): FinalWireTokenEstimateInput => {
-            hostFitInput ??= output.inputForFinalFit?.(postTransformResult.prefixMutationPermitted);
+            if (hostFitInput === undefined)
+                hostFitInput =
+                    output.inputForFinalFit?.(postTransformResult.prefixMutationPermitted) ?? null;
             return (
                 hostFitInput ?? {
                     messages,
