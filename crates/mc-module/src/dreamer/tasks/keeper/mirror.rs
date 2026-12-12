@@ -25,8 +25,17 @@ impl Mirror {
     /// The caller serializes refreshes with every session that uses this
     /// project's reader root. Benchmark runs can supply pinned worktrees.
     pub(crate) fn refresh(project: &str, shown: &[Line]) -> Result<Self, String> {
-        let cache = platform_cache(&SystemEnv, std::env::home_dir)
-            .ok_or("could not find the platform cache folder")?;
+        // A test never writes into the person's cache folder (the Windows CI
+        // home audit fails on any folder a test leaves in the profile), so
+        // tests that run a whole keeper pass mirror into the temp folder.
+        let cache = if cfg!(test) {
+            crate::dreamer::git_path::canonicalize_for_git(&std::env::temp_dir())
+                .map_err(|error| format!("the temp folder: {error}"))?
+                .join("mc-keeper-mirror-tests")
+        } else {
+            platform_cache(&SystemEnv, std::env::home_dir)
+                .ok_or("could not find the platform cache folder")?
+        };
         Self::refresh_under(&cache, project, shown)
     }
 
