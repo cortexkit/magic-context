@@ -3315,6 +3315,7 @@ const TEMPLATE_DATA = [
 "[magic-context] registered /ctx-dream",
 "[magic-context] registered /ctx-embed",
 "[magic-context] registered /ctx-flush",
+"ck-mc: CJK history reindex will retry",
 "ck-mc: history stretch text rewritten",
 "ck-mc: read an API key from the vault",
 "ck-mc: replica: remaking the consumer",
