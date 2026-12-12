@@ -195,6 +195,7 @@ struct Runner {
     status_refusal: Mutex<Option<&'static str>>,
     /// A state `run.status` answers with instead.
     status_state: Mutex<Option<&'static str>>,
+    status_sample: Mutex<Option<RunStatus>>,
     /// Hold the next `run.status` read until `status_release`, after
     /// signalling `status_started`.
     status_pause: Mutex<bool>,
@@ -250,6 +251,7 @@ impl Runner {
             end: Mutex::new(end),
             status_refusal: Mutex::new(None),
             status_state: Mutex::new(None),
+            status_sample: Mutex::new(None),
             status_pause: Mutex::new(false),
             status_started: tokio::sync::Notify::new(),
             status_release: tokio::sync::Notify::new(),
@@ -422,6 +424,9 @@ impl RunnerClient for Runner {
         }
         if let Some(state) = *self.status_state.lock().unwrap() {
             return Ok(RunStatus::new(state));
+        }
+        if let Some(status) = self.status_sample.lock().unwrap().take() {
+            return Ok(status);
         }
         match *self.status_refusal.lock().unwrap() {
             Some(code) => Err(ClientError::refused(code, "not known here")),
@@ -836,6 +841,37 @@ async fn a_run_still_active_is_waited_for_then_published() {
     assert!(summarized.is_some());
     assert_eq!(runner.sends(), 1);
     assert!(*runner.reads.lock().unwrap() >= reads + 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn persistent_reasoning_samples_tests_sleeping_clock_run_is_followed_as_active() {
+    use crate::summary::persistent_reasoning_corpus::{corpus, reply};
+
+    let Some(dir) = corpus("1.2") else { return };
+    let status: RunStatus = reply(&dir, "chatgpt_sleeping.run_status.json");
+    assert_eq!(status.state, states::ACTIVE);
+    assert!(status.error.is_none());
+    assert!(status.awaits.is_none());
+
+    let (_temp, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    let reads_before = *runner.reads.lock().unwrap();
+    *runner.active_reads.lock().unwrap() = Some(1);
+    *runner.status_sample.lock().unwrap() = Some(status);
+    let log = crate::test_log::capture();
+    let request = following(&db, &job).unwrap();
+    let summarized = run::run(&runner, Some(&db), &request).await.unwrap();
+    assert!(
+        summarized.is_some(),
+        "the sleeping run must be followed to completion"
+    );
+    assert!(runner.status_sample.lock().unwrap().is_none());
+    assert!(log.text().contains("run_state=active"), "{}", log.text());
+    assert_eq!(*runner.reads.lock().unwrap() - reads_before, 2);
+    assert_eq!(runner.sends(), 1);
+    assert!(runner.cancels.lock().unwrap().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

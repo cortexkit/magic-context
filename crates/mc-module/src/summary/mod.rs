@@ -15,6 +15,8 @@ pub mod hashes;
 pub mod head;
 pub mod index;
 pub(crate) mod line;
+#[cfg(test)]
+mod persistent_reasoning_corpus;
 pub mod prompt;
 pub mod prompts;
 pub mod render;
