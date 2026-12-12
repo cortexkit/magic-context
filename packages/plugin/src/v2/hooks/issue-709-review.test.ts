@@ -24,6 +24,8 @@ import * as logger from "../../shared/logger";
 import * as models from "../../shared/models-dev-cache";
 import { resetOpenCodeDbPathStateForTesting } from "../../shared/opencode-db-path";
 import { scaleTest } from "../../shared/slow-test";
+import { getSqliteDatabasePath, indexCoordinationInput, withIndexChunk } from "../../shared/sqlite";
+import { beginTestWriterLock } from "../../shared/sqlite-writer-lock-test-support";
 import { openTestDatabase, openTestDb } from "../../shared/test-db";
 import { cleanupTestTempDir, createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { rememberHostMedia, resetHostMediaForTests } from "../fold/host-media";
@@ -79,6 +81,8 @@ async function fixture(
         mkdirSync(process.env[key]!, { recursive: true });
     resetOpenCodeDbPathStateForTesting();
     const raw = openTestDb(process.env.OPENCODE_DB!);
+    // Match the host: off-thread index reads must not block a host response commit.
+    raw.exec("PRAGMA journal_mode = WAL");
     raw.exec(
         "CREATE TABLE IF NOT EXISTS session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT); CREATE TABLE IF NOT EXISTS session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL, parent_id TEXT, fork_session_id TEXT, fork_boundary TEXT);",
     );
@@ -393,22 +397,28 @@ async function fixture(
         async idle() {
             nowClock += 3600000;
         },
-        changeExternalFeatures() {
-            db.prepare("UPDATE user_memories SET content = content || ?").run(
-                ` Updated preference ${seed}.`,
-            );
-            const memory = db
-                .prepare("SELECT id,content FROM memories ORDER BY id DESC LIMIT 1")
-                .get() as { id: number; content: string };
-            const content = `${memory.content} Updated constraint ${seed}.`;
-            db.prepare(
-                "UPDATE memories SET content = ?,mural_cue = ?,mural_cue_hash = ? WHERE id = ?",
-            ).run(
-                content,
-                `Updated cue ${seed}`,
-                createHash("sha256").update(content).digest("hex"),
-                memory.id,
-            );
+        async changeExternalFeatures() {
+            await beginTestWriterLock(db);
+            try {
+                db.prepare("UPDATE user_memories SET content = content || ?").run(
+                    ` Updated preference ${seed}.`,
+                );
+                const memory = db
+                    .prepare("SELECT id,content FROM memories ORDER BY id DESC LIMIT 1")
+                    .get() as { id: number; content: string };
+                const content = `${memory.content} Updated constraint ${seed}.`;
+                db.prepare(
+                    "UPDATE memories SET content = ?,mural_cue = ?,mural_cue_hash = ? WHERE id = ?",
+                ).run(
+                    content,
+                    `Updated cue ${seed}`,
+                    createHash("sha256").update(content).digest("hex"),
+                    memory.id,
+                );
+                db.exec("COMMIT");
+            } finally {
+                if (db.inTransaction) db.exec("ROLLBACK");
+            }
             writeFileSync(
                 join(root, "ARCHITECTURE.md"),
                 `# Isolated architecture\nReview-only deployment cache. Updated architecture ${seed}.`,
@@ -529,7 +539,7 @@ scaleTest(
                 };
                 for (let step = 0; step < 12; step++) {
                     // Storage changes alone must not authorize edits to a served prefix.
-                    if (step === 2) f.changeExternalFeatures();
+                    if (step === 2) await f.changeExternalFeatures();
                     if (step === 3) await f.start();
                     if (step === 5) f.switchModel();
                     if (step === 9) await f.fold();
@@ -633,6 +643,68 @@ scaleTest(
     },
     120000,
 );
+
+test("issue 709 fixture: response commit survives a held host read snapshot", async () => {
+    const f = await fixture(6709);
+    try {
+        await f.pass();
+        const reader = openTestDb(getSqliteDatabasePath(f.raw)!, { readonly: true });
+        try {
+            const sql = `SELECT json_extract(data, '$.time.completed') AS completed
+                FROM session_message WHERE session_id = ? AND type = 'assistant'
+                ORDER BY seq DESC LIMIT 1`;
+            // Read before the response write and keep the snapshot open through its commit.
+            reader.exec("BEGIN");
+            const before = reader.prepare(sql).get(f.session);
+            f.completeResponse();
+            expect(f.raw.prepare(sql).get(f.session)).toEqual({ completed: Date.now() });
+            expect(reader.prepare(sql).get(f.session)).toEqual(before);
+            expect(before).not.toEqual({ completed: Date.now() });
+        } finally {
+            reader.close();
+        }
+    } finally {
+        await f.cleanup();
+    }
+});
+
+test("issue 709 fixture: external feature changes wait for the indexing writer", async () => {
+    const seed = 6710;
+    const f = await fixture(seed);
+    try {
+        const writer = openTestDb(getSqliteDatabasePath(f.db)!);
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        // Model an index transaction that keeps SQLite locked until the fixture starts writing.
+        const indexing = withIndexChunk(indexCoordinationInput(), async () => {
+            writer.exec("BEGIN IMMEDIATE");
+            try {
+                started.resolve();
+                await release.promise;
+            } finally {
+                writer.exec("ROLLBACK");
+            }
+        });
+        try {
+            await Promise.race([started.promise, indexing]);
+            const changed = f.changeExternalFeatures();
+            release.resolve();
+            await changed;
+            expect(f.db.prepare("SELECT content FROM user_memories").get()).toEqual({
+                content: `Review preference: explain cache risks precisely. Updated preference ${seed}.`,
+            });
+        } finally {
+            release.resolve();
+            try {
+                await indexing;
+            } finally {
+                writer.close();
+            }
+        }
+    } finally {
+        await f.cleanup();
+    }
+});
 
 test.skipIf(!process.env.REVIEW709_BASELINE_MODULE)(
     "issue 709 review: upgrade from exact cb9ba1d1 OC2 callback",
@@ -879,7 +951,7 @@ test.skipIf(!process.env.OC2_FOLD_BASELINE_MODULE)(
                     const hard: string[] = [];
                     let summary = "";
                     for (let step = 0; step < 12; step++) {
-                        if (step === 2) f.changeExternalFeatures();
+                        if (step === 2) await f.changeExternalFeatures();
                         if (step === 3) await f.start(register);
                         if (step === 5) f.switchModel();
                         if (step === 7) await f.idle();
