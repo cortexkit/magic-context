@@ -5,27 +5,31 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
 
 use crate::agent_data::Journal;
 use crate::client::RunnerClient;
-use crate::context_db::ContextDb;
+use crate::context_db::{ContextDb, CONTEXT_BUSY_TIMEOUT};
 use crate::module::Module;
 use crate::routing::Router;
+
+const START_BUSY_LIMIT: Duration = Duration::from_secs(30);
 
 /// Start a module over the stores at `context_path`:
 ///
 /// 1. settle the retire's fence before anything writes: an earlier
 ///    process's fence goes once no delete is unfinished, and is made
 ///    complete while one is;
-/// 2. read the move journal, so a session a move holds is refused from the
+/// 2. release the earlier process's open second turns without applying replies;
+/// 3. read the move journal, so a session a move holds is refused from the
 ///    first request on, and name the sessions it holds;
-/// 3. delete the files of cuts that ended ([`crate::agent_data::source::sweep`]);
-/// 4. build the module with `build`, which gets the store and the journal;
-/// 5. hold in the move Gate every chat a retire closed.
+/// 4. delete the files of cuts that ended ([`crate::agent_data::source::sweep`]);
+/// 5. build the module with `build`, which gets the store and the journal;
+/// 6. hold in the move Gate every chat a retire closed.
 ///
-/// `Err` from step 1 or 5 means the module must not serve: a fence that
-/// can't be settled may leave a chat being deleted open to writes, and an
-/// unread list of closed chats may name any chat.
+/// An error stops startup before any request can be served.
 ///
 /// Installs a move started before a crash are finished after this, by the
 /// caller ([`Module::spawn_move_recovery`] in `main.rs`, which runs it once
@@ -37,15 +41,38 @@ pub fn start<C: RunnerClient + Router + Send + Sync + 'static>(
     agent_data: bool,
     build: impl FnOnce(ContextDb, Arc<Journal>) -> Module<C>,
 ) -> Result<Module<C>, String> {
-    match db.settle_retire_fence() {
+    start_with_busy_limit(db, context_path, agent_data, build, START_BUSY_LIMIT)
+}
+
+pub(crate) fn start_with_busy_limit<C: RunnerClient + Router + Send + Sync + 'static>(
+    db: ContextDb,
+    context_path: &Path,
+    agent_data: bool,
+    build: impl FnOnce(ContextDb, Arc<Journal>) -> Module<C>,
+    busy_limit: Duration,
+) -> Result<Module<C>, String> {
+    let deadline = Instant::now() + busy_limit;
+    let wait = |conn: &mut Connection| {
+        conn.busy_timeout(deadline.saturating_duration_since(Instant::now()))
+    };
+    match db.with_connection(|conn| {
+        wait(conn)?;
+        crate::context_migrations::retire_114::settle(conn)
+    }) {
         Ok(fence) => tracing::debug!(?fence, "ck-mc: retire: fence settled at start"),
         Err(error) => {
             tracing::error!(%error, "ck-mc: retire: the fence could not be settled at start; the module does not serve");
             return Err(format!(
-                "the retire's fence could not be settled at start: {error}"
+                "the retire's fence could not be settled at start; the module does not serve: {error}"
             ));
         }
     }
+    db.with_connection(|conn| {
+        wait(conn)?;
+        crate::summary::two_pass::turn_two::release_at_restart(conn)?;
+        conn.busy_timeout(CONTEXT_BUSY_TIMEOUT)
+    })
+    .map_err(|error| format!("earlier-process turn-two stages could not be released at start; the module does not serve: {error}"))?;
     let journal = Arc::new(Journal::load(crate::agent_data::journal::path(
         context_path,
     )));

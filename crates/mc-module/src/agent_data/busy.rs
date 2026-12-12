@@ -12,9 +12,9 @@
 //!   not confirmed it applies it yet.
 //! - `facts_in_flight`: a fact of the session's committed publications is
 //!   held by a second-turn send, of this or any session of the project.
-//!   Only that send, or a later second turn's recovery, lets it go; a move
-//!   never releases another send's facts, since that would change what the
-//!   second turn decides.
+//!   The chat that owns the send can settle or recover it. A pack change
+//!   releases stale sends, and a module start releases earlier-process sends
+//!   before serving. A move never releases a second turn's facts.
 //!
 //! Whether a model turn is in flight is the runner's to report.
 
@@ -127,7 +127,7 @@ pub(crate) fn log_held_fact(session: &SessionRef, held: &HeldFact) {
         fact_index = %held.fact_index,
         publication = %held.publication,
         project = %held.project,
-        "ck-mc: session: cannot move while a publication fact is in flight; a later second turn in the project resolves or gives it up, then prepare can run again"
+        "ck-mc: session: cannot move while a publication fact is in flight; retry after the owning chat settles the send or the module releases it"
     );
 }
 

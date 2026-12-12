@@ -9,6 +9,7 @@
 //! session id, the same key a standalone plugin uses for that session. Writes
 //! are short `BEGIN IMMEDIATE` transactions so other writers aren't held up.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -290,6 +291,9 @@ pub(crate) const CONTEXT_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 pub struct ContextDb {
     pub(crate) path: std::path::PathBuf,
     connection: Mutex<Connection>,
+    /// Project pack reads can finish out of order across different chats.
+    /// Guard the last accepted read together with its turn-two release.
+    pub(crate) turn_two_pack_reads: Mutex<HashMap<String, u64>>,
     /// In-memory startup decision: rewrite only when this build owns the marks.
     /// An unknown or newer epoch forbids rewrites: they spend money and clear marks they cannot restore.
     pub(crate) stretch_rewrite_admission: std::sync::OnceLock<bool>,
@@ -508,6 +512,7 @@ impl ContextDb {
         Ok(Self {
             path: path.to_owned(),
             connection: Mutex::new(connection),
+            turn_two_pack_reads: Mutex::default(),
             notifier: std::sync::OnceLock::new(),
             stretch_rewrite_admission: std::sync::OnceLock::new(),
             memory_wakes: std::sync::OnceLock::new(),

@@ -24,22 +24,11 @@ pub(crate) struct Live(Arc<RwLock<Current>>);
 
 impl Live {
     pub(crate) fn update(&self, context: &MemoryContext, authority: Option<&Authority>) {
-        let profile = crate::memory_profile::prompt_profile(Some(context)).ok();
-        let reader = Reader::checked_for_session(Some(context));
-        let reader_digest = reader.as_ref().and(context.profile.digest.clone());
-        let digest = profile.as_ref().map(|profile| profile.digest.clone());
-        let compiled = profile
-            .filter(|profile| profile.digest == CODING.1)
-            .map(|profile| profile.name);
+        let next = Current::of_context(context, authority);
         let mut current = self.0.write().expect("live memory authority");
         *current = Current {
             revision: current.revision + 1,
-            digest,
-            compiled,
-            refused: crate::memory_categories::refusal(context).is_some(),
-            authority: authority.cloned(),
-            reader: reader.unwrap_or_default(),
-            reader_digest,
+            ..next
         };
     }
 
@@ -52,6 +41,27 @@ impl Live {
             name: name.map(str::to_owned),
             digest: digest.map(str::to_owned),
         })
+    }
+}
+
+impl Current {
+    pub(super) fn of_context(context: &MemoryContext, authority: Option<&Authority>) -> Self {
+        let profile = crate::memory_profile::prompt_profile(Some(context)).ok();
+        let reader = Reader::checked_for_session(Some(context));
+        let reader_digest = reader.as_ref().and(context.profile.digest.clone());
+        let digest = profile.as_ref().map(|profile| profile.digest.clone());
+        let compiled = profile
+            .filter(|profile| profile.digest == CODING.1)
+            .map(|profile| profile.name);
+        Self {
+            revision: 0,
+            digest,
+            compiled,
+            refused: crate::memory_categories::refusal(context).is_some(),
+            authority: authority.cloned(),
+            reader: reader.unwrap_or_default(),
+            reader_digest,
+        }
     }
 }
 

@@ -500,14 +500,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let mut config: Config = config.into();
         config.link_synapse(&crate::embedding::synapse::Link::over(Arc::clone(&client)));
         let config = Arc::new(config);
-        // Before any Setup, notice or upkeep can touch them: settle and hand
-        // back the second-turn stages an earlier module process left open.
-        if let Some(db) = &db {
-            crate::summary::two_pass::turn_two::release_at_restart::<C>(db, |project| {
-                let settings = config.resolve_for_project(None, Some(project), "", 0);
-                (settings.memory_enabled, settings.auto_promote)
-            });
-        }
         let session_projects = Arc::new(Mutex::new(HashMap::new()));
         let packs = Arc::new(crate::memory_profile::Loader::default());
         let context_read = crate::context_read::ContextRead::new(

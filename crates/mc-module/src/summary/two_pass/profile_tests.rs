@@ -607,9 +607,9 @@ async fn a_stage_that_records_no_pack_counts_as_the_coding_packs() {
 
     let replied = new_for(1).to_string();
     let (_dir, db, stage) = legacy("replied", Some(&replied));
-    release_at_restart::<crate::summary::run::session_class_tests::Client>(&db, |_| (true, true));
-    assert_eq!(fact_state(&db, 1).0, "applied");
-    assert_eq!(stage_row_now(&db, &stage).0, "resolved");
+    db.with_connection(release_at_restart).unwrap();
+    assert_eq!(fact_state(&db, 1).0, "retryable");
+    assert_eq!(stage_row_now(&db, &stage).0, RELEASED_AT_RESTART);
 }
 
 /// Every coding session records one pack name, so a coding stage is

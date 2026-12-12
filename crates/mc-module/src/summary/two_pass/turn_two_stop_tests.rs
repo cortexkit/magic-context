@@ -163,7 +163,7 @@ async fn stop_session_stops_b_without_settling_a_saved_reply() {
         ledger(&db).0[0],
         ("in_flight".into(), 0, Some(staged.clone()))
     );
-    // A's saved reply is settled at the next module start, with no runner.
+    // At restart, A's facts go back to the backlog without applying its reply.
     db.with_connection(|conn| {
         conn.execute(
             "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.visibilityProcess', 'an earlier process') WHERE stage_key = ?1",
@@ -171,18 +171,13 @@ async fn stop_session_stops_b_without_settling_a_saved_reply() {
         )
     })
     .unwrap();
-    let restarted = crate::module::Module::new(
-        Client::new(vec![active()], vec![]),
-        crate::pass::Settings::default(),
-        Some(ContextDb::open(&db.path).unwrap()),
-        None,
-    );
+    let restarted = super::super::restart_tests::restart(&db);
     assert!(restarted.runner_client().sends.lock().unwrap().is_empty());
     assert_eq!(
         ledger(&db).0,
         [
-            ("applied".into(), 0, None),
-            ("applied".into(), 0, None),
+            ("retryable".into(), 1, None),
+            ("retryable".into(), 1, None),
             ("retryable".into(), 0, None)
         ]
     );
@@ -783,11 +778,10 @@ fn check_stage_reply(fact_one: bool) -> RunResult {
     completed(json!({"result":{"step":"turn_two","decisions":decisions}}).to_string())
 }
 
-/// A module start applies the decisions of an earlier process's saved
-/// reply that need no runner, and its classification scores, and hands the
-/// fact whose decision needs a check back to the backlog.
+/// A saved reply's decisions and classification scores are not applied
+/// at startup, even when they require no further runner call.
 #[tokio::test]
-async fn restart_applies_a_mixed_reply_without_its_check_and_releases_the_rest() {
+async fn restart_releases_a_mixed_reply_without_applying_decisions_or_scores() {
     let (_dir, db, job) = check_fixture();
     db.with_connection(|conn| {
         conn.execute_batch(
@@ -840,21 +834,16 @@ async fn restart_applies_a_mixed_reply_without_its_check_and_releases_the_rest()
     }).unwrap()
     };
     assert_eq!(scores(), ("pending".into(), None, 25));
-    let restarted = crate::module::Module::new(
-        Client::new(vec![active()], vec![]),
-        crate::pass::Settings::default(),
-        Some(ContextDb::open(&db.path).unwrap()),
-        None,
-    );
+    let restarted = super::super::restart_tests::restart(&db);
     assert_eq!(
         ledger(&db),
         (
-            vec![("retryable".into(), 1, None), ("applied".into(), 0, None)],
+            vec![("retryable".into(), 1, None), ("retryable".into(), 1, None)],
             vec![RELEASED_AT_RESTART.into()],
         )
     );
     assert_eq!(fact_reason(&db, 1).as_deref(), Some(RELEASED_AT_RESTART));
-    assert_eq!(scores(), ("scored".into(), Some(71), 71));
+    assert_eq!(scores(), ("pending".into(), None, 25));
     assert!(restarted.runner_client().sends.lock().unwrap().is_empty());
     assert!(restarted.runner_client().reads.lock().unwrap().is_empty());
 }

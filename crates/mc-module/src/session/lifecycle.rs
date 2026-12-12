@@ -339,6 +339,23 @@ impl Session {
         context: crate::memory_profile::MemoryContext,
     ) -> bool {
         self.note_project_read(read);
+        if let Some((db, project)) = self
+            .db
+            .as_ref()
+            .zip(context.project_id.as_deref())
+            .filter(|_| !context.loading)
+        {
+            match crate::summary::two_pass::turn_two::release_on_project_pack(
+                db, project, read, &context,
+            ) {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(error) => {
+                    tracing::warn!(%project, %error, "ck-mc: turn two: could not release held stages for a project pack update; keeping the previous memory context");
+                    return false;
+                }
+            }
+        }
         let same_outcome = self
             .memory_context
             .as_ref()

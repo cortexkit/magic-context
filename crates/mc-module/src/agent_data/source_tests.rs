@@ -849,7 +849,7 @@ async fn prepare_refuses_refs_it_cannot_cut_before_freezing_anything() {
 
 /// A fact of the session held by another session's second-turn send makes
 /// `busy` and `prepare` answer `facts_in_flight`, and nothing is frozen or
-/// reserved. That lasts until a later second turn's recovery gives the
+/// reserved. That lasts until the owning chat's recovery gives the
 /// stage up; then the same `prepare` succeeds.
 #[tokio::test]
 async fn a_fact_another_send_holds_refuses_prepare_until_recovery_gives_it_up() {
@@ -860,6 +860,7 @@ async fn a_fact_another_send_holds_refuses_prepare_until_recovery_gives_it_up() 
     let stage = json!([PROJECT, "pub-s9", 1, "turn_two"]).to_string();
     fact(&conn, "pub-s1", 2, "in_flight", Some(&stage));
 
+    let log = capture();
     for _ in 0..2 {
         let busy = f
             .call("agent_data.busy", json!({"refs": refs(&["s1"])}))
@@ -880,8 +881,14 @@ async fn a_fact_another_send_holds_refuses_prepare_until_recovery_gives_it_up() 
             "nothing reserved"
         );
     }
+    let logs = log.text();
+    assert!(
+        logs.lines().any(|line| line
+            .contains("retry after the owning chat settles the send or the module releases it")),
+        "{logs}"
+    );
 
-    // The second turn's recovery gives the stage up: its fact is retryable.
+    // The owning chat gives the stage up: its fact is retryable.
     conn.execute(
         "UPDATE memory_pending_facts SET state = 'retryable', reserved_stage_key = NULL
          WHERE reserved_stage_key = ?1",

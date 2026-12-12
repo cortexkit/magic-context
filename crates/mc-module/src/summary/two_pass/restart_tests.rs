@@ -1,6 +1,5 @@
 //! A second turn interrupted by a module restart: the next module process
-//! applies what a journaled coding reply settles without a runner, hands
-//! every other held fact back to the backlog and closes the stage, before
+//! applies nothing, hands every held fact back and closes the stage, before
 //! any Setup, notice or upkeep runs ([`release_at_restart`]).
 
 use super::tests::store_with_candidates;
@@ -87,17 +86,22 @@ fn journal_reply(db: &ContextDb, job: &Job, stage: &str) {
 }
 
 /// Open the store again in a new module, as a module restart does.
-fn restart(db: &ContextDb) -> crate::module::Module<Client> {
-    restart_with(ContextDb::open(&db.path).unwrap())
+pub(super) fn restart(db: &ContextDb) -> crate::module::Module<Client> {
+    restart_with(ContextDb::open(&db.path).unwrap()).unwrap()
 }
 
-fn restart_with(db: ContextDb) -> crate::module::Module<Client> {
-    crate::module::Module::new(
-        Client::new(vec![active()], vec![]),
-        crate::pass::Settings::default(),
-        Some(db),
-        None,
-    )
+fn restart_with(db: ContextDb) -> Result<crate::module::Module<Client>, String> {
+    let path = db.path.clone();
+    crate::start::start(db, &path, false, |db, journal| {
+        crate::module::Module::with_journal(
+            Client::new(vec![active()], vec![]),
+            crate::pass::Settings::default(),
+            Some(db),
+            None,
+            journal,
+            false,
+        )
+    })
 }
 
 fn fact_states(db: &ContextDb) -> Vec<(String, i64)> {
@@ -180,12 +184,12 @@ enum Boundary {
     AfterReplyJournaled,
     /// The earlier process applied fact 1 of a journaled reply, then died.
     MidApplyInEarlierProcess,
-    /// The restart's own settling transaction dies after applying fact 1.
-    MidApplyAtRestart,
+    /// The startup transaction fails after releasing fact 1.
+    MidReleaseAtRestart,
 }
 
 #[tokio::test]
-async fn a_crash_at_each_boundary_then_restart_applies_once_or_hands_facts_back() {
+async fn restart_releases_the_facts_still_held_at_each_crash_boundary() {
     use Boundary::*;
     for boundary in [
         BeforeReservation,
@@ -194,7 +198,7 @@ async fn a_crash_at_each_boundary_then_restart_applies_once_or_hands_facts_back(
         AfterDelivery,
         AfterReplyJournaled,
         MidApplyInEarlierProcess,
-        MidApplyAtRestart,
+        MidReleaseAtRestart,
     ] {
         let (_dir, db, job) = store_with_candidates();
         let before = memories(&db);
@@ -228,7 +232,7 @@ async fn a_crash_at_each_boundary_then_restart_applies_once_or_hands_facts_back(
                         submission
                     ));
                 }
-                if matches!(boundary, AfterReplyJournaled | MidApplyAtRestart) {
+                if matches!(boundary, AfterReplyJournaled | MidReleaseAtRestart) {
                     set_state(&db, &saved.stage, "sending");
                     journal_reply(&db, &job, &saved.stage);
                 }
@@ -238,11 +242,16 @@ async fn a_crash_at_each_boundary_then_restart_applies_once_or_hands_facts_back(
         if let Some(stage) = &stage {
             from_earlier_process(&db, stage);
         }
-        if boundary == MidApplyAtRestart {
+        if boundary == MidReleaseAtRestart {
             let restarting = ContextDb::open(&db.path).unwrap();
             crash_on_fact_two(&restarting, true);
-            let module = restart_with(restarting);
-            assert_no_runner_call(&module);
+            let error = restart_with(restarting)
+                .err()
+                .expect("a failed release cannot serve");
+            assert!(
+                error.contains("turn-two stages could not be released"),
+                "{error}"
+            );
             let stage = stage.as_deref().unwrap();
             assert_eq!(
                 row(&db, stage).state,
@@ -264,7 +273,8 @@ async fn a_crash_at_each_boundary_then_restart_applies_once_or_hands_facts_back(
                     [("retryable".into(), 0), ("retryable".into(), 0)]
                 );
             }
-            AfterReservation | AfterSendRecorded | AfterDelivery => {
+            AfterReservation | AfterSendRecorded | AfterDelivery | AfterReplyJournaled
+            | MidReleaseAtRestart => {
                 assert_eq!(
                     row(&db, stage.as_deref().unwrap()).state,
                     RELEASED_AT_RESTART,
@@ -277,18 +287,18 @@ async fn a_crash_at_each_boundary_then_restart_applies_once_or_hands_facts_back(
                 );
                 assert_eq!(memories(&db), before, "{boundary:?}");
             }
-            AfterReplyJournaled | MidApplyInEarlierProcess | MidApplyAtRestart => {
+            MidApplyInEarlierProcess => {
                 assert_eq!(
                     row(&db, stage.as_deref().unwrap()).state,
-                    "resolved",
+                    RELEASED_AT_RESTART,
                     "{boundary:?}"
                 );
                 assert_eq!(
                     fact_states(&db),
-                    [("applied".into(), 0), ("applied".into(), 0)],
+                    [("applied".into(), 0), ("retryable".into(), 1)],
                     "{boundary:?}"
                 );
-                assert_eq!(memories(&db), before + 2, "{boundary:?}");
+                assert_eq!(memories(&db), before + 1, "{boundary:?}");
             }
         }
         let settled = snapshot(&db);
@@ -348,16 +358,51 @@ async fn restart_does_not_leave_earlier_process_facts_reserved_after_a_busy_writ
     let restarting = ContextDb::open(&db.path).unwrap();
     restarting.with_connection(|conn| conn.busy_timeout(std::time::Duration::ZERO).unwrap());
 
+    let (release, wait) = std::sync::mpsc::channel();
     let writer = Connection::open(&db.path).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let module = restart_with(restarting);
-    writer.execute_batch("ROLLBACK").unwrap();
+    let writer = std::thread::spawn(move || {
+        wait.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        writer.execute_batch("ROLLBACK").unwrap();
+    });
+    release.send(()).unwrap();
+    let result = restart_with(restarting);
+    writer.join().unwrap();
+    let module = result.unwrap();
 
     assert_no_runner_call(&module);
     let client = module.runner_client();
     assert_eq!(recover(client, &db, &job).await.unwrap(), None);
     assert_no_runner_call(&module);
     assert_eq!(fact_states(&db), vec![("retryable".into(), 1); 2]);
+    assert_eq!(row(&db, &saved.stage).state, RELEASED_AT_RESTART);
+}
+
+#[tokio::test]
+async fn startup_cannot_serve_when_the_store_outlasts_its_busy_budget() {
+    let (_dir, db, job) = store_with_candidates();
+    let saved = reserved(&db, &job).await;
+    from_earlier_process(&db, &saved.stage);
+    let restarting = ContextDb::open(&db.path).unwrap();
+    let writer = Connection::open(&db.path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let start = std::time::Instant::now();
+    let error = crate::start::start_with_busy_limit::<Client>(
+        restarting,
+        &db.path,
+        false,
+        |_, _| panic!("a locked store cannot serve"),
+        Duration::from_millis(100),
+    )
+    .err()
+    .expect("a locked store must fail startup");
+    assert!(start.elapsed() >= Duration::from_millis(90), "{error}");
+    assert!(error.contains("the module does not serve"), "{error}");
+    assert_eq!(fact_states(&db), vec![("in_flight".into(), 0); 2]);
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert_no_runner_call(&restart(&db));
     assert_eq!(row(&db, &saved.stage).state, RELEASED_AT_RESTART);
 }
 
@@ -377,6 +422,37 @@ async fn repeated_restarts_charge_each_released_fact_up_to_its_attempt_cap() {
         assert_eq!(fact_states(&db), vec![(state.into(), attempts); 2]);
     }
     assert!(turn_facts(&db, &job).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restart_logs_retryable_facts_separately_from_capped_facts() {
+    let (_dir, db, job) = store_with_candidates();
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_pending_facts SET fact_attempts = ?1 WHERE id = 2",
+            [MAX_STAGE2_ATTEMPTS - 1],
+        )
+    })
+    .unwrap();
+    let saved = reserved(&db, &job).await;
+    from_earlier_process(&db, &saved.stage);
+    let capture = crate::test_log::capture();
+    assert_no_runner_call(&restart(&db));
+    assert_eq!(
+        fact_states(&db),
+        [
+            ("retryable".into(), 1),
+            ("decided_pending".into(), MAX_STAGE2_ATTEMPTS),
+        ]
+    );
+    let log = capture.text();
+    assert!(
+        log.lines().any(|line| line.contains("released held facts")
+            && line.contains(RELEASED_AT_RESTART)
+            && line.contains("retryable_facts=1")
+            && line.contains("capped_facts=1")),
+        "{log}"
+    );
 }
 
 #[tokio::test]
@@ -403,15 +479,26 @@ async fn restart_respects_the_projects_disabled_auto_promotion() {
     journal_reply(&db, &job, &saved.stage);
     from_earlier_process(&db, &saved.stage);
 
-    let module = crate::module::Module::new(
-        Client::new(vec![active()], vec![]),
-        config,
-        Some(ContextDb::open(&db.path).unwrap()),
-        None,
-    );
+    let module = crate::start::start(
+        ContextDb::open(&db.path).unwrap(),
+        &db.path,
+        false,
+        |db, journal| {
+            crate::module::Module::with_journal(
+                Client::new(vec![active()], vec![]),
+                config,
+                Some(db),
+                None,
+                journal,
+                false,
+            )
+        },
+    )
+    .unwrap();
 
     assert_no_runner_call(&module);
     assert_eq!(memories(&db), before);
+    assert_eq!(row(&db, &saved.stage).state, RELEASED_AT_RESTART);
 }
 
 #[tokio::test]
@@ -498,6 +585,33 @@ async fn a_pack_change_mid_process_hands_held_facts_back() {
         assert_eq!(snapshot(&db), released, "replied: {replied}");
         assert_eq!(memories(&db), before);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reattached_turn_two_releases_on_reader_change_before_journaling_the_reply() {
+    let (_dir, db, job) = store_with_candidates();
+    let saved = reserved(&db, &job).await;
+    set_state(&db, &saved.stage, "sending");
+    let live = Live::default();
+    let mut client = Client::new(vec![active()], vec![reply()]);
+    client.hold_result = true;
+    let mut reattach = Box::pin(LIVE_PACK.scope(live.clone(), recover(&client, &db, &job)));
+    tokio::select! {
+        () = client.read_started.notified() => {},
+        result = &mut reattach => panic!("the reattached send must be waiting for its reply: {result:?}"),
+    }
+    let context = super::tests::coding_choice();
+    live.update(
+        &context,
+        crate::memory_levels::Authority::from_context(&context).as_ref(),
+    );
+    client.result_release.notify_one();
+    assert_eq!(reattach.await.unwrap(), None);
+
+    assert_eq!(client.sends.lock().unwrap().len(), 1);
+    assert_eq!(row(&db, &saved.stage).state, RELEASED_ON_PACK_CHANGE);
+    assert!(row(&db, &saved.stage).reply.is_none());
+    assert_eq!(fact_states(&db), vec![("retryable".into(), 1); 2]);
 }
 
 #[tokio::test]

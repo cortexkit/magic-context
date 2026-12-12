@@ -35,13 +35,12 @@ fn other_choice_with_the_same_tags() -> crate::memory_profile::MemoryContext {
 
 #[tokio::test(start_paused = true)]
 async fn live_turn_two_rechecks_the_pack_after_its_reply_and_counts_skips() {
-    use super::super::pack_authority::{CHANGED, REFUSED};
     use crate::summary::run::never_ran_tests::{active, completed, Client};
 
-    for (state, reason, counter) in [
-        ("blocked", REFUSED, "facts_pack_refused"),
-        ("unavailable", REFUSED, "facts_pack_refused"),
-        ("changed", CHANGED, "facts_pack_changed"),
+    for (state, counter) in [
+        ("blocked", "facts_pack_refused"),
+        ("unavailable", "facts_pack_refused"),
+        ("changed", "facts_pack_changed"),
     ] {
         let (_dir, db, mut job) = store_with_candidates();
         let db = Arc::new(db);
@@ -91,25 +90,28 @@ async fn live_turn_two_rechecks_the_pack_after_its_reply_and_counts_skips() {
             crate::memory_levels::Authority::from_context(&context).as_ref(),
         );
         client.result_release.notify_one();
-        assert_eq!(run.await.unwrap(), Outcome::Resolved);
+        assert_eq!(
+            run.await.unwrap(),
+            Outcome::Skipped(RELEASED_ON_PACK_CHANGE)
+        );
         writer.historian_idle().await.unwrap().unwrap();
         db.with_connection(|conn| {
             let memories: i64 = conn.query_row("SELECT count(*) FROM memories", [], |row| row.get(0)).unwrap();
             assert_eq!(memories, 0, "{state}");
-            let pending: i64 = conn.query_row("SELECT count(*) FROM memory_pending_facts WHERE state='decided_pending' AND reason=?1", [reason], |row| row.get(0)).unwrap();
-            assert_eq!(pending, 2, "{state}");
+            let retryable: i64 = conn.query_row("SELECT count(*) FROM memory_pending_facts WHERE state='retryable' AND reason=?1 AND fact_attempts=1", [RELEASED_ON_PACK_CHANGE], |row| row.get(0)).unwrap();
+            assert_eq!(retryable, 2, "{state}");
             let counted: i64 = conn.query_row("SELECT json_extract(facts_by_category_json, ?1) FROM historian_runs", [format!("$.{counter}")], |row| row.get(0)).unwrap();
             assert_eq!(counted, 2, "{state}");
         });
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_dispatched_turn_two_releases_on_pack_change_before_applying_the_reply() {
     assert_dispatched_turn_two_releases(other_choice_with_the_same_tags()).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_dispatched_turn_two_releases_on_reader_change_before_applying_the_reply() {
     let context = coding_choice();
     let live = Live::default();
@@ -151,6 +153,10 @@ async fn assert_dispatched_turn_two_releases(context: crate::memory_profile::Mem
     let (facts, stages) = ledger(&db);
     assert_eq!(facts, vec![("retryable".into(), 1, None); 2]);
     assert_eq!(stages, [RELEASED_ON_PACK_CHANGE]);
+    let journaled: i64 = db.with_connection(|conn| conn.query_row(
+        "SELECT count(*) FROM memory_stage_attempts WHERE stage = 'turn_two' AND reply_json IS NOT NULL", [], |row| row.get(0),
+    )).unwrap();
+    assert_eq!(journaled, 0, "a stale active reply must not be journaled");
 }
 
 #[tokio::test]
@@ -1724,8 +1730,7 @@ async fn never_ran_fact_check_forgets_its_unrun_ledger_entry() {
     for client in clients {
         let (_dir, db, job) = store_with_candidates();
         let resolver = Resolver {
-            client: Some(&client),
-            store: Shared(&db),
+            client: &client,
             db: &db,
             carrier: Carrier::of(&job),
             memory_enabled: true,
@@ -1800,8 +1805,7 @@ async fn account_wait_fact_check_stops_the_stage_and_forgets_the_check() {
         let (_dir, db, job) = store_with_candidates();
         let client = Client::new(answer);
         let resolver = Resolver {
-            client: Some(&client),
-            store: Shared(&db),
+            client: &client,
             db: &db,
             carrier: Carrier::of(&job),
             memory_enabled: true,
@@ -1822,7 +1826,7 @@ async fn account_wait_fact_check_stops_the_stage_and_forgets_the_check() {
         match resolver.check("decision", &check).await.unwrap() {
             Err(Stopped::AccountWait(wait)) => assert_eq!(wait.send, SendKind::FactCheck),
             Err(Stopped::Unknown { .. }) => panic!("an unknown outcome"),
-            Err(Stopped::Session | Stopped::NeedsRunner) => panic!("this check was not stopped"),
+            Err(Stopped::Session) => panic!("this check was not stopped"),
             Ok(verdict) => panic!("judged as {verdict:?}"),
         }
         let checks: i64 = db.with_connection(|conn| {

@@ -248,13 +248,7 @@ fn workspace_head_stages_are_released_unapplied_at_a_module_start() {
     db.with_connection(|conn| conn.execute("INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,session_id,carrier,state,request_json,started_at) VALUES
         ('own-stage',?1,'publication',1,'turn_two','own-chat','ck-mc:runner','replied','{}',1),
         ('project-stage','project','publication',1,'turn_two','project-chat','ck-mc:runner','replied','{}',1)", [&scope])).unwrap();
-    // An agent's own reply needs the authority only its live chat holds,
-    // so a module start applies none of it and closes the stage.
-    let asked = std::cell::RefCell::new(Vec::new());
-    release_at_restart::<Client>(&db, |project| {
-        asked.borrow_mut().push(project.to_owned());
-        (true, true)
-    });
+    db.with_connection(release_at_restart).unwrap();
     let states: Vec<(String, String)> = db
         .with_connection(|conn| {
             conn.prepare("SELECT stage_key, state FROM memory_stage_attempts ORDER BY stage_key")?
@@ -269,7 +263,6 @@ fn workspace_head_stages_are_released_unapplied_at_a_module_start() {
             ("project-stage".into(), RELEASED_AT_RESTART.into()),
         ]
     );
-    assert_eq!(asked.into_inner(), [scope.as_str(), "project"]);
 }
 
 #[test]
@@ -558,7 +551,7 @@ async fn restart_does_not_file_a_workspace_decision_in_the_project() {
     })
     .unwrap();
 
-    release_at_restart::<Client>(&db, |_| (true, true));
+    db.with_connection(release_at_restart).unwrap();
 
     // At start we have no live workspace authority. The fact must stay
     // available for a later turn rather than be stored at a different level.

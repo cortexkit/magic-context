@@ -461,6 +461,145 @@ async fn refresh(module: &Module<Client>, keys: &[&SessionRef]) {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn setup_and_pack_notice_release_a_quiet_chats_stale_stages_immediately() {
+    use crate::memory_profile::visibility;
+    use crate::summary::two_pass::turn_two::RELEASED_ON_PACK_CHANGE;
+    use rusqlite::params;
+
+    for notice in [false, true] {
+        let fixture = Fixture::new(Reply::NoPin);
+        let previous = legal_project(|_| {});
+        fixture.record(record(&previous.pack, true));
+        fixture.serve(previous);
+        let module = fixture.start();
+        fixture.setup(&module).await;
+        let old = saved(&module, &fixture.route.session)
+            .profile
+            .digest
+            .unwrap();
+        let coding = crate::memory_profile::bundled_swe().unwrap();
+        assert_ne!(old, coding.digest);
+
+        let quiet = SessionRef::new("runner", "mock", "quiet");
+        assert!(!module.inner.workers.lock().unwrap().contains_key(&quiet));
+        let db = module.context_store().unwrap();
+        let generation = visibility::generation();
+        let current_process = visibility::process_token();
+        let cases = [
+            (
+                "old-pack",
+                PROJECT,
+                old.as_str(),
+                Some(old.as_str()),
+                generation,
+                current_process,
+                true,
+            ),
+            (
+                "old-reader",
+                PROJECT,
+                coding.digest.as_str(),
+                None,
+                generation,
+                current_process,
+                true,
+            ),
+            (
+                "old-generation",
+                PROJECT,
+                coding.digest.as_str(),
+                Some(coding.digest.as_str()),
+                i64::MAX as u64,
+                current_process,
+                true,
+            ),
+            (
+                "matching",
+                PROJECT,
+                coding.digest.as_str(),
+                Some(coding.digest.as_str()),
+                generation,
+                current_process,
+                false,
+            ),
+            (
+                "other-project",
+                "another-project",
+                old.as_str(),
+                Some(old.as_str()),
+                generation,
+                current_process,
+                false,
+            ),
+            (
+                "old-process",
+                PROJECT,
+                old.as_str(),
+                Some(old.as_str()),
+                generation,
+                "earlier process",
+                false,
+            ),
+        ];
+        db.with_connection(|conn| {
+            for (stage, project, pack, reader, generation, process, _) in cases {
+                let stamp = json!({"memoryPackDigest":pack, "memoryReaderDigest":reader,
+                    "visibilityGeneration":generation, "visibilityProcess":process});
+                conn.execute(
+                    "INSERT INTO memory_publications(publication_id, project_path, source_session_id)
+                     VALUES (?1, ?2, ?3)", params![stage, project, quiet.session],
+                ).unwrap();
+                conn.execute(
+                    "INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt,
+                        stage, session_id, harness, carrier, state, request_json, started_at)
+                     VALUES (?1, ?2, ?1, 1, 'turn_two', ?3, 'mock', 'ck-mc:runner', 'sending', ?4, 1)",
+                    params![stage, project, quiet.session, stamp.to_string()],
+                ).unwrap();
+                conn.execute(
+                    "INSERT INTO memory_pending_facts(project_path, publication_id, fact_index, category, content, state, reserved_stage_key)
+                     VALUES (?2, ?1, 0, 'CONSTRAINTS', 'A held fact.', 'in_flight', ?1)",
+                    params![stage, project],
+                ).unwrap();
+            }
+        });
+
+        fixture.record(record(&compiled(1), true));
+        if notice {
+            refresh(&module, &[&fixture.route.session]).await;
+        } else {
+            fixture.setup(&module).await;
+        }
+        assert_eq!(
+            saved(&module, &fixture.route.session)
+                .profile
+                .digest
+                .as_deref(),
+            Some(coding.digest.as_str())
+        );
+        assert!(!module.inner.workers.lock().unwrap().contains_key(&quiet));
+        db.with_connection(|conn| {
+            for (stage, _, _, _, _, _, stale) in cases {
+                let got: (String, String, i64, Option<String>) = conn
+                    .query_row(
+                        "SELECT s.state, f.state, f.fact_attempts, f.reserved_stage_key
+                     FROM memory_stage_attempts s JOIN memory_pending_facts f USING (publication_id)
+                     WHERE s.stage_key = ?1",
+                        [stage],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .unwrap();
+                let expected = if stale {
+                    (RELEASED_ON_PACK_CHANGE.into(), "retryable".into(), 1, None)
+                } else {
+                    ("sending".into(), "in_flight".into(), 0, Some(stage.into()))
+                };
+                assert_eq!(got, expected, "stage: {stage}, notice: {notice}");
+            }
+        });
+    }
+}
+
 async fn write(
     module: &Module<Client>,
     route: &Route,
