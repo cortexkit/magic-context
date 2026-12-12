@@ -13,7 +13,7 @@ const DECISION_AUTHORITY =
 // Chinese has no whitespace boundary after a modal. Require a clause start instead:
 // a modal after a technical subject (e.g. 参数必须为整数) is not a workflow rule.
 const CHINESE_DIRECTIVE =
-    /(?:^|[。！？；，\n]|(?:规则|規則|要求|注意事项|注意事項)[：:])\s*(?:[-*•]|\d+[.)、])?\s*[请請]?(?:必[须須]|[务務]必|不得|禁止|[严嚴]禁|切勿|不要|(?:用[户戶]|使用者)明[确確]要求)[^\S\r\n]*[^\s。！？；：，]/u;
+    /(?:^|[。！？；，\n]|(?<!错误|錯誤|错误消息|錯誤訊息|错误信息|錯誤信息|报错|報錯|错误提示|錯誤提示)[：:])\s*(?:[-*•]|\d+[.)、])?\s*[请請]?(?:必[须須]|[务務]必|不得|禁止|[严嚴]禁|切勿|不要|(?:用[户戶]|使用者)明[确確]要求)[^\S\r\n]*[^\s。！？；：，]/u;
 
 /**
  * Recognize only explicit workflow language in PROJECT_RULES. The gate protects
