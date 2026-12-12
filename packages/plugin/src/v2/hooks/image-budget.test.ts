@@ -14,6 +14,7 @@ import {
     budgetImageSizingMessages,
     hasPostHookImageBudget,
     IMAGE_REMOVED_NOTICE,
+    projectImageBudget,
 } from "./image-budget";
 import { HEAD_IDS } from "./payload";
 import type { SessionContext, V2Message } from "./types";
@@ -117,11 +118,16 @@ function tinyImages(count: number) {
 }
 
 function imageFixture(seed: number, version: string | undefined) {
+    const model = "image-budget-model";
+    const limit = { context: 20_000, output: 1_024 };
     return oc2ContextFixture(seed, {
         area: "issue-1117",
         appVersion: version,
-        model: "image-budget-model",
-        limit: { context: 20_000, output: 1_024 },
+        model,
+        limit,
+        listModels: () => [
+            { id: model, providerID: "openai", limit, capabilities: { input: ["text", "image"] } },
+        ],
     });
 }
 
@@ -151,6 +157,33 @@ function textAndImageTokens(messages: V2Message[]) {
         0,
     );
 }
+
+test("an evicting cold side question cannot send a conversation already over the window", async () => {
+    const f = await imageFixture(280, "2.5.1");
+    try {
+        // No preceding context hook means there is no generate replay to match.
+        let candidate: SessionContext | undefined;
+        const result = await f
+            .generate("And which of these is newest?", (draft) => {
+                draft.messages
+                    .find((m) => m.role === "user")!
+                    .content.push(...tinyImages(500), ...fiveImages().slice(0, 2));
+                candidate = draft;
+            })
+            .catch((error: unknown) => error);
+        expect(candidate).toBeDefined();
+        expect(textAndImageTokens(candidate!.messages)).toBeLessThan(20_000);
+        expect(textAndImageTokens(budgetImageSizingMessages(candidate!.messages))).toBeGreaterThan(
+            20_000,
+        );
+        expect(result).toBeInstanceOf(Error);
+        expect(f.sessionLogs()).toContainEqual(
+            expect.stringContaining("arm=image-budget-over-window"),
+        );
+    } finally {
+        await f.cleanup();
+    }
+});
 
 for (const [seed, version] of [
     [250, "2.4.4"],
@@ -245,6 +278,113 @@ test("the rolling byte budget replaces four of five 16 MiB images, keeping the n
     expect(messages[0]?.content.every((part) => part.type === "media")).toBe(true);
 });
 
+const vision = { providerID: "openai", imageInput: true };
+
+test("inline image validation excludes rejected bytes before applying the fixed budget", () => {
+    const invalid = (data: string) => ({
+        type: "media",
+        media: Media.base64(data, "Image/PNG; name=asset"),
+    });
+    const bigPdf = invalid(`JVBERi0xLjcg${"A".repeat(26 * 1024 * 1024)}`);
+    const badEncoding = invalid("not-base64!");
+    const mislabeledAudio = {
+        type: "media",
+        media: Media.bytes(Buffer.from("RIFF0000WAVE"), "image/jpeg"),
+    };
+    const [image] = fiveImages();
+    const draft = [{ role: "user", content: [image!, bigPdf, badEncoding, mislabeledAudio] }];
+    const projected = projectImageBudget(draft, vision);
+    expect(projected.evictedImages).toBe(false);
+    expect(projected.messages[0]?.content).toEqual([
+        image!,
+        {
+            type: "text",
+            text: expect.stringContaining("unsupported image format: application/pdf"),
+        },
+        { type: "text", text: expect.stringContaining("not valid base64") },
+        { type: "text", text: expect.stringContaining("unsupported image format: audio/wav") },
+    ]);
+    expect(draft[0]?.content.every((p) => p.type === "media")).toBe(true);
+});
+
+test("a tool image's repaired MIME determines xAI support and the counted data URI", () => {
+    const gif = "R0lGODlh";
+    const content = [
+        {
+            type: "file",
+            mime: "image/gif",
+            uri: `data:image/gif;base64,${fiveImages()[0]!.media.source.data}`,
+        },
+        { type: "file", mime: "image/png", uri: `data:image/png;base64,${gif}` },
+    ];
+    const draft = [
+        {
+            role: "tool",
+            content: [{ type: "tool-result", result: { type: "content", value: content } }],
+        },
+    ];
+    const projected = projectImageBudget(draft, { providerID: "xai", imageInput: true });
+    expect(projected.evictedImages).toBe(false);
+    expect(projected.messages[0]?.content[0]?.result).toEqual({
+        type: "content",
+        value: [
+            { type: "file", mime: "image/png", uri: `data:image/png;base64,${largePng}` },
+            { type: "text", text: expect.stringContaining("does not support image/gif input") },
+        ],
+    });
+    expect(content[0]?.mime).toBe("image/gif");
+});
+
+test("a text-only model cannot trigger image eviction, and an unknown model is not guessed", () => {
+    const draft = [{ role: "user", content: fiveImages() }];
+    expect(projectImageBudget(draft, undefined)).toEqual({ messages: draft, evictedImages: false });
+    const projected = projectImageBudget(draft, { ...vision, imageInput: false });
+    expect(projected.evictedImages).toBe(false);
+    expect(projected.messages[0]?.content).toEqual(
+        draft[0]?.content.map((image) => ({
+            type: "text",
+            text: `ERROR: Cannot read "${image.filename}" (this model does not support image input). Inform the user.`,
+        })),
+    );
+});
+
+test.each([
+    "capabilities",
+    "window",
+] as const)("generate logs missing %s once and does not guess", async (missing) => {
+    const model = `issue-1117-missing-${missing}`;
+    const f = await oc2ContextFixture(missing === "capabilities" ? 281 : 282, {
+        area: "issue-1117",
+        appVersion: "2.5.1",
+        model,
+        limit: { context: 20_000 },
+        listModels: () => [
+            {
+                id: model,
+                providerID: "openai",
+                // The limit on the hook draft alone must never trigger this refusal.
+                limit: { context: missing === "window" ? 0 : 20_000 },
+                ...(missing === "window" ? { capabilities: { input: ["text", "image"] } } : {}),
+            },
+        ],
+    });
+    try {
+        const attach = (draft: SessionContext) =>
+            draft.messages[0]!.content.push(...tinyImages(500), ...fiveImages().slice(0, 2));
+        for (let n = 0; n < 2; n++)
+            expect(
+                (await f.generate("Review these images.", attach)).messages[0]?.content.length,
+            ).toBeGreaterThan(500);
+        const diagnostic =
+            missing === "capabilities"
+                ? "catalog input capabilities unavailable"
+                : "input window unavailable";
+        expect(f.sessionLogs().filter((line) => line.includes(diagnostic))).toHaveLength(1);
+    } finally {
+        await f.cleanup();
+    }
+});
+
 test("tool data URIs include the prefix in the budget; remote URLs and audio add no image bytes", () => {
     const mib = 1024 * 1024;
     const old = { type: "media", media: Media.base64("A".repeat(15 * mib), "image/png") };
@@ -314,12 +454,7 @@ test.each([
     extraText,
     refused,
 }) => {
-    const f = await oc2ContextFixture(seed, {
-        area: "image-budget",
-        appVersion: version,
-        model: "image-budget-model",
-        limit: { context: 20_000, output: 1_024 },
-    });
+    const f = await imageFixture(seed, version);
     try {
         const images = fiveImages();
         f.user(`Count these PNG images. ${extraText}`, 1000);
@@ -348,12 +483,7 @@ test.each([
 });
 
 test("the generate checkpoint guard budgets images without replacing the draft attachments", async () => {
-    const f = await oc2ContextFixture(248, {
-        area: "image-budget",
-        appVersion: "2.4.6",
-        model: "image-budget-model",
-        limit: { context: 20_000, output: 1_024 },
-    });
+    const f = await imageFixture(248, "2.4.6");
     try {
         const images = fiveImages();
         const checkpoint: V2Message = {

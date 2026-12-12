@@ -4313,10 +4313,11 @@ export function createTransform(deps: TransformDeps) {
                       )
                     : undefined);
             if (finalWireEstimate) {
-                logIncompleteFinalWire(finalWireEstimate, messages);
+                const sizedMessages = hostFitInput?.messages ?? messages;
+                logIncompleteFinalWire(finalWireEstimate, sizedMessages);
                 sessionLog(
                     sessionId,
-                    `transform: final-wire telemetry estimate=${finalWireEstimate.tokens} trusted=${finalWireEstimate.trusted} conversation=${finalWireEstimate.messageTokens.conversation} tools=${finalWireEstimate.messageTokens.toolCall} system=${finalWireEstimate.systemTokens} toolDefinitions=${finalWireEstimate.toolDefinitionTokens ?? "unknown"} tail=${finalWireTail}`,
+                    `transform: final-wire telemetry estimate=${finalWireEstimate.tokens} trusted=${finalWireEstimate.trusted} conversation=${finalWireEstimate.messageTokens.conversation} tools=${finalWireEstimate.messageTokens.toolCall} system=${finalWireEstimate.systemTokens} toolDefinitions=${finalWireEstimate.toolDefinitionTokens ?? "unknown"} tail=${hostFitInput ? describeFinalWireTail(sizedMessages) : finalWireTail}`,
                 );
             }
             // Count the request this pass serves, for the next pass's execute
@@ -4795,7 +4796,7 @@ export function createTransform(deps: TransformDeps) {
                 }
             }
         }
-        logIncompleteFinalWire(finalWireEstimate, messages);
+        logIncompleteFinalWire(finalWireEstimate, hostFitInput?.messages ?? messages);
         if (!finalWireEstimate) {
             sessionLog(
                 sessionId,

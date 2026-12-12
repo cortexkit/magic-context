@@ -91,8 +91,10 @@ import { clearEmbedSessionState } from "../../hooks/magic-context/embed-session-
 import { EmergencyFailClosedError } from "../../hooks/magic-context/emergency-fail-closed";
 import {
     resolveContextLimit,
+    resolveContextWindowGeometry,
     resolveExecuteThresholdDetail,
     resolveModelKey,
+    resolveTrustedContextLimit,
 } from "../../hooks/magic-context/event-resolvers";
 import {
     estimateFinalWireInputTokens,
@@ -297,7 +299,12 @@ import { generateReplayAnchor, V2GenerateReplay } from "./generate";
 import { HiddenChildHook, hiddenToolCallRefusal, registerHiddenChildAgents } from "./hidden-child";
 import { hiddenTerminalError } from "./hidden-terminal-error";
 import { readOpenCode2RefusalMessage, V2HttpRefusalCounts } from "./http-refusal-count";
-import { budgetImageSizingMessages, hasPostHookImageBudget } from "./image-budget";
+import {
+    hasDeclaredImages,
+    hasPostHookImageBudget,
+    type ImageBudgetModel,
+    projectImageBudget,
+} from "./image-budget";
 import { type V2LkgCheckpointHead, type V2LkgHostInput, V2LkgSystemReplay } from "./lkg-system";
 import {
     catalogProvidersPayload,
@@ -1418,6 +1425,69 @@ async function setupContext(
 ) {
     const directory = context.location.directory;
     const applyImageBudget = hasPostHookImageBudget(context.app?.version);
+    const imageBudgetModels = new Map<string, ImageBudgetModel>();
+    const checkedFitModels = new BoundedSessionMap<true>(1000);
+    const loggedUnknownImageCapabilities = new BoundedSessionMap<true>(1000);
+    const loggedUnknownFitLimits = new BoundedSessionMap<true>(1000);
+    const fitModelKey = (draft: SessionContext) => `${draft.model.providerID}/${draft.model.id}`;
+    const rememberImageBudgetModels = (catalog: ReturnType<typeof catalogProvidersPayload>) => {
+        if (!applyImageBudget) return;
+        imageBudgetModels.clear();
+        for (const { id: providerID, models } of catalog) {
+            for (const [id, model] of Object.entries(models)) {
+                const capabilities = model.capabilities as { input?: unknown } | undefined;
+                if (Array.isArray(capabilities?.input)) {
+                    imageBudgetModels.set(`${providerID}/${id}`, {
+                        providerID,
+                        imageInput: capabilities.input.some(
+                            (item) => typeof item === "string" && item.startsWith("image"),
+                        ),
+                    });
+                }
+            }
+        }
+    };
+    let fitCatalogInFlight: Promise<void> | undefined;
+    // Generate can be the first request after a reload; it does not run recordUsage.
+    const prepareFitCatalog = async (draft: SessionContext) => {
+        const key = fitModelKey(draft);
+        if (fitCatalogInFlight) return fitCatalogInFlight;
+        if (checkedFitModels.get(key)) return;
+        checkedFitModels.set(key, true);
+        fitCatalogInFlight = (async () => {
+            const catalog = catalogProvidersPayload(await Promise.resolve(context.model.list()));
+            rememberImageBudgetModels(catalog);
+            await refreshModelLimitsFromApi(
+                {
+                    config: { providers: async () => ({ data: { providers: catalog } }) },
+                },
+                { mode: "merge", retries: 0 },
+            );
+        })().catch(() => {
+            // The guard logs missing information only when it needs it.
+        });
+        try {
+            await fitCatalogInFlight;
+        } finally {
+            fitCatalogInFlight = undefined;
+        }
+    };
+    const budgetedDraft = (draft: SessionContext) => {
+        const key = fitModelKey(draft);
+        const model = imageBudgetModels.get(key);
+        if (
+            !model &&
+            !loggedUnknownImageCapabilities.get(key) &&
+            hasDeclaredImages(draft.messages)
+        ) {
+            loggedUnknownImageCapabilities.set(key, true);
+            sessionLog(
+                draft.sessionID,
+                `v2 image budget: catalog input capabilities unavailable for ${key}; not inferring eviction`,
+            );
+        }
+        return projectImageBudget(draft.messages, model);
+    };
     const liveConfigReader = pluginConfigReader(directory, config);
     const embeddings = createV2EmbeddingScope(
         resolveProjectIdentityForSession(directory, config.allow_home_project),
@@ -2235,11 +2305,10 @@ async function setupContext(
                         catalogFailed = true;
                     }
                     if (!catalogFailed) {
+                        const listed = catalogProvidersPayload(catalog);
+                        rememberImageBudgetModels(listed);
                         const providers = new Map(
-                            catalogProvidersPayload(catalog).map((provider) => [
-                                provider.id,
-                                provider,
-                            ]),
+                            listed.map((provider) => [provider.id, provider]),
                         );
                         const listedModels = providers.get(draft.model.providerID)?.models;
                         const draftOnlyModelKey =
@@ -3710,6 +3779,8 @@ async function setupContext(
         variants.set(draft.sessionID, draft.model.variant);
         if (!modelLimitCacheWarm())
             void withoutSqliteTransformPass(() => warmModelLimitCacheFromCatalog(context));
+        if (applyImageBudget && !compactionOff && !imageBudgetModels.get(fitModelKey(draft)))
+            await withoutSqliteTransformPass(() => prepareFitCatalog(draft));
         agents.set(draft.sessionID, draft.agent);
         // Per-model descriptions are applied to this request's draft only.
         // `context.tool.transform` must never be called from here: the host keeps
@@ -3762,7 +3833,7 @@ async function setupContext(
                     );
                     const sizing = requestSizingInput(
                         sizingDraft,
-                        budgetImageSizingMessages(sizingDraft.messages),
+                        budgetedDraft(sizingDraft).messages,
                     );
                     return (
                         measureLkgReplay({
@@ -4491,11 +4562,11 @@ async function setupContext(
                               mapped.render(false),
                               head,
                           );
-                          const budgeted = budgetImageSizingMessages(sizingDraft.messages);
-                          // Without a checkpoint carrier or evicted images, the transform's
-                          // array already carries the final text, including its assistant tags.
-                          if (!head && budgeted === sizingDraft.messages) return undefined;
-                          return requestSizingInput(sizingDraft, budgeted);
+                          const sizing = budgetedDraft(sizingDraft);
+                          // Keep the shared estimator unless we can model a fixed image-budget
+                          // eviction or have a checkpoint carrier to include in the count.
+                          if (!head && !sizing.evictedImages) return undefined;
+                          return requestSizingInput(sizingDraft, sizing.messages);
                       },
                   }
                 : mapped;
@@ -4853,7 +4924,7 @@ async function setupContext(
     };
     const refuseOversizedRequest = async (
         draft: SessionContext,
-        { managedContext = false, generateReplay = false } = {},
+        { managedContext = false, generate = false, generateReplay = false } = {},
     ) => {
         const hasCheckpoint = draft.messages.some((message) =>
             message.content.some(
@@ -4863,9 +4934,44 @@ async function setupContext(
                     part.text.startsWith("<conversation-checkpoint>"),
             ),
         );
-        const limit = draft.model.limit?.input ?? draft.model.limit?.context;
-        if (!limit || (!hasCheckpoint && !(applyImageBudget && (managedContext || generateReplay))))
+        const checkBudget = applyImageBudget && (managedContext || generate);
+        if (!hasCheckpoint && !checkBudget) return;
+        const checkReplay = applyImageBudget && generateReplay;
+        if (
+            checkBudget &&
+            generate &&
+            hasDeclaredImages(draft.messages) &&
+            !imageBudgetModels.get(fitModelKey(draft))
+        )
+            await prepareFitCatalog(draft);
+        const sizing = applyImageBudget ? budgetedDraft(draft) : undefined;
+        // A no-eviction draft stays on its existing path unless it contains a
+        // checkpoint or appends a side question to a saved request.
+        if (!hasCheckpoint && !checkReplay && !sizing?.evictedImages) return;
+        const resolveLimit = () => {
+            const { providerID, id } = draft.model;
+            const context = { db: storage.current() ?? undefined, sessionID: draft.sessionID };
+            return (
+                resolveContextWindowGeometry(providerID, id, context)?.usableHard ??
+                resolveTrustedContextLimit(providerID, id, context)
+            );
+        };
+        let limit = resolveLimit();
+        if (limit === undefined) {
+            await prepareFitCatalog(draft);
+            limit = resolveLimit();
+        }
+        if (limit === undefined) {
+            const key = fitModelKey(draft);
+            if (!loggedUnknownFitLimits.get(key)) {
+                loggedUnknownFitLimits.set(key, true);
+                sessionLog(
+                    draft.sessionID,
+                    `v2 final fit: input window unavailable for ${key}; sending without a final size decision`,
+                );
+            }
             return;
+        }
         const kind = hasCheckpoint
             ? "checkpoint"
             : generateReplay
@@ -4873,13 +4979,7 @@ async function setupContext(
               : "image-budget";
         let estimate: ReturnType<typeof estimateCheckpointRequest>;
         try {
-            const budgeted = applyImageBudget
-                ? budgetImageSizingMessages(draft.messages)
-                : undefined;
-            // A healthy main request needs a new check only when OpenCode will
-            // change its size. Replays must also fit the appended side question.
-            if (!hasCheckpoint && !generateReplay && budgeted === draft.messages) return;
-            estimate = estimateCheckpointRequest(draft, budgeted);
+            estimate = estimateCheckpointRequest(draft, sizing?.messages);
         } catch (cause) {
             await refuseBeforeProvider(
                 context.session,
@@ -4896,16 +4996,29 @@ async function setupContext(
                 },
             );
         }
-        const measured = estimate.refusalGrade ? estimate.refusalTokens : undefined;
+        const measured =
+            estimate.refusalGrade && Number.isFinite(estimate.refusalTokens)
+                ? estimate.refusalTokens
+                : undefined;
         // Without measured counts for this provider and model, the widened
         // estimate alone does not show overflow. Still stop a request whose
         // unscaled count is clearly over the window.
         const oversized =
-            measured !== undefined && Number.isFinite(measured)
+            measured !== undefined
                 ? measured > limit
                 : isClearlyOverWindow(estimate.rawTokens ?? 0, limit);
         if (!oversized) return;
-        await refuseBeforeProvider(context.session, draft.sessionID, `${kind}-over-window`);
+        const tokens = measured ?? estimate.rawTokens;
+        const detail = `estimated input ${tokens} tokens exceeds the model window of ${limit} tokens`;
+        pushNotification(
+            "toast",
+            {
+                message: `Magic Context did not send the request: ${detail}. Try removing attachments or shortening the prompt.`,
+                variant: "error",
+            },
+            draft.sessionID,
+        );
+        await refuseBeforeProvider(context.session, draft.sessionID, `${kind}-over-window`, detail);
         throw new V2ContextRefusal(
             hasCheckpoint
                 ? "Magic Context refused an oversized host checkpoint."
@@ -5088,9 +5201,7 @@ async function setupContext(
                     estimateFrozenRequestInputTokens(
                         requestSizingInput(
                             saved,
-                            applyImageBudget
-                                ? budgetImageSizingMessages(saved.messages)
-                                : undefined,
+                            applyImageBudget ? budgetedDraft(saved).messages : undefined,
                         ),
                     ),
                 );
@@ -5111,7 +5222,8 @@ async function setupContext(
                 error,
             );
         }
-        if (managed) await refuseOversizedRequest(draft, { generateReplay: replayed });
+        if (managed)
+            await refuseOversizedRequest(draft, { generate: true, generateReplay: replayed });
     });
     // Warm eagerly for cold sidebar/status reads; a failed startup warm releases
     // its latch and the context hook above retries after the host catalog settles.
