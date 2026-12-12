@@ -84,8 +84,7 @@ struct Fixture {
 
 impl Fixture {
     fn open_frozen(&self) -> rusqlite::Connection {
-        crate::sqlite_checkpoint::open_context(&self.frozen, rusqlite::OpenFlags::default())
-            .unwrap()
+        crate::retire::metadata::test_guard::open(&self.frozen).unwrap()
     }
 
     fn new() -> Self {
