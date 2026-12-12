@@ -106,11 +106,18 @@ impl Handoff<'_> {
 
 static CHILDREN: LazyLock<Mutex<HashMap<String, Arc<Attempt>>>> = LazyLock::new(Mutex::default);
 
-pub(crate) fn current(route: &Route) -> Option<Arc<Attempt>> {
+pub(crate) fn current(route: &Route) -> Result<Arc<Attempt>, &'static str> {
     let children = CHILDREN.lock().expect("keeper child registry");
-    let attempt = children.get(&route.session.session)?;
-    (route.session == attempt.child.session && route.workdir == attempt.child.project_root)
-        .then(|| attempt.clone())
+    let attempt = children
+        .get(&route.session.session)
+        .ok_or("no keeper attempt registered for that session")?;
+    if !attempt.matches_session(&route.session) {
+        return Err("session mismatch");
+    }
+    if route.workdir != attempt.child.project_root {
+        return Err("workdir mismatch");
+    }
+    Ok(attempt.clone())
 }
 
 pub(crate) struct Registered(Arc<Attempt>);
@@ -204,6 +211,18 @@ impl Attempt {
         self.called_tool.load(Ordering::Acquire)
     }
 
+    fn matches_session(&self, session: &SessionRef) -> bool {
+        let child = &self.child.session;
+        // Model Runner's ToolProviderRoutePolicy::bind uses the `runner` harness
+        // for tool-only providers, even when the child runs in its `broca` harness.
+        session.runner == child.runner
+            && session.session == child.session
+            && (session.harness == child.harness
+                || (child.runner == "broca"
+                    && child.harness == "broca"
+                    && session.harness == "runner"))
+    }
+
     fn admit(&self) -> Result<std::sync::MutexGuard<'_, bool>, String> {
         let active = self.active.lock().expect("keeper attempt");
         if *active
@@ -222,7 +241,7 @@ impl Attempt {
         name: &str,
         args: Value,
     ) -> Result<String, String> {
-        if session != &self.child.session {
+        if !self.matches_session(session) {
             return Err("this keeper child is no longer current".into());
         }
         {

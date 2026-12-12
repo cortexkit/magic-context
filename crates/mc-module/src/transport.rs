@@ -3205,7 +3205,7 @@ impl Handler {
 
     /// An op on a route ck-mc bound, received at `Instant::now()`.
     #[cfg(test)]
-    async fn dispatch(&self, channel: u16, body: &[u8]) -> Result<Vec<u8>, Refusal> {
+    pub(crate) async fn dispatch(&self, channel: u16, body: &[u8]) -> Result<Vec<u8>, Refusal> {
         self.dispatch_at(channel, body, Instant::now(), None).await
     }
 
@@ -3243,24 +3243,38 @@ impl Handler {
             RouteRole::Compaction => self.compaction(&bound.route, body, handle).await?,
             // Catalog answers are served as the exact canonical bytes the
             // catalog produced, never re-serialized.
-            RouteRole::Tools => {
+            RouteRole::Tools | RouteRole::Discovery => {
+                let discovery = matches!(bound.role, RouteRole::Discovery);
+                let stop_route = (!discovery).then_some(&bound.route);
                 if bound.lab_scope {
-                    if let Some(keeper) =
-                        crate::dreamer::tasks::keeper::tools::current(&bound.route)
-                    {
-                        let call = tool_call(body)?;
-                        if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
-                            return self.stop_session(Some(&bound.route), &call).await;
+                    let reason = match crate::dreamer::tasks::keeper::tools::current(&bound.route) {
+                        Ok(keeper) => {
+                            let call = tool_call(body)?;
+                            if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
+                                return self.stop_session(stop_route, &call).await;
+                            }
+                            return keeper_tool(body, keeper, &bound.route, discovery).await;
                         }
-                        return keeper_tool(body, keeper, &bound.route, false).await;
-                    }
+                        Err(reason) => reason,
+                    };
                     if let Some(lab) = self.module.lab_child(&bound.route) {
                         let call = tool_call(body)?;
                         if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
-                            return self.stop_session(Some(&bound.route), &call).await;
+                            return self.stop_session(stop_route, &call).await;
                         }
-                        return lab_tool(body, lab, false).await;
+                        return lab_tool(body, lab, discovery).await;
                     }
+                    tracing::warn!(
+                        session = %bound.route.session.session,
+                        workdir = ?bound.route.workdir,
+                        runner = %bound.route.session.runner,
+                        harness = %bound.route.session.harness,
+                        reason,
+                        "dreamer tool route did not match a keeper attempt or lab child"
+                    );
+                }
+                if discovery {
+                    return self.discovery(&bound.route, body, handle).await;
                 }
                 return self
                     .tool_at(&bound.route, body, arrived, handle)
@@ -3269,27 +3283,6 @@ impl Handler {
                         refusal.message = crate::tool_output::bounded(refusal.message);
                         refusal
                     });
-            }
-            RouteRole::Discovery => {
-                if bound.lab_scope {
-                    if let Some(keeper) =
-                        crate::dreamer::tasks::keeper::tools::current(&bound.route)
-                    {
-                        let call = tool_call(body)?;
-                        if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
-                            return self.stop_session(None, &call).await;
-                        }
-                        return keeper_tool(body, keeper, &bound.route, true).await;
-                    }
-                    if let Some(lab) = self.module.lab_child(&bound.route) {
-                        let call = tool_call(body)?;
-                        if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
-                            return self.stop_session(None, &call).await;
-                        }
-                        return lab_tool(body, lab, true).await;
-                    }
-                }
-                return self.discovery(&bound.route, body, handle).await;
             }
             RouteRole::Hooks => self.hook(&bound.route, body).await?,
         };

@@ -2081,6 +2081,7 @@ const TEMPLATE_DATA = [
 "ck-mc: historian: following a first turn sent before a restart",
 "ck-mc: session: rebuilding a view instead of offering it again",
 "ck-mc: session: saving durable state after a worker job failed",
+"dreamer tool route did not match a keeper attempt or lab child",
 "historian failure notice skipped after session context cleared",
 "message FTS reconciliation stalled: source changed; will retry",
 "raw_fallback_refused completeness=partial messages=unpriceable",

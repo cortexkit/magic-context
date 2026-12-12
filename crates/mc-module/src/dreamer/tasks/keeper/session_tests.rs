@@ -2,6 +2,9 @@ use super::*;
 use crate::dreamer::git_path::canonicalize_for_git;
 use crate::dreamer::run::tests::{Client, Ends};
 
+#[path = "session_route_tests.rs"]
+mod session_route_tests;
+
 fn store(scratch: &Path) -> Arc<ContextDb> {
     Arc::new(ContextDb::create_for_tests(&scratch.join("context.db")).unwrap())
 }
@@ -285,7 +288,7 @@ async fn wire_fixture(two: bool) {
         workdir: child.project_root.clone(),
         agent_id: None,
     };
-    assert!(tools::current(&route).is_none());
+    assert!(tools::current(&route).is_err());
     let output = client.lab_tool_results.lock().unwrap();
     let text = |index: usize| output[index]["content"][0]["text"].as_str().unwrap();
     assert!(text(1).contains(if two {

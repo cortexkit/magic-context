@@ -80,6 +80,8 @@ impl Ends {
 /// or why the provider did not answer.
 pub(crate) type Catalog = Result<Vec<(&'static str, &'static [&'static str])>, &'static str>;
 type BeforeChildTemperature = Box<dyn Fn(&Child) + Send + Sync>;
+type BeforeChildSend =
+    for<'a> fn(&'a Child, &'a SendRequest) -> futures_util::future::BoxFuture<'a, ()>;
 pub(crate) type LabCatalogs = BTreeMap<
     (&'static str, Option<&'static str>),
     Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, &'static str>,
@@ -98,6 +100,7 @@ fn lab_worker_project() -> Option<String> {
 /// limits when `retention` is set.
 pub(crate) struct Client {
     pub(crate) routes: Vec<&'static str>,
+    pub(crate) runner_identity: Option<(String, String)>,
     pub(crate) no_harness: Vec<&'static str>,
     pub(crate) refuse: Option<routing::RouteError>,
     pub(crate) retention: Option<SessionRetention>,
@@ -158,12 +161,14 @@ pub(crate) struct Client {
     pub(crate) lab_select_delay: Option<Duration>,
     pub(crate) before_child_temperature: Option<BeforeChildTemperature>,
     pub(crate) before_child_result: Option<BeforeChildTemperature>,
+    pub(crate) before_child_send: Option<BeforeChildSend>,
 }
 
 impl Client {
     pub(crate) fn new(routes: &[&'static str], ends: &[Ends]) -> Self {
         Self {
             routes: routes.to_vec(),
+            runner_identity: None,
             no_harness: Vec::new(),
             refuse: None,
             retention: None,
@@ -209,6 +214,7 @@ impl Client {
             lab_select_delay: None,
             before_child_temperature: None,
             before_child_result: None,
+            before_child_send: None,
         }
     }
 
@@ -410,6 +416,9 @@ impl RunnerClient for Client {
         child: &Child,
         request: SendRequest,
     ) -> Result<SendReply, ClientError> {
+        if let Some(hook) = self.before_child_send {
+            hook(child, &request).await;
+        }
         if self.lab_catalogs.is_some() {
             self.lab_send_projects
                 .lock()
@@ -672,6 +681,10 @@ impl Router for Client {
         let mut runner = RunnerRef::new(format!("r{model}"), reference.clone());
         if !self.no_harness.contains(route) {
             runner.harness = Some(format!("h{model}"));
+        }
+        if let Some((module, harness)) = &self.runner_identity {
+            runner.module.clone_from(module);
+            runner.harness = Some(harness.clone());
         }
         Ok(SelectAnswer::new(
             format!("decision-{model}"),
