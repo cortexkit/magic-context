@@ -129,7 +129,7 @@ jobs:
         uses: taiki-e/install-action@v2
         timeout-minutes: 4
         with:
-          tool: cargo-nextest@0.9.138
+          tool: cargo-nextest@0.9.152
           fallback: none
       - name: Compile lib once and prove inventory equality
         shell: bash

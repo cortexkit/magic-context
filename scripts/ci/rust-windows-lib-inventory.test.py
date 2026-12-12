@@ -378,7 +378,7 @@ for tool in cargo rustc rustup; do
 done
 test -z "${CARGO:-}${RUSTC:-}${RUSTUP_TOOLCHAIN:-}"
 subcommand=$2
-if [[ $subcommand == --version ]]; then printf 'cargo-nextest 0.9.138\\n'; exit 0; fi
+if [[ $subcommand == --version ]]; then printf 'cargo-nextest 0.9.152\\n'; exit 0; fi
 while (( $# > 0 )); do
     case "$1" in
         --workspace-remap) test "$2" = "$GITHUB_WORKSPACE"; shift ;;
@@ -437,7 +437,7 @@ class FreshCheckoutTests(unittest.TestCase):
                     self.assertIn("cleanup_exit\n0\t0\tnot-needed\t0", (logs / "cleanup-result.tsv").read_text())
                 verification = (logs / "verify-archive.log").read_text()
                 self.assertIn("Producer rustc -vV:\nrustc 1.100.1", verification)
-                self.assertIn("cargo-nextest 0.9.138", verification)
+                self.assertIn("cargo-nextest 0.9.152", verification)
 
     def test_consumer_rejects_an_archive_for_the_wrong_runner_architecture(self):
         root = Path(__file__).resolve().parents[2]
