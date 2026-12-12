@@ -398,7 +398,7 @@ async fn startup_cannot_serve_when_the_store_outlasts_its_busy_budget() {
     )
     .err()
     .expect("a locked store must fail startup");
-    assert!(start.elapsed() >= Duration::from_millis(90), "{error}");
+    assert!(start.elapsed() >= Duration::from_millis(90), "{error}"); // timing-ok: SQLite's busy handler waits on its own real clock, not Tokio's clock.
     assert!(error.contains("the module does not serve"), "{error}");
     assert_eq!(fact_states(&db), vec![("in_flight".into(), 0); 2]);
     writer.execute_batch("ROLLBACK").unwrap();
