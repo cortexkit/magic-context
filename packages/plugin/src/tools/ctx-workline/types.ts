@@ -21,4 +21,6 @@ export interface CtxWorklineToolDeps {
      * and DB caches here; a host without a cache may pass a no-op.
      */
     invalidateSessions: (sessionIds: string[], reason: string) => void;
+    /** Directory -> project identity, the same resolution ctx_memory files rows under. */
+    resolveProjectPath?: (directory: string) => string | undefined;
 }

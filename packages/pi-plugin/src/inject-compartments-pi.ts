@@ -639,7 +639,7 @@ function filterMemoriesForWorklinePi(
 	state: PiM0M1State,
 	memories: Memory[],
 ): Memory[] {
-	const bound = resolveBoundWorkline(state.projectDirectory, state.sessionId);
+	const bound = resolveBoundWorkline(state.projectIdentity, state.sessionId);
 	if (!bound) return memories;
 	const visible = createWorklineVisibility(bound);
 	return memories.filter(visible);
@@ -1518,7 +1518,7 @@ export function renderM0Pi(
 	// work is shown only that line's memories plus the shared ones. Filtering
 	// happens BEFORE the budget trim so a hidden memory never spends budget.
 	const boundWorkline = resolveBoundWorkline(
-		state.projectDirectory,
+		state.projectIdentity,
 		state.sessionId,
 	);
 	const allMemories = filterMemoriesForWorklinePi(state, allMemoriesUnfiltered);

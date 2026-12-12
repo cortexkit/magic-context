@@ -209,7 +209,10 @@ export function createCtxSearchTool(
 			// A workline-bound session must not reach another lane's memories through
 			// search either. Applied at each exit so the id-shaped, lexical and
 			// semantic lanes are all covered; withheld ids are reported, never dropped.
-			const boundWorkline = resolveBoundWorkline(ctx.cwd, sessionId);
+			const boundWorkline = resolveBoundWorkline(
+				resolveProject(ctx.cwd),
+				sessionId,
+			);
 			const worklineVisible = boundWorkline
 				? createWorklineVisibility(boundWorkline)
 				: null;

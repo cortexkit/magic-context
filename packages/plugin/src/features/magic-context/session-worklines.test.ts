@@ -22,7 +22,7 @@ import {
     worklineStoreHooks,
 } from "./session-worklines";
 
-const PROJECT = "/repo/project";
+const PROJECT = "dir:abc123"; // a project identity (the memories' project_path), never a path
 const FIVE = ["ALPHA", "BETA", "GAMMA", "DELTA", "EPSILON"];
 
 /**
@@ -72,8 +72,8 @@ describe.serial("session-worklines", () => {
         expect(validateWorklineCategories(["A", "", "B", "C", "D"])).toContain("must not be empty");
     });
 
-    it("worklineProjectKey normalizes separators and case so one directory has one key", () => {
-        expect(worklineProjectKey("G:\\Temp\\Task")).toBe(worklineProjectKey("g:/temp/task"));
+    it("worklineProjectKey is the project identity verbatim (the memory rows' project_path)", () => {
+        expect(worklineProjectKey("dir:56da0fae1a6b")).toBe("dir:56da0fae1a6b");
     });
 
     it.serial(
@@ -81,7 +81,7 @@ describe.serial("session-worklines", () => {
         store((file) => {
             expect(
                 applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s1",
                     name: "lane",
                     categories: FIVE,
@@ -96,9 +96,14 @@ describe.serial("session-worklines", () => {
     it.serial(
         "a second apply with the same name is refused and points at join",
         store(() => {
-            applyWorkline({ directory: PROJECT, sessionId: "s1", name: "lane", categories: FIVE });
+            applyWorkline({
+                projectPath: PROJECT,
+                sessionId: "s1",
+                name: "lane",
+                categories: FIVE,
+            });
             const again = applyWorkline({
-                directory: PROJECT,
+                projectPath: PROJECT,
                 sessionId: "s2",
                 name: "lane",
                 categories: FIVE,
@@ -112,12 +117,17 @@ describe.serial("session-worklines", () => {
     it.serial(
         "join binds another session to the same lane; an unknown lane is refused",
         store(() => {
-            applyWorkline({ directory: PROJECT, sessionId: "s1", name: "lane", categories: FIVE });
-            expect(joinWorkline({ directory: PROJECT, sessionId: "s2", name: "lane" })).toContain(
+            applyWorkline({
+                projectPath: PROJECT,
+                sessionId: "s1",
+                name: "lane",
+                categories: FIVE,
+            });
+            expect(joinWorkline({ projectPath: PROJECT, sessionId: "s2", name: "lane" })).toContain(
                 "Bound this session",
             );
             expect(resolveBoundWorkline(PROJECT, "s2")?.name).toBe("lane");
-            expect(joinWorkline({ directory: PROJECT, sessionId: "s3", name: "nope" })).toContain(
+            expect(joinWorkline({ projectPath: PROJECT, sessionId: "s3", name: "nope" })).toContain(
                 "no workline named 'nope'",
             );
         }),
@@ -126,9 +136,14 @@ describe.serial("session-worklines", () => {
     it.serial(
         "leave unbinds the session and keeps the lane and its claims",
         store((file) => {
-            applyWorkline({ directory: PROJECT, sessionId: "s1", name: "lane", categories: FIVE });
-            claimMemories({ directory: PROJECT, sessionId: "s1", ids: [7] });
-            expect(leaveWorkline({ directory: PROJECT, sessionId: "s1" })).toContain(
+            applyWorkline({
+                projectPath: PROJECT,
+                sessionId: "s1",
+                name: "lane",
+                categories: FIVE,
+            });
+            claimMemories({ projectPath: PROJECT, sessionId: "s1", ids: [7] });
+            expect(leaveWorkline({ projectPath: PROJECT, sessionId: "s1" })).toContain(
                 "Left workline 'lane'",
             );
             expect(resolveBoundWorkline(PROJECT, "s1")).toBeNull();
@@ -136,61 +151,77 @@ describe.serial("session-worklines", () => {
             const entry = saved.projects[worklineProjectKey(PROJECT)];
             expect(entry.worklines.lane).toBeDefined();
             expect(entry.claims["7"]).toBe("lane");
-            expect(leaveWorkline({ directory: PROJECT, sessionId: "s1" })).toContain("not bound");
+            expect(leaveWorkline({ projectPath: PROJECT, sessionId: "s1" })).toContain("not bound");
         }),
     );
 
     it.serial(
-        "a session in a subdirectory shares the parent directory's lanes and binds under the parent key",
+        "lanes are keyed by the project identity, so every session that resolves to it finds the lane",
         store((file) => {
-            applyWorkline({ directory: PROJECT, sessionId: "s1", name: "lane", categories: FIVE });
-            expect(resolveBoundWorkline(join(PROJECT, "packages", "app"), "s1")?.name).toBe("lane");
-            expect(
-                joinWorkline({ directory: join(PROJECT, "sub"), sessionId: "s9", name: "lane" }),
-            ).toContain("Bound this session");
+            applyWorkline({
+                projectPath: PROJECT,
+                sessionId: "s1",
+                name: "lane",
+                categories: FIVE,
+            });
+            expect(resolveBoundWorkline(PROJECT, "s1")?.projectKey).toBe(PROJECT);
+            expect(joinWorkline({ projectPath: PROJECT, sessionId: "s9", name: "lane" })).toContain(
+                "Bound this session",
+            );
             const saved = JSON.parse(readFileSync(file, "utf8"));
-            expect(saved.projects[worklineProjectKey(PROJECT)].bindings.s9).toBe("lane");
-            expect(saved.projects[worklineProjectKey(join(PROJECT, "sub"))]).toBeUndefined();
+            expect(saved.projects[PROJECT].bindings.s9).toBe("lane");
         }),
     );
 
     it.serial(
-        "an unrelated directory is not drawn into a registered project",
+        "another project identity is not drawn into a registered one",
         store(() => {
-            applyWorkline({ directory: PROJECT, sessionId: "s1", name: "lane", categories: FIVE });
-            expect(resolveBoundWorkline("/elsewhere", "s1")).toBeNull();
+            applyWorkline({
+                projectPath: PROJECT,
+                sessionId: "s1",
+                name: "lane",
+                categories: FIVE,
+            });
+            expect(resolveBoundWorkline("dir:other", "s1")).toBeNull();
         }),
     );
 
     it.serial(
         "claim requires a bound session and assigns ids to its lane; release hands them back",
         store(() => {
-            expect(claimMemories({ directory: PROJECT, sessionId: "s1", ids: [1] })).toContain(
+            expect(claimMemories({ projectPath: PROJECT, sessionId: "s1", ids: [1] })).toContain(
                 "not bound",
             );
-            applyWorkline({ directory: PROJECT, sessionId: "s1", name: "lane", categories: FIVE });
-            expect(claimMemories({ directory: PROJECT, sessionId: "s1", ids: [1, 2] })).toContain(
+            applyWorkline({
+                projectPath: PROJECT,
+                sessionId: "s1",
+                name: "lane",
+                categories: FIVE,
+            });
+            expect(claimMemories({ projectPath: PROJECT, sessionId: "s1", ids: [1, 2] })).toContain(
                 "Assigned 2 memories to workline 'lane'",
             );
             expect(
-                releaseMemories({ directory: PROJECT, sessionId: "s1", ids: [1, 2, 3] }),
+                releaseMemories({ projectPath: PROJECT, sessionId: "s1", ids: [1, 2, 3] }),
             ).toContain("Released 2 of 3");
-            expect(releaseMemories({ directory: PROJECT, ids: [1] })).toContain("Released 0 of 1");
+            expect(releaseMemories({ projectPath: PROJECT, ids: [1] })).toContain(
+                "Released 0 of 1",
+            );
         }),
     );
 
     it.serial(
         "list names every lane, its categories, the claimed count and the caller's lane",
         store(() => {
-            applyWorkline({ directory: PROJECT, sessionId: "s1", name: "one", categories: FIVE });
+            applyWorkline({ projectPath: PROJECT, sessionId: "s1", name: "one", categories: FIVE });
             applyWorkline({
-                directory: PROJECT,
+                projectPath: PROJECT,
                 sessionId: "s2",
                 name: "two",
                 categories: ["A", "B", "C", "D", "E"],
             });
-            claimMemories({ directory: PROJECT, sessionId: "s1", ids: [10, 11] });
-            const text = listWorklines(join(PROJECT, "sub"), "s2");
+            claimMemories({ projectPath: PROJECT, sessionId: "s1", ids: [10, 11] });
+            const text = listWorklines(PROJECT, "s2");
             expect(text).toContain("Worklines in this project (2)");
             expect(text).toContain(`- one: ${lanes(FIVE)} (2 claimed)`);
             expect(text).toContain(`- two: A / B / C / D / E (0 claimed)  <- this session`);
@@ -204,7 +235,12 @@ describe.serial("session-worklines", () => {
     it.serial(
         "an unbound session sees every memory",
         store(() => {
-            applyWorkline({ directory: PROJECT, sessionId: "s1", name: "lane", categories: FIVE });
+            applyWorkline({
+                projectPath: PROJECT,
+                sessionId: "s1",
+                name: "lane",
+                categories: FIVE,
+            });
             const visible = createWorklineVisibility(resolveBoundWorkline(PROJECT, "s-other"));
             expect(visible(memory(1, "s1"))).toBe(true);
         }),
@@ -213,9 +249,9 @@ describe.serial("session-worklines", () => {
     it.serial(
         "a bound session hides other lanes' memories and keeps shared and own ones",
         store(() => {
-            applyWorkline({ directory: PROJECT, sessionId: "s1", name: "one", categories: FIVE });
-            applyWorkline({ directory: PROJECT, sessionId: "s2", name: "two", categories: FIVE });
-            claimMemories({ directory: PROJECT, sessionId: "s1", ids: [100] });
+            applyWorkline({ projectPath: PROJECT, sessionId: "s1", name: "one", categories: FIVE });
+            applyWorkline({ projectPath: PROJECT, sessionId: "s2", name: "two", categories: FIVE });
+            claimMemories({ projectPath: PROJECT, sessionId: "s1", ids: [100] });
             const visible = createWorklineVisibility(resolveBoundWorkline(PROJECT, "s2"));
             expect(visible(memory(100, null))).toBe(false); // explicit claim → lane one
             expect(visible(memory(101, "s1"))).toBe(false); // author currently in lane one
@@ -228,9 +264,9 @@ describe.serial("session-worklines", () => {
     it.serial(
         "an explicit claim outranks the author's binding",
         store(() => {
-            applyWorkline({ directory: PROJECT, sessionId: "s1", name: "one", categories: FIVE });
-            applyWorkline({ directory: PROJECT, sessionId: "s2", name: "two", categories: FIVE });
-            claimMemories({ directory: PROJECT, sessionId: "s2", ids: [200] });
+            applyWorkline({ projectPath: PROJECT, sessionId: "s1", name: "one", categories: FIVE });
+            applyWorkline({ projectPath: PROJECT, sessionId: "s2", name: "two", categories: FIVE });
+            claimMemories({ projectPath: PROJECT, sessionId: "s2", ids: [200] });
             expect(
                 createWorklineVisibility(resolveBoundWorkline(PROJECT, "s2"))(memory(200, "s1")),
             ).toBe(true);
@@ -243,12 +279,12 @@ describe.serial("session-worklines", () => {
     it.serial(
         "a memory whose author left its lane becomes shared again",
         store(() => {
-            applyWorkline({ directory: PROJECT, sessionId: "s1", name: "one", categories: FIVE });
-            applyWorkline({ directory: PROJECT, sessionId: "s2", name: "two", categories: FIVE });
+            applyWorkline({ projectPath: PROJECT, sessionId: "s1", name: "one", categories: FIVE });
+            applyWorkline({ projectPath: PROJECT, sessionId: "s2", name: "two", categories: FIVE });
             expect(
                 createWorklineVisibility(resolveBoundWorkline(PROJECT, "s2"))(memory(300, "s1")),
             ).toBe(false);
-            leaveWorkline({ directory: PROJECT, sessionId: "s1" });
+            leaveWorkline({ projectPath: PROJECT, sessionId: "s1" });
             expect(
                 createWorklineVisibility(resolveBoundWorkline(PROJECT, "s2"))(memory(300, "s1")),
             ).toBe(true);
@@ -258,7 +294,12 @@ describe.serial("session-worklines", () => {
     it.serial(
         "renderWorklineAddendum names the lane, its categories and the withheld count with correct plurals",
         store(() => {
-            applyWorkline({ directory: PROJECT, sessionId: "s1", name: "lane", categories: FIVE });
+            applyWorkline({
+                projectPath: PROJECT,
+                sessionId: "s1",
+                name: "lane",
+                categories: FIVE,
+            });
             const bound = resolveBoundWorkline(PROJECT, "s1")!;
             const one = renderWorklineAddendum(bound, 1);
             expect(one).toContain("<memory-workline>");
@@ -287,7 +328,7 @@ describe.serial("session-worklines", () => {
                 expect(resolveBoundWorkline(PROJECT, "s1")).toBeNull();
                 expect(listWorklines(PROJECT, "s1")).toContain("no worklines yet");
                 const refused = applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s1",
                     name: "lane",
                     categories: FIVE,
@@ -295,11 +336,11 @@ describe.serial("session-worklines", () => {
                 expect(refused).toContain("unreadable");
                 expect(refused).toContain("nothing was changed");
                 expect(
-                    joinWorkline({ directory: PROJECT, sessionId: "s1", name: "lane" }),
+                    joinWorkline({ projectPath: PROJECT, sessionId: "s1", name: "lane" }),
                 ).toContain("unreadable");
-                expect(claimMemories({ directory: PROJECT, sessionId: "s1", ids: [1] })).toContain(
-                    "unreadable",
-                );
+                expect(
+                    claimMemories({ projectPath: PROJECT, sessionId: "s1", ids: [1] }),
+                ).toContain("unreadable");
                 expect(readFileSync(file, "utf8")).toBe("{ this is not json");
             }),
         );
@@ -309,7 +350,7 @@ describe.serial("session-worklines", () => {
             "a lane another process adds inside the read-write window survives this call's write",
             store((file) => {
                 applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s1",
                     name: "one",
                     categories: FIVE,
@@ -330,7 +371,7 @@ describe.serial("session-worklines", () => {
                 };
                 expect(
                     applyWorkline({
-                        directory: PROJECT,
+                        projectPath: PROJECT,
                         sessionId: "s2",
                         name: "two",
                         categories: FIVE,
@@ -357,7 +398,7 @@ describe.serial("session-worklines", () => {
                 };
                 try {
                     const result = applyWorkline({
-                        directory: PROJECT,
+                        projectPath: PROJECT,
                         sessionId: "s9",
                         name: "nine",
                         categories: FIVE,
@@ -384,17 +425,17 @@ describe.serial("session-worklines", () => {
                 // silently shared every memory that session had written. Ownership
                 // is pinned at write time, not read from the author's current binding.
                 applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s-author",
                     name: "front",
                     categories: FIVE,
                 });
                 expect(
-                    recordMemoryAuthorship({ directory: PROJECT, sessionId: "s-author" }),
+                    recordMemoryAuthorship({ projectPath: PROJECT, sessionId: "s-author" }),
                 ).toContain("Recorded authorship in workline 'front'");
                 const written = memory(31, "s-author");
                 applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s-other",
                     name: "engine",
                     categories: FIVE,
@@ -402,7 +443,7 @@ describe.serial("session-worklines", () => {
                 expect(
                     createWorklineVisibility(resolveBoundWorkline(PROJECT, "s-other"))(written),
                 ).toBe(false);
-                leaveWorkline({ directory: PROJECT, sessionId: "s-author" });
+                leaveWorkline({ projectPath: PROJECT, sessionId: "s-author" });
                 expect(resolveBoundWorkline(PROJECT, "s-author")).toBeNull();
                 expect(worklineOwningMemory(PROJECT, written)).toBe("front");
                 expect(
@@ -414,7 +455,7 @@ describe.serial("session-worklines", () => {
                 // The record is not an obstacle to a deliberate hand-over: an
                 // explicit claim still wins, and a shared author stays shared.
                 expect(
-                    recordMemoryAuthorship({ directory: PROJECT, sessionId: "s-shared" }),
+                    recordMemoryAuthorship({ projectPath: PROJECT, sessionId: "s-shared" }),
                 ).toContain("not bound");
                 expect(worklineOwningMemory(PROJECT, memory(32, "s-shared"))).toBeNull();
             }),
@@ -423,18 +464,18 @@ describe.serial("session-worklines", () => {
             "when the author joins another lane its earlier memories follow it",
             store((file) => {
                 applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s1",
                     name: "one",
                     categories: FIVE,
                 });
                 applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s2",
                     name: "two",
                     categories: FIVE,
                 });
-                joinWorkline({ directory: PROJECT, sessionId: "s3", name: "one" });
+                joinWorkline({ projectPath: PROJECT, sessionId: "s3", name: "one" });
                 const written = { id: 1, sourceSessionId: "s1" };
                 const seenFromTwo = () =>
                     createWorklineVisibility(resolveBoundWorkline(PROJECT, "s2"))(written);
@@ -442,7 +483,7 @@ describe.serial("session-worklines", () => {
                     createWorklineVisibility(resolveBoundWorkline(PROJECT, "s3"))(written);
                 expect(seenFromTwo()).toBe(false);
                 expect(seenFromOne()).toBe(true);
-                joinWorkline({ directory: PROJECT, sessionId: "s1", name: "two" });
+                joinWorkline({ projectPath: PROJECT, sessionId: "s1", name: "two" });
                 expect(seenFromTwo()).toBe(true);
                 expect(seenFromOne()).toBe(false);
                 void file;
@@ -454,18 +495,16 @@ describe.serial("session-worklines", () => {
             store(() => {
                 expect(worklineOwningMemory(PROJECT, { id: 5, sourceSessionId: "s9" })).toBeNull();
                 applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s1",
                     name: "one",
                     categories: FIVE,
                 });
                 expect(worklineOwningMemory(PROJECT, { id: 5, sourceSessionId: "s1" })).toBe("one");
                 expect(worklineOwningMemory(PROJECT, { id: 5, sourceSessionId: null })).toBeNull();
-                claimMemories({ directory: PROJECT, sessionId: "s1", ids: [5], workline: "one" });
+                claimMemories({ projectPath: PROJECT, sessionId: "s1", ids: [5], workline: "one" });
                 expect(worklineOwningMemory(PROJECT, { id: 5, sourceSessionId: null })).toBe("one");
-                expect(
-                    worklineOwningMemory(join(PROJECT, "sub"), { id: 5, sourceSessionId: null }),
-                ).toBe("one");
+                expect(worklineOwningMemory(PROJECT, { id: 5, sourceSessionId: null })).toBe("one");
             }),
         );
     });
@@ -480,21 +519,31 @@ describe.serial("session-worklines", () => {
         it(
             "a memory written in lane A moves to lane B when its author leaves A and joins B (ownership follows the author's current lane, not the lane at write time)",
             store(() => {
-                applyWorkline({ directory: PROJECT, sessionId: "s1", name: "A", categories: FIVE });
+                applyWorkline({
+                    projectPath: PROJECT,
+                    sessionId: "s1",
+                    name: "A",
+                    categories: FIVE,
+                });
                 // Written while s1 is in A: owned by A.
                 const written = memory(1, "s1");
                 expect(worklineOwningMemory(PROJECT, written)).toBe("A");
-                leaveWorkline({ directory: PROJECT, sessionId: "s1" });
+                leaveWorkline({ projectPath: PROJECT, sessionId: "s1" });
                 // After leave the author is unbound: the memory is shared, not "still A".
                 expect(worklineOwningMemory(PROJECT, written)).toBeNull();
                 expect(createWorklineVisibility(resolveBoundWorkline(PROJECT, "s2"))(written)).toBe(
                     true,
                 );
-                applyWorkline({ directory: PROJECT, sessionId: "s2", name: "B", categories: FIVE });
-                joinWorkline({ directory: PROJECT, sessionId: "s1", name: "B" });
+                applyWorkline({
+                    projectPath: PROJECT,
+                    sessionId: "s2",
+                    name: "B",
+                    categories: FIVE,
+                });
+                joinWorkline({ projectPath: PROJECT, sessionId: "s1", name: "B" });
                 // After joining B the same memory is owned by B: lane A no longer sees it.
                 expect(worklineOwningMemory(PROJECT, written)).toBe("B");
-                joinWorkline({ directory: PROJECT, sessionId: "s3", name: "A" });
+                joinWorkline({ projectPath: PROJECT, sessionId: "s3", name: "A" });
                 const seenFromA = createWorklineVisibility(resolveBoundWorkline(PROJECT, "s3"));
                 expect(seenFromA(written)).toBe(false);
                 expect(worklineOwningMemory(PROJECT, written)).toBe("B");
@@ -508,13 +557,13 @@ describe.serial("session-worklines", () => {
             "two sessions in different lanes each own their writes; a third unbound session sees both",
             store(() => {
                 applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s1",
                     name: "one",
                     categories: FIVE,
                 });
                 applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s2",
                     name: "two",
                     categories: FIVE,
@@ -538,22 +587,22 @@ describe.serial("session-worklines", () => {
             "an explicit claim overrides the author's lane, and releasing it falls back to the author's lane",
             store(() => {
                 applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s1",
                     name: "one",
                     categories: FIVE,
                 });
                 applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s2",
                     name: "two",
                     categories: FIVE,
                 });
                 const written = memory(21, "s1");
                 expect(worklineOwningMemory(PROJECT, written)).toBe("one");
-                expect(claimMemories({ directory: PROJECT, sessionId: "s2", ids: [21] })).toContain(
-                    "Assigned 1 memory to workline 'two'",
-                );
+                expect(
+                    claimMemories({ projectPath: PROJECT, sessionId: "s2", ids: [21] }),
+                ).toContain("Assigned 1 memory to workline 'two'");
                 expect(worklineOwningMemory(PROJECT, written)).toBe("two");
                 expect(createWorklineVisibility(resolveBoundWorkline(PROJECT, "s1"))(written)).toBe(
                     false,
@@ -564,14 +613,14 @@ describe.serial("session-worklines", () => {
                 // Only the lane holding the claim may release it: lane "one"
                 // cannot free lane "two"'s claim, and an unbound session cannot either.
                 expect(
-                    releaseMemories({ directory: PROJECT, sessionId: "s1", ids: [21] }),
+                    releaseMemories({ projectPath: PROJECT, sessionId: "s1", ids: [21] }),
                 ).toContain("belongs to workline 'two', not 'one'");
                 expect(
-                    releaseMemories({ directory: PROJECT, sessionId: "s-out", ids: [21] }),
+                    releaseMemories({ projectPath: PROJECT, sessionId: "s-out", ids: [21] }),
                 ).toContain("this session is not bound to it");
                 expect(worklineOwningMemory(PROJECT, written)).toBe("two");
                 expect(
-                    releaseMemories({ directory: PROJECT, sessionId: "s2", ids: [21] }),
+                    releaseMemories({ projectPath: PROJECT, sessionId: "s2", ids: [21] }),
                 ).toContain("Released 1 of 1");
                 expect(worklineOwningMemory(PROJECT, written)).toBe("one");
                 expect(createWorklineVisibility(resolveBoundWorkline(PROJECT, "s1"))(written)).toBe(
@@ -584,13 +633,13 @@ describe.serial("session-worklines", () => {
             "claiming a memory id that does not exist records the claim but changes no visibility or list count for real memories",
             store((file) => {
                 applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s1",
                     name: "one",
                     categories: FIVE,
                 });
                 applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s2",
                     name: "two",
                     categories: FIVE,
@@ -600,7 +649,7 @@ describe.serial("session-worklines", () => {
                     resolveBoundWorkline(PROJECT, "s2"),
                 )(real);
                 expect(
-                    claimMemories({ directory: PROJECT, sessionId: "s1", ids: [999999] }),
+                    claimMemories({ projectPath: PROJECT, sessionId: "s1", ids: [999999] }),
                 ).toContain("Assigned 1 memory to workline 'one': 999999");
                 const saved = JSON.parse(readFileSync(file, "utf8"));
                 const entry = saved.projects[worklineProjectKey(PROJECT)];
@@ -617,66 +666,44 @@ describe.serial("session-worklines", () => {
         );
     });
 
-    describe("directory inheritance", () => {
+    describe("project identity", () => {
         it(
-            "a session in a subdirectory joins the parent project's lane and the binding is stored under the parent key",
+            "every session that resolves to the project identity shares its lanes; the store never sees paths",
             store((file) => {
                 applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s1",
                     name: "lane",
                     categories: FIVE,
                 });
-                const sub = join(PROJECT, "sub");
+                // A session started from a subdirectory resolves to the SAME identity,
+                // so the host hands the store the identity and nothing else.
                 expect(
-                    joinWorkline({ directory: sub, sessionId: "s-sub", name: "lane" }),
+                    joinWorkline({ projectPath: PROJECT, sessionId: "s-sub", name: "lane" }),
                 ).toContain("Bound this session to workline 'lane'");
                 const saved = JSON.parse(readFileSync(file, "utf8"));
-                const keys = Object.keys(saved.projects);
-                expect(keys).toEqual([worklineProjectKey(PROJECT)]);
-                expect(saved.projects[worklineProjectKey(PROJECT)].bindings["s-sub"]).toBe("lane");
-                expect(resolveBoundWorkline(sub, "s-sub")?.projectKey).toBe(
-                    worklineProjectKey(PROJECT),
-                );
+                expect(Object.keys(saved.projects)).toEqual([PROJECT]);
+                expect(saved.projects[PROJECT].bindings["s-sub"]).toBe("lane");
+                expect(resolveBoundWorkline(PROJECT, "s-sub")?.projectKey).toBe(PROJECT);
             }),
         );
 
         it(
-            "a session in a directory unrelated to the project cannot join its lane",
+            "a session on another project cannot join its lane and leaves no entry behind",
             store((file) => {
                 applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s1",
                     name: "lane",
                     categories: FIVE,
                 });
-                const other = join(tmpdir(), "mc-worklines-other", "xxx");
+                const other = "dir:unrelated";
                 expect(
-                    joinWorkline({ directory: other, sessionId: "s-other", name: "lane" }),
+                    joinWorkline({ projectPath: other, sessionId: "s-other", name: "lane" }),
                 ).toContain("no workline named 'lane'");
                 expect(resolveBoundWorkline(other, "s-other")).toBeNull();
-                expect(resolveBoundWorkline(other, "s1")).toBeNull();
-                // The lane itself is untouched: still exactly one lane under the project key.
-                const saved = JSON.parse(readFileSync(file, "utf8"));
-                expect(Object.keys(saved.projects[worklineProjectKey(PROJECT)].worklines)).toEqual([
-                    "lane",
-                ]);
-            }),
-        );
-
-        it(
-            "a refused join from an unrelated directory does not create an empty entry for it",
-            store((file) => {
-                applyWorkline({
-                    directory: PROJECT,
-                    sessionId: "s1",
-                    name: "lane",
-                    categories: FIVE,
-                });
-                const other = join(tmpdir(), "mc-worklines-other-skip", "xxx");
-                joinWorkline({ directory: other, sessionId: "s-other", name: "lane" });
                 expect(Object.keys(JSON.parse(readFileSync(file, "utf8")).projects)).toEqual([
-                    worklineProjectKey(PROJECT),
+                    PROJECT,
                 ]);
                 expect(listWorklines(other, "s-other")).toContain("no worklines yet");
             }),
@@ -691,7 +718,7 @@ describe.serial("session-worklines", () => {
                 expect(existsSync(file)).toBe(false);
                 expect(
                     applyWorkline({
-                        directory: PROJECT,
+                        projectPath: PROJECT,
                         sessionId: "s1",
                         name: "lane",
                         categories: FIVE,
@@ -711,21 +738,23 @@ describe.serial("session-worklines", () => {
             expect(resolveBoundWorkline(PROJECT, "s1")).toBeNull();
             expect(listWorklines(PROJECT, "s1")).toContain("no worklines yet");
             const refused = applyWorkline({
-                directory: PROJECT,
+                projectPath: PROJECT,
                 sessionId: "s1",
                 name: "lane",
                 categories: FIVE,
             });
             expect(refused).toContain("unreadable");
             expect(refused).toContain("nothing was changed");
-            expect(joinWorkline({ directory: PROJECT, sessionId: "s1", name: "lane" })).toContain(
+            expect(joinWorkline({ projectPath: PROJECT, sessionId: "s1", name: "lane" })).toContain(
                 "unreadable",
             );
-            expect(leaveWorkline({ directory: PROJECT, sessionId: "s1" })).toContain("unreadable");
-            expect(claimMemories({ directory: PROJECT, sessionId: "s1", ids: [1] })).toContain(
+            expect(leaveWorkline({ projectPath: PROJECT, sessionId: "s1" })).toContain(
                 "unreadable",
             );
-            expect(releaseMemories({ directory: PROJECT, ids: [1] })).toContain("unreadable");
+            expect(claimMemories({ projectPath: PROJECT, sessionId: "s1", ids: [1] })).toContain(
+                "unreadable",
+            );
+            expect(releaseMemories({ projectPath: PROJECT, ids: [1] })).toContain("unreadable");
             expect(readFileSync(file, "utf8")).toBe(before);
         };
 
@@ -830,7 +859,7 @@ describe.serial("session-worklines", () => {
                 // Passing a 2-name list is accepted here; ctx_workline rejects it first.
                 expect(
                     applyWorkline({
-                        directory: PROJECT,
+                        projectPath: PROJECT,
                         sessionId: "s1",
                         name: "lane",
                         categories: ["A", "B"],
@@ -849,17 +878,17 @@ describe.serial("session-worklines", () => {
             "a binding probe and a release of unclaimed ids leave the file byte-identical",
             store((file) => {
                 applyWorkline({
-                    directory: PROJECT,
+                    projectPath: PROJECT,
                     sessionId: "s1",
                     name: "one",
                     categories: FIVE,
                 });
                 const before = readFileSync(file, "utf8");
-                expect(claimMemories({ directory: PROJECT, sessionId: "s1", ids: [] })).toContain(
+                expect(claimMemories({ projectPath: PROJECT, sessionId: "s1", ids: [] })).toContain(
                     "nothing to claim",
                 );
                 expect(
-                    releaseMemories({ directory: PROJECT, sessionId: "s1", ids: [1, 2] }),
+                    releaseMemories({ projectPath: PROJECT, sessionId: "s1", ids: [1, 2] }),
                 ).toContain("Released 0 of 2");
                 expect(readFileSync(file, "utf8")).toBe(before);
             }),

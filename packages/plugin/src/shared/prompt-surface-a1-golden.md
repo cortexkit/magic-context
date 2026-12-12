@@ -395,9 +395,9 @@ Use from/to to restrict every source to an inclusive UTC date range.
 **Description:**
 
 ```
-Worklines: independent lines of work that share this project directory, each with its own five memory categories.
+Worklines: independent lines of work that share this project, each with its own five memory categories.
 
-Use it when this session's work is unrelated to other sessions on the same directory (two different tools, a rewrite beside a migration). A session bound to a workline sees only that workline's memories and the shared ones in `<project-memory>`; other worklines' memories are withheld.
+Use it when this session's work is unrelated to other sessions in the same project (two different tools, a rewrite beside a migration). A session bound to a workline sees only that workline's memories and the shared ones in `<project-memory>`; other worklines' memories are withheld.
 
 Actions:
 - apply: create a workline and bind this session to it (name, categories: exactly 5 names of your choosing).

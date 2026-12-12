@@ -1,8 +1,8 @@
 /**
- * Session worklines: independent lines of work that share ONE project directory.
+ * Session worklines: independent lines of work that share ONE project projectPath.
  *
- * A project directory can host several unrelated efforts (two tools, a migration
- * and a rewrite). Every session on that directory used to see every project
+ * A project projectPath can host several unrelated efforts (two tools, a migration
+ * and a rewrite). Every session on that projectPath used to see every project
  * memory, so the lines bled into each other's context. A workline is a named
  * lane a session binds itself to; it carries its own five category names and
  * owns a set of memories. A bound session sees its own lane's memories plus the
@@ -15,8 +15,13 @@
  *      bound to owns it (a memory belongs to the lane its author works in),
  *   3. otherwise the memory is shared and every session sees it.
  *
- * The store is one JSON file next to the context DB, keyed by normalized
- * project path. Writes go through a temp file + rename so a crash never leaves a
+ * The store is one JSON file next to the context DB, keyed by the host's
+ * project identity (Pi: the `dir:<hash>` / `git:<commit>` string that is also
+ * the memories' `project_path`; OpenCode: its project path). The identity is
+ * what the memory rows are filed under, so a session started from a
+ * subdirectory of the project resolves to the same entry as one started from
+ * its root, and the lanes always match the memories they own.
+ * Writes go through a temp file + rename so a crash never leaves a
  * half-written store. A store that cannot be READ is never written over: reads
  * then see no lanes (fail-open) and mutations refuse (fail-closed), so a damaged
  * file cannot erase every project's lanes.
@@ -28,7 +33,7 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { getMagicContextStorageDir } from "../../shared/data-path";
 import { log } from "../../shared/logger";
 
@@ -183,9 +188,9 @@ function writeStore(store: WorklineStore): void {
     renameSync(tmp, file);
 }
 
-/** Directory -> store key. One spelling per directory regardless of separators or case. */
-export function worklineProjectKey(directory: string): string {
-    return resolve(directory).replace(/\\/g, "/").toLowerCase();
+/** Project identity -> store key. The identity is already canonical on every host. */
+export function worklineProjectKey(projectPath: string): string {
+    return projectPath;
 }
 function entryAt(store: WorklineStore, key: string): ProjectWorklineEntry {
     const entry = store.projects[key];
@@ -198,37 +203,27 @@ function entryAt(store: WorklineStore, key: string): ProjectWorklineEntry {
     };
 }
 
-/**
- * The nearest registered project directory at or above `directory`. A session in
- * a subdirectory of a registered project shares that project's lanes.
- */
+/** The store entry of a project identity, or null when it has none yet. */
 function resolveProjectEntry(
     store: WorklineStore,
-    directory: string,
+    projectPath: string,
 ): { key: string; entry: ProjectWorklineEntry } | null {
-    let dir = resolve(directory);
-    for (;;) {
-        const key = worklineProjectKey(dir);
-        const entry = store.projects[key];
-        if (entry) return { key, entry: entryAt(store, key) };
-        const parent = dirname(dir);
-        if (parent === dir) return null;
-        dir = parent;
-    }
+    const key = worklineProjectKey(projectPath);
+    const entry = store.projects[key];
+    return entry ? { key, entry: entryAt(store, key) } : null;
 }
 
 /**
- * The entry a write lands in: the nearest registered project at or above the
- * directory (so a subdirectory session joins its project's lanes rather than
- * forking a private set), or a fresh entry under the directory itself.
+ * The entry a write lands in: the project's own entry, or a fresh one under
+ * its identity.
  */
 function entryToWrite(
     store: WorklineStore,
-    directory: string,
+    projectPath: string,
 ): { key: string; entry: ProjectWorklineEntry } {
-    const found = resolveProjectEntry(store, directory);
+    const found = resolveProjectEntry(store, projectPath);
     if (found) return { key: found.key, entry: found.entry };
-    const key = worklineProjectKey(directory);
+    const key = worklineProjectKey(projectPath);
     return { key, entry: { worklines: {}, bindings: {}, claims: {}, authorLanes: {} } };
 }
 
@@ -241,7 +236,7 @@ function entryToWrite(
  * top of the fresh store. Refused changes write nothing.
  */
 function mutate<T>(
-    directory: string,
+    projectPath: string,
     change: (entry: ProjectWorklineEntry) => T,
 ): { result: T; key: string } {
     for (let attempt = 0; attempt < MUTATE_ATTEMPTS; attempt += 1) {
@@ -258,7 +253,7 @@ function mutate<T>(
                 key: "",
             };
         }
-        const { key, entry } = entryToWrite(store, directory);
+        const { key, entry } = entryToWrite(store, projectPath);
         const before = JSON.stringify(entry);
         const result = change(entry);
         // A refused change (its message starts with "Error:") must leave no
@@ -320,13 +315,13 @@ export function validateWorklineCategories(categories: unknown): string[] | stri
 
 /** Create a lane and bind the calling session to it. */
 export function applyWorkline(args: {
-    directory: string;
+    projectPath: string;
     sessionId: string;
     name: string;
     categories: string[];
 }): string {
-    const { directory, sessionId, name, categories } = args;
-    return mutate(directory, (entry) => {
+    const { projectPath, sessionId, name, categories } = args;
+    return mutate(projectPath, (entry) => {
         if (entry.worklines[name]) {
             return `Error: a workline named '${name}' already exists in this project. Use action="join" to bind this session to it.`;
         }
@@ -336,9 +331,13 @@ export function applyWorkline(args: {
     }).result;
 }
 
-export function joinWorkline(args: { directory: string; sessionId: string; name: string }): string {
-    const { directory, sessionId, name } = args;
-    return mutate(directory, (entry) => {
+export function joinWorkline(args: {
+    projectPath: string;
+    sessionId: string;
+    name: string;
+}): string {
+    const { projectPath, sessionId, name } = args;
+    return mutate(projectPath, (entry) => {
         if (!entry.worklines[name]) {
             return `Error: no workline named '${name}' in this project. Use action="list" to see the lanes.`;
         }
@@ -347,9 +346,9 @@ export function joinWorkline(args: { directory: string; sessionId: string; name:
     }).result;
 }
 
-export function leaveWorkline(args: { directory: string; sessionId: string }): string {
-    const { directory, sessionId } = args;
-    return mutate(directory, (entry) => {
+export function leaveWorkline(args: { projectPath: string; sessionId: string }): string {
+    const { projectPath, sessionId } = args;
+    return mutate(projectPath, (entry) => {
         const previous = entry.bindings[sessionId];
         if (previous === undefined) return "This session is not bound to a workline.";
         delete entry.bindings[sessionId];
@@ -358,13 +357,13 @@ export function leaveWorkline(args: { directory: string; sessionId: string }): s
 }
 
 export function claimMemories(args: {
-    directory: string;
+    projectPath: string;
     sessionId: string;
     ids: number[];
     workline?: string;
 }): string {
-    const { directory, sessionId, ids } = args;
-    return mutate(directory, (entry) => {
+    const { projectPath, sessionId, ids } = args;
+    return mutate(projectPath, (entry) => {
         const target = args.workline ?? entry.bindings[sessionId];
         if (!target)
             return "Error: this session is not bound to a workline. Apply or join one first.";
@@ -378,12 +377,12 @@ export function claimMemories(args: {
 }
 
 export function releaseMemories(args: {
-    directory: string;
+    projectPath: string;
     sessionId: string;
     ids: number[];
 }): string {
-    const { directory, sessionId, ids } = args;
-    return mutate(directory, (entry) => {
+    const { projectPath, sessionId, ids } = args;
+    return mutate(projectPath, (entry) => {
         const caller = entry.bindings[sessionId];
         // Only the lane that holds a claim may give it up. Without this a
         // session on lane A could release lane B's claim on a shared-authored
@@ -407,11 +406,10 @@ export function releaseMemories(args: {
     }).result;
 }
 
-export function listWorklines(directory: string, sessionId: string): string {
+export function listWorklines(projectPath: string, sessionId: string): string {
     const store = readStoreForVisibility();
-    const found = resolveProjectEntry(store, directory);
-    if (!found)
-        return 'This project directory has no worklines yet. Use action="apply" to create the first.';
+    const found = resolveProjectEntry(store, projectPath);
+    if (!found) return 'This project has no worklines yet. Use action="apply" to create the first.';
     const names = Object.keys(found.entry.worklines).sort();
     const bound = found.entry.bindings[sessionId];
     const lines = [`Worklines in this project (${names.length}):`];
@@ -428,14 +426,14 @@ export function listWorklines(directory: string, sessionId: string): string {
 
 /** The lane a session is bound to right now, or null when it sees the whole project. */
 export function resolveBoundWorkline(
-    directory: string | undefined,
+    projectPath: string | undefined,
     sessionId: string | null | undefined,
 ): BoundWorkline | null {
-    // No session or no directory to resolve against: there is nothing to bind
+    // No session or no project identity to resolve against: there is nothing to bind
     // to, so the caller sees the whole project (fail-open).
-    if (!sessionId || !directory) return null;
+    if (!sessionId || !projectPath) return null;
     const store = readStoreForVisibility();
-    const found = resolveProjectEntry(store, directory);
+    const found = resolveProjectEntry(store, projectPath);
     if (!found) return null;
     const name = found.entry.bindings[sessionId];
     if (name === undefined) return null;
@@ -462,12 +460,9 @@ function ownerOfMemory(
  * the write path after the memory row exists; a no-op for an unbound session
  * (its memories are shared) and for a lane that no longer exists.
  */
-export function recordMemoryAuthorship(args: {
-    directory: string;
-    sessionId: string;
-}): string {
-    const { directory, sessionId } = args;
-    return mutate(directory, (entry) => {
+export function recordMemoryAuthorship(args: { projectPath: string; sessionId: string }): string {
+    const { projectPath, sessionId } = args;
+    return mutate(projectPath, (entry) => {
         const lane = entry.bindings[sessionId];
         if (!lane || !entry.worklines[lane]) return "This session is not bound to a workline.";
         if (entry.authorLanes[sessionId] === lane) return "Already recorded.";
@@ -494,13 +489,13 @@ export function createWorklineVisibility(
 
 /**
  * The lane a memory belongs to under the ownership rules, or null when it is
- * shared. Resolved against the project at or above `directory`.
+ * shared, or null when the project has no lanes.
  */
 export function worklineOwningMemory(
-    directory: string,
+    projectPath: string,
     memory: { id: number; sourceSessionId: string | null },
 ): string | null {
-    const found = resolveProjectEntry(readStoreForVisibility(), directory);
+    const found = resolveProjectEntry(readStoreForVisibility(), projectPath);
     if (!found) return null;
     return ownerOfMemory(found.entry, memory) ?? null;
 }
@@ -513,16 +508,16 @@ export function worklineOwningMemory(
 export function renderWorklineAddendum(bound: BoundWorkline, hiddenCount: number): string {
     return [
         "<memory-workline>",
-        `This session works in the workline '${bound.name}', one of several independent lines of work sharing this project directory. ${hiddenCount} ${hiddenCount === 1 ? "memory belongs" : "memories belong"} to other worklines and ${hiddenCount === 1 ? "is" : "are"} not shown here (counted when this block was rendered; ctx_workline list shows the lanes as they are now).`,
+        `This session works in the workline '${bound.name}', one of several independent lines of work sharing this project projectPath. ${hiddenCount} ${hiddenCount === 1 ? "memory belongs" : "memories belong"} to other worklines and ${hiddenCount === 1 ? "is" : "are"} not shown here (counted when this block was rendered; ctx_workline list shows the lanes as they are now).`,
         `Categories of this workline (prefer these when writing memories; the default five also work): ${bound.workline.categories.join(", ")}. Memories in a workline category are not tidied by the dreamer's curation pass.`,
         "Memories this session writes belong to this workline: other worklines do not see them. Ownership follows this session's CURRENT binding: if it later joins another workline, the memories it wrote here follow it there; if it leaves, they become shared. Use ctx_workline to list, claim, join or leave worklines.",
         "</memory-workline>",
     ].join("\n");
 }
 
-/** The sessions bound to any lane of the project at or above `directory`. */
-export function boundSessionIds(directory: string): string[] {
-    const found = resolveProjectEntry(readStoreForVisibility(), directory);
+/** The sessions bound to any lane of the project. */
+export function boundSessionIds(projectPath: string): string[] {
+    const found = resolveProjectEntry(readStoreForVisibility(), projectPath);
     if (!found) return [];
     return Object.entries(found.entry.bindings)
         .filter(([, lane]) => found.entry.worklines[lane] !== undefined)

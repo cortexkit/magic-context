@@ -1675,13 +1675,13 @@ describe("createCtxMemoryTool — workline ownership", () => {
 			const ctx = fakeContext("ses-lane-two") as never;
 			const identity = resolveProjectIdentity((ctx as { cwd: string }).cwd);
 			applyWorkline({
-				directory: (ctx as { cwd: string }).cwd,
+				projectPath: identity,
 				sessionId: "ses-lane-one",
 				name: "one",
 				categories: ["A", "B", "C", "D", "E"],
 			});
 			applyWorkline({
-				directory: (ctx as { cwd: string }).cwd,
+				projectPath: identity,
 				sessionId: "ses-lane-two",
 				name: "two",
 				categories: ["A", "B", "C", "D", "E"],
@@ -1736,13 +1736,13 @@ describe("createCtxMemoryTool — dreamer merge keeps lane ownership", () => {
 			const identity = resolveProjectIdentity(cwd);
 			if (!identity) throw new Error("no identity");
 			applyWorkline({
-				directory: cwd,
+				projectPath: resolveProjectIdentity(cwd),
 				sessionId: "ses-lane-one",
 				name: "one",
 				categories: ["A", "B", "C", "D", "E"],
 			});
 			applyWorkline({
-				directory: cwd,
+				projectPath: resolveProjectIdentity(cwd),
 				sessionId: "ses-lane-two",
 				name: "two",
 				categories: ["A", "B", "C", "D", "E"],
@@ -1786,10 +1786,10 @@ describe("createCtxMemoryTool — dreamer merge keeps lane ownership", () => {
 			expect(Number.isInteger(canonicalId)).toBe(true);
 
 			const laneTwo = createWorklineVisibility(
-				resolveBoundWorkline(cwd, "ses-lane-two"),
+				resolveBoundWorkline(identity, "ses-lane-two"),
 			);
 			const laneOne = createWorklineVisibility(
-				resolveBoundWorkline(cwd, "ses-lane-one"),
+				resolveBoundWorkline(identity, "ses-lane-one"),
 			);
 			const canonical = {
 				id: canonicalId,
@@ -1818,7 +1818,7 @@ describe("createCtxMemoryTool — workline categories", () => {
 		try {
 			const cwd = process.cwd();
 			applyWorkline({
-				directory: cwd,
+				projectPath: resolveProjectIdentity(cwd),
 				sessionId: "ses-lane",
 				name: "front",
 				categories: lane,
@@ -1887,13 +1887,13 @@ describe("createCtxMemoryTool — workline update and dedup edges", () => {
 		setWorklineStorePathForTests(storeFile);
 		const db = createTestDb();
 		applyWorkline({
-			directory: cwd,
+			projectPath: resolveProjectIdentity(cwd),
 			sessionId: "ses-one",
 			name: "one",
 			categories: LANE_ONE,
 		});
 		applyWorkline({
-			directory: cwd,
+			projectPath: resolveProjectIdentity(cwd),
 			sessionId: "ses-two",
 			name: "two",
 			categories: LANE_TWO,

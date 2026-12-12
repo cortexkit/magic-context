@@ -67,13 +67,13 @@ describe("ctx_search — workline filtering", () => {
 		try {
 			const { shared, foreign } = seed(db);
 			applyWorkline({
-				directory: process.cwd(),
+				projectPath: IDENTITY,
 				sessionId: "ses-lane-one",
 				name: "one",
 				categories: FIVE,
 			});
 			applyWorkline({
-				directory: process.cwd(),
+				projectPath: IDENTITY,
 				sessionId: "ses-bound",
 				name: "two",
 				categories: FIVE,
@@ -146,13 +146,13 @@ describe("ctx_search — workline filtering on the id-shaped lane", () => {
 			sourceSessionId: "ses-lane-one",
 		});
 		applyWorkline({
-			directory: process.cwd(),
+			projectPath: IDENTITY_2,
 			sessionId: "ses-lane-one",
 			name: "one",
 			categories: FIVE_2,
 		});
 		applyWorkline({
-			directory: process.cwd(),
+			projectPath: IDENTITY_2,
 			sessionId: "ses-bound-two",
 			name: "two",
 			categories: FIVE_2,

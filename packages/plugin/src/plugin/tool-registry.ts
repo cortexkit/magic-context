@@ -187,6 +187,7 @@ export function createToolRegistry(args: {
             ? createCtxWorklineTools({
                   db,
                   invalidateSessions: () => {},
+                  resolveProjectPath,
               })
             : {}),
         ...(memoryEnabled

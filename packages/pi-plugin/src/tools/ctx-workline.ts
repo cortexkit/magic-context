@@ -4,6 +4,7 @@
  */
 
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { resolveProjectIdentityForSession } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
 	CTX_WORKLINE_DESCRIPTION,
 	type CtxWorklineArgs,
@@ -75,7 +76,7 @@ export function createCtxWorklineTool(
 		},
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const text = await executeCtxWorkline(deps, params as CtxWorklineArgs, {
-				directory: ctx.cwd,
+				projectPath: resolveProjectIdentityForSession(ctx.cwd) ?? ctx.cwd,
 				sessionId: ctx.sessionManager.getSessionId(),
 			});
 			return {

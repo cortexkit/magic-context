@@ -17,8 +17,8 @@ import type { CtxWorklineArgs, CtxWorklineToolDeps } from "./types";
 export type { CtxWorklineArgs, CtxWorklineToolDeps } from "./types";
 
 /**
- * `ctx_workline`: one of several independent lines of work sharing a project
- * directory, each with its own five category names. A bound session is shown
+ * `ctx_workline`: one of several independent lines of work sharing a project,
+ * each with its own five category names. A bound session is shown
  * only its lane's memories and the shared ones; the ownership rules live in
  * `features/magic-context/session-worklines.ts`.
  *
@@ -35,9 +35,9 @@ export type { CtxWorklineArgs, CtxWorklineToolDeps } from "./types";
  * through `invalidateSessions`; their next pass re-renders with the new binding.
  * Without that, a session would keep replaying the block rendered before it bound.
  */
-export const CTX_WORKLINE_DESCRIPTION = `Worklines: independent lines of work that share this project directory, each with its own five memory categories.
+export const CTX_WORKLINE_DESCRIPTION = `Worklines: independent lines of work that share this project, each with its own five memory categories.
 
-Use it when this session's work is unrelated to other sessions on the same directory (two different tools, a rewrite beside a migration). A session bound to a workline sees only that workline's memories and the shared ones in \`<project-memory>\`; other worklines' memories are withheld.
+Use it when this session's work is unrelated to other sessions in the same project (two different tools, a rewrite beside a migration). A session bound to a workline sees only that workline's memories and the shared ones in \`<project-memory>\`; other worklines' memories are withheld.
 
 Actions:
 - apply: create a workline and bind this session to it (name, categories: exactly ${WORKLINE_CATEGORY_COUNT} names of your choosing).
@@ -78,15 +78,15 @@ function err(text: string) {
 }
 
 /**
- * Run one `ctx_workline` call. `directory` is the project the session works in
+ * Run one `ctx_workline` call. `projectPath` is the host's project identity (the memories' project_path)
  * and `sessionId` the session to bind; both come from the host's context.
  */
 export async function executeCtxWorkline(
     deps: CtxWorklineToolDeps,
     rawArgs: CtxWorklineArgs,
-    context: { directory: string; sessionId: string },
+    context: { projectPath: string; sessionId: string },
 ): Promise<string> {
-    const { directory, sessionId } = context;
+    const { projectPath, sessionId } = context;
     const name = typeof rawArgs.name === "string" ? rawArgs.name.trim() : "";
     const ids = Array.isArray(rawArgs.ids)
         ? [...new Set(rawArgs.ids.filter((id) => typeof id === "number"))]
@@ -96,7 +96,7 @@ export async function executeCtxWorkline(
     const changed = (message: string): string => {
         if (message.startsWith("Error:") || message.startsWith("This session is not bound"))
             return message;
-        deps.invalidateSessions(boundSessionIds(directory), "workline changed");
+        deps.invalidateSessions(boundSessionIds(projectPath), "workline changed");
         return message;
     };
 
@@ -106,22 +106,22 @@ export async function executeCtxWorkline(
             if (nameError) return nameError;
             const categories = validateWorklineCategories(rawArgs.categories);
             if (typeof categories === "string") return categories;
-            return changed(applyWorkline({ directory, sessionId, name, categories }));
+            return changed(applyWorkline({ projectPath, sessionId, name, categories }));
         }
         case "join": {
             const nameError = validateWorklineName(name);
             if (nameError) return nameError;
-            return changed(joinWorkline({ directory, sessionId, name }));
+            return changed(joinWorkline({ projectPath, sessionId, name }));
         }
         case "leave":
-            return changed(leaveWorkline({ directory, sessionId }));
+            return changed(leaveWorkline({ projectPath, sessionId }));
         case "list":
-            return listWorklines(directory, sessionId);
+            return listWorklines(projectPath, sessionId);
         case "claim": {
             if (ids.length === 0) return err("'ids' must list at least one memory ID for claim.");
             // Ownership first: an unbound session is refused before any id is
             // looked up, so the message names the real problem.
-            const probe = claimMemories({ directory, sessionId, ids: [] });
+            const probe = claimMemories({ projectPath, sessionId, ids: [] });
             if (probe.startsWith("Error:")) return probe;
             // Only memories that exist can be owned. Recording a claim for an id
             // that is not in the store would never be visible anywhere and
@@ -143,11 +143,11 @@ export async function executeCtxWorkline(
                     `${archived.join(", ")} ${archived.length === 1 ? "is" : "are"} archived; nothing was claimed. Restore ${archived.length === 1 ? "it" : "them"} first.`,
                 );
             }
-            return changed(claimMemories({ directory, sessionId, ids }));
+            return changed(claimMemories({ projectPath, sessionId, ids }));
         }
         case "release": {
             if (ids.length === 0) return err("'ids' must list at least one memory ID for release.");
-            return changed(releaseMemories({ directory, sessionId, ids }));
+            return changed(releaseMemories({ projectPath, sessionId, ids }));
         }
         default:
             return err(`Unknown action '${String(rawArgs.action)}'.`);
@@ -167,9 +167,13 @@ export function createCtxWorklineTools(deps: CtxWorklineToolDeps): Record<string
             async execute(rawArgs, context) {
                 const parsed = ctxWorklineArgsSchema.safeParse(rawArgs);
                 const args = (parsed.success ? parsed.data : rawArgs) as CtxWorklineArgs;
-                const directory = context?.directory ?? process.cwd();
+                // OpenCode tool context carries the working directory; the lane is
+                // keyed by the project identity the memories are filed under.
+                const projectPath = context?.directory
+                    ? (deps.resolveProjectPath?.(context.directory) ?? context.directory)
+                    : "";
                 const sessionId = context?.sessionID ?? "";
-                return executeCtxWorkline(deps, args, { directory, sessionId });
+                return executeCtxWorkline(deps, args, { projectPath, sessionId });
             },
         }),
     };

@@ -86,11 +86,11 @@ import {
  */
 function sharedWorklineOf(
 	memories: Memory[],
-	directory: string,
+	projectPath: string,
 ): string | null {
 	const lanes = new Set(
 		memories
-			.map((memory) => worklineOwningMemory(directory, memory))
+			.map((memory) => worklineOwningMemory(projectPath, memory))
 			.filter((lane): lane is string => lane !== null),
 	);
 	return lanes.size === 1 ? ([...lanes][0] ?? null) : null;
@@ -583,11 +583,14 @@ export function createCtxMemoryTool(
 				);
 			}
 			const sessionId = ctx.sessionManager.getSessionId();
+			// The project identity the memories are filed under; lanes are keyed by it.
+			const projectIdentityForWorkline =
+				resolveProjectIdentityForSession(ctx.cwd) ?? ctx.cwd;
 			// The categories this session may write: the default five, plus its own
 			// lane's five when it is bound to a workline.
 			const boundWorklineForCategories = dreamerAllowed
 				? null
-				: resolveBoundWorkline(ctx.cwd, sessionId);
+				: resolveBoundWorkline(projectIdentityForWorkline, sessionId);
 			const acceptedCategories = new Set<string>([
 				...V2_MEMORY_CATEGORIES,
 				...(boundWorklineForCategories?.workline.categories ?? []),
@@ -673,7 +676,10 @@ export function createCtxMemoryTool(
 				const existingVisible =
 					existing && !dreamerAllowed
 						? (() => {
-								const bound = resolveBoundWorkline(ctx.cwd, sessionId);
+								const bound = resolveBoundWorkline(
+									projectIdentityForWorkline,
+									sessionId,
+								);
 								return !bound || createWorklineVisibility(bound)(existing);
 							})()
 						: Boolean(existing);
@@ -709,7 +715,10 @@ export function createCtxMemoryTool(
 				// Ownership is pinned to the lane this session is on now, so leaving or
 				// changing lanes later does not turn this memory shared.
 				if (boundWorklineForCategories) {
-					recordMemoryAuthorship({ directory: ctx.cwd, sessionId });
+					recordMemoryAuthorship({
+						projectPath: projectIdentityForWorkline,
+						sessionId,
+					});
 				}
 				return ok(`Saved memory [ID: ${memory.id}] in ${rawCategory}.`);
 			}
@@ -777,7 +786,7 @@ export function createCtxMemoryTool(
 				// lets it see: a lane must not edit another lane's memory by id.
 				const boundWorkline = dreamerAllowed
 					? null
-					: resolveBoundWorkline(ctx.cwd, sessionId);
+					: resolveBoundWorkline(projectIdentityForWorkline, sessionId);
 				const worklineAllows = (candidate: Memory): boolean =>
 					!boundWorkline || createWorklineVisibility(boundWorkline)(candidate);
 				const updateAllowed = memory
@@ -1059,10 +1068,13 @@ export function createCtxMemoryTool(
 				// session id, so ownership by author binding would make it shared —
 				// exposing a lane's private fact to every other lane. When all sources
 				// belonged to one lane, the canonical memory is claimed into it.
-				const inheritedLane = sharedWorklineOf(sourceMemories, ctx.cwd);
+				const inheritedLane = sharedWorklineOf(
+					sourceMemories,
+					projectIdentityForWorkline,
+				);
 				if (inheritedLane) {
 					claimMemories({
-						directory: ctx.cwd,
+						projectPath: projectIdentityForWorkline,
 						sessionId,
 						ids: [canonicalMemory.id],
 						workline: inheritedLane,

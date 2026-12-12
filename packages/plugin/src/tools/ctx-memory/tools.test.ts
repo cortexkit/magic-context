@@ -3590,7 +3590,7 @@ describe("createCtxMemoryTools — workline categories", () => {
         setWorklineStorePathForTests(storeFile);
         try {
             applyWorkline({
-                directory: "/repo/project",
+                projectPath: "/repo/project",
                 sessionId: "ses-lane",
                 name: "front",
                 categories: ["FRONTEND_ROUTES", "UI_RULES", "PORTS", "TOOLING", "TESTS"],
@@ -3628,7 +3628,7 @@ describe("createCtxMemoryTools — update into a workline category", () => {
         );
         try {
             applyWorkline({
-                directory: "/repo/project",
+                projectPath: "/repo/project",
                 sessionId: "ses-lane",
                 name: "front",
                 categories: ["FRONTEND_ROUTES", "UI_RULES", "PORTS", "TOOLING", "TESTS"],

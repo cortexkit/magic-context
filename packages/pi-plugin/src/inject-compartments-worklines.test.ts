@@ -61,19 +61,19 @@ describe("renderM0Pi workline filtering", () => {
 			sourceSessionId: null,
 		});
 		applyWorkline({
-			directory: PROJECT,
+			projectPath: identity,
 			sessionId: "ses-one",
 			name: "one",
 			categories: FIVE,
 		});
 		applyWorkline({
-			directory: PROJECT,
+			projectPath: identity,
 			sessionId: "ses-two",
 			name: "two",
 			categories: FIVE,
 		});
 		claimMemories({
-			directory: PROJECT,
+			projectPath: identity,
 			sessionId: "ses-one",
 			ids: [claimed.id],
 		});
@@ -143,13 +143,13 @@ describe("renderM0Pi workline filtering", () => {
 		}
 	});
 
-	it("a session in a subdirectory is bound through its project directory", () => {
+	it("a session started in a subdirectory shares the project identity and is bound through it", () => {
 		const { db, render } = setup();
 		try {
 			const db2 = db;
 			setWorklineStorePathForTests(storeFile);
 			applyWorkline({
-				directory: join(PROJECT, "packages", "app"),
+				projectPath: "dir:worklines",
 				sessionId: "ses-sub",
 				name: "three",
 				categories: FIVE,
@@ -220,18 +220,18 @@ describe("workline filtering on the cached m[0] path", () => {
 
 			// Bind this session to its own lane and drop the caches as the tool does.
 			applyWorkline({
-				directory: cwd,
+				projectPath: identity,
 				sessionId: "ses-lane-one",
 				name: "one",
 				categories: FIVE,
 			});
 			applyWorkline({
-				directory: cwd,
+				projectPath: identity,
 				sessionId,
 				name: "two",
 				categories: FIVE,
 			});
-			for (const bound of boundSessionIds(cwd))
+			for (const bound of boundSessionIds(identity))
 				clearM0M1PiCache(db, bound, "workline changed");
 
 			// Pass 2: a fresh render, filtered, with the addendum.
@@ -291,13 +291,13 @@ describe("renderM0Pi workline addendum on an empty board", () => {
 				sourceSessionId: "ses-one",
 			});
 			applyWorkline({
-				directory: PROJECT_EMPTY,
+				projectPath: identity,
 				sessionId: "ses-one",
 				name: "one",
 				categories: FIVE,
 			});
 			applyWorkline({
-				directory: PROJECT_EMPTY,
+				projectPath: identity,
 				sessionId: "ses-two",
 				name: "two",
 				categories: FIVE,
@@ -335,7 +335,7 @@ describe("renderM0Pi workline addendum on an empty board", () => {
 		const db = createTestDb();
 		try {
 			applyWorkline({
-				directory: PROJECT_EMPTY,
+				projectPath: identity,
 				sessionId: "ses-one",
 				name: "one",
 				categories: FIVE,
@@ -377,13 +377,13 @@ describe("renderM0Pi workline addendum on an empty board", () => {
 				sourceSessionId: "ses-two",
 			});
 			applyWorkline({
-				directory: PROJECT_EMPTY,
+				projectPath: identity,
 				sessionId: "ses-one",
 				name: "one",
 				categories: FIVE,
 			});
 			applyWorkline({
-				directory: PROJECT_EMPTY,
+				projectPath: identity,
 				sessionId: "ses-two",
 				name: "two",
 				categories: FIVE,
@@ -426,13 +426,13 @@ describe("renderM0Pi workline addendum on an empty board", () => {
 				sourceSessionId: "ses-one",
 			});
 			applyWorkline({
-				directory: PROJECT_EMPTY,
+				projectPath: identity,
 				sessionId: "ses-one",
 				name: "one",
 				categories: FIVE,
 			});
 			applyWorkline({
-				directory: PROJECT_EMPTY,
+				projectPath: identity,
 				sessionId: "ses-two",
 				name: "two",
 				categories: FIVE,

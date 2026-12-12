@@ -278,11 +278,11 @@ function getValidatedCategory(
  * session cannot smuggle a lane category in.
  */
 function acceptedCategoriesFor(
-    directory: string | undefined,
+    projectPath: string | undefined,
     sessionId: string | undefined,
 ): ReadonlySet<string> {
-    if (!directory || !sessionId) return MEMORY_CATEGORIES;
-    const bound = resolveBoundWorkline(directory, sessionId);
+    if (!projectPath || !sessionId) return MEMORY_CATEGORIES;
+    const bound = resolveBoundWorkline(projectPath, sessionId);
     if (!bound) return MEMORY_CATEGORIES;
     return new Set([...MEMORY_CATEGORIES, ...bound.workline.categories]);
 }
@@ -643,7 +643,7 @@ function createCtxMemoryTool(
                 }
 
                 const accepted = acceptedCategoriesFor(
-                    toolContext.directory,
+                    deps.resolveProjectPath(toolContext.directory),
                     toolContext.sessionID,
                 );
                 const category = getValidatedCategory(
@@ -764,7 +764,7 @@ function createCtxMemoryTool(
                 const requestedCategory = args.category?.trim();
                 if (requestedCategory && requestedCategory !== memory.category) {
                     const accepted = acceptedCategoriesFor(
-                        toolContext.directory,
+                        deps.resolveProjectPath(toolContext.directory),
                         toolContext.sessionID,
                     );
                     const validated = getValidatedCategory(
@@ -911,7 +911,10 @@ function createCtxMemoryTool(
                 const category =
                     getValidatedCategory(
                         args.category,
-                        acceptedCategoriesFor(toolContext.directory, toolContext.sessionID),
+                        acceptedCategoriesFor(
+                            deps.resolveProjectPath(toolContext.directory),
+                            toolContext.sessionID,
+                        ),
                         confinedToAccepted(toolContext),
                     ) ??
                     sourceMemories[0]?.category ??

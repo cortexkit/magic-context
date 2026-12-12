@@ -683,7 +683,10 @@ describe("ctx_workline — validation refusals", () => {
 				"Left workline 'one'. This session sees every memory in the project again.",
 			);
 			const saved = JSON.parse(readFileSync(file, "utf8"));
-			const entry = saved.projects[worklineProjectKey("/repo/project")];
+			// The tool keys lanes by the project identity it resolves from cwd.
+			const entry = Object.values(saved.projects).find(
+				(e) => e.bindings && e.bindings.s2,
+			);
 			expect(entry.bindings).toEqual({ s2: "two" });
 			expect(Object.keys(entry.worklines).sort()).toEqual(["one", "two"]);
 			expect(entry.worklines.one.categories).toEqual(FIVE);
