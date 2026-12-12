@@ -20,6 +20,9 @@ describe("isDirectiveShapedProjectRule", () => {
     test("recognizes Chinese workflow clauses without protecting technical facts", () => {
         for (const text of [
             "必须先核验备份。",
+            "必须 `bun test` 通过后再提交。",
+            "发布规则：禁止推送未审核的提交。",
+            "接口返回错误：禁止访问。不要绕过权限检查。",
             "发布规则：未经批准，不要重启共享服务。",
             "部署结束。请务必检查日志！",
             "- 禁止把密钥写入日志。",
@@ -33,6 +36,9 @@ describe("isDirectiveShapedProjectRule", () => {
         for (const text of [
             "API 的参数必须为整数。",
             "接口返回错误：参数不得为空。",
+            "接口返回错误：禁止访问。",
+            "错误消息： 禁止访问。",
+            "必须   。",
             "模块名包含‘禁止’两个字。",
             "日志显示用户要求字段缺失。",
             "未授权请求返回 403。",
