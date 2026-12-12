@@ -505,7 +505,10 @@ mod tests {
                     insert.execute(params![id, project, format!("Rule number {id}")]).unwrap();
                 }
             });
-            let engine = Arc::new(Engine::new("keeper", crate::dreamer::tasks()));
+            let engine = Arc::new(
+                Engine::new("keeper", crate::dreamer::tasks())
+                    .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+            );
             let settings = Settings::default();
             engine.see_project(
                 &db,
@@ -565,7 +568,7 @@ mod tests {
         }
         let client = Arc::new(client);
         let (outcome, failure_class, error, tokens) = fixture.run(&client).await;
-        assert_eq!(outcome, "failed");
+        assert_eq!(outcome, "failed", "{error:?}");
         assert_eq!(failure_class.as_deref(), Some("model"));
         assert!(error.unwrap().contains("fetch_unavailable"));
         assert_eq!(tokens, 0);
@@ -609,7 +612,7 @@ mod tests {
         });
         let client = Arc::new(Client::new(&[], &[]));
         let (outcome, failure_class, error, tokens) = fixture.run(&client).await;
-        assert_eq!(outcome, "nothing_to_do");
+        assert_eq!(outcome, "nothing_to_do", "{error:?}");
         assert_eq!(failure_class, None);
         let (pass_date, charged): (String, i64) = fixture.db.with_connection(|conn| {
             conn.query_row(
