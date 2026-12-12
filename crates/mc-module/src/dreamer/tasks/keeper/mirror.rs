@@ -39,7 +39,7 @@ impl Mirror {
         fs::create_dir_all(cache).map_err(|error| at(cache, error))?;
         for parent in [
             cache.join("magic-context"),
-            cache.join("magic-context/keeper"),
+            cache.join("magic-context").join("keeper"),
         ] {
             ensure_directory(&parent).map_err(|error| at(&parent, error))?;
         }
@@ -164,7 +164,9 @@ fn project_root(cache: &Path, project: &str) -> Result<PathBuf, String> {
     if !cache.is_absolute() || !relative(path) || path.file_name() != Some(path.as_os_str()) {
         return Err("expected an absolute cache and a single project directory name".into());
     }
-    Ok(cache.join("magic-context/keeper").join(project))
+    // One component per join: a "/" inside a component stays in the path text on
+    // Windows, and the keeper compares that text with the scope's normalized workdir.
+    Ok(cache.join("magic-context").join("keeper").join(project))
 }
 
 fn at(path: &Path, error: impl std::fmt::Display) -> String {
