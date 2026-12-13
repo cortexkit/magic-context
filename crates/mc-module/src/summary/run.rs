@@ -3103,6 +3103,10 @@ pub(crate) mod account_wait_send_tests;
 mod run_awaits_tests;
 
 #[cfg(test)]
+#[path = "send_awaits_tests.rs"]
+mod send_awaits_tests;
+
+#[cfg(test)]
 #[path = "temperature_tests.rs"]
 mod temperature_tests;
 
