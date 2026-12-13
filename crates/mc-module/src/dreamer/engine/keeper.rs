@@ -730,6 +730,36 @@ mod tests {
     }
 
     #[test]
+    fn keeper_apply_min_confidence_reads_live_or_falls_back() {
+        let live = Engine::new("keeper", crate::dreamer::tasks()).with_keeper_settings(|| {
+            Some(Settings {
+                apply_min_confidence: 101,
+                ..Settings::default()
+            })
+        });
+        // A live view wins over the scheduled snapshot, so an edit applies
+        // without a restart.
+        assert_eq!(
+            live.keeper_apply_min_confidence(&Settings {
+                apply_min_confidence: 95,
+                ..Settings::default()
+            }),
+            101
+        );
+        assert_eq!(live.keeper_apply_min_confidence(&Settings::default()), 101);
+        // Without a live view the scheduled snapshot decides.
+        let plain = Engine::new("keeper", crate::dreamer::tasks());
+        assert_eq!(
+            plain.keeper_apply_min_confidence(&Settings {
+                apply_min_confidence: 95,
+                ..Settings::default()
+            }),
+            95
+        );
+        assert_eq!(plain.keeper_apply_min_confidence(&Settings::default()), 90);
+    }
+
+    #[test]
     fn empty_keeper_projects_disable_the_keeper() {
         assert_keeper_projects(
             Settings {
