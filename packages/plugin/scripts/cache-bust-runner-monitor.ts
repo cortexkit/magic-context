@@ -17,6 +17,7 @@ import {
     runnerFeedRow,
     runnerStepFacts,
     runnerStepFactsSchema,
+    runnerUsageSkipReason,
     runnerWarmTouchSchema,
     type RunnerCacheChain,
     type RunnerFeedRow,
@@ -493,7 +494,7 @@ export async function scanRunnerFeed(args: {
             const barrier = ordered.findIndex(([, pending]) => pending.firstRun >= state.run);
             if (barrier >= 0) for (const [, { row }] of ordered.slice(barrier)) {
                 if (!row.warm_up && heads.has(row.session) && row.provider === "anthropic" && row.model && row.prompt &&
-                    row.cache_read === 0 && (row.cache_write ?? 0) >= 20_000) {
+                    row.cache_read === 0 && (row.cache_write ?? 0) >= 20_000 && !runnerUsageSkipReason(row)) {
                     settlingWaveAt = Math.min(settlingWaveAt, row.occurred_at_ms);
                     break;
                 }
@@ -531,6 +532,12 @@ export async function scanRunnerFeed(args: {
         }
         const facts = heads.get(row.session);
         if (!facts || row.occurred_at_ms > now) continue;
+        // Partial usage is not evidence about the cache, even on a keep-warm send.
+        if (runnerUsageSkipReason(row)) {
+            delete head.pending[id];
+            summary.skipped++;
+            continue;
+        }
         // A row still stabilizing can extend the wave past its current deadline.
         // Don't judge later rows against a closed wave before that row is ready.
         if (state.wave.open) {

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { ManagedCallOptions } from "@cortexkit/subc-client";
+import { providerResponseFailed } from "../src/shared/provider-response-completion";
 
 const count = z.number().int().nonnegative().optional();
 // Runners that report cache facts put them on each step, and Astrocyte compares
@@ -26,6 +27,7 @@ export const runnerCacheChainSchema = z.union([
     z.strictObject({ continued: z.literal(false), reason: z.string().optional() }),
 ]);
 export type RunnerCacheChain = z.infer<typeof runnerCacheChainSchema>;
+const estimatedCountersSchema = z.array(z.string());
 
 export function formatRunnerCacheChain(chain?: RunnerCacheChain, sameModel = false): string {
     if (!chain) return "";
@@ -43,6 +45,7 @@ const wireRow = z
         session: z.string(),
         occurred_at_ms: z.number().int().nonnegative(),
         verdict: z.string(),
+        finish: z.string().optional().catch(undefined),
         provider: z.string().optional(),
         model: z.string().optional(),
         input: count,
@@ -56,14 +59,20 @@ const wireRow = z
         // an unfamiliar one is kept as received rather than refusing the page.
         cause: z.string().optional(),
         cache_chain: z.unknown().optional(),
+        estimated: z.unknown().optional(),
     })
     .strip();
 
-// A malformed optional chain fact must not make the rest of the step unreadable.
-function parseChain({ cache_chain, ...row }: z.infer<typeof wireRow>): {
-    row: Omit<z.infer<typeof wireRow>, "cache_chain"> & { cache_chain?: RunnerCacheChain };
+// A malformed optional fact must not make the rest of the step unreadable.
+function parseRow({ cache_chain, estimated, ...rest }: z.infer<typeof wireRow>): {
+    row: Omit<z.infer<typeof wireRow>, "cache_chain" | "estimated"> & {
+        cache_chain?: RunnerCacheChain;
+        estimated?: string[];
+    };
     malformed: boolean;
 } {
+    const estimates = estimated === undefined ? undefined : estimatedCountersSchema.safeParse(estimated);
+    const row = estimates?.success ? { ...rest, estimated: estimates.data } : rest;
     if (cache_chain === undefined) return { row, malformed: false };
     const parsed = runnerCacheChainSchema.safeParse(cache_chain);
     return parsed.success
@@ -71,8 +80,14 @@ function parseChain({ cache_chain, ...row }: z.infer<typeof wireRow>): {
         : { row, malformed: true };
 }
 
-export const runnerFeedRow = wireRow.transform((row) => parseChain(row).row);
+export const runnerFeedRow = wireRow.transform((row) => parseRow(row).row);
 export type RunnerFeedRow = z.infer<typeof runnerFeedRow>;
+
+export function runnerUsageSkipReason(row: RunnerFeedRow): string | undefined {
+    if (row.estimated?.length) return `not judged (estimated counters: ${JSON.stringify(row.estimated)})`;
+    if (providerResponseFailed(row)) return `not judged (stopped: ${row.finish})`;
+    return undefined;
+}
 
 export const runnerWarmTouchSchema = z.object({
     finished_at_ms: z.number().int().nonnegative(),
@@ -126,7 +141,7 @@ export function decodeRunnerFeedPage(wire: unknown): RunnerFeedPage {
     const { result } = z.object({ result: pageSchema }).parse(wire);
     let malformed = 0;
     const rows = result.rows.map((wireRow) => {
-        const parsed = parseChain(wireRow);
+        const parsed = parseRow(wireRow);
         if (parsed.malformed) malformed++;
         return parsed.row;
     });
