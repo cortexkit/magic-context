@@ -1075,8 +1075,9 @@ impl Store {
             .unwrap_or(false)
     }
 
-    pub(crate) fn saved_wrapups(&self) -> rusqlite::Result<Vec<SessionRef>> {
-        let connection = self.lock();
+    pub(crate) fn saved_wrapups(path: &Path) -> rusqlite::Result<Vec<SessionRef>> {
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mut query = connection.prepare(
             "SELECT runner, harness, session FROM sessions
              WHERE json_type(state, '$.wrapup_target') = 'object'

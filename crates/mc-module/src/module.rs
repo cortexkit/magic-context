@@ -1120,11 +1120,17 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     }
 
     /// Queue interrupted wrap-ups once the module can reach their runners.
-    pub fn resume_saved_wrapups(&self) {
+    /// The scan does not hold the store connection that chat jobs use.
+    pub async fn resume_saved_wrapups(&self) {
         let Some(store) = &self.inner.store else {
             return;
         };
-        let keys = match store.saved_wrapups() {
+        let path = store.path.clone();
+        let keys = tokio::task::spawn_blocking(move || Store::saved_wrapups(&path))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|keys| keys.map_err(|error| error.to_string()));
+        let keys = match keys {
             Ok(keys) => keys,
             Err(error) => {
                 tracing::warn!(%error, "ck-mc: could not read saved wrap-ups at startup");

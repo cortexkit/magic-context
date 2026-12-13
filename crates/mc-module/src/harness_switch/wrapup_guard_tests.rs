@@ -236,7 +236,7 @@ async fn startup_resumes_an_interrupted_wrapup_without_a_notice() {
     fixture.restart();
     fixture.lists.selects_open.send_replace(false);
 
-    fixture.module.resume_saved_wrapups();
+    fixture.module.resume_saved_wrapups().await;
     assert!(fixture.module.retry_test_barrier(&source()).await);
     wait_for_selects(&fixture, 1).await;
     fixture.lists.selects_open.send_replace(true);
@@ -290,7 +290,7 @@ async fn startup_does_not_resume_a_stopped_waiting_or_moving_wrapup() {
                 .unwrap()
         });
 
-        fixture.module.resume_saved_wrapups();
+        fixture.module.resume_saved_wrapups().await;
         if stopped || moving || switching {
             assert!(!fixture.module.has_worker("opencode2", "oc-synthetic"));
         } else {
