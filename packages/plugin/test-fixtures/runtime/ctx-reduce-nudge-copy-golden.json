@@ -9,7 +9,7 @@
       "reclaimable_tokens": 90000,
       "sticky": false,
       "hint": [{ "tag_number": 123, "tool_name": "read" }],
-      "expected": "\n\n<system-reminder>\nHousekeeping: 16 spent tool outputs (~90k tokens) are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\noldest reclaimable: §123§ read.\n</system-reminder>"
+      "expected": "\n\n<system-reminder>\nHousekeeping: 16 spent tool outputs (~90k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\noldest reclaimable: §123§ read.\n</system-reminder>"
     },
     {
       "id": "channel1-firm",

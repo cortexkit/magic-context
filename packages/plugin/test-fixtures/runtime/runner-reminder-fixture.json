@@ -7,7 +7,7 @@
       "tokens": 0,
       "count": 0,
       "tags": [],
-      "expected": "\n\n<system-reminder>\nHousekeeping: spent tool outputs (~0k tokens) are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\n</system-reminder>"
+      "expected": "\n\n<system-reminder>\nHousekeeping: spent tool outputs (~0k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\n</system-reminder>"
     },
     {
       "kind": "gentle",
@@ -16,7 +16,7 @@
       "tags": [
         12
       ],
-      "expected": "\n\n<system-reminder>\nHousekeeping: spent tool outputs (~0k tokens) are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\noldest reclaimable: §12§.\n</system-reminder>"
+      "expected": "\n\n<system-reminder>\nHousekeeping: spent tool outputs (~0k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\noldest reclaimable: §12§.\n</system-reminder>"
     },
     {
       "kind": "gentle",
@@ -26,7 +26,7 @@
         12,
         15
       ],
-      "expected": "\n\n<system-reminder>\nHousekeeping: spent tool outputs (~0k tokens) are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\noldest reclaimable: §12§ · §15§.\n</system-reminder>"
+      "expected": "\n\n<system-reminder>\nHousekeeping: spent tool outputs (~0k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\noldest reclaimable: §12§ · §15§.\n</system-reminder>"
     },
     {
       "kind": "gentle",
@@ -37,7 +37,7 @@
         15,
         18
       ],
-      "expected": "\n\n<system-reminder>\nHousekeeping: spent tool outputs (~0k tokens) are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\noldest reclaimable: §12§ · §15§ · §18§.\n</system-reminder>"
+      "expected": "\n\n<system-reminder>\nHousekeeping: spent tool outputs (~0k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\noldest reclaimable: §12§ · §15§ · §18§.\n</system-reminder>"
     },
     {
       "kind": "gentle",
@@ -49,14 +49,14 @@
         18,
         21
       ],
-      "expected": "\n\n<system-reminder>\nHousekeeping: spent tool outputs (~0k tokens) are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\noldest reclaimable: §12§ · §15§ · §18§ · §21§.\n</system-reminder>"
+      "expected": "\n\n<system-reminder>\nHousekeeping: spent tool outputs (~0k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\noldest reclaimable: §12§ · §15§ · §18§ · §21§.\n</system-reminder>"
     },
     {
       "kind": "gentle",
       "tokens": 25499,
       "count": 1,
       "tags": [],
-      "expected": "\n\n<system-reminder>\nHousekeeping: 1 spent tool output (~25k tokens) are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\n</system-reminder>"
+      "expected": "\n\n<system-reminder>\nHousekeeping: 1 spent tool output (~25k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\n</system-reminder>"
     },
     {
       "kind": "gentle",
@@ -65,7 +65,7 @@
       "tags": [
         12
       ],
-      "expected": "\n\n<system-reminder>\nHousekeeping: 1 spent tool output (~25k tokens) are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\noldest reclaimable: §12§.\n</system-reminder>"
+      "expected": "\n\n<system-reminder>\nHousekeeping: 1 spent tool output (~25k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\noldest reclaimable: §12§.\n</system-reminder>"
     },
     {
       "kind": "gentle",
@@ -75,7 +75,7 @@
         12,
         15
       ],
-      "expected": "\n\n<system-reminder>\nHousekeeping: 1 spent tool output (~25k tokens) are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\noldest reclaimable: §12§ · §15§.\n</system-reminder>"
+      "expected": "\n\n<system-reminder>\nHousekeeping: 1 spent tool output (~25k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\noldest reclaimable: §12§ · §15§.\n</system-reminder>"
     },
     {
       "kind": "gentle",
@@ -86,7 +86,7 @@
         15,
         18
       ],
-      "expected": "\n\n<system-reminder>\nHousekeeping: 1 spent tool output (~25k tokens) are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\noldest reclaimable: §12§ · §15§ · §18§.\n</system-reminder>"
+      "expected": "\n\n<system-reminder>\nHousekeeping: 1 spent tool output (~25k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\noldest reclaimable: §12§ · §15§ · §18§.\n</system-reminder>"
     },
     {
       "kind": "gentle",
@@ -98,14 +98,14 @@
         18,
         21
       ],
-      "expected": "\n\n<system-reminder>\nHousekeeping: 1 spent tool output (~25k tokens) are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\noldest reclaimable: §12§ · §15§ · §18§ · §21§.\n</system-reminder>"
+      "expected": "\n\n<system-reminder>\nHousekeeping: 1 spent tool output (~25k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\noldest reclaimable: §12§ · §15§ · §18§ · §21§.\n</system-reminder>"
     },
     {
       "kind": "gentle",
       "tokens": 50500,
       "count": 7,
       "tags": [],
-      "expected": "\n\n<system-reminder>\nHousekeeping: 7 spent tool outputs (~51k tokens) are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\n</system-reminder>"
+      "expected": "\n\n<system-reminder>\nHousekeeping: 7 spent tool outputs (~51k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\n</system-reminder>"
     },
     {
       "kind": "gentle",
@@ -114,7 +114,7 @@
       "tags": [
         12
       ],
-      "expected": "\n\n<system-reminder>\nHousekeeping: 7 spent tool outputs (~51k tokens) are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\noldest reclaimable: §12§.\n</system-reminder>"
+      "expected": "\n\n<system-reminder>\nHousekeeping: 7 spent tool outputs (~51k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\noldest reclaimable: §12§.\n</system-reminder>"
     },
     {
       "kind": "gentle",
@@ -124,7 +124,7 @@
         12,
         15
       ],
-      "expected": "\n\n<system-reminder>\nHousekeeping: 7 spent tool outputs (~51k tokens) are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\noldest reclaimable: §12§ · §15§.\n</system-reminder>"
+      "expected": "\n\n<system-reminder>\nHousekeeping: 7 spent tool outputs (~51k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\noldest reclaimable: §12§ · §15§.\n</system-reminder>"
     },
     {
       "kind": "gentle",
@@ -135,7 +135,7 @@
         15,
         18
       ],
-      "expected": "\n\n<system-reminder>\nHousekeeping: 7 spent tool outputs (~51k tokens) are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\noldest reclaimable: §12§ · §15§ · §18§.\n</system-reminder>"
+      "expected": "\n\n<system-reminder>\nHousekeeping: 7 spent tool outputs (~51k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\noldest reclaimable: §12§ · §15§ · §18§.\n</system-reminder>"
     },
     {
       "kind": "gentle",
@@ -147,7 +147,7 @@
         18,
         21
       ],
-      "expected": "\n\n<system-reminder>\nHousekeeping: 7 spent tool outputs (~51k tokens) are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\noldest reclaimable: §12§ · §15§ · §18§ · §21§.\n</system-reminder>"
+      "expected": "\n\n<system-reminder>\nHousekeeping: 7 spent tool outputs (~51k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\noldest reclaimable: §12§ · §15§ · §18§ · §21§.\n</system-reminder>"
     },
     {
       "kind": "firm",
