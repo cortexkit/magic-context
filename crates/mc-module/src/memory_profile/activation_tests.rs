@@ -8,7 +8,6 @@ use cortexkit_role_compaction::read::{ReadPage, ReadRequest, SessionRef};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
 use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
-use tracing::instrument::WithSubscriber;
 
 use super::*;
 use crate::bus::tests::TestBus;
@@ -217,35 +216,6 @@ async fn poll(script: &Script, state: &mut State, loader: &Arc<Loader>) -> bool 
         .await
 }
 
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logs {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Logs {
-    fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
-        let logs = self.clone();
-        tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || logs.clone())
-            .finish()
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-}
-
 #[tokio::test]
 async fn ready_packs_are_loaded_and_acknowledged_then_seen_active() {
     let pack = legal(|_| {});
@@ -305,15 +275,11 @@ async fn a_blocked_or_unrequired_generation_is_acknowledged_at_most_once_and_log
             Exchange(ACK_BYTES.into(), refusal(code, detail)),
             ready(closure),
         ]);
-        let logs = Logs::default();
-        async {
-            let mut state = State::default();
-            let loader = Arc::new(Loader::default());
-            assert!(!poll(&script, &mut state, &loader).await);
-            assert!(!poll(&script, &mut state, &loader).await);
-        }
-        .with_subscriber(logs.subscriber())
-        .await;
+        let logs = crate::test_log::capture();
+        let mut state = State::default();
+        let loader = Arc::new(Loader::default());
+        assert!(!poll(&script, &mut state, &loader).await);
+        assert!(!poll(&script, &mut state, &loader).await);
         script.finished();
         let log = logs.text();
         assert_eq!(log.matches(code).count(), 1, "{log}");
@@ -330,15 +296,11 @@ async fn a_blocked_or_unrequired_generation_is_acknowledged_at_most_once_and_log
 async fn a_pack_that_cannot_be_loaded_is_never_acknowledged_and_warns_once() {
     let closure = json!([pack_entry(&legal(|_| {}))]);
     let script = Script::new([ready(closure.clone()), ready(closure)]);
-    let logs = Logs::default();
-    async {
-        let mut state = State::default();
-        let loader = Arc::new(Loader::default());
-        assert!(poll(&script, &mut state, &loader).await);
-        assert!(poll(&script, &mut state, &loader).await);
-    }
-    .with_subscriber(logs.subscriber())
-    .await;
+    let logs = crate::test_log::capture();
+    let mut state = State::default();
+    let loader = Arc::new(Loader::default());
+    assert!(poll(&script, &mut state, &loader).await);
+    assert!(poll(&script, &mut state, &loader).await);
     script.finished();
     let log = logs.text();
     assert_eq!(
@@ -357,7 +319,7 @@ async fn prefetch_logs_both_ready_and_refused_answers_with_the_pin() {
     let pack = legal(|_| {});
     let params = json!({"generation_id": ID, "packages": [pack_entry(&pack)]});
     let script = Script::default();
-    let logs = Logs::default();
+    let logs = crate::test_log::capture();
     let mut reason = String::new();
     for ready in [false, true] {
         if ready {
@@ -369,7 +331,6 @@ async fn prefetch_logs_both_ready_and_refused_answers_with_the_pin() {
             consumer::PREFETCH,
             params.clone(),
         )
-        .with_subscriber(logs.subscriber())
         .await
         .unwrap();
         assert_eq!(answer["ready"], ready);
@@ -406,10 +367,8 @@ async fn a_stale_ack_rereads_before_concluding_active_or_replaced() {
             Exchange(ACK_BYTES.into(), refusal(code, None)),
             next,
         ]);
-        let logs = Logs::default();
-        let retry = poll(&script, &mut State::default(), &Arc::new(Loader::default()))
-            .with_subscriber(logs.subscriber())
-            .await;
+        let logs = crate::test_log::capture();
+        let retry = poll(&script, &mut State::default(), &Arc::new(Loader::default())).await;
         assert_eq!(retry, outcome == "still_ready");
         assert!(logs.text().contains(outcome));
         script.finished();
