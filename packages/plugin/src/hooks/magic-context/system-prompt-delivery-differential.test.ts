@@ -763,12 +763,6 @@ it("independent differential retains base content across the admitted-thinking-s
         // rewording to stamp only in the same batch as a call moves both wire
         // and content digests while every message part stays byte-identical
         // pass by pass (verified for oc1-true-19).
-        // The once-per-turn stamping wording (stamp at most once per turn, at
-        // the end, in the last batch) moves the OpenCode (oc1 and oc2) wire
-        // and content digests the same way: the new sentences live in system
-        // only (no message part carries them, and the gentle-reminder copy
-        // appears nowhere in the wires), while every Pi row stays at its
-        // baseline.
         // Collect every row before asserting, so one run reports each drifted key.
         const actual: Record<string, string | undefined> = {};
         const expected: Record<string, string | undefined> = {};
