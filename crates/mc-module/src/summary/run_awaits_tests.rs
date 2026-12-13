@@ -1,7 +1,7 @@
 //! Real Broca reader bodies and typed variants for each wait owner.
 
 use super::*;
-use crate::client::ClientError;
+use crate::client::{ChildRetract, ClientError};
 use cortexkit_role_compaction::read::{ReadPage, ReadRequest};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
 use cortexkit_role_llm_runner::awaits::{AwaitMessage, AwaitMessageFrom, RunAwaits};
@@ -41,10 +41,14 @@ struct Runner {
     send_answers: Mutex<VecDeque<Result<SendReply, ClientError>>>,
     sent_ids: Mutex<Vec<String>>,
     sent_bodies: Mutex<Vec<Vec<u8>>>,
+    send_status_answer: Option<Result<SendReply, ClientError>>,
+    queried_sends: Mutex<Vec<String>>,
     cache_policy: bool,
     polled_ids: Mutex<Vec<String>>,
     status_ids: Mutex<Vec<Option<String>>>,
     withdrawn: Mutex<Vec<String>>,
+    already_started: bool,
+    result_delay: Duration,
     select_delay: Duration,
     report_delay: Duration,
 }
@@ -74,10 +78,14 @@ impl Runner {
             send_answers: Mutex::default(),
             sent_ids: Mutex::default(),
             sent_bodies: Mutex::default(),
+            send_status_answer: None,
+            queried_sends: Mutex::default(),
             cache_policy: false,
             polled_ids: Mutex::default(),
             status_ids: Mutex::default(),
             withdrawn: Mutex::new(Vec::new()),
+            already_started: false,
+            result_delay: Duration::ZERO,
             select_delay: Duration::ZERO,
             report_delay: Duration::ZERO,
         }
@@ -146,6 +154,9 @@ impl RunnerClient for Runner {
         request: RunResultRequest,
     ) -> Result<RunResult, ClientError> {
         self.polled_ids.lock().unwrap().push(request.run_id);
+        if !self.result_delay.is_zero() {
+            tokio::time::sleep(self.result_delay).await;
+        }
         let mut reads = self.reads.lock().unwrap();
         *reads += 1;
         if *reads <= self.failed_reads {
@@ -196,14 +207,29 @@ impl RunnerClient for Runner {
         }
         Ok(self.cancels)
     }
-    async fn retract_child_send(&self, _: &Child, id: &str) -> Result<bool, ClientError> {
+    async fn child_send_status(
+        &self,
+        _: &Child,
+        request: SendStatusRequest,
+    ) -> Option<Result<SendReply, ClientError>> {
+        let answer = self.send_status_answer.clone()?;
+        self.queried_sends.lock().unwrap().push(request.send_id);
+        Some(answer)
+    }
+    async fn retract_child_send(&self, _: &Child, id: &str) -> Result<ChildRetract, ClientError> {
         self.withdrawn.lock().unwrap().push(id.to_owned());
-        Ok(true)
+        Ok(if self.already_started {
+            ChildRetract::AlreadyStarted
+        } else {
+            ChildRetract::Retracted
+        })
     }
 }
 
 #[path = "capacity_refusal_tests.rs"]
 mod capacity_refusal_tests;
+#[path = "queued_send_recovery_tests.rs"]
+mod queued_send_recovery_tests;
 #[path = "restart_resume_tests.rs"]
 mod restart_resume_tests;
 

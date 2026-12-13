@@ -233,9 +233,13 @@ impl RunnerClient for Probe {
         })
     }
 
-    async fn retract_child_send(&self, _: &Child, submission: &str) -> Result<bool, ClientError> {
+    async fn retract_child_send(
+        &self,
+        _: &Child,
+        submission: &str,
+    ) -> Result<crate::client::ChildRetract, ClientError> {
         self.note(format!("retract {submission}"));
-        Ok(true)
+        Ok(crate::client::ChildRetract::Retracted)
     }
 }
 

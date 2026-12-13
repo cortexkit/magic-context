@@ -515,7 +515,7 @@ async fn run_inner<C: RunnerClient + Router>(
             let mut observed = ObservedSend::for_keeper(tier);
             let mut spent = None;
             let child_id = &first_child.session.session;
-            let sent = tokio::time::timeout_at(
+            let mut sent = tokio::time::timeout_at(
                 deadline,
                 send_and_wait_guarded(
                     client,
@@ -532,6 +532,38 @@ async fn run_inner<C: RunnerClient + Router>(
             // Revoke tool admission before cancelling or selecting any other
             // route. A dispatch already holding this write gate finishes first.
             drop(registered);
+            let cancelled = if !observed.finished && !matches!(&sent, Ok(Ok(_))) {
+                let cleanup = tokio::time::Instant::now() + Duration::from_secs(2);
+                if let Some(id) = &observed.run_id {
+                    matches!(
+                        tokio::time::timeout_at(
+                            cleanup,
+                            client.cancel_child_run_outcome(&first_child, id)
+                        )
+                        .await,
+                        Ok(Ok(ChildCancel::Accepted | ChildCancel::NotActive))
+                    )
+                } else {
+                    let mut recovered_usage = None;
+                    let follow = if tokio::time::Instant::now() < deadline {
+                        deadline.min(cleanup)
+                    } else {
+                        cleanup
+                    };
+                    if let Some(recovered) = observed
+                        .withdraw_queued(client, &first_child, follow, &mut recovered_usage)
+                        .await
+                    {
+                        sent = Ok(recovered);
+                        // The named run's final counters replace any partial
+                        // read of that same run, rather than adding to it.
+                        spent = recovered_usage.or(spent);
+                    }
+                    observed.never_delivered
+                }
+            } else {
+                false
+            };
             let mut reports = Vec::new();
             retain_usage(&mut total, &mut reports, child_id.clone(), spent);
             let never_ran = matches!(&sent, Ok(Err(SummaryError::NeverRan(_))));
@@ -554,27 +586,6 @@ async fn run_inner<C: RunnerClient + Router>(
             keeper_run.can_release_slots = (first || keeper_run.can_release_slots)
                 && refused_before_model
                 && !prepared.attempt.called_tool();
-            let cancelled = if !observed.finished && !matches!(&sent, Ok(Ok(_))) {
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    if let Some(id) = &observed.run_id {
-                        matches!(
-                            client.cancel_child_run_outcome(&first_child, id).await,
-                            Ok(ChildCancel::Accepted | ChildCancel::NotActive)
-                        )
-                    } else if let Some(id) = &observed.submission_id {
-                        client
-                            .retract_child_send(&first_child, id)
-                            .await
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    }
-                })
-                .await
-                .unwrap_or(false)
-            } else {
-                false
-            };
             if tokio::time::Instant::now() >= deadline {
                 report(Outcome::Cancelled, &reports).await;
                 return Err(keeper_failure(

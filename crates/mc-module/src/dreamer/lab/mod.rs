@@ -1269,19 +1269,20 @@ impl Observed {
         Ok(())
     }
 
-    async fn cancel(&self, client: &impl RunnerClient) {
+    async fn cancel(&mut self, client: &impl RunnerClient) {
         let Some(child) = &self.child else {
             return;
         };
         if !self.send.finished {
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                if let Some(id) = &self.send.run_id {
-                    let _ = client.cancel_child_run(child, id).await;
-                } else if let Some(id) = &self.send.submission_id {
-                    let _ = client.retract_child_send(child, id).await;
-                }
-            })
-            .await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            if let Some(id) = &self.send.run_id {
+                let _ = tokio::time::timeout_at(deadline, client.cancel_child_run(child, id)).await;
+            } else {
+                let _ = self
+                    .send
+                    .withdraw_queued(client, child, deadline, &mut None)
+                    .await;
+            }
         }
     }
 

@@ -1380,6 +1380,37 @@ impl RunnerClient for SubcRunnerClient {
             .await
     }
 
+    async fn child_send_status(
+        &self,
+        child: &Child,
+        request: SendStatusRequest,
+    ) -> Option<Result<SendStatusReply, ClientError>> {
+        let epoch = match self.consumer().await {
+            Ok(consumer) => consumer.current_epoch(),
+            Err(_) => 0,
+        };
+        let declared = self
+            .child_capabilities()
+            .send_status(
+                &child.session.runner,
+                epoch,
+                self.child_call(child, "role.describe", &json!({})),
+            )
+            .await;
+        match declared {
+            Some(false) => None,
+            None => Some(Err(ClientError::new("send status capability is unknown"))),
+            Some(true) => Some(
+                self.child_call(
+                    child,
+                    cortexkit_role_llm_runner::ops::SESSION_SEND_STATUS,
+                    &request,
+                )
+                .await,
+            ),
+        }
+    }
+
     async fn child_result(
         &self,
         child: &Child,
@@ -1467,7 +1498,8 @@ impl RunnerClient for SubcRunnerClient {
         &self,
         child: &Child,
         submission_id: &str,
-    ) -> Result<bool, ClientError> {
+    ) -> Result<crate::client::ChildRetract, ClientError> {
+        use crate::client::ChildRetract;
         use cortexkit_role_llm_runner::retract::{RetractReply, RetractRequest};
         let epoch = match self.consumer().await {
             Ok(consumer) => consumer.current_epoch(),
@@ -1482,7 +1514,7 @@ impl RunnerClient for SubcRunnerClient {
             )
             .await
         {
-            return Ok(false);
+            return Ok(ChildRetract::NotPending);
         }
         let reply: RetractReply = self
             .child_call(
@@ -1491,7 +1523,11 @@ impl RunnerClient for SubcRunnerClient {
                 &RetractRequest::new(submission_id),
             )
             .await?;
-        Ok(matches!(reply, RetractReply::Retracted))
+        Ok(match reply {
+            RetractReply::Retracted => ChildRetract::Retracted,
+            RetractReply::AlreadyStarted => ChildRetract::AlreadyStarted,
+            _ => ChildRetract::NotPending,
+        })
     }
 
     async fn report_child_usage(&self, request: cortexkit_role_routing::report::ReportRequest) {
@@ -4580,7 +4616,6 @@ mod config_tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    #[ignore = "session.retract collapses already_started to false; the queued send exits without recovering the run"]
     async fn broca_drain_send_follows_the_run_after_withdrawal_reports_already_started() {
         use crate::child_scopes::tests::Recorder;
         use crate::summary::account_wait::SendKind;
@@ -4657,7 +4692,10 @@ mod config_tests {
                 caps::PLANS => client.child_plans(child).await,
                 caps::SESSION_RETENTION => client.child_session_retention(child).await.is_some(),
                 caps::RUN_CANCEL => client.cancel_child_run(child, "run").await.unwrap(),
-                caps::RETRACT => client.retract_child_send(child, "send").await.unwrap(),
+                caps::RETRACT => matches!(
+                    client.retract_child_send(child, "send").await.unwrap(),
+                    crate::client::ChildRetract::Retracted
+                ),
                 _ => unreachable!(),
             }
         }

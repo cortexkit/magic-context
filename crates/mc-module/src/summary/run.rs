@@ -17,8 +17,10 @@ use cortexkit_role_llm_runner::run::{
     states, RunError, RunResult, RunResultRequest, RunStatusRequest,
 };
 use cortexkit_role_llm_runner::send::states as send_states;
-use cortexkit_role_llm_runner::send::SendRequest;
+use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
+use cortexkit_role_llm_runner::send_status::SendStatusRequest;
 use serde_json::{json, Map, Value};
+use tokio::time::{timeout_at, Instant};
 
 use super::account_wait::{
     caller_next_ms, refusal_retry_after_secs, AccountWait, Reselect, SendKind, MAX_RETRY_HINT,
@@ -34,7 +36,7 @@ use super::prompts::SummaryPrompts;
 use super::validate::{
     validate_historian_output_for_run, StoredCompartmentRange, ValidateOptions, ValidatedChunk,
 };
-use crate::client::{Child, RunnerClient};
+use crate::client::{Child, ChildRetract, ClientError, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::routing::{self, Router};
 use cortexkit_role_compaction::read::StepUsage;
@@ -1962,6 +1964,15 @@ pub(super) enum CallError {
 }
 
 impl CallError {
+    fn into_summary(self, send: SendKind) -> SummaryError {
+        match self {
+            Self::Summary(error) | Self::HostRefused(error) => error,
+            Self::RetryAt { next_ms, .. } => {
+                SummaryError::AccountWait(AccountWait::retry_at(next_ms, send, now_ms()))
+            }
+        }
+    }
+
     pub(super) fn is_stopped(&self) -> bool {
         matches!(self, Self::Summary(error) if error.is_stopped())
     }
@@ -2034,6 +2045,8 @@ pub(crate) struct ObservedSend {
     pub accepted: bool,
     pub run_id: Option<String>,
     pub submission_id: Option<String>,
+    queued_request: Option<SendRequest>,
+    replayed_after_retract: bool,
     pub finished: bool,
     pub terminal_usage: bool,
     pub usage: Option<cortexkit_role_llm_runner::usage::RunUsage>,
@@ -2085,6 +2098,52 @@ impl ObservedSend {
     pub(crate) fn lab_refusal(&self) -> Option<&Value> {
         self.lab.as_ref()?.refusal.as_ref()
     }
+
+    /// Dreamer cleanup may outlive the wait that built the original request.
+    /// Only a still-queued request is eligible for withdrawal or lookup here.
+    pub(crate) async fn withdraw_queued<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        child: &Child,
+        deadline: Instant,
+        usage: &mut Option<StepUsage>,
+    ) -> Option<Result<Ended, SummaryError>> {
+        let request = self.queued_request.take()?;
+        let submission = self.submission_id.as_deref()?;
+        match retract_queued(
+            client,
+            child,
+            submission,
+            &request,
+            deadline,
+            deadline,
+            &mut self.replayed_after_retract,
+        )
+        .await
+        {
+            Retraction::Retracted => {
+                self.never_delivered = true;
+                None
+            }
+            Retraction::Started(run_id) => Some(
+                follow_after_withdrawal(
+                    client,
+                    child,
+                    run_id,
+                    RunWait {
+                        deadline,
+                        send: SendKind::Dream,
+                        reading: None,
+                    },
+                    usage,
+                    Some(self),
+                )
+                .await
+                .map_err(|error| error.into_summary(SendKind::Dream)),
+            ),
+            Retraction::StartedWithoutId | Retraction::Refused | Retraction::Unconfirmed => None,
+        }
+    }
 }
 
 /// The same send, retaining the runner's receipt and exact aggregate usage.
@@ -2126,6 +2185,11 @@ impl<'a> SendFence<'a> {
     }
 }
 
+enum QueuedExit {
+    TimedOutOrStopped,
+    PackChanged,
+}
+
 /// A checked input's authority can change while the runner's capabilities
 /// are being read. Admit the input only after those reads finish.
 #[allow(clippy::too_many_arguments)]
@@ -2139,18 +2203,11 @@ pub(crate) async fn send_and_wait_guarded<C: RunnerClient>(
     observed: Option<&mut ObservedSend>,
     fence: Option<SendFence<'_>>,
 ) -> Result<Ended, SummaryError> {
-    match send_and_wait_inner(
+    send_and_wait_inner(
         client, child, send_id, prompt, how, usage, observed, None, fence,
     )
     .await
-    {
-        Ok(reply) => Ok(reply),
-        Err(CallError::Summary(error)) => Err(error),
-        Err(CallError::HostRefused(error)) => Err(error),
-        Err(CallError::RetryAt { next_ms, .. }) => Err(SummaryError::AccountWait(
-            AccountWait::retry_at(next_ms, how.send, now_ms()),
-        )),
-    }
+    .map_err(|error| error.into_summary(how.send))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2263,25 +2320,17 @@ async fn send_and_wait_inner<C: RunnerClient>(
     let mut resent = false;
     let mut reattachments = 0;
     let mut pending = false;
+    let mut acknowledged = false;
     let mut submission = None;
     let reading =
         crate::stop_session::Reading::start().map_err(|()| SummaryError::StoppedBeforeSend)?;
-    let (reply, follows_run) = loop {
+    let named = loop {
         let stopping = reading
             .as_ref()
             .is_some_and(|read| read.deadline().is_some());
         if tokio::time::Instant::now() >= how.deadline || (pending && stopping) {
             if pending {
-                let error = queued_timeout(
-                    client,
-                    child,
-                    submission.as_deref(),
-                    how.send,
-                    reading.as_ref(),
-                )
-                .await;
-                observe_withdrawal(reported.as_deref_mut(), &error);
-                return Err(error.into());
+                break Err(QueuedExit::TimedOutOrStopped);
             }
             return Err(SummaryError::Failed(TIMED_OUT.into()).into());
         }
@@ -2294,18 +2343,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
         }
         if fence.as_ref().is_some_and(|fence| !(fence.authorize)()) {
             if pending {
-                let withdrawn = queued_timeout(
-                    client,
-                    child,
-                    submission.as_deref(),
-                    how.send,
-                    reading.as_ref(),
-                )
-                .await;
-                observe_withdrawal(reported.as_deref_mut(), &withdrawn);
-                if !matches!(withdrawn.bookkeeping(), SummaryError::NeverRan(_)) {
-                    return Err(withdrawn.into());
-                }
+                break Err(QueuedExit::PackChanged);
             }
             return Err(SummaryError::PackChanged.into());
         }
@@ -2327,20 +2365,28 @@ async fn send_and_wait_inner<C: RunnerClient>(
             Ok(Ok(reply)) => reply,
             Ok(Err(error)) if error.code.as_deref() == Some(crate::client::INPUT_NOT_ADMITTED) => {
                 if pending {
-                    let withdrawn = queued_timeout(
-                        client,
-                        child,
-                        submission.as_deref(),
-                        how.send,
-                        reading.as_ref(),
-                    )
-                    .await;
-                    observe_withdrawal(reported.as_deref_mut(), &withdrawn);
-                    if !matches!(withdrawn.bookkeeping(), SummaryError::NeverRan(_)) {
-                        return Err(withdrawn.into());
-                    }
+                    break Err(QueuedExit::PackChanged);
                 }
                 return Err(SummaryError::PackChanged.into());
+            }
+            Ok(Err(error)) if acknowledged && permanent_send_refusal(&error) => {
+                // The retry was refused, but that says nothing about the
+                // earlier accepted send. Do not retry its body or change IDs.
+                if let Some(observed) = reported.as_deref_mut() {
+                    observed.queued_request = None;
+                    if service_tier.is_some() {
+                        record_lab_refusal(observed, &error);
+                    }
+                }
+                let result =
+                    resolve_permanent_refusal(client, child, &request.send_id, error, how.deadline)
+                        .await;
+                if matches!(result, Err(SummaryError::Failed(_))) {
+                    if let Some(observed) = reported.as_deref_mut() {
+                        observed.never_delivered = true;
+                    }
+                }
+                break Ok(result?);
             }
             // A tiered experiment must report the refusal, not reselect a
             // route or repeat a send the runner has explicitly rejected.
@@ -2348,18 +2394,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
                 if service_tier.is_some() && error.code.is_some() && !error.outcome_unknown =>
             {
                 let observed = reported.as_deref_mut().expect("observed lab send");
-                observed.never_delivered = !observed.accepted;
-                let mut refusal = json!({"code": error.code});
-                for field in ["field", "reason"] {
-                    if let Some(value) = error
-                        .detail
-                        .as_ref()
-                        .and_then(|detail| detail[field].as_str())
-                    {
-                        refusal[field] = json!(value);
-                    }
-                }
-                observed.lab.as_mut().expect("lab send").refusal = Some(refusal);
+                record_lab_refusal(observed, &error);
                 return Err(SummaryError::Failed(send_error(&error)).into());
             }
             Ok(Err(_)) if submission.is_some() => {
@@ -2391,18 +2426,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
                 }
                 return Err(send_refused(&error, how.send).into());
             }
-            Err(_) => {
-                let error = queued_timeout(
-                    client,
-                    child,
-                    submission.as_deref(),
-                    how.send,
-                    reading.as_ref(),
-                )
-                .await;
-                observe_withdrawal(reported.as_deref_mut(), &error);
-                return Err(error.into());
-            }
+            Err(_) => break Err(QueuedExit::TimedOutOrStopped),
         };
         let accepts_submission = matches!(
             reply.state.as_str(),
@@ -2418,13 +2442,17 @@ async fn send_and_wait_inner<C: RunnerClient>(
         // A re-send can find a run the runner paused on restart. That run
         // continues later, so follow its ID instead of starting another run.
         // The run reads, not the send reply, decide what the pause means.
-        let follows_run =
-            reply.run_id.is_some() && (accepts_submission || reply.state == send_states::PAUSED);
+        let run_id = named_send_run(&reply);
         if let Some(observed) = reported.as_deref_mut() {
-            if follows_run || (accepts_submission && reply.submission_id.is_some()) {
+            if run_id.is_some()
+                || reply.state == send_states::PENDING
+                || (accepts_submission && reply.submission_id.is_some())
+            {
                 observed.accepted = true;
                 observed.run_id.clone_from(&reply.run_id);
-                observed.submission_id.clone_from(&reply.submission_id);
+                if reply.submission_id.is_some() {
+                    observed.submission_id.clone_from(&reply.submission_id);
+                }
             }
         }
         if reply.state == send_states::NOT_DELIVERED {
@@ -2483,36 +2511,87 @@ async fn send_and_wait_inner<C: RunnerClient>(
             request.runner_params.remove("tools");
             resent = true;
             pending = false;
+            acknowledged = false;
             submission = None;
+            if let Some(observed) = reported.as_deref_mut() {
+                observed.queued_request = None;
+                observed.replayed_after_retract = false;
+            }
         } else if reply.state == send_states::PENDING && reply.run_id.is_none() {
             // Interrupting another turn does not retire this queued send.
             // Replay its identical id until the runner names its own run.
             pending = true;
+            acknowledged = true;
             if reply.submission_id.is_some() {
                 submission = reply.submission_id;
             }
             if let (Some(reading), Some(id)) = (&reading, &submission) {
                 reading.queued(id);
             }
+            if let Some(observed) = reported.as_deref_mut().filter(|_| submission.is_some()) {
+                observed
+                    .queued_request
+                    .get_or_insert_with(|| request.clone());
+            }
             before_resend(
                 reading.as_ref(),
                 crate::run_ends::pause(watch.as_ref(), how.deadline),
             )
             .await;
+        } else if let Some(run_id) = run_id {
+            break Ok(run_id.to_owned());
         } else {
-            break (reply, follows_run);
+            if let Some(observed) = reported.as_deref_mut() {
+                observed.never_delivered = true;
+                observed.queued_request = None;
+            }
+            return Err(format!("the runner did not start a run: {}", reply.state).into());
         }
     };
     drop(watch);
-    // A runner may answer a run-starting send as soon as it is stored,
-    // before the prompt reaches its host: `pending` with the run's id. That
-    // run is followed like an active one, even if it finished between polls.
-    let Some(run_id) = reply.run_id.filter(|_| follows_run) else {
-        if let Some(observed) = reported.as_deref_mut() {
-            observed.never_delivered = true;
-        }
-        return Err(format!("the runner did not start a run: {}", reply.state).into());
+    let mut wait = RunWait {
+        deadline: how.deadline,
+        send: how.send,
+        reading: reading.as_ref(),
     };
+    let (run_id, after_withdrawal) = match named {
+        Ok(run_id) => (run_id, false),
+        Err(exit) => {
+            let mut replayed = false;
+            let replayed = reported
+                .as_deref_mut()
+                .map_or(&mut replayed, |send| &mut send.replayed_after_retract);
+            let result = queued_timeout(
+                client,
+                child,
+                submission.as_deref(),
+                &request,
+                &mut wait,
+                replayed,
+            )
+            .await;
+            if let Some(observed) = reported.as_deref_mut() {
+                observed.queued_request = None;
+            }
+            match result {
+                Ok(run_id) => (run_id, true),
+                Err(error) => {
+                    observe_withdrawal(reported.as_deref_mut(), &error);
+                    if matches!(exit, QueuedExit::PackChanged)
+                        && matches!(error.bookkeeping(), SummaryError::NeverRan(_))
+                    {
+                        return Err(SummaryError::PackChanged.into());
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
+    };
+    if let Some(observed) = reported.as_deref_mut() {
+        observed.accepted = true;
+        observed.run_id = Some(run_id.clone());
+        observed.queued_request = None;
+    }
     if let Some(reading) = &reading {
         reading.named(&run_id);
     }
@@ -2537,19 +2616,11 @@ async fn send_and_wait_inner<C: RunnerClient>(
         };
         dispatch.record(&child.session.session, &run_id, &identity, &sent);
     }
-    follow_named_run(
-        client,
-        child,
-        run_id,
-        RunWait {
-            deadline: how.deadline,
-            send: how.send,
-            reading: reading.as_ref(),
-        },
-        usage,
-        reported,
-    )
-    .await
+    if after_withdrawal {
+        follow_after_withdrawal(client, child, run_id, wait, usage, reported).await
+    } else {
+        follow_named_run(client, child, run_id, wait, usage, reported).await
+    }
 }
 
 /// Wait for the run the runner named and read how it ended: the same for a
@@ -2738,43 +2809,247 @@ async fn queued_timeout<C: RunnerClient>(
     client: &C,
     child: &Child,
     submission: Option<&str>,
-    send: SendKind,
-    reading: Option<&crate::stop_session::Reading>,
-) -> SummaryError {
+    request: &SendRequest,
+    wait: &mut RunWait<'_>,
+    replayed: &mut bool,
+) -> Result<String, SummaryError> {
     use crate::stop_session::{Outcome, Reading};
 
-    let stop = reading.and_then(Reading::deadline);
+    let stop = wait.reading.and_then(Reading::deadline);
     let mut outcome = Outcome::Unconfirmed;
     if let Some(submission) = submission {
-        let deadline = stop.unwrap_or_else(|| tokio::time::Instant::now() + CLEANUP_GRACE);
-        let withdrawn =
-            tokio::time::timeout_at(deadline, client.retract_child_send(child, submission)).await;
-        if matches!(withdrawn, Ok(Ok(true))) {
-            let error = never_ran(send_states::NOT_DELIVERED, send);
-            if let Some(reading) = reading.filter(|_| stop.is_some()) {
-                reading.completed(Outcome::Stopped);
-                return error.interrupted_by_stop();
+        let now = Instant::now();
+        let cleanup = now + CLEANUP_GRACE;
+        let follow = stop.unwrap_or(if now < wait.deadline {
+            wait.deadline
+        } else {
+            cleanup
+        });
+        match retract_queued(
+            client,
+            child,
+            submission,
+            request,
+            stop.unwrap_or(cleanup),
+            follow,
+            replayed,
+        )
+        .await
+        {
+            Retraction::Retracted => {
+                let error = never_ran(send_states::NOT_DELIVERED, wait.send);
+                if let Some(reading) = wait.reading.filter(|_| stop.is_some()) {
+                    reading.completed(Outcome::Stopped);
+                    return Err(error.interrupted_by_stop());
+                }
+                return Err(error);
             }
-            return error;
+            Retraction::Started(run_id) => {
+                wait.deadline = follow;
+                return Ok(run_id);
+            }
+            Retraction::StartedWithoutId => return Err(withdrawal_uncertain(wait.reading)),
+            Retraction::Refused => outcome = Outcome::Refused,
+            Retraction::Unconfirmed => {}
         }
-        outcome = match withdrawn {
-            Ok(Ok(false)) => Outcome::Refused,
-            Ok(Err(ref error)) if !error.outcome_unknown => Outcome::Refused,
-            _ => Outcome::Unconfirmed,
-        };
         if stop.is_none() {
             tracing::warn!(
-            %submission,
-            session = %child.session.session,
-            "ck-mc: queued summarizer submission timed out without confirmed withdrawal"
+                %submission,
+                session = %child.session.session,
+                "ck-mc: queued summarizer submission timed out without confirmed withdrawal"
             );
         }
     }
-    if let Some(reading) = reading.filter(|_| stop.is_some()) {
+    if let Some(reading) = wait.reading.filter(|_| stop.is_some()) {
         reading.completed(outcome);
-        return SummaryError::Uncertain(TIMED_OUT.into()).interrupted_by_stop();
+        return Err(SummaryError::Uncertain(TIMED_OUT.into()).interrupted_by_stop());
     }
-    SummaryError::Uncertain(TIMED_OUT.into())
+    Err(SummaryError::Uncertain(TIMED_OUT.into()))
+}
+
+enum Retraction {
+    Retracted,
+    Started(String),
+    StartedWithoutId,
+    Refused,
+    Unconfirmed,
+}
+
+async fn retract_queued<C: RunnerClient>(
+    client: &C,
+    child: &Child,
+    submission: &str,
+    request: &SendRequest,
+    retract_deadline: Instant,
+    deadline: Instant,
+    replayed: &mut bool,
+) -> Retraction {
+    match timeout_at(
+        retract_deadline,
+        client.retract_child_send(child, submission),
+    )
+    .await
+    {
+        Ok(Ok(ChildRetract::Retracted)) => Retraction::Retracted,
+        Ok(Ok(ChildRetract::NotPending)) => Retraction::Refused,
+        Ok(Err(error)) if !error.outcome_unknown => Retraction::Refused,
+        Ok(Ok(ChildRetract::AlreadyStarted)) => {
+            let reply = timeout_at(deadline, async {
+                if Instant::now() >= deadline {
+                    return Err(ClientError::new(TIMED_OUT));
+                }
+                match client
+                    .child_send_status(child, SendStatusRequest::new(&request.send_id))
+                    .await
+                {
+                    Some(status) => status,
+                    // This withdrawal proves the send already started. Replay
+                    // its exact body once on older runners to discover the ID.
+                    None if !*replayed && Instant::now() < deadline => {
+                        *replayed = true;
+                        client.send_child(child, request.clone()).await
+                    }
+                    None => Err(ClientError::new(TIMED_OUT)),
+                }
+            })
+            .await;
+            if let Ok(Ok(reply)) = reply {
+                if let Some(run_id) = named_send_run(&reply) {
+                    return Retraction::Started(run_id.to_owned());
+                }
+            }
+            tracing::warn!(
+                %submission,
+                session = %child.session.session,
+                "ck-mc: queued send started before withdrawal; could not identify its run"
+            );
+            Retraction::StartedWithoutId
+        }
+        _ => Retraction::Unconfirmed,
+    }
+}
+
+async fn follow_after_withdrawal<C: RunnerClient>(
+    client: &C,
+    child: &Child,
+    run_id: String,
+    wait: RunWait<'_>,
+    usage: &mut Option<StepUsage>,
+    mut reported: Option<&mut ObservedSend>,
+) -> Result<Ended, CallError> {
+    if let Some(observed) = reported.as_deref_mut() {
+        observed.run_id = Some(run_id.clone());
+    }
+    let reading = wait.reading;
+    tokio::select! {
+        // The regular run wait can do its own cleanup after the deadline.
+        // A withdrawal race must not start a second cleanup window.
+        biased;
+        _ = tokio::time::sleep_until(wait.deadline) => {},
+        result = follow_named_run(client, child, run_id.clone(), wait, usage, reported) => {
+            match &result {
+                Err(CallError::Summary(error)) if matches!(error.bookkeeping(),
+                    SummaryError::Failed(text) | SummaryError::Uncertain(text) if text == TIMED_OUT) => {}
+                _ => return result,
+            }
+        }
+    }
+    tracing::warn!(
+        %run_id,
+        session = %child.session.session,
+        "ck-mc: queued send started before withdrawal; its run result did not arrive in time"
+    );
+    Err(withdrawal_uncertain(reading).into())
+}
+
+fn withdrawal_uncertain(reading: Option<&crate::stop_session::Reading>) -> SummaryError {
+    let error = SummaryError::Uncertain(TIMED_OUT.into());
+    if reading
+        .and_then(crate::stop_session::Reading::deadline)
+        .is_some()
+    {
+        error.interrupted_by_stop()
+    } else {
+        error
+    }
+}
+
+fn named_send_run(reply: &SendReply) -> Option<&str> {
+    // A pending send can already include a run ID.
+    match reply.state.as_str() {
+        states::ACTIVE | send_states::PENDING | send_states::PAUSED | send_states::FINISHED => {
+            reply.run_id.as_deref()
+        }
+        _ => None,
+    }
+}
+
+fn record_lab_refusal(observed: &mut ObservedSend, error: &ClientError) {
+    observed.never_delivered = !observed.accepted;
+    let mut refusal = json!({"code": error.code});
+    for field in ["field", "reason"] {
+        if let Some(value) = error
+            .detail
+            .as_ref()
+            .and_then(|detail| detail[field].as_str())
+        {
+            refusal[field] = json!(value);
+        }
+    }
+    observed.lab.as_mut().expect("lab send").refusal = Some(refusal);
+}
+
+fn permanent_send_refusal(error: &ClientError) -> bool {
+    use cortexkit_role_llm_runner::errors;
+
+    !error.outcome_unknown
+        && error.code.as_deref().is_some_and(|code| {
+            code == "invalid_request"
+                || (errors::CODES.contains(&code)
+                    && !errors::is_retryable(code)
+                    && !errors::is_wait(code))
+        })
+}
+
+async fn resolve_permanent_refusal<C: RunnerClient>(
+    client: &C,
+    child: &Child,
+    send_id: &str,
+    error: ClientError,
+    deadline: Instant,
+) -> Result<String, SummaryError> {
+    let detail = error.detail.as_ref().unwrap_or(&Value::Null);
+    tracing::warn!(
+        %send_id,
+        session = %child.session.session,
+        code = error.code.as_deref(),
+        %detail,
+        "ck-mc: the runner permanently refused a retry of an acknowledged send"
+    );
+    let reason = send_error(&error);
+    match timeout_at(
+        deadline,
+        client.child_send_status(child, SendStatusRequest::new(send_id)),
+    )
+    .await
+    {
+        Ok(Some(Ok(reply))) => {
+            if let Some(run_id) = named_send_run(&reply) {
+                return Ok(run_id.to_owned());
+            }
+            let status = reply.reason.as_deref().unwrap_or(&reply.state);
+            let reason = format!("{reason}; send status: {status}");
+            if reply.state == send_states::NOT_DELIVERED {
+                Err(SummaryError::Failed(reason))
+            } else {
+                Err(SummaryError::Uncertain(reason))
+            }
+        }
+        Ok(Some(Err(status))) => Err(SummaryError::Uncertain(format!(
+            "{reason}; send status: {status}"
+        ))),
+        _ => Err(SummaryError::Uncertain(reason)),
+    }
 }
 
 /// Reuse the session's wait scheduler, but not its failure accounting or

@@ -90,12 +90,16 @@ impl RunnerClient for Client {
             .ok_or_else(|| ClientError::new("no send status"))
     }
 
-    async fn retract_child_send(&self, _: &Child, submission: &str) -> Result<bool, ClientError> {
+    async fn retract_child_send(
+        &self,
+        _: &Child,
+        submission: &str,
+    ) -> Result<crate::client::ChildRetract, ClientError> {
         if self.recorded_send_status.is_some() {
             self.retracted.lock().unwrap().push(submission.into());
-            Ok(true)
+            Ok(crate::client::ChildRetract::Retracted)
         } else {
-            Ok(false)
+            Ok(crate::client::ChildRetract::NotPending)
         }
     }
     async fn entorhinal_call(

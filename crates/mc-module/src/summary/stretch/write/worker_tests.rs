@@ -300,9 +300,13 @@ impl RunnerClient for MockRunner {
         }
     }
 
-    async fn retract_child_send(&self, _: &Child, _: &str) -> Result<bool, ClientError> {
+    async fn retract_child_send(
+        &self,
+        _: &Child,
+        _: &str,
+    ) -> Result<crate::client::ChildRetract, ClientError> {
         self.0.cleanup.fetch_add(1, Ordering::SeqCst);
-        Ok(true)
+        Ok(crate::client::ChildRetract::Retracted)
     }
 
     async fn entorhinal_call(

@@ -149,9 +149,13 @@ impl RunnerClient for Runner {
         Ok(SendReply::new(states::ACTIVE).with_run_id(&self.id))
     }
 
-    async fn retract_child_send(&self, _: &Child, id: &str) -> Result<bool, ClientError> {
+    async fn retract_child_send(
+        &self,
+        _: &Child,
+        id: &str,
+    ) -> Result<crate::client::ChildRetract, ClientError> {
         self.withdrawals.lock().unwrap().push(id.into());
-        Ok(true)
+        Ok(crate::client::ChildRetract::Retracted)
     }
 
     async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {

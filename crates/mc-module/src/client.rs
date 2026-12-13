@@ -126,6 +126,13 @@ pub enum ChildCancel {
     Refused,
 }
 
+/// A withdrawal can lose the race to dispatch even though the submission existed.
+pub enum ChildRetract {
+    Retracted,
+    AlreadyStarted,
+    NotPending,
+}
+
 /// Each call concerns one session: the transport sends it on a route bound to
 /// that session, so the request itself never names it.
 pub trait RunnerClient: Send + Sync + 'static {
@@ -310,6 +317,15 @@ pub trait RunnerClient: Send + Sync + 'static {
             self.send_child(child, request).await
         }
     }
+    /// Discover and read send status under the same child scope as the send.
+    /// `None` means the runner did not declare the capability.
+    fn child_send_status(
+        &self,
+        _child: &Child,
+        _request: SendStatusRequest,
+    ) -> impl Future<Output = Option<Result<SendStatusReply, ClientError>>> + Send {
+        async { None }
+    }
     /// `run.result` on the child's route the run started on.
     fn child_result(
         &self,
@@ -371,8 +387,8 @@ pub trait RunnerClient: Send + Sync + 'static {
         &self,
         _child: &Child,
         _submission_id: &str,
-    ) -> impl Future<Output = Result<bool, ClientError>> + Send {
-        async { Ok(false) }
+    ) -> impl Future<Output = Result<ChildRetract, ClientError>> + Send {
+        async { Ok(ChildRetract::NotPending) }
     }
     /// Add a continuation's usage to a decision already settled by its
     /// first turn. Clients without routing do not send these reports.

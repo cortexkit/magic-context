@@ -650,9 +650,13 @@ impl RunnerClient for Client {
         Ok(true)
     }
 
-    async fn retract_child_send(&self, _: &Child, id: &str) -> Result<bool, ClientError> {
+    async fn retract_child_send(
+        &self,
+        _: &Child,
+        id: &str,
+    ) -> Result<crate::client::ChildRetract, ClientError> {
         self.withdrawals.lock().unwrap().push(id.to_owned());
-        Ok(false)
+        Ok(crate::client::ChildRetract::NotPending)
     }
 }
 

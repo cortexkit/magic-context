@@ -5,6 +5,7 @@ use cortexkit_role_compaction::read::{ReadPage, ReadRequest, SessionRef};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
 use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest, RunStatus, RunStatusRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
+use cortexkit_role_llm_runner::send_status::{SendStatusReply, SendStatusRequest};
 use cortexkit_role_llm_runner::tool_calls::{ToolCallsPage, ToolCallsRequest};
 use cortexkit_role_routing::{
     report::ReportRequest,
@@ -15,7 +16,8 @@ use serde_json::Value;
 
 use crate::child_scopes::WorkerScope;
 use crate::client::{
-    Child, ChildCancel, ClientError, CoreRefusal, DoorRefusal, EntorhinalRefusal, RunnerClient,
+    Child, ChildCancel, ChildRetract, ClientError, CoreRefusal, DoorRefusal, EntorhinalRefusal,
+    RunnerClient,
 };
 use crate::context_db::ContextDb;
 use crate::dreamer::{
@@ -132,13 +134,14 @@ impl<C: RunnerClient> RunnerClient for DispatchClient<C> {
         fn applied_view(session: &SessionRef) -> Result<AppliedViewAnswer, ClientError>;
         fn send(session: &SessionRef, request: SendRequest) -> Result<SendReply, ClientError>;
         fn send_child(child: &Child, request: SendRequest) -> Result<SendReply, ClientError>;
+        fn child_send_status(child: &Child, request: SendStatusRequest) -> Option<Result<SendStatusReply, ClientError>>;
         fn child_result(child: &Child, request: RunResultRequest) -> Result<RunResult, ClientError>;
         fn child_tool_calls_available(child: &Child) -> bool;
         fn child_tool_calls(child: &Child, request: ToolCallsRequest) -> Result<ToolCallsPage, ClientError>;
         fn child_status(child: &Child, request: RunStatusRequest) -> Result<RunStatus, ClientError>;
         fn cancel_child_run(child: &Child, run_id: &str) -> Result<bool, ClientError>;
         fn cancel_child_run_outcome(child: &Child, run_id: &str) -> Result<ChildCancel, ClientError>;
-        fn retract_child_send(child: &Child, submission_id: &str) -> Result<bool, ClientError>;
+        fn retract_child_send(child: &Child, submission_id: &str) -> Result<ChildRetract, ClientError>;
         fn report_child_usage(request: ReportRequest);
         fn synapse_call(session: &SessionRef, module: &str, method: &str, params: Value) -> Result<Value, String>;
         fn synapse_lab_call(session: &SessionRef, module: &str, method: &str, params: Value, timeout: Duration) -> Result<Value, String>;
