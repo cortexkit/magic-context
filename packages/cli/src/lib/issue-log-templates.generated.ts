@@ -571,6 +571,7 @@ const TEMPLATE_DATA = [
 "[magic-context] registered tools: ctx_search, ctx_memory, ctx_note, ctx_expand, ctx_reduce (todowrite disabled)",
 "[magic-context] storage unavailable: native turn deadlines must be selected on the first open; restart the host",
 "ck-mc: cannot resolve mc.db but the previous store exists; set MAGIC_CONTEXT_STORAGE_DIR to the store directory",
+"ck-mc: dreamer.tasks.keeper.apply_min_confidence is not a whole number from 0 to 101; the default of 90 applies",
 "ck-mc: retire: Entorhinal lists a retired agent's chat; it is read again in a minute before anything is deleted",
 "ck-mc: session: reading its summaries again after a quiet free failed; nothing runs on it until a read succeeds",
 "compartment agent skipped: compartment lease held by another process (owner unavailable after acquisition race)",

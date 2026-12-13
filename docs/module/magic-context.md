@@ -673,6 +673,12 @@ Choose `{"kind":"all"}` to follow maintenance, or `{"kind":"listed","projects":[
 
 Set by: you. Level: Expert.
 
+### `/dreamer/tasks/keeper/apply_min_confidence`
+
+**Memory keeper apply threshold.** The confidence a row-changing keeper verdict needs to apply itself, 0 to 101. Below it the verdict becomes a proposal; 101 proposes every row-changing verdict.
+
+Default: `90`. Set by: you. Level: Advanced.
+
 ### `/dreamer/tasks/keeper/schedule`
 
 **Memory keeper schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.

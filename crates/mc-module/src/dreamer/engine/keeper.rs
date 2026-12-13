@@ -125,6 +125,18 @@ impl Engine {
         }
     }
 
+    /// The confidence a row-changing keeper verdict needs to apply itself.
+    /// Read live like the keeper project list, so an edit applies without
+    /// a restart.
+    pub(super) fn keeper_apply_min_confidence(&self, fallback: &Settings) -> u64 {
+        match &self.keeper_settings {
+            Some(read) => read()
+                .map(|current| current.apply_min_confidence)
+                .unwrap_or(fallback.apply_min_confidence),
+            None => fallback.apply_min_confidence,
+        }
+    }
+
     pub(super) fn recover_keeper(&self, db: &ContextDb, now: i64) -> Result<(), String> {
         let Some(read) = &self.keeper_settings else {
             return Ok(());
@@ -133,6 +145,8 @@ impl Engine {
             let branches = read()
                 .and_then(|settings| settings.branches.get(&saved.project).cloned())
                 .unwrap_or_default();
+            let apply_min_confidence =
+                self.keeper_apply_min_confidence(&Settings::default());
             finalize::session(
                 db,
                 &saved.key,
@@ -142,6 +156,7 @@ impl Engine {
                     today: local_date(now),
                     now,
                     reader: &Default::default(),
+                    apply_min_confidence,
                 },
             )?;
         }
@@ -293,6 +308,8 @@ impl Engine {
             .await?;
             if session_end.started {
                 let now = now_ms();
+                let apply_min_confidence =
+                    self.keeper_apply_min_confidence(work.settings);
                 finalize::session(
                     work.db,
                     &key,
@@ -304,6 +321,7 @@ impl Engine {
                         today: local_date(now),
                         now,
                         reader: &memory_reader,
+                        apply_min_confidence,
                     },
                 )?;
             }

@@ -28,6 +28,9 @@ pub(crate) struct Policy<'a> {
     pub(crate) today: NaiveDate,
     pub(crate) now: i64,
     pub(crate) reader: &'a Reader,
+    /// The confidence a row-changing verdict needs to apply itself
+    /// (`dreamer.tasks.keeper.apply_min_confidence`); 101 proposes everything.
+    pub(crate) apply_min_confidence: u64,
 }
 
 struct Logical {
@@ -427,6 +430,7 @@ impl Batch<'_> {
                     &self.logical.shown,
                     self.current,
                     self.policy.today,
+                    self.policy.apply_min_confidence,
                 )
                 .map_err(display)?,
             );
@@ -477,7 +481,7 @@ impl Batch<'_> {
             let current = gate::row(tx, &self.logical.project, id, self.policy.reader)
                 .map_err(display)?
                 .ok_or("keeper memory vanished")?;
-            if let Some(reason) = proposed {
+            if let Some(reason) = &proposed {
                 let target = saved
                     .verdict
                     .into
@@ -491,7 +495,7 @@ impl Batch<'_> {
                     saved,
                     &current,
                     target.as_ref(),
-                    reason,
+                    reason.as_str(),
                 )?;
                 items.insert(id, ("proposal", record));
             }

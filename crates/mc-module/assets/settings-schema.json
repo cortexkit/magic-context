@@ -1683,11 +1683,22 @@
                   "x-ck-level": "expert",
                   "x-ck-apply": "live",
                   "x-ck-layers": ["user"]
+                },
+                "apply_min_confidence": {
+                  "type": "integer",
+                  "default": 90,
+                  "minimum": 0,
+                  "maximum": 101,
+                  "title": "Memory keeper apply threshold",
+                  "description": "The confidence a row-changing keeper verdict needs to apply itself, 0 to 101. Below it the verdict becomes a proposal; 101 proposes every row-changing verdict.",
+                  "x-ck-level": "advanced",
+                  "x-ck-apply": "live",
+                  "x-ck-layers": ["user"]
                 }
               },
               "title": "Memory keeper",
               "description": "Review eligible project memories against current evidence.",
-              "x-ck-level": "expert",
+              "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": ["user"]
             },

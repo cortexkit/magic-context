@@ -567,6 +567,9 @@ impl Converter {
                 "projects" if kind == "keeper" => {
                     this.leaf(at, value, |value| projects(value, "keeper"))
                 }
+                "apply_min_confidence" if kind == "keeper" => {
+                    this.leaf(at, value, |v| integer(v, 0, Some(101)))
+                }
                 _ => this.unknown(at),
             });
         });

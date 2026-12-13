@@ -887,6 +887,7 @@ fn reader_keys() -> BTreeSet<String> {
         "/dreamer/branches",
         "/dreamer/branches/*",
         "/dreamer/tasks/keeper/projects",
+        "/dreamer/tasks/keeper/apply_min_confidence",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -1104,6 +1105,8 @@ fn the_schema_defaults_are_the_readers_defaults() {
     assert_eq!(dreamer.budget_tokens, default.budget_tokens);
     assert_eq!(dreamer.projects, default.projects);
     assert_eq!(dreamer.keeper_projects, default.keeper_projects);
+    assert_eq!(dreamer.apply_min_confidence, default.apply_min_confidence);
+    assert_eq!(default.apply_min_confidence, 90);
     for kind in super::nightly_tasks::TASK_KINDS {
         assert_eq!(
             dreamer.schedules.get(kind).map(String::as_str),
@@ -1177,6 +1180,51 @@ fn absent_and_empty_keeper_projects_stay_distinct_through_managed_settings() {
         assert_eq!(tier.value().pointer(path), expected.as_ref());
         let settings = super::dreamer_settings(Some(tier.value())).unwrap();
         assert_eq!(settings.keeper_runs_for("a-project"), expected.is_none());
+    }
+}
+
+#[test]
+fn apply_min_confidence_values_reach_the_keeper() {
+    for (value, expected) in [
+        (json!(0), 0),
+        (json!(90), 90),
+        (json!(95), 95),
+        (json!(100), 100),
+        (json!(101), 101),
+    ] {
+        let user = json!({"dreamer":{"tasks":{"keeper":{"apply_min_confidence":value}}}});
+        assert!(super::convert::convert_0_49(&user).0.is_empty());
+        review(user.clone()).unwrap_or_else(|refusal| panic!("{value}: {refusal}"));
+        let tier = super::UserTier::from_file(user, std::path::Path::new("user.jsonc"));
+        let settings = super::dreamer_settings(Some(tier.value())).unwrap();
+        assert_eq!(settings.apply_min_confidence, expected, "{value}");
+    }
+}
+
+#[test]
+fn out_of_range_apply_min_confidence_keeps_90_and_warns() {
+    for invalid in [
+        json!(102),
+        json!(1000),
+        json!(-1),
+        json!(95.5),
+        json!("high"),
+        Value::Null,
+    ] {
+        let user = json!({"dreamer":{"tasks":{"keeper":{"apply_min_confidence":invalid}}}});
+        assert!(review(user.clone()).is_err(), "{invalid}");
+        let (edits, _) = super::convert::convert_0_49(&user);
+        assert!(!edits.is_empty(), "{invalid}: the converter keeps it");
+        let (settings, logs) = crate::test_log::logged(|| {
+            let tier = super::UserTier::from_file(user, std::path::Path::new("user.jsonc"));
+            super::dreamer_settings(Some(tier.value())).unwrap()
+        });
+        assert_eq!(settings.apply_min_confidence, 90, "{invalid}");
+        assert!(logs.lines().any(|line| {
+            line.trim_start().starts_with("WARN ") && line.contains(
+                "ck-mc: dreamer.tasks.keeper.apply_min_confidence is not a whole number from 0 to 101; the default of 90 applies",
+            )
+        }), "{invalid}: {logs}");
     }
 }
 

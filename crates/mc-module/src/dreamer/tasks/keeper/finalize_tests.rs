@@ -140,7 +140,29 @@ impl Fixture {
     }
 
     fn finish(&self, key: &Key) {
-        session(&self.db, key, policy(&|_| true)).unwrap();
+        self.finish_with(
+            key,
+            crate::dreamer::engine::Settings::default().apply_min_confidence,
+        );
+    }
+
+    fn finish_with(&self, key: &Key, apply_min_confidence: u64) {
+        static READER: std::sync::LazyLock<Reader> = std::sync::LazyLock::new(|| {
+            Reader::for_profile(&crate::memory_profile::bundled_swe().unwrap())
+        });
+        session(
+            &self.db,
+            key,
+            Policy {
+                reader: &READER,
+                branches: &[],
+                listed: &|_| true,
+                today: today(),
+                now: NOW,
+                apply_min_confidence,
+            },
+        )
+        .unwrap();
     }
 }
 
@@ -154,6 +176,8 @@ fn policy(listed: &dyn Fn(&str) -> bool) -> Policy<'_> {
         listed,
         today: today(),
         now: NOW,
+        apply_min_confidence:
+            crate::dreamer::engine::Settings::default().apply_min_confidence,
     }
 }
 
@@ -253,6 +277,93 @@ fn confidence_boundary_records_every_verdict_and_only_changes_write_history() {
     assert_eq!(change.1["until"], "Next release is shipped");
     assert_eq!(change.1["decision_key"], "dream-run:61:keeper:0:15");
     assert_eq!(change.1["evidence"]["route"]["model"], "keeper-test");
+}
+
+#[test]
+fn apply_min_confidence_defaults_to_90() {
+    assert_eq!(
+        crate::dreamer::engine::Settings::default().apply_min_confidence,
+        90
+    );
+}
+
+#[test]
+fn apply_min_confidence_101_proposes_every_row_changing_verdict() {
+    let f = Fixture::new();
+    for id in 1..=6 {
+        f.memory(
+            id,
+            "swe:architecture",
+            &format!("Memory text {id}."),
+        );
+    }
+    let key = f.start(
+        63,
+        &[
+            verdict(1, "retire", 100),
+            text(2, "rewrite", 100, "Replacement of 2 now."),
+            into(3, 5, 100),
+            verdict(4, "keep", 100),
+            verdict(6, "unsure", 100),
+        ],
+    );
+    f.finish_with(&key, 101);
+    // Every row-changing verdict becomes a proposal, whatever its
+    // confidence; keep and unsure still apply.
+    for id in [1, 2, 3] {
+        assert_eq!(f.receipt(&key, id), "proposed", "{id}");
+        assert_eq!(f.row(id).revision, 1);
+    }
+    for id in [4, 6] {
+        assert_eq!(f.receipt(&key, id), "applied", "{id}");
+    }
+    assert_eq!(f.history_count(), 0);
+    let proposals: Vec<Value> = f
+        .list()
+        .into_iter()
+        .filter(|(kind, _)| kind == "proposal")
+        .map(|(_, item)| item)
+        .collect();
+    assert_eq!(proposals.len(), 3);
+    for item in proposals {
+        assert_eq!(item["reason"], "applying by itself is off");
+    }
+}
+
+#[test]
+fn apply_min_confidence_95_splits_at_the_threshold() {
+    let f = Fixture::new();
+    for id in 1..=3 {
+        f.memory(
+            id,
+            "swe:architecture",
+            &format!("Memory text {id}."),
+        );
+    }
+    let key = f.start(
+        64,
+        &[
+            text(1, "rewrite", 94, "Replacement of 1 now."),
+            text(2, "rewrite", 95, "Replacement of 2 now."),
+            text(3, "rewrite", 100, "Replacement of 3 now."),
+        ],
+    );
+    f.finish_with(&key, 95);
+    assert_eq!(f.receipt(&key, 1), "proposed");
+    assert_eq!(f.receipt(&key, 2), "applied");
+    assert_eq!(f.receipt(&key, 3), "applied");
+    assert_eq!(f.row(1).content, "Memory text 1.");
+    assert_eq!(f.row(2).content, "Replacement of 2 now.");
+    assert_eq!(f.row(3).content, "Replacement of 3 now.");
+    let proposals: Vec<Value> = f
+        .list()
+        .into_iter()
+        .filter(|(kind, _)| kind == "proposal")
+        .map(|(_, item)| item)
+        .collect();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0]["id"], 1);
+    assert_eq!(proposals[0]["reason"], "confidence below 95");
 }
 
 #[test]

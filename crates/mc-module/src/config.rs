@@ -334,7 +334,7 @@ pub(crate) struct ToolOptions<'a> {
 /// `dreamer.tasks.<kind>.schedule`, plus `dreamer.projects`, the project ids
 /// it runs for (every project when absent), and `dreamer.branches`, each
 /// project's live branches besides its default branch. The keeper also has
-/// its own project list. Only the user's file is read: a project's file
+/// its own project list and apply threshold. Only the user's file is read: a project's file
 /// can't start background runs or raise the token budget on this computer.
 fn dreamer_settings(user: Option<&Value>) -> Option<crate::dreamer::engine::Settings> {
     dreamer_enabled(user).then(|| read_dreamer_settings(user))
@@ -345,6 +345,7 @@ fn read_dreamer_settings(user: Option<&Value>) -> crate::dreamer::engine::Settin
     let mut settings = crate::dreamer::engine::Settings {
         projects: dreamer_projects(dreamer),
         keeper_projects: keeper_projects(dreamer),
+        apply_min_confidence: keeper_apply_min_confidence(dreamer),
         ..Default::default()
     };
     if let Some(budget) = dreamer
@@ -433,6 +434,27 @@ fn keeper_projects(dreamer: Option<&Value>) -> Option<Vec<String>> {
         );
     }
     Some(listed.unwrap_or_default())
+}
+
+/// The confidence a row-changing keeper verdict needs to apply itself.
+/// Absent means the default; a value outside 0 to 101 is refused with a
+/// warning and the default applies.
+fn keeper_apply_min_confidence(dreamer: Option<&Value>) -> u64 {
+    let default = crate::dreamer::engine::DEFAULT_KEEPER_APPLY_MIN_CONFIDENCE;
+    let Some(value) = dreamer.and_then(|dreamer| {
+        dreamer.pointer("/tasks/keeper/apply_min_confidence")
+    }) else {
+        return default;
+    };
+    match integer(value).filter(|confidence| *confidence <= 101) {
+        Some(confidence) => confidence,
+        None => {
+            tracing::warn!(
+                "ck-mc: dreamer.tasks.keeper.apply_min_confidence is not a whole number from 0 to 101; the default of 90 applies"
+            );
+            default
+        }
+    }
 }
 
 fn dreamer_enabled(user: Option<&Value>) -> bool {

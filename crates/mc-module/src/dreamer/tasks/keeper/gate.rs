@@ -258,6 +258,10 @@ pub(crate) enum TextError {
     Duplicate(i64),
 }
 
+/// Why a row-changing verdict becomes a proposal instead of applying
+/// itself. The keeper applies a verdict itself only when its confidence
+/// reaches `apply_min_confidence` (`dreamer.tasks.keeper.apply_min_confidence`,
+/// 101 proposes everything); the other rules below are unchanged.
 pub(super) fn proposal_reason(
     conn: &Connection,
     verdict: &Verdict,
@@ -266,35 +270,38 @@ pub(super) fn proposal_reason(
     shown: &[Line],
     current: Option<&Lines>,
     today: NaiveDate,
-) -> rusqlite::Result<Option<&'static str>> {
+    apply_min_confidence: u64,
+) -> rusqlite::Result<Option<String>> {
     if !verdict.kind.changes_row() {
         return Ok(None);
     }
-    let reason = if verdict.confidence < 90 {
-        "confidence below 90"
+    let reason = if apply_min_confidence > 100 {
+        "applying by itself is off".to_owned()
+    } else if (verdict.confidence as u64) < apply_min_confidence {
+        format!("confidence below {apply_min_confidence}")
     } else if verdict.kind == Kind::Merge && verdict.new_text.is_some() {
-        "merge changes survivor text"
+        "merge changes survivor text".to_owned()
     } else if verdict.kind.changes_text()
         && directive_shaped_rule(&source.memory.category_id, &source.memory.content)
     {
-        "directive-shaped project rule"
+        "directive-shaped project rule".to_owned()
     } else if verdict.kind == Kind::Rewrite
         && verdict.new_text.as_deref().is_some_and(|new| {
             js_trim(new).encode_utf16().count() * 2
                 < js_trim(&source.memory.content).encode_utf16().count()
         })
     {
-        "rewrite drops more than half the text"
+        "rewrite drops more than half the text".to_owned()
     } else if !covered(source, shown, current) {
-        "session did not show the memory's live lines"
+        "session did not show the memory's live lines".to_owned()
     } else if survivor.is_some_and(|row| row.open_proposal) {
-        "survivor already has an open proposal"
+        "survivor already has an open proposal".to_owned()
     } else if matches!(verdict.kind, Kind::Merge | Kind::Retire)
         && survived_today(conn, verdict.id, today)?
     {
-        "memory already survived a merge today"
+        "memory already survived a merge today".to_owned()
     } else if was_undone(conn, &source.memory, verdict.kind)? {
-        "previous keeper change was undone or supplied the current text"
+        "previous keeper change was undone or supplied the current text".to_owned()
     } else {
         return Ok(None);
     };

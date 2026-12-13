@@ -97,6 +97,10 @@ pub struct Settings {
     /// Restrict the keeper to these projects. `None` follows the dreamer;
     /// an empty list switches the keeper off.
     pub keeper_projects: Option<Vec<String>>,
+    /// The confidence a row-changing keeper verdict needs to apply itself,
+    /// 0 to 101. Below it the verdict becomes a proposal; 101 proposes
+    /// every row-changing verdict.
+    pub apply_min_confidence: u64,
     /// Each project's live branches besides its default branch, by project
     /// id: the other lines of the project that people run, such as a
     /// release line kept beside the main one. `verify` never rewrites or
@@ -112,6 +116,7 @@ impl Default for Settings {
             budget_tokens: DEFAULT_BUDGET_TOKENS,
             projects: None,
             keeper_projects: None,
+            apply_min_confidence: DEFAULT_KEEPER_APPLY_MIN_CONFIDENCE,
             branches: HashMap::new(),
         }
     }
@@ -126,6 +131,11 @@ impl Default for Settings {
 /// stops a runaway run. `dreamer.maxTokens` in the person's settings replaces
 /// it.
 pub const DEFAULT_BUDGET_TOKENS: u64 = 20_000_000;
+
+/// The confidence a row-changing keeper verdict needs before it applies
+/// itself (`dreamer.tasks.keeper.apply_min_confidence`), 0 to 101.
+/// 101 proposes every row-changing verdict.
+pub const DEFAULT_KEEPER_APPLY_MIN_CONFIDENCE: u64 = 90;
 
 /// Each task kind's default schedule. A kind not listed has no default.
 const DEFAULT_SCHEDULES: &[(&str, &str)] = &[
