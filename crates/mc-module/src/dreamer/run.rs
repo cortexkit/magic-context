@@ -680,6 +680,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     &model,
                     window,
                     output_tokens,
+                    deadline,
                 )
                 .await
             {

@@ -27,6 +27,8 @@
 //! (`code.read/v1`) and offers nothing that changes the project is chosen.
 //! Without one, a task that reads code does not run.
 
+mod provider_wait;
+
 use cortexkit_role_compaction::read::SessionRef;
 use cortexkit_role_tool_provider::catalog::{
     check_presets, composition_digest, serves_call_mode, system_text_digest, CatalogAnswer,
@@ -34,6 +36,7 @@ use cortexkit_role_tool_provider::catalog::{
 };
 use cortexkit_role_tool_provider::CallMode;
 use serde_json::{json, Value};
+use tokio::time::Instant;
 
 use crate::client::{Child, RunnerClient};
 
@@ -61,17 +64,23 @@ pub(super) async fn sidekick_tool<C: RunnerClient>(
     client: &C,
     child: &Child,
     default_root: Option<&str>,
+    deadline: Instant,
 ) -> Result<Sidekick, String> {
     let error = |reason: &str| format!("sidekick unavailable from {SIDEKICK_PROVIDER}: {reason}");
+    let available = |providers: &[String]| providers.iter().any(|id| id == SIDEKICK_PROVIDER);
     let providers = client
         .tool_providers()
         .await
         .map_err(|e| error(&format!("listing tool providers failed: {e}")))?;
-    if !providers
-        .iter()
-        .any(|provider| provider == SIDEKICK_PROVIDER)
-    {
-        return Err(error("not installed or not ready as a tool provider"));
+    if !available(&providers) {
+        provider_wait::retry(
+            client,
+            Some(SIDEKICK_PROVIDER),
+            Some(deadline),
+            error("not installed or not ready as a tool provider"),
+            |providers| std::future::ready(available(&providers).then_some(())),
+        )
+        .await?;
     }
     let listing = client
         .tool_catalog(child, SIDEKICK_PROVIDER, None)
@@ -249,9 +258,37 @@ pub(crate) async fn select_reader<C: RunnerClient>(
     client: &C,
     root: &str,
 ) -> Result<String, String> {
-    let mut candidates = client.tool_providers().await.map_err(|error| {
+    select_reader_before(client, root, None).await
+}
+
+pub(super) async fn select_reader_before<C: RunnerClient>(
+    client: &C,
+    root: &str,
+    deadline: Option<Instant>,
+) -> Result<String, String> {
+    let candidates = client.tool_providers().await.map_err(|error| {
         format!("no code-reading tools: listing the tool providers failed: {error}")
     })?;
+    let child = &Child {
+        session: SessionRef::new(crate::MODULE_ID, SELECT_HARNESS, SELECT_SESSION),
+        project_root: Some(root.to_owned()),
+    };
+    match select_ready_reader(client, child, candidates).await {
+        Ok(reader) => Ok(reader),
+        Err(error) => {
+            provider_wait::retry(client, None, deadline, error, |providers| async move {
+                select_ready_reader(client, child, providers).await.ok()
+            })
+            .await
+        }
+    }
+}
+
+async fn select_ready_reader<C: RunnerClient>(
+    client: &C,
+    child: &Child,
+    mut candidates: Vec<String>,
+) -> Result<String, String> {
     candidates.retain(|module| module != crate::MODULE_ID);
     candidates.sort();
     candidates.dedup();
@@ -261,13 +298,9 @@ pub(crate) async fn select_reader<C: RunnerClient>(
             cortexkit_role_tool_provider::PROVIDES
         ));
     }
-    let child = Child {
-        session: SessionRef::new(crate::MODULE_ID, SELECT_HARNESS, SELECT_SESSION),
-        project_root: Some(root.to_owned()),
-    };
     let mut passed_over = Vec::new();
     for candidate in candidates {
-        match client.tool_catalog(&child, &candidate, None).await {
+        match client.tool_catalog(child, &candidate, None).await {
             Ok(listing) if listing.lists_preset(reader_preset()) => {}
             Ok(_) => {
                 passed_over.push(format!("{candidate} serves no {} preset", reader_preset()));
@@ -279,7 +312,7 @@ pub(crate) async fn select_reader<C: RunnerClient>(
             }
         }
         match client
-            .tool_catalog(&child, &candidate, Some(reader_preset()))
+            .tool_catalog(child, &candidate, Some(reader_preset()))
             .await
         {
             Ok(answer) => match reader_tools(&candidate, &answer) {
@@ -356,3 +389,7 @@ fn composition(tools: &[ReaderTool], provider: &str, module_id: &str) -> Result<
 #[cfg(test)]
 #[path = "plan_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "plan/provider_wait_tests.rs"]
+mod provider_wait_tests;

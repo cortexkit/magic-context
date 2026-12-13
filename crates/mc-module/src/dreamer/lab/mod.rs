@@ -565,7 +565,7 @@ impl Lab {
             .ok_or_else(|| run::LabEnd::Refused("session root must be UTF-8".into()))?;
         let reader = if self.spec.tools.contains(&Tool::Reader) {
             Some(
-                plan::select_reader(client, root)
+                plan::select_reader_before(client, root, Some(deadline))
                     .await
                     .map_err(run::LabEnd::Refused)?,
             )
@@ -626,6 +626,7 @@ impl Lab {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn prepare<C: RunnerClient>(
         self: &Arc<Self>,
         client: &C,
@@ -634,6 +635,7 @@ impl Lab {
         model: &ModelRef,
         window: Window,
         output_tokens: u64,
+        deadline: tokio::time::Instant,
     ) -> Result<Prepared, String> {
         let mut tools: BTreeMap<String, bool> = OWN_NAMES
             .into_iter()
@@ -684,7 +686,7 @@ impl Lab {
                 .single_checkout()
                 .map(sidekick_checkout)
                 .transpose()?;
-            let sidekick = plan::sidekick_tool(client, child, default_root).await?;
+            let sidekick = plan::sidekick_tool(client, child, default_root, deadline).await?;
             if tools.insert(sidekick.tool.name.clone(), true) == Some(true)
                 || providers.contains_key(plan::SIDEKICK_PROVIDER)
             {

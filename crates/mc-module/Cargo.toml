@@ -54,6 +54,7 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["process"] }
 subc-client-rs = { workspace = true }
+subc-control = { workspace = true }
 subc-config = { workspace = true, optional = true }
 subc-jsonc = { version = "=0.1.5", optional = true }
 subc-protocol = { workspace = true }
@@ -144,7 +145,6 @@ cortexkit-bus-inmemory = "=0.4.1"
 subc-daemon = { workspace = true }
 subc-config = { workspace = true }
 subc-jsonc = "=0.1.5"
-subc-control = { workspace = true }
 subc-transport = { workspace = true }
 cortexkit-test-support = "=0.1.14"
 # The SDK's in-process stand-in daemon (`ModuleHarness`), so a test can send a

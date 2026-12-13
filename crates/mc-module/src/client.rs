@@ -208,6 +208,13 @@ pub trait RunnerClient: Send + Sync + 'static {
     fn tool_providers(&self) -> impl Future<Output = Result<Vec<String>, ClientError>> + Send {
         async { Ok(Vec::new()) }
     }
+    /// A separate catalog read for dreamer tool discovery after the ready
+    /// set could not supply a tool. Entries may be unready or unverified.
+    fn tool_provider_catalog(
+        &self,
+    ) -> impl Future<Output = Result<Vec<subc_client_rs::CatalogEntry>, ClientError>> + Send {
+        async { Ok(Vec::new()) }
+    }
     /// Module `provider`'s `tool.catalog` answer in the child's project
     /// folder, for `preset` or, with `None`, for a request without one
     /// (whose answer lists the presets the provider serves). Fetched under

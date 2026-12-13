@@ -126,6 +126,9 @@ pub(crate) struct Client {
     /// The modules the daemon lists as tool providers, in the order it
     /// lists them.
     pub(crate) providers: Vec<&'static str>,
+    /// Full catalog replies in order, repeating the last reply thereafter.
+    pub(crate) provider_snapshots: Mutex<VecDeque<Vec<subc_client_rs::CatalogEntry>>>,
+    pub(crate) provider_snapshot_reads: Mutex<Vec<tokio::time::Instant>>,
     /// Every listed provider's reader catalog, as (tool, capabilities), or
     /// why it isn't there, unless `catalogs` names the provider.
     pub(crate) catalog: Catalog,
@@ -193,6 +196,8 @@ impl Client {
             route_script: Mutex::default(),
             plans: Vec::new(),
             providers: vec!["aft"],
+            provider_snapshots: Mutex::default(),
+            provider_snapshot_reads: Mutex::default(),
             catalog: Err("no reader in this test"),
             catalogs: Vec::new(),
             no_reader_preset: Vec::new(),
@@ -309,6 +314,20 @@ impl RunnerClient for Client {
     }
     async fn tool_providers(&self) -> Result<Vec<String>, ClientError> {
         Ok(self.providers.iter().map(|id| (*id).to_owned()).collect())
+    }
+    async fn tool_provider_catalog(
+        &self,
+    ) -> Result<Vec<subc_client_rs::CatalogEntry>, ClientError> {
+        self.provider_snapshot_reads
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
+        let mut snapshots = self.provider_snapshots.lock().unwrap();
+        Ok(if snapshots.len() > 1 {
+            snapshots.pop_front().unwrap()
+        } else {
+            snapshots.front().cloned().unwrap_or_default()
+        })
     }
     async fn tool_catalog(
         &self,

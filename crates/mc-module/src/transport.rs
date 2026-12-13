@@ -834,6 +834,15 @@ impl SubcRunnerClient {
         })
     }
 
+    async fn catalog_modules(&self) -> Result<Vec<subc_client_rs::CatalogEntry>, String> {
+        let consumer = self.consumer().await?;
+        let catalog = consumer
+            .on_wire(|consumer| async move { consumer.catalog_list().await })
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(catalog.modules)
+    }
+
     /// Runner discovery and Thalamus's import lists live on the management
     /// surface before the installed chat has a serving plan.
     pub(crate) async fn import_management(
@@ -1187,6 +1196,12 @@ impl RunnerClient for SubcRunnerClient {
         self.ready_participants(cortexkit_role_tool_provider::PROVIDES)
             .await
             .map_err(ClientError::new)
+    }
+
+    async fn tool_provider_catalog(
+        &self,
+    ) -> Result<Vec<subc_client_rs::CatalogEntry>, ClientError> {
+        self.catalog_modules().await.map_err(ClientError::new)
     }
 
     async fn tool_catalog(
@@ -1686,14 +1701,9 @@ impl RunnerClient for SubcRunnerClient {
     /// ready and nonce-verified. `resolve_providers` matches the claim
     /// alone, and would list a module the daemon would not open a route to.
     async fn ready_participants(&self, capability: &str) -> Result<Vec<String>, String> {
-        let consumer = self.consumer().await?;
-        let catalog = consumer
-            .on_wire(|consumer| async move { consumer.catalog_list().await })
-            .await
-            .map_err(|error| format!("{error:?}"))?;
+        let modules = self.catalog_modules().await?;
         Ok(crate::agent_data::service::ready_participants(
-            &catalog.modules,
-            capability,
+            &modules, capability,
         ))
     }
 
