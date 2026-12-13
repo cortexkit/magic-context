@@ -15,6 +15,7 @@ import {
 import { BoundedSessionMap } from "@magic-context/core/shared/bounded-session-map";
 import { sessionLog } from "@magic-context/core/shared/logger";
 import { isTransientSqliteError } from "@magic-context/core/shared/sqlite";
+import { rememberSubagentParent } from "./subagent-scope";
 
 /** Sessions whose first observation did not require a write or is already durable. */
 const checkedSessions = new BoundedSessionMap<true>(1000);
@@ -59,6 +60,10 @@ export function recordPiSpawnedSession(
 	deferUntilAdmission = false,
 ): void {
 	if (checkedSessions.has(sessionId)) return;
+	// pi records a pi-subagents child in a `pi-subagents:parent` custom entry.
+	// Remembering it here (before anything else looks at the session) is what
+	// makes the child share its parent's memory board and lose the board tools.
+	rememberSubagentParent(sessionId, ctx);
 	const identity =
 		pendingIdentities.get(sessionId) ??
 		(readAgentKind(ctx) === "sub" ? spawnedIdentity : undefined);

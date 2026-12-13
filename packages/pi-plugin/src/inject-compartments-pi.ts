@@ -121,6 +121,7 @@ import {
 } from "@magic-context/core/shared/write-transaction-timing";
 import { planPiHistoryCut } from "./pi-history-cut";
 import { resolvePiStableId, SYNTH_USER_ID_PREFIX } from "./read-session-pi";
+import { memoryScopeSessionId } from "./subagent-scope";
 import {
 	isPiSystemEntry,
 	type PiSystemEntry,
@@ -634,12 +635,18 @@ function memoryProjectPath(state: PiM0M1State): string | undefined {
 	return state.memoryEnabled === false ? undefined : state.projectIdentity;
 }
 
-/** Hide the memories that belong to other worklines for a workline-bound session. */
+/**
+ * Hide the memories that belong to other worklines for a workline-bound session.
+ * A subagent shares its parent's board, so it resolves the parent's binding.
+ */
 function filterMemoriesForWorklinePi(
 	state: PiM0M1State,
 	memories: Memory[],
 ): Memory[] {
-	const bound = resolveBoundWorkline(state.projectIdentity, state.sessionId);
+	const bound = resolveBoundWorkline(
+		state.projectIdentity,
+		memoryScopeSessionId(state.sessionId),
+	);
 	if (!bound) return memories;
 	const visible = createWorklineVisibility(bound);
 	return memories.filter(visible);
@@ -1519,7 +1526,7 @@ export function renderM0Pi(
 	// happens BEFORE the budget trim so a hidden memory never spends budget.
 	const boundWorkline = resolveBoundWorkline(
 		state.projectIdentity,
-		state.sessionId,
+		memoryScopeSessionId(state.sessionId),
 	);
 	const allMemories = filterMemoriesForWorklinePi(state, allMemoriesUnfiltered);
 	const worklineHiddenCount =

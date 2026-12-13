@@ -11,6 +11,7 @@ import {
 	executeCtxWorkline,
 } from "@magic-context/core/tools/ctx-workline/tools";
 import { type Static, Type } from "typebox";
+import { subagentToolRefusal } from "../subagent-scope";
 
 const ParamsSchema = Type.Object(
 	{
@@ -74,6 +75,18 @@ export function createCtxWorklineTool(
 			return args as CtxWorklineParams;
 		},
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const worklineSessionId = ctx.sessionManager.getSessionId();
+			const subagentRefusal = subagentToolRefusal(
+				worklineSessionId,
+				ctx,
+				"ctx_workline",
+			);
+			if (subagentRefusal)
+				return {
+					content: [{ type: "text" as const, text: subagentRefusal }],
+					details: undefined,
+					isError: true,
+				};
 			// The same resolver ctx_memory files memories under, so the lane is keyed
 			// by the identity the rows have — never by the working directory.
 			const projectPath = deps.resolveProjectPath?.(ctx.cwd);
@@ -91,7 +104,7 @@ export function createCtxWorklineTool(
 			}
 			const text = await executeCtxWorkline(deps, params as CtxWorklineArgs, {
 				projectPath,
-				sessionId: ctx.sessionManager.getSessionId(),
+				sessionId: worklineSessionId,
 			});
 			return {
 				content: [{ type: "text" as const, text }],

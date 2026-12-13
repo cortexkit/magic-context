@@ -46,6 +46,7 @@ import {
 } from "@magic-context/core/tools/ctx-search/date-range";
 import { unwrapImitatedReducedArgs } from "@magic-context/core/tools/unwrap-imitated-reduced-args";
 import { type Static, Type } from "typebox";
+import { subagentToolRefusal } from "../subagent-scope";
 
 const DEFAULT_LIMIT = 10;
 
@@ -171,6 +172,13 @@ export function createCtxSearchTool(
 			}
 
 			const sessionId = ctx.sessionManager.getSessionId();
+			const subagentRefusal = subagentToolRefusal(sessionId, ctx, "ctx_search");
+			if (subagentRefusal)
+				return {
+					content: [{ type: "text" as const, text: subagentRefusal }],
+					details: undefined,
+					isError: true,
+				};
 			const projectIdentity = resolveProject(ctx.cwd);
 			if (!projectIdentity) {
 				return {

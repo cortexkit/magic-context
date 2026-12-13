@@ -61,6 +61,7 @@ import {
 } from "@magic-context/core/tools/ctx-note/render";
 import { unwrapImitatedReducedArgs } from "@magic-context/core/tools/unwrap-imitated-reduced-args";
 import { type Static, Type } from "typebox";
+import { subagentToolRefusal } from "../subagent-scope";
 
 const FILTER_VALUES = [
 	"active",
@@ -317,6 +318,8 @@ export function createCtxNoteTool(
 				return err(SMART_NOTES_DISABLED_REPLY);
 			}
 			const sessionId = ctx.sessionManager.getSessionId();
+			const subagentRefusal = subagentToolRefusal(sessionId, ctx, "ctx_note");
+			if (subagentRefusal) return err(subagentRefusal);
 			const dreamerEnabled =
 				deps.resolveDreamerEnabled?.(ctx) ?? deps.dreamerEnabled;
 			// Infer write only on NON-EMPTY content. GPT-family models fill every

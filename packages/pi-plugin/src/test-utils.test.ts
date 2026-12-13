@@ -208,6 +208,12 @@ export function fakeContext(
 	 * the unmapped-slot fallback path.
 	 */
 	messages?: PiMessage[],
+	/**
+	 * Session entries as pi's `sessionManager.getEntries()` reports them. Used
+	 * to give a fake context the `pi-subagents:parent` custom entry that marks
+	 * a subagent session.
+	 */
+	entries: Array<Record<string, unknown>> = [],
 ) {
 	return {
 		cwd,
@@ -216,6 +222,7 @@ export function fakeContext(
 		ui: { notify: () => undefined },
 		sessionManager: {
 			getSessionId: () => sessionId,
+			getEntries: () => entries,
 			getBranch: () =>
 				entryIds.map((id, index) => ({
 					type: "message",

@@ -82,6 +82,7 @@ import {
 	resolveBoundWorkline,
 	worklineOwningMemory,
 } from "@magic-context/core/features/magic-context/session-worklines";
+import { subagentToolRefusal } from "../subagent-scope";
 
 /**
  * The one lane every memory belongs to, or null when they do not share a lane
@@ -590,6 +591,8 @@ export function createCtxMemoryTool(
 				);
 			}
 			const sessionId = ctx.sessionManager.getSessionId();
+			const subagentRefusal = subagentToolRefusal(sessionId, ctx, "ctx_memory");
+			if (subagentRefusal) return err(subagentRefusal);
 			// The categories this session may write: the default five, plus its own
 			// lane's five when it is bound to a workline.
 			const boundWorklineForCategories = dreamerAllowed

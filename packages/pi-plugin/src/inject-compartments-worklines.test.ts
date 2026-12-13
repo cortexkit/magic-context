@@ -15,6 +15,7 @@ import {
 	injectM0M1Pi,
 	renderM0Pi,
 } from "./inject-compartments-pi";
+import { forgetSubagentParent, rememberSubagentParent } from "./subagent-scope";
 import { createTestDb, textOf, userMessage } from "./test-utils.test";
 
 const FIVE = ["ALPHA", "BETA", "GAMMA", "DELTA", "EPSILON"];
@@ -166,6 +167,35 @@ describe("renderM0Pi workline filtering", () => {
 			expect(m0).toContain("<memory-workline>");
 			expect(m0).toContain("workline 'three'");
 			expect(m0).not.toContain("fact owned by lane one");
+		} finally {
+			teardown(db);
+		}
+	});
+
+	it("a subagent renders its parent's lane, not the whole project board", () => {
+		const { db, render } = setup();
+		try {
+			// ses-two's subagent: the child id has no binding of its own.
+			rememberSubagentParent("ses-two-child", {
+				sessionManager: {
+					getEntries: () => [
+						{
+							type: "custom",
+							customType: "pi-subagents:parent",
+							data: { parentSessionId: "ses-two" },
+						},
+					],
+				},
+			});
+			try {
+				const child = render("ses-two-child");
+				expect(child).toContain("<memory-workline>");
+				expect(child).toContain("workline 'two'");
+				expect(child).toContain("fact owned by lane two");
+				expect(child).not.toContain("fact owned by lane one");
+			} finally {
+				forgetSubagentParent("ses-two-child");
+			}
 		} finally {
 			teardown(db);
 		}
