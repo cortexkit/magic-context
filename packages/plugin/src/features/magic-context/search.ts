@@ -1208,6 +1208,21 @@ async function searchMemories(args: {
         queryModelId: args.queryModelId,
         workspace: args.workspace,
     });
+    // unicode61 keeps an unspaced CJK run in one token. Only supplement explicit
+    // lookups, after choosing semantic candidates from the original FTS hits.
+    // Reuse the scoped, date-filtered rows; never interpret the query as a pattern.
+    const term = args.query.trim();
+    if (
+        args.explicitSearch &&
+        ftsScores.size < FTS_SEMANTIC_CANDIDATE_LIMIT &&
+        /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{2,8}$/u.test(term)
+    ) {
+        for (const memory of memories) {
+            if (ftsScores.has(memory.id) || !memory.content.includes(term)) continue;
+            ftsScores.set(memory.id, 1 / (ftsScores.size + 1));
+            if (ftsScores.size >= FTS_SEMANTIC_CANDIDATE_LIMIT) break;
+        }
+    }
     const semanticScores = await getSemanticScores({
         db: args.db,
         projectPath: args.projectPath,

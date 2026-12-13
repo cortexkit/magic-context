@@ -424,6 +424,66 @@ describe("unifiedSearch", () => {
         expect(getMemoryById(db, memory.id)?.retrievalCount).toBe(1);
     });
 
+    it("adds short CJK literals after exact FTS hits only for explicit memory search", async () => {
+        const projectPath = "/repo/cjk";
+        const add = (content: string, project = projectPath) =>
+            insertMemory(db, { projectPath: project, category: "NAMING", content }).id;
+        const literal = add("更新后先重启服务再检查");
+        const exact = add("重启");
+        const expired = add("重启这个过期条目");
+        const outside = add("旧的重启策略");
+        add("其他工程重启记录", "/repo/other");
+        db.prepare("UPDATE memories SET expires_at = 1 WHERE id = ?").run(expired);
+        db.prepare("UPDATE memories SET created_at = 1 WHERE id = ?").run(outside);
+        const search = async (query: string, options: UnifiedSearchOptions = {}) => {
+            const hits = await unifiedSearch(db, "session-1", projectPath, query, {
+                sources: ["memory"],
+                memoryEnabled: true,
+                embeddingEnabled: false,
+                explicitSearch: true,
+                countRetrievals: false,
+                from: 2,
+                ...options,
+            });
+            return hits.filter((hit) => hit.source === "memory").map((hit) => hit.memoryId);
+        };
+        expect(await search("重启")).toEqual([exact, literal]);
+        expect(await search("重启", { limit: 1 })).toEqual([exact]);
+        expect(await search("重启", { visibleMemoryIds: new Set([exact]) })).toEqual([literal]);
+        expect(await search("重启", { explicitSearch: false })).toEqual([exact]);
+        expect(await search("更新%")).toEqual([]);
+        expect(await search("重")).toEqual([]);
+        for (const term of ["かな", "カナ", "검색"]) {
+            const id = add(`前文${term}後文`);
+            expect(await search(term)).toEqual([id]);
+        }
+        add("prefixcacheSuffix and src/file.tsx and pre重启_task");
+        for (const query of ["cache", "src/file.ts", "重启_tas", "更新 服务"]) {
+            expect(await search(query)).toEqual(await search(query, { explicitSearch: false }));
+        }
+    });
+
+    it("keeps semantic-only candidates when the CJK literal is the only lexical hit", async () => {
+        const projectPath = "/repo/semantic-cjk";
+        const snapshot = registerEmbeddingProject(db, projectPath);
+        const ids = ["执行回滚前检查", "recover the previous build"].map(
+            (content) => insertMemory(db, { projectPath, category: "NAMING", content }).id,
+        );
+        saveEmbedding(db, ids[1], new Float32Array([1, 0]), snapshot.modelId);
+        queryEmbedding = new Float32Array([1, 0]);
+        const results = await unifiedSearch(db, "session-1", projectPath, "回滚", {
+            sources: ["memory"],
+            explicitSearch: true,
+            memoryEnabled: true,
+            embeddingEnabled: true,
+            embedQuery,
+            isEmbeddingRuntimeEnabled,
+            countRetrievals: false,
+        });
+        const found = results.filter((hit) => hit.source === "memory").map((hit) => hit.memoryId);
+        expect(new Set(found)).toEqual(new Set(ids));
+    });
+
     it("filters ctx_search workspace memory candidates and FTS hits by shared categories", async () => {
         db.exec(`
             INSERT INTO workspaces (id, name, share_categories, created_at, updated_at)
@@ -439,13 +499,13 @@ describe("unifiedSearch", () => {
         const foreignShared = insertMemory(db, {
             projectPath: "git:foreign",
             category: "CONSTRAINTS",
-            content: "foreign constraint needle",
+            content: "foreign constraint needle 共享规则示例",
         });
         db.prepare("UPDATE memories SET shareable = 1 WHERE id = ?").run(foreignShared.id);
         const foreignHidden = insertMemory(db, {
             projectPath: "git:foreign",
             category: "NAMING",
-            content: "foreign naming needle",
+            content: "foreign naming needle 隐藏规则示例",
         });
 
         const results = await unifiedSearch(db, "ses-1", "git:own", "needle", {
@@ -461,6 +521,16 @@ describe("unifiedSearch", () => {
             .sort((left, right) => left - right);
         expect(memoryIds).toEqual([own.id, foreignShared.id]);
         expect(memoryIds).not.toContain(foreignHidden.id);
+
+        const cjk = await unifiedSearch(db, "ses-1", "git:own", "规则", {
+            memoryEnabled: true,
+            embeddingEnabled: false,
+            explicitSearch: true,
+            sources: ["memory"],
+        });
+        expect(cjk.filter((hit) => hit.source === "memory").map((hit) => hit.memoryId)).toEqual([
+            foreignShared.id,
+        ]);
     });
 
     it("fails closed for malformed workspace share categories during memory search", async () => {
