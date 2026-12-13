@@ -482,7 +482,7 @@ pub(crate) fn shown(proposal: &Proposal) -> Value {
 }
 
 #[cfg(test)]
-#[path = "tests.rs"]
+#[path = "proposal_tests.rs"]
 pub(crate) mod tests;
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 use std::sync::atomic::AtomicUsize;
 
 use super::*;
-use crate::docs_proposals::tests::proposed;
+use crate::docs_proposals::tests::{flow_read, proposed};
 use crate::dreamer::tasks::maintain_docs::tests::PROJECT;
 
 /// A publisher that records what it was given.
@@ -87,8 +87,8 @@ fn a_notice_carries_only_its_declared_headers() {
     assert_eq!(headers["project_id"], PROJECT);
 }
 
-#[test]
-fn a_notice_names_the_event_and_carries_the_digest_events_get_serves() {
+#[tokio::test]
+async fn a_notice_names_the_event_and_carries_the_digest_events_get_serves() {
     let (fixture, id) = proposed();
     let proposal = fixture.proposal(id);
     let notice = notice(&account(), &proposal, Some("agent_alfonso")).unwrap();
@@ -97,12 +97,14 @@ fn a_notice_names_the_event_and_carries_the_digest_events_get_serves() {
         "ck.box_test.event.magic-context.docs_proposal.v1"
     );
     assert_eq!(notice.id, format!("{PROJECT}:{id}"));
-    let served = crate::docs_proposals::flow::handle(
-        Some(&fixture.db),
+    let served = flow_read(
+        &fixture.db,
+        PROJECT,
         &json!({"method": "events_get", "params": {
             "event_key": notice.id, "event_name": "docs_proposal", "version": 1,
         }}),
     )
+    .await
     .unwrap();
     assert_eq!(notice.digest.to_string(), served["result"]["digest"]);
     assert_eq!(
@@ -130,29 +132,35 @@ async fn a_pending_proposal_is_published_once_and_marked() {
         0,
         "a sent notice is not sent again"
     );
-    let sent = publisher.sent.lock().unwrap();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].1, format!("{PROJECT}:{id}"));
+    {
+        let sent = publisher.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, format!("{PROJECT}:{id}"));
+    }
     // events_get reports when it went out.
-    let served = crate::docs_proposals::flow::events_get(
-        Some(&fixture.db),
-        &json!({"event_key": format!("{PROJECT}:{id}"), "event_name": "docs_proposal", "version": 1}),
-    )
-    .unwrap();
+    let served = get_proposal_event(&fixture.db, PROJECT, PROJECT, id)
+        .await
+        .unwrap();
     assert_eq!(served["published_at"], json!(published_at));
 }
 
 const JOINED_PROJECT: &str = "pj-joined";
 
-fn get_proposal_event(
+async fn get_proposal_event(
     db: &ContextDb,
-    project: &str,
+    key_project: &str,
+    head_project: &str,
     id: i64,
 ) -> Result<Value, subc_protocol::ErrorBody> {
-    proposals::flow::events_get(
-        Some(db),
-        &json!({"event_key": format!("{project}:{id}"), "event_name": "docs_proposal", "version": 1}),
+    flow_read(
+        db,
+        head_project,
+        &json!({"method": "events_get", "params": {
+            "event_key": format!("{key_project}:{id}"), "event_name": "docs_proposal", "version": 1,
+        }}),
     )
+    .await
+    .map(|mut reply| reply["result"].take())
 }
 
 #[tokio::test]
@@ -186,11 +194,13 @@ async fn fleet_join_publishes_an_unsent_proposal_once_under_the_new_project() {
             .unwrap(),
         0
     );
+    let served = get_proposal_event(&fixture.db, JOINED_PROJECT, JOINED_PROJECT, id)
+        .await
+        .unwrap();
     let sent = publisher.sent.lock().unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].1, format!("{JOINED_PROJECT}:{id}"));
     assert_eq!(sent[0].3["project_id"], JOINED_PROJECT);
-    let served = get_proposal_event(&fixture.db, JOINED_PROJECT, id).unwrap();
     let body = served["body"].as_str().unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(body).unwrap()["project_id"],
@@ -209,7 +219,9 @@ async fn fleet_join_keeps_a_published_proposals_original_event_readable() {
             .unwrap(),
         1
     );
-    let before = get_proposal_event(&fixture.db, PROJECT, id).unwrap();
+    let before = get_proposal_event(&fixture.db, PROJECT, PROJECT, id)
+        .await
+        .unwrap();
     crate::legacy_projects::joins::apply_project_join_for_test(
         &fixture.db,
         PROJECT,
@@ -217,10 +229,14 @@ async fn fleet_join_keeps_a_published_proposals_original_event_readable() {
     );
     assert_eq!(fixture.proposal(id).project, JOINED_PROJECT);
     assert_eq!(
-        get_proposal_event(&fixture.db, PROJECT, id).unwrap(),
+        get_proposal_event(&fixture.db, PROJECT, JOINED_PROJECT, id)
+            .await
+            .unwrap(),
         before
     );
-    let new_key = get_proposal_event(&fixture.db, JOINED_PROJECT, id).unwrap();
+    let new_key = get_proposal_event(&fixture.db, JOINED_PROJECT, JOINED_PROJECT, id)
+        .await
+        .unwrap();
     assert_eq!(new_key["event_key"], format!("{JOINED_PROJECT}:{id}"));
     assert_eq!(new_key["body"], before["body"]);
     assert_eq!(
@@ -228,7 +244,8 @@ async fn fleet_join_keeps_a_published_proposals_original_event_readable() {
         publisher.sent.lock().unwrap()[0].2.to_string()
     );
     assert_eq!(
-        get_proposal_event(&fixture.db, "pj-unrelated", id)
+        get_proposal_event(&fixture.db, "pj-unrelated", JOINED_PROJECT, id)
+            .await
             .unwrap_err()
             .code,
         "event_not_visible"
@@ -340,8 +357,12 @@ async fn fleet_join_an_in_flight_or_lost_ack_does_not_suppress_the_corrected_not
             0
         );
         assert!(fixture.proposal(id).published_at.is_some());
-        let old = get_proposal_event(&fixture.db, PROJECT, id).unwrap();
-        let new = get_proposal_event(&fixture.db, JOINED_PROJECT, id).unwrap();
+        let old = get_proposal_event(&fixture.db, PROJECT, JOINED_PROJECT, id)
+            .await
+            .unwrap();
+        let new = get_proposal_event(&fixture.db, JOINED_PROJECT, JOINED_PROJECT, id)
+            .await
+            .unwrap();
         assert_ne!(
             old["digest"],
             racing.sent.sent.lock().unwrap()[0].2.to_string()
@@ -485,18 +506,17 @@ async fn keeper_list_publishes_only_to_a_unique_head_and_retries_the_same_bytes(
         agents.push(json!({"agentId":"worker","role":"worker","project":{"id":"p"}}));
         let heads = || std::future::ready(heads::decode_answer(fleet(json!(agents))));
         let key = format!("p:{date}");
-        let get = || {
-            crate::docs_proposals::flow::events_get(
-                Some(&db),
-                &json!({
-                    "event_key":key,"event_name":"memory_keeper_list","version":1,
-                }),
-            )
-            .unwrap()
-        };
+        let request = json!({"method": "events_get", "params": {
+            "event_key":key,"event_name":"memory_keeper_list","version":1,
+        }});
+        // The reader uses the current head even if there was none at publication.
+        let get = || flow_read(&db, "p", &request);
         sessions.publisher.lose_ack.store(true, Ordering::Relaxed);
         notices.publish_keeper(&db, heads()).await;
-        assert_eq!(get()["publication_state"], "pending");
+        assert_eq!(
+            get().await.unwrap()["result"]["publication_state"],
+            "pending"
+        );
         sessions.publisher.lose_ack.store(false, Ordering::Relaxed);
         notices.publish_keeper(&db, heads()).await;
         notices
@@ -504,7 +524,7 @@ async fn keeper_list_publishes_only_to_a_unique_head_and_retries_the_same_bytes(
                 panic!("published rows should not look up heads again")
             })
             .await;
-        let served = get();
+        let served = &get().await.unwrap()["result"];
         assert_eq!(served["publication_state"], "published");
         let expected = ContentDigest::of_bytes(served["body"].as_str().unwrap().as_bytes());
         assert_eq!(served["digest"], expected.to_string());

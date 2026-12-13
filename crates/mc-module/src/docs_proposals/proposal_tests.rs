@@ -91,31 +91,56 @@ fn the_app_read_refuses_an_unknown_project_and_unknown_fields() {
     assert_eq!(read["proposal"], Value::Null);
 }
 
-fn events_get(fixture: &Fixture, params: Value) -> Result<Value, subc_protocol::ErrorBody> {
+pub(crate) async fn flow_read(
+    db: &ContextDb,
+    project: &str,
+    request: &Value,
+) -> Result<Value, subc_protocol::ErrorBody> {
+    let head = "agent_alfonso";
+    let reply = json!({"result": {"agents": [
+        {"agentId": head, "role": "head", "project": {"id": project}}
+    ]}});
     flow::handle(
-        Some(&fixture.db),
-        &json!({"method": "events_get", "params": params}),
+        Some(db),
+        request,
+        Some(head),
+        std::future::ready(heads::decode_answer(Some(Ok(
+            serde_json::to_vec(&reply).unwrap()
+        )))),
     )
+    .await
+    .map_err(Into::into)
 }
 
-fn state(fixture: &Fixture, id: i64) -> String {
-    flow::handle(
-        Some(&fixture.db),
+async fn events_get(fixture: &Fixture, params: Value) -> Result<Value, subc_protocol::ErrorBody> {
+    flow_read(
+        &fixture.db,
+        PROJECT,
+        &json!({"method": "events_get", "params": params}),
+    )
+    .await
+}
+
+async fn state(fixture: &Fixture, id: i64) -> String {
+    flow_read(
+        &fixture.db,
+        PROJECT,
         &json!({"method": "docs_proposals.state", "params": {"proposal_id": id}}),
     )
+    .await
     .unwrap()["result"]["state"]
         .as_str()
         .unwrap()
         .to_owned()
 }
 
-#[test]
-fn events_get_serves_the_stored_body_in_every_state() {
+#[tokio::test]
+async fn events_get_serves_the_stored_body_in_every_state() {
     let (fixture, id) = proposed();
     let key = format!("{PROJECT}:{id}");
     let params = json!({"event_key": key, "event_name": "docs_proposal", "version": 1});
     let stored = fixture.proposal(id).body;
-    let first = events_get(&fixture, params.clone()).unwrap();
+    let first = events_get(&fixture, params.clone()).await.unwrap();
     let reply = &first["result"];
     assert_eq!(reply["body"], stored.as_str());
     assert_eq!(reply["digest"], sha256(stored.as_bytes()));
@@ -124,18 +149,18 @@ fn events_get_serves_the_stored_body_in_every_state() {
     assert_eq!(reply["published_at"], Value::Null);
     let body: Value = serde_json::from_str(reply["body"].as_str().unwrap()).unwrap();
     assert_eq!(body["project_id"], PROJECT);
-    assert_eq!(state(&fixture, id), "pending");
+    assert_eq!(state(&fixture, id).await, "pending");
     // Applied: the state says so, and the body is the same bytes.
     apply_by_hand(&fixture);
-    assert_eq!(state(&fixture, id), "applied");
-    assert_eq!(events_get(&fixture, params.clone()).unwrap(), first);
+    assert_eq!(state(&fixture, id).await, "applied");
+    assert_eq!(events_get(&fixture, params.clone()).await.unwrap(), first);
     // Published: the time shows.
     fixture
         .db
         .with_connection(|conn| mark_published(conn, &by_id(conn, id)?.unwrap(), 42))
         .unwrap();
     assert_eq!(
-        events_get(&fixture, params).unwrap()["result"]["published_at"],
+        events_get(&fixture, params).await.unwrap()["result"]["published_at"],
         42
     );
 }
@@ -167,8 +192,8 @@ fn fleet_join_publish_ack_requires_both_the_sent_project_and_the_sent_body() {
     });
 }
 
-#[test]
-fn events_get_refuses_an_unknown_key_name_or_version_alike() {
+#[tokio::test]
+async fn events_get_refuses_an_unknown_key_name_or_version_alike() {
     let (fixture, id) = proposed();
     let key = format!("{PROJECT}:{id}");
     for params in [
@@ -178,21 +203,25 @@ fn events_get_refuses_an_unknown_key_name_or_version_alike() {
         json!({"event_key": key, "event_name": "review_findings", "version": 1}),
         json!({"event_key": key, "event_name": "docs_proposal", "version": 2}),
     ] {
-        let refusal = events_get(&fixture, params.clone()).unwrap_err();
+        let refusal = events_get(&fixture, params.clone()).await.unwrap_err();
         assert_eq!(refusal.code, "event_not_visible", "{params}");
     }
-    let refusal = events_get(&fixture, json!({"event_key": key})).unwrap_err();
+    let refusal = events_get(&fixture, json!({"event_key": key}))
+        .await
+        .unwrap_err();
     assert_eq!(refusal.code, "invalid_params");
-    let refusal = flow::handle(
-        Some(&fixture.db),
+    let refusal = flow_read(
+        &fixture.db,
+        PROJECT,
         &json!({"method": "docs_proposals.state", "params": {"proposal_id": 999}}),
     )
+    .await
     .unwrap_err();
     assert_eq!(refusal.code, "event_not_visible");
 }
 
-#[test]
-fn a_dismissed_or_stale_proposal_keeps_its_body_and_says_its_state() {
+#[tokio::test]
+async fn a_dismissed_or_stale_proposal_keeps_its_body_and_says_its_state() {
     let (fixture, id) = proposed();
     fixture.db.with_connection(|conn| {
         let tx = conn.transaction().unwrap();
@@ -200,11 +229,11 @@ fn a_dismissed_or_stale_proposal_keeps_its_body_and_says_its_state() {
         assert!(!dismiss(&tx, id, 6).unwrap(), "only a pending one");
         tx.commit().unwrap();
     });
-    assert_eq!(state(&fixture, id), "dismissed");
+    assert_eq!(state(&fixture, id).await, "dismissed");
     let (fixture, id) = proposed();
     fixture
         .repo
         .write(&[("STRUCTURE.md", "# Structure\n\nOther.\n")]);
-    assert_eq!(state(&fixture, id), "stale");
+    assert_eq!(state(&fixture, id).await, "stale");
     assert!(!file::path(fixture.repo.path(), id).exists());
 }

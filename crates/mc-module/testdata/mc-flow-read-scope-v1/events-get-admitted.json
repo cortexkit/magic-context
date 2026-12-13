@@ -1,0 +1,42 @@
+{
+  "bind": {
+    "principal": {
+      "kind": "reserved",
+      "module_id": "basal"
+    },
+    "scope": {
+      "attributes": {
+        "agent_id": "docs-agent",
+        "flow_code_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "flow_id": "flow-docs",
+        "flow_install_id": "4bc40b73e9a8e55f0cd2c5a3751e27ab",
+        "flow_version": 1
+      },
+      "kind": "worker",
+      "owner": {
+        "kind": "reserved",
+        "module_id": "basal"
+      },
+      "owner_authorized": true,
+      "ref": "flow/4bc40b73e9a8e55f0cd2c5a3751e27ab/1",
+      "scope_epoch": 1
+    }
+  },
+  "request": {
+    "method": "events_get",
+    "params": {
+      "event_key": "pj-flow:2026-12-10",
+      "event_name": "memory_keeper_list",
+      "version": 1
+    }
+  },
+  "response": {
+    "result": {
+      "body": "{\"project_id\":\"pj-flow\",\"list_date\":\"2026-12-10\",\"proposals\":[],\"changes\":[],\"could_not_decide\":[{\"id\":7,\"reason\":\"unsure\"}]}",
+      "digest": "b8e299e48692d9a6bba1de840ca3b75bf55a284c6d274970dccb1f677a476d2f",
+      "event_key": "pj-flow:2026-12-10",
+      "event_name": "memory_keeper_list",
+      "publication_state": "pending"
+    }
+  }
+}

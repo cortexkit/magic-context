@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::tests::{apply_by_hand, proposed};
+use super::tests::{apply_by_hand, flow_read, proposed};
 use super::*;
 use crate::dreamer::tasks::maintain_docs::tests::{Fixture, PROJECT};
 
@@ -36,8 +36,8 @@ fn pretty(value: &Value) -> Vec<u8> {
 
 /// One request and its reply on the management surface, as a flow's route
 /// carries them: `{"result": ...}`, or the refusal's body.
-fn exchange(name: &str, db: &ContextDb, request: Value) -> (Vec<u8>, Value) {
-    let response = match flow::handle(Some(db), &request) {
+async fn exchange(name: &str, db: &ContextDb, request: Value) -> (Vec<u8>, Value) {
+    let response = match flow_read(db, PROJECT, &request).await {
         Ok(reply) => reply,
         Err(refusal) => json!({"error": refusal}),
     };
@@ -68,8 +68,8 @@ fn in_state(state: &str) -> (Fixture, i64) {
     (fixture, id)
 }
 
-#[test]
-fn samples_v1() {
+#[tokio::test]
+async fn samples_v1() {
     let mut samples = BTreeMap::<String, Vec<u8>>::new();
     let mut bodies = Vec::new();
     let mut digest = None;
@@ -112,7 +112,8 @@ fn samples_v1() {
             &format!("state-{state}"),
             &fixture.db,
             json!({"method": flow::STATE, "params": {"proposal_id": id}}),
-        );
+        )
+        .await;
         assert_eq!(reply["result"]["state"], state);
         samples.insert(format!("state-{state}.json"), bytes);
         let (bytes, reply) = exchange(
@@ -121,7 +122,8 @@ fn samples_v1() {
             json!({"method": flow::EVENTS_GET, "params": {
                 "event_key": key, "event_name": EVENT_NAME, "version": EVENT_VERSION,
             }}),
-        );
+        )
+        .await;
         let result = &reply["result"];
         assert_eq!(result["published_at"], PUBLISHED_AT);
         assert_eq!(
@@ -137,7 +139,8 @@ fn samples_v1() {
                 json!({"method": flow::EVENTS_GET, "params": {
                     "event_key": format!("{PROJECT}:999"), "event_name": EVENT_NAME, "version": EVENT_VERSION,
                 }}),
-            );
+            )
+            .await;
             assert_eq!(reply["error"]["code"], "event_not_visible");
             samples.insert("events-get-unknown-key.json".into(), bytes);
         }

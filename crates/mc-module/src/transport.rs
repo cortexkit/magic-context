@@ -259,7 +259,15 @@ fn build_manifest(
                 } else {
                     subc_protocol::manifest::ManagementOperationKind::Query
                 },
-                description: None,
+                description: match method {
+                    crate::docs_proposals::flow::EVENTS_GET => Some(
+                        "Memory lists and documentation proposals addressed to this Alfonso".into(),
+                    ),
+                    crate::docs_proposals::flow::STATE => Some(
+                        "Whether a documentation proposal addressed to this Alfonso is still pending".into(),
+                    ),
+                    _ => None,
+                },
             })
             .collect(),
         config_schema: json!({ "type": "object" }),
@@ -429,6 +437,8 @@ pub struct SubcRunnerClient {
     captured_catalogs: Option<Arc<std::sync::Mutex<Vec<Vec<u8>>>>>,
     #[cfg(test)]
     captured_synapse: Option<CapturedSynapse>,
+    #[cfg(test)]
+    fleet_reply: Option<Mutex<Value>>,
 }
 
 /// ck-mc's connection to the daemon as a consumer, made on first use and
@@ -568,6 +578,8 @@ impl SubcRunnerClient {
             captured_catalogs: None,
             #[cfg(test)]
             captured_synapse: None,
+            #[cfg(test)]
+            fleet_reply: None,
         }
     }
 
@@ -1637,6 +1649,15 @@ impl RunnerClient for SubcRunnerClient {
         session: &SessionRef,
         body: Vec<u8>,
     ) -> Option<Result<Vec<u8>, crate::client::EntorhinalRefusal>> {
+        #[cfg(test)]
+        if let Some(reply) = &self.fleet_reply {
+            assert_eq!(
+                session,
+                &SessionRef::new(crate::MODULE_ID, "magic-context", "docs-proposal")
+            );
+            assert_eq!(body, br#"{"method":"agent.fleet_identity","params":{}}"#);
+            return Some(Ok(serde_json::to_vec(&*reply.lock().unwrap()).unwrap()));
+        }
         let consumer = self.consumer().await.ok()?;
         let reply = consumer
             .call(
@@ -2964,8 +2985,8 @@ impl Handler {
                 message: error.message,
             },
         };
-        let refuse = |op, refusal: subc_protocol::ErrorBody, safe_message: Option<String>| {
-            if let Some(suppressed) = self.flow_logs.take_suppressed(op, &refusal.code, None) {
+        let refuse = |op, refusal: subc_protocol::ErrorBody, safe_message: Option<String>, kind| {
+            if let Some(suppressed) = self.flow_logs.take_suppressed(op, &refusal.code, kind) {
                 let reason = safe_message.as_deref().unwrap_or(&refusal.message);
                 tracing::info!(
                     op,
@@ -2983,7 +3004,7 @@ impl Handler {
             Err(name) => {
                 let op = flow_log_operation(name);
                 let safe_message = (op != name).then(|| flow::flow_route_refusal_message(op));
-                return refuse(op, flow::flow_route_refusal(name), safe_message);
+                return refuse(op, flow::flow_route_refusal(name), safe_message, None);
             }
         };
         // The caller is judged from the daemon's bind stamp, before any
@@ -2996,20 +3017,40 @@ impl Handler {
                         op,
                         subc_protocol::ErrorBody::new("caller_forbidden", message),
                         None,
+                        None,
                     );
                 }
             };
+        let agent_id = route
+            .scope
+            .as_ref()
+            .and_then(|scope| scope.attributes.agent_id.as_deref());
+        let result = flow::handle(
+            self.module.store_db(),
+            &request,
+            agent_id,
+            crate::docs_proposals::heads::lookup(self.module.runner_client()),
+        )
+        .await;
+        if let Err(flow::ReadRefusal::NotAddressed(reason)) = result {
+            return refuse(
+                op,
+                flow::ReadRefusal::NotAddressed(reason).into(),
+                Some(reason.into()),
+                Some(reason),
+            );
+        }
         if let Some(suppressed) = self
             .flow_logs
             .take_suppressed(op, "admitted", Some(flow_id))
         {
             tracing::info!(op, flow_id, suppressed, "ck-mc: flow read admitted");
         }
-        Some(match flow::handle(self.module.store_db(), &request) {
+        Some(match result {
             Ok(reply) => HandlerOutcome::Response(
                 serde_json::to_vec(&reply).expect("flow replies serialize"),
             ),
-            Err(refusal) => error(refusal),
+            Err(refusal) => error(refusal.into()),
         })
     }
 
@@ -5897,6 +5938,17 @@ mod flow_tests {
     use subc_protocol::scope::{ScopeKind, ScopeStamp};
 
     const PROJECT: &str = "pj-flow";
+    const HEAD: &str = "docs-agent";
+    const OTHER: &str = "other-alfonso";
+    const DATE: &str = "2026-12-10";
+
+    fn fleet(agents: Value) -> Value {
+        json!({"result": {"agents": agents}})
+    }
+
+    fn head(agent: &str, project: &str) -> Value {
+        json!({"agentId": agent, "role": "head", "project": {"id": project}})
+    }
 
     fn handler(dir: &std::path::Path) -> Handler {
         let db = crate::context_db::ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
@@ -5918,11 +5970,13 @@ mod flow_tests {
             .unwrap();
             tx.commit().unwrap();
         });
+        let mut client = SubcRunnerClient::new(
+            PathBuf::from("unused-flow-connection"),
+            Arc::new(ChildScopes::new("flow")),
+        );
+        client.fleet_reply = Some(Mutex::new(fleet(json!([head(HEAD, PROJECT)]))));
         Handler::new(Module::new(
-            SubcRunnerClient::new(
-                PathBuf::from("unused-flow-connection"),
-                Arc::new(ChildScopes::new("flow")),
-            ),
+            client,
             crate::pass::Settings::default(),
             Some(db),
             None,
@@ -5941,7 +5995,7 @@ mod flow_tests {
         scope.attributes.flow_version = Some(1);
         scope.attributes.flow_code_hash = Some("a".repeat(64));
         scope.attributes.flow_install_id = Some("4bc40b73e9a8e55f0cd2c5a3751e27ab".into());
-        scope.attributes.agent_id = Some("docs-agent".into());
+        scope.attributes.agent_id = Some(HEAD.into());
         scope
     }
 
@@ -5996,6 +6050,258 @@ mod flow_tests {
         json!({"method": "events_get", "params": {
             "event_key": format!("{PROJECT}:1"), "event_name": "docs_proposal", "version": 1,
         }})
+    }
+
+    fn keeper_get() -> Value {
+        json!({"method": "events_get", "params": {
+            "event_key": format!("{PROJECT}:{DATE}"), "event_name": "memory_keeper_list", "version": 1,
+        }})
+    }
+
+    fn proposal_state() -> Value {
+        json!({"method": "docs_proposals.state", "params": {"proposal_id": 1}})
+    }
+
+    fn management() -> RouteTarget {
+        RouteTarget::ManagementSurface {
+            module_id: crate::MODULE_ID.into(),
+        }
+    }
+
+    fn set_fleet(handler: &Handler, reply: Value) {
+        *handler
+            .module
+            .runner_client()
+            .fleet_reply
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap() = reply;
+    }
+
+    fn seal_list(handler: &Handler) {
+        let db = handler.module.store_db().unwrap();
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO keeper_list_items(project_id,pass_date,kind,payload_json)
+                 VALUES (?1,?2,'undecided','{\"id\":7,\"reason\":\"unsure\"}')",
+                [PROJECT, DATE],
+            )
+        })
+        .unwrap();
+        crate::dreamer::tasks::keeper::daily_list::seal(db, PROJECT, DATE.parse().unwrap(), true)
+            .unwrap();
+    }
+
+    async fn exchange(handler: &Handler, channel: u16, body: &Value) -> Value {
+        let bytes = serde_json::to_vec(body).unwrap();
+        match handler.flow_request(channel, &bytes).await.unwrap() {
+            HandlerOutcome::Response(reply) => serde_json::from_slice(&reply).unwrap(),
+            HandlerOutcome::Error { code, message } => {
+                json!({"error": {"code": code, "message": message}})
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+    }
+
+    async fn assert_recipient_scope(request: Value, unknown: Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let handler = handler(dir.path());
+        seal_list(&handler);
+        bind(&handler, 20, management(), None, basal(), flow_scope()).await;
+        assert!(exchange(&handler, 20, &request)
+            .await
+            .get("result")
+            .is_some());
+        // Use the entire on-wire response to the missing row as the control.
+        let missing = exchange(&handler, 20, &unknown).await;
+        assert_eq!(missing["error"]["code"], "event_not_visible");
+        for (agent_id, label, channel) in [
+            (Some(OTHER), "another Alfonso", 21),
+            (None, "agentless", 22),
+        ] {
+            let mut scope = flow_scope();
+            scope.attributes.agent_id = agent_id.map(str::to_owned);
+            bind(&handler, channel, management(), None, basal(), scope).await;
+            assert_eq!(
+                exchange(&handler, channel, &request).await,
+                missing,
+                "{label}"
+            );
+        }
+        // Re-use the original bind: recipient eligibility follows the live fleet,
+        // not the heads at bind time or when the body was stored.
+        for (reply, label) in [
+            (
+                fleet(json!([head(HEAD, PROJECT), head(OTHER, PROJECT)])),
+                "two heads",
+            ),
+            (fleet(json!([head(HEAD, "pj-other")])), "no head"),
+            (fleet(json!([head(OTHER, PROJECT)])), "new head"),
+            (Value::Null, "unavailable fleet"),
+        ] {
+            set_fleet(&handler, reply);
+            assert_eq!(exchange(&handler, 20, &request).await, missing, "{label}");
+        }
+        set_fleet(&handler, fleet(json!([head(HEAD, PROJECT)])));
+        assert!(exchange(&handler, 20, &request)
+            .await
+            .get("result")
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn keeper_lists_require_the_live_recipient() {
+        let mut unknown = keeper_get();
+        unknown["params"]["event_key"] = json!(format!("{PROJECT}:2026-12-11"));
+        assert_recipient_scope(keeper_get(), unknown).await;
+    }
+
+    #[tokio::test]
+    async fn docs_proposal_bodies_require_the_live_recipient() {
+        let mut unknown = events_get();
+        unknown["params"]["event_key"] = json!(format!("{PROJECT}:999"));
+        assert_recipient_scope(events_get(), unknown).await;
+    }
+
+    #[tokio::test]
+    async fn docs_proposal_state_requires_the_live_recipient() {
+        let mut unknown = proposal_state();
+        unknown["params"]["proposal_id"] = json!(999);
+        assert_recipient_scope(proposal_state(), unknown).await;
+    }
+
+    #[tokio::test]
+    async fn docs_proposal_alias_requires_the_joined_projects_head() {
+        const JOINED: &str = "pj-joined";
+        let dir = tempfile::tempdir().unwrap();
+        let handler = handler(dir.path());
+        crate::legacy_projects::joins::apply_project_join_for_test(
+            handler.module.store_db().unwrap(),
+            PROJECT,
+            JOINED,
+        );
+        set_fleet(
+            &handler,
+            fleet(json!([head(OTHER, PROJECT), head(HEAD, JOINED)])),
+        );
+        bind(&handler, 20, management(), None, basal(), flow_scope()).await;
+        let mut alias_head = flow_scope();
+        alias_head.attributes.agent_id = Some(OTHER.into());
+        bind(&handler, 21, management(), None, basal(), alias_head).await;
+        let original_key = events_get();
+        let mut joined_key = events_get();
+        joined_key["params"]["event_key"] = json!(format!("{JOINED}:1"));
+        let old = exchange(&handler, 20, &original_key).await;
+        let new = exchange(&handler, 20, &joined_key).await;
+        assert_eq!(old["result"]["event_key"], format!("{PROJECT}:1"));
+        assert_eq!(new["result"]["event_key"], format!("{JOINED}:1"));
+        assert_eq!(old["result"]["body"], new["result"]["body"]);
+        assert_eq!(old["result"]["digest"], new["result"]["digest"]);
+        assert_eq!(
+            exchange(&handler, 21, &original_key).await["error"]["code"],
+            "event_not_visible"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recipient_refusals_log_once_per_operation_and_reason() {
+        use crate::test_log::logged_async;
+
+        let dir = tempfile::tempdir().unwrap();
+        let handler = handler(dir.path());
+        let mut other = flow_scope();
+        other.attributes.agent_id = Some(OTHER.into());
+        bind(&handler, 20, management(), None, basal(), other).await;
+        let mut agentless = flow_scope();
+        agentless.attributes.agent_id = None;
+        bind(&handler, 21, management(), None, basal(), agentless).await;
+        for (request, channel, op, reason) in [
+            (events_get(), 20, "events_get", "different_head"),
+            (events_get(), 21, "events_get", "missing_agent_id"),
+            (
+                proposal_state(),
+                20,
+                "docs_proposals.state",
+                "different_head",
+            ),
+        ] {
+            let (response, log) = logged_async(exchange(&handler, channel, &request)).await;
+            assert_eq!(response["error"]["code"], "event_not_visible");
+            assert_eq!(log.lines().count(), 1, "{log}");
+            assert!(log.trim_start().starts_with("INFO "), "{log}");
+            assert_eq!(
+                log.split_once("ck-mc: flow read refused").unwrap().1.trim(),
+                format!("op={op:?} code=\"event_not_visible\" reason={reason} suppressed=0"),
+            );
+            let (_, repeated) = logged_async(exchange(&handler, channel, &request)).await;
+            assert!(repeated.is_empty(), "{repeated}");
+        }
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let (_, resumed) = logged_async(exchange(&handler, 20, &events_get())).await;
+        assert_eq!(resumed.lines().count(), 1, "{resumed}");
+        assert!(resumed.trim_end().ends_with(" suppressed=1"), "{resumed}");
+    }
+
+    #[tokio::test]
+    async fn keeper_flow_read_wire_samples_are_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let handler = handler(dir.path());
+        seal_list(&handler);
+        let request = keeper_get();
+        let output = std::env::var_os("MC_FLOW_READ_SCOPE_OUT").map(PathBuf::from);
+        let root = output.clone().unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-flow-read-scope-v1")
+        });
+        if output.is_some() {
+            std::fs::create_dir_all(&root).unwrap();
+        }
+        let mut sums = String::new();
+        for (name, agent, channel) in [
+            ("events-get-admitted.json", HEAD, 20),
+            ("events-get-refused.json", OTHER, 21),
+        ] {
+            let mut scope = flow_scope();
+            scope.attributes.agent_id = Some(agent.into());
+            bind(
+                &handler,
+                channel,
+                management(),
+                None,
+                basal(),
+                scope.clone(),
+            )
+            .await;
+            let response = exchange(&handler, channel, &request).await;
+            if agent == HEAD {
+                assert_eq!(response["result"]["event_name"], "memory_keeper_list");
+            } else {
+                assert_eq!(response["error"]["code"], "event_not_visible");
+            }
+            let sample = json!({
+                "bind": { "principal": basal(), "scope": scope },
+                "request": request,
+                "response": response,
+            });
+            let bytes = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap());
+            let digest = crate::docs_proposals::sha256(bytes.as_bytes());
+            sums.push_str(&format!("{digest}  {name}\n"));
+            if output.is_some() {
+                std::fs::write(root.join(name), &bytes).unwrap();
+            }
+            assert_eq!(
+                std::fs::read_to_string(root.join(name)).unwrap(),
+                bytes,
+                "stale {name}"
+            );
+        }
+        if output.is_some() {
+            std::fs::write(root.join("SHA256SUMS"), &sums).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("SHA256SUMS")).unwrap(),
+            sums
+        );
     }
 
     #[tokio::test]
@@ -6412,7 +6718,16 @@ mod flow_tests {
             .iter()
             .find(|role| role["role"] == "management_surface")
             .unwrap();
-        for op in ["events_get", "docs_proposals.state"] {
+        for (op, description) in [
+            (
+                "events_get",
+                "Memory lists and documentation proposals addressed to this Alfonso",
+            ),
+            (
+                "docs_proposals.state",
+                "Whether a documentation proposal addressed to this Alfonso is still pending",
+            ),
+        ] {
             let declared = surface["operations"]
                 .as_array()
                 .unwrap()
@@ -6420,6 +6735,7 @@ mod flow_tests {
                 .find(|operation| operation["name"] == op)
                 .unwrap_or_else(|| panic!("{op} is declared"));
             assert_eq!(declared["kind"], "query", "{op}");
+            assert_eq!(declared["description"], description, "{op}");
         }
         assert_eq!(
             manifest["events"],

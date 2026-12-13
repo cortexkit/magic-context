@@ -1,0 +1,39 @@
+{
+  "bind": {
+    "principal": {
+      "kind": "reserved",
+      "module_id": "basal"
+    },
+    "scope": {
+      "attributes": {
+        "agent_id": "other-alfonso",
+        "flow_code_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "flow_id": "flow-docs",
+        "flow_install_id": "4bc40b73e9a8e55f0cd2c5a3751e27ab",
+        "flow_version": 1
+      },
+      "kind": "worker",
+      "owner": {
+        "kind": "reserved",
+        "module_id": "basal"
+      },
+      "owner_authorized": true,
+      "ref": "flow/4bc40b73e9a8e55f0cd2c5a3751e27ab/1",
+      "scope_epoch": 1
+    }
+  },
+  "request": {
+    "method": "events_get",
+    "params": {
+      "event_key": "pj-flow:2026-12-10",
+      "event_name": "memory_keeper_list",
+      "version": 1
+    }
+  },
+  "response": {
+    "error": {
+      "code": "event_not_visible",
+      "message": "Magic Context published no such event."
+    }
+  }
+}

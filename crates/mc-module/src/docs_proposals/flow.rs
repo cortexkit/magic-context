@@ -1,11 +1,9 @@
 //! The two read-only operations a Basal flow may call on Magic Context's
 //! management surface, and the gate that keeps flows to them.
 //!
-//! - `events_get {event_key, event_name, version}` serves the body of a
-//!   `docs_proposal` event exactly as it was stored when the proposal was
-//!   made, with its digest and when its notice went out, whatever the
-//!   proposal's status is now. Only an unknown key, or a name or version this
-//!   module never published, is refused (`event_not_visible`).
+//! - `events_get {event_key, event_name, version}` serves a sealed
+//!   `memory_keeper_list` or the original `docs_proposal` body and its digest,
+//!   whatever the proposal's status is now.
 //! - `docs_proposals.state {proposal_id}` says whether the proposal is still
 //!   pending, checked against the documents as every read is
 //!   ([`super::refresh`]). A flow asks it first and does nothing unless the
@@ -22,14 +20,18 @@
 //! Before either read, [`authorize_caller`] checks that Basal carried the
 //! call and that the daemon stamped its scope as owned and authorized by
 //! Basal, which registers and approves flows.
-//! Any operator-approved flow may read a proposal; the flow's author is not
-//! checked.
+//! Both reads also require the stamped agent to be the project's unique live
+//! head, just as when the bus addresses a notice. A read outside that scope
+//! receives `event_not_visible`, the same refusal as an unknown key.
+
+use std::future::Future;
 
 use serde_json::{json, Map, Value};
 use subc_protocol::call_mode::{derive_call_mode, CallMode};
 use subc_protocol::scope::ScopeStamp;
 use subc_protocol::{ErrorBody, Principal};
 
+use super::heads::ProjectHeads;
 use crate::context_db::ContextDb;
 
 /// The event read.
@@ -135,6 +137,53 @@ fn unavailable() -> ErrorBody {
     ErrorBody::new("store_unavailable", "The memory store could not be read.")
 }
 
+pub(crate) enum ReadRefusal {
+    Request(ErrorBody),
+    /// A fixed, log-only reason. Never include request or fleet data here.
+    NotAddressed(&'static str),
+}
+
+impl From<ErrorBody> for ReadRefusal {
+    fn from(error: ErrorBody) -> Self {
+        Self::Request(error)
+    }
+}
+
+impl From<ReadRefusal> for ErrorBody {
+    fn from(refusal: ReadRefusal) -> Self {
+        match refusal {
+            ReadRefusal::Request(error) => error,
+            ReadRefusal::NotAddressed(_) => not_visible(),
+        }
+    }
+}
+
+struct ReadScope<'a> {
+    agent_id: &'a str,
+    heads: ProjectHeads,
+}
+
+impl<'a> ReadScope<'a> {
+    async fn lookup(
+        agent_id: Option<&'a str>,
+        heads: impl Future<Output = Result<ProjectHeads, String>>,
+    ) -> Result<Self, ReadRefusal> {
+        let agent_id = agent_id.ok_or(ReadRefusal::NotAddressed("missing_agent_id"))?;
+        let heads = heads
+            .await
+            .map_err(|_| ReadRefusal::NotAddressed("head_lookup_unavailable"))?;
+        Ok(Self { agent_id, heads })
+    }
+
+    fn require_recipient(&self, project: &str) -> Result<(), ReadRefusal> {
+        match self.heads.unique_head(project) {
+            Some(head) if head == self.agent_id => Ok(()),
+            Some(_) => Err(ReadRefusal::NotAddressed("different_head")),
+            None => Err(ReadRefusal::NotAddressed("no_unique_head")),
+        }
+    }
+}
+
 /// `params` as an object with only `allowed` keys.
 fn object<'a>(params: &'a Value, allowed: &[&str]) -> Result<&'a Map<String, Value>, ErrorBody> {
     let object = params.as_object().ok_or_else(|| invalid("params"))?;
@@ -146,27 +195,36 @@ fn object<'a>(params: &'a Value, allowed: &[&str]) -> Result<&'a Map<String, Val
 
 /// One flow request, `{"method", "params"}`, once its route is admitted:
 /// the reply in the management envelope, `{"result": ...}`.
-pub(crate) fn handle(db: Option<&ContextDb>, request: &Value) -> Result<Value, ErrorBody> {
+pub(crate) async fn handle(
+    db: Option<&ContextDb>,
+    request: &Value,
+    agent_id: Option<&str>,
+    heads: impl Future<Output = Result<ProjectHeads, String>>,
+) -> Result<Value, ReadRefusal> {
     let method = request
         .get("method")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("method"))?;
     let params = request.get("params").unwrap_or(&Value::Null);
     let result = match method {
-        EVENTS_GET => events_get(db, params)?,
-        STATE => state(db, params)?,
+        EVENTS_GET => events_get(db, params, agent_id, heads).await?,
+        STATE => state(db, params, agent_id, heads).await?,
         other => {
-            return Err(ErrorBody::new(
-                "unknown_method",
-                format!("{other} isn't a flow operation"),
-            ))
+            return Err(
+                ErrorBody::new("unknown_method", format!("{other} isn't a flow operation")).into(),
+            )
         }
     };
     Ok(json!({ "result": result }))
 }
 
 /// `events_get {event_key, event_name, version}`.
-pub(crate) fn events_get(db: Option<&ContextDb>, params: &Value) -> Result<Value, ErrorBody> {
+async fn events_get(
+    db: Option<&ContextDb>,
+    params: &Value,
+    agent_id: Option<&str>,
+    heads: impl Future<Output = Result<ProjectHeads, String>>,
+) -> Result<Value, ReadRefusal> {
     let p = object(params, &["event_key", "event_name", "version"])?;
     let key = p
         .get("event_key")
@@ -182,6 +240,7 @@ pub(crate) fn events_get(db: Option<&ContextDb>, params: &Value) -> Result<Value
         .ok_or_else(|| invalid("params.version"))?;
     use crate::dreamer::tasks::keeper::daily_list;
     if name == daily_list::EVENT_NAME && version == u64::from(daily_list::EVENT_VERSION) {
+        let scope = ReadScope::lookup(agent_id, heads).await?;
         let event = db
             .ok_or_else(unavailable)?
             .with_connection(|conn| daily_list::by_key(conn, key))
@@ -190,6 +249,7 @@ pub(crate) fn events_get(db: Option<&ContextDb>, params: &Value) -> Result<Value
                 unavailable()
             })?
             .ok_or_else(not_visible)?;
+        scope.require_recipient(&event.project)?;
         return Ok(json!({
             "body": event.body,
             "digest": event.digest,
@@ -199,14 +259,15 @@ pub(crate) fn events_get(db: Option<&ContextDb>, params: &Value) -> Result<Value
         }));
     }
     if name != super::EVENT_NAME || version != u64::from(super::EVENT_VERSION) {
-        return Err(not_visible());
+        return Err(not_visible().into());
     }
     let Some((project, id)) = key.rsplit_once(':') else {
-        return Err(not_visible());
+        return Err(not_visible().into());
     };
     let Ok(id) = id.parse::<i64>() else {
-        return Err(not_visible());
+        return Err(not_visible().into());
     };
+    let scope = ReadScope::lookup(agent_id, heads).await?;
     let db = db.ok_or_else(unavailable)?;
     let proposal = db
         .with_connection(|conn| -> rusqlite::Result<_> {
@@ -228,6 +289,7 @@ pub(crate) fn events_get(db: Option<&ContextDb>, params: &Value) -> Result<Value
             unavailable()
         })?
         .ok_or_else(not_visible)?;
+    scope.require_recipient(&proposal.project)?;
     Ok(json!({
         "body": proposal.body,
         "digest": super::sha256(proposal.body.as_bytes()),
@@ -238,19 +300,29 @@ pub(crate) fn events_get(db: Option<&ContextDb>, params: &Value) -> Result<Value
 }
 
 /// `docs_proposals.state {proposal_id}`.
-pub(crate) fn state(db: Option<&ContextDb>, params: &Value) -> Result<Value, ErrorBody> {
+async fn state(
+    db: Option<&ContextDb>,
+    params: &Value,
+    agent_id: Option<&str>,
+    heads: impl Future<Output = Result<ProjectHeads, String>>,
+) -> Result<Value, ReadRefusal> {
     let p = object(params, &["proposal_id"])?;
     let id = p
         .get("proposal_id")
         .and_then(Value::as_i64)
         .filter(|id| *id > 0)
         .ok_or_else(|| invalid("params.proposal_id"))?;
+    let scope = ReadScope::lookup(agent_id, heads).await?;
     let db = db.ok_or_else(unavailable)?;
-    let proposal = super::refresh_id(db, id)
-        .map_err(|error| {
-            tracing::warn!(method = %STATE, %error, "ck-mc: docs proposal state change failed");
-            unavailable()
-        })?
+    let store_error = |error| {
+        tracing::warn!(method = %STATE, %error, "ck-mc: docs proposal state change failed");
+        unavailable()
+    };
+    let proposal = db
+        .with_connection(|conn| super::by_id(conn, id))
+        .map_err(store_error)?
         .ok_or_else(not_visible)?;
+    scope.require_recipient(&proposal.project)?;
+    let proposal = super::refresh(db, proposal).map_err(store_error)?;
     Ok(json!({ "state": proposal.status }))
 }
