@@ -546,6 +546,10 @@ impl RunnerClient for Client {
     async fn catalog_call(&self, body: Vec<u8>) -> Option<Result<Vec<u8>, EntorhinalRefusal>> {
         use base64::Engine as _;
         let request: Value = serde_json::from_slice(&body).unwrap();
+        if request["method"] == "catalog.install_generation" {
+            assert_eq!(request["params"], json!({}));
+            return Some(Ok(br#"{"result":{"active":null,"ready":[]}}"#.to_vec()));
+        }
         assert_eq!(request["method"], "catalog.read_member");
         let (bytes, hold) = {
             let mut wire = self.0.lock().unwrap();

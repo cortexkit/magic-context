@@ -1,0 +1,347 @@
+//! Acknowledge ready installs as Magic Context, not as the user or a chat.
+//! Entorhinal uses the module identity to decide which acknowledgements count.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{json, Value};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+
+use super::consumer::{self, HoldError, Package, Trim, KIND};
+use super::{EntorhinalPacks, Loader, READ_DEADLINE};
+use crate::bus::Bus;
+use crate::client::{EntorhinalRefusal, RunnerClient};
+use crate::entorhinal_changes::{spawn_marker, MarkerTask, WatchState};
+
+const READ: &str = "catalog.install_generation";
+const ACK: &str = "catalog.ack_activation";
+const INSTALL_MARKER: &str = "catalog.install";
+const STATUS_MARKER: &str = "catalog.status";
+const RETRY: Duration = Duration::from_secs(3 * 60);
+
+/// Keeps the background activation worker and its catalog watches alive.
+#[must_use = "dropping this handle stops memory pack activation"]
+pub struct ActivationTask {
+    worker: JoinHandle<()>,
+    _watches: [MarkerTask; 2],
+    #[cfg(test)]
+    install_watch: Arc<WatchState>,
+}
+
+#[cfg(test)]
+impl ActivationTask {
+    pub(crate) async fn install_marker_processed(&self) {
+        self.install_watch.observed.notified().await;
+    }
+}
+
+impl Drop for ActivationTask {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+pub(crate) fn spawn<C: RunnerClient>(
+    client: Arc<C>,
+    loader: Arc<Loader>,
+    wake: Arc<Notify>,
+    bus: Arc<Bus>,
+    refresh_live_projects: impl Fn() + Send + Sync + 'static,
+) -> ActivationTask {
+    let install_watch = Arc::new(WatchState::for_marker_revision(
+        "live project packs and ready memory pack installations are checked again",
+    ));
+    let install = spawn_marker(
+        Arc::clone(&bus),
+        Arc::clone(&install_watch),
+        INSTALL_MARKER,
+        {
+            let wake = Arc::clone(&wake);
+            move || {
+                // Activation itself advances the install marker, not the registry
+                // marker. Re-read project records once Entorhinal can serve the pack.
+                refresh_live_projects();
+                wake.notify_one();
+            }
+        },
+    );
+    let status = spawn_marker(
+        bus,
+        Arc::new(WatchState::for_marker_revision(
+            "ready memory pack installations are checked again",
+        )),
+        STATUS_MARKER,
+        {
+            let wake = Arc::clone(&wake);
+            move || wake.notify_one()
+        },
+    );
+    let worker = tokio::spawn(async move {
+        let mut state = State::default();
+        let source = Arc::new(EntorhinalPacks::new(Arc::clone(&client)));
+        loop {
+            if state.poll(client.as_ref(), &loader, &source).await {
+                tokio::select! {
+                    () = wake.notified() => {},
+                    () = tokio::time::sleep(RETRY) => {},
+                }
+            } else {
+                wake.notified().await;
+            }
+        }
+    });
+    ActivationTask {
+        worker,
+        _watches: [install, status],
+        #[cfg(test)]
+        install_watch,
+    }
+}
+
+#[derive(Deserialize)]
+struct Generation {
+    generation_id: String,
+    state: String,
+    target: String,
+    closure: Vec<Package>,
+}
+
+#[derive(Deserialize)]
+struct Snapshot {
+    active: Option<Generation>,
+    ready: Vec<Generation>,
+}
+
+#[derive(Deserialize)]
+struct Acknowledged {
+    generation: Generation,
+}
+
+#[derive(Debug)]
+enum CallError {
+    NoReply,
+    InvalidReply,
+    Refused(EntorhinalRefusal),
+}
+
+impl CallError {
+    fn code(&self) -> &str {
+        match self {
+            Self::NoReply => "not_answering",
+            Self::InvalidReply => "invalid_reply",
+            Self::Refused(refusal) => &refusal.code,
+        }
+    }
+}
+
+async fn call<T: DeserializeOwned>(
+    client: &impl RunnerClient,
+    method: &str,
+    params: Value,
+) -> Result<T, CallError> {
+    let request = json!({"method": method, "params": params});
+    let bytes = match tokio::time::timeout(
+        READ_DEADLINE,
+        client.catalog_call(request.to_string().into_bytes()),
+    )
+    .await
+    {
+        Ok(Some(Ok(bytes))) => bytes,
+        Ok(Some(Err(refusal))) => return Err(CallError::Refused(refusal)),
+        _ => return Err(CallError::NoReply),
+    };
+    let mut reply = crate::strict_json::from_slice(&bytes).map_err(|_| CallError::InvalidReply)?;
+    if reply.get("code").is_some() {
+        return Err(CallError::InvalidReply);
+    }
+    let result = reply
+        .as_object_mut()
+        .and_then(|object| object.remove("result"))
+        .ok_or(CallError::InvalidReply)?;
+    serde_json::from_value(result).map_err(|_| CallError::InvalidReply)
+}
+
+async fn read(client: &impl RunnerClient) -> Result<Snapshot, CallError> {
+    let snapshot: Snapshot = call(client, READ, json!({})).await?;
+    if snapshot
+        .ready
+        .iter()
+        .any(|g| g.target != "install" || g.state != "ready")
+        || snapshot.active.as_ref().is_some_and(|g| {
+            g.target != "install" || !matches!(g.state.as_str(), "active" | "degraded")
+        })
+    {
+        return Err(CallError::InvalidReply);
+    }
+    Ok(snapshot)
+}
+
+#[derive(Default)]
+struct Progress {
+    done: bool,
+    warned: BTreeSet<(Option<String>, String)>,
+}
+
+impl Progress {
+    fn warn(&mut self, generation: &str, package: Option<String>, reason: String) {
+        if self.warned.insert((package.clone(), reason.clone())) {
+            tracing::warn!(%generation, package = package.as_deref(), %reason, "ck-mc: memory pack: install generation cannot be held; not acknowledging");
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    ready: BTreeMap<String, Progress>,
+}
+
+impl State {
+    /// Return whether to retry on a timer as well as a marker. A failed
+    /// read may have missed a ready generation, including on startup.
+    async fn poll<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        loader: &Arc<Loader>,
+        source: &Arc<EntorhinalPacks<C>>,
+    ) -> bool {
+        let snapshot = match read(client).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::debug!(
+                    code = error.code(),
+                    "ck-mc: memory pack: install generation read failed"
+                );
+                return true;
+            }
+        };
+        self.ready
+            .retain(|id, _| snapshot.ready.iter().any(|g| &g.generation_id == id));
+        let mut retry = false;
+        for generation in snapshot.ready {
+            let id = generation.generation_id;
+            let progress = self.ready.entry(id.clone()).or_default();
+            if progress.done {
+                continue;
+            }
+            let empty = generation.closure.is_empty();
+            let packages: Vec<_> = generation
+                .closure
+                .into_iter()
+                .filter(|p| p.kind == KIND)
+                .collect();
+            if !empty && packages.is_empty() {
+                continue;
+            }
+            let _trim = Trim(loader);
+            // An empty filtered closure can be a removal that still needs
+            // this consumer's ack. Entorhinal checks the caller's ack row
+            // before it records anything, and refuses unrelated consumers.
+            let _held = if empty {
+                Vec::new()
+            } else {
+                match consumer::hold_all(loader, source.clone(), &packages).await {
+                    Ok(held) => held,
+                    Err(error) => {
+                        match error {
+                            HoldError::Request(refusal) => {
+                                progress.warn(&id, None, refusal.message)
+                            }
+                            HoldError::Packs(refusals) => {
+                                for refusal in refusals {
+                                    progress.warn(&id, Some(refusal.package), refusal.reason);
+                                }
+                            }
+                        }
+                        retry = true;
+                        continue;
+                    }
+                }
+            };
+            let reply =
+                call::<Acknowledged>(client, ACK, json!({"target": "install", "generation": id}))
+                    .await;
+            let outcome = ack_outcome(client, &id, reply).await;
+            progress.done = outcome != AckOutcome::Retry;
+            retry |= outcome != AckOutcome::Done;
+        }
+        retry
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum AckOutcome {
+    Done,
+    ReplacedByReady,
+    Retry,
+}
+
+async fn ack_outcome(
+    client: &impl RunnerClient,
+    generation: &str,
+    reply: Result<Acknowledged, CallError>,
+) -> AckOutcome {
+    match reply {
+        Ok(reply)
+            if reply.generation.generation_id == generation
+                && reply.generation.target == "install"
+                && matches!(
+                    reply.generation.state.as_str(),
+                    "ready" | "active" | "degraded"
+                ) =>
+        {
+            tracing::info!(%generation, outcome = %reply.generation.state, "ck-mc: memory pack: install acknowledgement accepted");
+            AckOutcome::Done
+        }
+        Err(CallError::Refused(refusal))
+            if matches!(refusal.code.as_str(), "invalid_transition" | "plan_stale") =>
+        {
+            let (outcome, next) = match read(client).await {
+                Ok(snapshot) if !snapshot.ready.iter().any(|g| g.generation_id == generation) => {
+                    let outcome = if snapshot
+                        .active
+                        .as_ref()
+                        .is_some_and(|g| g.generation_id == generation)
+                    {
+                        "already_active"
+                    } else {
+                        "replaced"
+                    };
+                    let next = if snapshot.ready.is_empty() {
+                        AckOutcome::Done
+                    } else {
+                        AckOutcome::ReplacedByReady
+                    };
+                    (outcome, next)
+                }
+                Ok(_) => ("still_ready", AckOutcome::Retry),
+                Err(_) => ("unconfirmed", AckOutcome::Retry),
+            };
+            tracing::info!(%generation, %outcome, code = %refusal.code, "ck-mc: memory pack: install acknowledgement was stale");
+            next
+        }
+        Err(CallError::Refused(refusal)) => {
+            let detail = refusal.detail.as_ref();
+            tracing::info!(%generation, code = %refusal.code, name = detail.and_then(|d| d["name"].as_str()), version = detail.and_then(|d| d["version"].as_str()), reason = detail.and_then(|d| d["reason"].as_str()), "ck-mc: memory pack: install acknowledgement refused");
+            if matches!(
+                refusal.code.as_str(),
+                "activation_blocked" | "caller_forbidden"
+            ) {
+                AckOutcome::Done
+            } else {
+                AckOutcome::Retry
+            }
+        }
+        other => {
+            let code = other.err().unwrap_or(CallError::InvalidReply);
+            tracing::info!(%generation, code = code.code(), "ck-mc: memory pack: install acknowledgement not confirmed");
+            AckOutcome::Retry
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "activation_tests.rs"]
+mod tests;

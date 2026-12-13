@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cortexkit_role_compaction::wire::Refusal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::fetch::{Failure, Held, Loader, PackId, PackRef, PackSource};
@@ -88,7 +88,6 @@ pub(crate) struct CheckParams {
 /// `catalog_consumer.prefetch`'s params.
 #[derive(Debug, Deserialize)]
 pub(crate) struct PrefetchParams {
-    #[allow(dead_code)] // Accepted; the answer does not depend on it.
     pub generation_id: String,
     pub packages: Vec<Package>,
     /// The agent the generation installs for, when it is one. Accepted,
@@ -122,9 +121,15 @@ pub(crate) async fn answer(
             Ok(check(loader, source, &params.packages).await)
         }
         PREFETCH => {
-            let params: PrefetchParams = serde_json::from_value(params).map_err(invalid)?;
-            admit(&params.packages)?;
-            prefetch(loader, source, &params.packages).await
+            let params: PrefetchParams = match serde_json::from_value(params) {
+                Ok(params) => params,
+                Err(error) => {
+                    let refusal = invalid(error);
+                    tracing::info!(ready = false, reason = %refusal.message, "ck-mc: memory pack: prefetch params refused");
+                    return Err(refusal);
+                }
+            };
+            prefetch(loader, source, params).await
         }
         other => Err(Refusal::unknown_method(other)),
     }
@@ -132,7 +137,7 @@ pub(crate) async fn answer(
 
 /// Trims the loader's held packs when dropped: the packs a request held
 /// while it answered count towards the limit only while it runs.
-struct Trim<'a>(&'a Loader);
+pub(super) struct Trim<'a>(pub(super) &'a Loader);
 
 impl Drop for Trim<'_> {
     fn drop(&mut self) {
@@ -246,25 +251,71 @@ async fn check(loader: &Arc<Loader>, source: Arc<dyn PackSource>, packages: &[Pa
 async fn prefetch(
     loader: &Arc<Loader>,
     source: Arc<dyn PackSource>,
-    packages: &[Package],
+    params: PrefetchParams,
 ) -> Result<Value, Refusal> {
+    let generation = params.generation_id;
+    let held = hold_all(loader, source, &params.packages).await;
+    if let Err(HoldError::Request(refusal)) = held {
+        tracing::info!(%generation, packages = params.packages.len(), ready = false, reason = %refusal.message, "ck-mc: memory pack: prefetch request refused");
+        return Err(refusal);
+    }
+    let packages: Vec<_> = params
+        .packages
+        .iter()
+        .map(|p| (&p.name, &p.version))
+        .collect();
+    let ready = held.is_ok();
+    let refusals = match &held {
+        Err(HoldError::Packs(refusals)) => refusals.as_slice(),
+        _ => &[],
+    };
+    tracing::info!(%generation, ?packages, ready, ?refusals, "ck-mc: memory pack: prefetch answered");
+    Ok(if ready {
+        json!({"ready": true})
+    } else {
+        json!({"ready": false, "refusals": refusals})
+    })
+}
+
+pub(super) enum HoldError {
+    Request(Refusal),
+    Packs(Vec<PackRefusal>),
+}
+
+/// Verify and load the exact package versions and hashes from Entorhinal.
+/// Keep the returned holds alive until prefetch or activation reports success.
+pub(super) async fn hold_all(
+    loader: &Arc<Loader>,
+    source: Arc<dyn PackSource>,
+    packages: &[Package],
+) -> Result<Vec<Arc<Held>>, HoldError> {
+    admit(packages).map_err(HoldError::Request)?;
     let outcomes = load_all(loader, source, packages).await;
     let refusals = refusals(&outcomes);
-    if refusals.is_empty() {
-        return Ok(json!({"ready": true}));
+    if !refusals.is_empty() {
+        return Err(HoldError::Packs(refusals));
     }
-    Ok(json!({"ready": false, "refusals": refusals}))
+    Ok(outcomes
+        .into_iter()
+        .map(|(_, held)| held.expect("no load refusals"))
+        .collect())
 }
 
 /// `{package, reason}` for every package that could not be loaded.
-fn refusals(outcomes: &[(Package, Result<Arc<Held>, Failure>)]) -> Vec<Value> {
+#[derive(Debug, Serialize)]
+pub(super) struct PackRefusal {
+    pub(super) package: String,
+    pub(super) reason: String,
+}
+
+fn refusals(outcomes: &[(Package, Result<Arc<Held>, Failure>)]) -> Vec<PackRefusal> {
     outcomes
         .iter()
         .filter_map(|(package, outcome)| {
-            outcome
-                .as_ref()
-                .err()
-                .map(|failure| json!({"package": package.name, "reason": failure.reason}))
+            outcome.as_ref().err().map(|failure| PackRefusal {
+                package: package.name.clone(),
+                reason: failure.reason.clone(),
+            })
         })
         .collect()
 }

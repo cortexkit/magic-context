@@ -4,6 +4,7 @@
 //! recorded under, and which of its categories a session under another
 //! profile can read regardless of the memory's level.
 
+pub(crate) mod activation;
 mod bundled;
 pub(crate) mod consumer;
 mod entorhinal_packs;
@@ -32,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub use activation::ActivationTask;
 pub use bundled::{bundled_pack_inventory, BundledPack};
 pub(crate) use entorhinal_packs::{EntorhinalPacks, READ_DEADLINE};
 pub(crate) use fetch::Loader;

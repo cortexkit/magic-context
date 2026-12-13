@@ -1,5 +1,6 @@
 use std::sync::atomic::AtomicUsize;
 
+use cortexkit_bus_trait::Register;
 use cortexkit_role_compaction::notice::Conditions;
 use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
 use cortexkit_role_compaction::setup::ModelRef;
@@ -459,6 +460,51 @@ async fn refresh(module: &Module<Client>, keys: &[&SessionRef]) {
     for key in keys {
         module.idle_foreground(key).await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_install_marker_applies_newly_available_pack_to_an_existing_chat() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let pack = legal_project(|_| {});
+    fixture.record(record(&pack.pack, false));
+    fixture.serve(pack.clone());
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let key = &fixture.route.session;
+    assert_eq!(saved(&module, key).profile.state, "unavailable");
+
+    let bus = crate::bus::tests::TestBus::new();
+    let activation = module.spawn_memory_pack_activation(bus.bus());
+    let processed = || {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            activation.install_marker_processed(),
+        )
+    };
+    processed().await.unwrap(); // Initial snapshot: no marker yet.
+
+    let before = fixture.reads().0;
+    fixture.record(record(&pack.pack, true));
+    module.observe_workspace_reads();
+    // The activated pack has dependencies now, with no change to the registry stamp.
+    bus.kv
+        .put(
+            "catalog.install",
+            br#"{"generation":2,"incarnation":"fixture"}"#.to_vec(),
+        )
+        .await
+        .unwrap();
+    processed().await.unwrap();
+    module.pack_follow_reads_finished().await;
+    module.idle_foreground(key).await.unwrap();
+
+    assert_eq!(fixture.reads().0, before + 1);
+    let current = saved(&module, key);
+    assert_eq!(current.profile.state, "resolved");
+    assert_eq!(
+        current.profile.name.as_deref(),
+        Some(pack.id().name.as_str())
+    );
 }
 
 #[tokio::test(start_paused = true)]

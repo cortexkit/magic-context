@@ -164,6 +164,7 @@ struct Inner<C> {
     session_folders: Mutex<HashMap<SessionRef, project_packs::Folder>>,
     /// Whether the watch on Entorhinal's change markers is up.
     entorhinal_watch: Arc<crate::entorhinal_changes::WatchState>,
+    pack_activation_wake: Arc<tokio::sync::Notify>,
     /// The `mc-harness-switch/v1` service's checks and moves, by switch id.
     harness_switch: crate::harness_switch::Switch,
     /// The memory packs read through Entorhinal and held in memory, and the
@@ -601,6 +602,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 attribution_events: std::sync::OnceLock::new(),
                 session_folders: Mutex::new(HashMap::new()),
                 entorhinal_watch: Arc::default(),
+                pack_activation_wake: Arc::default(),
                 harness_switch: Default::default(),
                 packs,
                 pack_follow: Default::default(),
@@ -1981,6 +1983,22 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         })
     }
 
+    /// Apply ready catalog installs on startup and on Entorhinal marker
+    /// changes. Keep the handle until shutdown; chat setup never waits for it.
+    pub fn spawn_memory_pack_activation(
+        &self,
+        bus: Arc<crate::bus::Bus>,
+    ) -> crate::memory_profile::ActivationTask {
+        let module = self.clone();
+        crate::memory_profile::activation::spawn(
+            Arc::clone(&self.inner.client),
+            Arc::clone(&self.inner.packs),
+            Arc::clone(&self.inner.pack_activation_wake),
+            bus,
+            move || project_packs::wake(&module),
+        )
+    }
+
     /// Delete retired agents' chat data ([`crate::retire`]): a round at
     /// start and whenever Entorhinal's agent-identity marker on `bus`
     /// changes. Without `mc.db` nothing runs. Keep the returned handle
@@ -2160,9 +2178,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         self.inner.db.as_ref()
     }
 
-    /// One registry marker wakes both the folder reads for live sessions
-    /// and the round that finds homes for legacy project rows.
+    /// A registry change wakes folder reads for live sessions, the legacy
+    /// project round, and the memory pack activation worker.
     pub(crate) fn registry_changed(&self) {
+        self.inner.pack_activation_wake.notify_one();
         self.inner.legacy_wake.registry_changed();
         project_packs::wake(self);
     }

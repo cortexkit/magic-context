@@ -758,6 +758,7 @@ async fn serve(
     mc_module::bus::spawn_run_end_reader(Arc::clone(&bus), run_end_waits);
     module.spawn_dreamer(dreamer).await?;
     module.spawn_legacy_projects(replica_consumer);
+    let pack_activation = module.spawn_memory_pack_activation(Arc::clone(&bus));
     let registry_watch = module.spawn_entorhinal_follow(Arc::clone(&bus));
     // An install a move started before a crash is finished in every build:
     // its sessions are refused until it is.
@@ -769,6 +770,7 @@ async fn serve(
     let retire_watch = module.spawn_retire(Arc::clone(&bus));
     let result = serve.await;
     drop(registry_watch);
+    drop(pack_activation);
     drop(retire_watch);
     tokio::join!(bus.close_retiring(), async {
         if let Some(replica) = replica {
