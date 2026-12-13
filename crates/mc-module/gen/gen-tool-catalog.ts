@@ -533,6 +533,10 @@ function withoutStampingTiming(text: string): string {
 		.replace(
 			" An output is used once you've taken what you need from it into your reasoning or your answer.",
 			"",
+		)
+		.replace(
+			" When Magic Context's reminder says unstamped material is piling up, stamp what you can in your next batch.",
+			"",
 		);
 }
 

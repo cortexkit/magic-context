@@ -1,6 +1,6 @@
 {
-  "generation": "5a79ee140422d6f9296a0e7a41f616468dfd725c461152ed3208579ba2b95cd7",
-  "catalog_digest": "5a79ee140422d6f9296a0e7a41f616468dfd725c461152ed3208579ba2b95cd7",
+  "generation": "76f3c8889179ee330ec429b905d90bc185a09965a8180b36ade61f8319043143",
+  "catalog_digest": "76f3c8889179ee330ec429b905d90bc185a09965a8180b36ade61f8319043143",
   "composition_digest": "4f419cf9a5a1a35380ef9ce2dbf1452e9e1f8f137218053ac076174a389df77e",
   "tools": [
     {
@@ -195,7 +195,7 @@
   "system_text": {
     "text": "## Magic Context\n\n`ctx_search` searches this project's archive — what earlier sessions said and decided, commits and notes; ask it before asking the user anything that may already be recorded, phrased as a question with the exact names in it. `ctx_memory` pins facts that stay true for the months this work lasts, for you and every agent on the project: what must not have to be found again, especially what cost you turns. They are not shown to you automatically; recall them with `ctx_search`. `ctx_note` is the tray for work you intend to return to, with its findings attached; findings without an intention are not a note; \"take a note\" from the user always goes there.",
     "item_digest": "7ab356879bd31a5af7b0899ff5c41c2d85ea663f35ec05f032a94db23e934726",
-    "preflight_digest": "f0c14da9771ce4d935ee4f79752fa25c3f0a43470e97e8387cc1930b754fcdb7",
+    "preflight_digest": "7e2ce0c66e0cf2bd29b55a518cd1b79ba6895837324c1017e200301aae729e26",
     "tool_names": [
       "ctx_memory",
       "ctx_note",

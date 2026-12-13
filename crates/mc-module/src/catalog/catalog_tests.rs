@@ -1090,6 +1090,10 @@ fn without_stamping_timing(text: &str) -> String {
         " An output is used once you've taken what you need from it into your reasoning or your answer.",
         "",
     )
+    .replace(
+        " When Magic Context's reminder says unstamped material is piling up, stamp what you can in your next batch.",
+        "",
+    )
 }
 
 /// What a legacy text renders as now. The frozen sources still carry the
