@@ -254,9 +254,13 @@ impl Session {
         self.wrapup_target.is_some()
             && !self.wrapup_retry.as_ref().is_some_and(|retry| {
                 retry.stopped()
-                    || retry.waiting().is_some_and(|(party, until)| {
-                        party == Party::Person || crate::summary::account_wait::now_ms() < until
-                    })
+                    // The running session's account wait can end before the
+                    // saved retry deadline. Only use the saved wait when the
+                    // live account state is absent after restoring a chat.
+                    || (self.account_wait.is_none()
+                        && retry.waiting().is_some_and(|(party, until)| {
+                            party == Party::Person || crate::summary::account_wait::now_ms() < until
+                        }))
             })
     }
 
