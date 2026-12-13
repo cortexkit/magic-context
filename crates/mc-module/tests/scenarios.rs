@@ -4200,7 +4200,19 @@ async fn reduce_reminder_in_a_frozen_plan(v1: bool, v2: bool, v3: bool) {
             _ => None,
         })
         .collect();
-    assert_eq!(templates, [Some(if v2 { V2 } else { V1 }.to_owned())]);
+    assert_eq!(
+        templates,
+        [Some(
+            if v3 {
+                V3
+            } else if v2 {
+                V2
+            } else {
+                V1
+            }
+            .to_owned()
+        )]
+    );
 }
 
 /// A runner that never answers any call about the session named `stuck`,
