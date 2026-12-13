@@ -2,6 +2,7 @@
 
 use super::*;
 use cortexkit_role_llm_runner::run::{RunCancelReply, RunReason};
+use cortexkit_role_llm_runner::send_status::SendStatusReply;
 use cortexkit_role_llm_runner::{ops, wire::read_reply};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -91,6 +92,90 @@ fn check_sums(root: &Path, sums: &str) -> BTreeSet<String> {
         );
     }
     listed
+}
+
+fn drain_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/drain-planless-cache-v1")
+}
+
+fn drain_reply<T: serde::de::DeserializeOwned>(name: &str) -> T {
+    read_reply(&read(&drain_root().join(name))).unwrap_or_else(|error| panic!("{name}: {error:?}"))
+}
+
+const DRAIN_SUBMISSION: &str = "sub-run-sid-FTMmeqKCA4DB1j0WZLKFA4";
+const DRAIN_RUN: &str = "run-sid-FTMmeqKCA4DB1j0WZLKFA4";
+
+#[test]
+fn broca_drain_send_recordings_match_their_published_sums() {
+    let root = drain_root();
+    let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&sums)),
+        "19f0c6f07de5f3e6ca61c8c120000830bca2aed2afa8a5806a7fbc36ccec504e"
+    );
+    assert_eq!(
+        check_sums(&root, &sums),
+        BTreeSet::from([
+            "first-send.json".into(),
+            "retry.json".into(),
+            "send-status.json".into()
+        ])
+    );
+}
+
+#[test]
+fn broca_drain_send_recordings_decode_as_pending_pending_finished() {
+    for file in ["first-send.json", "retry.json"] {
+        let reply: SendReply = drain_reply(file);
+        assert_eq!(reply.state, send_states::PENDING, "{file}");
+        assert_eq!(
+            reply.submission_id.as_deref(),
+            Some(DRAIN_SUBMISSION),
+            "{file}"
+        );
+        assert!(reply.run_id.is_none(), "{file}");
+    }
+    let reply: SendStatusReply = drain_reply("send-status.json");
+    assert_eq!(reply.state, send_states::FINISHED);
+    assert_eq!(reply.run_id.as_deref(), Some(DRAIN_RUN));
+    assert_eq!(reply.reason.as_deref(), Some("completed"));
+    assert!(reply.baseline.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn broca_drain_send_summary_follows_finished_retry_on_the_original_send() {
+    let mut result = RunResult::new(DRAIN_RUN, states::COMPLETED);
+    result.final_message = Some(cortexkit_role_llm_runner::run::FinalMessage {
+        ordinal: 1,
+        mid: "answer".into(),
+        text: "summary answer".into(),
+    });
+    let client = Runner {
+        cache_policy: true,
+        ..Runner::ended(result)
+    };
+    // The send and send-status operations use the same reply type.
+    // The summary loop replays the send; the last capture supplies its reply.
+    client.send_answers.lock().unwrap().extend(
+        ["first-send.json", "retry.json", "send-status.json"]
+            .map(|name| Ok(drain_reply::<SendReply>(name))),
+    );
+    let start = Instant::now();
+    let (result, _, observed) = follow(&client, SendKind::TurnOne, start + WINDOW, SEND).await;
+    let (reply, run_id) = result.unwrap().completed_with_id().unwrap();
+    assert_eq!(run_id, DRAIN_RUN);
+    assert_eq!(reply.text, "summary answer");
+    assert!(start.elapsed() < WINDOW);
+    assert_eq!(*client.sent_ids.lock().unwrap(), [SEND; 3]);
+    let bodies = client.sent_bodies.lock().unwrap();
+    let original: Value = serde_json::from_slice(&bodies[0]).unwrap();
+    assert!(original["cache"].is_object() && original.get("plan").is_none());
+    assert!(bodies.iter().all(|body| body == &bodies[0]));
+    assert_eq!(*client.polled_ids.lock().unwrap(), [DRAIN_RUN]);
+    assert!(observed.accepted && observed.finished && !observed.never_delivered);
+    assert!(client.status_ids.lock().unwrap().is_empty());
+    assert!(client.withdrawn.lock().unwrap().is_empty());
+    assert_no_cancel(&client, SendKind::TurnOne);
 }
 
 fn paused_send(path: &Path, run_id: &str) -> SendReply {

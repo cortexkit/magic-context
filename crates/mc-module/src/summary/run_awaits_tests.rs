@@ -40,6 +40,8 @@ struct Runner {
     queued: bool,
     send_answers: Mutex<VecDeque<Result<SendReply, ClientError>>>,
     sent_ids: Mutex<Vec<String>>,
+    sent_bodies: Mutex<Vec<Vec<u8>>>,
+    cache_policy: bool,
     polled_ids: Mutex<Vec<String>>,
     status_ids: Mutex<Vec<Option<String>>>,
     withdrawn: Mutex<Vec<String>>,
@@ -71,6 +73,8 @@ impl Runner {
             queued: false,
             send_answers: Mutex::default(),
             sent_ids: Mutex::default(),
+            sent_bodies: Mutex::default(),
+            cache_policy: false,
             polled_ids: Mutex::default(),
             status_ids: Mutex::default(),
             withdrawn: Mutex::new(Vec::new()),
@@ -93,6 +97,10 @@ impl Runner {
 }
 
 impl RunnerClient for Runner {
+    async fn child_cache_policy(&self, _: &Child) -> bool {
+        self.cache_policy
+    }
+
     async fn read(
         &self,
         session: &SessionRef,
@@ -115,6 +123,10 @@ impl RunnerClient for Runner {
     }
     async fn send_child(&self, _: &Child, request: SendRequest) -> Result<SendReply, ClientError> {
         *self.sends.lock().unwrap() += 1;
+        self.sent_bodies
+            .lock()
+            .unwrap()
+            .push(serde_json::to_vec(&request).unwrap());
         self.sent_ids.lock().unwrap().push(request.send_id);
         if let Some(answer) = self.send_answers.lock().unwrap().pop_front() {
             return answer;

@@ -4579,6 +4579,70 @@ mod harness_switch_transport_tests;
 mod config_tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    #[ignore = "session.retract collapses already_started to false; the queued send exits without recovering the run"]
+    async fn broca_drain_send_follows_the_run_after_withdrawal_reports_already_started() {
+        use crate::child_scopes::tests::Recorder;
+        use crate::summary::account_wait::SendKind;
+        use crate::summary::run::{send_and_wait_stepped, Model};
+        use cortexkit_role_compaction::setup::ModelRef;
+        use cortexkit_role_llm_runner::{capabilities, ops};
+
+        let temp = tempfile::tempdir().unwrap();
+        let scopes = Arc::new(ChildScopes::new("test"));
+        scopes.set_publisher(Arc::new(Recorder::default()));
+        let mut client = SubcRunnerClient::new(temp.path().join("no-connection"), scopes);
+        let child = Child {
+            session: SessionRef::new("broca", "broca", "child"),
+            project_root: Some(temp.path().to_str().unwrap().into()),
+        };
+        let first = serde_json::from_slice::<Value>(include_bytes!(
+            "../testdata/drain-planless-cache-v1/first-send.json"
+        ))
+        .unwrap();
+        let finished = serde_json::from_slice::<Value>(include_bytes!(
+            "../testdata/drain-planless-cache-v1/send-status.json"
+        ))
+        .unwrap();
+        let run_id = "run-sid-FTMmeqKCA4DB1j0WZLKFA4";
+        client.child_call_replies.extend([
+            (
+                "role.describe",
+                json!({"capabilities": [capabilities::RETRACT, capabilities::SEND_STATUS]}),
+            ),
+            (ops::SESSION_SEND, first["result"].clone()),
+            (ops::SESSION_RETRACT, json!("already_started")),
+            (ops::SESSION_SEND_STATUS, finished["result"].clone()),
+            (
+                ops::RUN_RESULT,
+                json!({
+                    "state": "completed", "run_id": run_id,
+                    "final_message": {"mid": "answer", "ordinal": 1, "text": "summary answer"}
+                }),
+            ),
+        ]);
+        let how = Model {
+            model: &ModelRef::new("test", "model"),
+            decision_id: "selection",
+            output_tokens: 32,
+            system: "system",
+            deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+            continuation: false,
+            creates_child: true,
+            keep_child: false,
+            cache_ttl: cortexkit_role_llm_runner::cache::Ttl::Short,
+            plan: None,
+            send: SendKind::TurnOne,
+            attribution: None,
+        };
+        let ended = send_and_wait_stepped(&client, &child, "original", "prompt", &how, &mut None)
+            .await
+            .expect("an already-started withdrawal must recover the run");
+        let (reply, followed) = ended.completed_with_id().unwrap();
+        assert_eq!(followed, run_id);
+        assert_eq!(reply.text, "summary answer");
+    }
+
     #[tokio::test]
     async fn failed_worker_discovery_does_not_poison_an_ordinary_child_probe() {
         use crate::child_scopes::{tests::Recorder, WorkerScope, LAB_WORKER_SCOPE};

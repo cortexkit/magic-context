@@ -118,6 +118,8 @@ pub(crate) struct Client {
     pub(crate) tool_calls_pages: Mutex<VecDeque<Result<ToolCallsPage, ClientError>>>,
     pub(crate) status: Option<RunStatus>,
     pub(crate) cancels: Mutex<Vec<(String, String, tokio::time::Instant)>>,
+    withdrawals: Mutex<Vec<String>>,
+    cache_policy: bool,
     pub(crate) route_script: Mutex<VecDeque<Result<&'static str, routing::RouteError>>>,
     /// The runners that take fetch plans.
     pub(crate) plans: Vec<&'static str>,
@@ -186,6 +188,8 @@ impl Client {
             tool_calls_pages: Mutex::default(),
             status: None,
             cancels: Mutex::default(),
+            withdrawals: Mutex::default(),
+            cache_policy: false,
             route_script: Mutex::default(),
             plans: Vec::new(),
             providers: vec!["aft"],
@@ -228,6 +232,10 @@ impl Client {
 }
 
 impl RunnerClient for Client {
+    async fn child_cache_policy(&self, _: &Child) -> bool {
+        self.cache_policy
+    }
+
     async fn child_temperature(&self, child: &Child) -> bool {
         if let Some(before) = &self.before_child_temperature {
             before(child);
@@ -641,6 +649,11 @@ impl RunnerClient for Client {
         ));
         Ok(true)
     }
+
+    async fn retract_child_send(&self, _: &Child, id: &str) -> Result<bool, ClientError> {
+        self.withdrawals.lock().unwrap().push(id.to_owned());
+        Ok(false)
+    }
 }
 
 pub(crate) fn completed(text: &str, finish: Option<Finish>) -> RunResult {
@@ -783,6 +796,45 @@ fn job() -> TaskRun<'static> {
         remaining_tokens: u64::MAX,
         attribution: None,
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn broca_drain_send_classify_follows_finished_retry_on_the_original_send() {
+    use cortexkit_role_llm_runner::wire::read_reply;
+
+    let run_id = "run-sid-FTMmeqKCA4DB1j0WZLKFA4";
+    let mut result = completed("ok", Some(Finish::Stop));
+    result.run_id = run_id.into();
+    let mut client = Client::new(&["p/a"], &[Ends::Result(Box::new(result))]);
+    client.cache_policy = true;
+    client.status = Some(RunStatus::new(states::COMPLETED));
+    let recordings: [&[u8]; 3] = [
+        include_bytes!("../../testdata/drain-planless-cache-v1/first-send.json"),
+        include_bytes!("../../testdata/drain-planless-cache-v1/retry.json"),
+        include_bytes!("../../testdata/drain-planless-cache-v1/send-status.json"),
+    ];
+    client
+        .send_replies
+        .lock()
+        .unwrap()
+        .extend(recordings.map(|body| read_reply::<SendReply>(body).unwrap()));
+
+    let start = tokio::time::Instant::now();
+    let reply = run(&client, &job(), &Task { fits: true }).await.unwrap();
+    assert_eq!(reply.text, "ok");
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(client.children(), ["mc-dream:17:0.0"; 3]);
+    let sends = client.sends.lock().unwrap();
+    let original = serde_json::to_vec(&sends[0].1).unwrap();
+    assert_eq!(sends[0].1.send_id, "mc-dream:17:0.0");
+    assert!(sends[0].1.cache.is_some() && sends[0].1.plan.is_none());
+    assert!(sends
+        .iter()
+        .all(|(_, request)| serde_json::to_vec(request).unwrap() == original));
+    assert_eq!(*client.run_reads.lock().unwrap(), [run_id]);
+    assert_eq!(*client.reports.lock().unwrap(), ["decision-a completed"]);
+    assert!(client.cancels.lock().unwrap().is_empty());
+    assert!(client.withdrawals.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
