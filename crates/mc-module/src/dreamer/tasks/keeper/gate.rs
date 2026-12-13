@@ -262,6 +262,8 @@ pub(crate) enum TextError {
 /// itself. The keeper applies a verdict itself only when its confidence
 /// reaches `apply_min_confidence` (`dreamer.tasks.keeper.apply_min_confidence`,
 /// 101 proposes everything); the other rules below are unchanged.
+/// The threshold rides with the verdict's other recheck inputs.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn proposal_reason(
     conn: &Connection,
     verdict: &Verdict,
