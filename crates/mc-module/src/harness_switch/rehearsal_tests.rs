@@ -1390,7 +1390,7 @@ fn interrupted(
 
 /// A prebuilt binary uses the operator's current directory, not the build
 /// machine's source path. Only the canonical scratch directory is needed.
-fn operator_scratch() -> Result<PathBuf> {
+pub(crate) fn operator_scratch() -> Result<PathBuf> {
     let cwd = std::env::current_dir()?.canonicalize()?;
     // Cargo sets the test's current directory to the package root. A
     // standalone invocation is run from the root chosen by the operator.

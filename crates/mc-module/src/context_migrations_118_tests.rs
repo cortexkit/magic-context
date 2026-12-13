@@ -5,6 +5,9 @@ use rusqlite::{Connection, OpenFlags};
 use super::{check_rollback_context_118, rollback_context_118};
 use crate::context_db::ContextDb;
 
+#[path = "rehearsal_migration_118_tests.rs"]
+mod rehearsal;
+
 fn store_117(path: &Path) -> Connection {
     use super::super::{upgrade_through, PLUGIN_SCHEMA_VERSION};
     let mut conn = crate::sqlite_checkpoint::open_context(path, OpenFlags::default()).unwrap();
