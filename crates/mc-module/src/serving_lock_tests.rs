@@ -1,6 +1,4 @@
-//! The serving lock between real processes: a second serving process on the
-//! same stores is refused, and a process that starts while the old one is
-//! still ending serves once it is gone.
+//! The serving lock's lifetime and contention between real processes.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -145,6 +143,24 @@ async fn a_killed_holder_leaves_no_stale_lock() {
     assert!(!child.0.wait().unwrap().success());
     let lock = super::acquire(&db, Duration::ZERO).await;
     assert!(lock.is_ok(), "{lock:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn dropping_the_guard_unlocks_even_with_an_inherited_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("context.db");
+    let lock = super::try_acquire(&db).unwrap();
+    // Keep a duplicate of the locked descriptor open, as a child would
+    // between fork and exec, without depending on that timing.
+    let inherited = lock.file.try_clone().unwrap();
+    let error = super::try_acquire(&db).unwrap_err();
+    assert!(error.starts_with("serving_lock_held:"), "{error}");
+
+    drop(lock);
+    let next = super::try_acquire(&db).expect("the guard must unlock before its drop returns");
+    drop(inherited);
+    drop(next);
 }
 
 /// A lock taken on a file that was replaced at its path after it was

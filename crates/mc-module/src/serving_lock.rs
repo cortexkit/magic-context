@@ -34,7 +34,16 @@ const RETRY: Duration = Duration::from_millis(250);
 /// The held serving lock; dropping it releases the lock.
 #[derive(Debug)]
 pub struct ServingLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for ServingLock {
+    fn drop(&mut self) {
+        // On Unix a forked child can keep the same locked file open until
+        // exec, even with close-on-exec set. Unlock now rather than waiting
+        // for the last descriptor to close.
+        let _ = self.file.unlock();
+    }
 }
 
 /// The serving lock's file for the store pair whose `mc.db` is at
@@ -117,7 +126,7 @@ pub async fn acquire(context_db: &Path, bound: Duration) -> Result<ServingLock, 
                 let _ = file.seek(SeekFrom::Start(0));
                 let _ = write!(file, "{}", std::process::id());
                 let _ = file.flush();
-                return Ok(ServingLock { _file: file });
+                return Ok(ServingLock { file });
             }
             Err(std::fs::TryLockError::WouldBlock) => {}
             Err(std::fs::TryLockError::Error(error)) => {
@@ -154,7 +163,7 @@ pub fn try_acquire(context_db: &Path) -> Result<ServingLock, String> {
     let path = path(context_db)?;
     let mut file = open(&path)?;
     match file.try_lock() {
-        Ok(()) => Ok(ServingLock { _file: file }),
+        Ok(()) => Ok(ServingLock { file }),
         Err(std::fs::TryLockError::WouldBlock) => Err(held(
             &path,
             holder(&mut file),
