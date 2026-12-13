@@ -2827,6 +2827,7 @@ const TEMPLATE_DATA = [
 "transform: overflow recovery state read failed: \x01",
 "WARN: Magic Context (\x01) storage unavailable at \x01: \x01",
 "[magic-context] embedding model dispose failed:",
+"ck-mc: could not read saved wrap-ups at startup",
 "ck-mc: dreamer: closing interrupted runs failed",
 "ck-mc: replica: the hub connection was replaced",
 "ck-mc: replica: this store takes a new store id",
