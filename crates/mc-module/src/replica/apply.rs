@@ -456,7 +456,7 @@ fn decode(bytes: &[u8], envelope: &Envelope, subject: &str) -> Result<Body, Stri
     }
     let subject_kind = subject.split('.').nth(3).unwrap_or_default();
     let expected = match subject_kind {
-        "project" | "workspace" | "global" => "memory",
+        "project" | "workspace" | "global" | "agent" => "memory",
         other => other,
     };
     if body.kind != expected {
@@ -486,8 +486,8 @@ fn decode(bytes: &[u8], envelope: &Envelope, subject: &str) -> Result<Body, Stri
     Ok(body)
 }
 
-/// A memory level a snapshot may carry: agent-level memories never travel.
-const LEVELS: [&str; 3] = ["project", "workspace", "global"];
+/// The memory levels a snapshot may carry.
+const LEVELS: [&str; 4] = ["project", "workspace", "global", "agent"];
 
 /// Whether `snapshot` holds every value the store requires of a row of
 /// `kind`, as its `NOT NULL` and `CHECK` constraints say, so a valid
@@ -1059,7 +1059,9 @@ fn subject_owner(subject: &str) -> (Option<String>, Option<String>) {
         return (None, None);
     };
     match kind {
-        "project" | "workspace" | "global" => (Some(kind.to_owned()), Some(owner.to_owned())),
+        "project" | "workspace" | "global" | "agent" => {
+            (Some(kind.to_owned()), Some(owner.to_owned()))
+        }
         "primer" => (None, Some(owner.to_owned())),
         _ => (None, None),
     }

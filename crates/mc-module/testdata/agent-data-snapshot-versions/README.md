@@ -23,3 +23,8 @@ current store.
   leaves the machine-local index row out. The 117 restore test checks
   that the ordinary writer indexes the original text for phrase search
   after restoring the chat, even if the receiver's history walk is done.
+- `context-db-117.snapshot`: recorded on the Linux build server from
+  `de98f0469522b91eabfdc6923e005da69c422460`. Use the same `machines(&["s1"])`
+  and `seed(&conn, "s1", PROJECT)` fixture, then record
+  `snapshot::read(&mut conn, &key("s1")).unwrap().bytes` without adding the
+  separate word search witness.

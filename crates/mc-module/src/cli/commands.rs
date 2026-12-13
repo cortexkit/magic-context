@@ -172,6 +172,17 @@ commands! {
         usage_exit: 1,
         ..Spec::level("rollback-context-117", Command::Root, "Prepare a context store for a build from before CJK word search.")
     },
+    Rollback118 => Spec {
+        synopsis: "--db PATH [--check]",
+        writes: "Downgrades mc.db from schema 118 to 117, disabling capture of agent memories and dropping their queued sends, including deletions. Local memories stay. Stop every program using the store first.",
+        options: &[
+            ("--db PATH", "Select the mc.db to downgrade."),
+            ("--check", "Verify the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it."),
+        ],
+        notes: "Run it before rollback-context-117 when going back further.",
+        usage_exit: 1,
+        ..Spec::level("rollback-context-118", Command::Root, "Prepare a context store for a build from before agent memories were shared.")
+    },
     TagFloor => Spec {
         synopsis: "--harness <harness> --session <session id> [--json]",
         options: &[

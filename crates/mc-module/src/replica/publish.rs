@@ -459,8 +459,7 @@ fn claim(
             Some(fixed) => fixed,
             None => {
                 let Some(current) = current(&tx, &row.kind, row.local_id)? else {
-                    // The row is gone without a delete to send, or moved to
-                    // the agent level, which never replicates.
+                    // The row is gone without a delete to send.
                     tx.execute("DELETE FROM replica_outbox WHERE id = ?1", [outbox_id])?;
                     continue;
                 };
@@ -612,7 +611,7 @@ struct Frozen {
 /// stands now, storing its snapshot with the outbox row, its revision, and
 /// the global id, level and owner it is sent under. A row never sent gets
 /// its global id now when `assign`; otherwise it is left as it is and
-/// `None` returned, as it is when the row is gone or at the agent level.
+/// `None` returned, as it is when the row is gone.
 fn fix(
     tx: &Connection,
     outbox_id: i64,
@@ -676,7 +675,7 @@ pub(crate) fn freeze(
 /// sent at the row's own revision as an unfixed change would be, and a
 /// further change of the row is an outbox row of its own. Its sender is
 /// fixed when it is first claimed, as for any change. Returns whether it
-/// was queued: a row gone, never sent or at the agent level is not.
+/// was queued: a row gone or never sent is not.
 pub(crate) fn queue_again(
     tx: &Connection,
     kind: &str,
@@ -761,24 +760,22 @@ fn current(conn: &Connection, kind: &str, id: i64) -> rusqlite::Result<Option<Cu
         "primer" => ("NULL", "project_path"),
         _ => ("NULL", "'all'"),
     };
-    let found = conn
-        .query_row(
-            &format!(
-                "SELECT global_id, revision, {level}, {owner} FROM {} WHERE id = ?1",
-                table(kind).name
-            ),
-            [id],
-            |row| {
-                Ok(Current {
-                    global_id: row.get(0)?,
-                    revision: row.get(1)?,
-                    level: row.get(2)?,
-                    owner: row.get(3)?,
-                })
-            },
-        )
-        .optional()?;
-    Ok(found.filter(|current| current.level.as_deref() != Some("agent")))
+    conn.query_row(
+        &format!(
+            "SELECT global_id, revision, {level}, {owner} FROM {} WHERE id = ?1",
+            table(kind).name
+        ),
+        [id],
+        |row| {
+            Ok(Current {
+                global_id: row.get(0)?,
+                revision: row.get(1)?,
+                level: row.get(2)?,
+                owner: row.get(3)?,
+            })
+        },
+    )
+    .optional()
 }
 
 /// A claimed row's message can't be sent: it is over the size the hub

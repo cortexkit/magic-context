@@ -353,16 +353,34 @@ async fn workspace_head_tools_use_only_the_agent_and_workspace_owners() {
     call(json!({"action":"archive", "ids":[canonical]}))
         .await
         .unwrap();
-    let (own, shared, observations, captured) = db.with_connection(|db| db.query_row(
-        "SELECT (SELECT status FROM memories WHERE id=?1),
+    let (own, shared, observations) = db
+        .with_connection(|db| {
+            db.query_row(
+                "SELECT (SELECT status FROM memories WHERE id=?1),
                 (SELECT owner_id FROM memories WHERE id=3 AND level='workspace'),
-                (SELECT count(*) FROM memory_observations),
-                (SELECT count(*) FROM replica_outbox r JOIN memories m ON r.local_id=m.id WHERE r.kind='memory' AND m.level='agent')",
-        [canonical], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?)))).unwrap();
+                (SELECT count(*) FROM memory_observations)",
+                [canonical],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+        })
+        .unwrap();
     assert_eq!(
-        (own.as_str(), shared.as_str(), observations, captured),
-        ("archived", TEAM, 1, 0)
+        (own.as_str(), shared.as_str(), observations),
+        ("archived", TEAM, 1)
     );
+    let captured = db.with_connection(|db| {
+        db.prepare("SELECT m.id FROM replica_outbox r JOIN memories m ON r.local_id = m.id
+                    WHERE r.kind = 'memory' AND m.level = 'agent' AND m.owner_id = ?1 ORDER BY m.id")
+            .unwrap().query_map([AGENT], |row| row.get::<_, i64>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    });
+    assert_eq!(captured, [1, 2, canonical]);
 }
 
 #[derive(Clone, Copy, Debug)]

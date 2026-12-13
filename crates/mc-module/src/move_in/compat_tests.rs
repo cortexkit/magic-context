@@ -89,12 +89,13 @@ fn runner_name_change_with_same_ids_matches_base_except_the_reply_receipt() {
         ],
     );
     // Compare the old layout on a copy: rolling back restores the older
-    // index definitions while the full-store pin still covers schema 117.
+    // index definitions while the full-store hash still covers the current schema.
     let restored = temp.path().join("context-for-legacy-pin.db");
     Connection::open(&context)
         .unwrap()
         .execute("VACUUM INTO ?1", [restored.to_str().unwrap()])
         .unwrap();
+    crate::context_db::rollback_context_118(&restored).unwrap();
     crate::context_db::rollback_context_117(&restored).unwrap();
     compare_pin(
         "MC_CAPTURE_SAME_ID_113",

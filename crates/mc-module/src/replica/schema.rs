@@ -462,15 +462,10 @@ fn update_change(table: &Table) -> String {
 }
 
 /// The capture triggers of one replicated table.
-fn table_triggers(table: &Table) -> String {
+fn table_triggers(table: &Table, share_agents: bool) -> String {
     let (name, kind) = (table.name, table.kind);
-    // Agent-level memories stay local: they neither replicate to the other
-    // computers nor travel when an agent moves to another computer. A row that moves from the agent level to another
-    // level is captured then, as a create. Moving a sent row into the agent
-    // level would leave the other computers holding it at its old level.
-    // No writer does that today; one that ever does must send a tombstone
-    // for the row's global id, as a delete does.
-    let (new_level, old_level) = if kind == "memory" {
+    // Through schema 117, agent memories were not captured.
+    let (new_level, old_level) = if kind == "memory" && !share_agents {
         ("NEW.level <> 'agent' AND ", "OLD.level <> 'agent' AND ")
     } else {
         ("", "")
@@ -611,11 +606,16 @@ fn table_triggers(table: &Table) -> String {
 /// The triggers of a child table: any change to one of its rows is a
 /// change of the memory that owns it, which is raised (with its clause
 /// evidence) and queued.
-fn child_triggers(child: &Child) -> String {
+fn child_triggers(child: &Child, share_agents: bool) -> String {
     let (name, owner) = (child.name, child.owner);
     let change_of = |row: &str| {
         let id = format!("{row}.{owner}");
-        let raise = raise(&MEMORIES, &id, "{row}.level <> 'agent'", "1");
+        let (condition, filter) = if share_agents {
+            ("1", "")
+        } else {
+            ("{row}.level <> 'agent'", " AND level <> 'agent'")
+        };
+        let raise = raise(&MEMORIES, &id, condition, "1");
         let queue = queue(
             MEMORIES.kind,
             &id,
@@ -633,7 +633,7 @@ fn child_triggers(child: &Child) -> String {
                 "(SELECT {} FROM memories WHERE id = {id})",
                 memory_role("level", "owner_id")
             ),
-            &format!("EXISTS (SELECT 1 FROM memories WHERE id = {id} AND level <> 'agent')"),
+            &format!("EXISTS (SELECT 1 FROM memories WHERE id = {id}{filter})"),
         );
         format!("{raise}\n{queue}")
     };
@@ -658,6 +658,27 @@ fn child_triggers(child: &Child) -> String {
         old_change = change_of("OLD"),
         changed = any_changed(child.replicated),
     )
+}
+
+/// Switch only the memory capture triggers; observations and primers have
+/// no levels and their capture is unchanged.
+pub(crate) fn replace_memory_triggers(
+    tx: &Transaction<'_>,
+    share_agents: bool,
+) -> rusqlite::Result<()> {
+    let drop_triggers = |name, suffixes: &[&str]| {
+        for suffix in suffixes {
+            tx.execute_batch(&format!("DROP TRIGGER {name}_replica_{suffix};"))?;
+        }
+        Ok::<(), rusqlite::Error>(())
+    };
+    drop_triggers(MEMORIES.name, &["ai", "au", "raised", "ad"])?;
+    tx.execute_batch(&table_triggers(&MEMORIES, share_agents))?;
+    for child in &CHILDREN {
+        drop_triggers(child.name, &["ai", "au", "ad"])?;
+        tx.execute_batch(&child_triggers(child, share_agents))?;
+    }
+    Ok(())
 }
 
 /// Migration 112's replication tables and capture triggers. Existing rows
@@ -901,10 +922,10 @@ pub(crate) fn install(tx: &Transaction) -> rusqlite::Result<()> {
          DROP TABLE IF EXISTS memory_sync_state;",
     )?;
     for table in TABLES {
-        tx.execute_batch(&table_triggers(table))?;
+        tx.execute_batch(&table_triggers(table, false))?;
     }
     for child in &CHILDREN {
-        tx.execute_batch(&child_triggers(child))?;
+        tx.execute_batch(&child_triggers(child, false))?;
     }
     Ok(())
 }

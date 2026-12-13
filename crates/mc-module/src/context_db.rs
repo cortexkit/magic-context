@@ -19,6 +19,9 @@ use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use crate::summary::two_pass::turn_one;
 use crate::summary::validate::ValidatedCompartment;
 
+pub use crate::context_migrations::agent_replica_118::{
+    check_rollback_context_118, rollback_context_118,
+};
 pub use crate::context_migrations::cjk_117::{check_rollback_context_117, rollback_context_117};
 pub use crate::context_migrations::retire_114::Fence as RetireFence;
 pub use crate::context_migrations::{

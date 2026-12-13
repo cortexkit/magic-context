@@ -539,9 +539,8 @@ fn delete_agent_memory(
         ] {
             rows += tx.execute(&format!("DELETE FROM {table} WHERE {left} IN ({OWN_MEMORY}) OR {right} IN ({OWN_MEMORY})"), [agent])?;
         }
-        // Use the ordinary DELETE so replication can capture the usual
-        // tombstone when the shared subject supports agent owners. Until
-        // then the replica triggers deliberately keep agent rows local.
+        // The ordinary DELETE lets replication capture a tombstone for a
+        // shared row, just like a memory deleted outside retirement.
         rows += tx.execute(
             "DELETE FROM memories WHERE level = 'agent' AND owner_id = ?1",
             [agent],

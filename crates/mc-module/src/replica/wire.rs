@@ -58,15 +58,15 @@ pub fn message_id(global_id: &str, revision: i64, store_id: &str) -> String {
 }
 
 /// The hub subject of a row: project memories and primers under their
-/// project, workspace memories under their workspace, global memories and
-/// observations under `all`. `None` when the owner can't be named in a
-/// subject (agent-level memories, or an owner id outside the subject
-/// lexicon).
+/// project, workspace memories under their workspace, agent memories under
+/// their durable agent id, and global memories and observations under `all`.
+/// An owner outside the subject lexicon can't be addressed.
 pub fn subject(kind: &str, level: Option<&str>, owner: &str) -> Result<String, String> {
     use cortexkit_bus_naming::federation as hub;
     let (kind, owner) = match (kind, level) {
         ("memory", Some("project")) => (hub::MEMORY_KIND_PROJECT, owner),
         ("memory", Some("workspace")) => (hub::MEMORY_KIND_WORKSPACE, owner),
+        ("memory", Some("agent")) => (hub::MEMORY_KIND_AGENT, owner),
         ("memory", Some("global")) => (hub::MEMORY_KIND_GLOBAL, "all"),
         ("observation", _) => (hub::MEMORY_KIND_OBSERVATION, "all"),
         ("primer", _) => (hub::MEMORY_KIND_PRIMER, owner),

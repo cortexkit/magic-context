@@ -98,7 +98,7 @@ fn workspace_head_retire_deletes_only_its_owned_memories_and_staged_work() {
     let tombstones: i64 = conn.query_row("SELECT count(*) FROM replica_outbox WHERE kind='memory' AND local_id=901 AND change='delete'", [], |row| row.get(0)).unwrap();
     assert_eq!(
         tombstones, 0,
-        "agent memories are local until the shared subject is defined"
+        "a memory deleted before it was shared needs no tombstone"
     );
 }
 

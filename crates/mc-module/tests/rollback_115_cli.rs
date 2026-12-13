@@ -53,6 +53,7 @@ fn rollback_context_115_cli_requires_consent_to_discard_project_receipts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mc.db");
     drop(mc_module::context_db::ContextDb::create(&path).unwrap());
+    mc_module::context_db::rollback_context_118(&path).unwrap();
     mc_module::context_db::rollback_context_117(&path).unwrap();
     mc_module::context_db::rollback_context_116(&path, false).unwrap();
     rusqlite::Connection::open(&path)
@@ -88,6 +89,7 @@ fn rollback_context_116_cli_requires_consent_to_discard_keeper_state() {
     let path = dir.path().join("mc.db");
     let db = path.to_str().unwrap();
     drop(mc_module::context_db::ContextDb::create(&path).unwrap());
+    mc_module::context_db::rollback_context_118(&path).unwrap();
     mc_module::context_db::rollback_context_117(&path).unwrap();
     rusqlite::Connection::open(&path)
         .unwrap()
@@ -117,11 +119,13 @@ fn rollback_context_117_cli_checks_and_restores_a_fixture_copy() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source.db");
     let path = dir.path().join("mc.db");
-    let db = mc_module::context_db::ContextDb::create(&source).unwrap();
-    db.with_connection(|conn| {
+    drop(mc_module::context_db::ContextDb::create(&source).unwrap());
+    mc_module::context_db::rollback_context_118(&source).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&source).unwrap();
         conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
             .unwrap();
-    });
+    }
     let rollback = |args: &[&str]| run_command(dir.path(), "rollback-context-117", args);
     let path_arg = path.to_str().unwrap();
     let before = std::fs::read(&path).unwrap();
@@ -134,4 +138,22 @@ fn rollback_context_117_cli_checks_and_restores_a_fixture_copy() {
     assert!(String::from_utf8_lossy(&done.stdout).contains("downgraded schema 117 to 116"));
     mc_module::context_db::check_rollback_context_116(&path, false).unwrap();
     mc_module::context_db::check_rollback_context_117(&source).unwrap();
+}
+
+#[test]
+fn rollback_context_118_cli_checks_without_writing_then_restores_117() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mc.db");
+    drop(mc_module::context_db::ContextDb::create(&path).unwrap());
+    let before = std::fs::read(&path).unwrap();
+    let rollback = |args: &[&str]| run_command(dir.path(), "rollback-context-118", args);
+    let db = path.to_str().unwrap();
+    let check = rollback(&["--db", db, "--check"]);
+    assert!(check.status.success(), "{check:?}");
+    assert!(String::from_utf8_lossy(&check.stdout).contains("would downgrade schema 118 to 117"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let done = rollback(&["--db", db]);
+    assert!(done.status.success(), "{done:?}");
+    assert!(String::from_utf8_lossy(&done.stdout).contains("downgraded schema 118 to 117"));
+    mc_module::context_db::check_rollback_context_117(&path).unwrap();
 }

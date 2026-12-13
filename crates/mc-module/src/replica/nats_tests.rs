@@ -30,6 +30,7 @@ async fn hub_inbox_rejects_foreign_data_and_keeps_control_frames_and_matching_da
 
     let inbox = "_INBOX.hub.test";
     let matching = "ck.fleet.memory.project.pj-test";
+    let agent = "ck.fleet.memory.agent.agent_0000000000000002";
     let heartbeat = frame(inbox, Some(async_nats::StatusCode::IDLE_HEARTBEAT));
     let mut flow_control = heartbeat.clone();
     flow_control.reply = Some("$JS.FC.hub".into());
@@ -39,6 +40,7 @@ async fn hub_inbox_rejects_foreign_data_and_keeps_control_frames_and_matching_da
         frame(inbox, None),
         flow_control,
         frame("ck.fleet.memory.project.pj-test.extra", None),
+        frame(agent, None),
         frame(matching, None),
         frame("ck.fleet.memory.project", None),
     ]);
@@ -55,6 +57,10 @@ async fn hub_inbox_rejects_foreign_data_and_keeps_control_frames_and_matching_da
         Some(async_nats::StatusCode::IDLE_HEARTBEAT)
     );
     assert_eq!(flow_control.reply.unwrap().as_str(), "$JS.FC.hub");
+    assert_eq!(
+        next_delivery(&mut messages).await.unwrap().subject.as_str(),
+        agent
+    );
     let data = next_delivery(&mut messages).await.unwrap();
     assert_eq!(data.subject.as_str(), matching);
     assert!(data.status.is_none());

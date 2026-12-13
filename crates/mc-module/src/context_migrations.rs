@@ -18,6 +18,8 @@ use rusqlite::{
 use crate::context_db::{live_schema_version, CONTEXT_BUSY_TIMEOUT};
 use crate::memory_writes::normalized_hash;
 
+#[path = "context_migrations_118.rs"]
+pub(crate) mod agent_replica_118;
 #[path = "context_catch_up.rs"]
 mod catch_up;
 #[path = "context_migrations_117.rs"]
@@ -43,7 +45,7 @@ pub(crate) use catch_up::RELEASED_PLUGIN_VERSION as OLDEST_PLUGIN_SCHEMA;
 pub(crate) const FIRST_MODULE_VERSION: u32 = 106;
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = cjk_117::VERSION as u32;
+pub const SCHEMA_VERSION: u32 = agent_replica_118::VERSION as u32;
 
 const HISTORY_STRETCHES_VERSION: i64 = 113;
 const SESSION_AGENT_VERSION: i64 = 114;
@@ -154,6 +156,12 @@ const MIGRATIONS: &[Migration] = &[
         description: "CJK token boundaries in word search",
         rebuilds_referenced_table: false,
         up: cjk_117::upgrade,
+    },
+    Migration {
+        version: agent_replica_118::VERSION as u32,
+        description: "capture agent-owned memories for sharing",
+        rebuilds_referenced_table: false,
+        up: agent_replica_118::upgrade,
     },
 ];
 

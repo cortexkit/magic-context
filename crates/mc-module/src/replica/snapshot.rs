@@ -136,25 +136,22 @@ pub(crate) fn merged_metadata(arriving: &Value, local: Option<&str>) -> Option<S
 /// was sent or arrived under, or, for a row never sent, the id it gets
 /// under this store's id (`<store id>.m<local id>`), with the row queued so
 /// the id it is named by reaches the other computers too. `None` for a
-/// memory that doesn't exist or doesn't replicate.
+/// memory that doesn't exist.
 pub(crate) fn link_target(
     conn: &Connection,
     store_id: &str,
     id: i64,
 ) -> rusqlite::Result<Option<String>> {
-    let found: Option<(Option<String>, String, i64)> = conn
+    let found: Option<(Option<String>, i64)> = conn
         .query_row(
-            "SELECT global_id, level, revision FROM memories WHERE id = ?1",
+            "SELECT global_id, revision FROM memories WHERE id = ?1",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((global, level, revision)) = found else {
+    let Some((global, revision)) = found else {
         return Ok(None);
     };
-    if level == "agent" {
-        return Ok(None);
-    }
     if let Some(global) = global {
         return Ok(Some(global));
     }

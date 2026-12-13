@@ -297,7 +297,10 @@ fn cjk_upgrade_preserves_english_bytes_and_bm25_order_with_global_memories() {
     let before = english_rows(&conn);
     assert_eq!(ids(&conn, "memories_fts", "zebra"), [2, 1]);
     assert_eq!(text::sanitize_fts_query("zebra café"), "\"zebra\" \"café\"");
-    assert_eq!(super::upgrade(&mut conn, KEEPER_VERSION).unwrap(), 117);
+    assert_eq!(
+        upgrade_through(&mut conn, KEEPER_VERSION, 117).unwrap(),
+        117
+    );
     assert_eq!(english_rows(&conn), before);
     let db = ContextDb::open(&path).unwrap();
     crate::upkeep::cjk_reindex::run(&path).unwrap();
@@ -360,6 +363,7 @@ fn cjk_rollback_restores_116_schema_and_rows_on_a_copy() {
         .contains(&2))
     });
     drop(migrated);
+    crate::context_db::rollback_context_118(&copy).unwrap();
     cjk_117::check_rollback_context_117(&copy).unwrap();
     cjk_117::rollback_context_117(&copy).unwrap();
     let restored = Connection::open(&copy).unwrap();
@@ -648,6 +652,7 @@ fn review_cjk_117_upgrade_walk_and_rollback_round_trip_exactly() {
     drop(db);
     later_writes(&pristine, false);
 
+    crate::context_db::rollback_context_118(&path).unwrap();
     cjk_117::check_rollback_context_117(&path).unwrap();
     cjk_117::rollback_context_117(&path).unwrap();
     let restored = Connection::open(&path).unwrap();
@@ -869,6 +874,7 @@ fn review_cjk_117_rollback_leaves_no_planner_table_behind() {
         assert!(schema(conn).iter().all(|(name, _)| name != "sqlite_stat4"));
     });
     drop(migrated);
+    crate::context_db::rollback_context_118(&path).unwrap();
     cjk_117::rollback_context_117(&path).unwrap();
     let restored = Connection::open(&path).unwrap();
     let after = schema(&restored);

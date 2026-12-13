@@ -146,24 +146,6 @@ fn a_sent_row_gets_one_new_revision_per_unsent_change() {
 }
 
 #[test]
-fn agent_level_memories_are_never_captured() {
-    let hub = super::hub::InMemoryHub::new();
-    let computer = Computer::new(&hub, 1);
-    let id = memory(&computer, "pj-a", "An agent's own rule.");
-    computer.execute(&format!(
-        "DELETE FROM replica_outbox;
-         UPDATE memories SET level = 'agent', owner_id = 'agent-1' WHERE id = {id};
-         UPDATE memories SET importance = 10 WHERE id = {id};"
-    ));
-    assert!(outbox(&computer).is_empty());
-    // Back at a level that replicates, it is captured as a create.
-    computer.execute(&format!(
-        "UPDATE memories SET level = 'project', owner_id = 'pj-a' WHERE id = {id}"
-    ));
-    assert_eq!(outbox(&computer), [format!("memory:{id}@1:create:pending")]);
-}
-
-#[test]
 fn a_delete_of_a_row_never_sent_leaves_nothing_and_of_a_sent_row_a_tombstone() {
     let hub = super::hub::InMemoryHub::new();
     let computer = Computer::new(&hub, 1);

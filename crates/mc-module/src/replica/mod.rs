@@ -91,6 +91,8 @@ pub(crate) fn local_only_outbox_count(conn: &Connection, states: &str) -> rusqli
 }
 
 #[cfg(test)]
+mod agent_tests;
+#[cfg(test)]
 mod capture_tests;
 #[cfg(test)]
 mod claim_race_tests;
@@ -719,11 +721,6 @@ fn start_over(tx: &Connection, old_projects: &join_outbox::OldProjects) -> rusql
         )?;
     }
     for table in schema::TABLES {
-        let agent = if table.kind == "memory" {
-            " AND level <> 'agent'"
-        } else {
-            ""
-        };
         // A pre-join session can still write an old id between application
         // and reset. The mover, not the reset, will queue that row to send.
         let old = old_projects.json();
@@ -739,7 +736,7 @@ fn start_over(tx: &Connection, old_projects: &join_outbox::OldProjects) -> rusql
         };
         let rows: Vec<(i64, String, i64)> = tx
             .prepare(&format!(
-                "SELECT id, global_id, revision FROM {} WHERE global_id IS NOT NULL{agent}{canonical} ORDER BY id",
+                "SELECT id, global_id, revision FROM {} WHERE global_id IS NOT NULL{canonical} ORDER BY id",
                 table.name
             ))?
             .query_map(rusqlite::params_from_iter(old), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
@@ -852,11 +849,6 @@ fn queue_unsent(conn: &mut Connection, box_id: &str) -> rusqlite::Result<usize> 
     let now = crate::memory_writes::now_ms();
     let mut queued = 0;
     for table in schema::TABLES {
-        let agent = if table.kind == "memory" {
-            " AND level <> 'agent'"
-        } else {
-            ""
-        };
         let actor = if table.kind == "memory" {
             "COALESCE(source_type, 'ck-mc')"
         } else {
@@ -867,7 +859,7 @@ fn queue_unsent(conn: &mut Connection, box_id: &str) -> rusqlite::Result<usize> 
                 "INSERT OR IGNORE INTO replica_outbox
                      (kind, local_id, revision, base_revision, change, created_at, actor)
                  SELECT '{kind}', id, revision, 0, 'create', ?1, {actor}
-                   FROM {name} WHERE global_id IS NULL{agent} ORDER BY id",
+                   FROM {name} WHERE global_id IS NULL ORDER BY id",
                 kind = table.kind,
                 name = table.name,
             ),
