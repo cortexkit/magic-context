@@ -498,11 +498,7 @@ pub(super) fn inspect(
                     )
                 });
                 if let Err(error) = rendered {
-                    *report
-                        .counts
-                        .entry("history_head_unavailable".into())
-                        .or_default() += 1;
-                    report.details.push(error);
+                    report.record("history_head_unavailable", 1, error);
                 }
             }
         }
@@ -517,8 +513,7 @@ pub(super) fn inspect(
             let code = error
                 .split_once(':')
                 .map_or(error.as_str(), |(code, _)| code);
-            *report.counts.entry(code.into()).or_default() += 1;
-            report.details.push(error);
+            report.record(code, 1, error.clone());
         }
     }
     report

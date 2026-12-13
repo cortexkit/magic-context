@@ -1664,6 +1664,10 @@ where
                 .count();
             json!({"state": "done", "ok": true, "messages": messages, "summaries": summaries, "hidden_unsummarized": hidden})
         } else {
+            for (kind, message) in report.details_with_kinds() {
+                tracing::info!(switch_id = %params.switch_id, kind, detail = message,
+                    "ck-mc: harness switch: move.check obstacle");
+            }
             json!({"state": "done", "ok": false, "obstacles": obstacles, "hidden_unsummarized": hidden})
         })
     })

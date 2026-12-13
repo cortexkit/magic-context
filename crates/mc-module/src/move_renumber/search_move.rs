@@ -33,6 +33,9 @@ impl Rewrite<'_> {
         // no mapped replacement is still that message's searchable text.
         let mut current = HashMap::<&str, &SearchRow>::new();
         for row in &rows {
+            if mapped.contains_key(&row.id) && self.numbering.left_out_by_runner(row.ordinal) {
+                continue;
+            }
             let kept = current.entry(&row.mid).or_insert(row);
             if (mapped.contains_key(&row.id), row.id) > (mapped.contains_key(&kept.id), kept.id) {
                 *kept = row;
@@ -175,6 +178,9 @@ impl Rewrite<'_> {
         let sources = move_batches::search_source_rows(self.conn, self.harness, self.session)?;
         let mut kept = BTreeMap::<u64, (bool, i64, &SearchRow)>::new();
         for row in &sources {
+            if self.numbering.left_out_by_runner(row.ordinal) {
+                continue;
+            }
             if let Some((entry, merged)) = self.search_destination(&row.mid) {
                 let ordinal = self
                     .numbering

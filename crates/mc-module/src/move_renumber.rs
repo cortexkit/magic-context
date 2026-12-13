@@ -418,6 +418,7 @@ pub struct Numbering {
     alignment_warnings: Vec<String>,
     /// Runner ordinals need not equal the row's position in the move list.
     source_ordinals: Option<HashMap<i64, usize>>,
+    source_ordinal_bounds: Option<(i64, i64)>,
     /// The newest destination ordinal when the translated guard is active.
     translated_newest: Option<u64>,
     source_by_mid: HashMap<String, i64>,
@@ -543,6 +544,10 @@ impl Numbering {
             Some(last) if last.mid == newest.mid && last.entry == Some(newest.ordinal) => {}
             _ => return Err(not_at_newest(newest)),
         }
+        let source_ordinal_bounds = source_ordinals
+            .keys()
+            .min()
+            .map(|&first| (first, last_source as i64));
         Ok(Self {
             by_plugin,
             has_added: messages.iter().any(|message| message.added),
@@ -553,6 +558,7 @@ impl Numbering {
             checksum: Self::runner_checksum(messages),
             alignment_warnings: Vec::new(),
             source_ordinals: Some(source_ordinals),
+            source_ordinal_bounds,
             translated_newest: (changes_name || translates_ids).then_some(newest.ordinal),
             source_by_mid,
             merged,
@@ -627,6 +633,7 @@ impl Numbering {
             checksum: checksum(messages),
             alignment_warnings: Vec::new(),
             source_ordinals: None,
+            source_ordinal_bounds: None,
             translated_newest: None,
             source_by_mid: HashMap::new(),
             merged: HashMap::new(),
@@ -734,6 +741,7 @@ impl Numbering {
             checksum: checksum(messages),
             alignment_warnings: Vec::new(),
             source_ordinals: None,
+            source_ordinal_bounds: None,
             translated_newest: None,
             source_by_mid: HashMap::new(),
             merged: HashMap::new(),
@@ -1178,13 +1186,19 @@ impl Numbering {
     }
 
     fn missing_interior_source_ordinals(&self) -> u64 {
-        let Some(ordinals) = &self.source_ordinals else {
-            return 0;
-        };
-        match (ordinals.keys().min(), ordinals.keys().max()) {
-            (Some(first), Some(last)) => (last - first + 1) as u64 - ordinals.len() as u64,
+        match (&self.source_ordinals, self.source_ordinal_bounds) {
+            (Some(ordinals), Some((first, last))) => {
+                (last - first + 1) as u64 - ordinals.len() as u64
+            }
             _ => 0,
         }
+    }
+
+    /// Only a gap between listed positions proves the runner omitted a row.
+    fn left_out_by_runner(&self, ordinal: i64) -> bool {
+        self.source_ordinal_bounds
+            .is_some_and(|(first, last)| first < ordinal && ordinal < last)
+            && self.at(ordinal).is_none()
     }
 
     /// The entries of the messages the plugin numbered `start..=end` and of
@@ -1487,15 +1501,6 @@ pub(crate) fn plan_with_report(
     obstacles: Option<&std::cell::RefCell<RunnerMoveObstacles>>,
 ) -> Result<Value, String> {
     let stats = std::cell::RefCell::new(serde_json::json!({"summary_endpoints": []}));
-    let missing_interior_source_ordinals = numbering.missing_interior_source_ordinals();
-    if missing_interior_source_ordinals != 0 {
-        tracing::info!(
-            harness,
-            session,
-            missing_interior_source_ordinals,
-            "ck-mc: runner move source map has missing interior ordinals"
-        );
-    }
     if !numbering.is_identity() {
         Rewrite {
             conn,
@@ -1512,6 +1517,16 @@ pub(crate) fn plan_with_report(
         .map_err(|error| error.0)?;
     }
     let mut record = stats.into_inner();
+    let missing_interior_source_ordinals = numbering.missing_interior_source_ordinals();
+    if obstacles.is_none() && missing_interior_source_ordinals != 0 {
+        tracing::info!(
+            harness,
+            session,
+            missing_interior_source_ordinals,
+            dropped_search_rows = record["dropped_search_rows"].as_u64().unwrap_or(0),
+            "ck-mc: runner move source map has missing interior ordinals"
+        );
+    }
     record["checksum"] = numbering.checksum.clone().into();
     record["alignment_warnings"] = serde_json::json!(numbering.alignment_warnings);
     Ok(record)
@@ -1527,6 +1542,8 @@ pub struct RunnerMoveObstacles {
     pub unmapped_search_rows: u64,
     pub fallback_ranges: u64,
     pub consolidated_blocks: u64,
+    #[serde(skip)]
+    detail_kinds: Vec<String>,
 }
 
 impl Default for RunnerMoveObstacles {
@@ -1547,7 +1564,23 @@ impl Default for RunnerMoveObstacles {
             unmapped_search_rows: 0,
             fallback_ranges: 0,
             consolidated_blocks: 0,
+            detail_kinds: Vec::new(),
         }
+    }
+}
+
+impl RunnerMoveObstacles {
+    pub(crate) fn record(&mut self, kind: &str, count: u64, message: String) {
+        *self.counts.entry(kind.into()).or_default() += count;
+        self.detail_kinds.push(kind.into());
+        self.details.push(message);
+    }
+
+    pub(crate) fn details_with_kinds(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.detail_kinds
+            .iter()
+            .map(String::as_str)
+            .zip(self.details.iter().map(String::as_str))
     }
 }
 
@@ -1666,9 +1699,7 @@ impl Rewrite<'_> {
         let Some(report) = self.obstacles else {
             return Err(error);
         };
-        let mut report = report.borrow_mut();
-        *report.counts.entry(code.into()).or_default() += count;
-        report.details.push(error.0);
+        report.borrow_mut().record(code, count, error.0);
         Ok(())
     }
 
@@ -2479,32 +2510,46 @@ impl Rewrite<'_> {
         Ok(())
     }
 
-    /// The raw-message search index. Its rows name their message, so each
-    /// moves by message id; rows for marker rows or for messages no longer on
-    /// the active path go. Ids remain authoritative even when a source row's
-    /// ordinal is stale or a missing Pi message's slot was only estimated.
+    /// Raw search rows normally move by message id; rows for markers or for
+    /// messages no longer on the active path go. A runner omission also drops
+    /// the source metadata, rowid-map entries and mapped FTS rows at that
+    /// ordinal. Displaced FTS rows on a translated move still move by id.
     fn search_index(&self) -> Step {
         if self.numbering.source_ordinals.is_some() {
-            // Runner coordinates are authoritative, unlike stale plugin index
-            // positions. Refuse missing source ordinals before staging any writes.
+            // Refuse unknown search positions unless the runner omitted them.
+            let mut dropped = 0u64;
             for table in [
                 "message_history_source",
                 "message_history_fts",
                 "message_fts_rowid_map",
             ] {
-                let query = if table == "message_history_fts" && self.numbering.translates_ids() {
+                let query = if table == "message_history_source" {
+                    "SELECT message_ordinal,harness FROM message_history_source WHERE session_id=?1"
+                        .into()
+                } else if table == "message_history_fts" && self.numbering.translates_ids() {
                     // A displaced FTS row's ordinal is stale by definition.
                     // Its message id, not that ordinal, decides where it goes.
-                    "SELECT f.message_ordinal FROM message_fts_rowid_map m JOIN message_history_fts f ON f.rowid=m.fts_rowid AND f.session_id=m.session_id WHERE m.session_id=?1".into()
+                    "SELECT DISTINCT f.message_ordinal,NULL,f.rowid FROM message_fts_rowid_map m JOIN message_history_fts f ON f.rowid=m.fts_rowid AND f.session_id=m.session_id WHERE m.session_id=?1".into()
                 } else {
-                    format!("SELECT message_ordinal FROM {table} WHERE session_id=?1")
+                    format!("SELECT message_ordinal,NULL FROM {table} WHERE session_id=?1")
                 };
                 let mut statement = self.conn.prepare(&query)?;
-                let ordinals =
-                    statement.query_map(params![self.session], |row| row.get::<_, i64>(0))?;
-                for ordinal in ordinals {
-                    self.check_position(table, ordinal?)?;
+                let mut rows = statement.query([self.session])?;
+                while let Some(row) = rows.next()? {
+                    let ordinal = row.get(0)?;
+                    if self.numbering.left_out_by_runner(ordinal) {
+                        if table != "message_history_source"
+                            || row.get::<_, String>(1)? == self.harness
+                        {
+                            dropped += 1;
+                        }
+                    } else {
+                        self.check_position(table, ordinal)?;
+                    }
                 }
+            }
+            if dropped != 0 {
+                self.stats.borrow_mut()["dropped_search_rows"] = dropped.into();
             }
         }
         if self.numbering.translates_ids()
@@ -2529,7 +2574,10 @@ impl Rewrite<'_> {
             crate::move_batches::search_source_rows(self.conn, self.harness, self.session)?;
         self.stats.borrow_mut()["source_rows"] = sources
             .iter()
-            .filter(|row| self.numbering.entry_of(&row.mid).flatten().is_some())
+            .filter(|row| {
+                !self.numbering.left_out_by_runner(row.ordinal)
+                    && self.numbering.entry_of(&row.mid).flatten().is_some()
+            })
             .count()
             .into();
         // Move the owner and id together so a new id can equal some other
@@ -2567,7 +2615,7 @@ impl Rewrite<'_> {
             }
         }
         for crate::move_batches::SearchRow { mid, ordinal, .. } in sources {
-            match self.numbering.entry_of(&mid).flatten() {
+            match self.numbering.entry_of(&mid).flatten().filter(|_| !self.numbering.left_out_by_runner(ordinal)) {
                 Some(entry) => self.plan.execute(
                     "UPDATE message_history_source SET message_ordinal = ?1
                       WHERE session_id=?2 AND message_id=?3 AND harness=?4 AND message_ordinal=?5",
@@ -2590,6 +2638,9 @@ impl Rewrite<'_> {
         // rows that stay.
         let mut newest: HashMap<u64, i64> = HashMap::new();
         for row in &rows {
+            if self.numbering.left_out_by_runner(row.ordinal) {
+                continue;
+            }
             if let Some(entry) = self.numbering.entry_of(&row.mid).flatten() {
                 let kept = newest.entry(entry).or_insert(row.id);
                 *kept = (*kept).max(row.id);
