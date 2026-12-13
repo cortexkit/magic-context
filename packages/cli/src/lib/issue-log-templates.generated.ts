@@ -2242,6 +2242,7 @@ const TEMPLATE_DATA = [
 "ck-mc: replica: a round is still failing; it is tried again",
 "ck-mc: replica: recording the hold for a fleet epoch failed",
 "ck-mc: replica: the task did not stop in time and was ended",
+"ck-mc: runner move source map has missing interior ordinals",
 "ck-mc: session: search index stops at a gap in the messages",
 "ck-mc: session: skipping undecodable state during migration",
 "ck-mc: session: updating the background search index failed",
