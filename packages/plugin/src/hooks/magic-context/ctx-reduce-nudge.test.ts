@@ -398,7 +398,7 @@ describe("reminder rendering", () => {
     it("words the gentle reminder as one next-batch stamp, never per-step stamping", () => {
         const gentle = buildChannel1Reminder("gentle", 20_000, 2, undefined, false);
         expect(gentle).toContain(
-            "Housekeeping: 2 spent tool outputs (~20k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need."
+            "Housekeeping: 2 spent tool outputs (~20k tokens) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.",
         );
         expect(gentle).not.toContain("as soon as you've taken");
     });
