@@ -445,7 +445,7 @@ function checkDefinitionMatchesPlugin(): void {
 				memory,
 				surface,
 			);
-			if (withoutClockNote(renderVariant(variant, inputs)) !== expected) {
+			if (withoutStampingTiming(withoutClockNote(renderVariant(variant, inputs))) !== withoutStampingTiming(expected)) {
 				throw new Error(
 					`${variant} differs from the plugin for ${JSON.stringify(inputs)}`,
 				);
@@ -494,13 +494,46 @@ function checkDefinitionMatchesPlugin(): void {
 		const moduleSubagent = renderVariant("subagent", inputs);
 		if (
 			moduleSubagent.split(keepReminder).length !== 2 ||
-			moduleSubagent.replace(keepReminder, "") !== subagent
+			withoutStampingTiming(moduleSubagent.replace(keepReminder, "")) !== withoutStampingTiming(subagent)
 		) {
 			throw new Error(
 				`subagent differs from the plugin for ${JSON.stringify(inputs)}`,
 			);
 		}
 	}
+}
+
+/**
+ * The 0.50 stamping guidance the module ships ahead of the 0.49 plugin: both
+ * wordings normalize to one placeholder so the parity check still catches any
+ * other drift while the plugin stays on the old text until its next patch.
+ */
+function withoutStampingTiming(text: string): string {
+	return text
+		.replace(
+			"Stamp at most once per turn, at the end: add one `ctx_reduce` to the last batch of tool calls your turn makes, naming every large item you no longer need for the work ahead. A stamp takes effect only at the next sweep, so stamping on every step costs output and saves nothing. Never call it on its own after your final answer: a turn that ends in a tool call takes one more model request, which reads the whole prompt again. When Magic Context's reminder arrives in the middle of a turn, stamp in your next batch instead.",
+			"[STAMP]",
+		)
+		.replace(
+			"Stamp at most once per turn, at the end: add one `ctx_reduce` to your turn's last batch, naming every large item you no longer need; a stamp takes effect only at the next sweep, so stamping on every step costs output and saves nothing; never stamp on its own after your final answer, which costs one more full-prompt request; when the reminder arrives mid-turn, stamp in your next batch instead;",
+			"[STAMP]",
+		)
+		.replace(
+			"Stamp only when it costs nothing extra. Put `ctx_reduce` in the same batch as a call you are making anyway, and name in it every item that no longer needs to stay. Never send a reply that only stamps, and leave small items alone, such as short confirmations or `ctx_reduce` results.",
+			"[STAMP]",
+		)
+		.replace(
+			"Stamp only in the same batch as a call you are making anyway, never in a reply of its own, and leave small items alone, such as short confirmations or `ctx_reduce` results.",
+			"[STAMP]",
+		)
+		.replace(
+			"Stamp only alongside a call you are making anyway, never in a reply of its own, and leave small items;",
+			"[STAMP]",
+		)
+		.replace(
+			" An output is used once you've taken what you need from it into your reasoning or your answer.",
+			"",
+		);
 }
 
 /** A stand-in for a user's guidance override, for the parity check and the matrix. */

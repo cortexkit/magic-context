@@ -95,6 +95,30 @@ const SLOT_MAX: i64 = 100_000_000;
 const BODIES: [(&str, &str); 5] = [
     (
         "gentle",
+        "Housekeeping: {summary} are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.",
+    ),
+    (
+        "firm",
+        "{summary} are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue.",
+    ),
+    (
+        "urgent",
+        "{summary} are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used.",
+    ),
+    (
+        "again",
+        "Still unstamped: {summary}. Stamp the ones you've used with ctx_reduce now.",
+    ),
+    (
+        "ceiling",
+        "Your next step: call ctx_reduce on what you've already used. Reclaimable: {summary}. Then continue your task.",
+    ),
+];
+// Frozen v2 bodies: runners may still hold a v2 plan, so these texts and
+// their templates stay published unchanged while BODIES moves to v3.
+const V2_BODIES: [(&str, &str); 5] = [
+    (
+        "gentle",
         "Housekeeping: {summary} are reclaimable. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.",
     ),
     (
@@ -114,6 +138,7 @@ const BODIES: [(&str, &str); 5] = [
         "Your next step: call ctx_reduce on what you've already used. Reclaimable: {summary}. Then continue your task.",
     ),
 ];
+
 const NOTICE_EXPLANATION: &str = " A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.";
 
 // Text and slots must not change while a runner can still hold a v1 plan.
@@ -177,11 +202,11 @@ fn reduce_templates_v1() -> Vec<Template> {
     templates
 }
 
-/// Every template ck-mc sends, for the plan's `senders` entry.
-pub fn templates() -> Vec<Template> {
+/// The frozen v2 reduce templates, kept for runners holding a v2 plan.
+fn reduce_templates_v2() -> Vec<Template> {
     let integer = |min| Slot::Integer { min, max: SLOT_MAX };
     let mut templates = Vec::new();
-    for (kind, body) in BODIES {
+    for (kind, body) in V2_BODIES {
         for variant in ["n0", "n1"] {
             for hints in 0..=HINT_COUNT {
                 let mut slots = BTreeMap::from([
@@ -217,6 +242,49 @@ pub fn templates() -> Vec<Template> {
             }
         }
     }
+    templates
+}
+
+/// Every template ck-mc sends, for the plan's `senders` entry.
+pub fn templates() -> Vec<Template> {
+    let integer = |min| Slot::Integer { min, max: SLOT_MAX };
+    let mut templates = Vec::new();
+    for (kind, body) in BODIES {
+        for variant in ["n0", "n1"] {
+            for hints in 0..=HINT_COUNT {
+                let mut slots = BTreeMap::from([
+                    ("count".to_owned(), integer(0)),
+                    ("tokens_k".to_owned(), integer(0)),
+                ]);
+                let summary = if variant == "n1" {
+                    slots.insert("notices".into(), integer(0));
+                    "~{tokens_k}k tokens (outputs: {count} · notices: {notices})"
+                } else {
+                    "~{tokens_k}k tokens (outputs: {count})"
+                };
+                let mut text = format!("<system-reminder>\n{}", body.replace("{summary}", summary));
+                if variant == "n1" {
+                    text.push_str(NOTICE_EXPLANATION);
+                }
+                if hints > 0 {
+                    let names: Vec<String> = (0..hints).map(|i| format!("{{tag{i}}}")).collect();
+                    text.push_str(&format!(
+                        "\nreclaimable, for example: {}.",
+                        names.join(" · ")
+                    ));
+                    for i in 0..hints {
+                        slots.insert(format!("tag{i}"), Slot::PartTag);
+                    }
+                }
+                text.push_str("\n</system-reminder>");
+                templates.push(Template::new(
+                    format!("mc.ctx_reduce.{kind}.{variant}.h{hints}.v3"),
+                    text,
+                    slots,
+                ));
+            }
+        }
+    }
     templates.push(Template::new(
         KEEP_TEMPLATE,
         "<system-reminder>\nYour context is {usage}% full, and dropping old tool output freed only {freed} tokens. \
@@ -228,6 +296,7 @@ pub fn templates() -> Vec<Template> {
             ("freed".to_owned(), integer(0)),
         ]),
     ));
+    templates.extend(reduce_templates_v2());
     templates.extend(reduce_templates_v1());
     // The clock note rides the same sender entry. Its datetime slot needs a
     // runner declaring `template_datetime`; core leaves it out of the plans
@@ -662,6 +731,28 @@ pub(crate) fn reminder(kind: &str, measurement: &Measurement) -> TemplateUse {
         "n1"
     };
     template_use(
+        &format!("mc.ctx_reduce.{kind}.{variant}.h{hints}.v3"),
+        slots,
+    )
+}
+
+/// The same reminder for a runner still holding a v2 plan.
+pub(crate) fn reminder_v2(kind: &str, measurement: &Measurement) -> TemplateUse {
+    let (mut slots, hints) = shared_reminder_slots(measurement);
+    slots.insert(
+        "count".into(),
+        json!(measurement.outputs.min(SLOT_MAX as usize)),
+    );
+    let variant = if measurement.notices == 0 {
+        "n0"
+    } else {
+        slots.insert(
+            "notices".into(),
+            json!(measurement.notices.min(SLOT_MAX as usize)),
+        );
+        "n1"
+    };
+    template_use(
         &format!("mc.ctx_reduce.{kind}.{variant}.h{hints}.v2"),
         slots,
     )
@@ -914,9 +1005,9 @@ mod tests {
                 ..Default::default()
             };
             let template = reminder("gentle", &measurement);
-            assert_eq!(template.id, "mc.ctx_reduce.gentle.n0.h0.v2");
+            assert_eq!(template.id, "mc.ctx_reduce.gentle.n0.h0.v3");
             assert_eq!(text(Some(template)), format!(
-                "<system-reminder>\nHousekeeping: ~0k tokens (outputs: {outputs}) are reclaimable. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\n</system-reminder>"
+                "<system-reminder>\nHousekeeping: ~0k tokens (outputs: {outputs}) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\n</system-reminder>"
             ));
         }
         for notices in [1, 12] {
@@ -925,9 +1016,9 @@ mod tests {
                 .collect();
             let measurement = measure_entries(entries, &lanes::Edited::default());
             let template = reminder("gentle", &measurement);
-            assert_eq!(template.id, "mc.ctx_reduce.gentle.n1.h0.v2");
+            assert_eq!(template.id, "mc.ctx_reduce.gentle.n1.h0.v3");
             assert_eq!(text(Some(template)), format!(
-                "<system-reminder>\nHousekeeping: ~{}k tokens (outputs: 0 · notices: {notices}) are reclaimable. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>",
+                "<system-reminder>\nHousekeeping: ~{}k tokens (outputs: 0 · notices: {notices}) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>",
                 notices * 100 / 1000
             ));
         }
@@ -1097,12 +1188,17 @@ mod tests {
     }
 
     #[test]
-    fn every_v2_reduce_reminder_has_a_renderable_v1_counterpart() {
+    fn every_v3_reduce_reminder_has_renderable_v2_and_v1_counterparts() {
         use cortexkit_role_llm_runner::delivery_order::render;
 
         let old_plan: Vec<_> = templates()
             .into_iter()
             .filter(|t| t.id.starts_with("mc.ctx_reduce.") && t.id.ends_with(".v1"))
+            .collect();
+        let v2_plan: Vec<_> = templates()
+            .iter()
+            .filter(|t| t.id.starts_with("mc.ctx_reduce.") && t.id.ends_with(".v2"))
+            .cloned()
             .collect();
         for kind in ["gentle", "firm", "urgent", "again", "ceiling"] {
             for notices in [0, 3] {
@@ -1121,13 +1217,30 @@ mod tests {
                                 .map(|i| PartRef::new("message", format!("part-{i}")))
                                 .collect(),
                         };
-                        let v2 = reminder(kind, &measurement);
+                        let v3 = reminder(kind, &measurement);
+                        let v2 = reminder_v2(kind, &measurement);
                         let v1 = reminder_v1(kind, &measurement);
+                        assert_eq!(
+                            v3.id,
+                            format!(
+                                "mc.ctx_reduce.{kind}.{variant}.h{hints}.v3",
+                                variant = if notices == 0 { "n0" } else { "n1" }
+                            )
+                        );
+                        assert_eq!(
+                            v2.id,
+                            format!(
+                                "mc.ctx_reduce.{kind}.{variant}.h{hints}.v2",
+                                variant = if notices == 0 { "n0" } else { "n1" }
+                            )
+                        );
                         assert_eq!(v1.id, format!("mc.ctx_reduce.{kind}.{count}.h{hints}.v1"));
-                        assert_eq!(v1.slots["tokens_k"], v2.slots["tokens_k"]);
+                        assert_eq!(v1.slots["tokens_k"], v3.slots["tokens_k"]);
+                        assert_eq!(v2.slots["tokens_k"], v3.slots["tokens_k"]);
                         assert!(!v1.slots.contains_key("notices"));
                         for i in 0..hints {
-                            assert_eq!(v1.slots[&format!("tag{i}")], v2.slots[&format!("tag{i}")]);
+                            assert_eq!(v1.slots[&format!("tag{i}")], v3.slots[&format!("tag{i}")]);
+                            assert_eq!(v2.slots[&format!("tag{i}")], v3.slots[&format!("tag{i}")]);
                         }
                         let rendered = render(&old_plan, &v1, |_| Some(12)).unwrap();
                         assert!(
@@ -1135,6 +1248,9 @@ mod tests {
                             "{rendered}"
                         );
                         assert_eq!(rendered.matches("§12§").count(), hints);
+                        // The frozen v2 form still renders on a v2 plan.
+                        let rendered_v2 = render(&v2_plan, &v2, |_| Some(12)).unwrap();
+                        assert_eq!(rendered_v2.matches("§12§").count(), hints);
                     }
                 }
             }

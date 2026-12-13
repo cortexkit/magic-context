@@ -407,12 +407,14 @@ fn reply_resolution(reply: &SendReply) -> Resolution {
 /// Keep the observation in memory, separate from the durable reminder cadence.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ReduceReminderPlan {
+    v2_until: Option<Instant>,
     v1_until: Option<Instant>,
     last_logged: Option<Instant>,
 }
 
 impl ReduceReminderPlan {
     pub(super) fn setup(&mut self) {
+        self.v2_until = None;
         self.v1_until = None;
     }
 
@@ -420,7 +422,24 @@ impl ReduceReminderPlan {
         self.v1_until.is_some_and(|until| now < until)
     }
 
+    fn use_v2(&self, now: Instant) -> bool {
+        !self.use_v1(now) && self.v2_until.is_some_and(|until| now < until)
+    }
+
     /// Also decide whether to log; Setup does not reset the log's rate limit.
+    fn refused_v3(&mut self, now: Instant) -> bool {
+        self.v2_until = Some(now + FALLBACK_INTERVAL);
+        if self
+            .last_logged
+            .is_some_and(|last| now - last < FALLBACK_INTERVAL)
+        {
+            return false;
+        }
+        self.last_logged = Some(now);
+        true
+    }
+
+    /// A v2 template refusal after falling back to v2: remember v1 the same way.
     fn refused_v2(&mut self, now: Instant) -> bool {
         self.v1_until = Some(now + FALLBACK_INTERVAL);
         if self
@@ -688,17 +707,30 @@ impl Session {
         kind: Kind,
         cadence: Option<(nudges::Cadence, nudges::Cadence)>,
     ) {
-        let mut v1 = self.reduce_reminder_plan.use_v1(Instant::now());
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Version {
+            V3,
+            V2,
+            V1,
+        }
+        let now = Instant::now();
+        let mut version = if self.reduce_reminder_plan.use_v1(now) {
+            Version::V1
+        } else if self.reduce_reminder_plan.use_v2(now) {
+            Version::V2
+        } else {
+            Version::V3
+        };
         loop {
-            let template = if v1 {
-                nudges::reminder_v1(template_kind, measurement)
-            } else {
-                nudges::reminder(template_kind, measurement)
+            let template = match version {
+                Version::V3 => nudges::reminder(template_kind, measurement),
+                Version::V2 => nudges::reminder_v2(template_kind, measurement),
+                Version::V1 => nudges::reminder_v1(template_kind, measurement),
             };
             let Some(Err(error)) = self.send_reminder(client, kind, template, cadence).await else {
                 return;
             };
-            if v1 || !refused_template(&error) {
+            if !refused_template(&error) {
                 tracing::warn!(
                     session = %self.key.session,
                     ?error,
@@ -706,13 +738,34 @@ impl Session {
                 );
                 return;
             }
-            if self.reduce_reminder_plan.refused_v2(Instant::now()) {
-                tracing::info!(
-                    session = %self.key.session,
-                    "ck-mc: session: the runner's plan predates this build's reminder templates; sending the earlier form"
-                );
+            match version {
+                Version::V3 => {
+                    if self.reduce_reminder_plan.refused_v3(Instant::now()) {
+                        tracing::info!(
+                            session = %self.key.session,
+                            "ck-mc: session: the runner's plan predates this build's reminder templates; sending the earlier form"
+                        );
+                    }
+                    version = Version::V2;
+                }
+                Version::V2 => {
+                    if self.reduce_reminder_plan.refused_v2(Instant::now()) {
+                        tracing::info!(
+                            session = %self.key.session,
+                            "ck-mc: session: the runner's plan predates this build's reminder templates; sending the earlier form"
+                        );
+                    }
+                    version = Version::V1;
+                }
+                Version::V1 => {
+                    tracing::warn!(
+                        session = %self.key.session,
+                        ?error,
+                        "ck-mc: session: session.send failed"
+                    );
+                    return;
+                }
             }
-            v1 = true;
         }
     }
 

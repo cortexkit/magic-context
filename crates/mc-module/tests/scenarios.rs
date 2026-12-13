@@ -4072,20 +4072,25 @@ async fn a_persons_message_after_a_gap_gets_a_hint_of_related_memory_and_no_time
 
 #[tokio::test]
 async fn a_reduce_reminder_rides_the_next_tool_result_once_and_a_reduce_quiets_it() {
-    reduce_reminder_in_a_frozen_plan(true, true).await;
+    reduce_reminder_in_a_frozen_plan(true, true, true).await;
 }
 
 #[tokio::test]
 async fn a_v1_only_plan_gets_the_original_reduce_reminder() {
-    reduce_reminder_in_a_frozen_plan(true, false).await;
+    reduce_reminder_in_a_frozen_plan(true, false, false).await;
 }
 
 #[tokio::test]
-async fn a_v2_only_plan_gets_the_current_reduce_reminder() {
-    reduce_reminder_in_a_frozen_plan(false, true).await;
+async fn a_v2_only_plan_gets_the_previous_reduce_reminder() {
+    reduce_reminder_in_a_frozen_plan(false, true, false).await;
 }
 
-async fn reduce_reminder_in_a_frozen_plan(v1: bool, v2: bool) {
+#[tokio::test]
+async fn a_v3_plan_gets_the_current_reduce_reminder() {
+    reduce_reminder_in_a_frozen_plan(false, false, true).await;
+}
+
+async fn reduce_reminder_in_a_frozen_plan(v1: bool, v2: bool, v3: bool) {
     // A large window, so piling up results never reaches the execute
     // threshold: only the reminders act. Each read adds about 7,000 tokens;
     // the newest three are protected. After nine, 6 of 9 results are spent:
@@ -4098,6 +4103,7 @@ async fn reduce_reminder_in_a_frozen_plan(v1: bool, v2: bool) {
         !template.id.starts_with("mc.ctx_reduce.")
             || (v1 && template.id.ends_with(".v1"))
             || (v2 && template.id.ends_with(".v2"))
+            || (v3 && template.id.ends_with(".v3"))
     });
     let mut runner = start(config).await;
     let mut steps = vec![user("Survey the repository.")];
@@ -4114,11 +4120,14 @@ async fn reduce_reminder_in_a_frozen_plan(v1: bool, v2: bool) {
     assert_clean(&runner);
     const V1: &str = "mc.ctx_reduce.urgent.many.h4.v1";
     const V2: &str = "mc.ctx_reduce.urgent.n0.h4.v2";
+    const V3: &str = "mc.ctx_reduce.urgent.n0.h4.v3";
     let attempts = runner.provider().client.reminder_attempts.lock().unwrap();
-    let expected_attempts = if v2 {
-        vec![(V2, false)]
+    let expected_attempts = if v3 {
+        vec![(V3, false)]
+    } else if v2 {
+        vec![(V3, true), (V2, false)]
     } else {
-        vec![(V2, true), (V1, false)]
+        vec![(V3, true), (V2, true), (V1, false)]
     };
     assert_eq!(
         attempts
@@ -4127,8 +4136,11 @@ async fn reduce_reminder_in_a_frozen_plan(v1: bool, v2: bool) {
             .collect::<Vec<_>>(),
         expected_attempts,
     );
-    if !v2 {
+    if !v3 {
         assert_ne!(attempts[0].send_id, attempts[1].send_id);
+        if !v2 {
+            assert_ne!(attempts[1].send_id, attempts[2].send_id);
+        }
     }
     // A reminder rides a tool result in the tool part's delivered list,
     // after the result, never inside the tool's own output.
@@ -4162,7 +4174,7 @@ async fn reduce_reminder_in_a_frozen_plan(v1: bool, v2: bool) {
         .iter()
         .all(|output| !output.contains("<system-reminder>")));
     let reminder = &delivered[9][0];
-    let expected_text = if v2 {
+    let expected_text = if v2 || v3 {
         "<system-reminder>\n~42k tokens (outputs: 6) are still unstamped. \
              Call ctx_reduce now, before your next tool call, on everything you've already used.\n\
              reclaimable, for example: §3§ · §5§ · §7§ · §9§.\n</system-reminder>"

@@ -4,8 +4,8 @@ use crate::runner_capabilities::RunnerCapabilities;
 use cortexkit_role_llm_runner::delivery_order::Mode;
 use serde_json::json;
 
-const ROUTINE: &str = "mc.ctx_reduce.gentle.n0.h0.v2";
-const CEILING: &str = "mc.ctx_reduce.ceiling.n0.h0.v2";
+const ROUTINE: &str = "mc.ctx_reduce.gentle.n0.h0.v3";
+const CEILING: &str = "mc.ctx_reduce.ceiling.n0.h0.v3";
 const T0: u64 = 1_795_042_320_000;
 const EXPIRES: u64 = T0 + 1_800_000;
 
@@ -193,7 +193,8 @@ async fn cleared_and_unknown_delivery_modes_leave_keep_sweep_enabled() {
 }
 
 const OLD_CEILING: &str = "mc.ctx_reduce.ceiling.many.h2.v1";
-const NEW_CEILING: &str = "mc.ctx_reduce.ceiling.n0.h2.v2";
+const MID_CEILING: &str = "mc.ctx_reduce.ceiling.n0.h2.v2";
+const NEW_CEILING: &str = "mc.ctx_reduce.ceiling.n0.h2.v3";
 const FALLBACK_LOG: &str = "the runner's plan predates this build's reminder templates";
 
 pub(super) fn ceiling_transcript() -> Vec<Entry> {
@@ -262,16 +263,16 @@ async fn fallback_is_cached_until_setup_or_one_monotonic_hour_and_logged_hourly(
             .send_refusals
             .lock()
             .unwrap()
-            .push_back(template_refusal());
+            .extend([template_refusal(), template_refusal()]);
         session.remind(&client, &settings, false, false).await;
-        assert_eq!(sent_ids(&client), [NEW_CEILING, OLD_CEILING]);
+        assert_eq!(sent_ids(&client), [NEW_CEILING, MID_CEILING, OLD_CEILING]);
         assert!(session.nudges.ceiling_sent);
 
         // When the point before which summaries replace raw messages moves
         // (the last argument), a new ceiling cycle starts. The session still
-        // remembers the refusal, so it sends the v1 form without trying v2.
+        // remembers the refusal, so it sends the v1 form without trying v3 or v2.
         session.remind(&client, &settings, false, true).await;
-        assert_eq!(sent_ids(&client)[2..], [OLD_CEILING]);
+        assert_eq!(sent_ids(&client)[3..], [OLD_CEILING]);
 
         session
             .setup(&client, &settings, &route, &request, session.features)
@@ -280,22 +281,28 @@ async fn fallback_is_cached_until_setup_or_one_monotonic_hour_and_logged_hourly(
             .send_refusals
             .lock()
             .unwrap()
-            .push_back(template_refusal());
+            .extend([template_refusal(), template_refusal()]);
         session.remind(&client, &settings, false, true).await;
-        assert_eq!(sent_ids(&client)[3..], [NEW_CEILING, OLD_CEILING]);
+        assert_eq!(
+            sent_ids(&client)[4..],
+            [NEW_CEILING, MID_CEILING, OLD_CEILING]
+        );
 
         tokio::time::advance(Duration::from_secs(3_599)).await;
         session.remind(&client, &settings, false, true).await;
-        assert_eq!(sent_ids(&client)[5..], [OLD_CEILING]);
+        assert_eq!(sent_ids(&client)[7..], [OLD_CEILING]);
 
         tokio::time::advance(Duration::from_secs(1)).await;
         client
             .send_refusals
             .lock()
             .unwrap()
-            .push_back(template_refusal());
+            .extend([template_refusal(), template_refusal()]);
         session.remind(&client, &settings, false, true).await;
-        assert_eq!(sent_ids(&client)[6..], [NEW_CEILING, OLD_CEILING]);
+        assert_eq!(
+            sent_ids(&client)[8..],
+            [NEW_CEILING, MID_CEILING, OLD_CEILING]
+        );
     })
     .await;
     assert_eq!(logs.matches(FALLBACK_LOG).count(), 2, "{logs}");
@@ -303,21 +310,40 @@ async fn fallback_is_cached_until_setup_or_one_monotonic_hour_and_logged_hourly(
 }
 
 #[tokio::test]
-async fn refused_v1_after_refused_v2_warns_and_does_not_mark_ceiling_sent() {
+async fn refused_v1_after_refused_v3_and_v2_warns_and_does_not_mark_ceiling_sent() {
     let (mut session, client, _, _, settings) = fixture();
     session
         .index
         .extend_counted(ceiling_transcript(), Some("test"));
     client.send_refusals.lock().unwrap().extend([
         template_refusal(),
+        template_refusal(),
         crate::client::ClientError::refused("blocked", "refused the v1 reminder"),
     ]);
     let (_, logs) =
         crate::test_log::logged_async(session.remind(&client, &settings, false, false)).await;
-    assert_eq!(sent_ids(&client), [NEW_CEILING, OLD_CEILING]);
+    assert_eq!(sent_ids(&client), [NEW_CEILING, MID_CEILING, OLD_CEILING]);
     assert!(!session.nudges.ceiling_sent);
     assert_eq!(logs.matches("session.send failed").count(), 1, "{logs}");
     assert!(logs.contains("refused the v1 reminder"), "{logs}");
+}
+
+#[tokio::test]
+async fn refused_v2_after_refused_v3_warns_without_reaching_v1() {
+    let (mut session, client, _, _, settings) = fixture();
+    session
+        .index
+        .extend_counted(ceiling_transcript(), Some("test"));
+    client.send_refusals.lock().unwrap().extend([
+        template_refusal(),
+        crate::client::ClientError::refused("blocked", "refused the v2 reminder"),
+    ]);
+    let (_, logs) =
+        crate::test_log::logged_async(session.remind(&client, &settings, false, false)).await;
+    assert_eq!(sent_ids(&client), [NEW_CEILING, MID_CEILING]);
+    assert!(!session.nudges.ceiling_sent);
+    assert_eq!(logs.matches("session.send failed").count(), 1, "{logs}");
+    assert!(logs.contains("refused the v2 reminder"), "{logs}");
 }
 
 #[tokio::test]
@@ -372,7 +398,7 @@ async fn detail_less_runner_messages_fall_back_only_on_invalid_params() {
         assert_eq!(
             sent_ids(&client),
             if fallback {
-                vec![NEW_CEILING, OLD_CEILING]
+                vec![NEW_CEILING, MID_CEILING]
             } else {
                 vec![NEW_CEILING]
             }

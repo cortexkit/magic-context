@@ -690,6 +690,7 @@ fn role_describe_lists_every_reminder_template_with_digest_and_delivery() {
     for kind in ["gentle", "firm", "urgent", "again", "ceiling"] {
         for variant in ["n0", "n1"] {
             for hints in 0..=4 {
+                expected_ids.push(format!("mc.ctx_reduce.{kind}.{variant}.h{hints}.v3"));
                 expected_ids.push(format!("mc.ctx_reduce.{kind}.{variant}.h{hints}.v2"));
             }
         }
@@ -839,8 +840,10 @@ fn persona_matches_legacy_bytes_for_every_template_and_switch_combination() {
                 .filter(|name| current.contains_key(*name))
             {
                 assert_eq!(
-                    tool_catalog::render_text(name, &flags, &values).unwrap(),
-                    legacy_render_now(name, &flags, &values),
+                    without_stamping_timing(
+                        &tool_catalog::render_text(name, &flags, &values).unwrap()
+                    ),
+                    without_stamping_timing(&legacy_render_now(name, &flags, &values)),
                     "{name}, switches={bits}, override={override_text:?}"
                 );
             }
@@ -929,8 +932,15 @@ fn catalog_runner_fields_match_legacy_for_every_role_and_switch_combination() {
                                     })
                                     .unwrap_or_default();
                                 let text = &answer["system_text"];
-                                assert_eq!(text["text"], expected, "{request}, switches={bits}");
-                                assert_eq!(text["item_digest"], sha256_hex(expected.as_bytes()));
+                                assert_eq!(
+                                    without_stamping_timing(text["text"].as_str().unwrap()),
+                                    without_stamping_timing(&expected),
+                                    "{request}, switches={bits}"
+                                );
+                                assert_eq!(
+                                    text["item_digest"],
+                                    sha256_hex(text["text"].as_str().unwrap().as_bytes())
+                                );
                                 assert_eq!(text["tool_names"], json!(expected_names));
                                 assert_eq!(
                                     text["composition_digest"],
@@ -1051,6 +1061,35 @@ fn legacy_render(name: &str, flags: &TextFlags, values: &BTreeMap<&str, String>)
     }
     assert!(open.is_empty());
     out
+}
+
+/// The 0.50 stamping guidance ships ahead of the legacy sources: normalize both
+/// wordings so these comparisons still catch any other drift.
+fn without_stamping_timing(text: &str) -> String {
+    text.replace(
+        "Stamp at most once per turn, at the end: add one `ctx_reduce` to the last batch of tool calls your turn makes, naming every large item you no longer need for the work ahead. A stamp takes effect only at the next sweep, so stamping on every step costs output and saves nothing. Never call it on its own after your final answer: a turn that ends in a tool call takes one more model request, which reads the whole prompt again. When Magic Context's reminder arrives in the middle of a turn, stamp in your next batch instead.",
+        "[STAMP]",
+    )
+    .replace(
+        "Stamp at most once per turn, at the end: add one `ctx_reduce` to your turn's last batch, naming every large item you no longer need; a stamp takes effect only at the next sweep, so stamping on every step costs output and saves nothing; never stamp on its own after your final answer, which costs one more full-prompt request; when the reminder arrives mid-turn, stamp in your next batch instead;",
+        "[STAMP]",
+    )
+    .replace(
+        "Stamp only when it costs nothing extra. Put `ctx_reduce` in the same batch as a call you are making anyway, and name in it every item that no longer needs to stay. Never send a reply that only stamps, and leave small items alone, such as short confirmations or `ctx_reduce` results.",
+        "[STAMP]",
+    )
+    .replace(
+        "Stamp only in the same batch as a call you are making anyway, never in a reply of its own, and leave small items alone, such as short confirmations or `ctx_reduce` results.",
+        "[STAMP]",
+    )
+    .replace(
+        "Stamp only alongside a call you are making anyway, never in a reply of its own, and leave small items;",
+        "[STAMP]",
+    )
+    .replace(
+        " An output is used once you've taken what you need from it into your reasoning or your answer.",
+        "",
+    )
 }
 
 /// What a legacy text renders as now. The frozen sources still carry the

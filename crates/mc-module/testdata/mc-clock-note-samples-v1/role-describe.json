@@ -25,6 +25,1245 @@
       "module": "magic-context",
       "templates": [
         {
+          "id": "mc.ctx_reduce.gentle.n0.h0.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count}) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.gentle.n0.h1.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count}) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.gentle.n0.h2.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count}) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.gentle.n0.h3.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count}) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.gentle.n0.h4.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tag3": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count}) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.gentle.n1.h0.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.gentle.n1.h1.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.gentle.n1.h2.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.gentle.n1.h3.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.gentle.n1.h4.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tag3": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.firm.n0.h0.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.firm.n0.h1.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.firm.n0.h2.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.firm.n0.h3.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.firm.n0.h4.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tag3": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.firm.n1.h0.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.firm.n1.h1.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.firm.n1.h2.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.firm.n1.h3.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.firm.n1.h4.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tag3": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.urgent.n0.h0.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.urgent.n0.h1.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.urgent.n0.h2.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.urgent.n0.h3.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.urgent.n0.h4.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tag3": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.urgent.n1.h0.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.urgent.n1.h1.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.urgent.n1.h2.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.urgent.n1.h3.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.urgent.n1.h4.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tag3": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.again.n0.h0.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count}). Stamp the ones you've used with ctx_reduce now.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.again.n0.h1.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count}). Stamp the ones you've used with ctx_reduce now.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.again.n0.h2.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count}). Stamp the ones you've used with ctx_reduce now.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.again.n0.h3.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count}). Stamp the ones you've used with ctx_reduce now.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.again.n0.h4.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tag3": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count}). Stamp the ones you've used with ctx_reduce now.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.again.n1.h0.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Stamp the ones you've used with ctx_reduce now. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.again.n1.h1.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Stamp the ones you've used with ctx_reduce now. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.again.n1.h2.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Stamp the ones you've used with ctx_reduce now. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.again.n1.h3.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Stamp the ones you've used with ctx_reduce now. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.again.n1.h4.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tag3": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Stamp the ones you've used with ctx_reduce now. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.ceiling.n0.h0.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count}). Then continue your task.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.ceiling.n0.h1.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count}). Then continue your task.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.ceiling.n0.h2.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count}). Then continue your task.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.ceiling.n0.h3.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count}). Then continue your task.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.ceiling.n0.h4.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tag3": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count}). Then continue your task.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.ceiling.n1.h0.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Then continue your task. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.ceiling.n1.h1.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Then continue your task. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.ceiling.n1.h2.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Then continue your task. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.ceiling.n1.h3.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Then continue your task. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_reduce.ceiling.n1.h4.v3",
+          "slots": {
+            "count": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "notices": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "tag0": {
+              "type": "part_tag"
+            },
+            "tag1": {
+              "type": "part_tag"
+            },
+            "tag2": {
+              "type": "part_tag"
+            },
+            "tag3": {
+              "type": "part_tag"
+            },
+            "tokens_k": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            }
+          },
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Then continue your task. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+        },
+        {
+          "id": "mc.ctx_keep.v1",
+          "slots": {
+            "freed": {
+              "max": 100000000,
+              "min": 0,
+              "type": "integer"
+            },
+            "usage": {
+              "type": "percentage"
+            }
+          },
+          "text": "<system-reminder>\nYour context is {usage}% full, and dropping old tool output freed only {freed} tokens. Call ctx_keep now. In `tags`, list the tags you still need, most important first. In `note`, write a few lines on where you are and what comes next. Everything else before that call, except messages from the person, is then removed.\n</system-reminder>"
+        },
+        {
           "id": "mc.ctx_reduce.gentle.n0.h0.v2",
           "slots": {
             "count": {
@@ -1248,20 +2487,6 @@
             }
           },
           "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Then continue your task. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
-        },
-        {
-          "id": "mc.ctx_keep.v1",
-          "slots": {
-            "freed": {
-              "max": 100000000,
-              "min": 0,
-              "type": "integer"
-            },
-            "usage": {
-              "type": "percentage"
-            }
-          },
-          "text": "<system-reminder>\nYour context is {usage}% full, and dropping old tool output freed only {freed} tokens. Call ctx_keep now. In `tags`, list the tags you still need, most important first. In `note`, write a few lines on where you are and what comes next. Everything else before that call, except messages from the person, is then removed.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.gentle.zero.h0.v1",
@@ -2681,6 +3906,414 @@
           "turn_system_cleared",
           "tool_result"
         ],
+        "digest": "f4a8a644d3de5e31e8494d10a0adecf05ece405e3bcdb88bec046928e19242f5",
+        "id": "mc.ctx_reduce.gentle.n0.h0.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "1fef8aa076bcd5f9cdc9173f08e335b1e53e0ed6f71eb4ee4bfce7be5e897592",
+        "id": "mc.ctx_reduce.gentle.n0.h1.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "a70df26bddb49904f1363607e1f36149d153480c12844ce1f99569428caae137",
+        "id": "mc.ctx_reduce.gentle.n0.h2.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "6d214adcb1c41baea8350a2940fa5e49396e3fe2d59d6126d25c1cf372621626",
+        "id": "mc.ctx_reduce.gentle.n0.h3.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "bdb9b81768b6e72ce809a3b8e39109f37955c769a4b9b9d609f4e8c12942cb4d",
+        "id": "mc.ctx_reduce.gentle.n0.h4.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "f3db3d774b3b31cccf04238dac513d6f27e3d3adf5c5c38ec0ad5215d2cb664e",
+        "id": "mc.ctx_reduce.gentle.n1.h0.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "25e7d4970672acbfc50a888448949ea069e6bc2f68d4c638b4cbfe305f38286d",
+        "id": "mc.ctx_reduce.gentle.n1.h1.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "83a2d6bd9d8ebbd00124cdd8325de96d6f560170c62e9039c4f6342483e035ae",
+        "id": "mc.ctx_reduce.gentle.n1.h2.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "6433cbe5072056a457a5892cc5bfe929980587de38e6a348e871b219ceea377c",
+        "id": "mc.ctx_reduce.gentle.n1.h3.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "739ea8713264a23e50138f148a4b59ec2c92012356ee6d2ddfbaa803af5ce790",
+        "id": "mc.ctx_reduce.gentle.n1.h4.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "65ed0ee7033ee450e8af1a92c1e912dee7afc987a7f26244b7d72af9e415f9d1",
+        "id": "mc.ctx_reduce.firm.n0.h0.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "9192d2cf77ce97f175fce9a67a12d651e5e124768a343011ca199e876ef94722",
+        "id": "mc.ctx_reduce.firm.n0.h1.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "6e35b7f535453149d023d33eff49d03675e6f91d144fcf2af50cc651615f6422",
+        "id": "mc.ctx_reduce.firm.n0.h2.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "43d02a229b29516359fb3a5bd8f4df9392f59f6f11cc5763362e682168d7f52c",
+        "id": "mc.ctx_reduce.firm.n0.h3.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "da2cf7350534e8e9f2e2570d5dbcc70b810bc3000bf549b567e2c74d628be1b4",
+        "id": "mc.ctx_reduce.firm.n0.h4.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "5c7588137cf4695d79385fd98d1d8d404e82ab5795869d5fc6ca1c65fa460124",
+        "id": "mc.ctx_reduce.firm.n1.h0.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "582e08678f5ec49f67dfcf71687a4ab7bd36a58faa382e79192f0a5f734b6d87",
+        "id": "mc.ctx_reduce.firm.n1.h1.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "4256e30b94f3db885c647d2647fb1af0d4e2e541191a415521081f54cb0d6467",
+        "id": "mc.ctx_reduce.firm.n1.h2.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "f592c800cacdb4ac22dc26360a253cd37912c95e74115b6cbc33293248c95b88",
+        "id": "mc.ctx_reduce.firm.n1.h3.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "2d5f1acba7152c27787d4e089bdde2df15d38a134f641ad5d53e45736d6c4f03",
+        "id": "mc.ctx_reduce.firm.n1.h4.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "99b218e04ebb73970cd8b11c5d6d49a246febdb3e6d6b5294b1eee250aa4288e",
+        "id": "mc.ctx_reduce.urgent.n0.h0.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "65dd981c52be9f071b2623836fa460e7513b86984ec8d3fb949f0c6cd2620fe9",
+        "id": "mc.ctx_reduce.urgent.n0.h1.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "09e82f2950786f43e1c91b2f315093cf546fa8caaec7dde167aa0047bdab82cc",
+        "id": "mc.ctx_reduce.urgent.n0.h2.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "ad410c09940d24722f6a3241371a8d4513a5fee70af49820b701d26de2f7d18f",
+        "id": "mc.ctx_reduce.urgent.n0.h3.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "18859a8b4f95c23e342b0ba3fad92c0f229cdddb76a42402c836fa5be623d2d9",
+        "id": "mc.ctx_reduce.urgent.n0.h4.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "f32aad431d837ced264e9aab4004fe3ac42406492e72b94d6ecd9707f75b6954",
+        "id": "mc.ctx_reduce.urgent.n1.h0.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "aa4f2c2363abe14aacbcc6109e8398adba5fa8f9a9c8b0624d23f903cc704d17",
+        "id": "mc.ctx_reduce.urgent.n1.h1.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "5de70d0ae93ffe5daa9f0b6bbb0bc9f075fd82fd22624a0dd009aa8887f81838",
+        "id": "mc.ctx_reduce.urgent.n1.h2.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "b216b251739675467243ea545f85d29d136a3e8b0ab862089eb64f59b6de815c",
+        "id": "mc.ctx_reduce.urgent.n1.h3.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "037744cf38a51e6cbff8d31d49cbd6a7f110aefecdfdd7626b1792d9adb6ef43",
+        "id": "mc.ctx_reduce.urgent.n1.h4.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "748872314771ddbec2645cc728ff2ca5005a499cc1b5a9798ebd4710d0a92839",
+        "id": "mc.ctx_reduce.again.n0.h0.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "9ddffcb7be9769144629b480e6d6e78626eb493134c1698a5c2e2ab252b59af5",
+        "id": "mc.ctx_reduce.again.n0.h1.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "ce23e56909c8543df8bc5a215189abe9f1b4f59d2d4b292afa580c5774c7bd31",
+        "id": "mc.ctx_reduce.again.n0.h2.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "5328197a644a4d1a1a441ae128bbc29f88b3dde8a5f1c30fb241326f33c5fb6b",
+        "id": "mc.ctx_reduce.again.n0.h3.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "37c5152ab26e09d0ead2bc3bf19d6dfda587f85393e57cd352e9c17de253c4a6",
+        "id": "mc.ctx_reduce.again.n0.h4.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "47189ecbaee41f555511bb28ae3b4d5663b6c6b4224924c606eeda7bdb0aee7f",
+        "id": "mc.ctx_reduce.again.n1.h0.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "bad5d6e8d39b37fc541cdbf19f6a7f4b258173c8de1ab188720b10136752cd19",
+        "id": "mc.ctx_reduce.again.n1.h1.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "c187dd33a243d6551a7da1417c6db6adaba27d659b9d6c7dee9822a956694ef8",
+        "id": "mc.ctx_reduce.again.n1.h2.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "8842a100bfe159a4d7ce4ed8f0e69afbf21029cb6f301cde9d2835b25d305f69",
+        "id": "mc.ctx_reduce.again.n1.h3.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
+        "digest": "31534436d684785a2bcdbbde962c7c2313d6e44b71020b9b01417a982bd39104",
+        "id": "mc.ctx_reduce.again.n1.h4.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "steer"
+        ],
+        "digest": "8898034b0eb3daa64f5da8520ab8af4177ab7b9e08ef973dc539bda1364250f2",
+        "id": "mc.ctx_reduce.ceiling.n0.h0.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "steer"
+        ],
+        "digest": "d8dd8f89bca4767907d1d4bd585959b87238e5ff0ea14c534a37af638d5bfc46",
+        "id": "mc.ctx_reduce.ceiling.n0.h1.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "steer"
+        ],
+        "digest": "f0cec9629db479b0ae9a709c53462d86964c9debc53a102d16e1f7c56162c886",
+        "id": "mc.ctx_reduce.ceiling.n0.h2.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "steer"
+        ],
+        "digest": "3961184fc05524885fc1548418f3fef3b80fd5a71ca8c4e7f384fa91ea047e3c",
+        "id": "mc.ctx_reduce.ceiling.n0.h3.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "steer"
+        ],
+        "digest": "9ccc1169a6c6665bfade2a4c7051106b9976893f26b9c9dd0314e81438a36278",
+        "id": "mc.ctx_reduce.ceiling.n0.h4.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "steer"
+        ],
+        "digest": "64f32f7927cefee86221b5ed13c85685a2d627dc2dd1bd7b51eeb687a41d5f8f",
+        "id": "mc.ctx_reduce.ceiling.n1.h0.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "steer"
+        ],
+        "digest": "4d565d3e5df9cf28318a3b57d5d8c1fb99271fb948d4796106bcdb47b65ea623",
+        "id": "mc.ctx_reduce.ceiling.n1.h1.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "steer"
+        ],
+        "digest": "bbfdab14b55fc7107f9cd10260dca721b4c256821079cbe2a84e80397b204493",
+        "id": "mc.ctx_reduce.ceiling.n1.h2.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "steer"
+        ],
+        "digest": "de7216ba26762c344ba59bd6ca1dd26ef16dfb5f0b119e8c3bc31f7300fdac2e",
+        "id": "mc.ctx_reduce.ceiling.n1.h3.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "steer"
+        ],
+        "digest": "a062bc14f720f292a121e8f138e22c288695391d4ae140da885df6d5680af97f",
+        "id": "mc.ctx_reduce.ceiling.n1.h4.v3"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "steer"
+        ],
+        "digest": "b36d2537664f02c6675e730d7f835cded8dc655bf42c9d0b3a84839dcfd7686b",
+        "id": "mc.ctx_keep.v1"
+      },
+      {
+        "delivery": [
+          "turn_system_cleared",
+          "tool_result"
+        ],
         "digest": "b1524d8d389decb464404434a2644f34a7a60c401bfc4abdacf6bfc88d83324e",
         "id": "mc.ctx_reduce.gentle.n0.h0.v2"
       },
@@ -3075,14 +4708,6 @@
         ],
         "digest": "8e16ed5dc020864b077639b8a234ff8e40533ce992f7f4b140dd35da5e51095b",
         "id": "mc.ctx_reduce.ceiling.n1.h4.v2"
-      },
-      {
-        "delivery": [
-          "turn_system_cleared",
-          "steer"
-        ],
-        "digest": "b36d2537664f02c6675e730d7f835cded8dc655bf42c9d0b3a84839dcfd7686b",
-        "id": "mc.ctx_keep.v1"
       },
       {
         "delivery": [
