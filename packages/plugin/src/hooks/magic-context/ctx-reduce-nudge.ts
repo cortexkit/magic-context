@@ -489,7 +489,7 @@ export function buildChannel1Reminder(
     let body: string;
     switch (level) {
         case "gentle":
-            body = `Housekeeping: ${summary} are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.`;
+            body = `Housekeeping: ${summary} are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need.`;
             break;
         case "firm":
             body = `${summary} are reclaimable. Make a ctx_reduce pass now over the outputs you've already used, then continue.`;
