@@ -182,6 +182,15 @@ jobs:
           security unlock-keychain -p "$password" "$keychain"
           security import "$RUNNER_TEMP/ck-mc-release.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          # codesign resolves the identity's certificate chain through the user
+          # keychain search list even with --keychain, so add the temporary
+          # keychain to it and keep the runner's own keychains after it.
+          existing=()
+          while IFS= read -r line; do
+            line=${line#"${line%%[![:space:]]*}"}
+            existing+=("${line//\"/}")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain" "${existing[@]}"
           rm -f "$RUNNER_TEMP/ck-mc-release.p12"
 
       - name: Sign, package and notarize the exact macOS ZIP
@@ -196,7 +205,8 @@ jobs:
           : "${APPLE_API_KEY_CONTENT:?missing notary key}"
           keychain="$RUNNER_TEMP/ck-mc-release.keychain-db"
           identities=$(security find-identity -v -p codesigning "$keychain")
-          identity=$(awk -F'"' '$2 ~ /^Developer ID Application:/ {print $2}' <<< "$identities")
+          # Sign by the certificate's SHA-1 so codesign never has to match a name.
+          identity=$(awk -F'"' '$2 ~ /^Developer ID Application:/ {split($1, field, " "); print field[2]}' <<< "$identities")
           if [[ -z "$identity" || "$identity" == *$'\n'* ]]; then
             echo '::error::expected exactly one Developer ID Application identity'
             exit 1
