@@ -273,6 +273,7 @@ enum Job {
         flush: Option<oneshot::Sender<()>>,
     },
     WrapupRetry(crate::session::wrapup_retry::Deadline),
+    ResumeWrapup,
     WrapupStop(crate::stop_session::WrapupStop, Option<oneshot::Sender<()>>),
     /// Boxed: a summary result is much larger than any other job. The guard
     /// keeps the run counted for the session until the worker has handled
@@ -1116,6 +1117,32 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     pub fn spawn_move_recovery(&self) {
         let module = self.clone();
         tokio::spawn(async move { module.inner.agent_data.recover(&module).await });
+    }
+
+    /// Queue interrupted wrap-ups once the module can reach their runners.
+    pub fn resume_saved_wrapups(&self) {
+        let Some(store) = &self.inner.store else {
+            return;
+        };
+        let keys = match store.saved_wrapups() {
+            Ok(keys) => keys,
+            Err(error) => {
+                tracing::warn!(%error, "ck-mc: could not read saved wrap-ups at startup");
+                return;
+            }
+        };
+        for key in keys {
+            let mut workers = self.inner.workers.lock().expect("worker map");
+            let gate = self.inner.journal.gate();
+            if gate.check(&key).is_err() || gate.switch_runs(&key.harness, &key.session) {
+                continue;
+            }
+            if let Ok(slot) = self.worker_slot(&mut workers, &key) {
+                if let Ok(worker) = self.running(slot, &key) {
+                    let _ = worker.send(Job::ResumeWrapup);
+                }
+            }
+        }
     }
 
     /// Drop what this process keeps for a session a move took over: its
@@ -3029,6 +3056,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::Tool { .. }
                         | Job::Command { .. }
                         | Job::SwitchWrapup(_)
+                        | Job::ResumeWrapup
                         | Job::SummaryFinished(..)
                         | Job::AccountWait(_)
                 );
@@ -3054,7 +3082,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 if session.is_none()
                     && matches!(
                         &job,
-                        Job::SwitchWrapup(_) | Job::Command { .. } | Job::Recent { .. }
+                        Job::SwitchWrapup(_)
+                            | Job::ResumeWrapup
+                            | Job::Command { .. }
+                            | Job::Recent { .. }
                     )
                 {
                     if let Some(durable) =
@@ -3217,10 +3248,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 session.switch_bring_up(inner.client.as_ref()).await;
                                 match session.switch_wrapup_start(settings) {
                                     Ok(done) => {
-                                        if matches!(
-                                            done,
-                                            SwitchWrapup::Scheduled { fresh: true, .. }
-                                        ) {
+                                        if matches!(done, SwitchWrapup::Scheduled { .. }) {
                                             if let Some(request) =
                                                 session.pending_wrapup_summary(settings)
                                             {
@@ -3245,16 +3273,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     Job::Command { request, reply } => {
                         let read_only =
                             matches!(&request, crate::user_commands::Request::Preview(_));
-                        let starts_wrapup = match &request {
-                            crate::user_commands::Request::Run(request)
-                                if request.id == "wrapup" =>
-                            {
-                                session
-                                    .as_ref()
-                                    .is_some_and(|s| !s.command_recorded(&request.request_id))
-                            }
-                            _ => false,
-                        };
+                        let wrapup_run = matches!(
+                            &request,
+                            crate::user_commands::Request::Run(run) if run.id == "wrapup"
+                        );
                         let cold_run = match (&request, &restored_from, session.as_mut()) {
                             (
                                 crate::user_commands::Request::Run(run),
@@ -3284,7 +3306,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 .await
                             }
                         };
-                        let starts_wrapup = starts_wrapup
+                        let scheduled = wrapup_run
                             && result.as_ref().is_ok_and(|r| {
                                 r.get("outcome").and_then(Value::as_str) == Some("scheduled")
                             });
@@ -3292,10 +3314,40 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         if read_only && !publication_settled {
                             continue;
                         }
-                        if starts_wrapup {
+                        if scheduled {
                             if let Some(session) = &mut session {
-                                if let Some(request) = session.pending_wrapup_summary(settings) {
-                                    start_summary(&inner, own.clone(), request, &held_key);
+                                if session.bring_up_pending_wrapup(inner.client.as_ref()).await
+                                    && inner.journal.gate().check(&held_key).is_ok()
+                                {
+                                    if let Some(request) = session.pending_wrapup_summary(settings)
+                                    {
+                                        start_summary(&inner, own.clone(), request, &held_key);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Job::ResumeWrapup => {
+                        if let Some(session) = &mut session {
+                            let gate = inner.journal.gate();
+                            if session.bring_up_pending_wrapup(inner.client.as_ref()).await
+                                && session.wrapup_retry_deadline().is_none()
+                                && gate.check(&held_key).is_ok()
+                                && !gate.switch_runs(&held_key.harness, &held_key.session)
+                            {
+                                if let Some(work) =
+                                    inner.stop_sessions.register_wrapup_retry(&held_key)
+                                {
+                                    if let Some(request) = session.pending_wrapup_summary(settings)
+                                    {
+                                        start_registered_summary(
+                                            &inner,
+                                            own.clone(),
+                                            request,
+                                            &held_key,
+                                            Some(work),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -4060,7 +4112,7 @@ fn hold(
             held.push_back(job);
             None
         }
-        Job::Stretch(_) | Job::StretchOrdinaryEnded => None,
+        Job::Stretch(_) | Job::StretchOrdinaryEnded | Job::ResumeWrapup => None,
         Job::Ride(_, reply) => {
             let _ = reply.send(Ok(None));
             None
@@ -4132,6 +4184,7 @@ fn job_kind(job: &Job) -> &'static str {
         Job::Discard { .. } => "discard",
         Job::AppCheckpoint { .. } => "app_checkpoint",
         Job::WrapupRetry(..) => "wrapup_retry",
+        Job::ResumeWrapup => "resume_wrapup",
         Job::WrapupStop(..) => "wrapup_stop",
         Job::SummaryFinished(..) => "summary_finished",
         Job::Stretch(_) => "history_stretch",

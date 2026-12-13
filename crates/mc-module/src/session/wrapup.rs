@@ -250,14 +250,33 @@ impl Session {
         Ok(total)
     }
 
+    fn wrapup_can_resume(&self) -> bool {
+        self.wrapup_target.is_some()
+            && !self.wrapup_retry.as_ref().is_some_and(|retry| {
+                retry.stopped()
+                    || retry.waiting().is_some_and(|(party, until)| {
+                        party == Party::Person || crate::summary::account_wait::now_ms() < until
+                    })
+            })
+    }
+
+    /// Recover the transcript and applied view before resuming an existing
+    /// wrap-up, without replacing its target or its retry schedule.
+    pub(crate) async fn bring_up_pending_wrapup<C: RunnerClient>(&mut self, client: &C) -> bool {
+        if !self.wrapup_can_resume() {
+            return false;
+        }
+        self.switch_bring_up(client).await;
+        if self.command_managed() {
+            self.wrapup_timer_ready = true;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn pending_wrapup_summary(&mut self, settings: &Settings) -> Option<run::Request> {
-        if !self.command_managed()
-            || self.wrapup_target.is_none()
-            || self
-                .wrapup_retry
-                .as_ref()
-                .is_some_and(wrapup_retry::Retry::stopped)
-        {
+        if !self.command_managed() || !self.wrapup_can_resume() {
             return None;
         }
         self.summary_due(settings)

@@ -1,9 +1,12 @@
 //! Guards of `wrapup.start` that the service's ordinary tests do not decide
 //! alone: each test here fails when its guard is removed.
 
-use super::wrapup_service_tests::{cold_chat, settle_wrapup, wrapup_params};
+use super::wrapup_service_tests::{
+    cold_chat, cold_chat_with, settle_wrapup, transcript, wrapup_params,
+};
 use super::*;
 use crate::session::wrapup_switch::SwitchWrapupAnswer;
+use std::time::Duration;
 
 /// The worker map's gate: a chat a move holds gets no worker, even when the
 /// service's own checks are passed (here, by asking the module directly, as
@@ -109,32 +112,190 @@ async fn a_repeat_on_a_chat_brought_up_already_reads_nothing() {
     assert_eq!(fixture.lists.applied_reads.load(Ordering::SeqCst), applied);
 }
 
-/// Only a freshly accepted target starts a summary run at once. Here the
-/// first run is still in flight when the module restarts, so the saved
-/// target has no failed attempt and no retry yet: the same target found
-/// saved after the restart is not fresh, and the call starts no run (the
-/// chat's own timers take it from there).
+async fn wait_for_selects(fixture: &Fixture, count: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.lists.selects.load(Ordering::SeqCst) < count {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the summary never asked for its model");
+}
+
 #[tokio::test]
-async fn a_saved_target_found_after_a_restart_starts_no_run() {
+async fn replay_starts_an_interrupted_wrapup_but_not_one_already_running() {
     let _serial = SERIAL.lock().await;
     let mut fixture = cold_chat().await;
     fixture.lists.selects_open.send_replace(false);
-    assert_eq!(
-        settle_wrapup(&fixture, "w1").await.unwrap()["outcome"],
-        "scheduled"
+    let first = settle_wrapup(&fixture, "w1").await.unwrap();
+    assert_eq!(first["outcome"], "scheduled");
+    wait_for_selects(&fixture, 1).await;
+    fixture.restart();
+    // Exercise replay without the startup sweep, then use a new switch id
+    // to send a second request to the worker while its first run is blocked.
+    assert_eq!(settle_wrapup(&fixture, "w1").await.unwrap(), first);
+    assert!(fixture.module.retry_test_barrier(&source()).await);
+    wait_for_selects(&fixture, 2).await;
+    assert_eq!(settle_wrapup(&fixture, "w2").await.unwrap(), first);
+    assert!(fixture.module.retry_test_barrier(&source()).await);
+    fixture.lists.selects_open.send_replace(true);
+    fixture.module.idle(&source()).await.unwrap();
+    assert_eq!(fixture.lists.selects.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn user_command_replay_resumes_its_saved_wrapup() {
+    use cortexkit_role_user_commands as wire;
+
+    let _serial = SERIAL.lock().await;
+    let mut fixture = cold_chat().await;
+    let key = source();
+    let caller = subc_protocol::Principal::Reserved {
+        module_id: "occipital".into(),
+    };
+    let request = wire::ModulePreviewRequest::new(
+        "wrapup",
+        wire::Subject::session(wire::SessionRef::new(
+            &key.runner,
+            &key.harness,
+            &key.session,
+        )),
+        serde_json::from_value(json!({"messages_to_keep": 0})).unwrap(),
+        wire::Caller::new("desktop", "operator_app"),
     );
-    // The accepted target's run has asked for its model and waits.
-    while fixture.lists.selects.load(Ordering::SeqCst) == 0 {
-        tokio::task::yield_now().await;
-    }
+    let preview =
+        serde_json::to_vec(&json!({"method":"commands.preview", "params":request})).unwrap();
+    let preview: wire::Preview = serde_json::from_value(
+        fixture
+            .module
+            .command_request(&caller, &preview)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let run = wire::ModuleRunRequest::new(request, preview.version, "replayed-wrapup");
+    let run = serde_json::to_vec(&json!({"method":"commands.run", "params":run})).unwrap();
+
+    fixture.lists.selects_open.send_replace(false);
+    let first = fixture.module.command_request(&caller, &run).await.unwrap();
+    assert_eq!(first["outcome"], "scheduled");
+    wait_for_selects(&fixture, 1).await;
     fixture.restart();
     assert_eq!(
-        settle_wrapup(&fixture, "w2").await.unwrap()["outcome"],
-        "scheduled"
+        fixture.module.command_request(&caller, &run).await.unwrap(),
+        first
     );
-    // A run the call started would ask for its model on its own task.
-    for _ in 0..64 {
-        tokio::task::yield_now().await;
-    }
+    assert!(fixture.module.retry_test_barrier(&key).await);
+    wait_for_selects(&fixture, 2).await;
+    assert_eq!(
+        fixture.module.command_request(&caller, &run).await.unwrap(),
+        first
+    );
+    assert!(fixture.module.retry_test_barrier(&key).await);
+    fixture.lists.selects_open.send_replace(true);
+    fixture.module.idle(&key).await.unwrap();
+    assert_eq!(fixture.lists.selects.load(Ordering::SeqCst), 2);
+}
+
+fn save_interrupted_wrapup(fixture: &Fixture, retry: Value) {
+    use crate::app_read::summarizer::{Saved, Wrapup};
+    use crate::session::wrapup::Target;
+
+    Connection::open(fixture.path("context.db"))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,created_at)
+             VALUES ('oc-synthetic','opencode2',1,1,181,'m1','m181','Summary','Content',1);",
+        )
+        .unwrap();
+    let store = crate::store::Store::open(&fixture.path("sessions.db")).unwrap();
+    let mut saved = store.load(&source()).unwrap();
+    let mut progress = Wrapup::new(crate::summary::account_wait::now_ms(), 1, 316);
+    progress.done_messages = 181;
+    progress.runs_done = 1;
+    saved.summarizer_status = Some(Saved {
+        wrapup: Some(progress),
+        ..Default::default()
+    });
+    saved.wrapup_target = Some(Target {
+        until: 317,
+        last_mid: "m316".into(),
+    });
+    saved.wrapup_retry = Some(serde_json::from_value(retry).unwrap());
+    store.save(&source(), &saved).unwrap();
+}
+
+#[tokio::test]
+async fn startup_resumes_an_interrupted_wrapup_without_a_notice() {
+    let _serial = SERIAL.lock().await;
+    let mut fixture = cold_chat_with(transcript(316), setup_request()).await;
+    save_interrupted_wrapup(
+        &fixture,
+        json!({"tries": 0, "next": null, "stopped": false}),
+    );
+    fixture.restart();
+    fixture.lists.selects_open.send_replace(false);
+
+    fixture.module.resume_saved_wrapups();
+    assert!(fixture.module.retry_test_barrier(&source()).await);
+    wait_for_selects(&fixture, 1).await;
+    fixture.lists.selects_open.send_replace(true);
+    fixture.module.idle(&source()).await.unwrap();
     assert_eq!(fixture.lists.selects.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn startup_does_not_resume_a_stopped_waiting_or_moving_wrapup() {
+    use crate::agent_data::journal::{Moving, MovingState};
+    use crate::summary::account_wait::Party;
+
+    let _serial = SERIAL.lock().await;
+    for (stopped, party, moving, switching) in [
+        (true, None, false, false),
+        (false, Some(Party::Account), false, false),
+        (false, Some(Party::Person), false, false),
+        (false, None, true, false),
+        (false, None, false, true),
+    ] {
+        let mut fixture = cold_chat_with(transcript(316), setup_request()).await;
+        let until = crate::summary::account_wait::now_ms() + 60_000;
+        save_interrupted_wrapup(
+            &fixture,
+            json!({"tries": 0, "next": null, "stopped": stopped, "wait": party.map(|p| (p, until))}),
+        );
+        fixture.restart();
+        if moving {
+            fixture
+                .module
+                .journal()
+                .change(|contents| {
+                    contents
+                        .session_mut("thalamus", "opencode2", "oc-synthetic")
+                        .moving = Some(Moving {
+                        cut: "0123456789abcdef0123456789abcdef".into(),
+                        state: MovingState::Frozen,
+                    });
+                })
+                .unwrap();
+        }
+        let _hold = switching.then(|| {
+            fixture
+                .module
+                .journal()
+                .hold_for_switch(
+                    &[("opencode2".into(), "oc-synthetic".into())],
+                    SwitchKind::Run,
+                    &destination(),
+                )
+                .unwrap()
+        });
+
+        fixture.module.resume_saved_wrapups();
+        if stopped || moving || switching {
+            assert!(!fixture.module.has_worker("opencode2", "oc-synthetic"));
+        } else {
+            fixture.module.idle(&source()).await.unwrap();
+        }
+        assert_eq!(fixture.lists.selects.load(Ordering::SeqCst), 0);
+    }
 }

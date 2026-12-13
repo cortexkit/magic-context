@@ -762,6 +762,7 @@ async fn serve(
     // An install a move started before a crash is finished in every build:
     // its sessions are refused until it is.
     module.spawn_move_recovery();
+    module.resume_saved_wrapups();
     // A retired agent's chats are deleted here; the check follows
     // Entorhinal's agent-identity marker.
     let retire_watch = module.spawn_retire(Arc::clone(&bus));

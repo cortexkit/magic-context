@@ -47,11 +47,6 @@ struct Plan {
 }
 
 impl Session {
-    pub(crate) fn command_recorded(&self, request_id: &str) -> bool {
-        self.command_answers_for_save()
-            .iter()
-            .any(|answer| answer.request_id == request_id)
-    }
     pub(super) fn command_snapshot(&mut self) -> Self {
         let validation = std::mem::take(&mut self.view_validation);
         let snapshot = self.clone();

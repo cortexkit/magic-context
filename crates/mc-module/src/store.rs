@@ -1075,6 +1075,23 @@ impl Store {
             .unwrap_or(false)
     }
 
+    pub(crate) fn saved_wrapups(&self) -> rusqlite::Result<Vec<SessionRef>> {
+        let connection = self.lock();
+        let mut query = connection.prepare(
+            "SELECT runner, harness, session FROM sessions
+             WHERE json_type(state, '$.wrapup_target') = 'object'
+               AND json_extract(state, '$.wrapup_retry.stopped') = 0",
+        )?;
+        let rows = query.query_map([], |row| {
+            Ok(SessionRef::new(
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.collect()
+    }
+
     pub fn save(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
         self.fence(key)?;
         self.save_state(key, state, None, false).map(|_| ())
