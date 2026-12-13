@@ -49,6 +49,7 @@ import {
 	getMemoriesByProject,
 	getMemoryByHash,
 	getMemoryById,
+	getNewestVisibleMemoryByCategory,
 	hasMemoryClassifiedAtColumn,
 	hasMemoryShareableColumn,
 	insertMemory,
@@ -66,6 +67,7 @@ import {
 	getProjectEmbeddingSnapshot,
 } from "@magic-context/core/features/magic-context/memory/embedding";
 import { invalidateMemory } from "@magic-context/core/features/magic-context/memory/embedding-cache";
+import { foldFactIntoEntry } from "@magic-context/core/features/magic-context/memory/fold-into-entry";
 import { computeNormalizedHash } from "@magic-context/core/features/magic-context/memory/normalize-hash";
 import {
 	normalizeStoredProjectPath,
@@ -74,6 +76,7 @@ import {
 } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
 	claimMemories,
+	createWorklineEditPermission,
 	createWorklineVisibility,
 	recordMemoryAuthorship,
 	resolveBoundWorkline,
@@ -421,6 +424,10 @@ export interface CtxMemoryToolDeps {
 	embeddingEnabled?: boolean;
 	/** Resolve a directory's project identity, allowing home only when user-level configuration enables it. */
 	resolveProjectIdentity?: (directory: string) => string | undefined;
+	/** `memory.fold_into_category_entry` for the calling session's current project. */
+	resolveFoldIntoCategoryEntry?: (directory: string) => boolean;
+	/** Called after a fold so every session sharing the DB re-renders m[0]. */
+	invalidateFoldedEntry?: (projectPath: string) => void;
 	/** When true, Curate-only execution fields and guards are enabled. The separate
 	 *  ctx_memory_list registration uses this mode to reuse the list handler. */
 	allowDreamerActions?: boolean;
@@ -689,6 +696,61 @@ export function createCtxMemoryTool(
 						"Error: A memory with this content already exists in this project but is not visible from this workline.",
 					);
 				}
+				// Projects kept to one entry per category: the write joins the
+				// newest entry of its category that this session may see, instead of
+				// becoming a row of its own. Dreamer actions keep inserting: curate and
+				// merge manage rows by id and need one row per fact.
+				const foldIntoCategoryEntry =
+					!dreamerAllowed &&
+					(deps.resolveFoldIntoCategoryEntry?.(ctx.cwd) ?? false);
+				if (foldIntoCategoryEntry) {
+					const bound = resolveBoundWorkline(projectIdentity, sessionId);
+					// Folding appends to a row another lane may own. A lane-bound
+					// session may only write into an entry its lane OWNS (claim or
+					// authorship), never into a shared one — that would publish its
+					// fact to every lane. So for it the scan skips shared entries and
+					// finds the newest one that is its own; an unbound session folds
+					// into the newest entry, which is shared by construction.
+					const foldTargetOwnedBy = (m: {
+						id: number;
+						sourceSessionId: string | null;
+					}) =>
+						!bound || worklineOwningMemory(projectIdentity, m) === bound.name;
+					const foldTarget = getNewestVisibleMemoryByCategory(
+						deps.db,
+						projectIdentity,
+						rawCategory,
+						foldTargetOwnedBy,
+					);
+					if (foldTarget) {
+						const foldedId =
+							foldFactIntoEntry(
+								deps.db,
+								foldTarget,
+								projectIdentity,
+								rawCategory,
+								content,
+							) ?? foldTarget.id;
+						queueEmbedding({
+							deps,
+							projectIdentity,
+							memoryId: foldedId,
+							content: getMemoryById(deps.db, foldedId)?.content ?? content,
+						});
+						if (boundWorklineForCategories) {
+							recordMemoryAuthorship({
+								projectPath: projectIdentity,
+								sessionId,
+							});
+						}
+						// The mutation log surfaces the change in <memory-updates>; the
+						// epoch bump makes sessions in OTHER processes re-render too.
+						deps.invalidateFoldedEntry?.(projectIdentity);
+						return ok(
+							`Appended to memory [ID: ${foldedId}] in ${rawCategory} (fold_into_category_entry).`,
+						);
+					}
+				}
 				const memory = insertMemory(deps.db, {
 					projectPath: projectIdentity,
 					category: rawCategory,
@@ -782,7 +844,10 @@ export function createCtxMemoryTool(
 					? null
 					: resolveBoundWorkline(projectIdentity, sessionId);
 				const worklineAllows = (candidate: Memory): boolean =>
-					!boundWorkline || createWorklineVisibility(boundWorkline)(candidate);
+					createWorklineEditPermission(
+						projectIdentity,
+						boundWorkline,
+					)(candidate);
 				const updateAllowed = memory
 					? dreamerAllowed
 						? memoryVisibleToTool(memory)
@@ -940,6 +1005,21 @@ export function createCtxMemoryTool(
 				}
 
 				// Aggregate stats from all source memories.
+				// A merge across two lanes would put both lanes' private facts into one
+				// row, which can belong to only one lane — the other lane's fact would
+				// leak, or vanish from its own lane. Refuse; each lane curates its own.
+				if (dreamerAllowed) {
+					const lanesOfSources = new Set(
+						sourceMemories
+							.map((memory) => worklineOwningMemory(projectIdentity, memory))
+							.filter((lane): lane is string => lane !== null),
+					);
+					if (lanesOfSources.size > 1) {
+						return err(
+							`Error: Cannot merge memories from different worklines ([${[...lanesOfSources].join(", ")}): the merged memory could belong to only one of them. Merge within a workline, or claim the sources into one first.`,
+						);
+					}
+				}
 				const mergedSeenCount = sourceMemories.reduce(
 					(sum, memory) => sum + memory.seenCount,
 					0,

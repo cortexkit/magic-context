@@ -252,7 +252,7 @@ function isVerificationStatus(value: unknown): value is VerificationStatus {
     return typeof value === "string" && value in VERIFICATION_STATUS_LOOKUP;
 }
 
-function isUniqueConstraintError(error: unknown): boolean {
+export function isUniqueConstraintError(error: unknown): boolean {
     return (
         error instanceof Error &&
         "code" in error &&

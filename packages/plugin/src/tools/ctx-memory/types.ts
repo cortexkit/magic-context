@@ -49,6 +49,8 @@ export interface CtxMemoryToolDeps {
      * directory's project.
      */
     resolveProjectPath: (directory: string) => string | undefined;
+    /** `memory.fold_into_category_entry` for the active session's project. */
+    foldIntoCategoryEntry?: (directory: string) => boolean;
     memoryEnabled?: boolean;
     embeddingEnabled?: boolean;
     allowedActions?: CtxMemoryAction[];

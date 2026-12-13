@@ -131,6 +131,9 @@ interface ProjectRegistration {
     };
     memoryEnabled?: boolean;
     memoryInjectionBudgetTokens?: number;
+    /** `memory.fold_into_category_entry`: retrospective memory learnings fold
+     *  into the category entry instead of a new row. */
+    foldIntoCategoryEntry?: boolean;
     historianChildSweep?: {
         timeoutMs: number;
         fallbackModelCount: number;
@@ -719,6 +722,7 @@ async function sweepProject(
             // closed-book, defeating the open-book primer redesign.
             primerRawProviderFactory: reg.primerRawProviderFactory,
             userMemoryCollectionEnabled: userMemoryCollectionEnabled(dreamerConfig),
+            foldIntoCategoryEntry: reg.foldIntoCategoryEntry === true,
             ensureProjectRegistered: reg.ensureRegistered,
             language: reg.language,
             mural: reg.mural,

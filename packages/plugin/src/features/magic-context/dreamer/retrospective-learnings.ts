@@ -1,8 +1,13 @@
 import type { Database } from "../../../shared/sqlite";
 import { unescapeXml } from "../../../shared/xml-unescape";
 import { V2_MEMORY_CATEGORIES } from "../memory/constants";
+import { foldFactIntoEntry } from "../memory/fold-into-entry";
 import { computeNormalizedHash } from "../memory/normalize-hash";
-import { getMemoryByHash, insertMemory } from "../memory/storage-memory";
+import {
+    getMemoryByHash,
+    getNewestVisibleMemoryByCategory,
+    insertMemory,
+} from "../memory/storage-memory";
 import type { MemoryCategory } from "../memory/types";
 import { insertUserMemoryCandidates } from "../user-memory/storage-user-memory";
 
@@ -139,6 +144,9 @@ export function applyRetrospectiveLearnings(args: {
     sourceSessionId: string;
     learnings: ParsedRetrospectiveLearning[];
     userMemoryCollectionEnabled: boolean;
+    /** `memory.fold_into_category_entry`: route="memory" learnings join the newest
+     *  visible entry of their category instead of a new row. */
+    foldIntoCategoryEntry?: boolean;
     /** The raw source user lines, for the near-transcription reject check. */
     sourceUserTexts?: readonly string[];
 }): RetrospectiveApplyResult {
@@ -178,6 +186,27 @@ export function applyRetrospectiveLearnings(args: {
                 computeNormalizedHash(learning.content),
             );
             if (existing) continue;
+            // One entry per category: the learning joins the newest visible entry
+            // of its category. The dreamer is project-wide (not on a lane), so
+            // every active entry is a candidate.
+            if (args.foldIntoCategoryEntry) {
+                const foldTarget = getNewestVisibleMemoryByCategory(
+                    args.db,
+                    args.projectIdentity,
+                    learning.category,
+                );
+                if (foldTarget) {
+                    foldFactIntoEntry(
+                        args.db,
+                        foldTarget,
+                        args.projectIdentity,
+                        learning.category,
+                        learning.content,
+                    );
+                    result.memoryWritten += 1;
+                    continue;
+                }
+            }
             insertMemory(args.db, {
                 projectPath: args.projectIdentity,
                 category: learning.category,

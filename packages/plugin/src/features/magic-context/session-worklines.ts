@@ -540,6 +540,24 @@ export function createWorklineVisibility(
 }
 
 /**
+ * Who may REWRITE a memory by id. Reading is wider than editing: an unbound
+ * session reads every lane's memories (project-wide view) but may only edit
+ * the shared ones — otherwise `leave -> edit -> rejoin` would rewrite any
+ * lane's memory. A bound session edits its own lane's and the shared ones.
+ */
+export function createWorklineEditPermission(
+    projectPath: string,
+    bound: BoundWorkline | null,
+): (memory: { id: number; sourceSessionId: string | null }) => boolean {
+    const store = readStoreForVisibility();
+    const entry = entryAt(store, bound?.projectKey ?? projectPath);
+    return (memory) => {
+        const owner = ownerOfMemory(entry, memory);
+        return bound ? owner === undefined || owner === bound.name : owner === undefined;
+    };
+}
+
+/**
  * The lane a memory belongs to under the ownership rules, or null when it is
  * shared, or null when the project has no lanes.
  */
@@ -562,7 +580,7 @@ export function renderWorklineAddendum(bound: BoundWorkline, hiddenCount: number
         "<memory-workline>",
         `This session works in the workline '${bound.name}', one of several independent lines of work sharing this project. ${hiddenCount} ${hiddenCount === 1 ? "memory belongs" : "memories belong"} to other worklines and ${hiddenCount === 1 ? "is" : "are"} not shown here (counted when this block was rendered; ctx_workline list shows the lanes as they are now).`,
         `Categories of this workline (prefer these when writing memories; the default five also work): ${bound.workline.categories.join(", ")}. Memories in a workline category are not tidied by the dreamer's curation pass.`,
-        "Memories this session writes belong to this workline: other worklines do not see them. Ownership follows this session's CURRENT binding: if it later joins another workline, the memories it wrote here follow it there; if it leaves, they become shared. Use ctx_workline to list, claim, join or leave worklines.",
+        "Memories this session writes belong to this workline: other worklines do not see them. That stays true after this session leaves or joins another workline — the lane a memory belongs to is recorded when it is written, not taken from the session's current binding. Use ctx_workline to list, claim, join or leave worklines.",
         "</memory-workline>",
     ].join("\n");
 }

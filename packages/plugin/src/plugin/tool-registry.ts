@@ -205,6 +205,8 @@ export function createToolRegistry(args: {
                   // dreamer-only tools.
                   allowedActions: [...CTX_MEMORY_PRIMARY_ACTIONS],
                   rustToolBackends,
+                  foldIntoCategoryEntry: () =>
+                      pluginConfig.memory?.fold_into_category_entry === true,
               })
             : {}),
         ...(memoryEnabled && args.includeDreamerOnlyTools

@@ -178,6 +178,9 @@ export interface DreamTaskExecutorDeps {
         | ((db: Database, projectIdentity: string) => RetrospectiveRawProvider | null);
     /** Host-side privacy gate for route="observation" learnings. */
     userMemoryCollectionEnabled?: boolean;
+    /** `memory.fold_into_category_entry`: route="memory" learnings join the newest
+     *  visible entry of their category instead of a new row. */
+    foldIntoCategoryEntry?: boolean;
     /** Ensure the project embedding provider is registered before primer clustering embeds candidates. */
     ensureProjectRegistered?: (directory: string, db: Database) => Promise<void> | void;
     /**
@@ -1974,6 +1977,7 @@ async function runRetrospectiveTask(
                     sourceSessionId,
                     learnings: hostLearnings,
                     userMemoryCollectionEnabled: deps.userMemoryCollectionEnabled === true,
+                    foldIntoCategoryEntry: deps.foldIntoCategoryEntry === true,
                     // Source user lines for the near-transcription reject: a learning
                     // that echoes a long verbatim run of the user's words is a
                     // transcription.

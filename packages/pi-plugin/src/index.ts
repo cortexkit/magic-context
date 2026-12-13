@@ -1889,6 +1889,8 @@ async function startPiMagicContextRuntime(
 			db,
 			projectDir: current.projectDir,
 			projectIdentity: current.projectIdentity,
+			foldIntoCategoryEntry:
+				current.config.memory.fold_into_category_entry === true,
 			registrationOwner: dreamerRegistrationOwner,
 			config: timerConfig,
 			modelRegistry,
@@ -1898,6 +1900,8 @@ async function startPiMagicContextRuntime(
 				const sampled = dreamerRunConfig(current.config, fresh);
 				return {
 					dreamerConfig: sampled.dreamer,
+					foldIntoCategoryEntry:
+						sampled.memory.fold_into_category_entry === true,
 					mural: sampled.mural,
 					gitCommitIndexing: sampled.memory.git_commit_indexing,
 				};
@@ -1957,6 +1961,9 @@ async function startPiMagicContextRuntime(
 			resolveCurrentProjectDeps(ctx).config.protected_tags ?? 20,
 		resolveProjectIdentity: (ctx) =>
 			resolveCurrentProjectDeps(ctx).projectIdentity,
+		resolveFoldIntoCategoryEntry: (ctx) =>
+			resolveCurrentProjectDeps(ctx).config.memory.fold_into_category_entry ??
+			false,
 		// Smart notes (surface_condition) only work when dreamer is
 		// running — otherwise the note sits `pending` forever with no
 		// path to surface. Match the user's dreamer config flag.

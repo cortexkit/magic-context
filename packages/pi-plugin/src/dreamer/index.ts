@@ -48,6 +48,8 @@ export interface PiDreamerOptions {
 	db: ContextDatabase;
 	projectDir: string;
 	projectIdentity: string;
+	/** `memory.fold_into_category_entry` from the same project config as `config`. */
+	foldIntoCategoryEntry?: boolean;
 	/** One stable token per full Pi extension instance. */
 	registrationOwner: object;
 	/** Resolved runnable DreamerConfig from loadPiConfig(). When disable=true, the caller does not register. */
@@ -55,6 +57,7 @@ export interface PiDreamerOptions {
 	modelRegistry?: { find(provider: string, modelId: string): unknown };
 	sampleDreamRun?: () => {
 		dreamerConfig?: DreamerConfig;
+		foldIntoCategoryEntry?: boolean;
 		mural?: { enabled: boolean };
 		gitCommitIndexing?: PiDreamerOptions["gitCommitIndexing"];
 	};
@@ -328,6 +331,7 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 		language: opts.language,
 		gitCommitIndexing: opts.gitCommitIndexing,
 		memoryEnabled: opts.memoryEnabled,
+		foldIntoCategoryEntry: opts.foldIntoCategoryEntry === true,
 		embeddingConfig: opts.embeddingConfig,
 		retinaHandoff: opts.retinaHandoff,
 		smartNotesEnabled: opts.smartNotesEnabled,
@@ -425,6 +429,7 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 				}),
 				primerRawProviderFactory: createPiPrimerRawProviderFactory(),
 				userMemoryCollectionEnabled: userMemoryCollectionEnabled(dreamerConfig),
+				foldIntoCategoryEntry: sampled?.foldIntoCategoryEntry === true,
 				ensureProjectRegistered: ensureProjectRegisteredFromPiDirectory,
 				language: manualOpts.language,
 				retinaHandoff: manualOpts.retinaHandoff,

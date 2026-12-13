@@ -909,6 +909,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
                     openOpenCodeDb,
                 }),
             userMemoryCollectionEnabled: userMemoryCollectionEnabled(dreaming),
+            foldIntoCategoryEntry: deps.config.memory?.fold_into_category_entry === true,
             language: deps.config.language,
             retinaHandoff: deps.config.smart_notes?.retina_handoff === true,
             smartNotesEnabled: deps.config.smart_notes?.enabled,
@@ -1077,6 +1078,8 @@ export function createMagicContextHook(deps: MagicContextDeps) {
                                   }),
                               userMemoryCollectionEnabled:
                                   userMemoryCollectionEnabled(currentDreamer),
+                              foldIntoCategoryEntry:
+                                  deps.config.memory?.fold_into_category_entry === true,
                               language: deps.config.language,
                               mural: sampledDream.mural,
                               memoryInjectionBudgetTokens:

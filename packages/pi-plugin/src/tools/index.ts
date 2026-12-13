@@ -84,6 +84,8 @@ export interface RegisterToolsOptions {
 	rerankConfig?: import("@magic-context/core/config/schema/magic-context").RerankConfig;
 	/** Resolve the current directory's project identity using the user-level home-project setting. */
 	resolveProjectIdentity?: (ctx: { cwd: string }) => string | undefined;
+	/** `memory.fold_into_category_entry` for the current directory's project config. */
+	resolveFoldIntoCategoryEntry?: (ctx: { cwd: string }) => boolean;
 	/** When true, register the separate ctx_memory_list tool and enable Curate-only
 	 *  execution fields. Set only by the lean dreamer subagent extension. */
 	allowDreamerActions?: boolean;
@@ -210,6 +212,12 @@ export function registerMagicContextTools(
 			embeddingEnabled: opts.embeddingEnabled,
 			allowDreamerActions: opts.allowDreamerActions ?? false,
 			resolveProjectIdentity,
+			resolveFoldIntoCategoryEntry: opts.resolveFoldIntoCategoryEntry
+				? (directory: string) =>
+						opts.resolveFoldIntoCategoryEntry?.({ cwd: directory }) ?? false
+				: undefined,
+			invalidateFoldedEntry: (projectPath: string) =>
+				bumpProjectMemoryEpoch(opts.db, projectPath),
 		};
 		pi.registerTool(surfaceTool(createCtxMemoryTool(memoryDeps)));
 		// Worklines are session-scoped like ctx_note (they bind the CURRENT session

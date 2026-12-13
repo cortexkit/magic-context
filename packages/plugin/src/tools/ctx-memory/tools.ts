@@ -17,6 +17,7 @@ import {
     getMemoriesByIds,
     getMemoryByHash,
     getMemoryById,
+    getNewestVisibleMemoryByCategory,
     insertMemoryIdempotent,
     type Memory,
     type MemoryCategory,
@@ -32,6 +33,7 @@ import {
     getProjectEmbeddingSnapshot,
 } from "../../features/magic-context/memory/embedding";
 import { invalidateMemory } from "../../features/magic-context/memory/embedding-cache";
+import { foldFactIntoEntry } from "../../features/magic-context/memory/fold-into-entry";
 import { createMemoryVisibilityPolicy } from "../../features/magic-context/memory/memory-visibility";
 import { computeNormalizedHash } from "../../features/magic-context/memory/normalize-hash";
 import { describeUnresolvedProjectIdentity } from "../../features/magic-context/memory/project-identity";
@@ -42,6 +44,7 @@ import {
 } from "../../features/magic-context/memory/storage-memory";
 import {
     claimMemories,
+    createWorklineEditPermission,
     createWorklineVisibility,
     recordMemoryAuthorship,
     resolveBoundWorkline,
@@ -298,6 +301,24 @@ function acceptedCategoriesFor(
  * and has none of its own, so it may write any category (it is gated by the
  * runtime agent check before any action runs).
  */
+/** The lanes the memories belong to, one entry per distinct lane (shared memories add none). */
+function sharedWorklineLanes(
+    canonicalProjectPath: string,
+    memories: Array<{
+        id: number;
+        sourceSessionId: string | null;
+        projectPath: string;
+    }>,
+): Set<string> {
+    // Only sources filed under the canonical's own identity can lend it a lane.
+    return new Set(
+        memories
+            .filter((memory) => memory.projectPath === canonicalProjectPath)
+            .map((memory) => worklineOwningMemory(memory.projectPath, memory))
+            .filter((lane): lane is string => lane !== null),
+    );
+}
+
 /** The lane every memory belongs to, when they all share exactly one; else null. */
 function sharedWorklineOf(
     canonicalProjectPath: string,
@@ -707,6 +728,32 @@ function createCtxMemoryTool(
                     return `Memory already exists [ID: ${existingMemory.id}] in ${category} (seen count incremented).`;
                 }
 
+                // Projects kept to one entry per category: the write joins the
+                // newest entry of its category that this session may see instead
+                // of becoming a row of its own. Dreamer actions keep inserting.
+                if (
+                    deps.foldIntoCategoryEntry?.(toolContext.directory) &&
+                    toolContext.agent !== DREAMER_AGENT
+                ) {
+                    // A lane-bound session folds only into an entry its lane OWNS,
+                    // never a shared one (that would publish its fact to every
+                    // lane), so the scan skips shared entries for it.
+                    const foldTargetOwnedBy = (m: { id: number; sourceSessionId: string | null }) =>
+                        !boundForWrite ||
+                        worklineOwningMemory(projectPath, m) === boundForWrite.name;
+                    const foldTarget = getNewestVisibleMemoryByCategory(
+                        deps.db,
+                        projectPath,
+                        category,
+                        foldTargetOwnedBy,
+                    );
+                    if (foldTarget) {
+                        foldFactIntoEntry(deps.db, foldTarget, projectPath, category, content);
+                        requestRustMemorySync(deps, toolContext.sessionID);
+                        return `Appended to memory [ID: ${foldTarget.id}] in ${category} (fold_into_category_entry).`;
+                    }
+                }
+
                 const insertResult = insertMemoryIdempotent(deps.db, {
                     projectPath: projectPath,
                     category,
@@ -802,7 +849,9 @@ function createCtxMemoryTool(
                         ? resolveBoundWorkline(projectPath, toolContext.sessionID)
                         : null;
                 const laneAllows =
-                    !memory || !boundForUpdate || createWorklineVisibility(boundForUpdate)(memory);
+                    !memory ||
+                    toolContext.agent === DREAMER_AGENT ||
+                    createWorklineEditPermission(projectPath, boundForUpdate)(memory);
                 if (!memory || !rawProjectPath || !updateAllowed || !laneAllows) {
                     return `Error: Memory with ID ${updateId} was not found.`;
                 }
@@ -1001,6 +1050,22 @@ function createCtxMemoryTool(
                         ),
                     ).sort((left, right) => left - right),
                 );
+                // A merge across two lanes would put both lanes' private facts
+                // into one row, which can belong to only one lane — the other
+                // lane's fact would leak, or vanish from its own lane. Refuse.
+                const lanesOfSources = new Set(
+                    sharedWorklineLanes(
+                        projectPath,
+                        sourceMemories.map((memory) => ({
+                            id: memory.id,
+                            sourceSessionId: memory.sourceSessionId,
+                            projectPath: memory.projectPath,
+                        })),
+                    ),
+                );
+                if (lanesOfSources.size > 1) {
+                    return `Error: Cannot merge memories from different worklines ([${[...lanesOfSources].join(", ")}): the merged memory could belong to only one of them. Merge within a workline, or claim the sources into one first.`;
+                }
                 const mergedSeenCount = sourceMemories.reduce(
                     (sum, memory) => sum + memory.seenCount,
                     0,

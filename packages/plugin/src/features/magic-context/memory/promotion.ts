@@ -2,13 +2,13 @@ import { sessionLog } from "../../../shared/logger";
 import type { Database } from "../../../shared/sqlite";
 import { CATEGORY_DEFAULT_TTL, PROMOTABLE_CATEGORIES } from "./constants";
 import { embedTextForProject } from "./embedding";
+import { foldFactIntoEntry } from "./fold-into-entry";
 import { computeNormalizedHash } from "./normalize-hash";
 import {
     getMemoryByHash,
     getMemoryById,
     getNewestVisibleMemoryByCategory,
     insertMemory,
-    updateMemoryContent,
     updateMemorySeenCount,
 } from "./storage-memory";
 import { saveEmbeddingIfHashMatches } from "./storage-memory-embeddings";
@@ -106,12 +106,22 @@ export function promoteSessionFactsDurable(
                 options.canSee,
             );
             if (foldTarget) {
-                const folded = `${foldTarget.content}\n■ ${fact.content}`;
-                updateMemoryContent(db, foldTarget.id, folded, computeNormalizedHash(folded));
-                updateMemorySeenCount(db, foldTarget.id);
-                newMemoryRefs.push({ memoryId: foldTarget.id, content: folded });
-                factsPromoted += 1;
-                continue;
+                // Folded facts reach the prompt through the mutation log, not the
+                // new-memories watermark: queue it in the same durable transaction.
+                const foldedId = foldFactIntoEntry(
+                    db,
+                    foldTarget,
+                    projectPath,
+                    fact.category,
+                    fact.content,
+                    resolveExpiresAt(fact.category),
+                );
+                if (foldedId !== null) {
+                    updateMemorySeenCount(db, foldedId);
+                    newMemoryRefs.push({ memoryId: foldedId, content: fact.content });
+                    factsPromoted += 1;
+                    continue;
+                }
             }
         }
 

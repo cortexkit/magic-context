@@ -118,6 +118,20 @@ function makeMemoryDatabase(): Database {
       INSERT INTO memories_fts(rowid, content, category) VALUES (new.id, new.content, new.category);
     END;
   `);
+    // The fold path queues an "update" mutation (how a folded fact reaches the
+    // prompt); the hand-built schema above has no mutation log, so add it.
+    database.exec(`
+    CREATE TABLE IF NOT EXISTS memory_mutation_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_path TEXT NOT NULL,
+      mutation_type TEXT NOT NULL,
+      target_memory_id INTEGER NOT NULL,
+      superseded_by_id INTEGER,
+      category TEXT,
+      new_content TEXT,
+      queued_at INTEGER NOT NULL
+    );
+  `);
     return database;
 }
 
@@ -251,6 +265,33 @@ describe("promotion", () => {
                 { category: "CONSTRAINTS", content: "two" },
             ]);
             expect(getMemoriesByProject(db, "/repo/project")).toHaveLength(2);
+        });
+
+        it("a fact the entry already carries is not appended again (the row hash no longer matches)", () => {
+            db = makeMemoryDatabase();
+            const entry = promoteSessionFactsDurable(db, "ses-1", "/repo/project", [
+                { category: "CONSTRAINTS", content: "entry" },
+            ]).newMemoryRefs[0].memoryId;
+            promoteSessionFactsDurable(
+                db,
+                "ses-1",
+                "/repo/project",
+                [{ category: "CONSTRAINTS", content: "learned" }],
+                { foldIntoCategoryEntry: true },
+            );
+            promoteSessionFactsDurable(
+                db,
+                "ses-1",
+                "/repo/project",
+                [{ category: "CONSTRAINTS", content: "learned" }],
+                { foldIntoCategoryEntry: true },
+            );
+            expect(getMemoryById(db, entry)?.content).toBe("entry\n■ learned");
+            // And the change is published: one "update" mutation names the entry.
+            const mutations = db
+                .prepare("SELECT mutation_type, target_memory_id FROM memory_mutation_log")
+                .all() as Array<{ mutation_type: string; target_memory_id: number }>;
+            expect(mutations).toEqual([{ mutation_type: "update", target_memory_id: entry }]);
         });
     });
     describe("#given promotable facts", () => {

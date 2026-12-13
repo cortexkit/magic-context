@@ -7,6 +7,7 @@ import { V2_MEMORY_CATEGORIES } from "@magic-context/core/features/magic-context
 import { _resetProjectEmbeddingRegistryForTests } from "@magic-context/core/features/magic-context/memory/embedding";
 import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
+	getMemoriesByProject,
 	getMemoryById,
 	insertMemory,
 } from "@magic-context/core/features/magic-context/memory/storage-memory";
@@ -1662,7 +1663,285 @@ describe("createCtxMemoryTool", () => {
 	});
 });
 
+describe("createCtxMemoryTool — fold_into_category_entry", () => {
+	it("a lane-bound session does not fold into a SHARED entry: that would publish its fact to every lane; it inserts instead", async () => {
+		setWorklineStorePathForTests(storeFile());
+		const db = createTestDb();
+		try {
+			const ctx = fakeContext("ses-fold-private") as never;
+			const identity =
+				resolveProjectIdentity((ctx as { cwd: string }).cwd) ?? "dir:test";
+			applyWorkline({
+				projectPath: identity,
+				sessionId: "ses-fold-private",
+				name: "private",
+				categories: ["A", "B", "C", "D", "E"],
+			});
+			// Written by an unbound session: shared, visible to every lane.
+			const shared = insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "shared entry",
+				sourceSessionId: "ses-unbound",
+			});
+			const tool = createCtxMemoryTool({
+				db,
+				memoryEnabled: true,
+				embeddingEnabled: false,
+				resolveFoldIntoCategoryEntry: () => true,
+			});
+			const result = await tool.execute(
+				"call-fold-shared",
+				{
+					action: "write",
+					category: "CONSTRAINTS",
+					content: "lane-private fact",
+				},
+				new AbortController().signal,
+				undefined,
+				ctx,
+			);
+			expect(result.content[0]?.text).toContain("Saved memory [ID:");
+			expect(getMemoryById(db, shared.id)?.content).toBe("shared entry");
+			expect(getMemoriesByProject(db, identity)).toHaveLength(2);
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
+	});
+
+	it("a lane-bound session folds into its OWN lane's entry (older than a shared one)", async () => {
+		setWorklineStorePathForTests(storeFile());
+		const db = createTestDb();
+		try {
+			const ctx = fakeContext("ses-fold-own") as never;
+			const identity =
+				resolveProjectIdentity((ctx as { cwd: string }).cwd) ?? "dir:test";
+			applyWorkline({
+				projectPath: identity,
+				sessionId: "ses-fold-own",
+				name: "own",
+				categories: ["A", "B", "C", "D", "E"],
+			});
+			const mine = insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "my entry",
+				sourceSessionId: "ses-fold-own",
+			});
+			insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "newer shared entry",
+				sourceSessionId: "ses-unbound",
+			});
+			const tool = createCtxMemoryTool({
+				db,
+				memoryEnabled: true,
+				embeddingEnabled: false,
+				resolveFoldIntoCategoryEntry: () => true,
+			});
+			const result = await tool.execute(
+				"call-fold-own",
+				{ action: "write", category: "CONSTRAINTS", content: "my fact" },
+				new AbortController().signal,
+				undefined,
+				ctx,
+			);
+			expect(result.content[0]?.text).toContain(
+				`Appended to memory [ID: ${mine.id}]`,
+			);
+			expect(getMemoryById(db, mine.id)?.content).toBe("my entry\n■ my fact");
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
+	});
+	const storeFile = () =>
+		join(
+			tmpdir(),
+			`ctx-memory-fold-${process.pid}-${Date.now()}`,
+			"worklines.json",
+		) + Math.random();
+
+	it("an unbound session's write joins the project's newest entry of the category instead of a new row", async () => {
+		setWorklineStorePathForTests(storeFile());
+		const db = createTestDb();
+		try {
+			const ctx = fakeContext("ses-writer") as never;
+			const identity =
+				resolveProjectIdentity((ctx as { cwd: string }).cwd) ?? "dir:test";
+			const entry = insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "existing entry",
+				sourceSessionId: "ses-other",
+			});
+			const tool = createCtxMemoryTool({
+				db,
+				memoryEnabled: true,
+				embeddingEnabled: false,
+				resolveFoldIntoCategoryEntry: () => true,
+			});
+			const result = await tool.execute(
+				"call-fold",
+				{ action: "write", category: "CONSTRAINTS", content: "learned later" },
+				new AbortController().signal,
+				undefined,
+				ctx,
+			);
+			expect(result.content[0]?.text).toContain(
+				`Appended to memory [ID: ${entry.id}]`,
+			);
+			expect(getMemoriesByProject(db, identity)).toHaveLength(1);
+			expect(getMemoryById(db, entry.id)?.content).toBe(
+				"existing entry\n■ learned later",
+			);
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
+	});
+
+	it("a lane-bound session folds only into its own lane's entry, never another lane's newer one", async () => {
+		setWorklineStorePathForTests(storeFile());
+		const db = createTestDb();
+		try {
+			const ctx = fakeContext("ses-fold-two") as never;
+			const identity =
+				resolveProjectIdentity((ctx as { cwd: string }).cwd) ?? "dir:test";
+			applyWorkline({
+				projectPath: identity,
+				sessionId: "ses-fold-one",
+				name: "one",
+				categories: ["A", "B", "C", "D", "E"],
+			});
+			applyWorkline({
+				projectPath: identity,
+				sessionId: "ses-fold-two",
+				name: "two",
+				categories: ["A", "B", "C", "D", "E"],
+			});
+			const mine = insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "two's entry",
+				sourceSessionId: "ses-fold-two",
+			});
+			const theirs = insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "one's newer entry",
+				sourceSessionId: "ses-fold-one",
+			});
+			expect(theirs.id).toBeGreaterThan(mine.id);
+			const tool = createCtxMemoryTool({
+				db,
+				memoryEnabled: true,
+				embeddingEnabled: false,
+				resolveFoldIntoCategoryEntry: () => true,
+			});
+			await tool.execute(
+				"call-fold-lane",
+				{ action: "write", category: "CONSTRAINTS", content: "two learned" },
+				new AbortController().signal,
+				undefined,
+				ctx,
+			);
+			expect(getMemoryById(db, mine.id)?.content).toBe(
+				"two's entry\n■ two learned",
+			);
+			expect(getMemoryById(db, theirs.id)?.content).toBe("one's newer entry");
+			expect(getMemoriesByProject(db, identity)).toHaveLength(2);
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
+	});
+
+	it("with the fold off the write is its own row (default behaviour)", async () => {
+		setWorklineStorePathForTests(storeFile());
+		const db = createTestDb();
+		try {
+			const ctx = fakeContext("ses-nofold") as never;
+			const identity =
+				resolveProjectIdentity((ctx as { cwd: string }).cwd) ?? "dir:test";
+			insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "entry",
+				sourceSessionId: "x",
+			});
+			const tool = createCtxMemoryTool({
+				db,
+				memoryEnabled: true,
+				embeddingEnabled: false,
+			});
+			await tool.execute(
+				"call-nofold",
+				{ action: "write", category: "CONSTRAINTS", content: "new" },
+				new AbortController().signal,
+				undefined,
+				ctx,
+			);
+			expect(getMemoriesByProject(db, identity)).toHaveLength(2);
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
+	});
+});
+
 describe("createCtxMemoryTool — workline ownership", () => {
+	it("an UNBOUND session cannot update another lane's memory by id either (no leave -> edit -> rejoin)", async () => {
+		const storeFile = join(
+			tmpdir(),
+			`ctx-memory-workline-unbound-${process.pid}-${Date.now()}`,
+			"worklines.json",
+		);
+		setWorklineStorePathForTests(storeFile);
+		const db = createTestDb();
+		try {
+			const ctx = fakeContext("ses-unbound-editor") as never;
+			const identity =
+				resolveProjectIdentity((ctx as { cwd: string }).cwd) ?? "dir:test";
+			applyWorkline({
+				projectPath: identity,
+				sessionId: "ses-lane-owner",
+				name: "owner-lane",
+				categories: ["A", "B", "C", "D", "E"],
+			});
+			const foreign = insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "Lane-private fact.",
+				sourceSessionId: "ses-lane-owner",
+			});
+			const tool = createCtxMemoryTool({
+				db,
+				memoryEnabled: true,
+				embeddingEnabled: false,
+			});
+			const result = await tool.execute(
+				"call-update-private-unbound",
+				{
+					action: "update",
+					ids: [foreign.id],
+					content: "Rewritten by an unbound session.",
+					category: "CONSTRAINTS",
+				},
+				new AbortController().signal,
+				undefined,
+				ctx,
+			);
+			expect(result.isError).toBe(true);
+			expect(result.content[0]?.text).toContain("was not found");
+			expect(getMemoryById(db, foreign.id)?.content).toBe("Lane-private fact.");
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
+	});
 	it("a bound primary session cannot update another lane's memory even with the id", async () => {
 		const storeFile = join(
 			tmpdir(),
@@ -1722,6 +2001,69 @@ describe("createCtxMemoryTool — workline ownership", () => {
 });
 
 describe("createCtxMemoryTool — dreamer merge keeps lane ownership", () => {
+	it("refuses to merge memories from two different lanes: the merged row could belong to only one", async () => {
+		const storeFile = join(
+			tmpdir(),
+			`ctx-memory-merge-cross-${process.pid}-${Date.now()}`,
+			"worklines.json",
+		);
+		setWorklineStorePathForTests(storeFile);
+		const db = createTestDb();
+		try {
+			const ctx = fakeContext("dreamer-merge") as never;
+			const identity =
+				resolveProjectIdentity((ctx as { cwd: string }).cwd) ?? "dir:test";
+			applyWorkline({
+				projectPath: identity,
+				sessionId: "ses-a",
+				name: "lane-a",
+				categories: ["A", "B", "C", "D", "E"],
+			});
+			applyWorkline({
+				projectPath: identity,
+				sessionId: "ses-b",
+				name: "lane-b",
+				categories: ["A", "B", "C", "D", "E"],
+			});
+			const a = insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "a private",
+				sourceSessionId: "ses-a",
+			});
+			const b = insertMemory(db, {
+				projectPath: identity,
+				category: "CONSTRAINTS",
+				content: "b private",
+				sourceSessionId: "ses-b",
+			});
+			const tool = createCtxMemoryTool({
+				db,
+				memoryEnabled: true,
+				embeddingEnabled: false,
+				allowDreamerActions: true,
+			});
+			const result = await tool.execute(
+				"call-merge-cross",
+				{
+					action: "merge",
+					ids: [a.id, b.id],
+					content: "a private and b private",
+					category: "CONSTRAINTS",
+				},
+				new AbortController().signal,
+				undefined,
+				fakeContext("dreamer-merge") as never,
+			);
+			expect(result.isError).toBe(true);
+			expect(result.content[0]?.text).toContain("different worklines");
+			expect(getMemoryById(db, a.id)?.status).toBe("active");
+			expect(getMemoryById(db, b.id)?.status).toBe("active");
+		} finally {
+			setWorklineStorePathForTests(null);
+			closeQuietly(db);
+		}
+	});
 	it("a canonical memory merged from one lane's memories is claimed into that lane, not shared", async () => {
 		const storeFile = join(
 			tmpdir(),
