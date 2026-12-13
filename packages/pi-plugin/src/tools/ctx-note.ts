@@ -255,6 +255,8 @@ function writeTray(
 
 export interface CtxNoteToolDeps {
 	db: ContextDatabase;
+	/** When true (primary Pi entry only), a pi-subagents child session is refused. */
+	denySubagentSessions?: boolean;
 	smartNotesEnabled?: boolean;
 	/** When true, smart notes (with `surface_condition`) are accepted and
 	 *  the dreamer will evaluate them. When false, smart-note writes are
@@ -318,7 +320,9 @@ export function createCtxNoteTool(
 				return err(SMART_NOTES_DISABLED_REPLY);
 			}
 			const sessionId = ctx.sessionManager.getSessionId();
-			const subagentRefusal = subagentToolRefusal(sessionId, ctx, "ctx_note");
+			const subagentRefusal = deps.denySubagentSessions
+				? subagentToolRefusal(sessionId, ctx, "ctx_note")
+				: undefined;
 			if (subagentRefusal) return err(subagentRefusal);
 			const dreamerEnabled =
 				deps.resolveDreamerEnabled?.(ctx) ?? deps.dreamerEnabled;

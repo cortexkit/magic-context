@@ -432,6 +432,8 @@ export interface CtxMemoryToolDeps {
 	/** When true, Curate-only execution fields and guards are enabled. The separate
 	 *  ctx_memory_list registration uses this mode to reuse the list handler. */
 	allowDreamerActions?: boolean;
+	/** When true (primary Pi entry only), a pi-subagents child session is refused. */
+	denySubagentSessions?: boolean;
 }
 
 export function createCtxMemoryTool(
@@ -489,6 +491,12 @@ export function createCtxMemoryTool(
 					"Error: Could not resolve project identity for memory action.",
 				);
 			}
+			const sessionId = ctx.sessionManager.getSessionId();
+			// Refuse a subagent before this call writes anything (registration included).
+			const subagentRefusal = deps.denySubagentSessions
+				? subagentToolRefusal(sessionId, ctx, "ctx_memory")
+				: undefined;
+			if (subagentRefusal) return err(subagentRefusal);
 			await deps.ensureProjectRegistered?.(ctx.cwd, deps.db);
 			const activeCurateCategory = dreamerAllowed
 				? getActiveCurateCategory(deps.db, projectIdentity)
@@ -590,9 +598,6 @@ export function createCtxMemoryTool(
 						"Cross-session memory is disabled for this project.",
 				);
 			}
-			const sessionId = ctx.sessionManager.getSessionId();
-			const subagentRefusal = subagentToolRefusal(sessionId, ctx, "ctx_memory");
-			if (subagentRefusal) return err(subagentRefusal);
 			// The categories this session may write: the default five, plus its own
 			// lane's five when it is bound to a workline.
 			const boundWorklineForCategories = dreamerAllowed
@@ -708,17 +713,20 @@ export function createCtxMemoryTool(
 					(deps.resolveFoldIntoCategoryEntry?.(ctx.cwd) ?? false);
 				if (foldIntoCategoryEntry) {
 					const bound = resolveBoundWorkline(projectIdentity, sessionId);
-					// Folding appends to a row another lane may own. A lane-bound
-					// session may only write into an entry its lane OWNS (claim or
-					// authorship), never into a shared one — that would publish its
-					// fact to every lane. So for it the scan skips shared entries and
-					// finds the newest one that is its own; an unbound session folds
-					// into the newest entry, which is shared by construction.
+					// Folding appends to a row a lane may own, which decides who can see
+					// the appended fact afterwards. A lane-bound session may only write
+					// into an entry its lane OWNS (claim or authorship), never into a
+					// shared one — that would publish its fact to every lane. An unbound
+					// session is the mirror image: it may only fold into an entry NO lane
+					// owns, because folding into a lane's row would file a project-level
+					// fact inside that lane, where no other lane can read it.
 					const foldTargetOwnedBy = (m: {
 						id: number;
 						sourceSessionId: string | null;
-					}) =>
-						!bound || worklineOwningMemory(projectIdentity, m) === bound.name;
+					}) => {
+						const owner = worklineOwningMemory(projectIdentity, m);
+						return bound ? owner === bound.name : owner === null;
+					};
 					const foldTarget = getNewestVisibleMemoryByCategory(
 						deps.db,
 						projectIdentity,
@@ -1013,13 +1021,24 @@ export function createCtxMemoryTool(
 				// leak, or vanish from its own lane. Refuse; each lane curates its own.
 				if (dreamerAllowed) {
 					const lanesOfSources = new Set(
-						sourceMemories
-							.map((memory) => worklineOwningMemory(projectIdentity, memory))
-							.filter((lane): lane is string => lane !== null),
+						sourceMemories.map((memory) =>
+							worklineOwningMemory(projectIdentity, memory),
+						),
 					);
-					if (lanesOfSources.size > 1) {
+					// A shared source belongs to every lane, so it cannot become one
+					// lane's private row: merging it with a lane-owned source would hide
+					// the shared fact from every other lane.
+					const laneOwned = [...lanesOfSources].filter(
+						(lane): lane is string => lane !== null,
+					);
+					if (laneOwned.length > 1) {
 						return err(
-							`Error: Cannot merge memories from different worklines ([${[...lanesOfSources].join(", ")}): the merged memory could belong to only one of them. Merge within a workline, or claim the sources into one first.`,
+							`Error: Cannot merge memories from different worklines ([${laneOwned.join(", ")}): the merged memory could belong to only one of them. Merge within a workline, or claim the sources into one first.`,
+						);
+					}
+					if (laneOwned.length === 1 && lanesOfSources.has(null)) {
+						return err(
+							"Error: Cannot merge a shared memory into a workline's memory: the merged row could belong to only one lane, which would hide the shared fact from every other lane. Keep them separate.",
 						);
 					}
 				}

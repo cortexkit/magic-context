@@ -109,6 +109,8 @@ function normalizeSources(
 
 export interface CtxSearchToolDeps {
 	db: ContextDatabase;
+	/** When true (primary Pi entry only), a pi-subagents child session is refused. */
+	denySubagentSessions?: boolean;
 	ensureProjectRegistered?: (
 		directory: string,
 		db: ContextDatabase,
@@ -172,7 +174,9 @@ export function createCtxSearchTool(
 			}
 
 			const sessionId = ctx.sessionManager.getSessionId();
-			const subagentRefusal = subagentToolRefusal(sessionId, ctx, "ctx_search");
+			const subagentRefusal = deps.denySubagentSessions
+				? subagentToolRefusal(sessionId, ctx, "ctx_search")
+				: undefined;
 			if (subagentRefusal)
 				return {
 					content: [{ type: "text" as const, text: subagentRefusal }],

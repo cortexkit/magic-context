@@ -29,9 +29,10 @@
  * file cannot erase every project's lanes.
  *
  * Pi-side only: the pi-plugin registers `ctx_workline` and filters injection and
- * search by it. OpenCode sessions, subagent children (which get their own
- * short-lived session id) and dreamer runs are always unbound and see the whole
- * project.
+ * search by it. OpenCode sessions and dreamer runs are always unbound and see
+ * the whole project. A pi-subagents child (its own short-lived session id) is
+ * unbound itself but resolves its top-level ancestor's binding for injection,
+ * so it sees exactly the board of the agent that spawned it.
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -347,9 +348,13 @@ export function applyWorkline(args: {
         if (entry.worklines[name]) {
             return `Error: a workline named '${name}' already exists in this project. Use action="join" to bind this session to it.`;
         }
-        entry.worklines[name] = { name, categories, createdAt: Date.now() };
+        // The store validates too: a caller that skips the tool wrapper must not
+        // be able to widen what a lane's sessions may write.
+        const categoryNames = validateWorklineCategories(categories);
+        if (typeof categoryNames === "string") return categoryNames;
+        entry.worklines[name] = { name, categories: categoryNames, createdAt: Date.now() };
         entry.bindings[sessionId] = name;
-        return `Created and bound workline '${name}'. Its categories: ${categories.join(" / ")}.`;
+        return `Created and bound workline '${name}'. Its categories: ${categoryNames.join(" / ")}.`;
     }).result;
 }
 
@@ -422,6 +427,17 @@ export function claimMemories(args: {
         // An empty id list only checks the binding (the tool uses it to refuse
         // an unbound session before looking ids up); it changes nothing.
         if (ids.length === 0) return "This session is bound; nothing to claim.";
+        // An explicit claim is one lane's decision about a row. A second lane
+        // taking it over silently would drop the row out of the first lane's
+        // board with no notice, so the holder has to release it first.
+        const stolen = ids.filter((id) => {
+            const holder = entry.claims[String(id)];
+            return holder !== undefined && holder !== target;
+        });
+        if (stolen.length > 0) {
+            const holders = [...new Set(stolen.map((id) => entry.claims[String(id)]))].join(", ");
+            return `Error: ${stolen.join(", ")} already claimed by '${holders}'. A session on that workline has to release it before another lane can claim it.`;
+        }
         for (const id of ids) entry.claims[String(id)] = target;
         return `Assigned ${ids.length} ${ids.length === 1 ? "memory" : "memories"} to workline '${target}': ${ids.join(", ")}.`;
     }).result;
@@ -575,12 +591,19 @@ export function worklineOwningMemory(
  * is in, which category names that lane uses, and how many foreign memories
  * were withheld so an empty-looking board is not mistaken for a lost store.
  */
-export function renderWorklineAddendum(bound: BoundWorkline, hiddenCount: number): string {
+export function renderWorklineAddendum(
+    bound: BoundWorkline,
+    hiddenCount: number,
+    /** True when the reader is a subagent: it shares the lane but cannot act on it. */
+    readOnly = false,
+): string {
     return [
         "<memory-workline>",
         `This session works in the workline '${bound.name}', one of several independent lines of work sharing this project. ${hiddenCount} ${hiddenCount === 1 ? "memory belongs" : "memories belong"} to other worklines and ${hiddenCount === 1 ? "is" : "are"} not shown here (counted when this block was rendered; ctx_workline list shows the lanes as they are now).`,
         `Categories of this workline (prefer these when writing memories; the default five also work): ${bound.workline.categories.join(", ")}. Memories in a workline category are not tidied by the dreamer's curation pass.`,
-        "Memories this session writes belong to this workline: other worklines do not see them. That stays true after this session leaves or joins another workline — the lane a memory belongs to is recorded when it is written, not taken from the session's current binding. Use ctx_workline to list, claim, join or leave worklines.",
+        readOnly
+            ? "This session is a subagent: it reads the workline of the agent that spawned it and cannot change it. Report what you found back to that agent; it owns the memory board."
+            : "Memories this session writes belong to this workline: other worklines do not see them. That stays true after this session leaves or joins another workline — the lane a memory belongs to is recorded when it is written, not taken from the session's current binding. Use ctx_workline to list, claim, join or leave worklines.",
         "</memory-workline>",
     ].join("\n");
 }

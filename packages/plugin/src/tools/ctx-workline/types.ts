@@ -15,6 +15,8 @@ export interface CtxWorklineArgs extends ImitatedReducedArgs {
 
 export interface CtxWorklineToolDeps {
     db: ContextDatabase;
+    /** When true (primary Pi entry only), a pi-subagents child session is refused. */
+    denySubagentSessions?: boolean;
     /**
      * Drop the cached m[0]/m[1] of the given sessions so their next pass
      * re-renders. Injected by the host registration: Pi clears its per-process

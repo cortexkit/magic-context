@@ -921,10 +921,10 @@ describe.serial("session-worklines", () => {
         });
 
         it(
-            "applyWorkline itself does not validate: the tool layer does, so the core trusts its callers",
+            "applyWorkline validates too, so a caller that skips the tool cannot widen a lane",
             store(() => {
-                // Document the layering: the core functions assume validated input.
-                // Passing a 2-name list is accepted here; ctx_workline rejects it first.
+                // The tool layer rejects first, but the store is the last line: a
+                // non-conforming list must never reach the lane's accepted set.
                 expect(
                     applyWorkline({
                         projectPath: PROJECT,
@@ -932,11 +932,66 @@ describe.serial("session-worklines", () => {
                         name: "lane",
                         categories: ["A", "B"],
                     }),
-                ).toContain("Created and bound");
-                expect(resolveBoundWorkline(PROJECT, "s1")?.workline.categories).toEqual([
-                    "A",
-                    "B",
-                ]);
+                ).toContain("must list exactly");
+                expect(resolveBoundWorkline(PROJECT, "s1")).toBeNull();
+                expect(
+                    applyWorkline({
+                        projectPath: PROJECT,
+                        sessionId: "s1",
+                        name: "lane",
+                        categories: ["A", "B", "C", "D", "lower"],
+                    }),
+                ).toContain("UPPER_SNAKE_CASE");
+                expect(resolveBoundWorkline(PROJECT, "s1")).toBeNull();
+            }),
+        );
+    });
+
+    describe("claim does not silently steal another lane's row", () => {
+        it(
+            "a claim held by another lane is refused; release by the holder unblocks it",
+            store(() => {
+                applyWorkline({
+                    projectPath: PROJECT,
+                    sessionId: "a1",
+                    name: "lane-a",
+                    categories: ["A", "B", "C", "D", "E"],
+                });
+                applyWorkline({
+                    projectPath: PROJECT,
+                    sessionId: "b1",
+                    name: "lane-b",
+                    categories: ["A", "B", "C", "D", "E"],
+                });
+                expect(
+                    claimMemories({ projectPath: PROJECT, sessionId: "a1", ids: [42] }),
+                ).toContain("Assigned");
+                const stolen = claimMemories({ projectPath: PROJECT, sessionId: "b1", ids: [42] });
+                expect(stolen).toContain("already claimed by 'lane-a'");
+                // The holder releases it, then lane-b may take it.
+                expect(
+                    releaseMemories({ projectPath: PROJECT, sessionId: "a1", ids: [42] }),
+                ).toContain("Released");
+                expect(
+                    claimMemories({ projectPath: PROJECT, sessionId: "b1", ids: [42] }),
+                ).toContain("Assigned");
+            }),
+        );
+        it(
+            "re-claiming your own id is a no-op that still reports success",
+            store(() => {
+                applyWorkline({
+                    projectPath: PROJECT,
+                    sessionId: "a1",
+                    name: "lane-a",
+                    categories: ["A", "B", "C", "D", "E"],
+                });
+                expect(
+                    claimMemories({ projectPath: PROJECT, sessionId: "a1", ids: [7] }),
+                ).toContain("Assigned");
+                expect(
+                    claimMemories({ projectPath: PROJECT, sessionId: "a1", ids: [7] }),
+                ).toContain("Assigned");
             }),
         );
     });

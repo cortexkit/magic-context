@@ -108,6 +108,12 @@ export interface RegisterToolsOptions {
 	expandTools?: Record<string, string | false>;
 	/** When false, omit ctx_memory from the registered surface. */
 	memoryToolEnabled?: boolean;
+	/** When true, ctx_memory / ctx_search / ctx_workline / ctx_note refuse to run
+	 *  inside a pi-subagents child session (whatever the agent definition's tool
+	 *  list says). Set only by the primary entry: Magic Context's own worker
+	 *  children (dreamer, historian) register through the lean entry and must keep
+	 *  writing memories. */
+	denySubagentMemoryTools?: boolean;
 	/** When true, omit session-scoped tools (ctx_note, ctx_expand) from the
 	 *  registered surface. Set by `--no-session` Dreamer children:
 	 *  those tools resolve `ctx.sessionManager.getSessionId()` to the EPHEMERAL
@@ -200,6 +206,7 @@ export function registerMagicContextTools(
 				rerankConnectionFile: opts.rerankConnectionFile,
 				rerankConfig: opts.rerankConfig,
 				resolveProjectIdentity,
+				denySubagentSessions: opts.denySubagentMemoryTools !== false,
 			}),
 		),
 	);
@@ -211,6 +218,7 @@ export function registerMagicContextTools(
 			memoryEnabled: opts.memoryEnabled,
 			embeddingEnabled: opts.embeddingEnabled,
 			allowDreamerActions: opts.allowDreamerActions ?? false,
+			denySubagentSessions: opts.denySubagentMemoryTools !== false,
 			resolveProjectIdentity,
 			resolveFoldIntoCategoryEntry: opts.resolveFoldIntoCategoryEntry
 				? (directory: string) =>
@@ -229,6 +237,7 @@ export function registerMagicContextTools(
 				surfaceTool(
 					createCtxWorklineTool({
 						db: opts.db,
+						denySubagentSessions: opts.denySubagentMemoryTools !== false,
 						resolveProjectPath: resolveProjectIdentity,
 						// A binding change alters which memories the bound sessions may
 						// see, so their cached m[0]/m[1] must be re-rendered, not replayed.
@@ -268,6 +277,7 @@ export function registerMagicContextTools(
 			surfaceTool(
 				createCtxNoteTool({
 					db: opts.db,
+					denySubagentSessions: opts.denySubagentMemoryTools !== false,
 					dreamerEnabled: opts.dreamerEnabled,
 					smartNotesEnabled: opts.smartNotesEnabled,
 					resolveDreamerEnabled: opts.resolveDreamerEnabled,

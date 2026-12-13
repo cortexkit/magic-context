@@ -737,10 +737,16 @@ function createCtxMemoryTool(
                 ) {
                     // A lane-bound session folds only into an entry its lane OWNS,
                     // never a shared one (that would publish its fact to every
-                    // lane), so the scan skips shared entries for it.
-                    const foldTargetOwnedBy = (m: { id: number; sourceSessionId: string | null }) =>
-                        !boundForWrite ||
-                        worklineOwningMemory(projectPath, m) === boundForWrite.name;
+                    // lane). An unbound session is the mirror image: only into an
+                    // entry no lane owns, or the fact would be filed inside
+                    // someone else's lane, invisible to every other lane.
+                    const foldTargetOwnedBy = (m: {
+                        id: number;
+                        sourceSessionId: string | null;
+                    }) => {
+                        const owner = worklineOwningMemory(projectPath, m);
+                        return boundForWrite ? owner === boundForWrite.name : owner === null;
+                    };
                     const foldTarget = getNewestVisibleMemoryByCategory(
                         deps.db,
                         projectPath,
@@ -1063,8 +1069,22 @@ function createCtxMemoryTool(
                         })),
                     ),
                 );
-                if (lanesOfSources.size > 1) {
-                    return `Error: Cannot merge memories from different worklines ([${[...lanesOfSources].join(", ")}): the merged memory could belong to only one of them. Merge within a workline, or claim the sources into one first.`;
+                const laneOwnedSources = [...lanesOfSources];
+                if (laneOwnedSources.length > 1) {
+                    return `Error: Cannot merge memories from different worklines ([${laneOwnedSources.join(", ")}): the merged memory could belong to only one of them. Merge within a workline, or claim the sources into one first.`;
+                }
+                // A shared source belongs to every lane, so it cannot become one
+                // lane's private row: merging it with a lane-owned source would hide
+                // the shared fact from every other lane.
+                if (
+                    laneOwnedSources.length === 1 &&
+                    sourceMemories.some(
+                        (memory) =>
+                            memory.projectPath === projectPath &&
+                            worklineOwningMemory(memory.projectPath, memory) === null,
+                    )
+                ) {
+                    return "Error: Cannot merge a shared memory into a workline's memory: the merged row could belong to only one lane, which would hide the shared fact from every other lane. Keep them separate.";
                 }
                 const mergedSeenCount = sourceMemories.reduce(
                     (sum, memory) => sum + memory.seenCount,

@@ -13,6 +13,7 @@ import {
 	forgetSubagentParent,
 	memoryScopeSessionId,
 	rememberSubagentParent,
+	subagentParentOf,
 } from "./subagent-scope";
 import { createTestDb, fakeContext } from "./test-utils.test";
 import { createCtxMemoryTool } from "./tools/ctx-memory";
@@ -24,7 +25,7 @@ const PARENT = "ses-parent-1";
 const CHILD = "ses-child-1";
 
 function subagentCtx(parentSessionId = PARENT, sessionId = CHILD) {
-	return fakeContext(sessionId, process.cwd(), ["entry-1"], undefined, [
+	const entries = [
 		{ type: "session", id: "h" },
 		{
 			type: "custom",
@@ -33,7 +34,19 @@ function subagentCtx(parentSessionId = PARENT, sessionId = CHILD) {
 			customType: "pi-subagents:parent",
 			data: { parentSessionId },
 		},
-	]) as never;
+	];
+	const ctx = fakeContext(
+		sessionId,
+		process.cwd(),
+		["entry-1"],
+		undefined,
+		entries,
+	);
+	// The marker sits on the ACTIVE branch: that is what the reader scopes to.
+	(
+		ctx as { sessionManager: { getBranch: () => unknown } }
+	).sessionManager.getBranch = () => entries;
+	return ctx as never;
 }
 
 function primaryCtx(sessionId = PARENT) {
@@ -60,6 +73,57 @@ describe("subagent scope — identification", () => {
 	it("a session without the marker stays primary and keeps its own scope", () => {
 		expect(rememberSubagentParent(PARENT, primaryCtx())).toBeUndefined();
 		expect(memoryScopeSessionId(PARENT)).toBe(PARENT);
+	});
+
+	it("a grandchild resolves the same board as its grandparent", () => {
+		rememberSubagentParent("ses-child-a", subagentCtx(PARENT, "ses-child-a"));
+		const grandchild = rememberSubagentParent(
+			"ses-grandchild",
+			subagentCtx("ses-child-a", "ses-grandchild"),
+		);
+		expect(grandchild).toBe(PARENT);
+		expect(memoryScopeSessionId("ses-grandchild")).toBe(PARENT);
+		// Direct parent is still reported for diagnostics.
+		expect(subagentParentOf("ses-grandchild")).toBe("ses-child-a");
+		forgetSubagentParent("ses-child-a");
+		forgetSubagentParent("ses-grandchild");
+	});
+
+	it("ignores a marker left on an abandoned branch (fork that moved on)", () => {
+		const forkedBranch = fakeContext(
+			"ses-fork-branch",
+			process.cwd(),
+			["entry-1"],
+			undefined,
+			[
+				{
+					type: "custom",
+					id: "e1",
+					customType: "pi-subagents:parent",
+					data: { parentSessionId: PARENT },
+				},
+			],
+		) as never;
+		// getBranch() is the ACTIVE branch and carries no marker.
+		(
+			forkedBranch as { sessionManager: { getBranch: () => unknown } }
+		).sessionManager.getBranch = () => [
+			{ type: "message", id: "m1", message: { role: "user", content: [] } },
+		];
+		expect(
+			rememberSubagentParent("ses-fork-branch", forkedBranch),
+		).toBeUndefined();
+		expect(memoryScopeSessionId("ses-fork-branch")).toBe("ses-fork-branch");
+	});
+
+	it("re-derives the link after the cache forgot it (eviction is not authority)", () => {
+		const ctx = subagentCtx();
+		expect(rememberSubagentParent(CHILD, ctx)).toBe(PARENT);
+		forgetSubagentParent(CHILD);
+		expect(memoryScopeSessionId(CHILD)).toBe(CHILD);
+		// The context pass calls rememberSubagentParent again; it must recover.
+		expect(rememberSubagentParent(CHILD, ctx)).toBe(PARENT);
+		expect(memoryScopeSessionId(CHILD)).toBe(PARENT);
 	});
 
 	it("a fork/clone session has a parentSession header but no marker: still primary", () => {
@@ -93,6 +157,7 @@ describe("subagent scope — no memory-board tools", () => {
 			try {
 				const deps = {
 					db,
+					denySubagentSessions: true,
 					memoryEnabled: true,
 					embeddingEnabled: false,
 					smartNotesEnabled: true,
@@ -133,6 +198,38 @@ describe("subagent scope — no memory-board tools", () => {
 			}
 		});
 	}
+
+	// Magic Context's own worker children (dreamer, historian) run the lean
+	// subagent-entry.ts registration, which never sets denySubagentSessions: they
+	// must keep writing memories even though pi-subagents marks them too.
+	it("a lean-registered ctx_memory keeps working in a marked child session", async () => {
+		const db = createTestDb();
+		try {
+			const tool = createCtxMemoryTool({
+				db,
+				allowDreamerActions: true,
+				memoryEnabled: true,
+				embeddingEnabled: false,
+			} as never);
+			const result = await tool.execute(
+				"call-dreamer-child",
+				// biome-ignore lint/suspicious/noExplicitAny: test-only loose args
+				{
+					action: "write",
+					category: "CONSTRAINTS",
+					content: "dreamer fact",
+				} as never,
+				new AbortController().signal,
+				undefined,
+				subagentCtx(),
+			);
+			expect(result.content[0]?.text ?? "").not.toContain(
+				"not available in a subagent session",
+			);
+		} finally {
+			closeQuietly(db);
+		}
+	});
 });
 
 describe("subagent scope — shares the parent's memory board", () => {

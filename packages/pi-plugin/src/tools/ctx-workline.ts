@@ -76,11 +76,9 @@ export function createCtxWorklineTool(
 		},
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const worklineSessionId = ctx.sessionManager.getSessionId();
-			const subagentRefusal = subagentToolRefusal(
-				worklineSessionId,
-				ctx,
-				"ctx_workline",
-			);
+			const subagentRefusal = deps.denySubagentSessions
+				? subagentToolRefusal(worklineSessionId, ctx, "ctx_workline")
+				: undefined;
 			if (subagentRefusal)
 				return {
 					content: [{ type: "text" as const, text: subagentRefusal }],

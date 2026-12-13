@@ -1947,6 +1947,10 @@ async function startPiMagicContextRuntime(
 		// loaded via subagent-entry.ts with the
 		// `--magic-context-dreamer-actions` flag.
 		allowDreamerActions: false,
+		// A pi-subagents child of this agent gets no memory board of its own: the
+		// spawning agent owns it. Magic Context's own worker children register
+		// through subagent-entry.ts and deliberately do NOT set this.
+		denySubagentMemoryTools: true,
 		// Keep the definition registered so Pi can activate it in a later session
 		// after a project config flip. session_start below removes it from the
 		// active tool set when the resolved project disables memory. (The subagent

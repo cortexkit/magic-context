@@ -1621,7 +1621,15 @@ export function renderM0Pi(
 	}
 	if (memoryBlock) sections.push(memoryBlock);
 	if (boundWorkline)
-		sections.push(renderWorklineAddendum(boundWorkline, worklineHiddenCount));
+		sections.push(
+			renderWorklineAddendum(
+				boundWorkline,
+				worklineHiddenCount,
+				// A subagent borrows the lane but owns no board: say so instead of
+				// telling it to use a tool it is refused.
+				memoryScopeSessionId(state.sessionId) !== state.sessionId,
+			),
+		);
 	// Sibling layout parity with OpenCode renderM0: mural marker after memories.
 	if (mural?.enabled && mural.supportsVision && mural.dataUrl) {
 		sections.push(MEMORY_MURAL_BLOCK);

@@ -664,6 +664,7 @@ import {
 	piModelAcceptsImages,
 	stripPiProcessedImages,
 } from "./strip-processed-images-pi";
+import { rememberSubagentParent } from "./subagent-scope";
 import {
 	adoptPiCompactionSystemSnapshot,
 	isPiSystemEntry,
@@ -4999,6 +5000,9 @@ export function registerPiContextHandler(
 		const passSessionId = ctx.sessionManager
 			? resolveSessionId(ctx)
 			: undefined;
+		// Re-derive the pi-subagents link from the session's own markers on every
+		// pass: the map is a cache, and a cache must not decide who sees a lane.
+		if (passSessionId) rememberSubagentParent(passSessionId, ctx);
 		if (passSessionId && budget.sideTurn)
 			refusalCounts.markOutcomeAmbiguous(passSessionId);
 		const refusalPass =

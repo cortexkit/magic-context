@@ -146,6 +146,10 @@ export default function magicContextSubagentExtension(pi: ExtensionAPI): void {
 				resolveProjectIdentity: (ctx) =>
 					resolveProjectIdentityForSession(ctx.cwd, cfg.allow_home_project),
 				memoryToolEnabled: dreamerActionsEnabled,
+				// Magic Context's own worker children are pi-subagents children too;
+				// they own the writes the dreamer exists to perform, so the
+				// subagent tool guard must not apply to them.
+				denySubagentMemoryTools: false,
 				allowDreamerActions: dreamerActionsEnabled,
 				// `--no-session` children resolve getSessionId() to the ephemeral
 				// child session, so session-scoped ctx_note/ctx_expand would write
