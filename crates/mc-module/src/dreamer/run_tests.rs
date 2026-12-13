@@ -512,7 +512,7 @@ impl RunnerClient for Client {
                     };
                     serde_json::to_vec(&json!({"content":[{"type":"text","text":text}]})).unwrap()
                 } else {
-                    crate::transport::keeper_tool(&bytes, keeper.clone(), &route, false)
+                    crate::transport::keeper_tool(&bytes, keeper.clone(), &route, false, &mut None)
                         .await
                         .unwrap()
                 };

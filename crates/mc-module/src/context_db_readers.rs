@@ -22,10 +22,12 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::search::messages::Coverage;
 
-/// At most this many read-only connections are open at once.
-const READERS: usize = 4;
-/// Leave two places for live searches when the scheduled memory keeper is busy.
-const KEEPER_READERS: usize = 2;
+const LIVE_RESERVED: usize = 2;
+const LIVE_LIMIT: usize = 4;
+const KEEPER_READERS_PER_SESSION: usize = 2;
+// Five projects can each run a history search and still leave one reader for
+// short keeper calls. Limit the pool so it cannot grow with the project list.
+const KEEPER_LIMIT: usize = 6;
 /// After a read-only connection could not be opened, searches read on the
 /// shared connection for this long before another one is tried.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -43,7 +45,40 @@ struct Pool {
     open: usize,
     /// Connections leased to or being opened for the memory keeper.
     keeper_leases: usize,
+    keeper_sessions: usize,
     retry_at: Option<Instant>,
+}
+
+impl Pool {
+    fn keeper_limit(&self) -> usize {
+        self.keeper_sessions
+            .max(1)
+            .saturating_mul(KEEPER_READERS_PER_SESSION)
+            .min(KEEPER_LIMIT)
+    }
+
+    fn capacity(&self) -> usize {
+        // A keeper that ended may still have a query leaving its snapshot.
+        // Keep the live reservation while those excess leases drain.
+        LIVE_RESERVED + self.keeper_limit().max(self.keeper_leases)
+    }
+
+    fn eligible(&self, keeper: bool) -> bool {
+        if keeper {
+            self.keeper_leases < self.keeper_limit()
+        } else {
+            self.open - self.idle.len() - self.keeper_leases < LIVE_LIMIT
+        }
+    }
+
+    fn trim(&mut self) -> Vec<Reader> {
+        let count = self
+            .open
+            .saturating_sub(self.capacity())
+            .min(self.idle.len());
+        self.open -= count;
+        self.idle.split_off(self.idle.len() - count)
+    }
 }
 
 #[derive(Default)]
@@ -82,10 +117,12 @@ impl Drop for Lease<'_> {
             Some(reader) if reader.conn.is_autocommit() => pool.idle.push(reader),
             _ => pool.open -= 1,
         }
+        let excess = pool.trim();
         drop(pool);
         // Waking only a keeper waiter could leave a live search asleep while
         // the memory keeper is still at its cap.
         self.readers.returned.notify_all();
+        drop(excess);
     }
 }
 
@@ -94,9 +131,22 @@ impl Readers {
         self.pool.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(super) fn keeper_session_started(&self) {
+        self.lock().keeper_sessions += 1;
+        self.returned.notify_all();
+    }
+
+    pub(super) fn keeper_session_stopped(&self) {
+        let mut pool = self.lock();
+        pool.keeper_sessions -= 1;
+        let excess = pool.trim();
+        drop(pool);
+        drop(excess);
+    }
+
     /// An idle connection, a new one, or the next eligible one given back.
-    /// Memory keeper callers pass a deadline and share at most [`KEEPER_READERS`]
-    /// leases. `None` when no connection can be opened or the deadline expires.
+    /// Memory keeper callers pass a deadline and share the keeper quota.
+    /// `None` when no connection can be opened or the deadline expires.
     pub(super) fn lease(&self, path: &Path, keeper_deadline: Option<Instant>) -> Option<Lease<'_>> {
         let keeper = keeper_deadline.is_some();
         let mut pool = self.lock();
@@ -104,7 +154,7 @@ impl Readers {
             if keeper_deadline.is_some_and(|at| Instant::now() >= at) {
                 return None;
             }
-            let eligible = !keeper || pool.keeper_leases < KEEPER_READERS;
+            let eligible = pool.eligible(keeper);
             if let Some(reader) = eligible.then(|| pool.idle.pop()).flatten() {
                 pool.keeper_leases += usize::from(keeper);
                 return Some(Lease {
@@ -113,7 +163,7 @@ impl Readers {
                     keeper,
                 });
             }
-            if eligible && pool.open < READERS {
+            if eligible && pool.open < pool.capacity() {
                 if pool.retry_at.is_some_and(|at| Instant::now() < at) {
                     return None;
                 }
@@ -137,6 +187,7 @@ impl Readers {
                     Err(error) => {
                         pool.open -= 1;
                         pool.keeper_leases -= usize::from(keeper);
+                        let excess = pool.trim();
                         if pool.retry_at.is_none() {
                             tracing::info!(
                                 path = %path.display(),
@@ -147,6 +198,7 @@ impl Readers {
                         pool.retry_at = Some(Instant::now() + RETRY_AFTER);
                         drop(pool);
                         self.returned.notify_all();
+                        drop(excess);
                         None
                     }
                 };

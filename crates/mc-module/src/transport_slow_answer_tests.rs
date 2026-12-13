@@ -32,6 +32,7 @@ fn slow_answer_logs_operation_elapsed_and_route_at_thresholds() {
                 body,
                 Some(&route),
                 "default:3/64 waiting=1 oldest_wait_ms=2100",
+                None,
             );
         });
         assert_eq!(logs.lines().count(), 1, "{logs}");
@@ -40,6 +41,8 @@ fn slow_answer_logs_operation_elapsed_and_route_at_thresholds() {
         assert!(logs.contains(&format!("elapsed_ms={elapsed}")), "{logs}");
         assert!(logs.contains("session-42"), "{logs}");
         assert!(logs.contains("runner-module"), "{logs}");
+        assert!(!logs.contains("reader_wait_ms"), "{logs}");
+        assert!(!logs.contains("query_ms"), "{logs}");
         assert!(
             logs.contains("default:3/64 waiting=1 oldest_wait_ms=2100"),
             "{logs}"
@@ -55,7 +58,30 @@ fn fast_answer_logs_nothing() {
             br#"{"method":"compaction.ride"}"#,
             None,
             "",
+            None,
         );
     });
     assert!(logs.is_empty(), "{logs}");
+}
+
+#[test]
+fn slow_keeper_answer_logs_reader_wait_and_query_on_the_answer_line() {
+    let (_, logs) = crate::test_log::logged(|| {
+        log_slow_answer(
+            Duration::from_millis(2_000),
+            br#"{"name":"history_search","arguments":{}}"#,
+            None,
+            "",
+            Some((Duration::from_millis(1_750), Duration::from_millis(200))),
+        );
+    });
+    assert_eq!(logs.lines().count(), 1, "{logs}");
+    for field in [
+        "ck-mc slow answer",
+        "history_search",
+        "reader_wait_ms=1750",
+        "query_ms=200",
+    ] {
+        assert!(logs.contains(field), "{logs}");
+    }
 }

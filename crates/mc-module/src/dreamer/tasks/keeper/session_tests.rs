@@ -1012,11 +1012,16 @@ fn opaque_history_refs_do_not_need_a_separate_session_field() {
 }
 
 async fn history_attempt(scratch: &Path) -> (Arc<ContextDb>, Arc<Attempt>, Child) {
-    let pass = pass(scratch, false).await;
     let db = store(scratch);
+    let (attempt, child) = history_attempt_on(scratch, &db).await;
+    (db, attempt, child)
+}
+
+async fn history_attempt_on(scratch: &Path, db: &Arc<ContextDb>) -> (Arc<Attempt>, Child) {
+    let pass = pass(scratch, false).await;
     db.with_connection(|conn| {
         conn.execute(
-            "INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES ('history','mock',?1,1)",
+            "INSERT OR IGNORE INTO session_projects(session_id,harness,project_path,updated_at) VALUES ('history','mock',?1,1)",
             [&pass.project],
         )
     }).unwrap();
@@ -1058,7 +1063,64 @@ async fn history_attempt(scratch: &Path) -> (Arc<ContextDb>, Arc<Attempt>, Child
         memories,
         Vec::new(),
     ));
-    (db, attempt, child)
+    (attempt, child)
+}
+
+#[tokio::test]
+async fn keeper_reader_quota_tracks_registered_sessions_and_preserves_live_slots() {
+    let scratch = tempfile::tempdir().unwrap();
+    let db = store(scratch.path());
+    let mut registered = Vec::new();
+    for i in 0..5 {
+        let project = scratch.path().join(i.to_string());
+        std::fs::create_dir(&project).unwrap();
+        let (attempt, child) = history_attempt_on(&project, &db).await;
+        registered.push(attempt.register(&child).unwrap());
+    }
+
+    fn hold(db: &ContextDb, count: usize, saturated: &mut impl FnMut()) {
+        if count == 0 {
+            saturated();
+        } else {
+            db.with_keeper_search_reader_until(
+                std::time::Instant::now() + Duration::from_secs(2),
+                |_, _| hold(db, count - 1, saturated),
+            )
+            .expect("a registered keeper should have a reader within its quota");
+        }
+    }
+    let mut check_saturated = || {
+        let excess = db.with_keeper_search_reader_until(
+            std::time::Instant::now() + Duration::from_millis(50),
+            |_, _| (),
+        );
+        assert!(excess.is_none(), "keeper used a reserved live reader");
+    };
+
+    hold(&db, 6, &mut || {
+        check_saturated();
+        // Even while in-flight keeper reads drain after their sessions leave,
+        // both live readers can acquire a snapshot.
+        registered.truncate(1);
+        check_saturated();
+        let workers_db = db.clone();
+        let (send, received) = std::sync::mpsc::channel();
+        let live = std::thread::spawn(move || {
+            workers_db.with_search_reader(|first, _| {
+                workers_db.with_search_reader(|second, _| {
+                    send.send(
+                        first.is_readonly("main").unwrap() && second.is_readonly("main").unwrap(),
+                    )
+                    .unwrap();
+                })
+            });
+        });
+        assert!(received
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the two reserved live readers should answer"));
+        live.join().unwrap();
+    });
+    hold(&db, 2, &mut check_saturated);
 }
 
 #[tokio::test]
@@ -1069,7 +1131,12 @@ async fn keeper_history_search_does_not_hold_the_shared_connection() {
     let pause = db.pause_next_search_read();
     let search = tokio::spawn(async move {
         attempt
-            .tool(&child.session, "history_search", json!({"query": "ruling"}))
+            .tool(
+                &child.session,
+                "history_search",
+                json!({"query": "ruling"}),
+                None,
+            )
             .await
     });
     tokio::task::spawn_blocking(move || {
@@ -1182,7 +1249,8 @@ async fn deadline_cancels_the_child_and_keeps_its_last_submit() {
             .tool(
                 &other,
                 "submit",
-                json!({"verdicts":[retire(1,"memory","2")]})
+                json!({"verdicts":[retire(1,"memory","2")]}),
+                None,
             )
             .await
             .unwrap_err()
@@ -1193,7 +1261,8 @@ async fn deadline_cancels_the_child_and_keeps_its_last_submit() {
             .tool(
                 &route.session,
                 "submit",
-                json!({"verdicts":[retire(1,"memory","2")]})
+                json!({"verdicts":[retire(1,"memory","2")]}),
+                None,
             )
             .await
             .unwrap_err()

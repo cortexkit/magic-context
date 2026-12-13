@@ -971,6 +971,14 @@ impl ContextDb {
         Some(self.read_snapshot(lease, read))
     }
 
+    pub(crate) fn keeper_session_started(&self) {
+        self.readers.keeper_session_started();
+    }
+
+    pub(crate) fn keeper_session_stopped(&self) {
+        self.readers.keeper_session_stopped();
+    }
+
     fn search_snapshot(&self, deadline: Option<Instant>) -> Option<readers::Lease<'_>> {
         let mut lease = self.readers.lease(&self.path, deadline)?;
         let (conn, coverage) = lease.parts();

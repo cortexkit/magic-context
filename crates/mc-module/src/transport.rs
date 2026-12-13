@@ -44,6 +44,8 @@ use subc_protocol::Principal;
 use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::sync::OnceCell;
 
+use crate::dreamer::tasks::keeper::tools::{self as keeper_tools, ReadTiming as KeeperReadTiming};
+
 /// A `harness_move.list_page` reply as it travels on the chat's
 /// `compaction-runner` route: the page itself, bare. The compaction
 /// contract's wire rule (W1.1 of `cortexkit-role-compaction`) makes a
@@ -2226,8 +2228,15 @@ struct AnswerRoute {
 /// the handler's return: a Setup or notice is answered when it is queued,
 /// so this is the wait the runner saw, not the session's later work. `slots`
 /// are the connection's handler slots as the answer leaves
-/// ([`handler_slots`]).
-fn log_slow_answer(elapsed: Duration, body: &[u8], route: Option<&AnswerRoute>, slots: &str) {
+/// ([`handler_slots`]). Keeper read timings separate acquiring a snapshot from
+/// work done inside it; if the request times out, each is counted to that point.
+fn log_slow_answer(
+    elapsed: Duration,
+    body: &[u8],
+    route: Option<&AnswerRoute>,
+    slots: &str,
+    keeper_read: Option<(Duration, Duration)>,
+) {
     let elapsed_ms = elapsed.as_millis();
     if elapsed_ms < 500 {
         return;
@@ -2244,10 +2253,30 @@ fn log_slow_answer(elapsed: Duration, body: &[u8], route: Option<&AnswerRoute>, 
     let caller = route
         .and_then(|route| route.caller.as_deref())
         .unwrap_or("");
+    let reader_wait_ms = keeper_read.map(|(wait, _)| wait.as_millis());
+    let query_ms = keeper_read.map(|(_, query)| query.as_millis());
     if elapsed_ms >= 1500 {
-        tracing::warn!(op, elapsed_ms, session, caller, slots, "ck-mc slow answer");
+        tracing::warn!(
+            op,
+            elapsed_ms,
+            session,
+            caller,
+            slots,
+            reader_wait_ms,
+            query_ms,
+            "ck-mc slow answer"
+        );
     } else {
-        tracing::info!(op, elapsed_ms, session, caller, slots, "ck-mc slow answer");
+        tracing::info!(
+            op,
+            elapsed_ms,
+            session,
+            caller,
+            slots,
+            reader_wait_ms,
+            query_ms,
+            "ck-mc slow answer"
+        );
     }
 }
 
@@ -3280,7 +3309,8 @@ impl Handler {
     /// An op on a route ck-mc bound, received at `Instant::now()`.
     #[cfg(test)]
     pub(crate) async fn dispatch(&self, channel: u16, body: &[u8]) -> Result<Vec<u8>, Refusal> {
-        self.dispatch_at(channel, body, Instant::now(), None).await
+        self.dispatch_at(channel, body, Instant::now(), None, &mut None)
+            .await
     }
 
     /// An op on a route ck-mc bound, received at `arrived`: a tool call's
@@ -3291,6 +3321,7 @@ impl Handler {
         body: &[u8],
         arrived: Instant,
         handle: Option<&subc_client_rs::ModuleHandle>,
+        keeper_read: &mut Option<Arc<KeeperReadTiming>>,
     ) -> Result<Vec<u8>, Refusal> {
         // Every route was checked at bind (`on_bind`): one known role, and a
         // bound session unless it is a module-level hook or tool route, which
@@ -3321,18 +3352,17 @@ impl Handler {
                 let discovery = matches!(bound.role, RouteRole::Discovery);
                 let stop_route = (!discovery).then_some(&bound.route);
                 if bound.lab_scope {
-                    let keeper_miss =
-                        match crate::dreamer::tasks::keeper::tools::current(&bound.route) {
-                            Ok(keeper) => {
-                                let call = tool_call(body)?;
-                                if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION
-                                {
-                                    return self.stop_session(stop_route, &call).await;
-                                }
-                                return keeper_tool(body, keeper, &bound.route, discovery).await;
+                    let keeper_miss = match keeper_tools::current(&bound.route) {
+                        Ok(keeper) => {
+                            let call = tool_call(body)?;
+                            if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
+                                return self.stop_session(stop_route, &call).await;
                             }
-                            Err(miss) => miss,
-                        };
+                            return keeper_tool(body, keeper, &bound.route, discovery, keeper_read)
+                                .await;
+                        }
+                        Err(miss) => miss,
+                    };
                     let lab_miss = match self.module.lab_child(&bound.route) {
                         Ok(lab) => {
                             let call = tool_call(body)?;
@@ -3729,9 +3759,10 @@ pub(crate) async fn lab_tool(
 
 pub(crate) async fn keeper_tool(
     body: &[u8],
-    keeper: Arc<crate::dreamer::tasks::keeper::tools::Attempt>,
+    keeper: Arc<keeper_tools::Attempt>,
     route: &Route,
     discovery: bool,
+    keeper_read: &mut Option<Arc<KeeperReadTiming>>,
 ) -> Result<Vec<u8>, Refusal> {
     let task = keeper.clone();
     dreamer_tool(
@@ -3739,7 +3770,16 @@ pub(crate) async fn keeper_tool(
         keeper.definitions(),
         discovery,
         || {},
-        move |name, args| async move { task.tool(&route.session, &name, args).await },
+        move |name, args| {
+            if matches!(
+                name.as_str(),
+                "history_search" | "history_read" | "memory_search"
+            ) {
+                *keeper_read = Some(Arc::new(KeeperReadTiming::default()));
+            }
+            let timing = keeper_read.clone();
+            async move { task.tool(&route.session, &name, args, timing).await }
+        },
     )
     .await
 }
@@ -4313,6 +4353,7 @@ impl ModuleHandler for Handler {
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         let started = Instant::now();
         let channel = ctx.route_handle().channel;
+        let mut keeper_read = None;
         let outcome = match self
             .routed(
                 channel,
@@ -4322,13 +4363,17 @@ impl ModuleHandler for Handler {
             .await
         {
             Some(answer) => answer,
-            None => self.handle_non_command(&ctx, &body, started).await,
+            None => {
+                self.handle_non_command(&ctx, &body, started, &mut keeper_read)
+                    .await
+            }
         };
         let elapsed = started.elapsed();
         if elapsed >= Duration::from_millis(500) && !matches!(outcome, HandlerOutcome::Streamed) {
+            let timings = keeper_read.as_deref().and_then(KeeperReadTiming::durations);
             let routes = self.answer_routes.lock().expect("answer routes");
             let slots = handler_slots(&ctx.module_handle().request_pool_snapshots());
-            log_slow_answer(elapsed, &body, routes.get(&channel), &slots);
+            log_slow_answer(elapsed, &body, routes.get(&channel), &slots, timings);
         }
         outcome
     }
@@ -4439,6 +4484,7 @@ impl Handler {
         ctx: &RequestCtx,
         body: &[u8],
         arrived: Instant,
+        keeper_read: &mut Option<Arc<KeeperReadTiming>>,
     ) -> HandlerOutcome {
         // Before any other route: a harness switch request never reaches a
         // session, app or context handler.
@@ -4496,6 +4542,7 @@ impl Handler {
                 body,
                 arrived,
                 Some(&ctx.module_handle()),
+                keeper_read,
             )
             .await
             .map(HandlerOutcome::Response)

@@ -5,6 +5,16 @@ use serde::Serialize;
 
 use super::{messages, show, text, History};
 
+// MATCH makes FTS5 walk the user-role postings instead of scanning all history.
+// Keep exact equality because the tokenizer can also match roles such as `users`.
+const PERSON_ROWS_SQL: &str = "SELECT f.rowid, f.session_id, CAST(f.message_ordinal AS INTEGER),
+               f.message_id, f.content, m.message_time_ms
+        FROM message_history_fts AS f LEFT JOIN message_fts_rowid_map AS m
+         ON m.session_id=f.session_id AND m.message_ordinal=CAST(f.message_ordinal AS INTEGER) AND m.fts_rowid=f.rowid
+       WHERE f.role='user' AND CAST(f.message_ordinal AS INTEGER)>0
+         AND f.session_id IN (SELECT value FROM json_each(?1))
+         AND message_history_fts MATCH 'role : user'";
+
 pub(crate) struct PersonSnapshot {
     pub(crate) index: Connection,
     pub(crate) stats: PersonSnapshotStats,
@@ -53,12 +63,7 @@ impl PersonSnapshot {
         let mut rows = 0;
         let mut bytes = 0;
         if !sessions.is_empty() {
-            let mut statement = source.prepare("SELECT f.rowid, f.session_id, CAST(f.message_ordinal AS INTEGER),
-                       f.message_id, f.content, m.message_time_ms
-                FROM message_history_fts AS f LEFT JOIN message_fts_rowid_map AS m
-                 ON m.session_id=f.session_id AND m.message_ordinal=CAST(f.message_ordinal AS INTEGER) AND m.fts_rowid=f.rowid
-               WHERE f.role='user' AND CAST(f.message_ordinal AS INTEGER)>0
-                 AND f.session_id IN (SELECT value FROM json_each(?1))").map_err(show)?;
+            let mut statement = source.prepare(PERSON_ROWS_SQL).map_err(show)?;
             let selected = serde_json::to_string(&sessions).expect("session IDs serialize");
             let mut source_rows = statement.query([selected]).map_err(show)?;
             let mut insert = tx.prepare("INSERT INTO message_history_fts(rowid, session_id, message_ordinal, message_id, role, content)
@@ -137,6 +142,10 @@ fn tool_output(line: &str) -> bool {
                     .is_ok()
             })
 }
+
+#[cfg(test)]
+#[path = "people_tests.rs"]
+mod tests;
 
 pub(super) fn message(
     conn: &Connection,

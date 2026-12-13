@@ -132,6 +132,7 @@ impl Drop for Registered {
             .lock()
             .expect("keeper child registry")
             .remove(&self.0.child.session.session);
+        self.0.db.keeper_session_stopped();
     }
 }
 
@@ -157,6 +158,28 @@ pub(crate) struct Attempt {
 }
 
 const HISTORY_SEARCH_TIMEOUT: &str = "history_search timed out";
+
+/// Stamps from the blocking reader, also visible if the caller times out
+/// before that reader returns.
+#[derive(Default)]
+pub(crate) struct ReadTiming(Mutex<ReadStamps>);
+
+#[derive(Default)]
+struct ReadStamps {
+    waiting: Option<Instant>,
+    reading: Option<Instant>,
+    finished: Option<Instant>,
+}
+
+impl ReadTiming {
+    pub(crate) fn durations(&self) -> Option<(Duration, Duration)> {
+        let stamps = self.0.lock().expect("keeper read timing");
+        let waiting = stamps.waiting?;
+        let finished = stamps.finished.unwrap_or_else(Instant::now);
+        let reading = stamps.reading.unwrap_or(finished);
+        Some((reading - waiting, finished - reading))
+    }
+}
 
 struct HistorySteps {
     started: Instant,
@@ -246,6 +269,7 @@ impl Attempt {
         }
         *active = true;
         children.insert(id, self.clone());
+        self.db.keeper_session_started();
         Ok(Registered(self.clone()))
     }
 
@@ -286,6 +310,7 @@ impl Attempt {
         session: &SessionRef,
         name: &str,
         args: Value,
+        read_timing: Option<Arc<ReadTiming>>,
     ) -> Result<String, String> {
         if !self.matches_session(session) {
             return Err("this keeper child is no longer current".into());
@@ -346,15 +371,25 @@ impl Attempt {
         let name = name.to_owned();
         let work = tokio::task::spawn_blocking(move || match name.as_str() {
             "submit" => self.submit(args, deadline),
-            "memory_search" => self.memory_search(&args, lab::semantic(&embedded), deadline),
+            "memory_search" => self.memory_search(
+                &args,
+                lab::semantic(&embedded),
+                deadline,
+                read_timing.as_deref(),
+            ),
             "history_search" => {
                 let mut steps = history_steps.expect("history search timing");
-                let result =
-                    self.history_search(&args, lab::semantic(&embedded), deadline, &mut steps);
+                let result = self.history_search(
+                    &args,
+                    lab::semantic(&embedded),
+                    deadline,
+                    &mut steps,
+                    read_timing.as_deref(),
+                );
                 steps.log(&self.child.session);
                 result
             }
-            "history_read" => self.history_read(&args, deadline),
+            "history_read" => self.history_read(&args, deadline, read_timing.as_deref()),
             _ => Err(format!("unknown keeper tool {name}")),
         });
         tokio::time::timeout_at(deadline, work)
@@ -367,10 +402,18 @@ impl Attempt {
         &self,
         deadline: Instant,
         timed_out: &str,
+        timing: Option<&ReadTiming>,
         read: impl FnOnce(&Connection, &mut Coverage) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.db
+        if let Some(timing) = timing {
+            timing.0.lock().expect("keeper read timing").waiting = Some(Instant::now());
+        }
+        let result = self
+            .db
             .with_keeper_search_reader_until(deadline.into_std(), |conn, coverage| {
+                if let Some(timing) = timing {
+                    timing.0.lock().expect("keeper read timing").reading = Some(Instant::now());
+                }
                 frozen::search_until(conn, deadline.into_std(), timed_out, |conn| {
                     read(conn, coverage)
                 })
@@ -381,7 +424,11 @@ impl Attempt {
                 } else {
                     "keeper search reader unavailable".into()
                 })
-            })
+            });
+        if let Some(timing) = timing {
+            timing.0.lock().expect("keeper read timing").finished = Some(Instant::now());
+        }
+        result
     }
 
     fn memory_search(
@@ -389,9 +436,10 @@ impl Attempt {
         args: &Value,
         semantic: Option<crate::search::sources::Semantic<'_>>,
         deadline: Instant,
+        timing: Option<&ReadTiming>,
     ) -> Result<String, String> {
         let (text, revisions) =
-            self.read_until(deadline, "memory_search timed out", |conn, _| {
+            self.read_until(deadline, "memory_search timed out", timing, |conn, _| {
                 // Hits and their revisions must describe the same reader snapshot.
                 let (text, ids) = search::memory_search_served(
                     conn,
@@ -445,6 +493,7 @@ impl Attempt {
         semantic: Option<crate::search::sources::Semantic<'_>>,
         deadline: Instant,
         steps: &mut HistorySteps,
+        timing: Option<&ReadTiming>,
     ) -> Result<String, String> {
         let created = args
             .get("about_memory")
@@ -456,28 +505,34 @@ impl Attempt {
             .transpose()?
             .filter(|created| *created != 0);
         let waiting = Instant::now();
-        let prepared = self.read_until(deadline, HISTORY_SEARCH_TIMEOUT, |conn, coverage| {
-            steps.reader_wait = waiting.elapsed();
-            let started = Instant::now();
-            let people = PersonSnapshot::build(conn, &self.history, || Instant::now() >= deadline);
-            steps.person_snapshot = started.elapsed();
-            let mut people = people?;
-            frozen::search_until(
-                &mut people.index,
-                deadline.into_std(),
-                HISTORY_SEARCH_TIMEOUT,
-                |index| {
-                    self.history.prepare_for_keeper(
-                        conn,
-                        args,
-                        semantic,
-                        index,
-                        coverage,
-                        &mut steps.lanes,
-                    )
-                },
-            )
-        });
+        let prepared = self.read_until(
+            deadline,
+            HISTORY_SEARCH_TIMEOUT,
+            timing,
+            |conn, coverage| {
+                steps.reader_wait = waiting.elapsed();
+                let started = Instant::now();
+                let people =
+                    PersonSnapshot::build(conn, &self.history, || Instant::now() >= deadline);
+                steps.person_snapshot = started.elapsed();
+                let mut people = people?;
+                frozen::search_until(
+                    &mut people.index,
+                    deadline.into_std(),
+                    HISTORY_SEARCH_TIMEOUT,
+                    |index| {
+                        self.history.prepare_for_keeper(
+                            conn,
+                            args,
+                            semantic,
+                            index,
+                            coverage,
+                            &mut steps.lanes,
+                        )
+                    },
+                )
+            },
+        );
         if steps.reader_wait.is_zero() {
             steps.reader_wait = waiting.elapsed();
         }
@@ -510,11 +565,17 @@ impl Attempt {
             None,
             deadline,
             &mut HistorySteps::new(Instant::now(), deadline),
+            None,
         )
     }
 
-    fn history_read(&self, args: &Value, deadline: Instant) -> Result<String, String> {
-        let result = self.read_until(deadline, "history_read timed out", |conn, _| {
+    fn history_read(
+        &self,
+        args: &Value,
+        deadline: Instant,
+        timing: Option<&ReadTiming>,
+    ) -> Result<String, String> {
+        let result = self.read_until(deadline, "history_read timed out", timing, |conn, _| {
             search::history_read(conn, &self.pass.project, &self.history.scope, args)
         })?;
         let _current = self.admit()?;
@@ -568,7 +629,7 @@ impl Attempt {
                 Err(error) => errors.push(json!({"fact":item["subject"],"error":error})),
             }
         }
-        let remaining = self.read_until(deadline, "submit timed out", |conn, _| conn.query_row(
+        let remaining = self.read_until(deadline, "submit timed out", None, |conn, _| conn.query_row(
             "SELECT COUNT(*) FROM keeper_session_memories m WHERE m.run_id=?1 AND m.session_index=?2 AND m.shown=1
                 AND NOT EXISTS (SELECT 1 FROM keeper_verdicts v WHERE v.run_id=m.run_id AND v.session_index=m.session_index AND v.memory_id=m.memory_id)",
             params![self.key.run,self.key.index],|r| r.get::<_,i64>(0),
@@ -590,7 +651,7 @@ impl Attempt {
             .as_i64()
             .filter(|id| self.ids.contains(id))
             .ok_or_else(|| format!("memory {} is outside the shown set", item["id"]))?;
-        self.read_until(deadline, "submit timed out", |conn, _| {
+        self.read_until(deadline, "submit timed out", None, |conn, _| {
             let opened = self.opened.lock().expect("opened keeper history").clone();
             verdicts::check_keeper(
                 item,
