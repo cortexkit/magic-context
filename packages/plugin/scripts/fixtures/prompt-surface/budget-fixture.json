@@ -38,12 +38,12 @@
   "fullMeasurements": {
     "guidance": {
       "primary-full-reduce-memory-on": {
-        "chars": 6283,
-        "tokens": 1468
+        "chars": 6321,
+        "tokens": 1474
       },
       "primary-full-reduce-memory-off": {
-        "chars": 5946,
-        "tokens": 1388
+        "chars": 5984,
+        "tokens": 1394
       },
       "primary-full-no-reduce-memory-on": {
         "chars": 4199,
@@ -54,24 +54,24 @@
         "tokens": 896
       },
       "primary-full-reduce-dreamer-off": {
-        "chars": 6135,
-        "tokens": 1438
+        "chars": 6173,
+        "tokens": 1444
       },
       "primary-full-reduce-temporal-off": {
-        "chars": 6121,
-        "tokens": 1424
+        "chars": 6159,
+        "tokens": 1430
       },
       "primary-full-reduce-caveman-on": {
-        "chars": 6898,
-        "tokens": 1594
+        "chars": 6936,
+        "tokens": 1600
       },
       "primary-full-reduce-language-on": {
-        "chars": 6483,
-        "tokens": 1514
+        "chars": 6521,
+        "tokens": 1520
       },
       "subagent-reduce": {
-        "chars": 2319,
-        "tokens": 573
+        "chars": 2452,
+        "tokens": 603
       }
     },
     "toolDescriptions": {
@@ -119,9 +119,9 @@
       },
       "totalTokens": 867
     },
-    "builtInProviderVisibleTotal": 4110
+    "builtInProviderVisibleTotal": 4116
   },
-  "mutableProseBaseline": 3243,
+  "mutableProseBaseline": 3249,
   "integerLightCeiling": 1917,
   "includedSurfaces": [
     "The primary built-in full guidance section for the exact feature variant above.",

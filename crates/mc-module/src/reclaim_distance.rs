@@ -124,7 +124,7 @@ fn strip_mc_text(text: &str) -> String {
         if body.starts_with("Your next step: call ctx_reduce on the outputs you've already used")
             || body.starts_with("Still unstamped:")
             || (body.starts_with("Housekeeping:")
-                && body.contains(" are reclaimable. Stamp each output with ctx_reduce"))
+                && body.contains(" are reclaimable. In your next batch, add one ctx_reduce"))
             || body.contains(" are reclaimable. Make a ctx_reduce pass now")
             || body.contains(" are still unstamped. Call ctx_reduce now")
         {

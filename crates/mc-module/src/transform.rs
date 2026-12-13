@@ -14144,7 +14144,7 @@ fn build_channel1_reminder(
 
     let body = match level {
         Channel1Level::Gentle => format!(
-            "Housekeeping: {summary} are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish."
+            "Housekeeping: {summary} are reclaimable. In your next batch, add one ctx_reduce that names the ones you no longer need."
         ),
         Channel1Level::Firm => format!(
             "{summary} are reclaimable. Make a ctx_reduce pass now over the outputs you've already used, then continue."
