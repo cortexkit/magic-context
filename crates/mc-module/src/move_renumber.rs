@@ -1177,20 +1177,30 @@ impl Numbering {
             .is_some_and(|numbered| numbered.mid.is_empty())
     }
 
+    fn missing_interior_source_ordinals(&self) -> u64 {
+        let Some(ordinals) = &self.source_ordinals else {
+            return 0;
+        };
+        match (ordinals.keys().min(), ordinals.keys().max()) {
+            (Some(first), Some(last)) => (last - first + 1) as u64 - ordinals.len() as u64,
+            _ => 0,
+        }
+    }
+
     /// The entries of the messages the plugin numbered `start..=end` and of
     /// the rows that belong to them, lowest to highest; none when the range
-    /// is outside the transcript or covers no entry.
+    /// is outside the transcript or covers no entry. A runner source map can
+    /// omit rows inside the range, but it must name both boundaries.
     pub(crate) fn range(&self, start: i64, end: i64) -> Option<(i64, i64)> {
         if start < 1 || end < start || self.at(end).is_none() {
             return None;
         }
-        if self.source_ordinals.is_some() && end - start >= self.by_plugin.len() as i64 {
+        if self.source_ordinals.is_some()
+            && (end - start >= self.by_plugin.len() as i64 || self.at(start).is_none())
+        {
             return None;
         }
         let covered: Vec<&Numbered> = (start..=end).filter_map(|o| self.at(o)).collect();
-        if self.source_ordinals.is_some() && covered.len() as i64 != end - start + 1 {
-            return None;
-        }
         let first = covered.iter().filter_map(|numbered| numbered.first).min()?;
         let last = covered
             .iter()
@@ -1477,6 +1487,15 @@ pub(crate) fn plan_with_report(
     obstacles: Option<&std::cell::RefCell<RunnerMoveObstacles>>,
 ) -> Result<Value, String> {
     let stats = std::cell::RefCell::new(serde_json::json!({"summary_endpoints": []}));
+    let missing_interior_source_ordinals = numbering.missing_interior_source_ordinals();
+    if missing_interior_source_ordinals != 0 {
+        tracing::info!(
+            harness,
+            session,
+            missing_interior_source_ordinals,
+            "ck-mc: runner move source map has missing interior ordinals"
+        );
+    }
     if !numbering.is_identity() {
         Rewrite {
             conn,
@@ -1973,7 +1992,8 @@ impl Rewrite<'_> {
                 if start > 0
                     && end >= start
                     && end - start < self.numbering.by_plugin.len() as i64
-                    && (start..=end).all(|o| self.numbering.at(o).is_some())
+                    && self.numbering.at(start).is_some()
+                    && self.numbering.at(end).is_some()
                 {
                     self.obstacle("summary_covers_no_runner_entry", 1, Failure(format!(
                         "summary_covers_no_runner_entry: summary {sequence} of {} covers only rows the runner left out ({start}..{end})",

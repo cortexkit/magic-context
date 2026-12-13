@@ -1054,6 +1054,33 @@ fn runner_same_id_move_renumbers_stretches_when_positions_change() {
 }
 
 #[test]
+fn runner_move_keeps_a_paid_stretch_with_a_missing_interior_ordinal() {
+    let fixture = Fixture::new();
+    fixture.stretch(1, 2, 3, 6, true);
+    let mut request = request(FORWARD);
+    request
+        .messages
+        .as_mut()
+        .unwrap()
+        .retain(|row| row.source_entry != Some(Some(5)));
+
+    let report = fixture.inspect(&request);
+    assert!(report.details.is_empty(), "{:?}", report.details);
+    fixture.run(&request).unwrap();
+
+    let db = ContextDb::open(&fixture.path("context.db")).unwrap();
+    let summaries = db.compartments("claude-code", "cc-synthetic").unwrap();
+    let stretches = db.history_stretches("claude-code", "cc-synthetic").unwrap();
+    let [stretch] = stretches.as_slice() else {
+        panic!("expected one moved stretch");
+    };
+    assert_eq!((stretch.first_message, stretch.last_message), (4, 6));
+    assert!(stretch.matches_input(&summaries));
+    assert_eq!(stretch.forms[0].as_deref(), Some("Paid full stretch"));
+    assert_eq!(stretch.written_at, Some(1));
+}
+
+#[test]
 fn runner_move_keeps_valid_paid_stretches_and_discards_the_stale_suffix() {
     let fixture = Fixture::new();
     fixture.stretch(1, 1, 1, 2, true);

@@ -411,6 +411,123 @@ fn runner_rows(newest: u64) -> Vec<HostMessage> {
         .collect()
 }
 
+fn runner_numbering_with_omissions(omitted: &[u64]) -> Numbering {
+    let mut messages = runner_rows(12171);
+    messages.retain(|row| !omitted.contains(&row.source_entry.unwrap().unwrap()));
+    for (index, row) in messages.iter_mut().enumerate() {
+        row.entry = Some(index as u64 + 1);
+    }
+    let newest = Cursor::new(messages.len() as u64, "runner-12171", "digest");
+    Numbering::runner(&messages, &newest).unwrap()
+}
+
+fn store_with_adjacent_runner_summaries(name: &str) -> Store {
+    let store = Store::new(name);
+    store.summary(120, (12043, "runner-12043"), (12139, "runner-12139"));
+    store.summary(121, (12140, "runner-12140"), (12170, "runner-12170"));
+    store
+}
+
+const RUNNER_SUMMARY_ROWS: &str = "SELECT json_array(sequence, start_message, end_message,
+    start_message_id, end_message_id, title, content, p1, created_at)
+    FROM compartments ORDER BY sequence";
+
+#[test]
+fn runner_move_accepts_missing_summary_interior_ordinals() {
+    for (omitted, expected) in [
+        (&[12048][..], [(12043, 12138), (12139, 12169)]),
+        (&[12048, 12142][..], [(12043, 12138), (12139, 12168)]),
+        (&[12048, 12049][..], [(12043, 12137), (12138, 12168)]),
+    ] {
+        let store = store_with_adjacent_runner_summaries("interior-omissions");
+        let numbering = runner_numbering_with_omissions(omitted);
+        assert_eq!(
+            numbering.missing_interior_source_ordinals(),
+            omitted.len() as u64
+        );
+        let report = std::cell::RefCell::new(RunnerMoveObstacles::default());
+        plan_with_report(
+            &store.conn(),
+            (HARNESS, SESSION),
+            &numbering,
+            &crate::move_batches::Plan::default(),
+            None,
+            SummaryCuts::default(),
+            Some(&report),
+        )
+        .unwrap();
+        assert!(
+            report.borrow().details.is_empty(),
+            "{:?}",
+            report.borrow().details
+        );
+        let originals = ContextDb::read_compartments(&store.conn(), HARNESS, SESSION).unwrap();
+        for (mut summary, expected_range) in originals.into_iter().zip(expected) {
+            numbering.preview_summary(&mut summary).unwrap();
+            assert_eq!((summary.start_message, summary.end_message), expected_range);
+        }
+        run(&store, &numbering).unwrap();
+        let [(first_120, last_120), (first_121, last_121)] = expected;
+        assert_eq!(
+            store.query::<String>(RUNNER_SUMMARY_ROWS),
+            [
+                format!("[120,{first_120},{last_120},\"runner-12043\",\"runner-12139\",\"t\",\"c\",\"c\",1]"),
+                format!("[121,{first_121},{last_121},\"runner-12140\",\"runner-12170\",\"t\",\"c\",\"c\",1]"),
+            ],
+        );
+    }
+}
+
+#[test]
+fn runner_move_refuses_a_missing_summary_start_or_end() {
+    for omitted in [12043, 12139] {
+        let store = store_with_adjacent_runner_summaries("missing-summary-boundary");
+        let numbering = runner_numbering_with_omissions(&[omitted]);
+        let before = store.query::<String>(RUNNER_SUMMARY_ROWS);
+        let report = std::cell::RefCell::new(RunnerMoveObstacles::default());
+        plan_with_report(
+            &store.conn(),
+            (HARNESS, SESSION),
+            &numbering,
+            &crate::move_batches::Plan::default(),
+            None,
+            SummaryCuts::default(),
+            Some(&report),
+        )
+        .unwrap();
+        assert_eq!(report.borrow().counts["ordinal_unmapped"], 1);
+        assert!(run(&store, &numbering)
+            .unwrap_err()
+            .starts_with("ordinal_unmapped: summary 120"));
+        assert_eq!(store.query::<String>(RUNNER_SUMMARY_ROWS), before);
+    }
+}
+
+#[test]
+fn runner_move_keeps_summary_bytes_with_no_omissions() {
+    let store = store_with_adjacent_runner_summaries("no-interior-omissions");
+    let before = store.query::<String>(RUNNER_SUMMARY_ROWS);
+    let numbering = runner_numbering_with_omissions(&[]);
+    assert_eq!(numbering.missing_interior_source_ordinals(), 0);
+    run(&store, &numbering).unwrap();
+    assert_eq!(store.query::<String>(RUNNER_SUMMARY_ROWS), before);
+}
+
+#[test]
+fn runner_move_refuses_a_sparse_summary_covering_only_unnumbered_rows() {
+    let store = Store::new("sparse-unnumbered-summary");
+    store.summary(1, (1, "runner-1"), (3, "runner-3"));
+    let mut messages = runner_rows(4);
+    messages.remove(1);
+    messages[0].entry = None;
+    messages[1].entry = None;
+    messages[2].entry = Some(1);
+    let numbering = Numbering::runner(&messages, &Cursor::new(1, "runner-4", "digest")).unwrap();
+    assert!(run(&store, &numbering)
+        .unwrap_err()
+        .starts_with("summary_covers_no_runner_entry: summary 1"));
+}
+
 fn refuses_summary_end(
     numbering: &Numbering,
     start: (i64, &str),
