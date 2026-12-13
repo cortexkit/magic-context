@@ -248,6 +248,7 @@ enum Job {
         reply: oneshot::Sender<Addition>,
     },
     RunEnded,
+    RetractIdleSends(oneshot::Sender<()>),
     Idle(oneshot::Sender<()>),
     /// A move's `busy`: answers whether a view offered to the runner is
     /// still unconfirmed. Changes nothing.
@@ -806,6 +807,35 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// The runner client, for calls a service makes on a chat's routes.
     pub(crate) fn runner_client(&self) -> &C {
         &self.inner.client
+    }
+
+    /// A switch may find a chat that was idle before this process saw a run end.
+    /// Serialize its cleanup with the worker's sends and cadence updates.
+    pub(crate) async fn retract_idle_sends(&self, key: &SessionRef) {
+        let Some(store) = &self.inner.store else {
+            return;
+        };
+        if !store
+            .load(key)
+            .is_some_and(|state| state.reminder_records.has_ride_sends())
+        {
+            return;
+        }
+        let answer = {
+            let mut workers = self.inner.workers.lock().expect("worker map");
+            let Ok(slot) = self.worker_slot(&mut workers, key) else {
+                return;
+            };
+            let Ok(worker) = self.running(slot, key) else {
+                return;
+            };
+            let (reply, answer) = oneshot::channel();
+            let _ = worker.send(Job::RetractIdleSends(reply));
+            answer
+        };
+        // The switch should still proceed if the worker is busy. If the job
+        // has not started yet it will see that nobody is waiting and skip it.
+        let _ = tokio::time::timeout(Duration::from_secs(1), answer).await;
     }
 
     /// Hand the harness switch's `wrapup.start` to `key`'s worker, as a
@@ -2790,19 +2820,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             // Setups and notices that wait for summaries a resume could not
             // read again, in the order they arrived.
             let mut unread: VecDeque<Job> = VecDeque::new();
-            // A session without a summarizer is freed sooner once the runner
-            // says its run ended.
-            let watch_run_end = || {
-                inner.client.run_ends().map(|ends| {
-                    let own = own.clone();
-                    ends.on_end(&held_key, move || {
-                        if let Some(jobs) = own.upgrade() {
-                            let _ = jobs.send(Job::RunEnded);
-                        }
-                    })
+            // Every session withdraws pending tool-result sends at run end.
+            // Only a session without a summarizer is then freed sooner.
+            let run_end = inner.client.run_ends().map(|ends| {
+                let own = own.clone();
+                ends.on_end(&held_key, move || {
+                    if let Some(jobs) = own.upgrade() {
+                        let _ = jobs.send(Job::RunEnded);
+                    }
                 })
-            };
-            let mut run_end = if subagent { watch_run_end() } else { None };
+            });
             let mut run_ended = false;
             // When each recent job started, so a slow tool call can name the
             // jobs it waited behind.
@@ -2828,7 +2855,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         let idle_at = *idle_since.get_or_insert(now);
                         // The quiet time counts from when the worker ran out
                         // of jobs, or from the run-end event if that came later.
-                        let quiet_after = if run_ended {
+                        let quiet_after = if subagent && run_ended {
                             QUIET_AFTER_RUN_END
                         } else {
                             QUIET_AFTER
@@ -2869,6 +2896,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 let freed = held.is_empty()
                                     && unread.is_empty()
                                     && !retry_save
+                                    // Keep the run-end watch until it can withdraw the send,
+                                    // but never keep the worker past the send's own expiry.
+                                    && (run_ended || run_end.is_none() || !session.as_ref().is_some_and(Session::has_unexpired_ride_sends))
                                     && free_quiet(
                                         &inner,
                                         &held_key,
@@ -2923,8 +2953,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 };
                 if !matches!(
                     job,
-                    Job::Stretch(_) | Job::WrapupRetry(..) | Job::ProjectPack(..)
-                ) {
+                    Job::Stretch(_)
+                        | Job::WrapupRetry(..)
+                        | Job::ProjectPack(..)
+                        | Job::RetractIdleSends(_)
+                ) && (!matches!(job, Job::RunEnded) || subagent)
+                {
                     quiet_from = None;
                     stretches.wake();
                     #[cfg(test)]
@@ -2933,6 +2967,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 if !matches!(
                     job,
                     Job::RunEnded
+                        | Job::RetractIdleSends(_)
                         | Job::StretchOrdinaryEnded
                         | Job::Stretch(_)
                         | Job::WrapupRetry(..)
@@ -3031,7 +3066,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     &job,
                     Job::Idle(_)
                         | Job::Busy(_)
-                        | Job::RunEnded
                         | Job::Resume
                         | Job::Park { .. }
                         | Job::Discard { .. }
@@ -3114,6 +3148,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     (
                         Job::Idle(_)
                         | Job::Busy(_)
+                        | Job::RunEnded
+                        | Job::RetractIdleSends(_)
                         | Job::Resume
                         | Job::Park { .. }
                         | Job::Discard { .. }
@@ -3182,6 +3218,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     Job::Idle(_)
                         | Job::Busy(_)
                         | Job::RunEnded
+                        | Job::RetractIdleSends(_)
                         | Job::Resume
                         | Job::Park { .. }
                         | Job::Discard { .. }
@@ -3212,17 +3249,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     recent_restore_pending = false;
                     // Each Setup names the preset again.
                     subagent = !features.summarizer;
-                    if !subagent {
-                        run_end = None;
-                        run_ended = false;
-                    } else if run_end.is_none() {
-                        run_end = watch_run_end();
-                    }
                 }
                 let may_unblock_stretch = matches!(
                     &job,
                     Job::Setup(..) | Job::Notice(_) | Job::Ride(..) | Job::SummaryFinished(..)
                 );
+                let mut retract_reply = None;
                 match job {
                     Job::Stretch(event) => {
                         if let Some(session) = &mut session {
@@ -3243,8 +3275,35 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     Job::RunEnded => {
                         // A later session job clears this flag, even if both
                         // jobs were queued while the worker was blocked.
-                        run_ended = subagent;
-                        continue;
+                        run_ended = true;
+                        if let Some(session) = &mut session {
+                            if !session.retract_idle_sends(inner.client.as_ref()).await {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+                    Job::RetractIdleSends(reply) => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        match &mut session {
+                            Some(session) => {
+                                if !session.retract_idle_sends(inner.client.as_ref()).await {
+                                    continue;
+                                }
+                                retract_reply = Some(reply);
+                            }
+                            None => {
+                                if let Some(store) = &inner.store {
+                                    retract_cold_sends(store, inner.client.as_ref(), &held_key)
+                                        .await;
+                                }
+                                let _ = reply.send(());
+                                continue;
+                            }
+                        }
                     }
                     Job::SwitchWrapup(reply) => {
                         use crate::session::wrapup_switch::{SwitchWrapup, SwitchWrapupAnswer};
@@ -3854,6 +3913,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         let _ = reply.send(());
                     }
                 }
+                if let Some(reply) = retract_reply {
+                    let _ = reply.send(());
+                }
                 // A move took this chat while the job ran: the mover owns its
                 // rows now, so the worker ends without saving anything more,
                 // and without launching the wrap-up run this job prepared.
@@ -3929,6 +3991,28 @@ fn retry_checkpoint(
         Err(error) => {
             tracing::warn!(%error, "ck-mc: session: saving durable state failed");
             false
+        }
+    }
+}
+
+/// A switch can withdraw a cold chat's queued sends without reading its transcript.
+async fn retract_cold_sends<C: RunnerClient>(store: &Store, client: &C, key: &SessionRef) {
+    let Some(mut state) = store.load(key) else {
+        return;
+    };
+    let changed = state
+        .reminder_records
+        .retract_idle_sends(
+            client,
+            key,
+            &mut state.clock_note,
+            &mut state.nudges,
+            &mut state.keep_requested,
+        )
+        .await;
+    if changed {
+        if let Err(error) = store.save(key, &state) {
+            tracing::warn!(session = %key.session, %error, "ck-mc: session: saving idle send withdrawals failed");
         }
     }
 }
@@ -4097,6 +4181,7 @@ fn hold(
         }
     }
     match job {
+        Job::RetractIdleSends(_) => None,
         Job::Setup(..)
         | Job::Notice(_)
         | Job::RunEnded
@@ -4183,6 +4268,7 @@ fn job_kind(job: &Job) -> &'static str {
         },
         Job::PreUser { .. } => "pre_user",
         Job::RunEnded => "run_ended",
+        Job::RetractIdleSends(_) => "retract_idle_sends",
         Job::Idle(_) => "idle",
         Job::Busy(_) => "busy",
         Job::Resume => "resume",

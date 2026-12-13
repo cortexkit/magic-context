@@ -157,6 +157,40 @@ fn session_on(kind: Kind, status: bool) -> (Session, Client, Settings, Clock) {
     (session, client, settings, clock)
 }
 
+#[tokio::test]
+async fn cleared_system_reminders_with_only_a_tool_result_fallback_are_ride_only() {
+    for (kind, tractable) in [
+        (Kind::Ordinary, true),
+        (Kind::Ceiling, false),
+        (Kind::Keep, false),
+    ] {
+        let (mut session, client, settings, _clock) = session_on(kind, true);
+        *client.descriptions.lock().unwrap() = [Ok(json!({
+            "capabilities": ["delivery_order", "send_status"],
+            "delivery_order_modes": ["turn_system_cleared", "tool_result", "steer"],
+        }))]
+        .into();
+        client
+            .send_replies
+            .lock()
+            .unwrap()
+            .push_back(SendReply::new(states::PENDING).with_submission_id("queued-reminder"));
+        kind.pass(&mut session, &client, &settings, true).await;
+        assert_eq!(kind.sent(&client).len(), 1, "{kind:?}");
+        assert_eq!(
+            session.reminder_records.has_ride_sends(),
+            tractable,
+            "{kind:?}"
+        );
+        if tractable {
+            assert_eq!(
+                kind.record(&session)["ride_only"]["submission_id"],
+                "queued-reminder"
+            );
+        }
+    }
+}
+
 fn status(client: &Client, reply: Result<SendReply, ClientError>) {
     client
         .status_replies

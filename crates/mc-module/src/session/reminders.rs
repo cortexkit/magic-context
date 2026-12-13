@@ -3,7 +3,9 @@
 use super::*;
 use crate::{client::ClientError, nudges};
 use cortexkit_role_llm_runner::{
+    delivery_order::Mode,
     errors,
+    retract::{RetractReply, RetractRequest},
     send::{delivered_as, states, SendReply, REASON_HOST_REFUSED},
     send_status::SendStatusRequest,
 };
@@ -57,6 +59,8 @@ struct ReminderSend {
     check_again_at_ms: Option<u64>,
     #[serde(default)]
     unknown_checks: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ride_only: Option<RideOnly>,
 }
 
 impl ReminderSend {
@@ -66,6 +70,44 @@ impl ReminderSend {
             .and_then(|(_, counter)| counter.parse().ok())
             .unwrap_or(0)
     }
+}
+
+/// Only a send whose delivery needs a tool result is withdrawn when a run ends.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct RideOnly {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submission_id: Option<String>,
+}
+
+impl RideOnly {
+    fn for_modes(modes: &[Mode]) -> Option<Self> {
+        // Clearing system notes also require a tool-result boundary. Ordinary
+        // system notes and steers can land without one.
+        (!modes.is_empty()
+            && modes
+                .iter()
+                .all(|mode| matches!(mode, Mode::ToolResult | Mode::TurnSystemCleared)))
+        .then(Self::default)
+    }
+
+    fn record_reply(record: &mut Option<Self>, reply: &SendReply) {
+        if reply.state == states::PENDING {
+            if let Some(record) = record {
+                record.submission_id.clone_from(&reply.submission_id);
+            }
+        } else {
+            *record = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ClockSend {
+    send_id: String,
+    expires_at_ms: u64,
+    sent_at_ms: u64,
+    last_sent_before: Option<u64>,
+    ride_only: RideOnly,
 }
 
 /// Send records survive the session being saved and reloaded.
@@ -78,11 +120,16 @@ pub struct ReminderRecords {
     ceiling: Option<ReminderSend>,
     #[serde(skip_serializing_if = "Option::is_none")]
     keep: Option<ReminderSend>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clock: Option<ClockSend>,
 }
 
 impl ReminderRecords {
     pub(crate) fn is_empty(&self) -> bool {
-        self.ordinary.is_none() && self.ceiling.is_none() && self.keep.is_none()
+        self.ordinary.is_none()
+            && self.ceiling.is_none()
+            && self.keep.is_none()
+            && self.clock.is_none()
     }
 
     fn slot(&mut self, kind: Kind) -> &mut Option<ReminderSend> {
@@ -101,6 +148,175 @@ impl ReminderRecords {
                     && send.check_again_at_ms.is_none_or(|retry| now >= retry)
             })
         })
+    }
+
+    fn rewind(&mut self, kind: Kind, nudges: &mut nudges::State, keep_requested: &mut bool) {
+        let record = self.slot(kind).take().expect("the reminder was recorded");
+        match kind {
+            Kind::Ordinary => {}
+            Kind::Ceiling => nudges.ceiling_sent = false,
+            Kind::Keep => *keep_requested = false,
+        }
+        // A later rebuild or pass can advance the cadence independently of this send.
+        if record.cadence_after_send == Some(nudges.cadence()) {
+            if let Some(cadence) = record.cadence_before_send {
+                nudges.restore_cadence(cadence);
+            }
+        }
+    }
+}
+
+enum Withdrawn {
+    Retracted,
+    NotPending,
+}
+
+async fn withdraw<C: RunnerClient>(
+    client: &C,
+    key: &SessionRef,
+    send_id: &str,
+    record: &RideOnly,
+) -> Result<Withdrawn, ClientError> {
+    let status = client
+        .send_status(key, SendStatusRequest::new(send_id))
+        .await;
+    let reply = match status {
+        Ok(reply) if reply.state == states::PENDING => reply,
+        Ok(_) => return Ok(Withdrawn::NotPending),
+        Err(error)
+            if !error.outcome_unknown
+                && matches!(
+                    error.code.as_deref(),
+                    Some(errors::UNKNOWN_SEND | errors::SEND_RETRACTED)
+                ) =>
+        {
+            return Ok(Withdrawn::NotPending)
+        }
+        Err(error) => return Err(error),
+    };
+    let submission_id = reply
+        .submission_id
+        .or_else(|| record.submission_id.clone())
+        .ok_or_else(|| ClientError::new("pending send had no submission_id"))?;
+    match client
+        .retract_own_send(key, RetractRequest::new(submission_id))
+        .await?
+    {
+        RetractReply::Retracted => Ok(Withdrawn::Retracted),
+        RetractReply::AlreadyStarted | RetractReply::NotPending => Ok(Withdrawn::NotPending),
+        _ => Err(ClientError::new("unrecognized session.retract reply")),
+    }
+}
+
+impl ReminderRecords {
+    fn ride_sends(&self) -> impl Iterator<Item = (Option<Kind>, &str, &RideOnly)> {
+        [
+            (&self.ordinary, Kind::Ordinary),
+            (&self.ceiling, Kind::Ceiling),
+            (&self.keep, Kind::Keep),
+        ]
+        .into_iter()
+        .filter_map(|(record, kind)| {
+            let record = record.as_ref()?;
+            Some((
+                Some(kind),
+                record.send_id.as_str(),
+                record.ride_only.as_ref()?,
+            ))
+        })
+        .chain(
+            self.clock
+                .iter()
+                .map(|record| (None, record.send_id.as_str(), &record.ride_only)),
+        )
+    }
+
+    pub(crate) fn has_ride_sends(&self) -> bool {
+        self.ride_sends().next().is_some()
+    }
+
+    fn has_unexpired_ride_sends(&self, now: u64) -> bool {
+        [&self.ordinary, &self.ceiling, &self.keep]
+            .into_iter()
+            .flatten()
+            .any(|record| record.ride_only.is_some() && now < record.expires_at_ms)
+            || self
+                .clock
+                .as_ref()
+                .is_some_and(|record| now < record.expires_at_ms)
+    }
+
+    pub(crate) async fn retract_idle_sends<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        key: &SessionRef,
+        clock: &mut crate::clock_note::State,
+        nudges: &mut nudges::State,
+        keep_requested: &mut bool,
+    ) -> bool {
+        if !self.has_ride_sends() {
+            return false;
+        }
+        let deadline = Instant::now() + STATUS_BUDGET;
+        if !matches!(
+            timeout_at(deadline, client.send_status_available(key)).await,
+            Ok(Some(true))
+        ) {
+            return false;
+        }
+        let candidates = self.ride_sends().map(|(kind, id, ride)| async move {
+            let result = timeout_at(deadline, withdraw(client, key, id, ride))
+                .await
+                .unwrap_or_else(|_| Err(ClientError::unanswered("withdrawal timed out")));
+            if let Err(error) = &result {
+                tracing::warn!(
+                    runner = %key.runner, harness = %key.harness, session = %key.session,
+                    send_id = id, ?error, "ck-mc: session: could not retract an idle tool-result send"
+                );
+            }
+            (kind, result)
+        });
+        let mut outcomes = futures_util::future::join_all(candidates).await;
+        // Rewind the newest reminder first, in case it advanced the cadence of an older one.
+        outcomes.sort_by_key(|(kind, _)| {
+            std::cmp::Reverse(
+                kind.and_then(|kind| self.slot(kind).as_ref().map(ReminderSend::counter)),
+            )
+        });
+        let (mut retracted, mut not_pending) = (0, 0);
+        for (kind, result) in outcomes {
+            match (kind, result) {
+                (Some(kind), Ok(Withdrawn::Retracted)) => {
+                    self.rewind(kind, nudges, keep_requested);
+                    retracted += 1;
+                }
+                (None, Ok(Withdrawn::Retracted)) => {
+                    let record = self.clock.take().expect("the clock note was recorded");
+                    if clock.last_sent_ms == Some(record.sent_at_ms) {
+                        clock.last_sent_ms = record.last_sent_before;
+                    }
+                    retracted += 1;
+                }
+                (Some(kind), Ok(Withdrawn::NotPending)) => {
+                    self.slot(kind)
+                        .as_mut()
+                        .expect("the reminder was recorded")
+                        .ride_only = None;
+                    not_pending += 1;
+                }
+                (None, Ok(Withdrawn::NotPending)) => {
+                    self.clock = None;
+                    not_pending += 1;
+                }
+                (_, Err(_)) => {}
+            }
+        }
+        tracing::info!(
+            runner = %key.runner, harness = %key.harness, session = %key.session,
+            retracted, already_delivered_or_unknown = not_pending,
+            "ck-mc: session: checked queued tool-result sends on an idle chat"
+        );
+        retracted + not_pending > 0
     }
 }
 
@@ -234,6 +450,23 @@ fn refused_template(error: &ClientError) -> bool {
 }
 
 impl Session {
+    pub(crate) fn has_unexpired_ride_sends(&self) -> bool {
+        self.reminder_records
+            .has_unexpired_ride_sends(crate::clock_note::now_ms())
+    }
+
+    pub(crate) async fn retract_idle_sends<C: RunnerClient>(&mut self, client: &C) -> bool {
+        self.reminder_records
+            .retract_idle_sends(
+                client,
+                &self.key,
+                &mut self.clock_note,
+                &mut self.nudges,
+                &mut self.keep_requested,
+            )
+            .await
+    }
+
     /// Resolve all due sends after publishing the view, before either reminder decision.
     pub(super) async fn resolve_expired_reminders<C: RunnerClient>(&mut self, client: &C) {
         let now = crate::clock_note::now_ms();
@@ -317,14 +550,8 @@ impl Session {
         match resolution {
             Resolution::Final => slot.as_mut().unwrap().fate = Fate::Delivered,
             Resolution::Unread => {
-                let record = slot.take().unwrap();
-                self.set_reminder_latch(kind, false);
-                // A later rebuild or pass can advance the cadence independently of this send.
-                if record.cadence_after_send == Some(self.nudges.cadence()) {
-                    if let Some(cadence) = record.cadence_before_send {
-                        self.nudges.restore_cadence(cadence);
-                    }
-                }
+                self.reminder_records
+                    .rewind(kind, &mut self.nudges, &mut self.keep_requested)
             }
             Resolution::Uncertain(reason) => {
                 let record = slot.as_mut().unwrap();
@@ -367,6 +594,11 @@ impl Session {
         let (request, expires_at_ms) = self
             .reminder(client, send_id.clone(), template, kind.key())
             .await;
+        let ride_only = request
+            .delivery_order()
+            .ok()
+            .flatten()
+            .and_then(|order| RideOnly::for_modes(&order.modes));
         let previous = self.reminder_records.slot(kind).replace(ReminderSend {
             send_id,
             expires_at_ms,
@@ -375,6 +607,7 @@ impl Session {
             cadence_after_send: cadence.map(|(_, after)| after),
             check_again_at_ms: None,
             unknown_checks: 0,
+            ride_only,
         });
         let previous_latch = self.set_reminder_latch(kind, true);
         if !self.save_reminder_state() {
@@ -384,8 +617,10 @@ impl Session {
         }
         Some(match client.send(&self.key, request).await {
             Ok(reply) => {
+                let record = self.reminder_records.slot(kind).as_mut().unwrap();
+                RideOnly::record_reply(&mut record.ride_only, &reply);
                 if matches!(reply_resolution(&reply), Resolution::Final) {
-                    self.reminder_records.slot(kind).as_mut().unwrap().fate = Fate::Delivered;
+                    record.fate = Fate::Delivered;
                 }
                 Ok(())
             }
@@ -505,15 +740,58 @@ impl Session {
         }
     }
 
-    /// Reserve the id before delivery: a crash after sending must not let a
-    /// restarted process reuse an id the runner already accepted.
-    /// The namespace keeps new ids distinct from persisted runner keys that
-    /// used notice numbers or view versions instead of a counter.
-    pub(super) fn next_reminder_id(&mut self, kind: &str) -> Option<String> {
-        let id = self.reserve_reminder_id(kind)?;
-        self.save_reminder_state().then_some(id)
+    /// Reserve the clock-note id and record tool-result-only sends before dispatch.
+    /// If the send reply is lost, the runner can still find it by `send_id`.
+    pub(super) async fn dispatch_clock_note<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        modes: Vec<Mode>,
+        now_ms: u64,
+        expires_at_ms: u64,
+    ) -> Option<Result<SendReply, ClientError>> {
+        let send_id = self.reserve_reminder_id(crate::clock_note::KIND)?;
+        let tracked = RideOnly::for_modes(&modes).map(|ride_only| ClockSend {
+            send_id: send_id.clone(),
+            expires_at_ms,
+            sent_at_ms: now_ms,
+            last_sent_before: self.clock_note.last_sent_ms,
+            ride_only,
+        });
+        let previous = self.reminder_records.clock.clone();
+        let track = tracked.is_some();
+        if track {
+            self.reminder_records.clock = tracked;
+        }
+        if !self.save_reminder_state() {
+            self.reminder_records.clock = previous;
+            return None;
+        }
+        let request = SendRequest::template(
+            send_id,
+            &DeliveryOrder::new(modes)
+                .with_dedupe_key(crate::clock_note::KIND)
+                .with_expires_at_ms(expires_at_ms)
+                .with_template(crate::clock_note::note(now_ms)),
+        );
+        let result = client.send(&self.key, request).await;
+        match &result {
+            Ok(reply) if reply.state == states::PENDING && track => {
+                if let Some(record) = &mut self.reminder_records.clock {
+                    record
+                        .ride_only
+                        .submission_id
+                        .clone_from(&reply.submission_id);
+                }
+            }
+            Ok(_) => self.reminder_records.clock = None,
+            Err(error) if !error.outcome_unknown => self.reminder_records.clock = previous,
+            Err(_) => {}
+        }
+        Some(result)
     }
 
+    /// The counter is never rewound: a fresh send must not reuse a runner key.
+    /// The namespace separates it from old ids based on notices or views.
     fn reserve_reminder_id(&mut self, kind: &str) -> Option<String> {
         self.reminder_counter = self.reminder_counter.checked_add(1)?;
         Some(format!("{kind}:counter:{}", self.reminder_counter))

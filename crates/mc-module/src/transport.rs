@@ -1391,6 +1391,20 @@ impl RunnerClient for SubcRunnerClient {
         .await
     }
 
+    async fn retract_own_send(
+        &self,
+        session: &SessionRef,
+        request: cortexkit_role_llm_runner::retract::RetractRequest,
+    ) -> Result<cortexkit_role_llm_runner::retract::RetractReply, ClientError> {
+        self.call(
+            session,
+            LLM_RUNNER_ROLE,
+            cortexkit_role_llm_runner::ops::SESSION_RETRACT,
+            &request,
+        )
+        .await
+    }
+
     async fn send_child(
         &self,
         child: &Child,

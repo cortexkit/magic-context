@@ -1593,14 +1593,17 @@ fn with_moved_to(context_db: &std::path::Path, source: &Chat, mut refusal: Refus
     refusal
 }
 
-/// `move.check`: hold both names against other movers, read the list, and
-/// report every obstacle the mover would meet, writing nothing.
+/// `move.check`: hold both names against other movers, withdraw pending notes
+/// from the idle source chat, then inspect the list without writing move rows.
 async fn check<C>(module: &Module<C>, params: MoveParams, owner: u64) -> Outcome
 where
     C: RunnerClient + Router + Send + Sync + 'static,
 {
     let started = Instant::now();
     let _hold = hold(module, &params, SwitchKind::Check, owner).await?;
+    module
+        .retract_idle_sends(&params.source.session_ref())
+        .await;
     let request = read_list(module, &params).await?;
     let (context_db, sessions_db) = module.store_paths().ok_or_else(store_unavailable)?;
     let switch_id = params.switch_id.clone();

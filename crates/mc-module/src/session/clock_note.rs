@@ -20,17 +20,13 @@ impl Session {
         let Some(modes) = client.clock_note_delivery(&self.key).await else {
             return;
         };
-        let Some(send_id) = self.next_reminder_id(crate::clock_note::KIND) else {
+        let Some(reply) = self
+            .dispatch_clock_note(client, modes, now_ms, now_ms.saturating_add(interval_ms))
+            .await
+        else {
             return;
         };
-        let request = SendRequest::template(
-            send_id,
-            &DeliveryOrder::new(modes)
-                .with_dedupe_key(crate::clock_note::KIND)
-                .with_expires_at_ms(now_ms.saturating_add(interval_ms))
-                .with_template(crate::clock_note::note(now_ms)),
-        );
-        match client.send(&self.key, request).await {
+        match reply {
             Ok(_) => self.clock_note.last_sent_ms = Some(now_ms),
             Err(error) if crate::clock_note::plan_lacks_template(&error) => {
                 tracing::info!(

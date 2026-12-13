@@ -14,8 +14,11 @@ use cortexkit_role_compaction::{
     view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest},
 };
 use cortexkit_role_llm_runner::{
+    delivery_order::Mode,
+    retract::{RetractReply, RetractRequest},
     run::{RunResult, RunResultRequest},
     send::{SendReply, SendRequest},
+    send_status::SendStatusRequest,
 };
 use serde_json::json;
 
@@ -33,6 +36,7 @@ struct Client {
     read_delay: Mutex<Duration>,
     /// Transcript reads fail, as when the runner went away.
     fail_reads: Mutex<bool>,
+    notes: Mutex<Notes>,
 }
 
 fn cursor(entry: &Entry) -> Cursor {
@@ -77,8 +81,28 @@ impl RunnerClient for Client {
         answer.applied_by = answer.view.as_ref().map(|_| crate::MODULE_ID.to_owned());
         Ok(answer)
     }
-    async fn send(&self, _: &SessionRef, _: SendRequest) -> Result<SendReply, ClientError> {
-        Err(ClientError::new("no summarizer in these tests"))
+    async fn send(&self, _: &SessionRef, request: SendRequest) -> Result<SendReply, ClientError> {
+        self.notes.lock().unwrap().send(request)
+    }
+    async fn clock_note_delivery(&self, _: &SessionRef) -> Option<Vec<Mode>> {
+        self.notes.lock().unwrap().modes.clone()
+    }
+    async fn send_status_available(&self, _: &SessionRef) -> Option<bool> {
+        Some(self.notes.lock().unwrap().modes.is_some())
+    }
+    async fn send_status(
+        &self,
+        _: &SessionRef,
+        request: SendStatusRequest,
+    ) -> Result<SendReply, ClientError> {
+        self.notes.lock().unwrap().status(request)
+    }
+    async fn retract_own_send(
+        &self,
+        key: &SessionRef,
+        request: RetractRequest,
+    ) -> Result<RetractReply, ClientError> {
+        self.notes.lock().unwrap().retract(key, request)
     }
     async fn send_child(&self, _: &Child, _: SendRequest) -> Result<SendReply, ClientError> {
         Err(ClientError::new("no child"))
@@ -586,14 +610,7 @@ async fn report_run_end(f: &Fixture) {
         .client()
         .ends
         .wake(None, &crate::agent_data::source::session_ref(f.key()));
-    assert_eq!(
-        woke,
-        if f.setup.preset == "worker" {
-            crate::run_ends::Woke::Waits(1)
-        } else {
-            crate::run_ends::Woke::Nobody
-        }
-    );
+    assert_eq!(woke, crate::run_ends::Woke::Waits(1));
     // Wait for the worker to handle the queued run-end job before measuring.
     f.module.idle_foreground(f.key()).await.unwrap();
 }
@@ -613,6 +630,10 @@ async fn quiet_a_worker_session_is_freed_a_minute_after_its_run_ended() {
 
 #[path = "quiet_worker_review_tests.rs"]
 mod quiet_worker_review_tests;
+
+#[path = "session/idle_send_tests.rs"]
+mod idle_send_tests;
+use idle_send_tests::Notes;
 
 #[tokio::test(start_paused = true)]
 async fn quiet_a_head_session_waits_its_whole_quiet_time_after_its_run_ended() {

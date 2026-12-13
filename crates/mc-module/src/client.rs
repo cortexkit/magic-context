@@ -7,6 +7,7 @@ use std::future::Future;
 
 use cortexkit_role_compaction::read::{ReadPage, ReadRequest, SessionRef};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
+use cortexkit_role_llm_runner::retract::{RetractReply, RetractRequest};
 use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest, RunStatus, RunStatusRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 use cortexkit_role_llm_runner::send_status::{SendStatusReply, SendStatusRequest};
@@ -301,6 +302,14 @@ pub trait RunnerClient: Send + Sync + 'static {
         _request: SendStatusRequest,
     ) -> impl Future<Output = Result<SendStatusReply, ClientError>> + Send {
         async { Err(ClientError::new("session.send_status is not served here")) }
+    }
+    /// Withdraw this module's own pending send on the same route as `session.send`.
+    fn retract_own_send(
+        &self,
+        _session: &SessionRef,
+        _request: RetractRequest,
+    ) -> impl Future<Output = Result<RetractReply, ClientError>> + Send {
+        async { Err(ClientError::new("session.retract is not served here")) }
     }
     /// `session.send` on a child's route: it starts a summarizer run.
     fn send_child(

@@ -195,6 +195,7 @@ where
                     let module = module.clone();
                     let work = (params.switch_id.clone(), Op::Wrapup);
                     tokio::spawn(async move {
+                        module.retract_idle_sends(&key).await;
                         let outcome = match module.switch_wrapup(&key).await {
                             Err(_) => Err(Refusal::new(
                                 "internal",

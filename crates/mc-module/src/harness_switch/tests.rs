@@ -32,6 +32,8 @@ mod cold_wrapup_command_tests;
 mod first_call_tests;
 #[path = "holds_and_cleanup_tests.rs"]
 mod holds_and_cleanup_tests;
+#[path = "idle_send_tests.rs"]
+mod idle_send_tests;
 #[path = "owner_end_tests.rs"]
 mod owner_end_tests;
 #[path = "retire_tests.rs"]
@@ -97,6 +99,7 @@ struct Lists {
     selects_open: watch::Sender<bool>,
     /// When installed, let the summary reach the child send and report its scope.
     child_scope: Mutex<Option<tokio::sync::oneshot::Sender<Result<String, ClientError>>>>,
+    idle_sends: Mutex<idle_send_tests::Recorded>,
 }
 
 impl Default for Lists {
@@ -119,6 +122,7 @@ impl Default for Lists {
             selects: AtomicUsize::new(0),
             selects_open: watch::channel(true).0,
             child_scope: Mutex::default(),
+            idle_sends: Mutex::default(),
         }
     }
 }
@@ -126,6 +130,26 @@ impl Default for Lists {
 struct Runner(Arc<Lists>);
 
 impl RunnerClient for Runner {
+    async fn send_status_available(&self, _: &SessionRef) -> Option<bool> {
+        Some(self.0.idle_sends.lock().unwrap().enabled)
+    }
+
+    async fn send_status(
+        &self,
+        key: &SessionRef,
+        request: cortexkit_role_llm_runner::send_status::SendStatusRequest,
+    ) -> Result<SendReply, ClientError> {
+        self.0.idle_sends.lock().unwrap().status(key, request)
+    }
+
+    async fn retract_own_send(
+        &self,
+        key: &SessionRef,
+        request: cortexkit_role_llm_runner::retract::RetractRequest,
+    ) -> Result<cortexkit_role_llm_runner::retract::RetractReply, ClientError> {
+        self.0.idle_sends.lock().unwrap().retract(key, request)
+    }
+
     async fn harness_move_list_page(
         &self,
         _: &SessionRef,
