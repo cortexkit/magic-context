@@ -668,7 +668,7 @@ impl Session {
         if self.index.entries().is_empty() {
             return;
         }
-        let edited = self.edited(None);
+        let edited = self.edited(self.cut);
         let context = lanes::Context {
             index: &self.index,
             edited: &edited,
@@ -680,7 +680,10 @@ impl Session {
             lanes::default_protected_tokens(pass::usable_window(&self.conditions))
         });
         let protected_from = lanes::protected_cutoff(&context, floor);
-        let measurement = nudges::measure(&context, protected_from, &self.queued, self.cut);
+        // A published summary may be waiting for a rebuild to move the cut.
+        // Its raw messages still take up space, but there is no need to stamp them.
+        let covered_through = self.cut.max(self.summarized_through());
+        let measurement = nudges::measure(&context, protected_from, &self.queued, covered_through);
         let turns = self.pruned_turns + nudges::person_turns(self.index.entries());
         let before = self.nudges.cadence();
         let reminders = self.nudges.decide(&measurement, rebuilt, turns, cut_moved);

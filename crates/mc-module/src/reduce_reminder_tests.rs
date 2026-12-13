@@ -5,6 +5,7 @@ use cortexkit_role_compaction::tokens::PartTokens;
 use cortexkit_role_llm_runner::attribution::host_frames::{
     CLAUDE_CODE_MID_TURN, CLAUDE_CODE_MID_TURN_HEAD, CLAUDE_CODE_MID_TURN_TAIL,
 };
+use cortexkit_role_llm_runner::delivery_order::PartRef;
 use serde_json::json;
 
 fn candidate(role: Role, body: PartBody, count: PartTokens) -> Entry {
@@ -164,7 +165,7 @@ async fn ctx_reduce_empty_provider_framing() {
 }
 
 #[tokio::test]
-async fn ctx_reduce_before_cut_rejects_the_whole_call() {
+async fn ctx_reduce_with_only_tags_before_cut_still_errors() {
     let (mut session, client, _, _, _) = fixture();
     transcript(&mut session, read());
     session.cut = Some(2);
@@ -174,15 +175,96 @@ async fn ctx_reduce_before_cut_rejects_the_whole_call() {
         "Error: Conflicting operations — §2§ is from before compaction.",
     )
     .await;
+    assert_not_measured(&session);
+}
+
+#[tokio::test]
+async fn ctx_reduce_stamps_current_tags_and_reports_an_archived_tag() {
+    let (mut session, client, _, _, _) = fixture();
+    session.cut = Some(2);
+    session.index = Index::starting_at(3);
+    session.index.extend([text(3, "more work")]);
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(Ok(ReadPage::new(vec![read()], Head::new())));
+
     assert_eq!(
         session
             .ctx_reduce(&client, &json!({"drop":"2,3"}))
             .await
             .unwrap(),
-        "Error: Conflicting operations — §2§ is from before compaction."
+        "1 tag stamped.\nSkipped (already summarized): §2§."
+    );
+    assert_eq!(session.queued, [("more work".into(), "p".into())].into());
+    assert!(session.nudges.grace_pending);
+}
+
+#[tokio::test]
+async fn ctx_reduce_with_stale_and_unknown_tags_still_queues_nothing() {
+    let (mut session, client, _, _, _) = fixture();
+    transcript(&mut session, read());
+    session.cut = Some(2);
+
+    assert_eq!(
+        session
+            .ctx_reduce(&client, &json!({"drop":"2,3,999"}))
+            .await
+            .unwrap(),
+        "Error: Unknown tag(s) §999§. Check available tags in conversation."
     );
     assert!(session.queued.is_empty());
-    assert_not_measured(&session);
+    assert!(!session.nudges.grace_pending);
+}
+
+#[tokio::test]
+async fn reminder_after_a_cut_counts_and_names_only_unsummarized_outputs() {
+    let (mut session, client, _, _, settings) = fixture();
+    session.features.summarizer = true;
+    let mut entries = reminder_delivery_tests::ceiling_transcript();
+    // The cut covers m2, while a later publication covers m3 but has not
+    // moved the cut yet. Both still have parts in the index.
+    entries[1].parts[0].tokens = Some(PartTokens::tool(1, 200_000));
+    entries[3].parts[0].tokens = Some(PartTokens::tool(1, 60_000));
+    let tail_body = PartBody::Tool(ToolPart::new(
+        "c7",
+        "read",
+        json!({}),
+        ToolStatus::Completed,
+    ));
+    let mut tail = Part::new("p", tail_body).with_tag(7);
+    tail.tokens = Some(PartTokens::tool(1, 1_000));
+    entries.push(Entry::new(7, "m7", Role::Assistant, 7, vec![tail]));
+    session.index.extend_counted(entries, Some("test"));
+    session.cut = Some(2);
+    session.summaries.extend([
+        StoredCompartment {
+            sequence: 0,
+            start_message: 1,
+            end_message: 2,
+            end_message_id: "m2".into(),
+            ..Default::default()
+        },
+        StoredCompartment {
+            sequence: 1,
+            start_message: 3,
+            end_message: 3,
+            end_message_id: "m3".into(),
+            ..Default::default()
+        },
+    ]);
+
+    session.remind(&client, &settings, false, false).await;
+
+    let sent = client.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let template = sent[0].delivery_order().unwrap().unwrap().template.unwrap();
+    assert_eq!(template.slots["tokens_k"], 60);
+    assert_eq!(template.slots["count"], 1);
+    assert_eq!(template.slots["tag0"], json!(PartRef::new("m4", "p")));
+    assert!(!template.slots.contains_key("tag1"));
+    assert_eq!(template.id, "mc.ctx_reduce.ceiling.n0.h1.v3");
 }
 
 #[tokio::test]

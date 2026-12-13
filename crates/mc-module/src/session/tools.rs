@@ -779,8 +779,9 @@ impl Session {
         let mut stamped = 0;
         let mut self_stamps = 0;
         let mut skipped = Vec::new();
-        let mut conflicts = Vec::new();
+        let mut summarized = Vec::new();
         let mut selected = Vec::new();
+        let requested = tags.len();
         for tag in tags {
             let (entry, part) = find(tag).expect("all tags resolved");
             match reduce::classify_stamp(
@@ -798,12 +799,14 @@ impl Session {
                 reduce::Stamp::AcknowledgeOnly => stamped += 1,
                 reduce::Stamp::Skip(reason) => skipped.push(format!("§{tag}§ {reason}")),
                 reduce::Stamp::SelfCall => self_stamps += 1,
-                reduce::Stamp::BeforeCut => {
-                    conflicts.push(format!("§{tag}§ is from before compaction"))
-                }
+                reduce::Stamp::BeforeCut => summarized.push(tag),
             }
         }
-        if !conflicts.is_empty() {
+        if !summarized.is_empty() && summarized.len() == requested {
+            let conflicts = summarized
+                .iter()
+                .map(|tag| format!("§{tag}§ is from before compaction"))
+                .collect::<Vec<_>>();
             return Ok(format!(
                 "Error: Conflicting operations — {}.",
                 conflicts.join("; ")
@@ -831,6 +834,12 @@ impl Session {
             answer =
                 "All requested tags were already queued or processed. No new action is needed."
                     .into();
+        }
+        if !summarized.is_empty() {
+            answer.push_str(&format!(
+                "\nSkipped (already summarized): {}.",
+                list(&summarized)
+            ));
         }
         Ok(answer)
     }

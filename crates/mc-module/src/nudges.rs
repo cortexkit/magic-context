@@ -442,12 +442,12 @@ impl Measurement {
 
 /// Measure what the model sees. `protected_from` is the lowest tag of the
 /// protected tail, `queued` the parts the model already asked to drop, and
-/// `cut` the last ordinal already covered by compaction.
+/// `covered_through` the last ordinal covered by the cut or a published summary.
 pub fn measure(
     context: &Context,
     protected_from: Option<u64>,
     queued: &BTreeSet<PartKey>,
-    cut: Option<u64>,
+    covered_through: Option<u64>,
 ) -> Measurement {
     let _timing = crate::notice_cost_timing::span("nudges.measure");
     let protected_tools = lanes::protected_tool_parts(context.index, context.protected_tools);
@@ -488,7 +488,7 @@ pub fn measure(
                 continue;
             }
             let Stamp::Queue(key) =
-                reduce::classify_stamp(entry, part, cut, first, covered, queued)
+                reduce::classify_stamp(entry, part, covered_through, first, covered, queued)
             else {
                 continue;
             };
