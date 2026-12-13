@@ -3309,13 +3309,24 @@ impl Handler {
     /// An op on a route ck-mc bound, received at `Instant::now()`.
     #[cfg(test)]
     pub(crate) async fn dispatch(&self, channel: u16, body: &[u8]) -> Result<Vec<u8>, Refusal> {
-        self.dispatch_at(channel, body, Instant::now(), None, &mut None)
+        self.dispatch_at(channel, body, Instant::now(), None).await
+    }
+
+    #[cfg(test)]
+    async fn dispatch_at(
+        &self,
+        channel: u16,
+        body: &[u8],
+        arrived: Instant,
+        handle: Option<&subc_client_rs::ModuleHandle>,
+    ) -> Result<Vec<u8>, Refusal> {
+        self.dispatch_at_with_timing(channel, body, arrived, handle, &mut None)
             .await
     }
 
     /// An op on a route ck-mc bound, received at `arrived`: a tool call's
     /// steps are timed from then ([`crate::tool_timing`]).
-    async fn dispatch_at(
+    async fn dispatch_at_with_timing(
         &self,
         channel: u16,
         body: &[u8],
@@ -4537,7 +4548,7 @@ impl Handler {
         } else if let Some(caller) = caller {
             self.app(ctx, body, caller).await
         } else {
-            self.dispatch_at(
+            self.dispatch_at_with_timing(
                 ctx.route_handle().channel,
                 body,
                 arrived,
