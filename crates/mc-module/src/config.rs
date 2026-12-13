@@ -441,9 +441,9 @@ fn keeper_projects(dreamer: Option<&Value>) -> Option<Vec<String>> {
 /// warning and the default applies.
 fn keeper_apply_min_confidence(dreamer: Option<&Value>) -> u64 {
     let default = crate::dreamer::engine::DEFAULT_KEEPER_APPLY_MIN_CONFIDENCE;
-    let Some(value) = dreamer.and_then(|dreamer| {
-        dreamer.pointer("/tasks/keeper/apply_min_confidence")
-    }) else {
+    let Some(value) =
+        dreamer.and_then(|dreamer| dreamer.pointer("/tasks/keeper/apply_min_confidence"))
+    else {
         return default;
     };
     match integer(value).filter(|confidence| *confidence <= 101) {

@@ -176,8 +176,7 @@ fn policy(listed: &dyn Fn(&str) -> bool) -> Policy<'_> {
         listed,
         today: today(),
         now: NOW,
-        apply_min_confidence:
-            crate::dreamer::engine::Settings::default().apply_min_confidence,
+        apply_min_confidence: crate::dreamer::engine::Settings::default().apply_min_confidence,
     }
 }
 
@@ -291,11 +290,7 @@ fn apply_min_confidence_defaults_to_90() {
 fn apply_min_confidence_101_proposes_every_row_changing_verdict() {
     let f = Fixture::new();
     for id in 1..=6 {
-        f.memory(
-            id,
-            "swe:architecture",
-            &format!("Memory text {id}."),
-        );
+        f.memory(id, "swe:architecture", &format!("Memory text {id}."));
     }
     let key = f.start(
         63,
@@ -334,11 +329,7 @@ fn apply_min_confidence_101_proposes_every_row_changing_verdict() {
 fn apply_min_confidence_95_splits_at_the_threshold() {
     let f = Fixture::new();
     for id in 1..=3 {
-        f.memory(
-            id,
-            "swe:architecture",
-            &format!("Memory text {id}."),
-        );
+        f.memory(id, "swe:architecture", &format!("Memory text {id}."));
     }
     let key = f.start(
         64,

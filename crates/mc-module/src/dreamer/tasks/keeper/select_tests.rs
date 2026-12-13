@@ -317,8 +317,8 @@ fn finalization_keeps_backoff_and_the_end_condition_across_verdicts() {
                 today: date,
                 now: noon(date),
                 reader: &f.reader,
-                apply_min_confidence:
-                    crate::dreamer::engine::Settings::default().apply_min_confidence,
+                apply_min_confidence: crate::dreamer::engine::Settings::default()
+                    .apply_min_confidence,
             },
         )
         .unwrap();

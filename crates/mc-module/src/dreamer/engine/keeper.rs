@@ -145,8 +145,7 @@ impl Engine {
             let branches = read()
                 .and_then(|settings| settings.branches.get(&saved.project).cloned())
                 .unwrap_or_default();
-            let apply_min_confidence =
-                self.keeper_apply_min_confidence(&Settings::default());
+            let apply_min_confidence = self.keeper_apply_min_confidence(&Settings::default());
             finalize::session(
                 db,
                 &saved.key,
@@ -308,8 +307,7 @@ impl Engine {
             .await?;
             if session_end.started {
                 let now = now_ms();
-                let apply_min_confidence =
-                    self.keeper_apply_min_confidence(work.settings);
+                let apply_min_confidence = self.keeper_apply_min_confidence(work.settings);
                 finalize::session(
                     work.db,
                     &key,
