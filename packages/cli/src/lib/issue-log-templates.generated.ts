@@ -3384,6 +3384,7 @@ const TEMPLATE_DATA = [
 "ck-mc: session: loading state failed",
 "ck-mc: turn two: released held facts",
 "ck-mc: upkeep finished for a project",
+"ck-mc: using routed run token limits",
 "compartment agent: finalizer failed:",
 "could not read legacy import history",
 "ctx_reduce served record not written",
