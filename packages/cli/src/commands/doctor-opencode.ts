@@ -244,6 +244,7 @@ export function checkConfiguredVariantCatalog(
             maxBuffer: 16 * 1024 * 1024,
         }),
     projectDir = process.cwd(),
+    sleepSync: (ms: number) => void = defaultCatalogRetrySleep,
 ): void {
     const configured: Array<{ agent: string; model: string; variant: string }> = [];
     const models: Array<{ agent: string; model: string; fallback: boolean }> = [];
@@ -278,15 +279,52 @@ export function checkConfiguredVariantCatalog(
                 ? ["api", "model.list", "--param", `directory=${projectDir}`]
                 : ["models", "--verbose"];
         const guidance = `opencode ${command.join(" ")}`;
-        const result = run(command, tempRoot);
-        const catalog =
+        let result = run(command, tempRoot);
+        let catalog =
             hostGeneration === "v2"
                 ? parseOpenCodeV2ModelCatalog(result.stdout ?? "")
                 : parseOpenCodeModelCatalog(result.stdout ?? "");
+        if (
+            hostGeneration === "v2" &&
+            !result.error &&
+            result.status === 0 &&
+            catalog.length === 0 &&
+            isEmptyOpenCodeV2ModelListOutput(result.stdout ?? "")
+        ) {
+            // OpenCode 2 can answer model.list with an empty list while its
+            // catalog is still loading, even though the service is running.
+            // Re-read up to two more times about a second apart before
+            // reporting: two one-second pauses keep this wait under about
+            // three seconds on top of the reads themselves.
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+                sleepSync(1000);
+                result = run(command, tempRoot);
+                catalog = parseOpenCodeV2ModelCatalog(result.stdout ?? "");
+                if (
+                    result.error ||
+                    result.status !== 0 ||
+                    catalog.length > 0 ||
+                    !isEmptyOpenCodeV2ModelListOutput(result.stdout ?? "")
+                ) {
+                    break;
+                }
+            }
+        }
         if (result.error || result.status !== 0 || catalog.length === 0) {
-            warn(
-                `Could not verify configured hidden-agent models and variants: this OpenCode host did not provide a readable model catalog. ${hostGeneration === "v2" ? "Start the background service with opencode service start, then check" : "Check"} ${guidance}.`,
-            );
+            if (
+                hostGeneration === "v2" &&
+                !result.error &&
+                result.status === 0 &&
+                isEmptyOpenCodeV2ModelListOutput(result.stdout ?? "")
+            ) {
+                warn(
+                    "Could not verify configured hidden-agent models and variants: OpenCode returned an empty model list; it may still be loading its catalog. Run doctor again in a minute.",
+                );
+            } else {
+                warn(
+                    `Could not verify configured hidden-agent models and variants: this OpenCode host did not provide a readable model catalog. ${hostGeneration === "v2" ? "Start the background service with opencode service start, then check" : "Check"} ${guidance}.`,
+                );
+            }
             return;
         }
         // Nothing else reports this before a run: the historian or dreamer just
@@ -311,36 +349,65 @@ export function checkConfiguredVariantCatalog(
     }
 }
 
-export function parseOpenCodeV2ModelCatalog(
-    output: string,
-): ReturnType<typeof parseOpenCodeModelCatalog> {
+/**
+ * Blocking pause between model catalog re-reads. A parameter on the
+ * catalog check so tests can observe the wait without sleeping.
+ */
+function defaultCatalogRetrySleep(ms: number): void {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Rows of an OpenCode 2 `model.list` reply, or null when the reply does not
+ * parse as a model list at all. Sharing this shape with the catalog parser
+ * below keeps "parsed but empty" (a catalog that may still be loading)
+ * distinct from "unreadable" (a reply the check cannot use).
+ */
+function openCodeV2ModelListRows(output: string): unknown[] | null {
     try {
         const payload: unknown = JSON.parse(output);
         const rows =
             payload && typeof payload === "object" && "data" in payload
                 ? (payload as { data: unknown }).data
                 : payload;
-        if (!Array.isArray(rows)) return [];
-        return rows.flatMap((row) => {
-            if (!row || typeof row !== "object") return [];
-            const model = row as Record<string, unknown>;
-            if (
-                typeof model.providerID !== "string" ||
-                typeof model.id !== "string" ||
-                !Array.isArray(model.variants)
-            )
-                return [];
-            const variants: Record<string, unknown> = {};
-            for (const variant of model.variants) {
-                if (variant && typeof variant === "object" && typeof variant.id === "string") {
-                    variants[variant.id] = variant;
-                }
-            }
-            return [{ providerID: model.providerID, id: model.id, variants }];
-        });
+        return Array.isArray(rows) ? rows : null;
     } catch {
-        return [];
+        return null;
     }
+}
+
+/**
+ * Whether a v2 `model.list` reply parsed fine but listed no models. Only
+ * this case is re-read: anything that does not parse keeps the
+ * unreadable-catalog warning with the service hint.
+ */
+function isEmptyOpenCodeV2ModelListOutput(output: string): boolean {
+    const rows = openCodeV2ModelListRows(output);
+    return rows !== null && rows.length === 0;
+}
+
+export function parseOpenCodeV2ModelCatalog(
+    output: string,
+): ReturnType<typeof parseOpenCodeModelCatalog> {
+    const rows = openCodeV2ModelListRows(output);
+    if (!rows) return [];
+    return rows.flatMap((row) => {
+        if (!row || typeof row !== "object") return [];
+        const model = row as Record<string, unknown>;
+        if (
+            typeof model.providerID !== "string" ||
+            typeof model.id !== "string" ||
+            !Array.isArray(model.variants)
+        )
+            return [];
+        const variants: Record<string, unknown> = {};
+        for (const variant of model.variants) {
+            if (variant && typeof variant === "object" && typeof variant.id === "string") {
+                variants[variant.id] = variant;
+            }
+        }
+        return [{ providerID: model.providerID, id: model.id, variants }];
+    });
 }
 
 export function parseOpenCodeModelCatalog(output: string): Array<{
