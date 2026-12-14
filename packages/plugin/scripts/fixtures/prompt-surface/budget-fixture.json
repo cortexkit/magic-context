@@ -105,8 +105,8 @@
         "tokens": 187
       },
       "ctx_note": {
-        "chars": 1276,
-        "tokens": 296
+        "chars": 1344,
+        "tokens": 311
       },
       "ctx_memory": {
         "chars": 891,
@@ -116,9 +116,9 @@
         "chars": 566,
         "tokens": 134
       },
-      "totalTokens": 867
+      "totalTokens": 882
     },
-    "builtInProviderVisibleTotal": 4297
+    "builtInProviderVisibleTotal": 4312
   },
   "mutableProseBaseline": 3430,
   "integerLightCeiling": 2100,

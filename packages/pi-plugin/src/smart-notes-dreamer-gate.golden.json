@@ -2,19 +2,19 @@
 	"note": "Per case of smart-notes-dreamer-gate.fixture.ts (piGateCases order): digests (first 16 hex of SHA-256) of ctx_note and of every other registered tool, rendered with pre-dreamer-gate smart-note behavior. The schema refresh requires ctx_memory action/content/category/ids and ctx_note action/content/note_ids, permits empty note_ids arrays, and updates their full/light parameter descriptions. Regenerate without applying the dreamer gate, and independently review byte differences before replacing pins.",
 	"cases": [
 		{
-			"note": "eac52ebc6eed42e6",
+			"note": "ddb65f1c1eb77c97",
 			"other": "1ba1c28ff66f0526"
 		},
 		{
-			"note": "eac52ebc6eed42e6",
+			"note": "ddb65f1c1eb77c97",
 			"other": "c897cb2b81ac34a8"
 		},
 		{
-			"note": "eac52ebc6eed42e6",
+			"note": "ddb65f1c1eb77c97",
 			"other": "b9a3cce343f6f118"
 		},
 		{
-			"note": "eac52ebc6eed42e6",
+			"note": "ddb65f1c1eb77c97",
 			"other": "8380e1bcd02c51a0"
 		},
 		{
@@ -34,19 +34,19 @@
 			"other": "e42a956bb5bb381f"
 		},
 		{
-			"note": "eac52ebc6eed42e6",
+			"note": "ddb65f1c1eb77c97",
 			"other": "1ba1c28ff66f0526"
 		},
 		{
-			"note": "eac52ebc6eed42e6",
+			"note": "ddb65f1c1eb77c97",
 			"other": "c897cb2b81ac34a8"
 		},
 		{
-			"note": "eac52ebc6eed42e6",
+			"note": "ddb65f1c1eb77c97",
 			"other": "b9a3cce343f6f118"
 		},
 		{
-			"note": "eac52ebc6eed42e6",
+			"note": "ddb65f1c1eb77c97",
 			"other": "8380e1bcd02c51a0"
 		},
 		{
@@ -66,19 +66,19 @@
 			"other": "e42a956bb5bb381f"
 		},
 		{
-			"note": "eac52ebc6eed42e6",
+			"note": "ddb65f1c1eb77c97",
 			"other": "1ba1c28ff66f0526"
 		},
 		{
-			"note": "eac52ebc6eed42e6",
+			"note": "ddb65f1c1eb77c97",
 			"other": "c897cb2b81ac34a8"
 		},
 		{
-			"note": "eac52ebc6eed42e6",
+			"note": "ddb65f1c1eb77c97",
 			"other": "b9a3cce343f6f118"
 		},
 		{
-			"note": "eac52ebc6eed42e6",
+			"note": "ddb65f1c1eb77c97",
 			"other": "8380e1bcd02c51a0"
 		},
 		{
@@ -98,19 +98,19 @@
 			"other": "e42a956bb5bb381f"
 		},
 		{
-			"note": "eac52ebc6eed42e6",
+			"note": "ddb65f1c1eb77c97",
 			"other": "1ba1c28ff66f0526"
 		},
 		{
-			"note": "eac52ebc6eed42e6",
+			"note": "ddb65f1c1eb77c97",
 			"other": "c897cb2b81ac34a8"
 		},
 		{
-			"note": "eac52ebc6eed42e6",
+			"note": "ddb65f1c1eb77c97",
 			"other": "b9a3cce343f6f118"
 		},
 		{
-			"note": "eac52ebc6eed42e6",
+			"note": "ddb65f1c1eb77c97",
 			"other": "8380e1bcd02c51a0"
 		},
 		{
@@ -130,19 +130,19 @@
 			"other": "e42a956bb5bb381f"
 		},
 		{
-			"note": "ef35bf74bcb98454",
+			"note": "c36b321864871b10",
 			"other": "1ba1c28ff66f0526"
 		},
 		{
-			"note": "ef35bf74bcb98454",
+			"note": "c36b321864871b10",
 			"other": "c897cb2b81ac34a8"
 		},
 		{
-			"note": "ef35bf74bcb98454",
+			"note": "c36b321864871b10",
 			"other": "b9a3cce343f6f118"
 		},
 		{
-			"note": "ef35bf74bcb98454",
+			"note": "c36b321864871b10",
 			"other": "8380e1bcd02c51a0"
 		},
 		{
@@ -162,19 +162,19 @@
 			"other": "e42a956bb5bb381f"
 		},
 		{
-			"note": "ef35bf74bcb98454",
+			"note": "c36b321864871b10",
 			"other": "1ba1c28ff66f0526"
 		},
 		{
-			"note": "ef35bf74bcb98454",
+			"note": "c36b321864871b10",
 			"other": "c897cb2b81ac34a8"
 		},
 		{
-			"note": "ef35bf74bcb98454",
+			"note": "c36b321864871b10",
 			"other": "b9a3cce343f6f118"
 		},
 		{
-			"note": "ef35bf74bcb98454",
+			"note": "c36b321864871b10",
 			"other": "8380e1bcd02c51a0"
 		},
 		{
