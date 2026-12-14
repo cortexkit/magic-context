@@ -28,6 +28,7 @@ import { isOmpDumpContext } from "./omp-diagnostic-context";
 import {
 	isOmpAdvisorRequest,
 	isOmpSideContext,
+	isOmpStepSummaryRequest,
 	isOmpUnmanagedCaptureRequest,
 	piWithoutOmpJuice,
 } from "./omp-request-kind";
@@ -710,6 +711,9 @@ export function registerPiGuardedContext(
 		// to detect changes; matching requests never read/hash session history.
 		pi.on("before_provider_request", (event, ctx) => {
 			const payload = (event as { payload?: unknown }).payload;
+			// Captions belong to a tool step, not to the session's managed request.
+			// Let them through before reading or changing the operation they overlap.
+			if (isOmpStepSummaryRequest(payload)) return;
 			const key = operationKey(ctx);
 			// OMP's auto-learn capture agent resends the session's raw history,
 			// never prepared by a context pass, through this session's hook after
