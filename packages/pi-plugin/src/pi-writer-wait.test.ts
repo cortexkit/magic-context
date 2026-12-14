@@ -1,7 +1,8 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { loadPersistedLkgSlot } from "@magic-context/core/hooks/magic-context/lkg-persist";
 import * as sqlite from "@magic-context/core/shared/sqlite";
 import {
 	observeSqliteBusy,
@@ -28,7 +29,25 @@ import {
 
 const flush = () => new Promise<void>((complete) => setImmediate(complete));
 
-async function withWriterFixture(
+let activeWriterFixture:
+	| { name: string; cleanup: () => Promise<void> }
+	| undefined;
+
+afterEach(async () => {
+	const fixture = activeWriterFixture;
+	if (!fixture) return;
+	// Bun can time out the test without unwinding its async body.
+	const message = `Leaked Pi writer fixture from "${fixture.name}"`;
+	try {
+		await fixture.cleanup();
+	} catch (error) {
+		throw new Error(message, { cause: error });
+	}
+	throw new Error(message);
+});
+
+function testWithWriterFixture(
+	name: string,
 	run: (
 		db: ReturnType<typeof createTestDb>,
 		dir: string,
@@ -38,7 +57,15 @@ async function withWriterFixture(
 			busyTimeouts: number[];
 			release: () => Promise<void>;
 		}>,
+		signal: AbortSignal,
 	) => Promise<void>,
+) {
+	test(name, () => withWriterFixture(name, run));
+}
+
+async function withWriterFixture(
+	name: string,
+	run: Parameters<typeof testWithWriterFixture>[1],
 ) {
 	const dir = createTestTempDirFromPath(join(tmpdir(), "pi-writer-wait-"));
 	const path = join(dir, "context.db");
@@ -50,43 +77,82 @@ async function withWriterFixture(
 		| undefined;
 	let clock: ReturnType<typeof startSqliteRetryClock> | undefined;
 	let jitter: ReturnType<typeof spyOn<typeof Math, "random">> | undefined;
+	const controller = new AbortController();
+	const { signal } = controller;
+	const endForeground = Promise.withResolvers<void>();
 	const release = async () => {
 		holder?.release();
-		if (holder) expect(await holder.exited).toBe(0);
+		return holder?.exited;
 	};
+	let cleaning: Promise<void> | undefined;
+	const cleanup = () =>
+		(cleaning ??= (async () => {
+			controller.abort();
+			jitter?.mockRestore();
+			clock?.restore();
+			probeToRestore?.restore();
+			try {
+				await release();
+			} finally {
+				endForeground.resolve();
+				activeWriterFixture = undefined;
+				clearContextHandlerSession("waiter");
+				opened?.close();
+				rmSync(dir, { recursive: true, force: true });
+			}
+		})());
+	activeWriterFixture = { name, cleanup };
 	try {
 		const probe = observePiWriterAdmission(undefined, () => beforeBackoff());
 		probeToRestore = probe;
 		const db = createTestDb(path);
 		opened = db;
 		await ensurePiTagSnapshotReady(db, "waiter", new PiContextBudget(), "pass");
-		await run(db, dir, async (onWait) => {
-			beforeBackoff = onWait;
-			probe.timeouts.length = 0;
-			probe.busyTimeouts.length = 0;
-			holder = await sqlite.withSqliteTransformPass(() =>
-				startGatedSqliteWriteLocker(path),
-			);
-			clock = startSqliteRetryClock();
-			jitter = spyOn(Math, "random").mockReturnValue(0.5);
-			return {
-				clock,
-				timeouts: probe.timeouts,
-				busyTimeouts: probe.busyTimeouts,
-				release,
-			};
-		});
+		signal.throwIfAborted();
+		await run(
+			db,
+			dir,
+			async (onWait) => {
+				signal.throwIfAborted();
+				beforeBackoff = onWait;
+				probe.timeouts.length = 0;
+				probe.busyTimeouts.length = 0;
+				const locked = Promise.withResolvers<void>();
+				// Reserve against indexing until the real clock is back. The tested
+				// handlers run outside this async scope and take their own reservations.
+				const reserved = sqlite.withSqliteTransformPass(async () => {
+					signal.throwIfAborted();
+					const locker = await startGatedSqliteWriteLocker(path);
+					if (signal.aborted) {
+						locker.release();
+						await locker.exited;
+						signal.throwIfAborted();
+					}
+					holder = locker;
+					locked.resolve();
+					await endForeground.promise;
+				});
+				await Promise.race([locked.promise, reserved]);
+				signal.throwIfAborted();
+				clock = startSqliteRetryClock();
+				jitter = spyOn(Math, "random").mockReturnValue(0.5);
+				return {
+					clock,
+					timeouts: probe.timeouts,
+					busyTimeouts: probe.busyTimeouts,
+					async release() {
+						expect(await release()).toBe(0);
+					},
+				};
+			},
+			signal,
+		);
+	} catch (error) {
+		// Only timeout cleanup can abort the fixture before its body finishes.
+		// The afterEach hook has already claimed that failure for the owning test.
+		if (!signal.aborted) throw error;
 	} finally {
-		jitter?.mockRestore();
-		clock?.restore();
-		try {
-			await release();
-		} finally {
-			opened?.close();
-			probeToRestore?.restore();
-			clearContextHandlerSession("waiter");
-			rmSync(dir, { recursive: true, force: true });
-		}
+		await cleanup();
 	}
 }
 
@@ -193,8 +259,9 @@ for (const warmSnapshot of [true, false]) {
 	);
 }
 
-test("a usable Pi LKG is replayed before any backed-off writer wait", async () => {
-	await withWriterFixture(async (db, dir, start) => {
+testWithWriterFixture(
+	"a usable Pi LKG is replayed before any backed-off writer wait",
+	async (db, dir, start, signal) => {
 		const handler = install(db);
 		const raw = [userMessage("saved prefix", 1)];
 		const ctx = Object.assign(fakeContext("waiter", dir, ["u"], raw), {
@@ -205,16 +272,33 @@ test("a usable Pi LKG is replayed before any backed-off writer wait", async () =
 				maxTokens: 68000,
 			},
 			getSystemPrompt: () => "current system",
+			signal,
 		});
 		const first = await handler({ messages: structuredClone(raw) }, ctx);
-		await flush();
+		// Verify the last-known-good request was committed before taking the lock.
+		expect(loadPersistedLkgSlot(db, "waiter")?.jsonPrefix).toContain(
+			"saved prefix",
+		);
 		let backoffs = 0;
 		const lock = await start(() => {
 			backoffs++;
 			throw new Error("LKG replay entered a backed-off writer wait");
 		});
+		// Let indexing try to take its real permit in the gap between locker
+		// readiness and handler entry. If indexing wins, the pass schedules a
+		// foreground permit poll on the frozen clock before it can even try BEGIN.
+		const releaseIndex = Promise.withResolvers<void>();
+		let indexEntered = false;
+		void sqlite.withIndexChunk(sqlite.indexCoordinationInput(), () => {
+			indexEntered = true;
+			return releaseIndex.promise;
+		});
 		const attempt = handler({ messages: structuredClone(raw) }, ctx);
+		releaseIndex.resolve();
 		const replay = await attempt.catch((error: unknown) => error);
+		// The fixture discards the contender's virtual poll when it restores the
+		// clock. The contender never owned the permit or opened a connection.
+		expect(indexEntered).toBe(false);
 		expect(lock.busyTimeouts).toEqual([25]);
 		expect(backoffs).toBe(0);
 		expect(replay).toEqual(first);
@@ -222,8 +306,8 @@ test("a usable Pi LKG is replayed before any backed-off writer wait", async () =
 		expect(await handler({ messages: structuredClone(raw) }, ctx)).toEqual(
 			first,
 		);
-	});
-});
+	},
+);
 
 test("Pi session metadata is read inside the acquired transaction, not after an empty preflight", async () => {
 	const db = createTestDb();
@@ -268,8 +352,9 @@ test("Pi session metadata is read inside the acquired transaction, not after an 
 	}
 });
 
-test("Pi writer wait yields and performs the actual managed write after release", async () => {
-	await withWriterFixture(async (db, dir, start) => {
+testWithWriterFixture(
+	"Pi writer wait yields and performs the actual managed write after release",
+	async (db, dir, start, signal) => {
 		const handler = install(db);
 		const raw = [userMessage("new turn", 1)];
 		const entered = Promise.withResolvers<void>();
@@ -277,7 +362,7 @@ test("Pi writer wait yields and performs the actual managed write after release"
 		let settled = false;
 		const pending = handler(
 			{ messages: raw },
-			fakeContext("waiter", dir, ["u"], raw),
+			Object.assign(fakeContext("waiter", dir, ["u"], raw), { signal }),
 		).finally(() => {
 			settled = true;
 		});
@@ -296,16 +381,17 @@ test("Pi writer wait yields and performs the actual managed write after release"
 		expect(lock.timeouts).toEqual([25, 25]);
 		expect(JSON.stringify(await pending)).toContain("§");
 		expect(meta.get()).toEqual({ session_id: "waiter" });
-	});
-});
+	},
+);
 
-test("Pi writer wait honours a supplied host abort signal before writes", async () => {
-	await withWriterFixture(async (db, dir, start) => {
+testWithWriterFixture(
+	"Pi writer wait honours a supplied host abort signal before writes",
+	async (db, dir, start, signal) => {
 		const handler = install(db);
 		const controller = new AbortController();
 		const raw = [userMessage("cancelled", 1)];
 		const ctx = Object.assign(fakeContext("waiter", dir, ["u"], raw), {
-			signal: controller.signal,
+			signal: AbortSignal.any([controller.signal, signal]),
 		});
 		const entered = Promise.withResolvers<void>();
 		const lock = await start(() => entered.resolve());
@@ -330,19 +416,21 @@ test("Pi writer wait honours a supplied host abort signal before writes", async 
 			JSON.stringify(
 				await handler(
 					{ messages: raw },
-					fakeContext("waiter", dir, ["u"], raw),
+					Object.assign(fakeContext("waiter", dir, ["u"], raw), { signal }),
 				),
 			),
 		).toContain("§");
-	});
-});
+	},
+);
 
-test("a superseded Pi waiter never writes or aborts the newer pass", async () => {
-	await withWriterFixture(async (db, dir, start) => {
+testWithWriterFixture(
+	"a superseded Pi waiter never writes or aborts the newer pass",
+	async (db, dir, start, signal) => {
 		const handler = install(db);
 		const older = [userMessage("abandoned old input", 1)];
 		let oldAborts = 0;
 		const oldCtx = Object.assign(fakeContext("waiter", dir, ["old"], older), {
+			signal,
 			abort: () => {
 				oldAborts++;
 			},
@@ -367,7 +455,7 @@ test("a superseded Pi waiter never writes or aborts the newer pass", async () =>
 		const newer = [userMessage("replacement input", 2)];
 		const current = handler(
 			{ messages: newer },
-			fakeContext("waiter", dir, ["new"], newer),
+			Object.assign(fakeContext("waiter", dir, ["new"], newer), { signal }),
 		);
 		void current.catch(() => {});
 		await Promise.race([newEntered.promise, current]);
@@ -395,5 +483,5 @@ test("a superseded Pi waiter never writes or aborts the newer pass", async () =>
 						!(row as { message_id: string }).message_id.startsWith("old"),
 				),
 		).toBe(true);
-	});
-});
+	},
+);
