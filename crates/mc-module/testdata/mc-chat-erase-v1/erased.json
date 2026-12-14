@@ -1,0 +1,16 @@
+{
+  "caller": "reserved:prefrontal",
+  "name": "erased",
+  "request": {
+    "method": "chat.erase",
+    "params": {
+      "harness": "broca",
+      "session": "quick-chat"
+    }
+  },
+  "response": {
+    "result": {
+      "erased": true
+    }
+  }
+}

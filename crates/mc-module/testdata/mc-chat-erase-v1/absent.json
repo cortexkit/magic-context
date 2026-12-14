@@ -1,0 +1,17 @@
+{
+  "caller": "reserved:prefrontal",
+  "name": "absent",
+  "request": {
+    "method": "chat.erase",
+    "params": {
+      "harness": "broca",
+      "session": "missing-chat"
+    }
+  },
+  "response": {
+    "result": {
+      "erased": false,
+      "reason": "absent"
+    }
+  }
+}
