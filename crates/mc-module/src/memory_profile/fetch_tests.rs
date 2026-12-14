@@ -553,9 +553,13 @@ async fn a_pack_with_a_bad_title_is_refused() {
 }
 #[tokio::test(start_paused = true)]
 async fn a_pack_with_a_version_past_the_safe_integer_is_refused() {
+    // The pin's shape is checked before anything is read, so a version
+    // past the bound is refused as a pin of another shape; a manifest
+    // carrying one is refused as `profile_schema_invalid` once read.
     let loader = loader();
     let pack = legal(|env| env["version"] = json!("9007199254740992.0.0"));
     let fake = Fake::serving(&[&pack]);
     let failed = failure(load(&loader, &fake, &pack, &[]).await);
-    assert_eq!(failed.code, "profile_schema_invalid");
+    assert_eq!(failed.code, "identity_invalid");
+    assert_eq!(fake.read_count(), 0);
 }
