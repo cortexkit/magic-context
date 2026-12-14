@@ -119,6 +119,12 @@ class MagicContextMessageIndexHeapHolder {
     >();
     readonly stalledSessions = new Map<string, Set<string>>();
     readonly reconciliationScheduledSessions = new Set<string>();
+    /**
+     * Requests dropped because a run for the session was already in flight. That run
+     * may have read the store before the request's messages landed, so the run's
+     * settle replays the request once with the source it carried.
+     */
+    readonly reconciliationRerunRequests = new Map<string, MessageReconciliationSource>();
     readonly clearAndReindexScheduledSessions = new Map<
         string,
         { source: MessageReconciliationSource }
@@ -472,10 +478,11 @@ export function scheduleReconciliation(
         return;
     }
     const epoch = getMessageIndexEpoch(sessionId);
-    if (
-        (!readMessages.getRevision && heapHolder.reconciledSessions.has(sessionId)) ||
-        heapHolder.reconciliationScheduledSessions.has(sessionId)
-    ) {
+    if (!readMessages.getRevision && heapHolder.reconciledSessions.has(sessionId)) return;
+    if (heapHolder.reconciliationScheduledSessions.has(sessionId)) {
+        // The run in flight can be past its last store read (for example, while it
+        // retires its writer), so remember this request for that run's settle.
+        heapHolder.reconciliationRerunRequests.set(sessionId, readMessages);
         return;
     }
     heapHolder.reconciliationScheduledSessions.add(sessionId);
@@ -483,6 +490,7 @@ export function scheduleReconciliation(
     scheduleAfterBootQuiet(() => {
         defer(() => {
             let appendedDuringReconciliation = false;
+            let retryScheduled = false;
             const previousSnapshot = heapHolder.reconciledSnapshots.get(sessionId);
             if (getMessageIndexEpoch(sessionId) !== epoch) return;
             void reconcileSessionIndex(db, sessionId, readMessages, epoch)
@@ -500,6 +508,7 @@ export function scheduleReconciliation(
                         return;
                     }
                     // The source could not be prepared: try again later.
+                    retryScheduled = true;
                     inRootAsyncContext(() =>
                         setTimeout(() => {
                             if (getMessageIndexEpoch(sessionId) !== epoch) return;
@@ -514,22 +523,40 @@ export function scheduleReconciliation(
                         sessionId,
                         error instanceof Error ? error.message : String(error),
                     );
-                    if (isDatabaseLockedError(error))
+                    if (isDatabaseLockedError(error)) {
+                        retryScheduled = true;
                         inRootAsyncContext(() =>
                             setTimeout(() => {
                                 if (getMessageIndexEpoch(sessionId) === epoch)
                                     scheduleReconciliation(db, sessionId, readMessages);
                             }, 1000),
                         ).unref();
+                    }
                 })
                 .finally(() => {
                     if (getMessageIndexEpoch(sessionId) !== epoch) return;
                     heapHolder.reconciliationScheduledSessions.delete(sessionId);
-                    if (appendedDuringReconciliation)
+                    // A pending retry timer reads the store afresh, which covers any
+                    // request dropped during this run.
+                    if (retryScheduled) heapHolder.reconciliationRerunRequests.delete(sessionId);
+                    else if (appendedDuringReconciliation) {
+                        heapHolder.reconciliationRerunRequests.delete(sessionId);
                         scheduleReconciliation(db, sessionId, readMessages);
+                    } else replayDroppedReconciliation(db, sessionId);
                 });
         });
     });
+}
+
+/**
+ * Replays, once, a request that was dropped while the session's previous run was in
+ * flight. A replay that finds nothing new settles without scheduling anything else.
+ */
+function replayDroppedReconciliation(db: Database, sessionId: string): void {
+    const source = heapHolder.reconciliationRerunRequests.get(sessionId);
+    if (!source) return;
+    heapHolder.reconciliationRerunRequests.delete(sessionId);
+    scheduleReconciliation(db, sessionId, source);
 }
 
 export function scheduleIncrementalIndex(
@@ -732,8 +759,12 @@ export function scheduleClearAndReindex(
                     logIndexingError(sessionId, "clear and reindex", error);
                 })
                 .finally(() => {
-                    if (ownsSchedule && getMessageIndexEpoch(sessionId) === epoch)
+                    if (ownsSchedule && getMessageIndexEpoch(sessionId) === epoch) {
                         heapHolder.reconciliationScheduledSessions.delete(sessionId);
+                        // The rebuild publishes its snapshot before it retires the writer,
+                        // and a transform in between finds this schedule still held.
+                        replayDroppedReconciliation(db, sessionId);
+                    }
                 });
         });
     });
@@ -784,6 +815,7 @@ export function clearSessionTracking(sessionId: string): void {
     heapHolder.reconciledSnapshots.delete(sessionId);
     heapHolder.stalledSessions.delete(sessionId);
     heapHolder.reconciliationScheduledSessions.delete(sessionId);
+    heapHolder.reconciliationRerunRequests.delete(sessionId);
     heapHolder.sessionLocks.delete(sessionId);
     heapHolder.activeReconcilerBuffers.delete(sessionId);
 }
@@ -827,6 +859,7 @@ export function __resetMessageIndexAsyncForTests(): void {
     heapHolder.reconciledSnapshots.clear();
     heapHolder.stalledSessions.clear();
     heapHolder.reconciliationScheduledSessions.clear();
+    heapHolder.reconciliationRerunRequests.clear();
     heapHolder.sessionLocks.clear();
     heapHolder.incrementalTimers.clear();
     heapHolder.pendingIncrementalKeys.clear();

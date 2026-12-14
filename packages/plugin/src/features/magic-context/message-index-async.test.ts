@@ -21,6 +21,7 @@ import {
     scheduleIncrementalIndex,
     scheduleReconciliation,
 } from "./message-index-async";
+import type { createMessageIndexReconciler } from "./message-index-reconcile-client";
 import { initializeDatabase } from "./storage-db";
 
 function createTestDb(): Database {
@@ -738,5 +739,182 @@ describe("message-index-async", () => {
         } finally {
             diagnostic.mockRestore();
         }
+    });
+});
+
+/**
+ * A stand-in for the off-thread writer whose first retirement waits for the test.
+ * Retirement runs after a run has published its result, which is the window the
+ * tests below use to deliver a transform's request.
+ */
+function heldRetireWorker() {
+    let enter!: () => void;
+    let release!: () => void;
+    const retiring = new Promise<void>((resolve) => {
+        enter = resolve;
+    });
+    const held = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+    let retires = 0;
+    const worker = {
+        disposed: false,
+        runs: 0,
+        begin() {
+            worker.runs++;
+        },
+        cancel() {},
+        logFallback() {},
+        async retire() {
+            if (++retires !== 1) return;
+            enter();
+            await held;
+        },
+    };
+    return { worker, retiring, release };
+}
+
+function storeSource(
+    messages: RawMessage[],
+    worker: ReturnType<typeof heldRetireWorker>["worker"],
+    readable = () => messages.length,
+) {
+    return {
+        getRevision: () => messages.length,
+        getCount: () => messages.length,
+        readPage: (_sessionId: string, after: number, limit: number, finalWatermark: number) =>
+            messages
+                .filter(
+                    (entry) =>
+                        entry.ordinal > after &&
+                        entry.ordinal <= Math.min(finalWatermark, readable()),
+                )
+                .slice(0, limit),
+        reconciliationWorker: worker as unknown as ReturnType<
+            typeof createMessageIndexReconciler
+        >,
+    };
+}
+
+const stored = (id: string, ordinal: number, text: string): RawMessage => ({
+    ...message(id, ordinal, text),
+    createdAt: ordinal,
+});
+
+/** Lets every queued timer, immediate and promise continuation run several times. */
+async function settleTurns(): Promise<void> {
+    for (let turn = 0; turn < 20; turn++)
+        await new Promise<void>((resolve) => watchdogTimeout(resolve, 0));
+}
+
+describe("message-index-async requests dropped while a run is in flight", () => {
+    let db: Database;
+
+    beforeEach(() => {
+        setBootQuietPeriodForTests(null);
+        __resetMessageIndexAsyncForTests();
+        db = createTestDb();
+    });
+
+    afterEach(() => {
+        setBootQuietPeriodForTests(null);
+        closeQuietly(db);
+        __resetMessageIndexAsyncForTests();
+    });
+
+    it("indexes a message a transform requests while a revert rebuild retires its writer", async () => {
+        const session = "rebuild-retire";
+        const messages = [stored("kept-1", 1, "kept one"), stored("kept-2", 2, "kept two")];
+        const held = heldRetireWorker();
+        const source = storeSource(messages, held.worker);
+        scheduleClearAndReindex(db, session, source);
+        await held.retiring;
+        expect(getLastIndexedOrdinal(db, session)).toBe(2);
+        messages.push(stored("replacement", 3, "replacement after revert"));
+        scheduleReconciliation(db, session, source);
+        held.release();
+        await waitUntil(queueIsEmpty);
+        expect(getLastIndexedOrdinal(db, session)).toBe(3);
+        expect(searchMessageIds(db, session, "replacement")).toEqual(["replacement"]);
+        await settleTurns();
+        expect(held.worker.runs).toBe(2);
+        expect(queueIsEmpty()).toBe(true);
+    });
+
+    it("retries after a gap when a transform asks while the catch-up retires its writer", async () => {
+        const session = "catch-up-retire";
+        const messages = [stored("first", 1, "first bytes"), stored("second", 2, "second bytes")];
+        // The host counts the second message before its row is readable.
+        let readable = 1;
+        const held = heldRetireWorker();
+        const source = storeSource(messages, held.worker, () => readable);
+        scheduleReconciliation(db, session, source);
+        await held.retiring;
+        expect(getLastIndexedOrdinal(db, session)).toBe(1);
+        readable = 2;
+        scheduleReconciliation(db, session, source);
+        held.release();
+        await waitUntil(queueIsEmpty);
+        expect(getLastIndexedOrdinal(db, session)).toBe(2);
+        expect(searchMessageIds(db, session, "second")).toEqual(["second"]);
+        await settleTurns();
+        expect(held.worker.runs).toBe(2);
+    });
+
+    it("replays a dropped request once and then settles when nothing is new", async () => {
+        const session = "quiet-replay";
+        const messages = [stored("only", 1, "only bytes")];
+        const held = heldRetireWorker();
+        const source = storeSource(messages, held.worker);
+        scheduleClearAndReindex(db, session, source);
+        await held.retiring;
+        scheduleReconciliation(db, session, source);
+        scheduleReconciliation(db, session, source);
+        held.release();
+        await waitUntil(queueIsEmpty);
+        await settleTurns();
+        expect(held.worker.runs).toBe(2);
+        expect(queueIsEmpty()).toBe(true);
+        expect(getLastIndexedOrdinal(db, session)).toBe(1);
+    });
+
+    it("forgets a dropped request when the session's tracking is cleared", async () => {
+        const session = "deleted-replay";
+        const messages = [stored("only", 1, "only bytes")];
+        const held = heldRetireWorker();
+        const source = storeSource(messages, held.worker);
+        scheduleReconciliation(db, session, source);
+        await held.retiring;
+        scheduleReconciliation(db, session, source);
+        clearSessionTracking(session);
+        held.release();
+        await settleTurns();
+        expect(held.worker.runs).toBe(1);
+        // A later run must not carry the cleared request with it.
+        scheduleReconciliation(db, session, source);
+        await waitUntil(queueIsEmpty);
+        await settleTurns();
+        expect(held.worker.runs).toBe(2);
+        expect(queueIsEmpty()).toBe(true);
+    });
+
+    it("schedules no work for a dropped request after the worker is disposed", async () => {
+        const session = "disposed-replay";
+        const messages = [stored("only", 1, "only bytes")];
+        const held = heldRetireWorker();
+        const source = storeSource(messages, held.worker);
+        scheduleClearAndReindex(db, session, source);
+        await held.retiring;
+        messages.push(stored("late", 2, "late bytes"));
+        scheduleReconciliation(db, session, source);
+        held.worker.disposed = true;
+        held.release();
+        await waitUntil(queueIsEmpty);
+        await settleTurns();
+        expect(held.worker.runs).toBe(1);
+        expect(getMessageIndexQueueHeapStats()).toMatchObject({
+            queueLength: 0,
+            activeSessionLocks: 0,
+        });
     });
 });
