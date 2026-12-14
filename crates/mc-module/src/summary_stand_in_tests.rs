@@ -238,6 +238,62 @@ async fn set_up(
 }
 
 #[tokio::test(start_paused = true)]
+async fn restart_keeps_published_summaries_when_stamping_no_longer_renders() {
+    use cortexkit_role_compaction::part::{Part, PartBody, ToolPart, ToolStatus};
+
+    let dir = scratch_dir("restart-after-stamp-render-change");
+    let stamp = |ordinal, mid| {
+        Entry::new(
+            ordinal,
+            mid,
+            Role::Assistant,
+            ordinal,
+            vec![Part::new(
+                "stamp",
+                PartBody::Tool(
+                    ToolPart::new(
+                        "stamp",
+                        "ctx_reduce",
+                        serde_json::json!({"drop":"1"}),
+                        ToolStatus::Completed,
+                    )
+                    .with_output("Queued"),
+                ),
+            )],
+        )
+    };
+    let transcript = vec![
+        text(1, "a"),
+        stamp(2, "b"),
+        text(3, "c"),
+        stamp(4, "d"),
+        text(5, "e"),
+    ];
+    // Both published summaries end on a stamp, which the old chunk renderer
+    // listed as a tool call. The runner still holds those exact entries.
+    let (mut session, client, route, setup, settings) =
+        restarted(dir.path(), &[(2, "b"), (4, "d")], None, transcript.clone());
+    let published: Vec<_> = session.summaries.iter().cloned().collect();
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+
+    let chunk = crate::summary::chunk::build_with(
+        &transcript,
+        15_000,
+        crate::summary::chunk::Lines::PerMessage,
+        session.counter(),
+    )
+    .unwrap();
+    assert!(!chunk.input.contains("TC: ctx_reduce"), "{}", chunk.input);
+    assert!(session.index_ready);
+    assert_eq!(session.cut_ordinal(), Some(4));
+    assert_eq!(
+        session.summaries.iter().cloned().collect::<Vec<_>>(),
+        published
+    );
+    assert_eq!(stored_ends(&session), [2, 4]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_refused_cut_read_with_the_saved_message_after_it_builds_views_from_inside_the_window() {
     let dir = scratch_dir("stand-in-builds");
     let (mut session, client, route, setup, settings) =

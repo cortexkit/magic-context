@@ -1019,6 +1019,7 @@ fn render_ordinary_entry(
             }
             if texts.is_empty() {
                 let calls: Vec<String> = crate::neutral::carried_authored_parts(entry)
+                    .filter(|part| !crate::neutral::is_reduce_call(part))
                     .filter_map(|part| match &part.body {
                         PartBody::Tool(tool) => Some(tool_summary(&tool.name, &tool.input.parse())),
                         _ => None,
@@ -1043,6 +1044,25 @@ fn render_ordinary_entry(
         // entry whose role ck-mc doesn't know.
         _ => None,
     }
+}
+
+/// A reminder's transcript lines, including an empty list for notices the
+/// transcript omits. `None` leaves ordinary user text to the caller.
+pub(crate) fn notice_lines(entry: &Entry) -> Option<Vec<String>> {
+    if entry.role != Role::User || crate::neutral::has_verified_host_frames(entry) {
+        return None;
+    }
+    let mut texts = crate::neutral::all_parts(entry).filter_map(|part| match &part.body {
+        PartBody::Text { text } if !text.trim().is_empty() => Some(text.trim_start()),
+        _ => None,
+    });
+    if !texts.next()?.starts_with("<system-reminder>") {
+        return None;
+    }
+    Some(
+        render_user(entry, crate::neutral::all_parts(entry))
+            .map_or_else(Vec::new, |(_, lines)| lines),
+    )
 }
 
 fn render_user<'a>(

@@ -10,7 +10,7 @@
 
 use std::sync::OnceLock;
 
-use cortexkit_role_compaction::part::{AttachmentItem, PartBody};
+use cortexkit_role_compaction::part::{AttachmentItem, Part, PartBody};
 use cortexkit_role_compaction::read::{Entry, Role, SessionRef};
 use regex::Regex;
 use serde_json::Value;
@@ -136,7 +136,7 @@ fn role_label(entry: &Entry) -> String {
 
 fn recovered_part(
     entry: &Entry,
-    part: &cortexkit_role_compaction::part::Part,
+    part: &Part,
     preview: Option<crate::count::Counter>,
 ) -> Option<String> {
     use crate::neutral::OMITTED_PART_LABEL;
@@ -279,25 +279,49 @@ fn render_part_preview(body: &PartBody, counter: crate::count::Counter) -> Optio
                 None => format!("    • tool {head}"),
             })
         }
-        PartBody::Reasoning { .. } => Some("    • [reasoning]".into()),
         PartBody::File(file) if file.is_image() => Some("    • [image]".into()),
         PartBody::File(_) => Some("    • [file]".into()),
-        PartBody::Opaque(opaque) => Some(format!("    • [{}]", opaque.provider_kind)),
-        // Kinds the contract may add later are not shown.
+        // Reasoning and provider bookkeeping have no recoverable text.
         _ => None,
     }
 }
 
-fn verbose_label(entry: &Entry) -> String {
-    let only_results = entry.role == Role::User
+fn only_tool_results(entry: &Entry) -> bool {
+    entry.role == Role::User
         && !entry.parts.is_empty()
         && crate::neutral::all_parts(entry)
-            .all(|part| matches!(&part.body, PartBody::Tool(tool) if tool.output.is_some()));
-    if only_results {
+            .all(|part| matches!(&part.body, PartBody::Tool(tool) if tool.output.is_some()))
+}
+
+fn recovery_label(entry: &Entry) -> String {
+    if only_tool_results(entry) {
         "tool results".into()
     } else {
         role_label(entry)
     }
+}
+
+fn preview_parts(entry: &Entry, counter: crate::count::Counter) -> Vec<String> {
+    if only_tool_results(entry) {
+        return Vec::new();
+    }
+    let notice = chunk::notice_lines(entry);
+    let mut parts: Vec<_> = crate::neutral::all_parts(entry)
+        .filter(|part| match &part.body {
+            PartBody::Text { text } => {
+                notice.is_none() && !(entry.role == Role::Assistant && text.trim() == "sent")
+            }
+            PartBody::Tool(_) => !crate::neutral::is_reduce_call(part),
+            PartBody::File(_) => true,
+            // In particular, do not list omitted reasoning as unsent content.
+            _ => false,
+        })
+        .filter_map(|part| recovered_part(entry, part, Some(counter)))
+        .collect();
+    if let Some(lines) = notice {
+        parts.splice(0..0, lines.into_iter().map(|line| format!("    • {line}")));
+    }
+    parts
 }
 
 /// Run a call. `last_summarized` is the number of the last message the
@@ -430,7 +454,7 @@ async fn range<C: EntryReader>(
             || crate::neutral::has_verified_host_frames(entry)
             || crate::neutral::all_parts(entry).any(|part| !crate::neutral::carries_part(part))
     }) {
-        return Ok(recovery_blocks(&entries, start, end, counter, false));
+        return Ok(recovery_blocks(&entries, start, end, counter, false, false));
     }
     let Some(mut chunk) = chunk::build(&entries, TOKEN_BUDGET, counter) else {
         return Ok(format!(
@@ -492,11 +516,20 @@ async fn verbose_range<C: EntryReader>(
     counter: crate::count::Counter,
 ) -> Result<String, String> {
     let byte_cap = TOKEN_BUDGET * 8;
+    let mut hit_read_budget = false;
     let entries = reads::full_range(client, session, start, end + 1, limits, |read| {
-        read.iter().map(entry_bytes).sum::<u64>() > byte_cap
+        hit_read_budget = read.iter().map(entry_bytes).sum::<u64>() > byte_cap;
+        hit_read_budget
     })
     .await?;
-    Ok(recovery_blocks(&entries, start, end, counter, true))
+    Ok(recovery_blocks(
+        &entries,
+        start,
+        end,
+        counter,
+        true,
+        hit_read_budget,
+    ))
 }
 
 fn recovery_blocks(
@@ -505,7 +538,13 @@ fn recovery_blocks(
     end: u64,
     counter: crate::count::Counter,
     preview: bool,
+    hit_read_budget: bool,
 ) -> String {
+    if entries.is_empty() {
+        return format!(
+            "No messages found in range {start}-{end}. The range may be outside this session's history."
+        );
+    }
     let mut blocks = Vec::new();
     let mut used = 0;
     let mut last = start - 1;
@@ -514,10 +553,21 @@ fn recovery_blocks(
     let mut bytes = 0;
     for entry in entries {
         let number = entry.ordinal;
-        let header = format!("[{number}] {}", verbose_label(entry));
-        let parts: Vec<String> = crate::neutral::all_parts(entry)
-            .filter_map(|part| recovered_part(entry, part, preview.then_some(counter)))
-            .collect();
+        let parts = if preview {
+            preview_parts(entry, counter)
+        } else {
+            crate::neutral::all_parts(entry)
+                .filter(|part| !crate::neutral::is_reduce_call(part))
+                .filter_map(|part| recovered_part(entry, part, None))
+                .collect()
+        };
+        if parts.is_empty()
+            && (preview || crate::neutral::all_parts(entry).any(crate::neutral::is_reduce_call))
+        {
+            last = number;
+            continue;
+        }
+        let header = format!("[{number}] {}", recovery_label(entry));
         let block = if parts.is_empty() {
             header
         } else {
@@ -537,17 +587,21 @@ fn recovery_blocks(
         bytes += crate::tool_output::bytes(&block) + 2;
         blocks.push(block);
     }
-    if blocks.is_empty() {
-        return format!(
-            "No messages found in range {start}-{end}. The range may be outside this session's history."
-        );
-    }
+    let heading = if preview {
+        format!("Messages {start}-{last} (verbose). Entries with nothing to show are left out. Recover any ordinal in this range, listed or not, with ctx_expand(message=<ordinal>):")
+    } else {
+        format!("Messages {start}-{last} (full recovery). Recover any one in full with ctx_expand(message=<ordinal>):")
+    };
     let mut out = vec![
-        format!("Messages {start}-{last} ({}). Recover any one in full with ctx_expand(message=<ordinal>):", if preview { "verbose" } else { "full recovery" }),
+        heading,
         String::new(),
-        blocks.join("\n\n"),
+        if blocks.is_empty() {
+            "No entries to list.".into()
+        } else {
+            blocks.join("\n\n")
+        },
     ];
-    if truncated {
+    if truncated || (hit_read_budget && last < end) {
         out.push(String::new());
         let mode = if preview { " verbose=true" } else { "" };
         out.push(format!(
@@ -569,6 +623,10 @@ fn entry_bytes(entry: &Entry) -> u64 {
         })
         .sum()
 }
+
+#[cfg(test)]
+#[path = "expand_tests.rs"]
+mod listing_tests;
 
 #[cfg(test)]
 mod tests {

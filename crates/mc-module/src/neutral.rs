@@ -102,6 +102,10 @@ pub(crate) fn without_tool_prefix(name: &str) -> &str {
     }
 }
 
+pub(crate) fn is_reduce_call(part: &Part) -> bool {
+    matches!(&part.body, PartBody::Tool(tool) if without_tool_prefix(&tool.name) == "ctx_reduce")
+}
+
 /// The runner marks notices carrying the person's own words. They stay
 /// verbatim until a summary covers them, rather than being reclaimed as notices.
 pub(crate) fn is_kept_notice(entry: &Entry) -> bool {
