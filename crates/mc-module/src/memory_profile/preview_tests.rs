@@ -968,3 +968,40 @@ fn sample_file(root: &Path, out: Option<&std::ffi::OsStr>, name: &str, expected:
         );
     }
 }
+#[test]
+fn preview_accepts_a_proposal_with_a_title() {
+    let (_temp, conn) = database();
+    let proposal = child("@example/memory-project", ROOT, "^1");
+    let plain = preview(&conn, vec![proposal.clone(), bundled_base()]);
+    let mut titled = proposal;
+    titled["title"] = json!("A display name");
+    assert_eq!(preview(&conn, vec![titled, bundled_base()]), plain);
+}
+
+#[test]
+fn preview_refuses_a_proposal_with_a_bad_title() {
+    let mut proposal = child("@example/memory-project", ROOT, "^1");
+    proposal["title"] = json!("a\u{202e}b");
+    manifest_refusal(vec![proposal, bundled_base()], 0, "invalid title");
+}
+#[test]
+fn preview_refuses_a_proposal_with_a_version_past_the_safe_integer() {
+    let mut proposal = child("@example/memory-project", ROOT, "^1");
+    proposal["version"] = json!("9007199254740992.0.0");
+    manifest_refusal(
+        vec![proposal, bundled_base()],
+        0,
+        "invalid ck-package/v1 envelope",
+    );
+}
+
+#[test]
+fn preview_refuses_a_proposal_with_a_range_past_the_safe_integer() {
+    let mut proposal = child("@example/memory-project", ROOT, "^1");
+    proposal["requires"]["packages"][ROOT] = json!("^9007199254740992.0.0");
+    manifest_refusal(
+        vec![proposal, bundled_base()],
+        0,
+        "invalid requires version range",
+    );
+}

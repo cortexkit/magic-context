@@ -96,22 +96,43 @@ impl Package {
     }
 }
 
+/// The largest integer a pack version's major, minor or patch may hold:
+/// 2^53 - 1, the largest integer that survives a trip through JSON numbers
+/// whole on every platform the catalog serves.
+pub(super) const MAX_SAFE_VERSION: u64 = 9_007_199_254_740_991;
+
+/// Whether a parsed version's core is within the catalog's bound. Only the
+/// major, minor and patch numbers are bounded; numeric prerelease
+/// identifiers stay unbounded.
+pub(super) fn version_core_in_bounds(version: &semver::Version) -> bool {
+    [version.major, version.minor, version.patch]
+        .into_iter()
+        .all(|part| part <= MAX_SAFE_VERSION)
+}
+
 pub(super) fn validate_manifest(e: &Value) -> Result<()> {
     let envelope_keys = [
         "schema", "name", "version", "kind", "summary", "license", "source", "requires", "files",
         "body",
     ];
+    // Display-only members a pack may carry beside the ten the module
+    // reads. None of them enters a digest, a prompt, a fingerprint or a
+    // reply; each is checked here and never read anywhere else.
+    let optional_keys = ["title"];
     if !e.is_object()
         || envelope_keys.iter().any(|k| e.get(k).is_none())
         || e.as_object()
             .unwrap()
             .keys()
-            .any(|k| !envelope_keys.contains(&k.as_str()))
+            .any(|k| !envelope_keys.contains(&k.as_str()) && !optional_keys.contains(&k.as_str()))
     {
         return Err(refuse(
             "profile_schema_invalid",
             "invalid ck-package/v1 envelope fields",
         ));
+    }
+    if let Some(title) = e.get("title") {
+        validate_title(title)?;
     }
     // `@scope/name`, both parts lowercase kebab-case.
     static GRAMMAR: LazyLock<Regex> = LazyLock::new(|| {
@@ -121,8 +142,9 @@ pub(super) fn validate_manifest(e: &Value) -> Result<()> {
     if e["schema"] != "ck-package/v1"
         || e["kind"] != "memory-profile"
         || !grammar.is_match(text(e, "name"))
-        || semver::Version::parse(text(e, "version"))
-            .map_or(true, |version| !version.build.is_empty())
+        || semver::Version::parse(text(e, "version")).map_or(true, |version| {
+            !version.build.is_empty() || !version_core_in_bounds(&version)
+        })
     {
         return Err(refuse(
             "profile_schema_invalid",
@@ -164,6 +186,56 @@ pub(super) fn validate_manifest(e: &Value) -> Result<()> {
             "body_ref_missing",
             "requires.packages contains an unused dependency",
         ));
+    }
+    for range in e["requires"]["packages"].as_object().unwrap().values() {
+        let Some(range) = range.as_str() else {
+            continue;
+        };
+        if let Ok(req) = semver::VersionReq::parse(range) {
+            if req.comparators.iter().any(|comparator| {
+                comparator.major > MAX_SAFE_VERSION
+                    || comparator.minor.is_some_and(|minor| minor > MAX_SAFE_VERSION)
+                    || comparator.patch.is_some_and(|patch| patch > MAX_SAFE_VERSION)
+            }) {
+                return Err(refuse(
+                    "profile_schema_invalid",
+                    "invalid requires version range",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The catalog's optional display-only title: a string of 1 to 64 bytes,
+/// with no leading or trailing whitespace and none of the refused
+/// characters (the same set the catalog's other display text refuses).
+/// Anything else is refused as `profile_schema_invalid` with a message
+/// naming `title`.
+fn validate_title(title: &Value) -> Result<()> {
+    let valid = match title.as_str() {
+        Some(title) => {
+            (1..=64).contains(&title.len())
+                && title.trim() == title
+                && !title.chars().any(|c| {
+                    matches!(
+                        c,
+                        '\u{0000}'..='\u{001f}'
+                            | '\u{007f}'..='\u{009f}'
+                            | '\u{061c}'
+                            | '\u{200e}'
+                            | '\u{200f}'
+                            | '\u{2028}'
+                            | '\u{2029}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                    )
+                })
+        }
+        None => false,
+    };
+    if !valid {
+        return Err(refuse("profile_schema_invalid", "invalid title"));
     }
     Ok(())
 }

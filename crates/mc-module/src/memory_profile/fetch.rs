@@ -96,9 +96,12 @@ pub(crate) fn name_ok(name: &str) -> bool {
     name.len() <= MAX_NAME_BYTES && GRAMMAR.is_match(name)
 }
 
-/// Whether `version` is a semantic version of at most [`MAX_VERSION_BYTES`].
+/// Whether `version` is a semantic version of at most [`MAX_VERSION_BYTES`]
+/// whose core is within the catalog's safe-integer bound.
 pub(crate) fn version_ok(version: &str) -> bool {
-    version.len() <= MAX_VERSION_BYTES && semver::Version::parse(version).is_ok()
+    version.len() <= MAX_VERSION_BYTES
+        && semver::Version::parse(version)
+            .is_ok_and(|version| super::load::version_core_in_bounds(&version))
 }
 
 /// Whether `hash` is a SHA-256 as Entorhinal writes it: 64 lowercase hex.

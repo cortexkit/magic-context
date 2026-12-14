@@ -712,3 +712,32 @@ async fn a_caller_that_joins_a_read_as_it_ends_for_want_of_callers_reads_again()
     assert_eq!(held.package().env["name"], "@acme/memory-legal");
     assert_eq!(fake.reads_of("ck.json").len(), 1, "one new read");
 }
+#[test]
+fn pin_versions_stay_within_the_safe_integer() {
+    assert!(version_ok("9007199254740991.0.0"));
+    assert!(version_ok("1.0.0-9007199254740992"));
+    for version in [
+        "9007199254740992.0.0",
+        "0.9007199254740992.0",
+        "0.0.9007199254740992",
+        "not-a-version",
+    ] {
+        assert!(!version_ok(version), "{version}");
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn a_bound_most_range_is_satisfied_by_the_bound_most_version() {
+    let (parent, child) = chain_parts("9007199254740991.0.0", "1.0.0");
+    let fake = Fake::serving(&[&parent, &child]);
+    let loader: Arc<Loader> = Arc::default();
+    let held = loader
+        .get(
+            fake.clone(),
+            &child.pack,
+            std::slice::from_ref(&parent.pack),
+            far(),
+        )
+        .await
+        .unwrap_or_else(|failure| panic!("{failure:?}"));
+    assert_eq!(held.profile.as_ref().unwrap().name, "@acme/memory-legal");
+}

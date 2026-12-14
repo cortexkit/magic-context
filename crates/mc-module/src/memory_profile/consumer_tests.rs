@@ -511,3 +511,39 @@ fn every_card_sentence_form_has_its_approved_wording() {
         assert_eq!(built, approved);
     }
 }
+#[tokio::test(start_paused = true)]
+async fn check_accepts_a_pack_with_a_title_like_the_pack_without_one() {
+    let loader: Arc<Loader> = Arc::default();
+    let plain = legal(|_| {});
+    let fake = Fake::serving(&[&plain]);
+    let accepted = check_one(&loader, &fake, &[(&plain, true)]).await;
+    assert_eq!(accepted["ok"], true, "{accepted}");
+    let titled = legal(|env| env["title"] = json!("A display name"));
+    let fake = Fake::serving(&[&titled]);
+    let answer = check_one(&loader, &fake, &[(&titled, true)]).await;
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["card_section"], accepted["card_section"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_refuses_a_pack_with_a_bad_title() {
+    let loader: Arc<Loader> = Arc::default();
+    let pack = legal(|env| env["title"] = json!("a\u{202e}b"));
+    let fake = Fake::serving(&[&pack]);
+    let answer = check_one(&loader, &fake, &[(&pack, true)]).await;
+    assert_eq!(answer["ok"], false, "{answer}");
+    let reason = answer["refusals"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("profile_schema_invalid"), "{reason}");
+}
+#[tokio::test(start_paused = true)]
+async fn a_pin_with_a_version_past_the_safe_integer_is_refused_before_any_read() {
+    let loader: Arc<Loader> = Arc::default();
+    let pack = legal(|_| {});
+    let params = recorded_params("check.json").remove(0);
+    let mut params = with_packages(&params, &[(&pack.pack, true)]);
+    params["packages"][0]["version"] = json!("9007199254740992.0.0");
+    let refusal = super::answer(&loader, Arc::new(NoReads), CHECK, params)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "invalid_params");
+}

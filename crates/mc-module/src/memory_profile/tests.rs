@@ -447,6 +447,89 @@ fn envelope_rejects_version_build_metadata() {
     );
 }
 
+/// A pack carrying the optional display-only title loads with the same
+/// outcome as the pack without one: the merged profile is identical.
+#[test]
+fn an_optional_title_loads_like_the_pack_without_one() {
+    let packages = bundled::packages();
+    let plain = load_chain(packages).unwrap();
+    // ASCII, one byte, and multi-byte titles of exactly 64 bytes.
+    let titles = [
+        "A display name".to_owned(),
+        "x".to_owned(),
+        "\u{e9}".repeat(32),
+        format!("{} \u{e9}", "a".repeat(61)),
+    ];
+    assert_eq!(titles[2].len(), 64);
+    assert_eq!(titles[3].len(), 64);
+    for title in titles {
+        let mut env = packages[1].env.clone();
+        env["title"] = title.clone().into();
+        let package = Package::decode(
+            &serde_json::to_vec(&env).unwrap(),
+            packages[1].files.clone(),
+        )
+        .unwrap_or_else(|error| panic!("title {title:?}: {error:?}"));
+        let profile = load_chain(&[packages[0].clone(), package]).unwrap();
+        assert_eq!(profile.body, plain.body, "title {title:?}");
+        assert_eq!(profile.name, plain.name, "title {title:?}");
+        assert_eq!(profile.version, plain.version, "title {title:?}");
+        assert_eq!(profile.role, plain.role, "title {title:?}");
+    }
+}
+
+/// Anything but a 1 to 64 byte display string is refused as
+/// `profile_schema_invalid`, with a message naming `title`.
+#[test]
+fn a_bad_title_is_refused() {
+    let cases: Vec<(&str, Value)> = vec![
+        ("empty", json!("")),
+        ("65 bytes", json!("x".repeat(65))),
+        ("66 bytes multi-byte", json!("\u{e9}".repeat(33))),
+        ("leading space", json!(" padded")),
+        ("trailing space", json!("padded ")),
+        ("newline", json!("a\nb")),
+        (
+            "65 bytes of the same multi-byte text",
+            json!(format!("{} \u{e9}", "a".repeat(62))),
+        ),
+        ("null byte", json!("a\u{0000}b")),
+        ("del", json!("a\u{007f}b")),
+        ("next line", json!("a\u{0085}b")),
+        ("line separator", json!("a\u{2028}b")),
+        ("paragraph separator", json!("a\u{2029}b")),
+        ("arabic letter mark", json!("a\u{061c}b")),
+        ("left-to-right mark", json!("a\u{200e}b")),
+        ("right-to-left mark", json!("a\u{200f}b")),
+        ("left-to-right embedding", json!("a\u{202a}b")),
+        ("right-to-left override", json!("a\u{202e}b")),
+        ("pop directional formatting", json!("a\u{202c}b")),
+        ("left-to-right isolate", json!("a\u{2066}b")),
+        ("first strong isolate", json!("a\u{2068}b")),
+        ("pop directional isolate", json!("a\u{2069}b")),
+        ("number", json!(7)),
+        ("boolean", json!(true)),
+        ("null", Value::Null),
+        ("array", json!(["a display name"])),
+        ("object", json!({"text": "a display name"})),
+    ];
+    for (name, title) in cases {
+        let mut env = bundled::packages()[1].env.clone();
+        env["title"] = title.clone();
+        let refusal = Package::decode(
+            &serde_json::to_vec(&env).unwrap(),
+            bundled::packages()[1].files.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(refusal.code, "profile_schema_invalid", "{name}: {title:?}");
+        assert!(
+            refusal.detail.contains("title"),
+            "{name}: {title:?} refused without naming title: {:?}",
+            refusal.detail
+        );
+    }
+}
+
 #[test]
 fn schema_integer_accepts_integral_json_number() {
     let mut body = bundled::packages()[1].env["body"].clone();
@@ -1263,4 +1346,62 @@ fn session_category_snapshot_has_fixed_size_and_frozen_lookup() {
     let decoded: MemoryContext =
         serde_json::from_value(serde_json::to_value(&pin).unwrap()).unwrap();
     assert_eq!(decoded.category_ids, pin.category_ids);
+}
+/// A pack version's major, minor and patch each stay within the catalog's
+/// safe-integer bound: the bound-most version loads, anything past it is
+/// refused as `profile_schema_invalid`, and numeric prerelease identifiers
+/// stay unbounded.
+#[test]
+fn envelope_versions_stay_within_the_safe_integer() {
+    let files = bundled::packages()[1].files.clone();
+    let mut env = bundled::packages()[1].env.clone();
+    env["version"] = "9007199254740991.0.0".into();
+    let package = Package::decode(&serde_json::to_vec(&env).unwrap(), files.clone())
+        .unwrap_or_else(|error| panic!("bound-most version: {error:?}"));
+    let profile = load_chain(&[bundled::packages()[0].clone(), package]).unwrap();
+    assert_eq!(profile.version, "9007199254740991.0.0");
+    for version in [
+        "9007199254740992.0.0",
+        "0.9007199254740992.0",
+        "0.0.9007199254740992",
+    ] {
+        let mut env = bundled::packages()[1].env.clone();
+        env["version"] = version.into();
+        let refusal = Package::decode(&serde_json::to_vec(&env).unwrap(), files.clone())
+            .unwrap_err();
+        assert_eq!(refusal.code, "profile_schema_invalid", "{version}");
+    }
+    // Numeric prerelease identifiers stay unbounded.
+    let mut env = bundled::packages()[1].env.clone();
+    env["version"] = "1.0.0-9007199254740992".into();
+    let package = Package::decode(&serde_json::to_vec(&env).unwrap(), files)
+        .unwrap_or_else(|error| panic!("unbounded prerelease: {error:?}"));
+    load_chain(&[bundled::packages()[0].clone(), package]).unwrap();
+}
+
+/// A `requires` range past the safe-integer bound is refused as
+/// `profile_schema_invalid`; the bound-most range decodes.
+#[test]
+fn requires_ranges_stay_within_the_safe_integer() {
+    let files = bundled::packages()[1].files.clone();
+    let parent = env_parent();
+    let mut env = bundled::packages()[1].env.clone();
+    env["requires"]["packages"][parent.as_str()] = json!("^9007199254740992.0.0");
+    let refusal =
+        Package::decode(&serde_json::to_vec(&env).unwrap(), files.clone()).unwrap_err();
+    assert_eq!(refusal.code, "profile_schema_invalid");
+    assert_eq!(refusal.detail, "invalid requires version range");
+    let mut env = bundled::packages()[1].env.clone();
+    env["requires"]["packages"][parent.as_str()] = json!("^9007199254740991.0.0");
+    Package::decode(&serde_json::to_vec(&env).unwrap(), files).unwrap();
+}
+
+fn env_parent() -> String {
+    bundled::packages()[1].env["requires"]["packages"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone()
 }

@@ -518,3 +518,44 @@ async fn the_least_recently_used_pack_goes_first_but_never_one_in_use() {
     }
     drop(in_use);
 }
+#[tokio::test(start_paused = true)]
+async fn a_pack_with_a_title_loads_like_the_pack_without_one() {
+    let loader = loader();
+    let plain = legal(|_| {});
+    let fake = Fake::serving(&[&plain]);
+    let held = load(&loader, &fake, &plain, &[]).await.unwrap();
+    let body = held.profile.as_ref().unwrap().body.clone();
+    // ASCII and a multi-byte title of exactly 64 bytes.
+    let titles = ["A display name".to_owned(), "\u{e9}".repeat(32)];
+    assert_eq!(titles[1].len(), 64);
+    for title in titles {
+        let pack = legal(|env| env["title"] = json!(title.clone()));
+        let fake = Fake::serving(&[&pack]);
+        let held = load(&loader, &fake, &pack, &[])
+            .await
+            .unwrap_or_else(|failure| panic!("title {title:?}: {failure:?}"));
+        assert_eq!(held.profile.as_ref().unwrap().body, body, "title {title:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pack_with_a_bad_title_is_refused() {
+    let loader = loader();
+    for (name, title) in [
+        ("empty", json!("")),
+        ("right-to-left override", json!("a\u{202e}b")),
+    ] {
+        let pack = legal(|env| env["title"] = title.clone());
+        let fake = Fake::serving(&[&pack]);
+        let failed = failure(load(&loader, &fake, &pack, &[]).await);
+        assert_eq!(failed.code, "profile_schema_invalid", "{name}");
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn a_pack_with_a_version_past_the_safe_integer_is_refused() {
+    let loader = loader();
+    let pack = legal(|env| env["version"] = json!("9007199254740992.0.0"));
+    let fake = Fake::serving(&[&pack]);
+    let failed = failure(load(&loader, &fake, &pack, &[]).await);
+    assert_eq!(failed.code, "profile_schema_invalid");
+}
