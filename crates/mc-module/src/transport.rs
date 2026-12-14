@@ -360,6 +360,9 @@ fn build_manifest(
         // Desktop Settings shows the project's name beneath the descriptive title.
         .module_name(Some("Magic Context".to_owned()))
         .expect("the fixed module name is valid plain text")
+        // Lucide icon the apps show beside the module's name in Settings.
+        .icon("brain-circuit")
+        .expect("the fixed icon name is a valid Lucide name")
         // ck-mc serves through the SDK, which registers over the private
         // channel a daemon hands it at spawn and binds its outbound
         // connections with claims minted on that registration.
