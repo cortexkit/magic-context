@@ -859,16 +859,18 @@ fn parse_response(raw: &[u8], requested: &str, count: usize) -> Option<Vec<Optio
 }
 
 /// The plugin's substitution guard: equal names, or one name extending the
-/// other at a `-` or `/` boundary; a differing `:tag` never matches.
+/// other at a `-` boundary; a differing `:tag` never matches. A `/` reads as
+/// `-`, so a vendor prefix matches in either spelling (`baai-bge-m3` and
+/// `BAAI/bge-m3` name the same model).
 fn models_match(served: &str, requested: &str) -> bool {
     let split = |model: &str| -> (String, Option<String>) {
         let model = model.trim().to_lowercase();
         match model.rfind(':') {
             Some(colon) if colon > model.rfind('/').unwrap_or(0) => (
-                model[..colon].to_owned(),
+                model[..colon].replace('/', "-"),
                 Some(model[colon + 1..].to_owned()),
             ),
-            _ => (model, None),
+            _ => (model.replace('/', "-"), None),
         }
     };
     let ((a, a_tag), (b, b_tag)) = (split(served), split(requested));
@@ -885,7 +887,7 @@ fn models_match(served: &str, requested: &str) -> bool {
     } else {
         (&b, &a)
     };
-    let boundary = |ch: Option<char>| matches!(ch, Some('-' | '/'));
+    let boundary = |ch: Option<char>| matches!(ch, Some('-'));
     (longer.starts_with(shorter.as_str()) && boundary(longer[shorter.len()..].chars().next()))
         || (longer.ends_with(shorter.as_str())
             && boundary(longer[..longer.len() - shorter.len()].chars().last()))
@@ -1166,6 +1168,18 @@ mod tests {
         assert!(models_match("nomic-embed-text:latest", "nomic-embed-text"));
         assert!(models_match("org/qwen3-embedding-8b", "qwen3-embedding-8b"));
         assert!(!models_match("model:a", "model:b"));
+    }
+
+    #[test]
+    fn a_vendor_prefix_matches_in_either_spelling() {
+        // A relay that takes `baai-bge-m3` answers `BAAI/bge-m3` (issue 1122).
+        assert!(models_match("BAAI/bge-m3", "baai-bge-m3"));
+        assert!(models_match("private/openrouter/nvidia/x", "nvidia/x"));
+        assert!(models_match("BAAI/bge-m3", "bge-m3"));
+        // A different model segment or `:tag` is still a substitution.
+        assert!(!models_match("text-embedding-v3", "text-embedding-v4"));
+        assert!(!models_match("BAAI/bge-large-zh", "baai-bge-m3"));
+        assert!(!models_match("org/model:a", "org-model:b"));
     }
 
     #[test]
