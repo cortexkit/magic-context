@@ -326,6 +326,8 @@ function renderVariant(
  */
 const MODULE_ONLY_PARAMETERS: Partial<Record<ToolId, readonly string[]>> = {
 	ctx_memory: ["action", "content", "category", "ids", "level"],
+	// The module requires `content` on every call; the 0.49-line plugins don't, so the descriptions differ on purpose.
+	ctx_note: ["content"],
 };
 
 /** Parameter descriptions by surface and tool, without the module-only ones. */

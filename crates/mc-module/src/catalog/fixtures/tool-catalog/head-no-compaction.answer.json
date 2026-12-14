@@ -1,6 +1,6 @@
 {
-  "generation": "3d1dca00049653d968995f29ae6cf5337e9e87370dbe178f19ddc8f713a04666",
-  "catalog_digest": "3d1dca00049653d968995f29ae6cf5337e9e87370dbe178f19ddc8f713a04666",
+  "generation": "97c508bafbba0dadd89d6b7c8ea79a680b29320b8457261d19f5964a52294aa7",
+  "catalog_digest": "97c508bafbba0dadd89d6b7c8ea79a680b29320b8457261d19f5964a52294aa7",
   "composition_digest": "4f419cf9a5a1a35380ef9ce2dbf1452e9e1f8f137218053ac076174a389df77e",
   "tools": [
     {
@@ -30,7 +30,7 @@
           },
           "content": {
             "type": "string",
-            "description": "Note text for write/update: first line is the title (under 80 chars), then the detail."
+            "description": "Note text for write/update: first line is the title (under 80 chars), then the detail. Send on every call: read and dismiss take an empty string."
           },
           "surface_condition": {
             "type": "string",
@@ -195,7 +195,7 @@
   "system_text": {
     "text": "## Magic Context\n\n`ctx_search` searches this project's archive: what earlier sessions said and decided, commits and notes. Ask it before you ask the user something that may already be recorded here, and whenever something feels familiar but is not in view.\n\n`ctx_memory` pins facts about this project that stay true for the months this work lasts, for you and for every other agent working on this project. Pin one when you learn something that must not have to be found again, and especially when it cost you several turns to find. Pinned facts are not shown to you automatically: `ctx_search` recalls them.\n\n`ctx_note` is the tray for work you intend to return to, with its findings attached; findings without an intention are not a note. When the user says \"take a note\", it always goes in the tray.",
     "item_digest": "73c679706bf3e65cc5f7a3de7e7d52600e8e9d071e8b5bdc074ee66cc316bec0",
-    "preflight_digest": "f7a96d461055b8457f2ba88c65aa61ed57e192b930b6f1e259306439d0575393",
+    "preflight_digest": "06b63ee8dfc54e0d8ae1c9d39abd04c6e30d921ac5995cdbaab53cb9ea54cb06",
     "tool_names": [
       "ctx_memory",
       "ctx_note",

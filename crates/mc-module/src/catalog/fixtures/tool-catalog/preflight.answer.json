@@ -1,6 +1,6 @@
 {
-  "generation": "de397df847ac8cfbd2d483a38c448f519e7b52115255df8fbbede40bc9fb87c0",
-  "catalog_digest": "de397df847ac8cfbd2d483a38c448f519e7b52115255df8fbbede40bc9fb87c0",
+  "generation": "a32730558d45787e960f23dd7af472da319ab4fc1624270c2f0e3ff54a5059ff",
+  "catalog_digest": "a32730558d45787e960f23dd7af472da319ab4fc1624270c2f0e3ff54a5059ff",
   "tools": [
     {
       "name": "ctx_note",
@@ -29,7 +29,7 @@
           },
           "content": {
             "type": "string",
-            "description": "Note text for write/update: first line is the title (under 80 chars), then the detail."
+            "description": "Note text for write/update: first line is the title (under 80 chars), then the detail. Send on every call: read and dismiss take an empty string."
           },
           "surface_condition": {
             "type": "string",

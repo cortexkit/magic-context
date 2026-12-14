@@ -1,6 +1,6 @@
 {
-  "generation": "f44000cbf6f527ec75e81d6caf656fcd178d57ceb5aa7ce4e1f63c87b38174ac",
-  "catalog_digest": "f44000cbf6f527ec75e81d6caf656fcd178d57ceb5aa7ce4e1f63c87b38174ac",
+  "generation": "93d072c07fa12b863129088d7ca26a1c8f057b0d574acc699a3114b60b850fa8",
+  "catalog_digest": "93d072c07fa12b863129088d7ca26a1c8f057b0d574acc699a3114b60b850fa8",
   "presets": [
     "head",
     "worker",
@@ -35,7 +35,7 @@
           },
           "content": {
             "type": "string",
-            "description": "Note text for write/update: first line is the title (under 80 chars), then the detail."
+            "description": "Note text for write/update: first line is the title (under 80 chars), then the detail. Send on every call: read and dismiss take an empty string."
           },
           "surface_condition": {
             "type": "string",
