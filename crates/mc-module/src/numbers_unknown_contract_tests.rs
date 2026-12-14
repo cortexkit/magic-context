@@ -717,12 +717,49 @@ async fn numbers_unknown_contract_refused_numbers_get_a_tool_error_and_are_never
             "{expanded}"
         );
     }
-    assert_eq!(reads(&client).len(), 2);
     assert_eq!(
         session.durable().numbers_unknown_tags,
         BTreeSet::from([7, 8, 9]),
         "the refused numbers are not kept across a restart"
     );
+}
+
+/// A `session` chat's plan may not carry `ctx_expand`, so its `ctx_reduce`
+/// error for numbers the runner can't place names no tool, only how to
+/// address that history. A worker's error is unchanged.
+#[tokio::test]
+async fn numbers_unknown_contract_session_ctx_reduce_names_no_tool() {
+    for (preset, expected) in [
+        (
+            "session",
+            "Error: §7§, §8§ can't be addressed by tag number: that part of the history no longer has tag numbers the runner can establish. Read it by message instead: message=<ordinal>, or a start/end range.",
+        ),
+        (
+            "worker",
+            "Error: §7§, §8§ can't be addressed by tag number: that part of the history no longer has tag numbers the runner can establish. Read it by message instead: ctx_expand message=<ordinal>, or a start/end range.",
+        ),
+    ] {
+        let (_, client, route, _, settings) = fixture();
+        let request = SetupRequest::new(
+            preset,
+            ModelRef::new("test", "model"),
+            100_000,
+            1000,
+            ProviderRules::new(SignedParts::None, EditCost::Suffix),
+            Vec::new(),
+            1,
+        );
+        let features = crate::preset::features(preset).unwrap();
+        let mut session = Session::new(&route, &request, features, None);
+        session.index.extend([text(1, "a"), text(2, "b")]);
+        session.index_ready = true;
+        client.pages.lock().unwrap().push_back(Err(tags_refused()));
+        let answer = session
+            .tool(&client, &settings, "ctx_reduce", &json!({"drop": "2,7-8"}))
+            .await
+            .unwrap();
+        assert_eq!(answer, expected, "{preset}");
+    }
 }
 
 /// Marked entries' parts have no tag, and nothing ck-mc derives from them

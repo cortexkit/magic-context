@@ -275,17 +275,27 @@ pub async fn by_tags_placed<C: EntryReader>(
 /// those numbers on older history that the runner can no longer number, so
 /// it is told why, and how to read that history by message instead. It is
 /// told the summaries cover that history only when `summarized` says they
-/// reach it.
+/// reach it. When `names_expand` is false, the error names no tool: a
+/// `session` chat's plan may not carry `ctx_expand`, so naming it would
+/// point at a tool the model may not have.
 pub fn numbers_unknown_error(tags: &[u64], summarized: bool) -> String {
+    numbers_unknown_error_for(tags, summarized, true)
+}
+
+pub fn numbers_unknown_error_for(tags: &[u64], summarized: bool, names_expand: bool) -> String {
     let named = tags
         .iter()
         .map(|tag| format!("§{tag}§"))
         .collect::<Vec<_>>()
         .join(", ");
-    let read = if summarized {
+    let read = if summarized && names_expand {
         "The session's summaries cover it; read it with ctx_expand message=<ordinal> or a start/end range, or find it with ctx_search."
-    } else {
+    } else if summarized {
+        "The session's summaries cover it; read it by message instead: message=<ordinal>, or a start/end range."
+    } else if names_expand {
         "Read it by message instead: ctx_expand message=<ordinal>, or a start/end range."
+    } else {
+        "Read it by message instead: message=<ordinal>, or a start/end range."
     };
     format!(
         "Error: {named} can't be addressed by tag number: that part of the history no longer has tag numbers the runner can establish. {read}"

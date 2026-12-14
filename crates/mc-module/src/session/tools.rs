@@ -724,9 +724,12 @@ impl Session {
             .filter(|tag| self.numbers_unknown_tags.contains(tag))
             .collect();
         if !refused.is_empty() {
-            return Ok(crate::reads::numbers_unknown_error(
+            // A `session` chat's plan may not carry `ctx_expand`, so its
+            // error names no tool the model may not have.
+            return Ok(crate::reads::numbers_unknown_error_for(
                 &refused,
                 self.summaries_cover_numbers(),
+                !self.preset.clean_slate(),
             ));
         }
         let archived = if missing.is_empty() {
@@ -737,9 +740,12 @@ impl Session {
                 Ok(entries) => entries,
                 Err(crate::reads::TagsRead::NumbersUnknown(refused)) => {
                     self.numbers_unknown_tags.extend(refused.iter().copied());
-                    return Ok(crate::reads::numbers_unknown_error(
+                    // A `session` chat's plan may not carry `ctx_expand`, so
+                    // its error names no tool the model may not have.
+                    return Ok(crate::reads::numbers_unknown_error_for(
                         &refused,
                         self.summaries_cover_numbers(),
+                        !self.preset.clean_slate(),
                     ));
                 }
                 Err(crate::reads::TagsRead::Failed(error)) => {
