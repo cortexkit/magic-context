@@ -857,13 +857,14 @@ pub(crate) fn discard_outcome(
 /// The row is written by the background writer, so Setup waits for nothing.
 /// A chat id a retire closed is refused at Setup and never gets here; a
 /// chat whose memory context says Entorhinal reported its agent gone is not
-/// recorded either.
+/// recorded either. A quick chat never belongs to the retired-agent sweep.
 pub(crate) fn record_setup(
     writer: Option<&ContextWriter>,
     route: &crate::route::Route,
     session: &mut crate::session::Session,
 ) {
-    if !session.take_agent_record() {
+    let preset = session.preset();
+    if preset.clean_slate() || !session.take_agent_record() {
         return;
     }
     let Some(agent) = route
@@ -878,7 +879,7 @@ pub(crate) fn record_setup(
         return;
     }
     let Some(writer) = writer else { return };
-    let role = match session.preset() {
+    let role = match preset {
         crate::catalog::Preset::Head => Role::Head,
         // Every non-head chat attributed to an agent has the delegated role.
         crate::catalog::Preset::Worker

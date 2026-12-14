@@ -4207,9 +4207,6 @@ impl ModuleHandler for Handler {
                 );
                 return BindDecision::accept();
             }
-            if crate::harness_switch::admitted(Some(&principal)) {
-                return BindDecision::accept();
-            }
         }
         // First: app admission below takes every other internal-service
         // route and would judge Entorhinal as an app caller. When this build
@@ -5293,6 +5290,7 @@ mod app_read_tests {
             [
                 // Astrocyte's read of the attribution facts.
                 ("attribution.read".into(), "query".into()),
+                ("chat.erase".into(), "mutate".into()),
                 ("commands.describe".into(), "query".into()),
                 ("commands.preview".into(), "query".into()),
                 ("commands.run".into(), "mutate".into()),

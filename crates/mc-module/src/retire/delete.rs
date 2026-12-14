@@ -501,20 +501,11 @@ fn delete_overwriting(
         writer.finish()?;
     }
     if agent.is_none() {
-        // Unlike retiring an agent's chat, erasing a quick chat keeps neither
-        // its agent stamp nor a record that the id was deleted.
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|error| error.to_string())?;
-        for sql in [
-            "DELETE FROM session_agent WHERE session=?1",
-            "DELETE FROM session_meta WHERE session_id=?1",
-        ] {
-            removed.rows += tx
-                .execute(sql, [session])
-                .map_err(|error| error.to_string())? as u64;
-        }
-        tx.commit().map_err(|error| error.to_string())?;
+        // A quick chat has no agent ownership record and leaves no deletion
+        // receipt. Clear its preset marker only after the other rows.
+        removed.rows += conn
+            .execute("DELETE FROM session_meta WHERE session_id=?1", [session])
+            .map_err(|error| error.to_string())? as u64;
     }
     Ok(removed)
 }

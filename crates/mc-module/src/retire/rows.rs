@@ -68,7 +68,8 @@ pub(crate) fn closed_sql(column: &str) -> String {
 
 use cortexkit_role_compaction::read::SessionRef;
 
-/// A chat's role for its agent. The retire sweep doesn't decide by role.
+/// A chat's role for its agent. A record only: no code decides anything by
+/// it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
     /// The agent's own chat.
@@ -95,7 +96,7 @@ pub(crate) struct Row {
 }
 
 /// Record `row`, the agent a chat's Setup names, unless the chat has a
-/// record already. A record is written once and never changed:
+/// record already. A record is written once and never changed or deleted:
 /// it is the module's own fact of who started the chat, and one that names
 /// another agent than Entorhinal's list keeps the chat stored. Returns
 /// whether a row was added.

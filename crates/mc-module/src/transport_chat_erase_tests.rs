@@ -215,3 +215,27 @@ async fn chat_erase_refuses_other_callers_and_conflicting_harnesses() {
     );
     assert_eq!(f.rows(QUICK), before);
 }
+
+#[tokio::test]
+async fn chat_erase_refuses_even_a_same_key_delegated_agent_stamp() {
+    let f = Fixture::new();
+    f.bind(1, "prefrontal").await;
+    let before = f.rows(QUICK);
+    let db = f.handler.module.store_db().unwrap();
+    let holder = crate::retire::rows::Row {
+        session: key(QUICK),
+        agent_id: "alfonso".into(),
+        role: crate::retire::rows::Role::Delegated,
+    };
+    assert!(db.with_connection(|conn| crate::retire::rows::insert(conn, &holder, 1).unwrap()));
+    assert_eq!(
+        f.call(1, &request(QUICK)).await["error"]["code"],
+        "not_a_session"
+    );
+    assert_eq!(f.rows(QUICK), before);
+    assert_eq!(
+        db.with_connection(|conn| crate::retire::rows::stamps(conn, QUICK).unwrap())
+            .len(),
+        1
+    );
+}

@@ -199,6 +199,7 @@ impl<C: RunnerClient + Router> Module<C> {
         // A worker might have checkpointed while it stopped. Enumerate the
         // saved rows again, both to check their preset and to erase them.
         let keys = saved_evidence(&host, &request, &mut evidence)?;
+        read_context_evidence(&host, &request, &mut evidence).await?;
         evidence.approved(&request)?;
         let held = request.clone();
         retire::on_writer(&host, move |conn| {
@@ -254,15 +255,8 @@ async fn read_context_evidence(
         .map_err(unavailable)?;
     let no_context_holder = harnesses.is_empty();
     let owned = request.clone();
-    let (stamps, head_stamp, marker, indexed) = retire::on_writer(host, move |conn| {
+    let (stamps, marker, indexed) = retire::on_writer(host, move |conn| {
         let read = || -> rusqlite::Result<_> {
-            let head_stamp: Option<String> = conn
-                .query_row(
-                    "SELECT agent_id FROM session_agent WHERE session=?1 AND role=?2 LIMIT 1",
-                    rusqlite::params![owned.session, retire::rows::Role::Head.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()?;
             let marker = conn
                 .query_row(
                     "SELECT is_subagent FROM session_meta WHERE session_id=?1 AND harness=?2",
@@ -279,12 +273,7 @@ async fn read_context_evidence(
             } else {
                 false
             };
-            Ok((
-                retire::rows::stamps(conn, &owned.session)?,
-                head_stamp,
-                marker,
-                indexed,
-            ))
+            Ok((retire::rows::stamps(conn, &owned.session)?, marker, indexed))
         };
         read().map_err(|error| error.to_string())
     })
@@ -293,11 +282,8 @@ async fn read_context_evidence(
     for harness in harnesses {
         evidence.owner(request, "", &harness)?;
     }
-    for (runner, harness, _) in stamps {
-        evidence.owner(request, &runner, &harness)?;
-    }
-    if let Some(agent) = head_stamp {
-        evidence.preset(false, format!("agent's own chat ({agent})"));
+    if !stamps.is_empty() {
+        return Err(conflict(request, stamps));
     }
     if let Some(value) = marker {
         evidence.preset(
