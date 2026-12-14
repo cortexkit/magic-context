@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
@@ -256,6 +257,19 @@ impl std::fmt::Display for RouteError {
     }
 }
 
+pub(crate) fn read_answer<T: DeserializeOwned>(
+    method: &str,
+    reply: &[u8],
+) -> Result<T, RouteError> {
+    let bad_answer = |error: serde_json::Error| RouteError {
+        code: "routing_unavailable".into(),
+        message: format!("{method} answer: {error}"),
+        detail: None,
+    };
+    let mut body: Value = serde_json::from_slice(reply).map_err(bad_answer)?;
+    serde_json::from_value(body["result"].take()).map_err(bad_answer)
+}
+
 /// ck-mc's calls to the routing provider.
 pub trait Router: Send + Sync + 'static {
     /// `route.select`.
@@ -415,3 +429,7 @@ pub async fn report_runs<C: Router>(
 #[cfg(test)]
 #[path = "routing_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "route_limits_samples_tests.rs"]
+pub(crate) mod route_limits_samples;

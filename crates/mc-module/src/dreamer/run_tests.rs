@@ -8,6 +8,7 @@ use cortexkit_role_llm_runner::run::{
     RunStatusRequest,
 };
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
+use cortexkit_role_routing::limits::{LimitFrom, LimitSource, ResolvedLimits};
 use cortexkit_role_routing::report::ReportRequest;
 use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer, SelectRequest};
 use cortexkit_role_tool_provider::catalog::CatalogRequest;
@@ -161,6 +162,7 @@ pub(crate) struct Client {
     /// The most output tokens the selected model allows per reply, when a
     /// test needs one other than the default 32,000.
     pub(crate) max_output: Option<u64>,
+    pub(crate) resolved_limits: Option<ResolvedLimits>,
     pub(crate) route_windows: BTreeMap<&'static str, u64>,
     pub(crate) lab_verdicts_after: Mutex<Vec<serde_json::Value>>,
     pub(crate) lab_select_delay: Option<Duration>,
@@ -218,6 +220,7 @@ impl Client {
             lab_result: None,
             lab_verdicts_path: None,
             max_output: None,
+            resolved_limits: None,
             route_windows: BTreeMap::new(),
             lab_verdicts_after: Mutex::default(),
             lab_select_delay: None,
@@ -722,7 +725,7 @@ impl Router for Client {
             runner.module.clone_from(module);
             runner.harness = Some(harness.clone());
         }
-        Ok(SelectAnswer::new(
+        let answer = SelectAnswer::new(
             format!("decision-{model}"),
             reference,
             runner,
@@ -730,7 +733,11 @@ impl Router for Client {
             self.max_output.unwrap_or(32_000),
             u64::MAX,
             "test",
-        ))
+        );
+        Ok(match &self.resolved_limits {
+            Some(limits) => answer.with_limits(limits.clone()),
+            None => answer,
+        })
     }
     async fn report(&self, request: ReportRequest) {
         let outcome = serde_json::to_value(&request.outcome).unwrap();
@@ -1418,6 +1425,46 @@ async fn a_later_send_in_a_dreamer_child_carries_no_policy() {
     assert!(!serde_json::to_string(&sends[1].1)
         .unwrap()
         .contains("retention"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn nightly_run_uses_resolved_limits_with_per_field_fallback() {
+    let rule = || LimitSource::new(LimitFrom::Rule);
+    for (limits, prompt, output) in [
+        (
+            ResolvedLimits::new()
+                .with_context_tokens(100_000, rule())
+                .with_output_tokens(11_000, rule()),
+            "100000 11000",
+            11_000,
+        ),
+        (
+            ResolvedLimits::new().with_context_tokens(100_000, rule()),
+            "100000 25000",
+            25_000,
+        ),
+        (
+            ResolvedLimits::new().with_output_tokens(11_000, rule()),
+            "200000 11000",
+            11_000,
+        ),
+        (
+            ResolvedLimits::new().with_output_tokens(64_000, rule()),
+            "200000 32000",
+            32_000,
+        ),
+    ] {
+        let mut client = Client::new(&["p/a"], &[Ends::Reply("ok")]);
+        client.resolved_limits = Some(limits);
+        run(&client, &job(), &Task { fits: true }).await.unwrap();
+        let sends = client.sends.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].1.prompt.as_deref(), Some(prompt));
+        assert_eq!(
+            sends[0].1.runner_params["generation"]["max_output_tokens"],
+            output
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

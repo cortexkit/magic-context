@@ -9,7 +9,7 @@ use crate::context_db::ContextDb;
 use crate::routing::{self, Router};
 use crate::search::background::HistorianWriter;
 use crate::summary::account_wait::{Reselect, SendKind};
-use crate::summary::fit::{ContinuationWindow, Window};
+use crate::summary::fit::{routed_window, ContinuationWindow};
 use crate::summary::prompts::StretchPrompts;
 use crate::summary::run::{
     attempt_first_turn, send_reply, settle_route, CallError, Failure, FirstTurn, Model,
@@ -172,10 +172,8 @@ async fn write<C: RunnerClient + Router>(
         };
         let route = answer.route.route_key();
         let model = routing::model_of(&answer);
-        let window = Window {
-            counter: crate::count::Counter::for_model(Some(&route)),
-            context_window: answer.context_window,
-        };
+        let sized = routed_window(&answer, MAX_OUTPUT_TOKENS);
+        let window = sized.window;
         let label = format!(
             "stretch:{}:{}",
             job.stretch.stretch_index, answer.decision_id
@@ -188,9 +186,7 @@ async fn write<C: RunnerClient + Router>(
             how: Model {
                 model: &model,
                 decision_id: &answer.decision_id,
-                output_tokens: window
-                    .output_tokens(MAX_OUTPUT_TOKENS)
-                    .min(answer.max_output_tokens),
+                output_tokens: sized.output_tokens,
                 system: prompts.system,
                 deadline,
                 continuation: false,

@@ -475,6 +475,17 @@ async fn fallback_that_cannot_fit_does_not_split_or_lose_the_saved_merge() {
 
 #[tokio::test]
 async fn first_route_halves_before_charging_and_retains_the_other_half() {
+    first_route_halves(false).await;
+}
+
+#[tokio::test]
+async fn keeper_uses_resolved_limits_before_charging_a_batch() {
+    first_route_halves(true).await;
+}
+
+async fn first_route_halves(resolved: bool) {
+    use cortexkit_role_routing::limits::{LimitFrom, LimitSource, ResolvedLimits};
+
     let scratch = tempfile::tempdir().unwrap();
     let pass = pass(scratch.path(), false).await;
     let db = store(scratch.path());
@@ -501,8 +512,16 @@ async fn first_route_halves_before_charging_and_retains_the_other_half() {
             window.admits(1_000, system, &with_headers) && !window.admits(1_000, system, &double)
         })
         .unwrap();
-    client.max_output = Some(1_000);
-    client.route_windows.insert("p/a", chosen);
+    if resolved {
+        client.resolved_limits = Some(
+            ResolvedLimits::new()
+                .with_context_tokens(chosen, LimitSource::new(LimitFrom::Rule))
+                .with_output_tokens(1_000, LimitSource::new(LimitFrom::Rule)),
+        );
+    } else {
+        client.max_output = Some(1_000);
+        client.route_windows.insert("p/a", chosen);
+    }
     let end = run_session(
         &client,
         db.clone(),
@@ -515,6 +534,10 @@ async fn first_route_halves_before_charging_and_retains_the_other_half() {
     .unwrap();
     assert!(end.started, "{:?}", end.result);
     end.result.unwrap().unwrap();
+    assert_eq!(
+        client.sends.lock().unwrap()[0].1.runner_params["generation"]["max_output_tokens"],
+        1_000
+    );
     let second = planned(&db, "split").unwrap();
     assert_eq!(
         second,

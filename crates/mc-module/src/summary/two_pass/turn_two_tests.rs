@@ -1626,6 +1626,54 @@ async fn account_wait_turn_two_revokes_its_stage_without_spending_attempts() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn chatgpt_resolved_limits_size_both_summary_turns() {
+    use crate::summary::run::account_wait_send_tests::{self, Answer, Client};
+    use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer};
+
+    let (_dir, db, mut job) = store_with_candidates();
+    let mut client = Client::new(Answer::RunEndsFinal);
+    client.scripted_answers = vec![Answer::Completed];
+    let mut first = account_wait_send_tests::job();
+    first.project = Some(job.project.clone());
+    first.memory_enabled = true;
+    first.emergency = true;
+    let route = RouteRef::new("openai", "gpt-6.2-sol");
+    let runner = RunnerRef::new(&first.session.runner, route.clone());
+    // The top-level numbers represent the catalog's API-key limits. The
+    // captured ChatGPT admission supplies the limits used for this selection.
+    client.selected_answer = Some(
+        SelectAnswer::new(
+            "chatgpt",
+            route,
+            runner,
+            1_050_000,
+            128_000,
+            u64::MAX,
+            "test",
+        )
+        .with_limits(crate::routing::route_limits_samples::chatgpt_limits()),
+    );
+
+    let summary = run::run(&client, Some(&db), &first).await.unwrap().unwrap();
+    job.continuation = summary.continuation.unwrap();
+    let history = job.continuation.history.unwrap();
+    assert_eq!(history.window.context_window, 500_000);
+    assert_eq!(job.continuation.output_tokens, 32_000);
+    run(&client, &db, &job).await;
+
+    assert_eq!(client.requests.lock().unwrap().len(), 1);
+    let sent = client.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].0, sent[1].0, "turn two uses the same child");
+    for (_, request) in sent.iter() {
+        assert_eq!(
+            request.runner_params["generation"]["max_output_tokens"],
+            32_000
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn account_reroute_a_refused_turn_two_requeues_for_the_next_summary_child() {
     use crate::summary::run::account_wait_send_tests::{self, Answer, Client};
     let (_dir, db, mut job) = store_with_candidates();

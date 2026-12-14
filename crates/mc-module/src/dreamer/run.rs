@@ -37,10 +37,9 @@ use cortexkit_role_routing::report::Outcome;
 
 use super::tasks::keeper::session::Session as KeeperSession;
 use crate::client::{Child, ChildCancel, RunnerClient};
-use crate::count::Counter;
 use crate::routing::{self, DreamDemand, Router, DREAM_OUTPUT_TOKENS};
 use crate::summary::account_wait::{AccountWait, Reselect, SendKind};
-use crate::summary::fit::Window;
+use crate::summary::fit::{routed_window, RoutedWindow, Window};
 use crate::summary::run::{
     now_ms, send_and_wait_guarded, send_and_wait_recorded, Ended, Model, ObservedSend, PlanRun,
     Reply, SendFence, SummaryError,
@@ -423,10 +422,6 @@ async fn run_inner<C: RunnerClient + Router>(
             tried.push(answer.route.route_key());
             continue;
         };
-        let window = Window {
-            counter: Counter::for_model(Some(&answer.route.route_key())),
-            context_window: answer.context_window,
-        };
         // The keeper uses the reply allowance measured in the lab. Other
         // scheduled tasks keep their maintenance limit.
         let output_ceiling = if lab.is_some() || keeper.is_some() {
@@ -434,9 +429,11 @@ async fn run_inner<C: RunnerClient + Router>(
         } else {
             DREAM_OUTPUT_TOKENS
         };
-        let output_tokens = window
-            .output_tokens(output_ceiling)
-            .min(answer.max_output_tokens);
+        let RoutedWindow {
+            window,
+            output_tokens,
+            ..
+        } = routed_window(&answer, output_ceiling);
         let model = routing::model_of(&answer);
         let first_child = Child {
             session: SessionRef::new(

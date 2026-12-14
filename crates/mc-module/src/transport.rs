@@ -975,12 +975,12 @@ impl SubcRunnerClient {
         Self::route_call_on(&consumer, &module_id, method, params).await
     }
 
-    async fn route_call_on<P: Serialize>(
+    async fn route_call_on<P: Serialize, A: DeserializeOwned>(
         consumer: &RunnerConsumer<'_>,
         module_id: &str,
         method: &str,
         params: &P,
-    ) -> Result<Value, RouteError> {
+    ) -> Result<A, RouteError> {
         let unavailable = |message: String| RouteError {
             code: "routing_unavailable".into(),
             message,
@@ -1009,12 +1009,7 @@ impl SubcRunnerClient {
                 },
                 None => unavailable(format!("{method}: {error:?}")),
             })?;
-        let mut body: Value = serde_json::from_slice(&reply).map_err(|error| RouteError {
-            code: "routing_unavailable".into(),
-            message: format!("{method} answer: {error}"),
-            detail: None,
-        })?;
-        Ok(body["result"].take())
+        crate::routing::read_answer(method, &reply)
     }
 }
 
@@ -1032,12 +1027,7 @@ impl crate::routing::Router for SubcRunnerClient {
                 Self::route_call_on(&consumer, &module_id, "role.describe", &json!({})),
             )
             .await;
-        let result = Self::route_call_on(&consumer, &module_id, "route.select", &request).await?;
-        serde_json::from_value(result).map_err(|error| RouteError {
-            code: "routing_unavailable".into(),
-            message: format!("route.select answer: {error}"),
-            detail: None,
-        })
+        Self::route_call_on(&consumer, &module_id, "route.select", &request).await
     }
 
     async fn report(&self, request: ReportRequest) {

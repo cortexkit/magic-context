@@ -147,6 +147,7 @@ pub(crate) struct Client {
     reports: Mutex<Vec<Outcome>>,
     pub(crate) scripted_answers: Vec<Answer>,
     scripted_models: Vec<(&'static str, Option<&'static str>)>,
+    pub(crate) selected_answer: Option<SelectAnswer>,
     pub(crate) requests: Mutex<Vec<SelectRequest>>,
     pub(crate) sent: Mutex<Vec<(String, SendRequest)>>,
     cancelled: Mutex<Vec<String>>,
@@ -164,6 +165,7 @@ impl Client {
             reports: Mutex::new(Vec::new()),
             scripted_answers: Vec::new(),
             scripted_models: Vec::new(),
+            selected_answer: None,
             requests: Mutex::default(),
             sent: Mutex::default(),
             cancelled: Mutex::default(),
@@ -321,6 +323,9 @@ impl Router for Client {
                 pool: None,
                 credential_id: Some((*credential).to_owned()),
             });
+        }
+        if let Some(answer) = &self.selected_answer {
+            return Ok(answer.clone());
         }
         Ok(SelectAnswer::new(
             format!("decision-{selects}"),

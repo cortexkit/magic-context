@@ -277,11 +277,8 @@ async fn run_case<C: RunnerClient + Router>(
             json!({"outcome":"stopped","reason":format!("routing returned {route} instead of the requested runner and route {pin}")}),
         );
     }
-    let window = fit::Window {
-        counter: crate::count::Counter::for_model(Some(&route)),
-        context_window: answer.context_window,
-    };
-    if window.context_window == 0 || answer.max_output_tokens == 0 {
+    let sized = fit::routed_window(&answer, MAX_OUTPUT_TOKENS);
+    if sized.window.context_window == 0 || sized.output_limit == 0 {
         settle_route(
             client,
             &answer.decision_id,
@@ -297,15 +294,13 @@ async fn run_case<C: RunnerClient + Router>(
     let target = Target {
         model: routing::model_of(&answer),
         decision_id: answer.decision_id,
-        output_tokens: window
-            .output_tokens(MAX_OUTPUT_TOKENS)
-            .min(answer.max_output_tokens),
+        output_tokens: sized.output_tokens,
         route_key: answer.route.route_key(),
     };
     let call = Call {
         target: &target,
         child_harness: BENCH,
-        window,
+        window: sized.window,
         deadline,
         system: &system,
         prompts: &prompts,

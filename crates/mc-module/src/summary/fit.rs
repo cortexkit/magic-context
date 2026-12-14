@@ -13,6 +13,8 @@
 //! everything is trimmed does the chunk shrink; when not even a minimal chunk
 //! fits, the run is refused.
 
+use cortexkit_role_routing::select::SelectAnswer;
+
 use super::prompt::{
     build_compartment_agent_prompt, order_historian_memories, render_historian_memory_block,
     render_seed_examples_block, render_session_references_block_window, select_seeds,
@@ -41,6 +43,53 @@ pub struct Window {
     pub counter: crate::count::Counter,
     /// Its context window in tokens.
     pub context_window: u64,
+}
+
+pub(crate) struct RoutedWindow {
+    pub window: Window,
+    pub output_tokens: u64,
+    pub output_limit: u64,
+}
+
+/// Size and log the budget for one routed attempt. Older answers carry only
+/// the top-level limits, and either resolved field can be absent on its own.
+pub(crate) fn routed_window(answer: &SelectAnswer, output_ceiling: u64) -> RoutedWindow {
+    let route = answer.route.route_key();
+    let context = answer
+        .limits
+        .as_ref()
+        .and_then(|limits| limits.context_tokens);
+    let output = answer
+        .limits
+        .as_ref()
+        .and_then(|limits| limits.output_tokens);
+    let window = Window {
+        counter: crate::count::Counter::for_model(Some(&route)),
+        context_window: context.unwrap_or(answer.context_window),
+    };
+    let output_limit = output.unwrap_or(answer.max_output_tokens);
+    let output_tokens = window.output_tokens(output_ceiling).min(output_limit);
+    let source = |limit: Option<u64>| {
+        if limit.is_some() {
+            "routing"
+        } else {
+            "fallback"
+        }
+    };
+    tracing::info!(
+        decision_id = %answer.decision_id,
+        model = %route,
+        context_window = window.context_window,
+        context_source = source(context),
+        output_tokens,
+        output_source = source(output),
+        "ck-mc: using routed run token limits"
+    );
+    RoutedWindow {
+        window,
+        output_tokens,
+        output_limit,
+    }
 }
 
 /// What a continuation must fit beside the conversation it already carries.
@@ -365,6 +414,27 @@ mod tests {
 
     use crate::context_db::StoredCompartment;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn chatgpt_summary_input_limit_is_below_500k() {
+        use cortexkit_role_routing::select::{RouteRef, RunnerRef};
+
+        let route = RouteRef::new("openai", "gpt-6.2-sol");
+        let runner = RunnerRef::new("runner", route.clone());
+        let answer = SelectAnswer::new(
+            "chatgpt",
+            route,
+            runner,
+            1_050_000,
+            128_000,
+            u64::MAX,
+            "test",
+        )
+        .with_limits(crate::routing::route_limits_samples::chatgpt_limits());
+        let sized = routed_window(&answer, super::super::run::MAX_OUTPUT_TOKENS);
+        // 500k minus the 32k output cap, then minus the 3% fit margin.
+        assert_eq!(sized.window.input_limit(sized.output_tokens), Some(453_960));
+    }
 
     fn summary(sequence: i64) -> StoredCompartment {
         StoredCompartment {

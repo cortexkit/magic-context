@@ -1,0 +1,1 @@
+{"result":{"account":"account-2","credential_id":"credential-2","decision_id":"acd_881ecfbd67e783da9b47c5d9","kind":"offer","limits":{"context_tokens":200000,"output_tokens":64000,"source":{"context_tokens":{"from":"catalog"},"output_tokens":{"from":"catalog"}}},"valid_until_ms":1800000060000}}

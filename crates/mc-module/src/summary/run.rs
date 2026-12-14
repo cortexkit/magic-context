@@ -472,16 +472,11 @@ async fn run_inner<C: RunnerClient + Router>(
             decision_id = %answer.decision_id,
             "ck-mc: session: summary model was routed"
         );
-        let window = fit::Window {
-            counter: crate::count::Counter::for_model(Some(&answer.route.route_key())),
-            context_window: answer.context_window,
-        };
+        let sized = fit::routed_window(&answer, MAX_OUTPUT_TOKENS);
         let target = Target {
             model: routing::model_of(&answer),
             decision_id: answer.decision_id.clone(),
-            output_tokens: window
-                .output_tokens(MAX_OUTPUT_TOKENS)
-                .min(answer.max_output_tokens),
+            output_tokens: sized.output_tokens,
             route_key: answer.route.route_key(),
         };
         let scope = job.fact_scope();
@@ -497,7 +492,7 @@ async fn run_inner<C: RunnerClient + Router>(
         let call = Call {
             target: &target,
             child_harness,
-            window,
+            window: sized.window,
             deadline,
             system: &system,
             prompts: &prompts,
