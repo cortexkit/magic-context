@@ -194,8 +194,12 @@ pub(super) fn validate_manifest(e: &Value) -> Result<()> {
         if let Ok(req) = semver::VersionReq::parse(range) {
             if req.comparators.iter().any(|comparator| {
                 comparator.major > MAX_SAFE_VERSION
-                    || comparator.minor.is_some_and(|minor| minor > MAX_SAFE_VERSION)
-                    || comparator.patch.is_some_and(|patch| patch > MAX_SAFE_VERSION)
+                    || comparator
+                        .minor
+                        .is_some_and(|minor| minor > MAX_SAFE_VERSION)
+                    || comparator
+                        .patch
+                        .is_some_and(|patch| patch > MAX_SAFE_VERSION)
             }) {
                 return Err(refuse(
                     "profile_schema_invalid",

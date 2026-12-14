@@ -1367,8 +1367,8 @@ fn envelope_versions_stay_within_the_safe_integer() {
     ] {
         let mut env = bundled::packages()[1].env.clone();
         env["version"] = version.into();
-        let refusal = Package::decode(&serde_json::to_vec(&env).unwrap(), files.clone())
-            .unwrap_err();
+        let refusal =
+            Package::decode(&serde_json::to_vec(&env).unwrap(), files.clone()).unwrap_err();
         assert_eq!(refusal.code, "profile_schema_invalid", "{version}");
     }
     // Numeric prerelease identifiers stay unbounded.
@@ -1387,8 +1387,7 @@ fn requires_ranges_stay_within_the_safe_integer() {
     let parent = env_parent();
     let mut env = bundled::packages()[1].env.clone();
     env["requires"]["packages"][parent.as_str()] = json!("^9007199254740992.0.0");
-    let refusal =
-        Package::decode(&serde_json::to_vec(&env).unwrap(), files.clone()).unwrap_err();
+    let refusal = Package::decode(&serde_json::to_vec(&env).unwrap(), files.clone()).unwrap_err();
     assert_eq!(refusal.code, "profile_schema_invalid");
     assert_eq!(refusal.detail, "invalid requires version range");
     let mut env = bundled::packages()[1].env.clone();
