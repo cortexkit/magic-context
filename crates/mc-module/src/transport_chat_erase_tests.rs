@@ -239,3 +239,32 @@ async fn chat_erase_refuses_even_a_same_key_delegated_agent_stamp() {
         1
     );
 }
+
+/// A chat id a retire holds: while it is being deleted the erase stays
+/// retryable, because the retire finishes that delete itself; once the
+/// retire deleted it the chat is gone, so the erase answers absent instead
+/// of asking for retries of a drain that will never come.
+#[tokio::test]
+async fn chat_erase_on_a_chat_id_a_retire_holds_closed() {
+    use crate::agent_data::gate::Retired;
+    let f = Fixture::new();
+    f.bind(1, "prefrontal").await;
+    let before = f.rows(QUICK);
+    let gate = f.handler.module.journal().gate();
+
+    gate.hold_retired(QUICK, Retired::Deleting);
+    let deleting = f.call(1, &request(QUICK)).await;
+    assert_eq!(deleting["error"]["code"], "chat_live");
+    assert_eq!(deleting["error"]["detail"]["retryable"], true);
+    // The erase took no hold of its own: the retire still holds the id.
+    assert_eq!(gate.retired(QUICK), Some(Retired::Deleting));
+    assert_eq!(f.rows(QUICK), before);
+
+    gate.hold_retired(QUICK, Retired::Deleted);
+    assert_eq!(
+        f.call(1, &request(QUICK)).await,
+        json!({"result": {"erased": false, "reason": "absent"}})
+    );
+    assert_eq!(gate.retired(QUICK), Some(Retired::Deleted));
+    assert_eq!(f.rows(QUICK), before);
+}

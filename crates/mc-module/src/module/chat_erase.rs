@@ -2,7 +2,7 @@
 //! retire hold covers the bare id because some archive tables omit harness.
 
 use super::*;
-use crate::agent_data::gate::Gate;
+use crate::agent_data::gate::{Gate, Retired};
 use crate::agent_data::journal::Imports;
 use crate::catalog::Preset;
 use crate::preset::HistorySource;
@@ -62,6 +62,14 @@ impl Drop for Hold {
     fn drop(&mut self) {
         self.gate.release_erasing(&self.session);
     }
+}
+
+/// Taking the erase hold either holds the chat id with the live evidence
+/// the erase then scans, or finds the chat already gone: a retire that
+/// deleted it holds the id closed, so there is nothing to erase.
+enum Begin {
+    Held(Hold, Evidence),
+    Gone,
 }
 
 #[derive(Default)]
@@ -132,11 +140,22 @@ impl<C: RunnerClient + Router> Module<C> {
         }
     }
 
-    fn begin_erase(&self, request: &Request) -> Result<(Hold, Evidence), Refusal> {
+    fn begin_erase(&self, request: &Request) -> Result<Begin, Refusal> {
         // Setup admits and queues its statement under the same lock.
         let setups = self.inner.set_up.lock().expect("setup sessions");
         let gate = self.journal().gate().clone();
         if !gate.try_hold_erasing(&request.session) {
+            // A retire that deleted the chat holds its id closed for ever:
+            // the chat is gone, so the erase answers absent instead of
+            // asking for a retry of a drain that will never come. Every
+            // other holder still finishes on its own — a retire still
+            // deciding or deleting, another erase, a move's prepare — so
+            // the caller retries. A deleted id stays deleted: only a
+            // deciding hold is ever released, and a delete that keeps
+            // failing is parked as deleted too.
+            if gate.retired(&request.session) == Some(Retired::Deleted) {
+                return Ok(Begin::Gone);
+            }
             return Err(chat_live());
         }
         let hold = Hold {
@@ -158,7 +177,7 @@ impl<C: RunnerClient + Router> Module<C> {
         for key in workers.keys().filter(|key| key.session == request.session) {
             evidence.owner(request, &key.runner, &key.harness)?;
         }
-        Ok((hold, evidence))
+        Ok(Begin::Held(hold, evidence))
     }
 
     async fn erase_held(
@@ -166,7 +185,10 @@ impl<C: RunnerClient + Router> Module<C> {
         request: Request,
         reply: &oneshot::Sender<Result<Value, Refusal>>,
     ) -> Result<Value, Refusal> {
-        let (_hold, mut evidence) = self.begin_erase(&request)?;
+        let (_hold, mut evidence) = match self.begin_erase(&request)? {
+            Begin::Gone => return Ok(json!({"erased": false, "reason": "absent"})),
+            Begin::Held(hold, evidence) => (hold, evidence),
+        };
         let host = self
             .retire_host()
             .ok_or_else(|| unavailable("no context store is open"))?;
