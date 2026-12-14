@@ -45,10 +45,24 @@ async function startLocker(
         }
         seen += decoder.decode(chunk.value, { stream: true });
     }
-    reader.releaseLock();
+    // Keep consuming the child's pipe after LOCKED. A short-lived locker can
+    // finish before Bun delivers its exit notification if stdout is left unread.
+    const exited = (async () => {
+        try {
+            for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+                seen += decoder.decode(chunk.value, { stream: true });
+            }
+        } finally {
+            reader.releaseLock();
+        }
+        const code = await child.exited;
+        if (code === 0 && !seen.includes("RELEASED\n"))
+            throw new Error("sqlite write locker exited without releasing its lock");
+        return code;
+    })();
     let released = false;
     return {
-        exited: child.exited,
+        exited,
         release: () => {
             if (released) return;
             released = true;
