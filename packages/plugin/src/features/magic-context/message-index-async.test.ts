@@ -790,9 +790,7 @@ function storeSource(
                         entry.ordinal <= Math.min(finalWatermark, readable()),
                 )
                 .slice(0, limit),
-        reconciliationWorker: worker as unknown as ReturnType<
-            typeof createMessageIndexReconciler
-        >,
+        reconciliationWorker: worker as unknown as ReturnType<typeof createMessageIndexReconciler>,
     };
 }
 
