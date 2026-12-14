@@ -118,6 +118,23 @@ describe("parameter descriptions match runtime behavior", () => {
         }
     });
 
+    it("ctx_note content leads with the portable every-call rule", () => {
+        // Argument-dropping providers emit required fields on reads too; the
+        // description must not make content sound like a write-only argument.
+        const expected =
+            "Send on every call: read and dismiss take an empty string. For write and update, the note text: first line is the title (under 80 chars), then the detail.";
+        expect(FULL_PARAMETER_DESCRIPTIONS.ctx_note.content).toBe(expected);
+        const args = createCtxNoteTools({
+            db,
+            resolveProjectPath: () => "/repo/project",
+        }).ctx_note.args;
+        expect(args.content?.description).toBe(expected);
+        const schema = tool.schema.toJSONSchema(tool.schema.object(args)) as {
+            required?: string[];
+        };
+        expect(schema.required).toContain("content");
+    });
+
     it("ctx_note filter: an omitted filter differs from explicit active", () => {
         // Omitted = active session notes plus every current smart note, pending
         // included; explicit `active` = stored status active only.

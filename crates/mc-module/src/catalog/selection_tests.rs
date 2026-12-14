@@ -3,11 +3,15 @@ use super::{
     tests::example_catalog_config, CatalogConfig, CatalogError, ShippedGuidance, TextFlags,
 };
 use cortexkit_role_compaction::wire::Refusal;
+use cortexkit_role_tool_provider::catalog::{check_capability_guides, CatalogAnswer};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn answer(arguments: &Value) -> Value {
-    catalog_answer(arguments, &example_catalog_config()).unwrap()
+    let answer = catalog_answer(arguments, &example_catalog_config()).unwrap();
+    let decoded: CatalogAnswer = serde_json::from_value(answer.clone()).unwrap();
+    check_capability_guides(&decoded).unwrap();
+    answer
 }
 
 fn refusal(arguments: Value) -> Refusal {
@@ -80,10 +84,43 @@ fn session_catalog_guidance_matches_the_model_facing_tools() {
 }
 
 #[test]
-fn capability_guides_are_omitted_without_tools_param() {
+fn capability_guides_follow_tools_without_a_selector() {
     for request in [json!({}), json!({"params": {"compacting": true}})] {
-        assert!(answer(&request).get("capability_guides").is_none());
+        let answer = answer(&request);
+        let returned: BTreeSet<_> = answer["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|tool| tool["capabilities"].as_array().unwrap())
+            .map(|tag| tag.as_str().unwrap())
+            .collect();
+        let guides: BTreeSet<_> = answer["capability_guides"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(guides, returned);
     }
+}
+
+#[test]
+fn session_keep_subset_returns_only_keep_capability_guide() {
+    let selected = answer(&json!({
+        "preset": "session",
+        "params": {"compacting": true, "tools": ["ctx_keep"]},
+        "system_text": {"preset": "session", "params": {}}
+    }));
+    assert_eq!(selected["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        selected["capability_guides"],
+        json!({
+            "magic-context:context.keep/v1": {
+                "title": "Choose what to keep",
+                "summary": "Lets a chat that has run out of room name what it still needs, so the rest can leave.",
+            }
+        })
+    );
 }
 
 #[test]
@@ -114,32 +151,36 @@ fn capability_guide_titles_and_summaries_are_exact() {
     }}));
     let mut guides = head["capability_guides"].as_object().unwrap().clone();
     guides.extend(worker["capability_guides"].as_object().unwrap().clone());
+    for guide in guides.values() {
+        assert_eq!(guide.as_object().unwrap().len(), 2);
+        assert!(guide.get("guide").is_none());
+    }
     assert_eq!(
         Value::Object(guides),
         json!({
             "magic-context:context.reduce/v1": {
-                "title": "Context housekeeping",
-                "summary": "Mark messages and tool results that are no longer needed, so they leave the prompt.",
+                "title": "Drop context items",
+                "summary": "Marks earlier items the agent no longer needs, so they leave its context at the next rebuild.",
             },
             "magic-context:context.keep/v1": {
-                "title": "Context keep list",
-                "summary": "When context runs out, name what to keep and write where the work stands.",
+                "title": "Choose what to keep",
+                "summary": "Lets a chat that has run out of room name what it still needs, so the rest can leave.",
             },
             "magic-context:history.expand/v1": {
-                "title": "History recall",
-                "summary": "Bring back the original text of summarized or removed parts of this chat.",
+                "title": "Recover history",
+                "summary": "Reads back the full original of an earlier message or a dropped item.",
             },
             "magic-context:archive.search/v1": {
-                "title": "Project archive search",
-                "summary": "Search memories, past chats, commits and notes of this project.",
+                "title": "Search the archive",
+                "summary": "Finds earlier conversation, memories, notes and commits by meaning and by words.",
             },
             "magic-context:memory.write/v1": {
                 "title": "Project memory",
-                "summary": "Save, change and retire lasting facts about the project.",
+                "summary": "Saves, updates and retires lasting facts about the project.",
             },
             "magic-context:notes/v1": {
-                "title": "Notes",
-                "summary": "Keep notes on work to come back to.",
+                "title": "Session notes",
+                "summary": "Keeps the work the agent means to come back to, with what it found.",
             },
         })
     );
@@ -373,7 +414,7 @@ fn subagent_guidance_requires_keep_direct_only_when_it_teaches_reduce() {
 }
 
 #[test]
-fn selecting_every_available_tool_changes_only_guides_and_their_digest() {
+fn selecting_every_available_tool_preserves_catalog_bytes() {
     for preset in ["head", "worker", "reader", "dreamer"] {
         for compacting in [false, true] {
             for (surface, tool_descs) in [("light", "concise"), ("full", "full")] {
@@ -421,8 +462,7 @@ fn selecting_every_available_tool_changes_only_guides_and_their_digest() {
                                     "{request}"
                                 );
                             } else {
-                                let selected = catalog_bytes_or_refusal(&request, &config)
-                                    .map(|bytes| without_capability_guides(&bytes));
+                                let selected = catalog_bytes_or_refusal(&request, &config);
                                 assert!(selected == legacy,
                                     "catalog bytes differ: {request}, override={guidance_override:?}");
                             }
@@ -437,23 +477,6 @@ fn selecting_every_available_tool_changes_only_guides_and_their_digest() {
 fn catalog_bytes_or_refusal(request: &Value, config: &CatalogConfig) -> Result<Vec<u8>, Vec<u8>> {
     catalog_answer_bytes(request, config)
         .map_err(|error| serde_json::to_vec(&error.into_refusal()).unwrap())
-}
-
-fn without_capability_guides(bytes: &[u8]) -> Vec<u8> {
-    let mut answer: serde_json::Map<String, Value> = serde_json::from_slice(bytes).unwrap();
-    let generation = answer.remove("generation").unwrap();
-    let digest = answer.remove("catalog_digest").unwrap();
-    assert_eq!(generation, digest);
-    assert_eq!(
-        digest,
-        super::sha256_hex_bytes(&serde_jcs::to_vec(&answer).unwrap())
-    );
-    assert!(answer.remove("capability_guides").is_some());
-    let legacy_digest = super::sha256_hex_bytes(&serde_jcs::to_vec(&answer).unwrap());
-    assert_ne!(digest, legacy_digest);
-    answer.insert("generation".into(), json!(legacy_digest));
-    answer.insert("catalog_digest".into(), json!(legacy_digest));
-    serde_jcs::to_vec(&answer).unwrap()
 }
 
 #[test]

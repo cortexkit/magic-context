@@ -1,6 +1,20 @@
 {
-  "generation": "a32730558d45787e960f23dd7af472da319ab4fc1624270c2f0e3ff54a5059ff",
-  "catalog_digest": "a32730558d45787e960f23dd7af472da319ab4fc1624270c2f0e3ff54a5059ff",
+  "generation": "9c846bd5ee22227a99440df1649f726204ba97d5cf641eb93cf587ffa23eb2b5",
+  "catalog_digest": "9c846bd5ee22227a99440df1649f726204ba97d5cf641eb93cf587ffa23eb2b5",
+  "capability_guides": {
+    "magic-context:notes/v1": {
+      "title": "Session notes",
+      "summary": "Keeps the work the agent means to come back to, with what it found."
+    },
+    "magic-context:memory.write/v1": {
+      "title": "Project memory",
+      "summary": "Saves, updates and retires lasting facts about the project."
+    },
+    "magic-context:archive.search/v1": {
+      "title": "Search the archive",
+      "summary": "Finds earlier conversation, memories, notes and commits by meaning and by words."
+    }
+  },
   "tools": [
     {
       "name": "ctx_note",
@@ -29,7 +43,7 @@
           },
           "content": {
             "type": "string",
-            "description": "Note text for write/update: first line is the title (under 80 chars), then the detail. Send on every call: read and dismiss take an empty string."
+            "description": "Send on every call: read and dismiss take an empty string. For write and update, the note text: first line is the title (under 80 chars), then the detail."
           },
           "surface_condition": {
             "type": "string",

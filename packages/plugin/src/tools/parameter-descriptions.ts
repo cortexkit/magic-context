@@ -17,7 +17,7 @@ export const FULL_PARAMETER_DESCRIPTIONS = {
     ctx_note: {
         action: "write | read | update | dismiss.",
         content:
-            "Note text for write/update: first line is the title (under 80 chars), then the detail.",
+            "Send on every call: read and dismiss take an empty string. For write and update, the note text: first line is the title (under 80 chars), then the detail.",
         surface_condition:
             "Makes this a smart note: a condition an outside checker can verify on its own, periodically — repository state, releases, web pages, anything it can look up — never something only this conversation knows. The note is parked until the condition holds.",
         filter: "Read filter: all, active, pending (unsurfaced smart notes), ready, dismissed. Omitted, it shows active session notes plus every current smart note (pending included); active shows only notes whose stored status is active.",

@@ -13,7 +13,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use cortexkit_role_tool_provider::check_capability_tag;
+use cortexkit_role_tool_provider::{
+    catalog::{check_capability_guides, CatalogAnswer},
+    check_capability_tag,
+};
 
 use serde_json::{json, Value};
 use sha2::Digest;
@@ -235,8 +238,8 @@ fn every_example_request_gets_exactly_the_pinned_answer_bytes() {
     for (name, request, expected) in examples {
         let actual = tool_catalog::catalog_answer_bytes(&request, &config)
             .unwrap_or_else(|error| panic!("{name}: {error:?}"));
-        let answer: Value = serde_json::from_slice(&actual).unwrap();
-        assert!(answer.get("capability_guides").is_none(), "{name}");
+        let answer: CatalogAnswer = serde_json::from_slice(&actual).unwrap();
+        check_capability_guides(&answer).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert!(
             actual == expected,
             "{name}: served\n{}\npinned\n{}",
@@ -244,6 +247,91 @@ fn every_example_request_gets_exactly_the_pinned_answer_bytes() {
             String::from_utf8_lossy(&expected)
         );
     }
+}
+
+#[test]
+fn note_content_description_leads_with_the_every_call_rule() {
+    for compacting in [false, true] {
+        let answer = tool_catalog::catalog_answer(
+            &role_request("head", compacting, "full"),
+            &example_catalog_config(),
+        )
+        .unwrap();
+        let note = answer["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "ctx_note")
+            .unwrap();
+        assert_eq!(
+            note["input_schema"]["properties"]["content"]["description"],
+            "Send on every call: read and dismiss take an empty string. For write and update, the note text: first line is the title (under 80 chars), then the detail."
+        );
+        assert!(note["input_schema"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("content")));
+    }
+}
+
+#[test]
+fn capability_title_samples_match_catalog_answers() {
+    let head_request: Value = serde_json::from_str(
+        &std::fs::read_to_string(examples_dir().join("head-full.request.json")).unwrap(),
+    )
+    .unwrap();
+    let session_request = json!({
+        "preset": "session",
+        "params": {"tools": ["ctx_keep"]},
+        "composition": {
+            "compaction": {"provider": crate::MODULE_ID},
+            "providers": [{
+                "provider": crate::MODULE_ID,
+                "tools": [{
+                    "name": "ctx_keep",
+                    "capabilities": ["magic-context:context.keep/v1"],
+                }],
+            }],
+        },
+        "system_text": {"preset": "session", "params": {}},
+    });
+    let default_root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-capability-titles-v1");
+    let output = std::env::var_os("MC_REGENERATE_CAPABILITY_TITLE_SAMPLES");
+    let root = output
+        .as_ref()
+        .filter(|value| *value != "1")
+        .map(PathBuf::from)
+        .unwrap_or(default_root);
+    if output.is_some() {
+        std::fs::create_dir_all(&root).unwrap();
+    }
+
+    let config = example_catalog_config();
+    let mut sums = String::new();
+    for (name, request) in [
+        ("head.answer.json", head_request),
+        ("session.answer.json", session_request),
+    ] {
+        let answer = tool_catalog::catalog_answer(&request, &config).unwrap();
+        let decoded: CatalogAnswer = serde_json::from_value(answer.clone()).unwrap();
+        check_capability_guides(&decoded).unwrap();
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&answer).unwrap()).into_bytes();
+        sums.push_str(&format!("{}  {name}\n", sha256_hex(&bytes)));
+        // The samples are app-facing evidence; refresh them only on request so
+        // an accidental catalog change fails instead of replacing the record.
+        if output.is_some() && std::fs::read(root.join(name)).ok().as_ref() != Some(&bytes) {
+            std::fs::write(root.join(name), &bytes).unwrap();
+        }
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), bytes, "{name}");
+    }
+    if output.is_some() {
+        std::fs::write(root.join("SHA256SUMS"), &sums).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("SHA256SUMS")).unwrap(),
+        sums
+    );
 }
 
 #[test]
@@ -981,6 +1069,10 @@ fn frozen_legacy_sources_keep_the_original_text_revision() {
             parameters[surface]["ctx_memory"][field] = json!(old);
         }
     }
+    // The legacy hash also predates the portable every-call note wording.
+    parameters["full"]["ctx_note"]["content"] = json!(
+        "Note text for write/update: first line is the title (under 80 chars), then the detail. Send on every call: read and dismiss take an empty string."
+    );
     let before = json!({
         "texts": legacy_texts(),
         "descriptions": definition.descriptions,

@@ -78,11 +78,20 @@ const TEXT_PARAMS: [&str; 3] = ["surface", "model", "compacting"];
 /// prompt, which the answer serves back unchanged.
 pub(crate) const DREAMER_TEXT_PARAM: &str = "text";
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CapabilityGuideDefinition {
+    pub title: String,
+    pub summary: String,
+}
+
 /// One tool as the shared definition declares it.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ToolDefinition {
     pub name: String,
     pub capabilities: Vec<String>,
+    /// Display metadata only: the definition deliberately has no agent guide.
+    pub capability_guide: CapabilityGuideDefinition,
     pub result_ops: Vec<String>,
     pub semantics: u64,
     /// Served under `scope: read`: the tool writes no project data.
@@ -571,12 +580,11 @@ fn catalog_answer_with_tools(
             served_names.contains(tool["name"].as_str().expect("catalog tool name"))
         });
     }
-    // Keep the unselected catalog and its digest stable for existing plans.
-    if request.params.contains_key("tools") {
-        let guides = capability_guides(&tools);
-        if !guides.is_empty() {
-            content.insert("capability_guides".into(), json!(guides));
-        }
+    // A narrowed answer may name only capabilities on its returned tools;
+    // consumers reject display entries for capabilities the answer omits.
+    let guides = capability_guides(&tools);
+    if !guides.is_empty() {
+        content.insert("capability_guides".into(), json!(guides));
     }
     content.insert("tools".to_string(), Value::Array(tools));
     if config.user_commands && compacting && preset == Preset::Head {
@@ -643,49 +651,28 @@ fn catalog_answer_with_tools(
     Ok(Value::Object(answer))
 }
 
-fn capability_guides(tools: &[Value]) -> BTreeMap<&'static str, CapabilityGuide> {
+fn capability_guides(tools: &[Value]) -> BTreeMap<String, CapabilityGuide> {
     let tags: BTreeSet<_> = tools
         .iter()
         .filter_map(|tool| tool["capabilities"].as_array())
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    [
-        (
-            "magic-context:context.reduce/v1",
-            "Context housekeeping",
-            "Mark messages and tool results that are no longer needed, so they leave the prompt.",
-        ),
-        (
-            "magic-context:context.keep/v1",
-            "Context keep list",
-            "When context runs out, name what to keep and write where the work stands.",
-        ),
-        (
-            "magic-context:history.expand/v1",
-            "History recall",
-            "Bring back the original text of summarized or removed parts of this chat.",
-        ),
-        (
-            "magic-context:archive.search/v1",
-            "Project archive search",
-            "Search memories, past chats, commits and notes of this project.",
-        ),
-        (
-            "magic-context:memory.write/v1",
-            "Project memory",
-            "Save, change and retire lasting facts about the project.",
-        ),
-        (
-            "magic-context:notes/v1",
-            "Notes",
-            "Keep notes on work to come back to.",
-        ),
-    ]
-    .into_iter()
-    .filter(|(tag, _, _)| tags.contains(tag))
-    .map(|(tag, title, summary)| (tag, CapabilityGuide::titled(title, summary)))
-    .collect()
+    let mut guides = BTreeMap::new();
+    for tool in &definition().tools {
+        for tag in &tool.capabilities {
+            if tags.contains(tag.as_str()) {
+                guides.insert(
+                    tag.clone(),
+                    CapabilityGuide::titled(
+                        tool.capability_guide.title.as_str(),
+                        tool.capability_guide.summary.as_str(),
+                    ),
+                );
+            }
+        }
+    }
+    guides
 }
 
 fn request_preset(request: &CatalogRequest) -> Result<Preset, CatalogError> {

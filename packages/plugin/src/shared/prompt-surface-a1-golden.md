@@ -201,7 +201,7 @@ Finer recovery:
 }
 ```
 
-### ctx_note — description ~392 tokens, params ~296 tokens (total ~688)
+### ctx_note — description ~392 tokens, params ~311 tokens (total ~703)
 
 **Description:**
 
@@ -239,7 +239,7 @@ First line is the title (under 80 chars), followed by detail. Operations:
     ]
   },
   "content": {
-    "description": "Note text for write/update: first line is the title (under 80 chars), then the detail.",
+    "description": "Send on every call: read and dismiss take an empty string. For write and update, the note text: first line is the title (under 80 chars), then the detail.",
     "type": "string"
   },
   "surface_condition": {

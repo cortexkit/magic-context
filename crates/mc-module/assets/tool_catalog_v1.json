@@ -21,6 +21,10 @@
       "capabilities": [
         "magic-context:context.reduce/v1"
       ],
+      "capability_guide": {
+        "title": "Drop context items",
+        "summary": "Marks earlier items the agent no longer needs, so they leave its context at the next rebuild."
+      },
       "result_ops": [
         "prepend",
         "append"
@@ -45,6 +49,10 @@
       "capabilities": [
         "magic-context:history.expand/v1"
       ],
+      "capability_guide": {
+        "title": "Recover history",
+        "summary": "Reads back the full original of an earlier message or a dropped item."
+      },
       "result_ops": [
         "prepend",
         "append"
@@ -86,6 +94,10 @@
       "capabilities": [
         "magic-context:notes/v1"
       ],
+      "capability_guide": {
+        "title": "Session notes",
+        "summary": "Keeps the work the agent means to come back to, with what it found."
+      },
       "result_ops": [
         "prepend",
         "append"
@@ -149,6 +161,10 @@
       "capabilities": [
         "magic-context:memory.write/v1"
       ],
+      "capability_guide": {
+        "title": "Project memory",
+        "summary": "Saves, updates and retires lasting facts about the project."
+      },
       "result_ops": [
         "prepend",
         "append"
@@ -209,6 +225,10 @@
       "capabilities": [
         "magic-context:archive.search/v1"
       ],
+      "capability_guide": {
+        "title": "Search the archive",
+        "summary": "Finds earlier conversation, memories, notes and commits by meaning and by words."
+      },
       "result_ops": [
         "prepend",
         "append"
@@ -251,6 +271,10 @@
     {
       "name": "ctx_keep",
       "capabilities": ["magic-context:context.keep/v1"],
+      "capability_guide": {
+        "title": "Choose what to keep",
+        "summary": "Lets a chat that has run out of room name what it still needs, so the rest can leave."
+      },
       "result_ops": ["prepend", "append"],
       "semantics": 1,
       "read_scope": true,
@@ -309,7 +333,7 @@
       },
       "ctx_note": {
         "action": "write | read | update | dismiss.",
-        "content": "Note text for write/update: first line is the title (under 80 chars), then the detail. Send on every call: read and dismiss take an empty string.",
+        "content": "Send on every call: read and dismiss take an empty string. For write and update, the note text: first line is the title (under 80 chars), then the detail.",
         "surface_condition": "Makes this a smart note: a condition an outside checker can verify on its own, periodically — repository state, releases, web pages, anything it can look up — never something only this conversation knows. The note is parked until the condition holds.",
         "filter": "Read filter: all, active, pending (unsurfaced smart notes), ready, dismissed. Omitted, it shows active session notes plus every current smart note (pending included); active shows only notes whose stored status is active.",
         "limit": "Rows per read (default 25).",

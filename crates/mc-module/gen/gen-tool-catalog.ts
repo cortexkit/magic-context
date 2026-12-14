@@ -184,6 +184,8 @@ interface ToolDefinition {
 	name: ToolId;
 	/** Module-owned capability tags, all namespaced as `magic-context:*`. */
 	capabilities: string[];
+	/** App display metadata; there is deliberately no agent-facing guide text. */
+	capability_guide: { title: string; summary: string };
 	/**
 	 * Hooks may add text before or after a Magic Context result but never
 	 * replace it: ctx_expand and ctx_search return archived conversation and
@@ -1148,6 +1150,23 @@ function capabilityTags(value: Json, found: string[] = []): string[] {
 	return found;
 }
 
+/** Display entries for exactly the capability tags on the returned tools. */
+function capabilityGuides(tools: JsonObject[]): Record<string, JsonObject> {
+	const tags = new Set(capabilityTags(tools));
+	const entries = DEFINITION.tools.flatMap((tool) =>
+		tool.capabilities
+			.filter((tag) => tags.has(tag))
+			.map((tag): [string, JsonObject] => [
+				tag,
+				{
+					title: tool.capability_guide.title,
+					summary: tool.capability_guide.summary,
+				},
+			]),
+	);
+	return Object.fromEntries(entries);
+}
+
 export function answer(
 	request: CatalogRequest,
 	config: ResolvedConfig,
@@ -1162,7 +1181,10 @@ export function answer(
 		? sha256Hex(jcs(request.composition))
 		: undefined;
 	if (compositionDigest) content.composition_digest = compositionDigest;
-	content.tools = catalogTools(request, config);
+	const tools = catalogTools(request, config);
+	const guides = capabilityGuides(tools);
+	if (Object.keys(guides).length > 0) content.capability_guides = guides;
+	content.tools = tools;
 	if (
 		compactsSession(request.composition) &&
 		requestPreset(request) === "head"
