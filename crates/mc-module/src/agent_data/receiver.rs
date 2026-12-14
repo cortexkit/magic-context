@@ -1629,9 +1629,9 @@ pub(crate) async fn abort<H: Host>(host: &H, cut: &str, record: &Cut) -> Result<
 }
 
 /// The refusal of a move that would install chat id `session` while a
-/// retire holds it here: while the retire decides, ask again later
-/// (`unavailable`); once its data is being deleted or deleted, the chat id is
-/// closed on this computer and the move fails.
+/// retire holds it here: while the retire decides or the chat is being
+/// erased, ask again later (`unavailable`); once its data is being deleted
+/// or deleted, the chat id is closed on this computer and the move fails.
 fn retired_refusal<H: Host>(host: &H, session: &SessionRef) -> Option<ErrorBody> {
     retired_refusal_in(host.journal().gate(), session)
 }
@@ -1641,8 +1641,13 @@ fn retired_refusal<H: Host>(host: &H, session: &SessionRef) -> Option<ErrorBody>
 fn retired_refusal_in(gate: &super::gate::Gate, session: &SessionRef) -> Option<ErrorBody> {
     use super::gate::Retired;
     match gate.retired(&session.session)? {
-        Retired::Deciding | Retired::Erasing => Some(unavailable(format!(
+        Retired::Deciding => Some(unavailable(format!(
             "{} is held while a retire of its agent decides about it; import again later",
+            label(session)
+        ))),
+        // An erase holds the chat only until its own attempt ends.
+        Retired::Erasing => Some(unavailable(format!(
+            "{} is being erased; import again later",
             label(session)
         ))),
         Retired::Deleting | Retired::Deleted => Some(closed_refusal(session)),

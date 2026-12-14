@@ -1337,7 +1337,8 @@ pub const SESSION_RETIRED: &str = "session_retired";
 /// as the store records it (a retire of an earlier process); `chat_held`
 /// (`retire_deciding`) while a retire decides whether to delete it, which
 /// ends within that retire round (one pass over Entorhinal's list of
-/// retired agents' chats).
+/// retired agents' chats), and `chat_held` (`erasing`) while an erase of the
+/// chat itself runs, which ends with that erase attempt.
 /// A retire that starts after this look is ordered against the hold itself
 /// ([`crate::agent_data::Journal::hold_for_switch`]).
 pub(crate) async fn refuse_retired<C>(
@@ -1380,10 +1381,17 @@ where
 /// The answer for chat id `session` while a retire holds it as `state`.
 pub(crate) fn retire_refusal(session: &str, state: Retired) -> Refusal {
     match state {
-        Retired::Deciding | Retired::Erasing => Refusal::new(
+        Retired::Deciding => Refusal::new(
             CHAT_HELD,
             "A retire of this chat's agent is deciding whether to delete it; retry shortly.",
             Some(json!({"cause": "retire_deciding"})),
+        ),
+        // An erase holds the chat only until its own attempt ends, so a
+        // repeat helps here too, under its own cause.
+        Retired::Erasing => Refusal::new(
+            CHAT_HELD,
+            "This chat is being erased; retry shortly.",
+            Some(json!({"cause": "erasing"})),
         ),
         Retired::Deleting | Retired::Deleted => retired(session),
     }
