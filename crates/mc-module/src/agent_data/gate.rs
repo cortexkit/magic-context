@@ -374,6 +374,8 @@ pub enum Retired {
     /// The retire is deciding whether the chat is all the retired agent's;
     /// it may still be left stored and served again.
     Deciding,
+    /// The standalone chat is held until its erase attempt finishes.
+    Erasing,
     /// Its rows are being deleted.
     Deleting,
     /// Its rows are gone: the chat id is closed on this computer for ever.
@@ -384,6 +386,7 @@ impl Retired {
     fn name(self) -> &'static str {
         match self {
             Retired::Deciding => "deciding",
+            Retired::Erasing => "erasing",
             Retired::Deleting => "deleting",
             Retired::Deleted => "deleted",
         }
@@ -662,6 +665,13 @@ impl Gate {
                 retired: true,
                 detail,
             },
+            Retired::Erasing => Gated {
+                code: SESSION_MOVING,
+                cut: None,
+                message: format!("Chat {session} is held for erasure."),
+                retired: true,
+                detail,
+            },
             // From `deleting` on the chat id is closed on this computer, as
             // one moved away is.
             Retired::Deleting | Retired::Deleted => Gated {
@@ -735,11 +745,12 @@ impl Gate {
     /// Returns whether it is held.
     pub fn try_hold_deciding(&self, session: &str) -> bool {
         let mut retired = self.retired.write().expect("agent-data gate");
-        if self
-            .move_claims
-            .lock()
-            .expect("agent-data gate")
-            .contains_key(session)
+        if retired.get(session) == Some(&Retired::Erasing)
+            || self
+                .move_claims
+                .lock()
+                .expect("agent-data gate")
+                .contains_key(session)
         {
             return false;
         }
@@ -753,6 +764,30 @@ impl Gate {
             self.changed(|| GateChange::ChatId(session.to_owned()));
         }
         true
+    }
+
+    /// Like the retire hold, cover every harness: the archive has rows keyed
+    /// by bare chat id. Unlike a retire decision, two erases cannot share it.
+    pub(crate) fn try_hold_erasing(&self, session: &str) -> bool {
+        let mut retired = self.retired.write().expect("agent-data gate");
+        if retired.contains_key(session)
+            || self
+                .move_claims
+                .lock()
+                .expect("agent-data gate")
+                .contains_key(session)
+        {
+            return false;
+        }
+        retired.insert(session.to_owned(), Retired::Erasing);
+        self.any_retired.store(true, Ordering::Release);
+        drop(retired);
+        self.changed(|| GateChange::ChatId(session.to_owned()));
+        true
+    }
+
+    pub(crate) fn release_erasing(&self, session: &str) {
+        self.release_temporary(session, Retired::Erasing);
     }
 
     /// Claim chat id `session` for a move's prepare until the returned guard
@@ -782,8 +817,12 @@ impl Gate {
     /// Serve chat id `session` again: the retire left it stored. A chat
     /// being deleted or deleted is never released.
     pub fn release_retired(&self, session: &str) {
+        self.release_temporary(session, Retired::Deciding);
+    }
+
+    fn release_temporary(&self, session: &str, state: Retired) {
         let mut retired = self.retired.write().expect("agent-data gate");
-        let released = retired.get(session) == Some(&Retired::Deciding);
+        let released = retired.get(session) == Some(&state);
         if released {
             retired.remove(session);
         }

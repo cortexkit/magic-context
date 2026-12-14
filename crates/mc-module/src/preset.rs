@@ -1,6 +1,30 @@
-//! What each session preset enables. The runner only names the preset; which
-//! features a preset gets is Magic Context's decision, so a new preset is a
-//! change here and nowhere else.
+//! The features each preset enables and the session kind recorded for archive readers.
+
+/// Values stored in `session_meta.is_subagent`. The column keeps its historical
+/// name so the store needs no migration. A clean-slate chat is never indexed,
+/// embedded or read by the dreamer.
+#[repr(i64)]
+pub(crate) enum HistorySource {
+    Primary = 0,
+    Subagent = 1,
+    CleanSlate = 2,
+}
+
+impl HistorySource {
+    pub(crate) const fn column_value(self) -> i64 {
+        self as i64
+    }
+
+    /// Correlated predicate for a query on session-owned rows, using its SQL alias.
+    pub(crate) fn is_clean_slate(alias: &str) -> String {
+        let value = Self::CleanSlate.column_value();
+        format!(
+            "EXISTS (SELECT 1 FROM session_meta clean_slate
+             WHERE clean_slate.harness = {alias}.harness
+               AND clean_slate.session_id = {alias}.session_id AND clean_slate.is_subagent = {value})"
+        )
+    }
+}
 
 /// The features a session has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -61,7 +85,7 @@ pub fn features(preset: &str) -> Option<Features> {
             pre_user_prepend: true,
             caveman: true,
         }),
-        "worker" => Some(Features {
+        "worker" | "session" => Some(Features {
             summarizer: false,
             keep_first_message: true,
             ctx_keep: true,
@@ -110,13 +134,12 @@ mod tests {
                 "{preset}"
             );
         }
+        assert_eq!(super::features("session"), super::features("worker"));
     }
 
-    /// Every gate reads a preset's [`super::Features`], never the preset's
-    /// name, so a new preset is a change in this file alone. Only the files
-    /// that map a name to its settings may spell one: this one, the tool
-    /// catalog and its tests (which tools a preset gets) and the transport (the default
-    /// preset of a tools-only route).
+    /// Keep literal preset names in the tables that map them to settings.
+    /// Runtime gates use features or the parsed preset, not wire strings.
+    /// Transport names the default preset for tools-only routes.
     /// Test-only modules ending in `_tests.rs` may also name presets in the
     /// Setup requests they construct; they do not define production gates.
     /// The dreamer's guidance reader spells `"head"` as core's audience role

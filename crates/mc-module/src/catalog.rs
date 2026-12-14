@@ -192,6 +192,7 @@ pub(crate) enum Preset {
     Head,
     Worker,
     Reader,
+    Session,
     /// A dreamer task's child session: no tools from Magic Context, and the
     /// system prompt the task rendered from the memory profile, carried in
     /// the item's own params. The child's tools come from other providers.
@@ -204,6 +205,7 @@ impl Preset {
             Self::Head => "head",
             Self::Worker => "worker",
             Self::Reader => "reader",
+            Self::Session => "session",
             Self::Dreamer => "dreamer",
         }
     }
@@ -217,6 +219,7 @@ impl Preset {
             "head" => Some(Self::Head),
             "worker" => Some(Self::Worker),
             "reader" => Some(Self::Reader),
+            "session" => Some(Self::Session),
             "dreamer" => Some(Self::Dreamer),
             _ => None,
         }
@@ -237,6 +240,10 @@ impl Preset {
 
     pub(crate) fn serves(self, name: &str, compacting: bool) -> bool {
         self.tools(compacting).iter().any(|tool| tool == name)
+    }
+
+    pub(crate) fn clean_slate(self) -> bool {
+        self == Self::Session
     }
 }
 
@@ -521,6 +528,11 @@ fn catalog_answer_with_tools(
             ),
         ));
     }
+    if preset.clean_slate() && compacting && !own.contains("ctx_keep") {
+        tracing::warn!(
+            "ck-mc: tool.catalog: the session plan omits ctx_keep and cannot free a long chat"
+        );
+    }
     let composition_digest = request
         .composition
         .as_ref()
@@ -530,6 +542,9 @@ fn catalog_answer_with_tools(
 
     let mut content = Map::new();
     if request.preset.is_none() {
+        // Explicit session requests work, but adding the name here would
+        // change the digest of the legacy discovery answer. List it when a
+        // build changes that catalog anyway.
         content.insert(
             "presets".to_string(),
             json!([
@@ -548,7 +563,7 @@ fn catalog_answer_with_tools(
         Some(tools) => tools.to_vec(),
         None => served
             .iter()
-            .map(|tool| catalog_tool(tool, surface, compacting, config))
+            .map(|tool| catalog_tool(tool, surface, compacting, config, preset))
             .collect::<Result<Vec<_>, _>>()?,
     };
     if narrowed {
@@ -608,7 +623,7 @@ fn catalog_answer_with_tools(
             json!(preflight_digest(
                 item,
                 config,
-                narrowed.then_some(&item_digest)
+                (narrowed || preset.clean_slate()).then_some(&item_digest)
             )?),
         );
         if let Some(digest) = &composition_digest {
@@ -1206,6 +1221,7 @@ fn catalog_tool(
     surface: Surface,
     compacting: bool,
     config: &CatalogConfig,
+    preset: Preset,
 ) -> Result<Value, CatalogError> {
     let mut schema = input_schema(tool, surface)?;
     if tool.name == "ctx_note" && !config.smart_notes_enabled {
@@ -1220,8 +1236,25 @@ fn catalog_tool(
         )));
     }
     let custom_description = config.tool_descriptions.get(&tool.name);
-    let description = match custom_description {
-        Some(text) => text.as_str(),
+    // The shared descriptions assume access to the project archive and
+    // other compaction tools. A quick chat may have neither.
+    let session_description = if preset.clean_slate() {
+        match tool.name.as_str() {
+            "ctx_reduce" => Some("Stamp tags you no longer need. The items stay readable until Magic Context applies the queued drops. Look at each tag; never blanket-stamp a range. Give individual tags and ranges, for example \"1,4-6\"."),
+            "ctx_expand" => {
+                schema["properties"]["start"]["description"] =
+                    json!("First whole-message ordinal of the range, not a tag number.");
+                schema["properties"]["message"]["description"] =
+                    json!("One whole-message ordinal, not a tag number. Use alone.");
+                Some("Recover original content from this chat. Use tag=N for one tagged item (including a dropped placeholder), message=N for a whole message, or start/end for a range of whole-message ordinals. With a range, verbose=true shows message and part previews. A tag and a message ordinal are different numbers.")
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let description = match session_description.or(custom_description.map(String::as_str)) {
+        Some(text) => text,
         None => (!compacting)
             .then(|| {
                 definition()
@@ -1286,6 +1319,9 @@ fn guidance_text(
     if !compacting && preset != Preset::Head {
         return Ok(String::new());
     }
+    if preset.clean_slate() {
+        return Ok(session_guidance(own));
+    }
     // Check the available set first so selection cannot rescue a request that
     // already fails. Only recheck what the text teaches after narrowing: with
     // exclude alone the existing text can name an excluded tool.
@@ -1329,7 +1365,7 @@ fn guidance_text(
             Preset::Head if !compacting => ShippedGuidance::ToolsOnly,
             Preset::Head if reduce => ShippedGuidance::HeadReduce,
             Preset::Head => ShippedGuidance::HeadNoReduce,
-            Preset::Dreamer => unreachable!("dreamer text comes from the task"),
+            Preset::Dreamer | Preset::Session => unreachable!("handled above"),
         };
         if codemode_only.is_some() {
             check_guidance_tools(variant.teaches(&flags), own, codemode_only)?;
@@ -1337,6 +1373,18 @@ fn guidance_text(
         variant.template(surface)
     };
     render_text(&name, &flags, &values).map_err(CatalogError::Internal)
+}
+
+fn session_guidance(own: &ToolNames) -> String {
+    [
+        ("ctx_keep", "When a Magic Context reminder asks, call `ctx_keep` with the tags you still need, most important first, and a short note on where the chat stands."),
+        ("ctx_reduce", "Use `ctx_reduce` to mark individual tagged items you no longer need. Stamping queues them for removal from context; it does not delete them."),
+        ("ctx_expand", "Use `ctx_expand` to recover an original item from this chat by its tag."),
+    ]
+    .into_iter()
+    .filter_map(|(name, instruction)| own.contains(name).then_some(instruction))
+    .collect::<Vec<_>>()
+    .join("\n")
 }
 
 #[derive(Clone, Copy)]

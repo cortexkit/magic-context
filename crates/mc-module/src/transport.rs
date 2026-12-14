@@ -254,9 +254,10 @@ fn build_manifest(
                     .copied(),
             )
             .chain(std::iter::once(crate::attribution::read::METHOD))
+            .chain(std::iter::once(crate::module::chat_erase::METHOD))
             .map(|method| subc_protocol::manifest::ManagementOperation {
                 name: method.into(),
-                kind: if method == "commands.run" {
+                kind: if matches!(method, "commands.run" | crate::module::chat_erase::METHOD) {
                     subc_protocol::manifest::ManagementOperationKind::Mutate
                 } else {
                     subc_protocol::manifest::ManagementOperationKind::Query
@@ -2877,6 +2878,9 @@ impl Handler {
         if let Some(answer) = self.import_request(channel, body).await {
             return Some(answer);
         }
+        if let Some(answer) = self.chat_erase(channel, body).await {
+            return Some(answer);
+        }
         let answer = match self.pack_preview_dispatch(channel, body).await {
             Some(answer) => Some(answer),
             None => self.catalog_consumer_dispatch(channel, body).await,
@@ -4203,6 +4207,9 @@ impl ModuleHandler for Handler {
                 );
                 return BindDecision::accept();
             }
+            if crate::harness_switch::admitted(Some(&principal)) {
+                return BindDecision::accept();
+            }
         }
         // First: app admission below takes every other internal-service
         // route and would judge Entorhinal as an app caller. When this build
@@ -4398,6 +4405,42 @@ impl ModuleHandler for Handler {
 }
 
 impl Handler {
+    async fn chat_erase(&self, channel: u16, body: &[u8]) -> Option<HandlerOutcome> {
+        if crate::user_commands::method(body).as_deref() != Some(crate::module::chat_erase::METHOD)
+        {
+            return None;
+        }
+        let principal = self
+            .command_bound
+            .lock()
+            .expect("command routes")
+            .get(&channel)
+            .cloned();
+        let pack_route = self
+            .pack_preview_bound
+            .lock()
+            .expect("pack preview routes")
+            .contains(&channel);
+        if principal.is_none() && !pack_route {
+            return None;
+        }
+        if !crate::harness_switch::admitted(principal.as_ref()) {
+            return Some(refusal_outcome(Refusal::new(
+                "caller_forbidden",
+                "Only reserved:prefrontal may erase a Magic Context chat.",
+                None,
+            )));
+        }
+        let answer = match wire::decode(body).and_then(|(_, params)| wire::params(params)) {
+            Ok(request) => self.module.erase_chat(request).await,
+            Err(error) => Err(error),
+        };
+        Some(match answer {
+            Ok(result) => HandlerOutcome::Response(crate::app_read::result_bytes(result)),
+            Err(error) => refusal_outcome(error),
+        })
+    }
+
     /// `attribution.read` on a route to ck-mc's management surface: the page
     /// for `reserved:astrocyte`, `caller_not_admitted` for every other caller
     /// before the params are read ([`crate::attribution::read`]). `None` for
@@ -4697,6 +4740,9 @@ mod tool_steps_tests;
 #[path = "transport_outcome_tests.rs"]
 mod outcome_tests;
 
+#[cfg(test)]
+#[path = "transport_chat_erase_tests.rs"]
+mod chat_erase_tests;
 #[cfg(test)]
 #[path = "transport_delete_approval_tests.rs"]
 mod delete_approval_tests;

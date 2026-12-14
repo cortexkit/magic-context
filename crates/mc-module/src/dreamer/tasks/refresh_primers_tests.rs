@@ -184,6 +184,53 @@ fn a_run_refreshes_stale_primers_least_recently_refreshed_first_at_most_five() {
 // --- The message ---
 
 #[test]
+fn session_candidates_are_not_used_for_primers() {
+    let store = store();
+    store.compartment("ses-1", 10, "Old work", Some("Normal history."), "old");
+    store.compartment(
+        "quick-chat",
+        10,
+        "Quick chat",
+        Some("Private quick chat."),
+        "private",
+    );
+    store.db.with_connection(|conn| {
+        let ordinary = candidate(1, 1000);
+        let clean = Candidate {
+            session: "quick-chat".into(),
+            ..candidate(2, 2000)
+        };
+        insert_candidate(conn, &ordinary);
+        insert_candidate(conn, &clean);
+        conn.execute(
+            "INSERT INTO session_meta(harness,session_id,is_subagent) VALUES (?1,?2,?3)",
+            params![
+                clean.harness,
+                clean.session,
+                crate::preset::HistorySource::CleanSlate.column_value()
+            ],
+        )
+        .unwrap();
+        let candidates = promote::candidates_for_promotion(conn, &ordinary.project, 3000).unwrap();
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.id)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        let primer = Primer {
+            sources: vec![1, 2],
+            ..primer(1)
+        };
+        assert_eq!(
+            orientation(conn, &primer).unwrap().as_deref(),
+            Some("Old work\nNormal history.")
+        );
+    });
+}
+
+#[test]
 fn the_orientation_is_the_newest_source_candidates_summary() {
     let store = store();
     store.db.with_connection(|conn| {

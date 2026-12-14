@@ -5,12 +5,14 @@
     "compacting": {
       "head": ["ctx_reduce", "ctx_expand", "ctx_note", "ctx_memory", "ctx_search"],
       "worker": ["ctx_reduce", "ctx_expand", "ctx_search", "ctx_keep"],
-      "reader": ["ctx_reduce", "ctx_expand", "ctx_search", "ctx_keep"]
+      "reader": ["ctx_reduce", "ctx_expand", "ctx_search", "ctx_keep"],
+      "session": ["ctx_reduce", "ctx_expand", "ctx_keep"]
     },
     "not_compacting": {
       "head": ["ctx_search", "ctx_memory", "ctx_note"],
       "worker": [],
-      "reader": []
+      "reader": [],
+      "session": []
     }
   },
   "tools": [

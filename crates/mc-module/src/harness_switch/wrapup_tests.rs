@@ -39,7 +39,9 @@ fn every_reason_has_its_wire_word() {
     for state in [Retired::Deciding, Retired::Deleting, Retired::Deleted] {
         let refusal = super::super::retire_refusal("oc-synthetic", state);
         let expected = match state {
-            Retired::Deciding => (CHAT_HELD, Some(json!({"cause": "retire_deciding"}))),
+            Retired::Deciding | Retired::Erasing => {
+                (CHAT_HELD, Some(json!({"cause": "retire_deciding"})))
+            }
             Retired::Deleting | Retired::Deleted => (super::super::SESSION_RETIRED, None),
         };
         assert_eq!(

@@ -204,7 +204,7 @@ impl RunEngine {
         for id in std::iter::once(request.destination.session.as_str()).chain(recorded.as_deref()) {
             match self.journal.gate().retired(id) {
                 Some(Retired::Deleting | Retired::Deleted) => return Err(records::chat_retired()),
-                Some(Retired::Deciding) => return Err(chat_held()),
+                Some(Retired::Deciding | Retired::Erasing) => return Err(chat_held()),
                 None => {}
             }
         }

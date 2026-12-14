@@ -44,6 +44,7 @@ use crate::store::Store;
 use crate::summary::run;
 use crate::summary::stretch::write::{queue, schedule};
 
+pub(crate) mod chat_erase;
 mod project_packs;
 #[cfg(test)]
 mod project_packs_tests;
@@ -119,7 +120,7 @@ struct Inner<C> {
     /// ride is checked against it as it arrives, before it is queued (see
     /// the `statement_order` module). In memory only: after a restart every
     /// session is set up again.
-    set_up: Mutex<HashMap<SessionRef, Option<String>>>,
+    set_up: Mutex<HashMap<SessionRef, SetUp>>,
     setup_count: AtomicUsize,
     /// The chats in memory whose reads of their transcript from the runner
     /// may be refused, so the health report can count long refusals.
@@ -210,6 +211,12 @@ enum Dropped {
     Replaced,
     /// Its agent was retired; its data is about to be deleted.
     Retired,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SetUp {
+    epoch: Option<String>,
+    preset: crate::catalog::Preset,
 }
 
 #[cfg(test)]
@@ -1204,7 +1211,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
 
     fn drop_session_locked(
         &self,
-        set_up: &mut HashMap<SessionRef, Option<String>>,
+        set_up: &mut HashMap<SessionRef, SetUp>,
         session: &SessionRef,
         cause: SessionDrop<'_>,
     ) {
@@ -1216,7 +1223,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// worker map lock (taken after the Setup lock, as everywhere).
     fn drop_session_in(
         &self,
-        set_up: &mut HashMap<SessionRef, Option<String>>,
+        set_up: &mut HashMap<SessionRef, SetUp>,
         workers: &mut HashMap<SessionRef, Slot>,
         session: &SessionRef,
         cause: SessionDrop<'_>,
@@ -1265,7 +1272,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// Setup just registered.
     fn forget_setup(
         inner: &Inner<C>,
-        set_up: &mut HashMap<SessionRef, Option<String>>,
+        set_up: &mut HashMap<SessionRef, SetUp>,
         session: &SessionRef,
         cause: SessionDrop<'_>,
     ) {
@@ -1449,6 +1456,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         self.admit(&route.session)?;
         let features = preset::features(&request.preset)
             .ok_or_else(|| ModuleError::UnknownPreset(request.preset.clone()))?;
+        let preset = crate::catalog::Preset::parse(&request.preset).expect("validated preset");
         self.inner.client.runner_setup(&route.session.runner);
         if let Some(project) = &route.project {
             self.inner
@@ -1481,7 +1489,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .send(Job::Setup(route, request, features))
                 .map_err(|_| ModuleError::Stopped)?;
         }
-        set_up.insert(key, epoch);
+        set_up.insert(key, SetUp { epoch, preset });
         self.inner
             .setup_count
             .store(set_up.len(), Ordering::Relaxed);
@@ -1496,20 +1504,20 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// The caller holds the `set_up` lock and keeps holding it while it
     /// queues an admitted statement.
     fn epoch_verdict(
-        set_up: &HashMap<SessionRef, Option<String>>,
+        set_up: &HashMap<SessionRef, SetUp>,
         session: &SessionRef,
         kind: &str,
         conditions: &cortexkit_role_compaction::notice::Conditions,
     ) -> Option<bool> {
         let held = set_up.get(session)?;
-        let admitted = crate::session::epoch_admits(held.as_deref(), conditions);
+        let admitted = crate::session::epoch_admits(held.epoch.as_deref(), conditions);
         if !admitted {
             tracing::info!(
                 session = %session.session,
                 %kind,
                 statement_epoch = ?conditions.statement_epoch,
                 statement_seq = ?conditions.statement_seq,
-                setup_epoch = ?held,
+                setup_epoch = ?held.epoch,
                 "ck-mc: session: dropped a statement from a different epoch; asking the runner to set the session up again"
             );
         }
@@ -3264,10 +3272,17 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         timing.mark("activate");
                     }
                 }
-                if let Job::Setup(_, _, features) = &job {
+                if let Job::Setup(_, request, features) = &job {
                     recent_restore_pending = false;
                     // Each Setup names the preset again.
                     subagent = !features.summarizer;
+                    if crate::catalog::Preset::parse(&request.preset)
+                        .is_some_and(crate::catalog::Preset::clean_slate)
+                    {
+                        if let Some(search) = &inner.search {
+                            search.context_writer().record_clean_slate(held_key.clone());
+                        }
+                    }
                 }
                 let may_unblock_stretch = matches!(
                     &job,

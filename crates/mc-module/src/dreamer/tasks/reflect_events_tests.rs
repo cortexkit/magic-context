@@ -320,6 +320,29 @@ fn fixture() -> Store {
 // --- What a run reads and groups ---
 
 #[test]
+fn session_events_are_not_evidence_for_reflection() {
+    let store = store();
+    store.events(&[
+        incident(1, "ses-a", "host_integration", "Normal history", 1),
+        incident(2, "ses-b", "host_integration", "Private quick chat", 0),
+    ]);
+    let kinds = event_kinds(&prompt_profile(None).unwrap(), &declaration());
+    store.db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO session_meta (harness, session_id, is_subagent) VALUES
+             ('opencode', 'ses-a', ?1), ('opencode', 'ses-b', ?2)",
+            params![
+                crate::preset::HistorySource::Subagent.column_value(),
+                crate::preset::HistorySource::CleanSlate.column_value()
+            ],
+        )
+        .unwrap();
+        let events = read_events(conn, PROJECT, &kinds, NOW - 2 * DAY_MS).unwrap();
+        assert_eq!(events.iter().map(|event| event.id).collect::<Vec<_>>(), [1]);
+    });
+}
+
+#[test]
 fn the_profile_declares_both_event_kinds_with_their_grouping_fields() {
     let profile = prompt_profile(None).unwrap();
     let kinds = event_kinds(&profile, &declaration());

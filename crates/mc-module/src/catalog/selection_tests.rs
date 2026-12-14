@@ -17,6 +17,69 @@ fn refusal(arguments: Value) -> Refusal {
 }
 
 #[test]
+fn session_catalog_guidance_matches_the_model_facing_tools() {
+    let mut request = json!({
+        "preset": "session", "params": {"compacting": true},
+        "system_text": {"preset": "session", "params": {}}
+    });
+    let full = answer(&request);
+    assert_eq!(
+        full["system_text"]["tool_names"],
+        json!(["ctx_expand", "ctx_keep", "ctx_reduce"])
+    );
+    for (tools, direct, names, omitted) in [
+        (
+            json!(["ctx_keep"]),
+            None,
+            json!(["ctx_keep"]),
+            &["ctx_expand", "ctx_reduce"][..],
+        ),
+        (
+            json!(["ctx_keep", "ctx_expand", "ctx_reduce"]),
+            Some(json!(["ctx_keep"])),
+            json!(["ctx_keep"]),
+            &["ctx_expand", "ctx_reduce"][..],
+        ),
+        (
+            json!(["ctx_keep", "ctx_reduce"]),
+            None,
+            json!(["ctx_keep", "ctx_reduce"]),
+            &["ctx_expand"][..],
+        ),
+        (
+            json!(["ctx_expand"]),
+            None,
+            json!(["ctx_expand"]),
+            &["ctx_keep", "ctx_reduce", "ctx_search"][..],
+        ),
+    ] {
+        request["params"]["tools"] = tools;
+        if let Some(direct) = direct {
+            request["params"]["direct"] = direct;
+        } else {
+            request["params"].as_object_mut().unwrap().remove("direct");
+        }
+        let selected = answer(&request);
+        assert_eq!(selected["system_text"]["tool_names"], names);
+        let text = selected["system_text"]["text"].as_str().unwrap();
+        for name in names.as_array().unwrap() {
+            assert!(text.contains(name.as_str().unwrap()), "{text}");
+        }
+        for name in omitted {
+            assert!(!selected.to_string().contains(name), "{selected}");
+        }
+        assert_ne!(
+            selected["system_text"]["preflight_digest"],
+            full["system_text"]["preflight_digest"]
+        );
+    }
+    request["params"] = json!({"compacting": false});
+    let off = answer(&request);
+    assert_eq!(off["tools"], json!([]));
+    assert_eq!(off["system_text"]["text"], "");
+}
+
+#[test]
 fn capability_guides_are_omitted_without_tools_param() {
     for request in [json!({}), json!({"params": {"compacting": true}})] {
         assert!(answer(&request).get("capability_guides").is_none());

@@ -249,6 +249,25 @@ fn sent_ids(client: &Client) -> Vec<String> {
         .collect()
 }
 
+#[tokio::test]
+async fn session_keep_only_plan_gets_the_keep_request_without_reduce_reminders() {
+    let (mut session, client, route, mut request, settings) = fixture();
+    request.preset = "session".into();
+    let entries = ceiling_transcript();
+    request.newest = entries.last().map(cursor);
+    *client.entries.lock().unwrap() = entries.clone();
+    let features = crate::preset::features(&request.preset).unwrap();
+    session
+        .setup(&client, &settings, &route, &request, features)
+        .await;
+    // Keep the explicit counts the fixture uses to reach the stamping ceiling.
+    session.index = Index::default();
+    session.index.extend_counted(entries, Some("test"));
+    session.remind(&client, &settings, false, false).await;
+    session.ask_for_keep_if_short(&client, &settings, 0).await;
+    assert_eq!(sent_ids(&client), [crate::nudges::KEEP_TEMPLATE]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn fallback_is_cached_until_setup_or_one_monotonic_hour_and_logged_hourly() {
     use std::time::Duration;

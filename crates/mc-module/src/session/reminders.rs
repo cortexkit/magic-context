@@ -665,7 +665,9 @@ impl Session {
         cut_moved: bool,
     ) {
         let _timing = crate::notice_cost_timing::span("session.remind");
-        if self.index.entries().is_empty() {
+        // Setup does not carry the plan's tools. A quick chat relies on the
+        // automatic lanes and its required keep tool, not stamping reminders.
+        if self.preset.clean_slate() || self.index.entries().is_empty() {
             return;
         }
         let edited = self.edited(self.cut);

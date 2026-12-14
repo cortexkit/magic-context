@@ -50,8 +50,12 @@ struct Source {
 fn source(conn: &Connection, id: i64) -> rusqlite::Result<Option<Source>> {
     let mut source = conn
         .query_row(
-            "SELECT id, harness, session_id, start_message, end_message, title,
-                COALESCE(p1, ''), content FROM compartments WHERE id = ?1",
+            &format!(
+                "SELECT id, harness, session_id, start_message, end_message, title,
+                        COALESCE(p1, ''), content FROM compartments
+                  WHERE id = ?1 AND NOT {}",
+                crate::preset::HistorySource::is_clean_slate("compartments"),
+            ),
             [id],
             |row| {
                 Ok(Source {

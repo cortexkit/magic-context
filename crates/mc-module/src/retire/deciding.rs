@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use rusqlite::Connection;
 
-use super::holders::{harness_tables, table_harnesses, uncovered, Holders};
+use super::holders::{uncovered, Holders};
 use super::listing::{RetiredChat, RetiredChats};
 use super::{decide, engram_ref, on_writer, round, rows, Done, Host, Retire};
 use crate::agent_data::gate::Retired;
@@ -219,22 +219,8 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
         session: &str,
         imports: &[Import],
     ) -> Result<Holders, String> {
-        let tables = on_writer(&self.host, |conn| {
-            harness_tables(conn).map_err(|e| e.to_string())
-        })
-        .await?;
-        let mut context = BTreeSet::new();
-        for table in tables {
-            let owned = session.to_owned();
-            context.extend(
-                on_writer(&self.host, move |conn| {
-                    table_harnesses(conn, &table, &owned).map_err(|e| e.to_string())
-                })
-                .await?,
-            );
-        }
         Ok(Holders {
-            context,
+            context: super::holders::context_harnesses(&self.host, session).await?,
             sessions: self.host.holders(session)?,
             imports: of_chat(imports, session),
         })

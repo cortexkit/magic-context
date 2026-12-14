@@ -141,6 +141,29 @@ fn cursor(db: &ContextDb, project: &str) -> Option<i64> {
 }
 
 #[tokio::test]
+async fn session_history_never_reaches_the_embedding_provider() {
+    let (_dir, db) = database();
+    let clean = compartment(&db, "quick-chat", "Private quick chat");
+    let ordinary = compartment(&db, "ordinary-chat", "Normal project history");
+    db.with_connection(|conn| conn.execute(
+        "INSERT INTO session_meta (harness, session_id, is_subagent) VALUES ('opencode', 'quick-chat', ?1)",
+        [crate::preset::HistorySource::CleanSlate.column_value()],
+    ).unwrap());
+    let (provider, inputs) = endpoint(Box::new(|| {})).await;
+    let report = upkeep(&db, Some(provider), &|| {
+        vec![
+            ("opencode".into(), "quick-chat".into()),
+            ("opencode".into(), "ordinary-chat".into()),
+        ]
+    })
+    .await;
+    assert_eq!(report.chunk_summaries_embedded, 1);
+    assert_eq!(inputs.lock().unwrap().len(), 1);
+    assert!(row_dump(&db, clean).is_empty());
+    assert!(!row_dump(&db, ordinary).is_empty());
+}
+
+#[tokio::test]
 async fn chunk_drain_budget_counts_attempts_not_just_saves() {
     let (_dir, db) = database();
     let first = compartment(&db, "first", "No vector returned.");

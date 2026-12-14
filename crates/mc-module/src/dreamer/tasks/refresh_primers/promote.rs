@@ -141,10 +141,11 @@ pub(crate) fn candidates_for_promotion(
     // delete may have left it stored.
     conn.prepare(&format!(
         "SELECT {CANDIDATE_COLUMNS} FROM primer_candidates
-          WHERE project_path = ?1 AND source_message_time >= ?2 AND NOT {closed}
+          WHERE project_path = ?1 AND source_message_time >= ?2 AND NOT {closed} AND NOT {clean_slate}
           ORDER BY project_path, harness, session_id, source_start_message_id,
                    source_end_message_id, id",
-        closed = crate::retire::rows::closed_sql("primer_candidates.session_id")
+        closed = crate::retire::rows::closed_sql("primer_candidates.session_id"),
+        clean_slate = crate::preset::HistorySource::is_clean_slate("primer_candidates"),
     ))?
     .query_map(params![project, now - CANDIDATE_TTL_MS], candidate)?
     .collect()
@@ -157,7 +158,8 @@ pub(crate) fn candidates_by_ids(
 ) -> rusqlite::Result<Vec<Candidate>> {
     conn.prepare(&format!(
         "SELECT {CANDIDATE_COLUMNS} FROM primer_candidates
-          WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id"
+          WHERE id IN (SELECT value FROM json_each(?1)) AND NOT {} ORDER BY id",
+        crate::preset::HistorySource::is_clean_slate("primer_candidates"),
     ))?
     .query_map(
         [serde_json::to_string(ids).expect("ids serialize")],

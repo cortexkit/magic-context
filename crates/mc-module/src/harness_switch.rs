@@ -1380,7 +1380,7 @@ where
 /// The answer for chat id `session` while a retire holds it as `state`.
 pub(crate) fn retire_refusal(session: &str, state: Retired) -> Refusal {
     match state {
-        Retired::Deciding => Refusal::new(
+        Retired::Deciding | Retired::Erasing => Refusal::new(
             CHAT_HELD,
             "A retire of this chat's agent is deciding whether to delete it; retry shortly.",
             Some(json!({"cause": "retire_deciding"})),

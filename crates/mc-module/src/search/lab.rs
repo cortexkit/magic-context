@@ -299,12 +299,13 @@ impl HistoryScope {
         whole_project: bool,
     ) -> Result<Self, String> {
         let mut query = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT p.session_id, COUNT(DISTINCT p.harness), MIN(p.harness), MIN(c.created_at)
                    FROM session_projects p LEFT JOIN compartments c
                      ON c.session_id = p.session_id AND c.harness = p.harness
-                  WHERE p.project_path = ?1 GROUP BY p.session_id",
-            )
+                  WHERE p.project_path = ?1 GROUP BY p.session_id HAVING NOT MAX({})",
+                crate::preset::HistorySource::is_clean_slate("p"),
+            ))
             .map_err(show)?;
         let all = query
             .query_map([project], |row| {
@@ -1236,8 +1237,11 @@ impl Timeline {
     ) -> Result<Option<Self>, String> {
         let mapped: i64 = conn
             .query_row(
-                "SELECT COUNT(DISTINCT harness) FROM session_projects
-              WHERE project_path = ?1 AND session_id = ?2",
+                &format!(
+                    "SELECT CASE WHEN MAX({}) THEN 0 ELSE COUNT(DISTINCT p.harness) END
+                     FROM session_projects p WHERE p.project_path = ?1 AND p.session_id = ?2",
+                    crate::preset::HistorySource::is_clean_slate("p"),
+                ),
                 params![project, session],
                 |row| row.get(0),
             )
@@ -2057,6 +2061,37 @@ fn show(error: rusqlite::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_history_is_outside_keeper_and_lab_scope() {
+        let conn = crate::context_db::ContextDb::fresh_in_memory();
+        for (session, kind) in [
+            ("ordinary-worker", crate::preset::HistorySource::Subagent),
+            ("quick-chat", crate::preset::HistorySource::CleanSlate),
+        ] {
+            conn.execute("INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES (?1,'mock','p',1)", [session]).unwrap();
+            conn.execute(
+                "INSERT INTO session_meta(session_id,harness,is_subagent) VALUES (?1,'mock',?2)",
+                params![session, kind.column_value()],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO message_history_fts(session_id,message_ordinal,message_id,role,content) VALUES (?1,1,'m1','user',?1)", [session]).unwrap();
+        }
+        let keeper = History::for_keeper(&conn, "p").unwrap();
+        assert_eq!(
+            keeper
+                .scope
+                .sessions
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["ordinary-worker"]
+        );
+        assert!(History::for_lab(&conn, "p", Some(&["quick-chat".into()]), true).is_err());
+        assert!(Timeline::load_mapped(&conn, "p", "quick-chat", true)
+            .unwrap()
+            .is_none());
+    }
 
     #[test]
     fn person_snapshot_preserves_shared_fts_order_on_clean_text() {

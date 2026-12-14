@@ -107,9 +107,10 @@ pub(crate) fn orientation(conn: &Connection, primer: &Primer) -> rusqlite::Resul
             // A summary of a chat a retire closed is never shown.
             &format!(
                 "SELECT title, p1, content FROM compartments
-                  WHERE session_id = ?1 AND harness = ?2 AND start_message = ?3 AND NOT {}
+                  WHERE session_id = ?1 AND harness = ?2 AND start_message = ?3 AND NOT {} AND NOT {}
                   ORDER BY sequence LIMIT 1",
-                crate::retire::rows::closed_sql("compartments.session_id")
+                crate::retire::rows::closed_sql("compartments.session_id"),
+                crate::preset::HistorySource::is_clean_slate("compartments"),
             ),
             params![candidate.session, candidate.harness, start],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),

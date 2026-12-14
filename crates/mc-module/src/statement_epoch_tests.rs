@@ -180,7 +180,7 @@ impl Fixture {
             .lock()
             .unwrap()
             .get(&self.key)
-            .cloned()
+            .map(|setup| setup.epoch.clone())
     }
 }
 

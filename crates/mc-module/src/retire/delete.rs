@@ -155,6 +155,45 @@ pub(crate) fn delete_with_harnesses(
     conn: &mut Connection,
     target: Target,
     records: &MoveRecords,
+    harnesses: BTreeSet<String>,
+    search_owners: &SearchOwnerWarnings,
+) -> Result<Removed, String> {
+    delete_chat_rows(
+        conn,
+        target.session,
+        Some(target.agent),
+        records,
+        harnesses,
+        search_owners,
+    )
+}
+
+/// A standalone chat has no agent memory to retire. The caller has already
+/// proved that no other chat uses this bare id, which the shared FTS requires.
+pub(crate) fn erase_quick_chat(
+    conn: &mut Connection,
+    session: &str,
+    harness: String,
+) -> Result<(), String> {
+    let records = MoveRecords::read(conn).map_err(|error| error.to_string())?;
+    let warnings = SearchOwnerWarnings::default();
+    delete_chat_rows(
+        conn,
+        session,
+        None,
+        &records,
+        BTreeSet::from([harness]),
+        &warnings,
+    )?;
+    warnings.log();
+    Ok(())
+}
+
+fn delete_chat_rows(
+    conn: &mut Connection,
+    session: &str,
+    agent: Option<&str>,
+    records: &MoveRecords,
     mut harnesses: BTreeSet<String>,
     search_owners: &SearchOwnerWarnings,
 ) -> Result<Removed, String> {
@@ -165,12 +204,12 @@ pub(crate) fn delete_with_harnesses(
         .map_err(|e| e.to_string())?;
     let deleted = (|| {
         harnesses.extend(
-            super::rows::stamps(conn, target.session)
+            super::rows::stamps(conn, session)
                 .map_err(|error| error.to_string())?
                 .into_iter()
                 .map(|(_, harness, _)| harness),
         );
-        delete_overwriting(conn, target, records, &harnesses, search_owners)
+        delete_overwriting(conn, session, agent, records, &harnesses, search_owners)
     })();
     let restored = conn
         .pragma_update(None, "secure_delete", before)
@@ -183,15 +222,15 @@ pub(crate) fn delete_with_harnesses(
 /// [`delete_session`]'s work, with `secure_delete` already on.
 fn delete_overwriting(
     conn: &mut Connection,
-    target: Target,
+    session: &str,
+    agent: Option<&str>,
     records: &MoveRecords,
     harnesses: &BTreeSet<String>,
     search_owners: &SearchOwnerWarnings,
 ) -> Result<Removed, String> {
-    let session = target.session;
     // An empty id is what observations copied from another computer carry;
     // it never names a chat of this one.
-    if session.trim().is_empty() || !super::usable_agent(target.agent) {
+    if session.trim().is_empty() || agent.is_some_and(|agent| !super::usable_agent(agent)) {
         return Err("refusing to delete rows of an empty chat id or agent".into());
     }
     let steps = steps(conn)?;
@@ -215,8 +254,15 @@ fn delete_overwriting(
                 .map_err(|error| format!("saving the chat's fact ids: {error}"))?;
         }
     }
-    delete_agent_memory(conn, target.agent, &mut removed)?;
+    if let Some(agent) = agent {
+        delete_agent_memory(conn, agent, &mut removed)?;
+    }
     for step in steps {
+        if agent.is_none() && step.table == "session_meta" {
+            // Until the erase finishes, keep the preset marker as evidence
+            // for a retry even when there is no saved runner state.
+            continue;
+        }
         if step.scope == Scope::Publication {
             // The chat's kept classification rows lose their excerpt
             // before the publications go; neither depends on the other.
@@ -226,7 +272,17 @@ fn delete_overwriting(
             apply_keyed_step(conn, &step, session, &mut removed)?;
             continue;
         }
-        let rows = discover(conn, &step, target, search_owners)?;
+        let rows = if agent.is_none() && step.scope == Scope::MessageText {
+            // Quick chats should have no indexed text. Check the FTS table
+            // itself so even a stray row missing from the rowid map is erased.
+            conn.prepare("SELECT rowid FROM message_history_fts WHERE session_id=?1 ORDER BY rowid")
+                .and_then(|mut statement| {
+                    statement.query_map([session], |row| row.get(0))?.collect()
+                })
+                .map_err(|error| error.to_string())?
+        } else {
+            discover(conn, &step, session, search_owners)?
+        };
         if step.scope == Scope::MessageText {
             // FTS5 otherwise keeps a deleted row's words in the index's
             // segment data until it next merges them; with `secure-delete`
@@ -260,7 +316,7 @@ fn delete_overwriting(
             // retire is rare and other writers wait rather than fail. If it
             // ever matters, the fix is a cap on the message text bytes per
             // transaction.
-            let applied = apply(conn, &step, &rows, target, &mut removed);
+            let applied = apply(conn, &step, &rows, session, &mut removed);
             let off = secure_delete(conn, false);
             applied?;
             off?;
@@ -272,7 +328,7 @@ fn delete_overwriting(
             )?;
             continue;
         }
-        apply(conn, &step, &rows, target, &mut removed)?;
+        apply(conn, &step, &rows, session, &mut removed)?;
     }
     {
         // The rescore's records name chats by id alone.
@@ -443,6 +499,22 @@ fn delete_overwriting(
         removed.held(phase, writer.last_held(), rows, true);
         removed.rows += rows;
         writer.finish()?;
+    }
+    if agent.is_none() {
+        // Unlike retiring an agent's chat, erasing a quick chat keeps neither
+        // its agent stamp nor a record that the id was deleted.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        for sql in [
+            "DELETE FROM session_agent WHERE session=?1",
+            "DELETE FROM session_meta WHERE session_id=?1",
+        ] {
+            removed.rows += tx
+                .execute(sql, [session])
+                .map_err(|error| error.to_string())? as u64;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
     }
     Ok(removed)
 }
@@ -655,10 +727,9 @@ const PUBLICATIONS: &str =
 fn discover(
     conn: &Connection,
     step: &Step,
-    target: Target,
+    session: &str,
     search_owners: &SearchOwnerWarnings,
 ) -> Result<Vec<i64>, String> {
-    let session = target.session;
     let rowids = |sql: &str| -> Result<Vec<i64>, String> {
         conn.prepare(sql)
             .and_then(|mut statement| statement.query_map([session], |row| row.get(0))?.collect())
@@ -769,7 +840,7 @@ fn apply(
     conn: &mut Connection,
     step: &Step,
     rows: &[i64],
-    target: Target,
+    session: &str,
     removed: &mut Removed,
 ) -> Result<(), String> {
     let statements = statements(step);
@@ -782,7 +853,7 @@ fn apply(
                 )
                 .and_then(|mut statement| {
                     statement
-                        .query_row(rusqlite::params![rowid, target.session], |row| row.get(0))
+                        .query_row(rusqlite::params![rowid, session], |row| row.get(0))
                         .optional()
                 })
                 .map_err(|error| error.to_string())?;
@@ -797,7 +868,7 @@ fn apply(
         for sql in &statements {
             let mut statement = tx.prepare_cached(sql).map_err(|e| e.to_string())?;
             let changed = statement
-                .execute(rusqlite::params![rowid, target.session])
+                .execute(rusqlite::params![rowid, session])
                 .map_err(|e| format!("{}: {e}", step.table))?;
             deleted += changed as u64;
         }

@@ -119,6 +119,27 @@ pub(crate) fn table_harnesses(
     Ok(found)
 }
 
+/// Read each table in its own writer job, so a holder check across the
+/// whole store doesn't hold up other writers for the entire scan.
+pub(crate) async fn context_harnesses<H: super::Host>(
+    host: &H,
+    session: &str,
+) -> Result<BTreeSet<String>, String> {
+    let tables =
+        super::on_writer(host, |conn| harness_tables(conn).map_err(|e| e.to_string())).await?;
+    let mut context = BTreeSet::new();
+    for table in tables {
+        let session = session.to_owned();
+        context.extend(
+            super::on_writer(host, move |conn| {
+                table_harnesses(conn, &table, &session).map_err(|e| e.to_string())
+            })
+            .await?,
+        );
+    }
+    Ok(context)
+}
+
 /// Whether `import` is covered by `entries`: an unopened entry with its
 /// ref, or an opened entry with its ref, the id and its own harness. An
 /// opened entry naming the ref under another harness does not cover it:

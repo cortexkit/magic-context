@@ -626,6 +626,62 @@ async fn runner_activity_classifies_new_rows_from_the_session_preset() {
     }
 }
 
+#[tokio::test]
+async fn session_messages_never_enter_the_search_index() {
+    use crate::{module::Module, pass::Settings, route::Route};
+    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
+    use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
+
+    let f = Fixture::new(3);
+    let module = Module::new(
+        (*f.client).clone(),
+        Settings::default(),
+        Some(ContextDb::open(&f.path).unwrap()),
+        None,
+    );
+    let route = Route {
+        session: f.key.clone(),
+        project: None,
+        workdir: None,
+        agent_id: None,
+    };
+    let setup = SetupRequest::new(
+        "session",
+        ModelRef::new("test", "model"),
+        1_000_000,
+        128_000,
+        ProviderRules::new(SignedParts::None, EditCost::Suffix),
+        vec![],
+        1,
+    )
+    .with_newest(f.client.cursor().unwrap());
+    module.setup(route, setup).unwrap();
+    module.idle_foreground(&f.key).await.unwrap();
+    module.search_idle(&f.key).await.unwrap();
+    // The historian fence is ordered after earlier jobs on the context writer.
+    assert!(module.historian_idle().await.is_none());
+
+    f.assert_rows(0);
+    let conn = Connection::open(&f.path).unwrap();
+    let metadata = conn
+        .query_row(
+            "SELECT is_subagent FROM session_meta WHERE harness=?1 AND session_id=?2",
+            params![f.key.harness, f.key.session],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(
+        metadata,
+        crate::preset::HistorySource::CleanSlate.column_value()
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM message_fts_rowid_map", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
 #[test]
 fn coalesced_activity_marks_keep_the_latest_preset_classification() {
     let client = Fake::default();

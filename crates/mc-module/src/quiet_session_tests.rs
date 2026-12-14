@@ -446,7 +446,14 @@ async fn quiet_expiry_forgets_only_the_retired_sessions_setup_and_checkout() {
     assert_eq!(count(), 1);
     assert_eq!(
         *inner.set_up.lock().unwrap(),
-        [(sibling.session.clone(), Some("epoch".into()))].into()
+        [(
+            sibling.session.clone(),
+            SetUp {
+                epoch: Some("epoch".into()),
+                preset: crate::catalog::Preset::Worker,
+            }
+        )]
+        .into()
     );
     assert_eq!(
         *inner.session_projects.lock().unwrap(),

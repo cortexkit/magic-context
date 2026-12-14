@@ -1641,7 +1641,7 @@ fn retired_refusal<H: Host>(host: &H, session: &SessionRef) -> Option<ErrorBody>
 fn retired_refusal_in(gate: &super::gate::Gate, session: &SessionRef) -> Option<ErrorBody> {
     use super::gate::Retired;
     match gate.retired(&session.session)? {
-        Retired::Deciding => Some(unavailable(format!(
+        Retired::Deciding | Retired::Erasing => Some(unavailable(format!(
             "{} is held while a retire of its agent decides about it; import again later",
             label(session)
         ))),

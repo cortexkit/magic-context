@@ -248,7 +248,7 @@ impl Session {
     pub(crate) fn search_enabled(&self) -> bool {
         // Tools can also be served to plugin hosts; only runner compaction
         // sessions may refresh the plugin's shared last-response metadata.
-        self.compacting() && !self.suspended && self.index_ready
+        self.compacting() && !self.preset.clean_slate() && !self.suspended && self.index_ready
     }
 
     pub(super) fn forget_missing(&mut self) {

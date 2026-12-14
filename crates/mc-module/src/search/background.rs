@@ -99,9 +99,15 @@ impl Activity {
             end_stopped(tx, hold)?;
             return Ok(Progress::Stopped(hold));
         }
+        use crate::preset::HistorySource;
+        let source = if is_subagent {
+            HistorySource::Subagent
+        } else {
+            HistorySource::Primary
+        };
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO session_meta (harness, session_id, last_response_time, is_subagent) VALUES (?1, ?2, ?3, ?4)",
-            params![key.harness, key.session, at, is_subagent],
+            params![key.harness, key.session, at, source.column_value()],
         )?;
         let updated = tx.execute(
             "UPDATE session_meta SET last_response_time=?3 WHERE harness=?1 AND session_id=?2 AND (last_response_time IS NULL OR last_response_time<?3)",
@@ -161,6 +167,35 @@ impl ContextWriter {
     pub(crate) fn run(&self, job: ContextJob) -> bool {
         self.0.send(Command::Run(job)).is_ok()
     }
+
+    /// Archive readers need the marker even though this chat never goes
+    /// through the indexer's normal activity writes.
+    pub(crate) fn record_clean_slate(&self, key: SessionRef) {
+        self.run(Box::new(move |conn| {
+            let Some(conn) = conn else { return };
+            if let Err(error) = record_clean_slate(conn, &key) {
+                tracing::warn!(session = %key.session, %error, "ck-mc: session: could not record the clean-slate history marker");
+            }
+        }));
+    }
+}
+
+fn record_clean_slate(conn: &mut Connection, key: &SessionRef) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(hold) = write_hold(&tx, &key.harness, &key.session)? {
+        return end_stopped(tx, hold);
+    }
+    // The old table keys by bare id. Never relabel a row another chat could own.
+    tx.execute(
+        "INSERT INTO session_meta (harness, session_id, is_subagent) VALUES (?1, ?2, ?3)
+         ON CONFLICT(session_id) DO NOTHING",
+        params![
+            key.harness,
+            key.session,
+            crate::preset::HistorySource::CleanSlate.column_value()
+        ],
+    )?;
+    tx.commit()
 }
 
 #[derive(Clone, Debug)]

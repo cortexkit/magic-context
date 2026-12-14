@@ -880,10 +880,10 @@ pub(crate) fn record_setup(
     let Some(writer) = writer else { return };
     let role = match session.preset() {
         crate::catalog::Preset::Head => Role::Head,
-        // Workers, readers and dreamer children are started on the agent's
-        // behalf.
+        // Every non-head chat attributed to an agent has the delegated role.
         crate::catalog::Preset::Worker
         | crate::catalog::Preset::Reader
+        | crate::catalog::Preset::Session
         | crate::catalog::Preset::Dreamer => Role::Delegated,
     };
     let row = Row {
