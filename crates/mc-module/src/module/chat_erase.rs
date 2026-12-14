@@ -147,12 +147,12 @@ impl<C: RunnerClient + Router> Module<C> {
         if !gate.try_hold_erasing(&request.session) {
             // A retire that deleted the chat holds its id closed for ever:
             // the chat is gone, so the erase answers absent instead of
-            // asking for a retry of a drain that will never come. Every
-            // other holder still finishes on its own — a retire still
-            // deciding or deleting, another erase, a move's prepare — so
-            // the caller retries. A deleted id stays deleted: only a
-            // deciding hold is ever released, and a delete that keeps
-            // failing is parked as deleted too.
+            // answering chat_live, which would ask for a retry that can
+            // never succeed. Every other holder still finishes on its
+            // own — a retire still deciding or deleting, another erase,
+            // a move's prepare — so the caller retries. A deleted id stays
+            // deleted: only a deciding hold is ever released, and a delete
+            // that keeps failing is parked as deleted too.
             if gate.retired(&request.session) == Some(Retired::Deleted) {
                 return Ok(Begin::Gone);
             }

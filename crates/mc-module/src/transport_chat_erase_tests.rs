@@ -243,7 +243,7 @@ async fn chat_erase_refuses_even_a_same_key_delegated_agent_stamp() {
 /// A chat id a retire holds: while it is being deleted the erase stays
 /// retryable, because the retire finishes that delete itself; once the
 /// retire deleted it the chat is gone, so the erase answers absent instead
-/// of asking for retries of a drain that will never come.
+/// of answering chat_live, which would ask for a retry that can never succeed.
 #[tokio::test]
 async fn chat_erase_on_a_chat_id_a_retire_holds_closed() {
     use crate::agent_data::gate::Retired;
