@@ -320,7 +320,7 @@ import { createV2RpcLiveSessionState } from "./rpc-live-state";
 import { createV2RustRefusalRecovery, resolveV2RustModeModuleClient } from "./rust-mode";
 import { hasRequiredSessionAPI, OPENCODE2_SESSION_API_NOTICE } from "./session-api-gate";
 import { runV2SessionProjectBackfill } from "./session-project-backfill";
-import { createV2StorageGate, probeV2StorageAtBoot } from "./storage-gate";
+import { createV2StorageGate, probeV2StorageAtBoot, startV2StorageRecovery } from "./storage-gate";
 import {
     dropStorageNotices,
     formatStorageRecoveryNotice,
@@ -2045,29 +2045,40 @@ async function setupContext(
         });
     };
     if (db && isDatabasePersisted(db)) startMaintenance();
+    let stopStorageRecovery: (() => void) | undefined;
     let hiddenWorkRecovery: Promise<boolean> | undefined;
     /**
-     * Wire the historian's executor and the dreamer on the first successful open
-     * after a refused start, once per process. Both are internal to this plugin,
-     * so unlike tools they can start mid-session. Returns whether they are wired.
+     * Wire background work once for this location after a refused start. The
+     * retry timer and a context pass can join the same recovery. Unlike tools,
+     * these services can start without changing the registered tool list.
      */
-    const recoverHiddenWork = (database: NonNullable<typeof db>): Promise<boolean> =>
-        !resolveProjectIdentityForSession(directory, config.allow_home_project)
-            ? Promise.resolve(false)
-            : (hiddenWorkRecovery ??= (async () => {
-                  try {
-                      startMaintenance();
-                      hiddenCompletionExecutor ??= await createHiddenExecutor(database);
-                      dreamTrigger ??= startDreamer(hiddenCompletionExecutor);
-                      return true;
-                  } catch (error) {
-                      log(
-                          "[magic-context] v2 historian and dreamer could not start after recovery:",
-                          error,
-                      );
-                      return false;
-                  }
-              })());
+    const recoverHiddenWork = (database: NonNullable<typeof db>): Promise<boolean> => {
+        stopStorageRecovery?.();
+        if (
+            shutdownSignal.aborted ||
+            !resolveProjectIdentityForSession(directory, config.allow_home_project)
+        )
+            return Promise.resolve(false);
+        return (hiddenWorkRecovery ??= (async () => {
+            try {
+                const executor = hiddenCompletionExecutor ?? (await createHiddenExecutor(database));
+                if (shutdownSignal.aborted) {
+                    await executor.dispose();
+                    return false;
+                }
+                hiddenCompletionExecutor = executor;
+                dreamTrigger ??= startDreamer(executor);
+                startMaintenance();
+                return true;
+            } catch (error) {
+                log(
+                    "[magic-context] v2 historian and dreamer could not start after recovery:",
+                    error,
+                );
+                return false;
+            }
+        })());
+    };
     const sampleHistorian = () => {
         const fresh = historianRunConfig(config, liveConfigReader.poll().effective);
         const models = resolveHistorianModel(fresh, "opencode");
@@ -5484,6 +5495,12 @@ async function setupContext(
                 .catch((error) => log("[magic-context] v2 RPC server failed to start", error));
         }, 0),
     );
+    if (!storageOpenedAtBoot) {
+        stopStorageRecovery = startV2StorageRecovery(storage, shutdownSignal, (database) => {
+            db = database;
+            void recoverHiddenWork(database);
+        });
+    }
 }
 
 import {

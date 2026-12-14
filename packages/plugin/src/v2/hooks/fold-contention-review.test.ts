@@ -44,6 +44,7 @@ test("re-review: a busy fold capture after successful transform never interrupts
         require: () => db,
         probe: async () => db,
         reason: () => null,
+        retrySoon: () => false,
     });
     const path = spyOn(readerModule, "gaDatabasePath").mockReturnValue(join(dir, "opencode.db"));
     const interrupt = mock(async () => ({ interrupted: true }));

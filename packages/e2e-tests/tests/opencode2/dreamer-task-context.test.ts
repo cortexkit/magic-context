@@ -80,7 +80,23 @@ test("OpenCode 2 shapes all six dream routes and keeps timer work in its owning 
         const version = execFileSync(CLI, ["--version"], { env: fixture.env, encoding: "utf8" }).trim();
         const client = OpenCode.make({ baseUrl: host.url, headers: { authorization: `Basic ${btoa(`opencode:${host.password}`)}` } });
         copyFileSync(join(host.cwd, "opencode.json"), join(other, "opencode.json"));
-        for (const directory of [host.cwd, other]) await waitForPluginActive(client, directory);
+        await waitForPluginActive(client, host.cwd);
+        db = new Database(join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"), { fileMustExist: true });
+        db.exec("PRAGMA busy_timeout=10000");
+        if (version === "opencode v2.4.5") {
+            // This host opens a separate connection for the second location.
+            // Hold the writer across activation so its first storage open is
+            // refused. No turn in that location can recover it for the timer.
+            db.exec("BEGIN IMMEDIATE");
+            try {
+                await waitForPluginActive(client, other);
+                expect(host.pluginLog()).toMatch(/v2 storage unavailable: .*database is locked/);
+            } finally {
+                db.exec("ROLLBACK");
+            }
+        } else {
+            await waitForPluginActive(client, other);
+        }
         const opened = execFileSync("lsof", ["-Fn", "-p", String(host.pid)], { encoding: "utf8" });
         const paths = opened.split("\n").filter(line => /^n.*\.db(?:-wal|-shm)?$/.test(line)).map(line => line.slice(1));
         expect(paths.length).toBeGreaterThan(0);
@@ -131,8 +147,6 @@ test("OpenCode 2 shapes all six dream routes and keeps timer work in its owning 
             await client.session.prompt({ sessionID: session.id, text: `REAL_USER_${index}: repeated correction about the Fixture project rule.` });
             await client.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(20_000) });
         }
-        db = new Database(join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"));
-        db.exec("PRAGMA busy_timeout=10000");
         for (let index = 0; index < 10; index++) {
             ids.push(insertMemory(db, { projectPath: project, category: "ARCHITECTURE", content: `Fixture claim ${index} is recorded in fact.txt.` }).id);
             insertMemory(db, { projectPath: otherProject, category: "ARCHITECTURE", content: `OMP fixture claim ${index} is recorded in fact.txt.`, sourceSessionId: "omp-history" });
@@ -165,9 +179,8 @@ test("OpenCode 2 shapes all six dream routes and keeps timer work in its owning 
         })));
         makeDue(db, project, ["curate", "retrospective"]);
         makeDue(db, otherProject, TASKS);
-        // Maintenance waits two minutes for startup reads and migrations, then staggers
-        // projects by roughly a second. Waiting for the real scheduler, rather than
-        // invoking its tick directly, checks that timer work is dispatched to its owner.
+        // The first location's turn-ended handler may take its due slots. The
+        // second has no turns, so only its own timer can dispatch these tasks.
         await eventually(() => {
             const fresh = rows().filter(row => row.id > beforeTimer);
             return ["curate", "retrospective"].every(task => fresh.some(row => row.project_path === project && results(row).some(result => result.name === task))) &&
@@ -191,8 +204,9 @@ test("OpenCode 2 shapes all six dream routes and keeps timer work in its owning 
         }
         expect(searchCalls).toBe(2);
         expect(memoryCalls).toBe(2);
-        await eventually(() => host.pluginLog().includes("timer tick (startup)"), "buffered startup timer log", 5_000);
-        expect(host.pluginLog()).toContain("timer tick (startup)");
+        const timerRun = `[dreamer] timer tick (startup) ${otherProject} — ran 5 task(s)`;
+        await eventually(() => host.pluginLog().includes(timerRun), "the sessionless location's startup timer run", 5_000);
+        expect(host.pluginLog()).toContain(timerRun);
         for (const request of host.mock.requests()) {
             const wire = JSON.stringify(request.body);
             expect(wire).not.toContain("mc:hidden:");
@@ -202,7 +216,8 @@ test("OpenCode 2 shapes all six dream routes and keeps timer work in its owning 
         writeFileSync(join(host.root, "issue-647-proof.json"), JSON.stringify({ version, pid: host.pid, project, otherProject, runs: rows(), requests: host.mock.requests(), memoryCalls, searchCalls }, null, 2));
         console.log(`six manual tasks and two-location timer controls completed; artifacts=${host.root}`);
     } catch (error) {
-        console.error(`Artifacts: ${host.root}`, host.pluginLog().slice(-8000));
+        const log = host.pluginLog();
+        console.error(`Artifacts: ${host.root}`, log.split("\n").filter(line => /registered project|v2 storage unavailable|maintenance tick|timer tick/.test(line)).join("\n"), log.slice(-8000));
         throw error;
     } finally {
         db?.close();

@@ -1,10 +1,11 @@
 import { expect, jest, spyOn, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
+import { type ContextDatabase, getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import * as rebase from "../../features/magic-context/store-generation-rebase";
 import * as tokenizer from "../../hooks/magic-context/read-session-formatting";
 import * as systemPrompt from "../../hooks/magic-context/system-prompt-hash";
+import * as dreamTimer from "../../plugin/dream-timer";
 import * as logger from "../../shared/logger";
 import * as modelCache from "../../shared/models-dev-cache";
 import * as notifications from "../../shared/rpc-notifications";
@@ -389,6 +390,85 @@ function pauseStorageProbe(barrier: Gate, probeAlreadyReady = false) {
         restore: () => storage.mockRestore(),
     };
 }
+
+test.each([
+    "timer",
+    "context pass",
+] as const)("storage recovery registers maintenance once when the %s starts the shared open", async (first) => {
+    const f = await oc2ContextFixture(1089, { area, mockStorageBoot: false });
+    await f.disposeHook();
+    const opened = Promise.withResolvers<ContextDatabase | null>();
+    const reopenStarted = Promise.withResolvers<void>();
+    const bothProbed = Promise.withResolvers<void>();
+    const registered = Promise.withResolvers<void>();
+    let probes = 0;
+    let opens = 0;
+    let now = 0;
+    const original = storageGate.createV2StorageGate;
+    const gateSpy = spyOn(storageGate, "createV2StorageGate").mockImplementationOnce((options) => {
+        const storage = original({
+            ...options,
+            now: () => now,
+            open: () => {
+                if (++opens === 1)
+                    throw Object.assign(new Error("writer busy"), { code: "SQLITE_BUSY" });
+                reopenStarted.resolve();
+                return opened.promise;
+            },
+        });
+        return {
+            ...storage,
+            probe: () => {
+                const result = storage.probe();
+                if (++probes === 3) bothProbed.resolve();
+                return result;
+            },
+        };
+    });
+    const stopped = jest.fn();
+    const registration = spyOn(dreamTimer, "startDreamScheduleTimer").mockImplementation(
+        async () => {
+            registered.resolve();
+            return stopped;
+        },
+    );
+    jest.useFakeTimers({ doNotFake: ["Date", "setImmediate"] });
+    let pass: ReturnType<Oc2ContextFixture["pass"]> | undefined;
+    try {
+        await f.restart();
+        now = 30_000;
+        if (first === "context pass") {
+            pass = f.pass();
+            await atGate(reopenStarted.promise, pass);
+            jest.advanceTimersByTime(30_000);
+        } else {
+            jest.advanceTimersByTime(30_000);
+            await reopenStarted.promise;
+            pass = f.pass();
+        }
+        await atGate(bothProbed.promise, pass);
+        expect(opens).toBe(2);
+        expect(registration).not.toHaveBeenCalled();
+        opened.resolve(f.db);
+        await pass;
+        await registered.promise;
+        expect(registration).toHaveBeenCalledTimes(1);
+        expect(registration.mock.calls[0]?.[0].directory).toBe(dirname(process.env.OPENCODE_DB!));
+        const stopping = f.disposeHook();
+        jest.advanceTimersByTime(600_000);
+        await stopping;
+        expect(opens).toBe(2);
+        expect(registration).toHaveBeenCalledTimes(1);
+        expect(stopped).toHaveBeenCalledTimes(1);
+    } finally {
+        opened.resolve(null);
+        await pass?.catch(() => {});
+        jest.useRealTimers();
+        gateSpy.mockRestore();
+        registration.mockRestore();
+        await f.cleanup();
+    }
+});
 
 test.each([
     "model list",
