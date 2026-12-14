@@ -797,6 +797,9 @@ function createV2Store(
     const insert = db.prepare(
         "INSERT INTO session_v2 (id, directory, parent_id, metadata, time_updated, time_archived) VALUES (?, ?, ?, ?, ?, ?)",
     );
+    // One transaction: 1,200 autocommit inserts each sync the file, which took
+    // most of a 30 s test limit on a slow CI disk.
+    db.exec("BEGIN");
     for (const row of rows)
         insert.run(
             row.id,
@@ -806,6 +809,7 @@ function createV2Store(
             row.time_updated,
             row.time_archived ?? null,
         );
+    db.exec("COMMIT");
     db.close();
     return path;
 }
