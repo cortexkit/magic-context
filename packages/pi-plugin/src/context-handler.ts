@@ -165,6 +165,10 @@ import {
 	observeTemporalDecisions,
 } from "@magic-context/core/features/magic-context/temporal-decisions";
 import {
+	finishTokenCountSidecar,
+	withTokenCountSidecar,
+} from "@magic-context/core/features/magic-context/token-count-sidecar";
+import {
 	findNewestPiAssistantEntryId,
 	hasPendingPiSystemPromptHashChange,
 	normalizeMaterializeReason,
@@ -8883,25 +8887,35 @@ export function registerPiContextHandler(
 	const contextHandler: Parameters<typeof registerPiGuardedContext>[1] = (
 		...args
 	) => {
-		const pass = () =>
-			withTransformTimingSummary(async () => {
-				const result = (await runHandler(...args)) ?? undefined;
-				// Every main request handed to the host, whichever path built it, is
-				// compared here with the saved copy a busy-store resend would send
-				// (resend-copy-state-pi.ts). A pass that returns nothing hands the host
-				// its own messages. A pass that found no session has no saved copy.
-				const [event, , budget] = args;
-				const sessionId = passSessionByBudget.get(budget);
-				if (sessionId && !budget.sideTurn)
-					notePiRequestHandedToHost(
-						sessionId,
-						result ? result.messages : event.messages,
-					);
-				return result;
-			});
 		const [, ctx, budget] = args;
-		const sideSessionId =
-			budget.sideTurn && ctx.sessionManager ? resolveSessionId(ctx) : undefined;
+		const countSessionId = ctx.sessionManager
+			? resolveSessionId(ctx)
+			: undefined;
+		const pass = () =>
+			withTokenCountSidecar(countSessionId, () =>
+				withTransformTimingSummary(async () => {
+					let returned = false;
+					try {
+						const result = (await runHandler(...args)) ?? undefined;
+						// Every main request handed to the host, whichever path built it, is
+						// compared here with the saved copy a busy-store resend would send
+						// (resend-copy-state-pi.ts). A pass that returns nothing hands the host
+						// its own messages. A pass that found no session has no saved copy.
+						const [event] = args;
+						const sessionId = passSessionByBudget.get(budget);
+						if (sessionId && !budget.sideTurn)
+							notePiRequestHandedToHost(
+								sessionId,
+								result ? result.messages : event.messages,
+							);
+						returned = result !== undefined;
+						return result;
+					} finally {
+						if (countSessionId) finishTokenCountSidecar(returned);
+					}
+				}),
+			);
+		const sideSessionId = budget.sideTurn ? countSessionId : undefined;
 		// An Oh My Pi side turn is not the session's next request. It is sized
 		// with its own model's ratios, but the session's frozen calibration stays
 		// as the session's own passes left it.

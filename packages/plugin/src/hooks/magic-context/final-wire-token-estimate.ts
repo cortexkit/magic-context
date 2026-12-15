@@ -16,7 +16,7 @@ import {
     estimateToolAttachmentImageTokens,
 } from "./image-token-estimate";
 import {
-    createTokenCountMemo,
+    estimateMemoizedSessionTokens,
     estimateTokens,
     hasTokenizerForFit,
     tokenCountUsesByteBound,
@@ -68,12 +68,10 @@ function serializedText(value: unknown): string {
     return (typeof value === "string" ? value : JSON.stringify(value)) ?? "";
 }
 
-const wireTextTokens = createTokenCountMemo(100_000, 128 * 1024 * 1024);
-
 function serializedTokens(value: unknown, bounded = false): number {
     const serialized = serializedText(value);
     if (bounded && tokenCountUsesByteBound(serialized)) return Buffer.byteLength(serialized);
-    return serialized ? wireTextTokens(serialized) : 0;
+    return serialized ? estimateMemoizedSessionTokens(serialized) : 0;
 }
 
 type WireBucket = keyof MessageTokenEstimate;

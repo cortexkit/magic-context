@@ -12,6 +12,7 @@ import {
     tagTombstoneOwnerKey,
     tagTombstoneOwnerRange,
 } from "./storage-tag-identity-revision";
+import { removeTokenCountSidecar } from "./token-count-sidecar";
 
 export interface SessionScopedTableDefinition {
     readonly table: string;
@@ -243,7 +244,11 @@ export function deleteSessionScopedRows(
             );
         }
     }
-    if (!options.deferRecoveryFenceCleanup)
-        for (const sessionId of deletableSessionIds) clearLkgRecoveryFence(sessionId);
+    if (!options.deferRecoveryFenceCleanup) {
+        for (const sessionId of deletableSessionIds) {
+            clearLkgRecoveryFence(sessionId);
+            removeTokenCountSidecar(sessionId, harness);
+        }
+    }
     return deletableSessionIds.length;
 }

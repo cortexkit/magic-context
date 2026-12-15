@@ -14,6 +14,10 @@ import {
 } from "../features/magic-context/storage-meta-persisted";
 import { updateSessionMeta } from "../features/magic-context/storage-meta-session";
 import {
+    finishTokenCountSidecar,
+    withTokenCountSidecar,
+} from "../features/magic-context/token-count-sidecar";
+import {
     DegradedPassRefusalError,
     describeDegradedPassFailure,
 } from "../hooks/magic-context/degraded-pass-refusal";
@@ -812,72 +816,84 @@ export function createMessagesTransformHandler(args: {
     };
 
     return (input, output): Promise<MessageWithParts[]> =>
-        withSqliteTransformPass(async () => {
+        withSqliteTransformPass(() => {
             const servedSessionId = args.recordServed === false ? null : resolveSessionId(output);
-            if (servedSessionId) beginServedRequest(servedSessionId);
-            const refusalCounts = args.providerRefusalCounts;
-            const pass =
-                servedSessionId && refusalCounts && !resolveRust(servedSessionId)
-                    ? refusalCounts.begin(servedSessionId, Date.now())
-                    : undefined;
-            // Snapshot the host's own messages before the pass: the transform then
-            // writes tags and placeholders into these same objects, and a later
-            // reference to them would show those edits of ours as a changed history.
-            if (pass)
-                pass.observeHistory(
-                    snapshotRefusalHistory(output.messages, readOpenCodeRefusalMessage),
-                );
-            let returned = false;
-            try {
-                const served = await (servedSessionId && pass
-                    ? withProviderRefusalPass(servedSessionId, pass, () => servePass(input, output))
-                    : servePass(input, output));
-                returned = true;
-                if (pass) {
-                    try {
-                        refusalCounts?.captureMessages(pass, output.messages as MessageLike[]);
-                    } catch {
-                        // An incomplete measurement cannot affect the request.
-                    }
-                }
-                return served;
-            } catch (error) {
-                // A pass that failed here prepared no count, so its snapshot can never
-                // be used; do not keep the host's history alive until the next pass.
-                if (pass && servedSessionId)
-                    refusalCounts?.discardPreparation(servedSessionId, pass);
-                // OpenCode hides hook errors. Notify at the boundary, after replay and
-                // compaction-off fallbacks have had their chance to serve the request.
-                if (
-                    args.onRefusal &&
-                    isTransformRefusal(error) &&
-                    !(error instanceof EmergencyFailClosedError && error.noticeHandled)
-                ) {
-                    const sessionId = servedSessionId ?? resolveSessionId(output);
-                    if (sessionId) {
-                        try {
-                            // A migration toast needs the blockers' PIDs, not their full command lines.
-                            let message = error.message;
-                            if (
-                                isFailClosedBlockingError(error) &&
-                                error.reason.kind === "migration_guard"
-                            ) {
-                                message = formatFailClosedBlockingSummary(error.reason);
-                            } else if (error instanceof DegradedPassRefusalError) {
-                                // The failing stage is safe to show; arbitrary cause text is not.
-                                message = describeDegradedPassFailure(error.site, undefined);
-                            }
-                            await args.onRefusal(sessionId, message, error);
-                        } catch (noticeError) {
-                            sessionLog(sessionId, "host refusal notice failed:", noticeError);
-                        }
-                    }
-                }
-                throw error;
-            } finally {
-                if (servedSessionId) finishServedRequest(servedSessionId, output, returned);
-            }
+            return withTokenCountSidecar(servedSessionId, () =>
+                runForegroundPass(input, output, servedSessionId),
+            );
         });
+
+    async function runForegroundPass(
+        input: Record<string, never>,
+        output: MessagesTransformOutput,
+        servedSessionId: string | null,
+    ): Promise<MessageWithParts[]> {
+        if (servedSessionId) beginServedRequest(servedSessionId);
+        const refusalCounts = args.providerRefusalCounts;
+        const pass =
+            servedSessionId && refusalCounts && !resolveRust(servedSessionId)
+                ? refusalCounts.begin(servedSessionId, Date.now())
+                : undefined;
+        // Snapshot the host's own messages before the pass: the transform then
+        // writes tags and placeholders into these same objects, and a later
+        // reference to them would show those edits of ours as a changed history.
+        if (pass)
+            pass.observeHistory(
+                snapshotRefusalHistory(output.messages, readOpenCodeRefusalMessage),
+            );
+        let returned = false;
+        try {
+            const served = await (servedSessionId && pass
+                ? withProviderRefusalPass(servedSessionId, pass, () => servePass(input, output))
+                : servePass(input, output));
+            returned = true;
+            if (pass) {
+                try {
+                    refusalCounts?.captureMessages(pass, output.messages as MessageLike[]);
+                } catch {
+                    // An incomplete measurement cannot affect the request.
+                }
+            }
+            return served;
+        } catch (error) {
+            // A pass that failed here prepared no count, so its snapshot can never
+            // be used; do not keep the host's history alive until the next pass.
+            if (pass && servedSessionId) refusalCounts?.discardPreparation(servedSessionId, pass);
+            // OpenCode hides hook errors. Notify at the boundary, after replay and
+            // compaction-off fallbacks have had their chance to serve the request.
+            if (
+                args.onRefusal &&
+                isTransformRefusal(error) &&
+                !(error instanceof EmergencyFailClosedError && error.noticeHandled)
+            ) {
+                const sessionId = servedSessionId ?? resolveSessionId(output);
+                if (sessionId) {
+                    try {
+                        // A migration toast needs the blockers' PIDs, not their full command lines.
+                        let message = error.message;
+                        if (
+                            isFailClosedBlockingError(error) &&
+                            error.reason.kind === "migration_guard"
+                        ) {
+                            message = formatFailClosedBlockingSummary(error.reason);
+                        } else if (error instanceof DegradedPassRefusalError) {
+                            // The failing stage is safe to show; arbitrary cause text is not.
+                            message = describeDegradedPassFailure(error.site, undefined);
+                        }
+                        await args.onRefusal(sessionId, message, error);
+                    } catch (noticeError) {
+                        sessionLog(sessionId, "host refusal notice failed:", noticeError);
+                    }
+                }
+            }
+            throw error;
+        } finally {
+            if (servedSessionId) {
+                finishServedRequest(servedSessionId, output, returned);
+                finishTokenCountSidecar(returned);
+            }
+        }
+    }
 
     async function servePass(
         input: Record<string, never>,

@@ -36,6 +36,7 @@ import {
 } from "./storage-meta-shared";
 import { getTableColumnNames } from "./storage-schema-helpers";
 import { deleteSessionScopedRows } from "./storage-session-tables";
+import { removeTokenCountSidecar } from "./token-count-sidecar";
 import type { SessionMeta } from "./types";
 
 const SESSION_META_FALLBACK_SELECTS: Partial<
@@ -429,7 +430,10 @@ export function clearSession(
                 .immediate(),
         ),
     );
-    if (eligibleSessions > 0) clearLkgRecoveryFence(sessionId);
+    if (eligibleSessions > 0) {
+        clearLkgRecoveryFence(sessionId);
+        removeTokenCountSidecar(sessionId);
+    }
     if (clearedMarker) logPiCompactionMarkerClear(sessionId, clearedMarker, "session-reset");
     clearUnpublishedAutoSearchNoHints(sessionId);
     logSlowWriteTransaction("clear-session", transactionStartedAt);

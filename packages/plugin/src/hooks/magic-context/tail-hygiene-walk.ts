@@ -216,7 +216,7 @@ function memoizedContent(kind: TailHygienePartKind, content: string): ContentMem
 function memoizedTokens(kind: TailHygienePartKind, content: string): number {
     const measured = memoizedContent(kind, content);
     if (measured.tokens === undefined) {
-        measured.tokens = estimateTokens(content);
+        measured.tokens = estimateTokens(content, "session");
     }
     return measured.tokens;
 }

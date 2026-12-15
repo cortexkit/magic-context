@@ -66,6 +66,10 @@ import { clearCachedM0 } from "../../features/magic-context/storage-meta-shared"
 import { rebaseSessionCoordinatesAsync } from "../../features/magic-context/store-generation-rebase";
 import { createTagger } from "../../features/magic-context/tagger";
 import {
+    finishTokenCountSidecar,
+    withTokenCountSidecar,
+} from "../../features/magic-context/token-count-sidecar";
+import {
     getCurrentToolSetHash,
     recordToolDefinitionSet,
 } from "../../features/magic-context/tool-definition-tokens";
@@ -836,7 +840,9 @@ function withV2ContextPass<T>(
     run: (pass: V2ContextPass) => Promise<T>,
 ): Promise<T> {
     const pass = { sessionID, refused: false };
-    return withSqliteTransformPass(() => contextPass.run(pass, () => run(pass)));
+    return withTokenCountSidecar(sessionID, () =>
+        withSqliteTransformPass(() => contextPass.run(pass, () => run(pass))),
+    );
 }
 
 /**
@@ -5221,6 +5227,9 @@ async function setupContext(
                 checkpointPassPermissions.delete(draft.sessionID);
                 foldedInstructionIDs.delete(draft.sessionID);
                 finishServedRequest(draft, returned);
+                finishTokenCountSidecar(
+                    returned && !pass.refused && !deletedSessions.has(draft.sessionID),
+                );
             }
             if (pass.servedInstructionIDs && !deletedSessions.has(draft.sessionID)) {
                 const served = pass.servedInstructionIDs;
