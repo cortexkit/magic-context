@@ -47,7 +47,7 @@ import {
     prependTag,
     stripPersistedAssistantText,
 } from "./tag-content-primitives";
-import { createExistingTagResolver } from "./tag-id-fallback";
+import { createExistingTagResolver, type ExistingTagResolver } from "./tag-id-fallback";
 import { isFilePart, isTextPart, isToolPartWithOutput, stripTagPrefix } from "./tag-part-guards";
 import {
     createToolDropTarget,
@@ -703,6 +703,22 @@ export function tagMessages(
     db: ContextDatabase,
     options: TagMessagesOptions = {},
 ): TagMessagesResult {
+    const resolver = createExistingTagResolver(sessionId, tagger, db);
+    try {
+        return tagMessagesWithResolver(sessionId, messages, tagger, db, options, resolver);
+    } finally {
+        resolver.close();
+    }
+}
+
+function tagMessagesWithResolver(
+    sessionId: string,
+    messages: MessageLike[],
+    tagger: Tagger,
+    db: ContextDatabase,
+    options: TagMessagesOptions,
+    resolver: ExistingTagResolver,
+): TagMessagesResult {
     const protectedThinkingParts = new Set(
         [...(options.protectedThinkingMessages ?? [])].flatMap((message) => message.parts),
     );
@@ -756,7 +772,6 @@ export function tagMessages(
     }
     logTransformTiming(sessionId, "tag.inertWhitespace", tInertWhitespace);
     const assignments = tagger.getAssignments(sessionId);
-    const resolver = createExistingTagResolver(sessionId, tagger, db);
     const foreignTextParts = options.foreignTextParts;
     const isForeignTextPart = (part: unknown): boolean =>
         foreignTextParts !== undefined &&
