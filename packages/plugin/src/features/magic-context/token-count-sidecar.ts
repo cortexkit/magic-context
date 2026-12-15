@@ -1,22 +1,24 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
     closeSync,
     constants,
     fstatSync,
     lstatSync,
-    mkdirSync,
     openSync,
     readdirSync,
     readSync,
-    renameSync,
     unlinkSync,
     utimesSync,
-    writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { getMagicContextStorageDir } from "../../shared/data-path";
 import { getHarness } from "../../shared/harness";
+import { inRootAsyncContext } from "../../shared/sqlite";
+import {
+    ensurePrivateStorageDirectorySync,
+    writeStorageFileAtomicSync,
+} from "../../shared/storage-permissions";
 
 const VERSION = 1;
 const MAGIC = Buffer.from("MCTC", "ascii");
@@ -27,7 +29,7 @@ const MAX_BYTES = HEADER_BYTES + MAX_ENTRIES * RECORD_BYTES;
 const MAX_SESSIONS = 4;
 const WRITE_UNITS = 256 * 1024;
 const DAY_MS = 24 * 60 * 60 * 1000;
-const FILE_NAME = /^[a-f0-9]{32}\.counts(?:\.[a-f0-9-]{36}\.tmp)?$/;
+const FILE_NAME = /^[a-f0-9]{32}\.counts(?:\.[1-9]\d*\.[a-f0-9]{12}\.tmp)?$/;
 
 interface SessionCounts {
     readonly directory: string;
@@ -119,10 +121,8 @@ function readTable(state: SessionCounts, identity: string): Map<string, number> 
 function writeTable(state: SessionCounts): void {
     const { directory, path, table, identity } = state;
     if (!table || !identity || !table.size) return;
-    const temp = `${path}.${randomUUID()}.tmp`;
     try {
-        mkdirSync(directory, { recursive: true, mode: 0o700 });
-        if (!ownsDirectory(directory)) return;
+        ensurePrivateStorageDirectorySync(directory);
         const data = Buffer.allocUnsafe(HEADER_BYTES + table.size * RECORD_BYTES);
         MAGIC.copy(data);
         data.writeUInt32LE(VERSION, 4);
@@ -134,13 +134,10 @@ function writeTable(state: SessionCounts): void {
             offset += RECORD_BYTES;
         }
         payloadDigest(data.subarray(HEADER_BYTES)).copy(data, 40);
-        writeFileSync(temp, data, { mode: 0o600, flag: "wx" });
-        renameSync(temp, path);
+        writeStorageFileAtomicSync(path, data, true);
         state.mtime = Date.now();
     } catch {
         // A cache write must never change how a request is served.
-    } finally {
-        removeFile(temp);
     }
 }
 
@@ -220,23 +217,25 @@ export function finishTokenCountSidecar(served: boolean): void {
     state.writePending ||= pass.encodedUnits >= WRITE_UNITS;
     if (state.timer || (!state.writePending && !(state.mtime && Date.now() - state.mtime > DAY_MS)))
         return;
-    state.timer = setImmediate(() => {
-        state.timer = undefined;
-        if (countsByPath.get(state.path) !== state) return;
-        if (state.writePending) {
-            state.writePending = false;
-            writeTable(state);
-            return;
-        }
-        try {
-            if (!ownsDirectory(state.directory) || !lstatSync(state.path).isFile()) return;
-            const now = new Date();
-            utimesSync(state.path, now, now);
-            state.mtime = now.getTime();
-        } catch {
-            state.mtime = undefined;
-        }
-    });
+    state.timer = inRootAsyncContext(() =>
+        setImmediate(() => {
+            state.timer = undefined;
+            if (countsByPath.get(state.path) !== state) return;
+            if (state.writePending) {
+                state.writePending = false;
+                writeTable(state);
+                return;
+            }
+            try {
+                if (!ownsDirectory(state.directory) || !lstatSync(state.path).isFile()) return;
+                const now = new Date();
+                utimesSync(state.path, now, now);
+                state.mtime = now.getTime();
+            } catch {
+                state.mtime = undefined;
+            }
+        }),
+    );
     state.timer.unref();
 }
 

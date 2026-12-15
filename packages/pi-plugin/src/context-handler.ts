@@ -8891,30 +8891,32 @@ export function registerPiContextHandler(
 		const countSessionId = ctx.sessionManager
 			? resolveSessionId(ctx)
 			: undefined;
+		const timedPass = () =>
+			withTransformTimingSummary(async () => {
+				let returned = false;
+				try {
+					const result = (await runHandler(...args)) ?? undefined;
+					// Every main request handed to the host, whichever path built it, is
+					// compared here with the saved copy a busy-store resend would send
+					// (resend-copy-state-pi.ts). A pass that returns nothing hands the host
+					// its own messages. A pass that found no session has no saved copy.
+					const [event] = args;
+					const sessionId = passSessionByBudget.get(budget);
+					if (sessionId && !budget.sideTurn)
+						notePiRequestHandedToHost(
+							sessionId,
+							result ? result.messages : event.messages,
+						);
+					returned = result !== undefined;
+					return result;
+				} finally {
+					if (countSessionId) finishTokenCountSidecar(returned);
+				}
+			});
 		const pass = () =>
-			withTokenCountSidecar(countSessionId, () =>
-				withTransformTimingSummary(async () => {
-					let returned = false;
-					try {
-						const result = (await runHandler(...args)) ?? undefined;
-						// Every main request handed to the host, whichever path built it, is
-						// compared here with the saved copy a busy-store resend would send
-						// (resend-copy-state-pi.ts). A pass that returns nothing hands the host
-						// its own messages. A pass that found no session has no saved copy.
-						const [event] = args;
-						const sessionId = passSessionByBudget.get(budget);
-						if (sessionId && !budget.sideTurn)
-							notePiRequestHandedToHost(
-								sessionId,
-								result ? result.messages : event.messages,
-							);
-						returned = result !== undefined;
-						return result;
-					} finally {
-						if (countSessionId) finishTokenCountSidecar(returned);
-					}
-				}),
-			);
+			countSessionId
+				? withTokenCountSidecar(countSessionId, timedPass)
+				: timedPass();
 		const sideSessionId = budget.sideTurn ? countSessionId : undefined;
 		// An Oh My Pi side turn is not the session's next request. It is sized
 		// with its own model's ratios, but the session's frozen calibration stays

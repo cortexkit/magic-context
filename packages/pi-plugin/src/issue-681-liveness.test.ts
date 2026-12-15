@@ -98,6 +98,20 @@ return { createPiForeignSessionIndex, piForeignEvidence, piProtectPreparedRows }
 				"runWithRequestOnlyCalibration",
 			],
 		)),
+		// Keep the real counting scope in the lifetime test. The no-session
+		// exit measures no tokens, so it never opens or writes a sidecar.
+		...(await declarationsOf(
+			"../../plugin/src/features/magic-context/token-count-sidecar.ts",
+			[
+				"MAX_SESSIONS",
+				"countsByPath",
+				"passScope",
+				"hashString",
+				"sidecarPath",
+				"withTokenCountSidecar",
+				"finishTokenCountSidecar",
+			],
+		)),
 	);
 	sources.push(
 		await readFile(

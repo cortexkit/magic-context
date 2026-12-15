@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
 	setTimeout as nextTimer,
 	setImmediate as nextTurn,
@@ -37,6 +38,9 @@ const pi = {
 const sandbox = {
 	AsyncLocalStorage,
 	createHash,
+	join,
+	getMagicContextStorageDir: () => dirname(sourcePath),
+	getHarness: () => (omp ? "omp" : "pi"),
 	// The fixture hashes only arrays of {type, text}; insertion order is already
 	// canonical. Its random text contains no date reminder to strip.
 	stableStringify: JSON.stringify,

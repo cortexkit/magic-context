@@ -56,6 +56,7 @@ export const MAGIC_CONTEXT_STORAGE_ENTRIES: readonly (string | RegExp)[] = [
     "backups",
     "config-backups",
     "lkg-recovery-fences",
+    "token-counts",
     "rpc",
     "project-identities",
     "heap-snapshots",
