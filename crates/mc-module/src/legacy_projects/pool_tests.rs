@@ -619,6 +619,53 @@ fn every_project_keyed_table_is_sorted_for_a_contested_key() {
 }
 
 #[test]
+fn kept_reviews_stay_with_their_original_project_during_moves_and_joins() {
+    let (_dir, db) = store();
+    db.with_connection(|conn| {
+        legacy_project(conn);
+        conn.execute(
+            "INSERT INTO project_removal_reviews VALUES
+                ('legacy-digest', ?1, 15000, NULL), ('join-digest', 'pj-a', 20000, '[]')",
+            [KEY],
+        )
+        .unwrap();
+        assert!(matches!(move_all(conn, "pj-a", 1), Outcome::Done(_)));
+        assert_eq!(memories_of(conn, KEY), 0);
+        assert_eq!(memories_of(conn, "pj-a"), 2);
+    });
+    super::joins::apply_project_join_for_test(&db, "pj-a", "pj-fleet");
+    db.with_connection(|conn| {
+        assert_eq!(memories_of(conn, "pj-a"), 0);
+        assert_eq!(memories_of(conn, "pj-fleet"), 2);
+        let kept = conn
+            .prepare(
+                "SELECT review_digest, project_id, expires_at_ms, groups_json
+                      FROM project_removal_reviews ORDER BY review_digest",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<(String, String, i64, Option<String>)>>>()
+            .unwrap();
+        assert_eq!(
+            kept,
+            [
+                (
+                    "join-digest".into(),
+                    "pj-a".into(),
+                    20000,
+                    Some("[]".into())
+                ),
+                ("legacy-digest".into(), KEY.into(), 15000, None),
+            ]
+        );
+        assert!(super::store::keys_with_rows(conn).unwrap().is_empty());
+    });
+}
+
+#[test]
 fn only_a_category_the_project_had_of_its_own_marks_a_moved_memory_for_review() {
     let (_dir, db) = store();
     db.with_connection(|conn| {

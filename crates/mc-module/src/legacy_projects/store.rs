@@ -37,6 +37,8 @@ const FOLLOW_THEIR_PARENT: &[&str] = &["git_commit_embeddings"];
 /// immutable: a trigger refuses any change to its project. Released 0.49
 /// stores have none; only development builds wrote them. Keeper records
 /// describe passes under the original project key, not the re-keyed project.
+/// A kept removal review's digest binds it to the original project id, so
+/// re-keying the row would misidentify what the operator reviewed.
 const NEVER_MOVED: &[&str] = &[
     "keeper_daily_lists",
     "keeper_daily_slot_counts",
@@ -45,6 +47,7 @@ const NEVER_MOVED: &[&str] = &[
     "keeper_memory_state",
     "keeper_passes",
     "keeper_proposals",
+    "project_removal_reviews",
     "rescore_snapshots",
 ];
 

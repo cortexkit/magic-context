@@ -122,6 +122,45 @@ pub(super) fn dump(conn: &Connection) -> Vec<String> {
     lines
 }
 
+#[tokio::test]
+async fn moving_and_restoring_a_chat_leaves_each_computers_removal_reviews_in_place() {
+    let (a, b) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    let read = |machine: &Machine| {
+        machine
+            .conn()
+            .prepare(
+                "SELECT json_array(review_digest, project_id, expires_at_ms, groups_json)
+                      FROM project_removal_reviews ORDER BY review_digest",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    for (machine, digest) in [(&a, "review-from-a"), (&b, "review-from-b")] {
+        machine.conn().execute(
+            "INSERT INTO project_removal_reviews (review_digest, project_id, expires_at_ms, groups_json)
+             VALUES (?1, ?2, 4000000000000, ?3)",
+            params![digest, PROJECT, r#"[{"group":"chats"}]"#],
+        ).unwrap();
+    }
+    let before = (read(&a), read(&b));
+    move_session(&a, &b, CUT, "machine-b").await;
+    assert_eq!((read(&a), read(&b)), before);
+
+    b.archive(ARCHIVED, &["s1"]).await;
+    restore_file(&a.shared, ARCHIVED, RESTORE, "s1");
+    a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    a.restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert_eq!((read(&a), read(&b)), before);
+}
+
 /// On the Mac that archived the agent, a restore is a move back: `diverged`
 /// answers from the hidden rows, `import` stages the file's snapshot,
 /// `activate` replaces the hidden rows with it, clears the tombstone and

@@ -124,12 +124,26 @@
     },
     {
      "surface": "management",
-     "name": "observations.page",
-     "audience": [
-      "app"
-     ]
-    },
-    {
+      "name": "observations.page",
+      "audience": [
+       "app"
+      ]
+     },
+     {
+      "surface": "management",
+      "name": "project.removal_review",
+      "audience": [
+       "app"
+      ]
+     },
+     {
+      "surface": "management",
+      "name": "project.removal_status",
+      "audience": [
+       "app"
+      ]
+     },
+     {
      "surface": "management",
      "name": "session_data.read",
      "audience": [

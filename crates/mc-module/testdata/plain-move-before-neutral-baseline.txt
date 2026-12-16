@@ -11,7 +11,7 @@ R2MOVE stable a.facts.decided [(0, "applied", None), (1, "applied", None)]
 R2MOVE stable a.facts.s1 [(0, "retryable", None), (1, "applied", None)]
 R2MOVE stable a.facts.wait2 [(0, "retryable", None)]
 R2MOVE stable a.gate Ok(())
-R2MOVE stable a.journal 3a949ef291c8aeaf2feca585e0a49d2107ec87d153addb9864dfe5909559d870
+R2MOVE stable a.journal 9322af5ad79b13496a17ae64d699b6464bf9b4053494589a15efca1857606c09
 R2MOVE stable a.table compartments 2:fca2df1c1b3fe258
 R2MOVE stable a.table git_commits_fts_config 1:066613613a17a30f
 R2MOVE stable a.table git_commits_fts_data 2:c31041e5a07e1833
@@ -34,7 +34,7 @@ R2MOVE stable a.table session_projects 1:c2bc0657d57353c9
 R2MOVE stable a.table single_store_state 1:42517c4d030e9dd1
 R2MOVE stable a.table sqlite_sequence 5:53a202eba3ea1625
 R2MOVE stable a.table sqlite_stat1 20:cebbd75e8d49abb3
-R2MOVE stable b.journal 4508baf1f4d6ed72e5741822e459f850282c8647bfa7062dda8000cf690f4b4b
+R2MOVE stable b.journal 2b1879c32bd82ad65450ac27a8ce5ee93e2518ad3035c051e4c35eb254d48396
 R2MOVE stable b.table compartments 2:b7fab3f94133f338
 R2MOVE stable b.table git_commits_fts_config 1:066613613a17a30f
 R2MOVE stable b.table git_commits_fts_data 2:c31041e5a07e1833
@@ -59,9 +59,9 @@ R2MOVE stable b.table sqlite_sequence 5:07ab2970f6e8c27e
 R2MOVE stable b.table sqlite_stat1 20:cebbd75e8d49abb3
 R2MOVE stable back.activate {}
 R2MOVE stable back.diverged ["at_cut"]
-R2MOVE stable back.import {"items":[{"digest":"caf17b7fd9fd7e228a77385f2ba062641fecac4bbf52065b12e42018fc3b7699","endOffset":7200,"sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f"}]}
-R2MOVE stable back.prepare {"external":[],"items":[{"digest":"caf17b7fd9fd7e228a77385f2ba062641fecac4bbf52065b12e42018fc3b7699","endOffset":7200,"format":"mc-agent-data-session/1+context.db/118","frozen":true,"ref":"s1","ref_kind":"pi-session","sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f","stream":"reserved:magic-context"}]}
+R2MOVE stable back.import {"items":[{"digest":"bd485e01a96f1cebc593025813778a8c6e7eead21f1cfc7d6c98be68cb95dfd1","endOffset":7200,"sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f"}]}
+R2MOVE stable back.prepare {"external":[],"items":[{"digest":"bd485e01a96f1cebc593025813778a8c6e7eead21f1cfc7d6c98be68cb95dfd1","endOffset":7200,"format":"mc-agent-data-session/1+context.db/119","frozen":true,"ref":"s1","ref_kind":"pi-session","sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f","stream":"reserved:magic-context"}]}
 R2MOVE stable out.activate {}
 R2MOVE stable out.diverged ["at_cut"]
-R2MOVE stable out.import {"items":[{"digest":"497b7879cf3cb2d98e2cda617912e75f2dc97a13aaf03d9768199191dc5bcb89","endOffset":3600,"sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f"}]}
-R2MOVE stable out.prepare {"external":[],"items":[{"digest":"497b7879cf3cb2d98e2cda617912e75f2dc97a13aaf03d9768199191dc5bcb89","endOffset":3600,"format":"mc-agent-data-session/1+context.db/118","frozen":true,"ref":"s1","ref_kind":"pi-session","sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f","stream":"reserved:magic-context"}]}
+R2MOVE stable out.import {"items":[{"digest":"b7b4dd5cfcf62dc14b7d668844b593412caf8ec5be85f36bfa28f58369ee0bac","endOffset":3600,"sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f"}]}
+R2MOVE stable out.prepare {"external":[],"items":[{"digest":"b7b4dd5cfcf62dc14b7d668844b593412caf8ec5be85f36bfa28f58369ee0bac","endOffset":3600,"format":"mc-agent-data-session/1+context.db/119","frozen":true,"ref":"s1","ref_kind":"pi-session","sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f","stream":"reserved:magic-context"}]}

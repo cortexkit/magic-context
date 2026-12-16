@@ -5560,6 +5560,8 @@ mod app_read_tests {
                 ("memories.stats".into(), "query".into()),
                 ("notes.page".into(), "query".into()),
                 ("observations.page".into(), "query".into()),
+                ("project.removal_review".into(), "query".into()),
+                ("project.removal_status".into(), "query".into()),
                 ("session_data.read".into(), "query".into()),
                 ("sessions.page".into(), "query".into()),
             ]
