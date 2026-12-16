@@ -42,12 +42,34 @@ function redactionTypeForKey(key: string): string {
 // not credentials. (High-entropy secret VALUES are still caught by the
 // value-shaped patterns above — bearer, JWT, AKIA, gh*_, etc. — independent of
 // the key name, so relaxing the key-based match for scalars loses no coverage.)
+// Diagnostic placeholders a log writes where a measurement is missing
+// (`proxy_tokens=unavailable`). A fixed set, so a real secret that happens to
+// be a plain word is still redacted.
+const NON_SECRET_PLACEHOLDERS = new Set([
+    "true",
+    "false",
+    "null",
+    "undefined",
+    "unavailable",
+    "unknown",
+    "none",
+]);
+
 function isNonSecretScalarValue(value: string): boolean {
     const v = value.trim();
-    if (v === "true" || v === "false" || v === "null" || v === "undefined") return true;
-    // Integer or decimal, optional sign/exponent — token counts, ports, sizes.
-    return /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(v);
+    if (NON_SECRET_PLACEHOLDERS.has(v)) return true;
+    // Integer or decimal, optional sign/exponent — token counts, ports, sizes —
+    // optionally followed by a duration/size unit (`tokenAccounting=0.4ms`,
+    // `12s`, `3kb`, `50%`).
+    return /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:ns|us|µs|ms|s|m|min|h|b|kb|mb|gb|kib|mib|gib|%)?$/i.test(
+        v,
+    );
 }
+
+// Structural delimiters that end a `key=value` value in prose: `count=41555;`,
+// `(chunkTokens=12000)`, `[x=1]`, `a=1, b=2`. They are not part of the value, so
+// they are left in place and excluded from the scalar check.
+const TRAILING_VALUE_DELIMITERS = /[;,)\]]+$/;
 
 const SECRET_QUALIFIERS = new Set([
     "api",
@@ -229,13 +251,20 @@ const SECRET_TEXT_PATTERNS: Array<{
                 : `${quote}${key}${quote}${separator}${valueQuote}<REDACTED:${redactionTypeForKey(key)}>${valueQuote}`,
     },
     {
+        // A value starting with `{` is a structured object (`tokens={"input":1}`),
+        // not one secret: the quoted-pair rule above already redacts any secret
+        // field inside it, so the object is left intact.
         pattern:
-            /\b([A-Za-z0-9_.-]*(?:key|token|secret|password|auth|bearer|credential)[A-Za-z0-9_.-]*)\s*=\s*([^\s'"`]+)/gi,
-        replacement: (full: string, key: string, value: string) =>
+            /\b([A-Za-z0-9_.-]*(?:key|token|secret|password|auth|bearer|credential)[A-Za-z0-9_.-]*)\s*=\s*(?!\{)([^\s'"`]+)/gi,
+        replacement: (full: string, key: string, value: string) => {
+            const delimiters = value.match(TRAILING_VALUE_DELIMITERS)?.[0] ?? "";
+            const core = value.slice(0, value.length - delimiters.length);
             // tokens.input=45000 / hasUsageTokens=true are diagnostics, not
             // secrets — keep them readable. Real secret values are still caught
             // by the value-shaped patterns above.
-            isNonSecretScalarValue(value) ? full : `${key}=<REDACTED:${redactionTypeForKey(key)}>`,
+            if (core === "" || isNonSecretScalarValue(core)) return full;
+            return `${key}=<REDACTED:${redactionTypeForKey(key)}>${delimiters}`;
+        },
     },
 ];
 
