@@ -1,7 +1,7 @@
 {
   "items": [
     {
-      "digest": "b4c8b8d83465e2118813bbdcb4ce9ce19c5c795e3933465bcd28d620d97d71e4",
+      "digest": "af8b57baa408ca741889dddc2396daa9dbf5ad4ceaa9820b81cc85ad2f780f38",
       "dropped": {
         "dangling_reference": 1,
         "uncommitted_publication": 1
@@ -10,7 +10,7 @@
       "sessionRef": "7da671be6c82090ea8f585b2fe29086f"
     },
     {
-      "digest": "0002a758e95f2242db2719f4d663fa4db198478aaee81cd656320ab136c4b7e4",
+      "digest": "c9efa4f3de453703c74f0835b64e4129d5db5e6ea70580803f25834442b1c427",
       "endOffset": 514,
       "sessionRef": "36705c404b4079e6c30365f40c92ab78"
     }

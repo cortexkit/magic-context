@@ -282,6 +282,19 @@ fn chat_import_rows_are_written_only_by_the_engine_and_retirement() {
                     )));
                     1
                 }
+                ("app_read/project_removal/inventory.rs", _) => {
+                    // The project review reads the destination chat's item
+                    // identities and revisions. It cannot change the import
+                    // record or publish the payload it hashes.
+                    assert!(text.contains(concat!(
+                        "\"mc_import_records\",\n",
+                        "            chat_pair(\"r.destination_harness\", \"r.destination_session\"),"
+                    )));
+                    assert!(text
+                        .contains("(\"mc_import_replies\", chat_id(\"r.destination_session\"))"));
+                    assert!(text.contains("SELECT {select} FROM {table} r WHERE {condition}"));
+                    1
+                }
                 ("context_migrations.rs", "mc_import_records") => {
                     // Offline schema-115 rollback: with the module stopped it
                     // reads the four import tables to decide whether rollback
@@ -310,7 +323,11 @@ fn chat_import_rows_are_written_only_by_the_engine_and_retirement() {
                 }
                 _ => 0,
             };
-            if matches!(name.as_str(), "import/scan.rs" | "import/check.rs") && allowed == 1 {
+            if matches!(
+                name.as_str(),
+                "import/scan.rs" | "import/check.rs" | "app_read/project_removal/inventory.rs"
+            ) && allowed == 1
+            {
                 for verb in write_verb.find_iter(&text) {
                     // A Rust collection method, such as `.insert(...)`,
                     // is not a SQL write verb.
