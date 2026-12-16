@@ -174,6 +174,83 @@ async fn every_program_tool_answers_for_the_parent_chat_not_the_bind_identity() 
     }
 }
 
+async fn assert_head_discovery(declare_tool_role: bool) {
+    use cortexkit_role_tool_provider::ops::{ROLE_DESCRIBE, TOOL_CATALOG};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("head");
+    std::fs::create_dir_all(root.join(".cortexkit")).unwrap();
+    std::fs::write(dir.path().join("user.jsonc"), "{}").unwrap();
+    std::fs::write(
+        root.join(".cortexkit/magic-context.jsonc"),
+        r#"{"prompt_surface":{"default":"light"}}"#,
+    )
+    .unwrap();
+    let client = SubcRunnerClient::new(
+        dir.path().join("no-daemon"),
+        Arc::new(ChildScopes::new("codemode-discovery")),
+    );
+    let config = crate::config::Config::Files(crate::config::Loader::with_user_path(
+        dir.path().join("user.jsonc"),
+    ));
+    let f = Fixture {
+        _dir: dir,
+        handler: Handler::new(Module::new(client, config, None, None)),
+    };
+
+    let mut chat = head(HEAD, 1, HEAD_CHAT, Some(AGENT));
+    chat.scope.as_mut().unwrap().workdir = Some(root.to_string_lossy().into_owned());
+    f.bind(&chat).await;
+    let mut program = run(1, ParentState::Linked, Some(AGENT));
+    if !declare_tool_role {
+        program.role_versions = None;
+    }
+    f.bind(&program).await;
+
+    let catalog = json!({"preset":"head","params":{"compacting":false}});
+    for (name, arguments) in [(ROLE_DESCRIBE, json!({})), (TOOL_CATALOG, catalog.clone())] {
+        let body = serde_json::to_vec(&ToolCallRequest::new(name, arguments)).unwrap();
+        let classic = f.handler.dispatch(HEAD, &body).await.unwrap();
+        if name == TOOL_CATALOG {
+            let defaults = f.handler.module.catalog(None, &catalog).unwrap();
+            assert_ne!(
+                classic, defaults,
+                "fixture must distinguish the head's catalog from the defaults"
+            );
+        }
+        let program = f
+            .handler
+            .dispatch(RUN, &body)
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {}", error.code));
+        assert_eq!(
+            program, classic,
+            "{name} must return the classic head's bytes"
+        );
+    }
+    if !declare_tool_role {
+        let error = f
+            .call(RUN, "ctx_search", json!({"query": "fixture"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, codes::UNKNOWN_ROUTE_ROLE);
+    }
+    f.handler.on_route_gone(&chat.handle).await;
+    let error = f.call(RUN, TOOL_CATALOG, catalog).await.unwrap_err();
+    assert_eq!(error.code, "codemode_chat_unavailable");
+    assert_eq!(error.detail, Some(json!({"reason":"no_head_route"})));
+}
+
+#[tokio::test]
+async fn codemode_discovery_on_undeclared_route_serves_the_head_catalog_only() {
+    assert_head_discovery(false).await;
+}
+
+#[tokio::test]
+async fn codemode_discovery_on_tool_route_serves_the_head_catalog() {
+    assert_head_discovery(true).await;
+}
+
 fn sample(name: &str, request: Value, response: Value) {
     let Some(dir) = std::env::var_os("MC_CODEMODE_SAMPLES_OUT").map(PathBuf::from) else {
         return;

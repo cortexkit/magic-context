@@ -38,13 +38,16 @@ use subc_protocol::manifest::{
     LaunchNonceSource, ModuleManifest, OperationDelivery, ProviderRole, Tool,
 };
 use subc_protocol::provider_declarations::ProviderDeclarations;
-use subc_protocol::scope::{ParentState, ScopeKind, ScopeParent, ScopeSelector, ScopeStamp};
+use subc_protocol::scope::{ScopeKind, ScopeParent, ScopeSelector, ScopeStamp};
 use subc_protocol::tool_call::ToolCallRequest;
 use subc_protocol::Principal;
 use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::sync::OnceCell;
 
 use crate::dreamer::tasks::keeper::tools::{self as keeper_tools, ReadTiming as KeeperReadTiming};
+
+#[path = "transport_codemode.rs"]
+mod codemode;
 
 /// A `harness_move.list_page` reply as it travels on the chat's
 /// `compaction-runner` route: the page itself, bare. The compaction
@@ -2302,15 +2305,10 @@ enum ProgramRoute {
         route: Box<Route>,
         live: bool,
     },
-    Run(Arc<ScopeStamp>),
-}
-
-fn codemode_chat_unavailable(reason: &'static str) -> Refusal {
-    Refusal::new(
-        "codemode_chat_unavailable",
-        "The program cannot use the head chat's Magic Context tools.",
-        Some(json!({"reason": reason})),
-    )
+    Run {
+        scope: Arc<ScopeStamp>,
+        role: RouteRole,
+    },
 }
 
 /// Who a route's answers go to, recorded at bind so a slow answer can be
@@ -3437,20 +3435,11 @@ impl Handler {
         request_route: Option<RouteHandle>,
         keeper_read: &mut Option<Arc<KeeperReadTiming>>,
     ) -> Result<Vec<u8>, Refusal> {
-        let run = self
-            .program_routes
-            .lock()
-            .expect("program routes")
-            .get(&channel)
-            .and_then(|binding| match &binding.kind {
-                ProgramRoute::Run(scope) => Some((binding.handle, Arc::clone(scope))),
-                ProgramRoute::Head { .. } => None,
-            });
-        if let Some((bound_handle, stamp)) = run {
-            if request_route.is_some_and(|handle| handle != bound_handle) {
-                return Err(codemode_chat_unavailable("route_changed"));
-            }
-            return self.codemode_tool(&stamp, body, arrived).await;
+        if let Some(answer) = self
+            .dispatch_program(channel, body, arrived, handle, request_route)
+            .await
+        {
+            return answer;
         }
         // Every route was checked at bind (`on_bind`): one known role, and a
         // bound session unless it is a module-level hook or tool route, which
@@ -3607,10 +3596,19 @@ impl Handler {
         handle: Option<&subc_client_rs::ModuleHandle>,
     ) -> Result<Vec<u8>, Refusal> {
         let call = tool_call(body)?;
+        self.discovery_call(route, &call, handle).await
+    }
+
+    async fn discovery_call(
+        &self,
+        route: &Route,
+        call: &ToolCallRequest,
+        handle: Option<&subc_client_rs::ModuleHandle>,
+    ) -> Result<Vec<u8>, Refusal> {
         if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
-            return self.stop_session(None, &call).await;
+            return self.stop_session(None, call).await;
         }
-        self.role_op(route, &call, handle).await.unwrap_or_else(|| {
+        self.role_op(route, call, handle).await.unwrap_or_else(|| {
             Err(Refusal::new(
                 codes::UNKNOWN_ROUTE_ROLE,
                 format!("`{}` needs a route opened for tool-provider/v1", call.name),
@@ -3671,71 +3669,6 @@ impl Handler {
             return answer;
         }
         self.session_tool(route, call, body, arrived).await
-    }
-
-    async fn codemode_tool(
-        &self,
-        stamp: &ScopeStamp,
-        body: &[u8],
-        arrived: Instant,
-    ) -> Result<Vec<u8>, Refusal> {
-        let call = tool_call(body);
-        tracing::info!(
-            tool = call.as_ref().map_or("(invalid request)", |call| &call.name),
-            agent_id = stamp.attributes.agent_id.as_deref().unwrap_or(""),
-            run_id = stamp.attributes.run_id.as_deref().unwrap_or(""),
-            call_mode = "codemode",
-            "ck-mc: codemode tool call"
-        );
-        let call = call?;
-        if !crate::catalog::serves_codemode(&call.name) {
-            return Err(Refusal::new(
-                "call_mode_unsupported",
-                "This tool is not available in codemode.",
-                Some(json!({"tool": call.name, "mode": "codemode"})),
-            ));
-        }
-        let route = self.resolve_program_chat(stamp)?;
-        self.session_tool(&route, call, body, arrived).await
-    }
-
-    fn resolve_program_chat(&self, stamp: &ScopeStamp) -> Result<Route, Refusal> {
-        let parent = match stamp.parent_state {
-            Some(ParentState::Linked) => stamp.parent.as_ref(),
-            Some(ParentState::Pending) => return Err(codemode_chat_unavailable("parent_pending")),
-            Some(ParentState::Ended) => return Err(codemode_chat_unavailable("parent_ended")),
-            _ => None,
-        }
-        .ok_or_else(|| codemode_chat_unavailable("parent_unlinked"))?;
-        if !stamp.owner_authorized || !stamp.attributes.delegates {
-            return Err(codemode_chat_unavailable("not_delegated"));
-        }
-        let bindings = self.program_routes.lock().expect("program routes");
-        // The link only names a scope. The live head route, at exactly the
-        // stamped epoch, supplies all of the chat's access context.
-        let mut heads = bindings.values().filter_map(|binding| match &binding.kind {
-            ProgramRoute::Head {
-                scope,
-                route,
-                live: true,
-            } if scope == parent => Some(route.as_ref()),
-            _ => None,
-        });
-        let head = heads
-            .next()
-            .ok_or_else(|| codemode_chat_unavailable("no_head_route"))?;
-        if heads.any(|route| route != head) {
-            return Err(codemode_chat_unavailable("ambiguous_head"));
-        }
-        let agent = stamp
-            .attributes
-            .agent_id
-            .as_deref()
-            .filter(|id| !id.is_empty());
-        if agent.is_none() || head.agent_id.as_deref() != agent {
-            return Err(codemode_chat_unavailable("agent_mismatch"));
-        }
-        Ok(head.clone())
     }
 
     async fn session_tool(
@@ -4655,39 +4588,6 @@ impl ModuleHandler for Handler {
 }
 
 impl Handler {
-    fn bind_program(&self, request: &RouteBindRequest) -> BindDecision {
-        if !matches!(&request.target, RouteTarget::ToolProvider { module_id } if module_id == crate::MODULE_ID)
-            || !matches!(
-                RouteRole::declared(request.role_versions.as_ref()),
-                Some(RouteRole::Tools | RouteRole::Discovery)
-            )
-            || !matches!(&request.principal, Some(Principal::Reserved { module_id }) if module_id == "basal")
-        {
-            return BindDecision::reject(
-                "codemode_route_not_admitted",
-                "Only the attested program carrier may open a codemode tool route.",
-            );
-        }
-        let Some(stamp) = request.scope.as_ref().filter(|scope| {
-            scope.kind == ScopeKind::Ephemeral
-                && matches!(&scope.owner, Principal::Reserved { module_id } if module_id == "prefrontal")
-                && scope.attributes.run_id.as_ref().is_some_and(|id| !id.is_empty())
-        }) else {
-            return BindDecision::reject(
-                "codemode_route_not_admitted",
-                "A codemode tool route needs a daemon-stamped program scope.",
-            );
-        };
-        self.program_routes.lock().expect("program routes").insert(
-            request.handle.channel,
-            ProgramBinding {
-                handle: request.handle,
-                kind: ProgramRoute::Run(Arc::new(stamp.clone())),
-            },
-        );
-        BindDecision::accept()
-    }
-
     async fn chat_erase(&self, channel: u16, body: &[u8]) -> Option<HandlerOutcome> {
         if crate::user_commands::method(body).as_deref() != Some(crate::module::chat_erase::METHOD)
         {
