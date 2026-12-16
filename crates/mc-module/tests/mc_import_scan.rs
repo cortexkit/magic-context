@@ -285,6 +285,62 @@ async fn drill_counts_only_unconverted_main_chats() {
 }
 
 #[tokio::test]
+async fn drill_reads_opencode_sessions_without_checking_unrelated_message_pages() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let stores = Stores::new();
+    let legacy = stores.legacy(95);
+    legacy.execute_batch(
+        "INSERT INTO tags (session_id, harness, tag_number) VALUES ('converted', 'opencode', 1);",
+    ).unwrap();
+    let path = stores.old.with_file_name("opencode.db");
+    let message_page_offset = {
+        let host = Connection::open(&path).unwrap();
+        let mode: String = host
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        host.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT);
+             INSERT INTO session_v2 VALUES ('converted', NULL);
+             CREATE TABLE session_message (data TEXT);
+             INSERT INTO session_message VALUES ('irrelevant to the scan');",
+        )
+        .unwrap();
+        let root_page: i64 = host
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'session_message'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let page_size: i64 = host
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        assert!(root_page > 1);
+        u64::try_from((root_page - 1) * page_size).unwrap()
+    };
+    let wal = path.with_file_name("opencode.db-wal");
+    assert!(!wal.exists());
+    assert_eq!(&std::fs::read(&path).unwrap()[18..20], &[2, 2]);
+
+    // Break the message table so a whole-file check fails but session reads still work.
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::Start(message_page_offset)).unwrap();
+    file.write_all(&[0]).unwrap();
+    drop(file);
+
+    let listing = drill_listing(&path, Vec::new());
+    let reply = stores.page(&listing, None, None).await;
+    assert_eq!(reply.store.state, StoreState::Plugin);
+    assert_eq!(reply.opencode1_chats, 0);
+    assert!(!wal.exists());
+
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(stores.page(&listing, None, None).await.opencode1_chats, 1);
+}
+
+#[tokio::test]
 async fn drill_unreadable_opencode_store_falls_back_without_proven_subagents_or_holder() {
     let stores = Stores::new();
     let legacy = stores.legacy(95);

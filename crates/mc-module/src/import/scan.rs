@@ -322,7 +322,10 @@ fn merge(
     module: &ContextDb,
 ) -> Result<ScanReply, Refusal> {
     let opencode = opencode_path
-        .and_then(|path| old_store::read_database(path, 2, read_opencode_sessions, |_| true).ok())
+        .and_then(|path| {
+            // Use the WAL and fingerprint checks without scanning unrelated message pages.
+            old_store::read_database(path, 2, read_opencode_sessions, |_| false).ok()
+        })
         .unwrap_or_default();
     let old = old_store::read(old_store_path, module, |conn| {
         let subagents = proven_subagents(conn)?;
