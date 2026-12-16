@@ -173,11 +173,13 @@ impl Group {
 }
 
 fn counted(count: usize, one: &str, many: &str, scope: Scope) -> String {
-    let tail = match scope {
-        Scope::ThisComputer => "only on this computer",
-        Scope::AllComputers => "(as this computer has them)",
-    };
-    format!("{count} {} {tail}", if count == 1 { one } else { many })
+    let noun = if count == 1 { one } else { many };
+    match scope {
+        Scope::ThisComputer => format!("{count} {noun} only on this computer"),
+        // The count is this computer's view of the shared rows; Desktop
+        // compares `shared_view` across computers before trusting it.
+        Scope::AllComputers => format!("{count} shared {noun} on this computer"),
+    }
 }
 
 fn digest(value: &impl Serialize) -> String {
