@@ -16,6 +16,9 @@ import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { closeDatabase } from "../../../plugin/src/features/magic-context/storage-db";
 import { clearCachedM0M1 } from "../../../plugin/src/features/magic-context/storage-meta-shared";
+import { BOOT_QUIET_MS } from "../../../plugin/src/plugin/boot-quiet";
+import { MagicContextRpcClient } from "../../../plugin/src/shared/rpc-client";
+import type { DebugMemoryUsageResponse } from "../../../plugin/src/shared/rpc-types";
 import { V2StoreReader } from "../../../plugin/src/v2/store-reader";
 import {
     assertOpenPaths,
@@ -34,6 +37,7 @@ function fixture() {
         PATH: process.env.PATH,
         OPENCODE_DB: "opencode2.db",
         OPENCODE_DISABLE_DEFAULT_PLUGINS: "true",
+        OPENCODE_DISABLE_MODELS_FETCH: "1",
         TMPDIR: root,
     };
     for (const key of ROOT_KEYS) {
@@ -61,10 +65,57 @@ async function waitForMainReplyPersisted(host: Awaited<ReturnType<typeof spawnOp
             const meta = usage.get(sessionID) as { last_response_time: number | null } | null;
             return completed && completed === meta?.last_response_time ? completed : undefined;
         });
+        return reader.page(sessionID, { type: "assistant" }).rows.length;
     } finally {
         reader.close();
         context.close(true);
     }
+}
+
+function observeIndexWork(host: Awaited<ReturnType<typeof spawnOpencode2>>, startedAt: number) {
+    const rpc = new MagicContextRpcClient(host.env.MAGIC_CONTEXT_STORAGE_DIR!, host.cwd);
+    const readQueue = async () => {
+        const debug = await rpc.call<DebugMemoryUsageResponse>("debug.memoryUsage");
+        expect(debug.pid).toBe(host.pid!);
+        return debug.holders.messageIndexQueue;
+    };
+    const beforeBootReconciliation = () => {
+        const elapsedMs = Math.round(performance.now() - startedAt);
+        if (elapsedMs >= BOOT_QUIET_MS - 5_000) {
+            throw new Error(`generate snapshot reached ${elapsedMs}ms from host start, too close to the ${BOOT_QUIET_MS}ms boot reconciliation`);
+        }
+        return elapsedMs;
+    };
+    return {
+        settled: (completed: number) =>
+            waitForOpenCode2Observation(host, `at least ${completed} completed incremental index jobs`, async () => {
+                beforeBootReconciliation();
+                const queue = await readQueue();
+                // The boot-quiet reconciliation is parked, not running. The
+                // terminal-step refreshes run now even with that job parked.
+                if (queue.completedIncrementalKeys < completed ||
+                    queue.queueLength !== queue.reconciliationScheduled ||
+                    queue.activeSessionLocks !== 0) return undefined;
+                expect(queue.reconciliationScheduled).toBe(1);
+                expect(queue.activeBufferMessages).toBe(0);
+                return queue;
+            }, 15_000),
+        assertSnapshotUnchanged: async (
+            dbPath: string,
+            before: string,
+            beforeQueue: DebugMemoryUsageResponse["holders"]["messageIndexQueue"],
+            label: string,
+        ) => {
+            beforeBootReconciliation();
+            const afterQueue = await readQueue();
+            const after = snapshot(dbPath);
+            const elapsedMs = beforeBootReconciliation();
+            expect(afterQueue).toEqual(beforeQueue);
+            expect(after).toBe(before);
+            console.info(`generate ${label} snapshot: ${elapsedMs}ms from host start, no index work scheduled`);
+        },
+        beforeBootReconciliation,
+    };
 }
 
 function snapshot(path: string): string {
@@ -138,12 +189,14 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
         }};
     `,
     );
+    const startedAt = performance.now();
     const host = await spawnOpencode2({
         existingIsolation: f,
         includeMagicContext: false,
         probePlugin: probe,
         compactionAuto: false,
         magicContextConfig: {
+            debug_rpc: true,
             dreamer: { disable: true },
             memory: { enabled: false },
             historian: { disable: true },
@@ -186,6 +239,9 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
             usage: { input_tokens: 100, output_tokens: 10 },
         });
         await prompt("FIRST-QUESTION");
+        const index = observeIndexWork(host, startedAt);
+        const firstAssistants = await waitForMainReplyPersisted(host, session.id);
+        const afterFirst = await index.settled(firstAssistants);
         const frames = () =>
             readFileSync(trace, "utf8")
                 .trim()
@@ -211,9 +267,10 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
         // which the descriptor check before the store restore relies on.
         db.close(true);
         await prompt("SECOND-QUESTION");
-        // The host can return from session.wait before the plugin's usage event
-        // has updated context.db. Finish the main write before testing side reads.
+        // session.wait can finish before usage persistence and the terminal
+        // assistant's incremental index job. Finish both before testing side reads.
         await waitForMainReplyPersisted(host, session.id);
+        const beforeQueue = await index.settled(afterFirst.completedIncrementalKeys + 1);
         const served = frames()
             .filter((frame) => frame.name === "context")
             .at(-1).served;
@@ -239,6 +296,7 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
                 JSON.stringify(request.body).includes("SECOND-QUESTION"),
             )
             .at(-1)!.body.tools;
+        index.beforeBootReconciliation();
         const before = snapshot(dbPath);
         const generate = async () => {
             const response = await fetch(
@@ -257,9 +315,9 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
             await response.text();
         };
         await generate();
-        expect(snapshot(dbPath)).toBe(before);
+        await index.assertSnapshotUnchanged(dbPath, before, beforeQueue, "first side read");
         await generate();
-        expect(snapshot(dbPath)).toBe(before);
+        await index.assertSnapshotUnchanged(dbPath, before, beforeQueue, "second side read");
         const sides = frames().filter((frame) => frame.name === "generate");
         expect(sides).toHaveLength(2);
         expect(
@@ -396,12 +454,14 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
                         if (existsSync(path + suffix)) unlinkSync(path + suffix);
                     writeFileSync(path, bytes);
                 }
+                const armStartedAt = performance.now();
                 const arm = await spawnOpencode2({
                     existingIsolation: f,
                     includeMagicContext: false,
                     probePlugin: probe,
                     compactionAuto: false,
                     magicContextConfig: {
+                        debug_rpc: side,
                         dreamer: { disable: true },
                         memory: { enabled: false },
                         historian: { disable: true },
@@ -447,6 +507,11 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
                     await turn("PRIME-CACHE");
                     await waitForMainReplyPersisted(arm, session.id);
                     if (side) {
+                        // This host was just restarted; its only completed index
+                        // job must be the one for the prime turn's assistant.
+                        const armIndex = observeIndexWork(arm, armStartedAt);
+                        const primeQueue = await armIndex.settled(1);
+                        armIndex.beforeBootReconciliation();
                         const previous = snapshot(dbPath);
                         const result = await fetch(
                             `${arm.url}/api/session/${session.id}/generate`,
@@ -464,7 +529,7 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
                         );
                         expect(result.status).toBe(200);
                         await result.text();
-                        expect(snapshot(dbPath)).toBe(previous);
+                        await armIndex.assertSnapshotUnchanged(dbPath, previous, primeQueue, "counterfactual side read");
                     }
                     await turn("COUNTERFACTUAL-MAIN");
                     const main = arm.mock
