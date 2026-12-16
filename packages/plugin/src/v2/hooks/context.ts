@@ -2932,7 +2932,8 @@ async function setupContext(
                             if (giveUpSignal.aborted) break;
                             // Use the TTL already frozen by the served request, not
                             // a live config edit made while its cache is still warm.
-                            if (!compactionOff) {
+                            // Usage may finish draining after disposal cancels idle folds.
+                            if (!compactionOff && !isDisposed()) {
                                 if (db) {
                                     const meta = getOrCreateSessionMeta(db, sessionID);
                                     // A successful execution confirms the preceding
@@ -5243,7 +5244,7 @@ async function setupContext(
                 ) {
                     await nativeFoldReplay?.commitLegacyUpgrade(draft.sessionID, true);
                     await nativeFoldReplay?.commitEditedAdmission(draft.sessionID);
-                    if (db && hostFoldIdle) {
+                    if (db && hostFoldIdle && !isDisposed()) {
                         const meta = getOrCreateSessionMeta(db, draft.sessionID);
                         // Timers do not survive reloads. Recover an expired window
                         // only after the shared transform has actually rebuilt the

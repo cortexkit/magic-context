@@ -536,6 +536,86 @@ test.each([
     }
 });
 
+test("v2 usage finishing during disposal does not rearm the idle fold timer", async () => {
+    const catalog = gate();
+    const firstReply = Promise.withResolvers<string>();
+    const firstHandled = Promise.withResolvers<void>();
+    const secondReply = Promise.withResolvers<void>();
+    const usageAborted = Promise.withResolvers<void>();
+    let pauseCatalog = false;
+    let f: Oc2ContextFixture | undefined;
+    let disposal: Promise<void> | undefined;
+    const schedule = spyOn(globalThis, "setTimeout");
+    const cancel = spyOn(globalThis, "clearTimeout");
+    const pendingIdleFolds = () =>
+        schedule.mock.results.filter(({ value }, i) => {
+            const delay = schedule.mock.calls[i]?.[1] ?? 0;
+            // The replies just completed, so their 30-minute timers are still near full length.
+            return (
+                delay > 29 * 60_000 &&
+                delay <= 30 * 60_000 + 1 &&
+                !cancel.mock.calls.some(([timer]) => timer === value)
+            );
+        });
+    try {
+        f = await oc2ContextFixture(1089, {
+            area,
+            cacheTtl: "30m",
+            async listModels() {
+                if (pauseCatalog) await catalog.pause();
+                return [{ id: "gpt-4.1", providerID: "openai", limit: { context: 1_000_000 } }];
+            },
+            async *eventStream(options) {
+                if (!("types" in options) || options.types !== USAGE_EVENT_TYPES) return;
+                options.signal.addEventListener("abort", () => usageAborted.resolve(), {
+                    once: true,
+                });
+                const sessionID = await firstReply.promise;
+                if (!sessionID || options.signal.aborted) return;
+                const succeeded = { type: "session.execution.succeeded", data: { sessionID } };
+                yield succeeded;
+                firstHandled.resolve();
+                await secondReply.promise;
+                if (options.signal.aborted) return;
+                yield { type: "model.updated" };
+                yield succeeded;
+            },
+        });
+        await f.pass();
+        f.respond(1, 120_000);
+        firstReply.resolve(f.session);
+        await firstHandled.promise;
+        expect(pendingIdleFolds()).toHaveLength(1);
+
+        f.respond(1, 130_000);
+        pauseCatalog = true;
+        secondReply.resolve();
+        await catalog.entered;
+        jest.useFakeTimers({ doNotFake: ["Date", "setImmediate"] });
+        disposal = f.disposeHook();
+        await atGate(usageAborted.promise, disposal);
+        expect(pendingIdleFolds()).toHaveLength(0);
+
+        catalog.release();
+        await disposal;
+        expect(getOrCreateSessionMeta(f.db, f.session).lastInputTokens).toBe(130_000);
+        expect(pendingIdleFolds()).toHaveLength(0);
+    } finally {
+        firstReply.resolve("");
+        secondReply.resolve();
+        catalog.release();
+        jest.useRealTimers();
+        try {
+            await disposal;
+            await f?.cleanup();
+        } finally {
+            for (const { value } of pendingIdleFolds()) clearTimeout(value);
+            cancel.mockRestore();
+            schedule.mockRestore();
+        }
+    }
+});
+
 test("legacy cleanup that returns after reload does not arm a sweep timer", async () => {
     const barrier = gate();
     const legacy = spyOn(legacyCleanup, "cleanupLegacyHiddenChildren").mockImplementationOnce(() =>
