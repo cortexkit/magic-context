@@ -36,7 +36,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 echo "Building $IMAGE (magic-context@$MC_VERSION, fresh npm fetch)..."
+DOCKER_DEFAULT_PLATFORM="$PLATFORM" bash "$REPO_ROOT/scripts/ci/pull-base-image.sh" debian:bookworm-slim
 docker build \
+  --progress=plain \
   --platform "$PLATFORM" \
   --build-arg "MC_VERSION=$MC_VERSION" \
   --build-arg "CACHE_BUST=$(date +%s)" \

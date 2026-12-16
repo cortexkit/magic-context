@@ -21,6 +21,7 @@ check packed-audit-tests bun test ./scripts/audit-packed-packages.test.ts
 check install-retry-tests python3 scripts/ci/retry-install.test.py -v
 check host-install-tests python3 scripts/ci/host-install.test.py -v
 check docker-npm-install-retry-tests python3 tests/docker/npm-install-retry.test.py -v
+check docker-base-image-pull-tests bash scripts/ci/pull-base-image.test.sh
 check dashboard-apt-tests python3 scripts/ci/rust-dashboard-install-linux-dependencies.test.py -v
 check unit-shard-runner-tests python3 -B scripts/ci/run-unit-shard.test.py -v
 check opencode-installer-tests python3 tests/docker/install-opencode.test.py

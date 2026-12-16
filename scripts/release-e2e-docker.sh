@@ -39,7 +39,9 @@ if [[ "$INNER" != 1 ]]; then
     fi
 
     echo "  [e2e:docker] building $IMAGE (cached layers reused; native architecture)..."
+    bash "$REPO_ROOT/scripts/ci/pull-base-image.sh" oven/bun:1.4.2-debian
     docker build \
+        --progress=plain \
         -f "$REPO_ROOT/tests/docker/Dockerfile.e2e-host" \
         -t "$IMAGE" \
         "$REPO_ROOT/tests/docker"

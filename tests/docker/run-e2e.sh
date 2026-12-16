@@ -30,11 +30,13 @@ run_target() {
     echo "════════════════════════════════════════════════════════════"
     echo "  Building $image image (linux/amd64)..."
     echo "════════════════════════════════════════════════════════════"
+    DOCKER_DEFAULT_PLATFORM=linux/amd64 bash "$REPO_ROOT/scripts/ci/pull-base-image.sh" debian:bookworm-slim || return 1
     docker build \
+        --progress=plain \
         --platform linux/amd64 \
         -f "$dockerfile" \
         -t "$image" \
-        "$REPO_ROOT"
+        "$REPO_ROOT" || return 1
 
     echo ""
     echo "════════════════════════════════════════════════════════════"

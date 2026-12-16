@@ -195,12 +195,7 @@ jobs:
         run: bun run --cwd packages/cli build
 
       - name: Build E2E image
-        run: |
-          docker build \
-            --platform linux/amd64 \
-            -f tests/docker/Dockerfile.opencode \
-            -t mc-e2e-opencode \
-            .
+        run: bash scripts/ci/e2e-opencode-build-e2e-image.sh
 
       - name: Run E2E
         run: docker run --rm --platform linux/amd64 mc-e2e-opencode
@@ -230,12 +225,7 @@ jobs:
         # The Pi Dockerfile installs runtime deps fresh inside the image
         # (better-sqlite3 builds against linux/amd64), so no host-side
         # `npm install` is needed.
-        run: |
-          docker build \
-            --platform linux/amd64 \
-            -f tests/docker/Dockerfile.pi \
-            -t mc-e2e-pi \
-            .
+        run: bash scripts/ci/e2e-pi-build-e2e-image.sh
 
       - name: Run E2E
         run: docker run --rm --platform linux/amd64 mc-e2e-pi
