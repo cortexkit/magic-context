@@ -54,7 +54,20 @@ async fn projects_place_replies_decode_on_their_readers() {
                     counts.0 += 1;
                 }
                 "enumerate" => {
-                    let client = client(reply);
+                    // The recordings use Unix roots, which aren't absolute on Windows,
+                    // and the registry reader refuses a reply with a relative approved
+                    // root. Give them a Windows root there instead.
+                    let reply = if cfg!(windows) {
+                        serde_json::from_str(
+                            &reply
+                                .to_string()
+                                .replace("\"/fixture/", "\"C:\\\\fixture\\\\"),
+                        )
+                        .unwrap()
+                    } else {
+                        reply.clone()
+                    };
+                    let client = client(&reply);
                     let list = crate::workspace_members::enumerate(&client, &identity, None)
                         .await
                         .unwrap_or_else(|| panic!("workspace list did not decode: {case}"));
@@ -65,14 +78,12 @@ async fn projects_place_replies_decode_on_their_readers() {
                         });
                     if case == "list" {
                         assert_eq!(list.workspaces[0].workspace_id, "wk-studio");
-                        // The recording's root is a Unix path, which isn't absolute on
-                        // Windows, so the registry reader drops it there.
-                        let atlas: &[&str] = if cfg!(windows) {
-                            &[]
+                        let atlas = if cfg!(windows) {
+                            r"C:\fixture\atlas"
                         } else {
-                            &["/fixture/atlas"]
+                            "/fixture/atlas"
                         };
-                        assert_eq!(roots.for_project("pj-atlas"), atlas);
+                        assert_eq!(roots.for_project("pj-atlas"), [atlas]);
                         assert!(roots.for_project("pj-notes").is_empty());
                     }
                     assert_eq!(
