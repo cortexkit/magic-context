@@ -670,7 +670,7 @@ async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_re
                 .collect::<serde_json::Map<_, _>>();
             assert_eq!(
                 reply["formats"],
-                json!({"writes": writes, "reads": [read_113, read_114, read_115, read_116, read_117, written]}),
+                json!({"writes": writes, "reads": [read_113, read_114, read_115, read_116, read_117, read_118, written]}),
                 "{case}"
             );
         }
