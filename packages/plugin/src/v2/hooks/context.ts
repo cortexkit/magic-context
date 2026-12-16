@@ -34,6 +34,7 @@ import {
 import {
     forgetDeletedSessionIndex,
     scheduleClearAndReindex,
+    scheduleIncrementalIndex,
 } from "../../features/magic-context/message-index-async";
 import { createMessageIndexReconciler } from "../../features/magic-context/message-index-reconcile-client";
 import {
@@ -2828,8 +2829,18 @@ async function setupContext(
                             event.type === "session.step.failed"
                         ) {
                             const messageID = event.data.assistantMessageID;
-                            if (typeof messageID === "string")
+                            if (typeof messageID === "string") {
                                 messageTimesCache.deleteMessage(sessionID, messageID);
+                                // Text parts are persisted before the terminal step, without
+                                // changing the row's sequence. Refresh only that assistant row.
+                                if (db && event.type !== "session.step.started")
+                                    scheduleIncrementalIndex(
+                                        db,
+                                        sessionID,
+                                        messageID,
+                                        pagedRead.findById,
+                                    );
+                            }
                         }
                         // A failed step carries the provider error itself; a
                         // binding 400 or a refusal of the latest turn's thinking
