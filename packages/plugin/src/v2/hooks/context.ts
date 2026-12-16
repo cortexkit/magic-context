@@ -2254,7 +2254,7 @@ async function setupContext(
      * failure is logged and the session goes on without inherited state.
      */
     const inheritForkState = (database: NonNullable<typeof db>, sessionID: string): void => {
-        if (forkSeedSettled.has(sessionID)) return;
+        if (deletedSessions.has(sessionID) || forkSeedSettled.has(sessionID)) return;
         if (sessionHasMagicContextState(database, sessionID)) {
             forkSeedSettled.add(sessionID);
             return;
@@ -2860,6 +2860,7 @@ async function setupContext(
                             clearLkgMeasuredRequest(sessionID);
                             dropServedRecord(sessionID, "session_deleted");
                             deletedSessions.add(sessionID);
+                            forkSeedSettled.delete(sessionID);
                             servedLegacyCarriers.delete(sessionID);
                             // A failed store clear (a busy writer lock, say) must not skip
                             // the in-memory cleanup below: the pending-cleanup marker

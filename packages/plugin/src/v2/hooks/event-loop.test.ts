@@ -36,6 +36,7 @@ import { getWorkerShutdownStats } from "../../shared/worker-shutdown";
 import { aborted } from "../event-subscription.fixture";
 import { HostFoldIdle } from "../fold/idle";
 import { NativeFoldReplay } from "../fold/native-replay";
+import * as forkInheritance from "../fork-inheritance";
 import { HiddenModelActivity } from "../hidden-model-activity";
 import { V2MessageTimesCache } from "../message-times";
 import { registerContext, USAGE_EVENT_TYPES } from "./context";
@@ -390,6 +391,51 @@ test("v2 session.deleted removes summaries, raw history, tag revisions and every
             expect(rows, `${table} retained deleted session data`).toEqual([]);
         }
     } finally {
+        ready.resolve();
+        await f.cleanup();
+    }
+});
+
+test("v2 session.deleted forgets the settled fork check of an ordinary session", async () => {
+    const ready = Promise.withResolvers<void>();
+    const handled = Promise.withResolvers<void>();
+    const f = await fixture(async function* (signal) {
+        await ready.promise;
+        yield { type: "session.deleted", data: { sessionID } };
+        handled.resolve();
+        await aborted(signal);
+    });
+    let settled: Set<unknown> | undefined;
+    let checked = false;
+    const seedFork = forkInheritance.seedV2ForkFromParent;
+    const forkCheck = spyOn(forkInheritance, "seedV2ForkFromParent").mockImplementation((args) => {
+        const outcome = seedFork(args);
+        if (args.sessionId === sessionID && outcome.kind === "not-a-fork") checked = true;
+        return outcome;
+    });
+    const add = Set.prototype.add;
+    const remember = spyOn(Set.prototype, "add").mockImplementation(function (
+        this: Set<unknown>,
+        value: unknown,
+    ) {
+        // The hook records the ID just after the fork check settles.
+        if (checked && value === sessionID) settled ??= this;
+        return add.call(this, value);
+    });
+    try {
+        f.hostDb.exec(
+            "ALTER TABLE session_v2 ADD COLUMN fork_session_id TEXT; ALTER TABLE session_v2 ADD COLUMN fork_boundary TEXT;",
+        );
+        await f.start();
+        remember.mockRestore();
+        forkCheck.mockRestore();
+        expect(settled?.has(sessionID)).toBe(true);
+        ready.resolve();
+        await handled.promise;
+        expect(settled?.has(sessionID)).toBe(false);
+    } finally {
+        remember.mockRestore();
+        forkCheck.mockRestore();
         ready.resolve();
         await f.cleanup();
     }
