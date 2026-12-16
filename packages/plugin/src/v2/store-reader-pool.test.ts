@@ -122,6 +122,41 @@ test("closeWhenIdle closes an idle pool at once and bounds its wait on a held on
     }
 });
 
+test.each([
+    "cached",
+    "evicted",
+])("closeWhenIdle reports incomplete closure while a %s reader is leased", async (placement) => {
+    const root = createTestTempDirFromPath(join(tmpdir(), "mc-reader-lease-drain-"));
+    const path = join(root, "store.db");
+    fixture(path).close();
+    const pool = new V2StoreReaderPool(1);
+    const lease = pool.open(path);
+    jest.useFakeTimers();
+    try {
+        if (placement === "evicted") {
+            const secondPath = join(root, "second.db");
+            fixture(secondPath).close();
+            pool.open(secondPath).close();
+        }
+        const expired = pool.closeWhenIdle(0);
+        jest.runOnlyPendingTimers();
+        expect(await expired).toBe(false);
+        expect(pool.isClosed()).toBe(false);
+        expect(() => pool.open(path)).toThrow("Store reader pool is closed");
+        expect(lease.sequenceForId("s", "m1")).toBe(1);
+
+        const drained = pool.closeWhenIdle(10_000);
+        lease.close();
+        expect(await drained).toBe(true);
+        expect(pool.isClosed()).toBe(true);
+    } finally {
+        lease.close();
+        pool.close();
+        jest.useRealTimers();
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
 test("pool bounds retained handles and rechecks generation after file replacement", () => {
     const root = createTestTempDirFromPath(join(tmpdir(), "mc-reader-inode-"));
     const path = join(root, "store.db");

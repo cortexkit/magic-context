@@ -376,14 +376,15 @@ function closeConnection(connection: ReaderConnection): void {
  *
  * Work that opens readers over a long time (a hidden run polls the store for its whole
  * lifetime) takes a `hold()`. Closing the pool while a hold is outstanding only marks it
- * closing: readers can still be opened, and the pool closes when the last hold is
- * released. Without that, disposing the plugin instance mid-run made the run's next poll
+ * closing: readers can still be opened until the last hold is released, and leased
+ * readers stay open until released. Without the hold, disposing mid-run made the next poll
  * fail with "Store reader pool is closed". */
 export class V2StoreReaderPool {
     private readonly connections = new Map<string, ReaderConnection>();
     private closed = false;
     private closing = false;
     private holds = 0;
+    private leases = 0;
     private readonly idleWaiters = new Set<() => void>();
 
     constructor(private readonly capacity = 4) {
@@ -396,7 +397,7 @@ export class V2StoreReaderPool {
     }
 
     acquire(path: string): ReaderConnection {
-        if (this.closed) throw new Error("Store reader pool is closed");
+        if (this.closing && this.holds === 0) throw new Error("Store reader pool is closed");
         const key = resolve(path);
         const identity = fileIdentity(key);
         let connection = this.connections.get(key);
@@ -407,6 +408,7 @@ export class V2StoreReaderPool {
         }
         if (!connection) connection = connect(key, identity);
         connection.leases++;
+        this.leases++;
         this.connections.delete(key);
         this.connections.set(key, connection);
         while (this.connections.size > this.capacity) {
@@ -420,7 +422,9 @@ export class V2StoreReaderPool {
 
     release(connection: ReaderConnection): void {
         connection.leases--;
+        this.leases--;
         if (connection.retired && connection.leases === 0) closeConnection(connection);
+        if (this.closing && this.holds === 0 && this.leases === 0) this.finishClose();
     }
 
     private retire(connection: ReaderConnection): void {
@@ -429,8 +433,8 @@ export class V2StoreReaderPool {
     }
 
     /**
-     * Keep the pool open until the returned release is called. Refused once the pool is
-     * closing or closed, so a close always finishes once the existing holders are done.
+     * Keep the pool serving new leases until the returned release is called. New
+     * holds are refused once the pool starts closing.
      */
     hold(): () => void {
         if (this.closed || this.closing) throw new Error("Store reader pool is closed");
@@ -440,7 +444,7 @@ export class V2StoreReaderPool {
             if (released) return;
             released = true;
             this.holds--;
-            if (this.holds === 0 && this.closing) this.finishClose();
+            if (this.holds === 0 && this.closing) this.retireConnections();
         };
     }
 
@@ -454,17 +458,17 @@ export class V2StoreReaderPool {
         return this.holds;
     }
 
-    /** Close now when nothing holds the pool; otherwise close after the last hold is released. */
+    /** Retire connections once no holds remain, then close after all leases are released. */
     close(): void {
         if (this.closed || this.closing) return;
         this.closing = true;
-        if (this.holds === 0) this.finishClose();
+        if (this.holds === 0) this.retireConnections();
     }
 
     /**
      * `close()`, then wait at most `timeoutMs` for the pool to actually close. Resolves
      * true when it closed within the wait. On false the pool is still closing and will
-     * close when its last hold is released; the caller is not kept waiting for that.
+     * close after outstanding holds and leases are released.
      */
     async closeWhenIdle(timeoutMs: number): Promise<boolean> {
         this.close();
@@ -484,11 +488,14 @@ export class V2StoreReaderPool {
         return this.closed;
     }
 
-    private finishClose(): void {
-        if (this.closed) return;
-        this.closed = true;
+    private retireConnections(): void {
         for (const connection of this.connections.values()) this.retire(connection);
         this.connections.clear();
+        if (this.leases === 0) this.finishClose();
+    }
+
+    private finishClose(): void {
+        this.closed = true;
         for (const resolve of this.idleWaiters) resolve();
         this.idleWaiters.clear();
     }
