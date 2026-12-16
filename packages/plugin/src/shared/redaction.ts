@@ -251,11 +251,12 @@ const SECRET_TEXT_PATTERNS: Array<{
                 : `${quote}${key}${quote}${separator}${valueQuote}<REDACTED:${redactionTypeForKey(key)}>${valueQuote}`,
     },
     {
-        // A value starting with `{` is a structured object (`tokens={"input":1}`),
-        // not one secret: the quoted-pair rule above already redacts any secret
-        // field inside it, so the object is left intact.
+        // A JSON object value (`tokens={"input":1}`, `{}`) is structure, not one
+        // secret: the quoted-pair rule above already redacts any secret field
+        // inside it, so the object is left intact. Only `{"` and `{}` count as an
+        // object; any other brace-led value (`password={hunter2}`) is redacted.
         pattern:
-            /\b([A-Za-z0-9_.-]*(?:key|token|secret|password|auth|bearer|credential)[A-Za-z0-9_.-]*)\s*=\s*(?!\{)([^\s'"`]+)/gi,
+            /\b([A-Za-z0-9_.-]*(?:key|token|secret|password|auth|bearer|credential)[A-Za-z0-9_.-]*)\s*=\s*(?!\{\s*["}])([^\s'"`]+)/gi,
         replacement: (full: string, key: string, value: string) => {
             const delimiters = value.match(TRAILING_VALUE_DELIMITERS)?.[0] ?? "";
             const core = value.slice(0, value.length - delimiters.length);

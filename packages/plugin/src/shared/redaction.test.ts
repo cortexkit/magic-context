@@ -195,6 +195,11 @@ describe("redactSecretText — diagnostic metric shapes stay visible (issue 1129
         expect(redactSecretText('creds={"api_key":"tok_live_9f8e7d6c5b","n":1}')).toBe(
             'creds={"api_key":"<REDACTED:api_key>","n":1}',
         );
+        // A brace-led value that is not a JSON object is still one secret.
+        expect(redactSecretText("password={hunter2}")).toBe("password=<REDACTED:password>");
+        expect(redactSecretText("api_key={tok_live_9f8e7d6c5b};")).toBe(
+            "api_key=<REDACTED:api_key>;",
+        );
     });
 });
 
