@@ -424,6 +424,11 @@ fn build_manifest(
 #[cfg(test)]
 type CapturedSynapse = Arc<std::sync::Mutex<Vec<(Vec<u8>, Duration)>>>;
 
+#[cfg(test)]
+type TestRunnerSend = dyn Fn(&SessionRef, Option<ScopeSelector>) -> Result<SendReply, subc_protocol::ErrorBody>
+    + Send
+    + Sync;
+
 /// Calls a session's runner over its management surface. Connects on first
 /// use.
 pub struct SubcRunnerClient {
@@ -439,6 +444,8 @@ pub struct SubcRunnerClient {
     run_ends: Arc<crate::run_ends::RunEnds>,
     #[cfg(test)]
     child_call_replies: std::collections::BTreeMap<&'static str, Value>,
+    #[cfg(test)]
+    pub(crate) test_runner_send: Option<Box<TestRunnerSend>>,
     #[cfg(test)]
     captured_catalogs: Option<Arc<std::sync::Mutex<Vec<Vec<u8>>>>>,
     #[cfg(test)]
@@ -580,6 +587,8 @@ impl SubcRunnerClient {
             run_ends: Arc::default(),
             #[cfg(test)]
             child_call_replies: Default::default(),
+            #[cfg(test)]
+            test_runner_send: None,
             #[cfg(test)]
             captured_catalogs: None,
             #[cfg(test)]
@@ -727,6 +736,17 @@ impl SubcRunnerClient {
         map_error: fn(&str, &subc_client_rs::CallError) -> ClientError,
         check: Option<crate::client::DispatchCheck>,
     ) -> Result<Vec<u8>, ClientError> {
+        #[cfg(test)]
+        if let Some(send) = self
+            .test_runner_send
+            .as_ref()
+            .filter(|_| role == LLM_RUNNER_ROLE && method == ops::SESSION_SEND)
+        {
+            check_dispatch(check.as_ref())?;
+            return send(session, scope)
+                .map(|reply| serde_json::to_vec(&json!({"result": reply})).unwrap())
+                .map_err(|error| map_error(method, &subc_client_rs::CallError::Module(error)));
+        }
         #[cfg(test)]
         if let Some(catalogs) = self
             .captured_catalogs

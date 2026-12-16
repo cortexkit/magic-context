@@ -675,7 +675,10 @@ async fn serve(
     // session is served, so a session a move holds is refused from the
     // first request on. Serving new moves is a separate switch.
     let agent_data = mc_module::agent_data::switch_from_environment();
-    let child_scopes = Arc::new(ChildScopes::new(module_id.clone()));
+    let child_scopes = Arc::new(
+        ChildScopes::open(module_id.clone(), &context_path)
+            .map_err(|error| CliPathRefusal(error.to_string()))?,
+    );
     let client = SubcRunnerClient::new(connection_file.clone(), Arc::clone(&child_scopes))
         .on_current_runtime();
     let run_end_waits = client.run_end_waits();

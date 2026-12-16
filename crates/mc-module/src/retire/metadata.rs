@@ -50,6 +50,7 @@ const FAMILIES: &[(&str, Class)] = &[
     (super::rows::PLAN_EPOCH_KEY, Retire),
     (super::rows::UNKNOWN_MEMBER_KEY, Retire),
     ("ck_mc_chunk_cursor:", Global),
+    (crate::child_scopes::STORE_KEY_PREFIX, Global),
     (crate::context_migrations::cjk_117::CURSOR, Global),
     ("replica_hub_not_set_up", Global),
     ("replica_join_history_unreadable", Global),

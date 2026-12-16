@@ -10,6 +10,11 @@
 //!
 //! The daemon's `scope.sync` replaces an owner's whole set of scopes, so
 //! every sync carries the ordinary projects seen so far and active lab scopes.
+//! Ordinary records survive a restart: a child accepts later sends only under
+//! the scope it was created with, and a sync that omits that scope ends it.
+
+mod durable;
+pub(crate) use durable::KEY_PREFIX as STORE_KEY_PREFIX;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -179,6 +184,7 @@ struct State {
     /// The last sync was acknowledged, and covers `records`.
     synced: bool,
     records: BTreeMap<ScopeKey, Record>,
+    durable: Option<durable::OrdinaryStore>,
 }
 
 // Keep ordinary records in folder order; Worker keys also include the
@@ -191,6 +197,22 @@ struct Record {
 }
 
 impl State {
+    fn insert_ordinary(&mut self, key: ScopeKey, record: Record) -> Result<(), ScopeError> {
+        if let Some(store) = &self.durable {
+            // Commit before publishing. A crash after scope.sync but before the
+            // send (or its answer) must not leave the next sync missing a ref.
+            let ordinary = self
+                .records
+                .values()
+                .filter(|record| record.worker.is_none())
+                .map(|record| &record.wire)
+                .chain(std::iter::once(&record.wire));
+            store.save(ordinary)?;
+        }
+        self.records.insert(key, record);
+        Ok(())
+    }
+
     async fn publish(
         &mut self,
         publisher: &dyn ScopePublisher,
@@ -265,17 +287,18 @@ impl State {
     }
 }
 
-/// ck-mc's child scopes for this process.
+/// ck-mc's ordinary project scopes and this process's one-shot lab scopes.
 pub struct ChildScopes {
     module_id: String,
-    /// Unique to this process, so a new process never reuses a scope
-    /// reference that an earlier process's last sync ended.
+    /// Lab Worker sessions never resume. Don't reuse their references after
+    /// the first sync of a new process ends the previous process's Workers.
     incarnation: String,
     publisher: Mutex<Option<Arc<dyn ScopePublisher>>>,
     state: tokio::sync::Mutex<State>,
 }
 
 impl ChildScopes {
+    /// Create an in-memory registry for callers that don't resume runs.
     pub fn new(module_id: impl Into<String>) -> Self {
         let start = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -288,6 +311,16 @@ impl ChildScopes {
             publisher: Mutex::new(None),
             state: tokio::sync::Mutex::new(State::default()),
         }
+    }
+
+    /// Restore the owner's whole ordinary set before any sync can replace it.
+    pub fn open(module_id: impl Into<String>, context_path: &Path) -> Result<Self, ScopeError> {
+        let mut scopes = Self::new(module_id);
+        let store = durable::OrdinaryStore::new(context_path, &scopes.module_id);
+        let state = scopes.state.get_mut();
+        state.records = store.load()?;
+        state.durable = Some(store);
+        Ok(scopes)
     }
 
     /// The module id ck-mc runs under, as the daemon launched it.
@@ -331,29 +364,36 @@ impl ChildScopes {
             }
             None => (project_root.into(), None),
         };
-        let folder_digest = hex(&Sha256::digest(project_root.as_bytes()));
-        let scope_ref = match &key.1 {
-            Some((project, run)) => format!(
-                "mc-child-lab-worker-{}-{}",
-                self.incarnation,
-                hex(&Sha256::digest(format!(
-                    "{folder_digest}\0{project}\0{run}"
-                )))
-            ),
-            None => format!("mc-child-project-{}-{folder_digest}", self.incarnation),
-        };
+        let mut state = self.state.lock().await;
+        if let Some(worker) = &worker {
+            worker.check_live()?;
+        }
+        let existing = state.records.get(&key);
+        let (scope_ref, epoch) = existing.map_or_else(
+            || {
+                let folder_digest = hex(&Sha256::digest(project_root.as_bytes()));
+                let scope_ref = match &key.1 {
+                    Some((project, run)) => format!(
+                        "mc-child-lab-worker-{}-{}",
+                        self.incarnation,
+                        hex(&Sha256::digest(format!(
+                            "{folder_digest}\0{project}\0{run}"
+                        )))
+                    ),
+                    None => format!("mc-child-project-v1-{folder_digest}"),
+                };
+                (scope_ref, 1)
+            },
+            |record| (record.wire.scope_ref.clone(), record.wire.scope_epoch),
+        );
         let selector = ScopeSelector::new(
             Principal::Reserved {
                 module_id: self.module_id.clone(),
             },
             &scope_ref,
-            Some(1),
+            Some(epoch),
         );
-        let mut state = self.state.lock().await;
-        if let Some(worker) = &worker {
-            worker.check_live()?;
-        }
-        if state.synced && state.records.contains_key(&key) {
+        if state.synced && existing.is_some() {
             return Ok(selector);
         }
         let publisher = self.publisher()?;
@@ -366,7 +406,7 @@ impl ChildScopes {
             };
             // The folder is kept exactly as the session's scope spelled
             // it, never normalized.
-            let wire = ScopeRecord::new(scope_ref, 1, kind)
+            let wire = ScopeRecord::new(scope_ref, epoch, kind)
                 .with_project_id(project_id)
                 .with_workdir(Some(project_root.to_owned()))
                 .with_carriers(
@@ -403,7 +443,9 @@ impl ChildScopes {
         } else {
             // An ordinary record stays even when publication fails so a
             // later sync for another project never ends this one.
-            state.records.entry(key).or_insert_with(new_record);
+            if existing.is_none() {
+                state.insert_ordinary(key, new_record())?;
+            }
             state
                 .publish_preserving_ordinary(publisher.as_ref(), None, false)
                 .await?;
@@ -572,6 +614,118 @@ pub(crate) mod tests {
             3,
             "a forgotten sync syncs again"
         );
+    }
+
+    #[tokio::test]
+    async fn first_sync_after_restart_keeps_all_ordinary_records_and_ends_old_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mc.db");
+        let _db = crate::context_db::ContextDb::create_for_tests(&path).unwrap();
+        let first = ChildScopes::open("magic-context", &path).unwrap();
+        let before = Arc::new(Recorder::default());
+        first.set_publisher(before.clone());
+        let a = first.for_child(WORK_A).await.unwrap();
+        let b = first.for_child(WORK_B).await.unwrap();
+        let worker = WorkerScope::new(WORK_LAB, "project", "run").unwrap();
+        let old_worker = for_worker(&first, &worker).await.unwrap();
+        let old_set = before.syncs.lock().unwrap().last().unwrap().1.clone();
+        drop(first);
+
+        let fresh = ChildScopes::open("magic-context", &path).unwrap();
+        let after = Arc::new(Recorder::default());
+        fresh.set_publisher(after.clone());
+        // Even when the first call is for a new project, the daemon's full
+        // replacement must not end any previously published ordinary refs.
+        fresh.for_child(WORK_NEW).await.unwrap();
+        assert_eq!(fresh.for_child(WORK_A).await.unwrap(), a);
+        assert_eq!(fresh.for_child(WORK_B).await.unwrap(), b);
+        let syncs = after.syncs.lock().unwrap();
+        assert_eq!(syncs.len(), 1);
+        assert_eq!(ordinary_folders(&syncs[0].1), [WORK_A, WORK_B, WORK_NEW]);
+        assert_eq!(&syncs[0].1[..2], &old_set[..2]);
+        assert!(syncs[0]
+            .1
+            .iter()
+            .all(|r| r.scope_ref != old_worker.scope_ref));
+    }
+
+    #[tokio::test]
+    async fn an_ended_worker_pair_is_not_republished_after_daemon_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mc.db");
+        let _db = crate::context_db::ContextDb::create_for_tests(&path).unwrap();
+        let first = ChildScopes::open("magic-context", &path).unwrap();
+        let before = Arc::new(Recorder::default());
+        first.set_publisher(before.clone());
+        let ordinary = first.for_child(WORK_A).await.unwrap();
+        let worker = WorkerScope::new(WORK_LAB, "project", "run").unwrap();
+        let ended = for_worker(&first, &worker).await.unwrap();
+        first.end_worker_scope(&worker).await.unwrap();
+        assert_eq!(
+            ordinary_folders(&before.syncs.lock().unwrap().last().unwrap().1),
+            [WORK_A]
+        );
+
+        let restarted_daemon = Arc::new(Recorder::default());
+        first.set_publisher(restarted_daemon.clone());
+        first.forget_sync().await;
+        assert_eq!(
+            for_worker(&first, &worker).await.unwrap_err().code,
+            "worker_scope_ended"
+        );
+        assert_eq!(first.for_child(WORK_A).await.unwrap(), ordinary);
+        drop(first);
+
+        let fresh = ChildScopes::open("magic-context", &path).unwrap();
+        fresh.set_publisher(restarted_daemon.clone());
+        let worker = WorkerScope::new(WORK_LAB, "project", "run").unwrap();
+        let next = for_worker(&fresh, &worker).await.unwrap();
+        assert_ne!(next.scope_ref, ended.scope_ref);
+        let syncs = restarted_daemon.syncs.lock().unwrap();
+        assert_eq!(ordinary_folders(&syncs[0].1), [WORK_A]);
+        assert!(syncs
+            .iter()
+            .all(|(_, records)| records.iter().all(|r| r.scope_ref != ended.scope_ref)));
+    }
+
+    #[tokio::test]
+    async fn a_scope_is_not_published_if_its_record_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mc.db");
+        let db = crate::context_db::ContextDb::create_for_tests(&path).unwrap();
+        let scopes = ChildScopes::open("magic-context", &path).unwrap();
+        let published = Arc::new(Recorder::default());
+        scopes.set_publisher(published.clone());
+        db.with_connection(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_scope_save BEFORE INSERT ON schema_migrations_meta
+                 BEGIN SELECT RAISE(ABORT, 'scope store unavailable'); END;",
+            )
+        })
+        .unwrap();
+        let error = scopes.for_child(WORK_A).await.unwrap_err();
+        assert_eq!(error.code, "child_scope_store");
+        assert!(published.syncs.lock().unwrap().is_empty());
+        db.with_connection(|conn| conn.execute_batch("DROP TRIGGER reject_scope_save;"))
+            .unwrap();
+        scopes.for_child(WORK_A).await.unwrap();
+        assert_eq!(published.syncs.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unreadable_ordinary_set_refuses_to_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mc.db");
+        let db = crate::context_db::ContextDb::create_for_tests(&path).unwrap();
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, 'not json')",
+                [format!("{STORE_KEY_PREFIX}magic-context")],
+            )
+        })
+        .unwrap();
+        let error = ChildScopes::open("magic-context", &path).err().unwrap();
+        assert_eq!(error.code, "child_scope_store");
     }
 
     #[tokio::test]

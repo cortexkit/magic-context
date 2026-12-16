@@ -6,7 +6,7 @@
 //! record a restart leaves behind is. No test waits on real time: the clock
 //! is paused wherever a run polls.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use cortexkit_role_compaction::part::{Part, PartBody};
 use cortexkit_role_compaction::read::{Entry, Head, ReadPage, ReadRequest, Role, Select};
@@ -18,8 +18,10 @@ use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer, SelectRe
 use serde_json::json;
 
 use super::*;
+use crate::child_scopes::{tests::Recorder, ChildScopes};
 use crate::routing::RouteError;
 use crate::summary::run::account_wait_send_tests;
+use crate::transport::SubcRunnerClient;
 
 /// A pause inside a give-up's store write ([`supersede`]), so a test can
 /// admit a stop of the chat at an exact point of it.
@@ -201,6 +203,7 @@ struct Runner {
     status_pause: Mutex<bool>,
     status_started: tokio::sync::Notify,
     status_release: tokio::sync::Notify,
+    send_transport: Mutex<Option<Arc<SubcRunnerClient>>>,
     sends: Mutex<Vec<(String, SendRequest)>>,
     reads: Mutex<usize>,
     /// Signalled on every result read: the module has started waiting.
@@ -255,6 +258,7 @@ impl Runner {
             status_pause: Mutex::new(false),
             status_started: tokio::sync::Notify::new(),
             status_release: tokio::sync::Notify::new(),
+            send_transport: Mutex::default(),
             sends: Mutex::default(),
             reads: Mutex::new(0),
             read: tokio::sync::Notify::new(),
@@ -400,6 +404,10 @@ impl RunnerClient for Runner {
         child: &Child,
         request: SendRequest,
     ) -> Result<SendReply, ClientError> {
+        let transport = self.send_transport.lock().unwrap().clone();
+        if let Some(transport) = transport {
+            transport.send_child(child, request.clone()).await?;
+        }
         let mut sends = self.sends.lock().unwrap();
         sends.push((child.session.session.clone(), request));
         if sends.len() == 1 && std::mem::take(&mut *self.not_delivered_first.lock().unwrap()) {
@@ -1719,6 +1727,81 @@ async fn a_followed_first_turn_runs_its_second_turn_to_its_end() {
         "the second turn is the only send after the restart"
     );
     assert_eq!(sends[1].0, sends[0].0, "in the first turn's child");
+}
+
+#[tokio::test(start_paused = true)]
+async fn turn_two_after_restart_sends_with_the_first_turns_scope() {
+    use subc_protocol::scope::ScopeSelector;
+
+    let (dir, db) = store();
+    let root = dir.path().to_str().unwrap().to_owned();
+    let mut job = job();
+    job.project_root = Some(root.clone());
+    let runner = Runner::new(End::WithFact);
+    // The runner keeps the child's identity and the scope stamped when it was
+    // created. Only ck-mc's transport and registered scopes restart.
+    let binding = Arc::new(Mutex::new(None::<(SessionRef, ScopeSelector)>));
+    let fresh_transport = || {
+        let scopes = Arc::new(ChildScopes::open(crate::MODULE_ID, &db.path).unwrap());
+        let published = Arc::new(Recorder::default());
+        scopes.set_publisher(published.clone());
+        let mut transport = SubcRunnerClient::new(dir.path().join("connection.json"), scopes);
+        let binding = binding.clone();
+        transport.test_runner_send = Some(Box::new(move |session, scope| {
+            let stamp = scope.filter(|scope| {
+                published.syncs.lock().unwrap().last().is_some_and(|sync| {
+                    sync.1.iter().any(|record| {
+                        record.scope_ref == scope.scope_ref
+                            && Some(record.scope_epoch) == scope.scope_epoch
+                    })
+                })
+            });
+            let mut binding = binding.lock().unwrap();
+            if let Some((child, expected)) = binding.as_ref() {
+                assert_eq!(session, child, "turn two must reuse the first turn's child");
+                if stamp.as_ref() != Some(expected) {
+                    return Err(subc_protocol::ErrorBody::new(
+                        "scope_owner_mismatch",
+                        format!(
+                            "this session is scoped to 'reserved:{}' (ref '{}') and accepts sends only from that owner over a route stamped with the same scope",
+                            crate::MODULE_ID,
+                            expected.scope_ref,
+                        ),
+                    ));
+                }
+            } else {
+                *binding = Some((session.clone(), stamp.expect("scoped first send")));
+            }
+            Ok(SendReply::new(states::ACTIVE))
+        }));
+        Arc::new(transport)
+    };
+    *runner.send_transport.lock().unwrap() = Some(fresh_transport());
+    send_and_stop(&runner, &db, &job).await;
+    *runner.send_transport.lock().unwrap() = Some(fresh_transport());
+
+    let request = following(&db, &job).unwrap();
+    let summarized = run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .expect("the first turn is followed after restart");
+    publish(&db, &job, &summarized);
+    let second = turn_two::Job {
+        owner: job.session.clone(),
+        project: PROJECT.into(),
+        project_root: Some(root),
+        continuation: summarized.continuation.expect("a second turn"),
+        memory_enabled: true,
+        auto_promote: true,
+        embedding: None,
+        authority: None,
+        agent_id: None,
+    };
+    assert_eq!(
+        turn_two::run(&runner, &db, &second).await,
+        turn_two::Outcome::Resolved
+    );
+    assert_eq!(runner.sends(), 2);
 }
 
 #[tokio::test(start_paused = true)]
