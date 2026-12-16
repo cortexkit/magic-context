@@ -255,6 +255,16 @@ pub(crate) trait Batch: TaskInput + Send {
         reply: &TaskReply,
         run: i64,
     ) -> Result<Applied, String>;
+    /// Apply a batch and collect display-only cue writes for the run record.
+    fn apply_with_cue_writes(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        reply: &TaskReply,
+        run: i64,
+    ) -> Result<(Applied, Vec<CueWrite>), String> {
+        self.apply(tx, reply, run)
+            .map(|applied| (applied, Vec::new()))
+    }
     /// The folder the batch's child session works in, when it is not the
     /// folder of the session the run's project was learned from: the code
     /// reading tasks read the repository's main checkout, or a copy of one
@@ -292,6 +302,14 @@ pub(crate) trait Batch: TaskInput + Send {
     fn memory_ids(&self) -> Vec<i64> {
         Vec::new()
     }
+}
+
+/// A cue write belongs in the run's change list, but not its undo journal.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct CueWrite {
+    pub id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// What applying a batch did.

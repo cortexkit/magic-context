@@ -612,14 +612,35 @@ impl Replica {
                 })
                 .collect(),
         );
-        row["changed_memory_ids"] = json!(changes.ids);
+        // Cue writes are display data: list their IDs beside journal changes
+        // without counting them in the journal-derived summary.
+        let mut ids = changes.ids.clone();
+        let mut notes = BTreeMap::new();
+        for mut batch in run.batch_records() {
+            let Some(writes) = batch.get_mut("cue_writes").and_then(|writes| {
+                serde_json::from_value::<Vec<crate::dreamer::task::CueWrite>>(writes.take()).ok()
+            }) else {
+                continue;
+            };
+            for write in writes {
+                ids.insert(write.id);
+                if let Some(note) = write.note {
+                    notes.insert(write.id, note);
+                }
+            }
+        }
+        row["changed_memory_ids"] = json!(ids);
         row["changed_memories"] = Value::Array(
-            changes
-                .ids
-                .iter()
-                .map(|&id| {
-                    let (before, after) = &changes.net[&id];
-                    net_change(id, before, after)
+            ids.into_iter()
+                .map(|id| {
+                    let mut entry = if changes.ids.contains(&id) {
+                        let (before, after) = &changes.net[&id];
+                        net_change(id, before, after)
+                    } else {
+                        json!({"id": id})
+                    };
+                    pages::put(&mut entry, "note", notes.remove(&id).map(Value::from));
+                    entry
                 })
                 .collect(),
         );

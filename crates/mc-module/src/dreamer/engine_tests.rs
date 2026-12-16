@@ -290,6 +290,273 @@ async fn compress_cues_sends_work_only_when_the_projects_mural_is_enabled() {
 }
 
 #[tokio::test]
+async fn compress_cues_repairs_only_refused_cues_in_the_same_child() {
+    let (_dir, db, engine) = due_cue_run(&["Review changes.", "Gate deploys on a review."]);
+    let client = Arc::new(Client::new(
+        &["p/a"],
+        &[
+            Ends::Spent(
+                "<cues><cue id=\"1\">Review changes</cue><cue id=\"2\">abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz</cue></cues>",
+                100,
+            ),
+            Ends::Spent("<cues><cue id=\"2\">Review before deploy</cue></cues>", 200),
+        ],
+    ));
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
+
+    let sends = client.sends.lock().unwrap();
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[0].0.session, sends[1].0.session);
+    assert_ne!(sends[0].1.send_id, sends[1].1.send_id);
+    assert_eq!(
+        sends[1].1.runner_params["system"],
+        sends[0].1.runner_params["system"]
+    );
+    assert!(sends[1].1.runner_params.get("tools").is_none());
+    let prompt = sends[1].1.prompt.as_deref().unwrap();
+    assert!(prompt.contains("memory 2: over-budget 52>50"), "{prompt}");
+    assert!(!prompt.contains("memory 1") && !prompt.contains("Review changes"));
+    assert_eq!(
+        cue_run_rows(&db),
+        [
+            (1, Some("Review changes".into()), 0),
+            (2, Some("Review before deploy".into()), 0)
+        ]
+    );
+    let (proposed, applied, input): (i64, i64, i64) = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT proposed, applied, input_tokens FROM dream_task_runs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!((proposed, applied, input), (2, 2, 300));
+}
+
+#[tokio::test]
+async fn compress_cues_stops_after_two_refused_repairs_and_counts_one_night() {
+    let (_dir, db, engine) = due_cue_run(&["Never publish unfinished reviews."]);
+    let client = Arc::new(Client::new(
+        &["p/a"],
+        &[
+            Ends::Reply("<cues><cue id=\"1\">abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz</cue></cues>"),
+            Ends::Reply("<cues><cue id=\"1\">Never publish</cue></cues>"),
+            Ends::Reply("<cues><cue id=\"1\">⊘publish</cue></cues>"),
+        ],
+    ));
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
+
+    let sends = client.sends.lock().unwrap();
+    assert_eq!(sends.len(), 3);
+    assert!(sends
+        .iter()
+        .all(|(child, _)| child.session == sends[0].0.session));
+    assert_ne!(sends[1].1.send_id, sends[2].1.send_id);
+    let second = sends[2].1.prompt.as_deref().unwrap();
+    assert!(
+        second.contains("memory 1: prohibition-missing-marker"),
+        "{second}"
+    );
+    assert_eq!(cue_run_rows(&db), [(1, None, 1)]);
+    let dropped: String = db
+        .with_connection(|conn| {
+            conn.query_row("SELECT dropped_json FROM dream_task_runs", [], |row| {
+                row.get(0)
+            })
+        })
+        .unwrap();
+    assert!(dropped.contains("polarity-missing-mechanism"), "{dropped}");
+}
+
+#[tokio::test]
+async fn compress_cues_reports_written_cues_as_changes_without_undo_history() {
+    use crate::app_read::AppRead;
+    use crate::mural::content_hash;
+
+    const CONTENT: &str = "Review staged changes before release.";
+    const LONG_CUE: &str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+    let (_dir, db, engine) = due_cue_run(&[CONTENT; 23]);
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memories SET mural_cue_hash = ?1, mural_cue_rejection_count = 2 WHERE id = 17",
+            [content_hash(CONTENT)],
+        )
+    })
+    .unwrap();
+    let manifest = |ids: std::ops::RangeInclusive<i64>| -> &'static str {
+        let body = ids
+            .map(|id| {
+                let cue = if id <= 16 {
+                    "Review before release"
+                } else {
+                    LONG_CUE
+                };
+                format!("<cue id=\"{id}\">{cue}</cue>")
+            })
+            .collect::<String>();
+        Box::leak(format!("<cues>{body}</cues>").into_boxed_str())
+    };
+    let repair = manifest(17..=23);
+    let client = Arc::new(Client::new(
+        &["p/a"],
+        &[
+            Ends::Spent(manifest(1..=23), 100),
+            Ends::Spent(repair, 150),
+            Ends::Spent(repair, 200),
+        ],
+    ));
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
+
+    db.with_connection(|conn| conn.execute_batch(
+        "UPDATE dream_task_runs SET started_at = 1700020000000, ended_at = 1700020001000;
+         INSERT INTO dream_task_runs (id, task, kind, level, owner_id, profile, started_at, ended_at,
+                                      outcome, proposed, applied, dropped_json, batches_json, input_tokens, output_tokens)
+         SELECT 2, task, kind, level, owner_id, profile, started_at, ended_at,
+                outcome, proposed + 1, applied + 1, dropped_json, batches_json, input_tokens, output_tokens
+         FROM dream_task_runs WHERE id = 1;
+         INSERT INTO memory_journal (project_path, decision_key, operation, receipt_json, applied_at, before_json)
+         SELECT owner_id, 'dream-run:2:curate:0', 'curate', '{}', 1700020000500,
+                '{\"rows\":[{\"memoryId\":24,\"before\":{\"status\":\"active\",\"content\":\"Old rule\"},\"after\":{\"status\":\"active\",\"content\":\"New rule\"}}]}'
+         FROM dream_task_runs WHERE id = 2;",
+    )).unwrap();
+    let app = AppRead::new(None, Some(db.path.clone()));
+    app.freeze_clock(Some(1700020002000)).await;
+    let cue_only = app.read("dreamer.run", json!({"id": 1})).await.unwrap();
+    let mixed = app.read("dreamer.run", json!({"id": 2})).await.unwrap();
+    db.with_connection(|conn| {
+        use crate::memory_writes::person::{plan_run_undo, OwnerRef};
+        let owner = OwnerRef {
+            level: "project".into(),
+            owner_id: PROJECT.into(),
+        };
+        let plan = plan_run_undo(conn, &owner, 1).unwrap();
+        assert!(plan.restore.is_empty() && plan.mappings.is_empty());
+    });
+    let run = &cue_only["run"];
+    assert_eq!(
+        (run["applied"].as_i64(), run["proposed"].as_i64()),
+        (Some(17), Some(23))
+    );
+    assert_eq!(cue_run_rows(&db)[16], (17, Some(CONTENT.into()), 0));
+    assert_eq!(
+        run["changed_memory_ids"],
+        json!((1..=17).collect::<Vec<_>>())
+    );
+    assert_eq!(
+        run["changes"],
+        json!({"written": 0, "merged": 0, "archived": 0})
+    );
+    assert_eq!(run["changed_memories"][0], json!({"id": 1}));
+    let fallback = &run["changed_memories"][16];
+    assert_eq!(fallback["id"], 17);
+    assert!(fallback.get("action").is_none());
+    let note = fallback["note"].as_str().unwrap();
+    assert!(
+        note.contains("fallback") && note.contains("over-budget 52>50"),
+        "{note}"
+    );
+    let dropped: Vec<_> = run["dropped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["memory_id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(dropped, (18..=23).collect::<Vec<_>>());
+    let mixed_run = &mixed["run"];
+    assert_eq!(
+        mixed_run["changes"],
+        json!({"written": 1, "merged": 0, "archived": 0})
+    );
+    assert_eq!(
+        mixed_run["changed_memory_ids"],
+        json!((1..=17).chain([24]).collect::<Vec<_>>())
+    );
+    assert_eq!(mixed_run["changed_memories"][16], *fallback);
+    assert_eq!(
+        mixed_run["changed_memories"][17],
+        json!({"id": 24, "action": "rewritten"})
+    );
+
+    if let Some(dir) = std::env::var_os("MC_CUE_RUN_SAMPLE_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, id, result) in [("cue-only", 1, cue_only), ("mixed", 2, mixed)] {
+            let sample = json!({
+                "name": name,
+                "request": {"method": "dreamer.run", "params": {"id": id}},
+                "response": {"result": result},
+            });
+            std::fs::write(dir.join(format!("{name}.json")), format!("{sample:#}\n")).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn compress_cues_does_not_send_a_repair_after_spending_the_budget() {
+    let (_dir, db, engine) = due_cue_run(&["Review changes."]);
+    let client = Arc::new(Client::new(
+        &["p/a"],
+        &[Ends::Spent(
+            "<cues><cue id=\"1\">abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz</cue></cues>",
+            150,
+        )],
+    ));
+    let settings = Settings {
+        budget_tokens: 100,
+        ..Settings::default()
+    };
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
+
+    assert_eq!(client.children().len(), 1);
+    assert_eq!(runs(&db)[0].1.as_deref(), Some("budget_stopped"));
+    assert_eq!(cue_run_rows(&db), [(1, None, 0)]);
+}
+
+fn due_cue_run(contents: &[&str]) -> (tempfile::TempDir, Arc<ContextDb>, Arc<Engine>) {
+    use crate::dreamer::tasks::compress_cues::CompressCues;
+
+    let (dir, db) = store();
+    db.with_connection(|conn| -> rusqlite::Result<()> {
+        for (index, content) in contents.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO memories(id, level, owner_id, category, origin_category, content,
+                                      normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
+                 VALUES (?1, 'project', ?2, 'swe:architecture', 'ARCHITECTURE', ?3, ?1, 0, 0, 0, 0)",
+                rusqlite::params![index as i64 + 1, PROJECT, content],
+            )?;
+        }
+        Ok(())
+    }).unwrap();
+    let engine = Arc::new(
+        Engine::new("this", vec![Box::new(CompressCues)])
+            .with_leases(crate::dreamer::lease_double::SampleLeases::granting())
+            .with_mural_enabled(Arc::new(|_, _| true)),
+    );
+    engine.see_project(&db, PROJECT, FOLDER, profile(), &Settings::default(), 1);
+    make_due(&db);
+    (dir, db, engine)
+}
+
+fn cue_run_rows(db: &ContextDb) -> Vec<(i64, Option<String>, i64)> {
+    db.with_connection(|conn| {
+        conn.prepare("SELECT id, mural_cue, mural_cue_rejection_count FROM memories ORDER BY id")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()
+    })
+    .unwrap()
+}
+
+#[tokio::test]
 async fn a_due_task_sends_each_batch_and_applies_each_accepted_reply() {
     let (_dir, db) = store();
     let engine = engine(2);

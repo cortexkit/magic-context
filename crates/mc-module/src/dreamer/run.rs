@@ -5,7 +5,8 @@
 //! Magic Context's own on that runner, in the project's folder, the same way
 //! a summary run does ([`crate::summary::run`]): one message with the task's
 //! input under the task's system prompt, no tools, one model step, and one
-//! reply that the task reads.
+//! reply that the task reads. A task may ask the same child to correct an
+//! otherwise usable reply ([`TaskInput::repair`]).
 //!
 //! A task that reads the project's code gets a tool provider's read-only
 //! tools instead (the engine chose the provider, [`super::plan::select_reader`]):
@@ -63,6 +64,8 @@ pub const STEP_CAP: u64 = 12;
 /// The model steps the run that answers a finalize message may take: one,
 /// so the child answers from what it already read instead of reading on.
 const FINALIZE_STEPS: u64 = 1;
+/// A batch can ask for no more than two repairs of an accepted reply.
+const MAX_REPAIRS: usize = 2;
 
 /// How a task's child runs are capped ([`TaskInput::step_cap`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +90,11 @@ pub trait TaskInput: Sync {
     /// Whether the task can use `reply`. A reply it can't use counts as a
     /// failed model, and the next model is tried with the same input.
     fn accepts(&self, reply: &str) -> Result<(), String>;
+    /// Ask the same child to correct rejected items in an otherwise usable
+    /// answer. These tasks can keep the earlier answer if the repair fails.
+    fn repair(&self, _reply: &str) -> Option<Box<dyn Repair>> {
+        None
+    }
     /// How one child run of the task is capped: the most model steps it
     /// takes before it is sent the finalize message, whose reply is read as
     /// its answer. `None` for a task bounded only by its demand's
@@ -96,6 +104,13 @@ pub trait TaskInput: Sync {
     fn step_cap(&self) -> Option<StepCap> {
         None
     }
+}
+
+pub trait Repair: Send {
+    fn prompt(&self) -> &str;
+    /// Combine the correction with the earlier answer, or keep it as it was
+    /// if the repair reply does not have the requested shape.
+    fn merge(&self, reply: &str) -> Option<String>;
 }
 
 /// One task run's request.
@@ -125,8 +140,7 @@ pub struct TaskReply {
     pub runner: String,
     pub child: String,
     pub usage: Option<StepUsage>,
-    /// The model steps the child's run took, when the runner reported them.
-    /// A run that took more than one step made at least one tool call.
+    /// The model steps across the child's turns, when the runner reported them.
     pub steps: Option<u64>,
     /// The runner confirmed a non-error tool result for this primer investigation.
     pub has_tool_result: bool,
@@ -1006,8 +1020,52 @@ async fn run_inner<C: RunnerClient + Router>(
                         request_specific: false,
                     });
                 }
-                Ok((reply, run_id)) => match task.accepts(&reply.text) {
+                Ok((mut reply, run_id)) => match task.accepts(&reply.text) {
                     Ok(()) => {
+                        for turn in 1..=MAX_REPAIRS {
+                            let Some(repair) = task.repair(&reply.text) else {
+                                break;
+                            };
+                            if budget_spent(job.remaining_tokens, batch_usage(usage)) {
+                                report(Outcome::Failed, &reports).await;
+                                return Err(TaskError::BudgetStopped(batch_usage(usage)));
+                            }
+                            let repair_id = format!("{send_id}:repair:{turn}");
+                            let mut spent = None;
+                            let repaired = continue_child(
+                                client,
+                                repair.prompt(),
+                                &child,
+                                &repair_id,
+                                &how,
+                                &mut spent,
+                                fence.clone(),
+                            )
+                            .await;
+                            retain_usage(&mut usage, &mut reports, repair_id, spent);
+                            match repaired {
+                                Ok(ended) => {
+                                    reply.steps = reply
+                                        .steps
+                                        .zip(ended.reply.steps)
+                                        .map(|(before, after)| before + after);
+                                    if let Some(text) = (!ended.step_capped
+                                        && !ended.reply.length_capped)
+                                        .then(|| repair.merge(&ended.reply.text))
+                                        .flatten()
+                                    {
+                                        reply.text = text;
+                                    }
+                                }
+                                Err(SummaryError::PackChanged) => {
+                                    report(Outcome::Cancelled, &reports).await;
+                                    return Err(TaskError::PackChanged(batch_usage(usage)));
+                                }
+                                // The original answer is still usable. Don't reroute the
+                                // whole batch or charge another attempt after a failed send.
+                                Err(_) => break,
+                            }
+                        }
                         let has_tool_result = job.demand.kind
                             == super::tasks::refresh_primers::KIND
                             && tool_evidence::confirmed(client, &child, &run_id, deadline).await;
@@ -1190,28 +1248,8 @@ async fn finalize<C: RunnerClient>(
     usage: &mut Option<StepUsage>,
     fence: Option<SendFence<'_>>,
 ) -> Result<(Reply, Result<(), String>), AttemptError> {
-    let plan = how.plan.map(|plan| PlanRun {
-        plan: plan.plan.clone(),
-        max_steps: FINALIZE_STEPS,
-    });
-    let how = Model {
-        model: how.model,
-        decision_id: how.decision_id,
-        output_tokens: how.output_tokens,
-        system: how.system,
-        deadline: how.deadline,
-        // The child exists, with its plan; a later send carries neither
-        // the plan nor the creating send's policies.
-        continuation: true,
-        creates_child: false,
-        keep_child: how.keep_child,
-        send: how.send,
-        cache_ttl: how.cache_ttl,
-        plan: plan.as_ref(),
-        attribution: how.attribution,
-    };
     let send_id = format!("{send_id}:finalize");
-    match send_and_wait_guarded(client, child, &send_id, message, &how, usage, None, fence).await {
+    match continue_child(client, message, child, &send_id, how, usage, fence).await {
         Ok(ended) if ended.step_capped => Ok((
             ended.reply,
             Err("it asked for another read instead of answering".into()),
@@ -1239,6 +1277,39 @@ async fn finalize<C: RunnerClient>(
             Err(format!("the send failed: {error}")),
         )),
     }
+}
+
+/// Send one more turn without changing the child's system, tools or policy.
+async fn continue_child<C: RunnerClient>(
+    client: &C,
+    message: &str,
+    child: &Child,
+    send_id: &str,
+    how: &Model<'_>,
+    usage: &mut Option<StepUsage>,
+    fence: Option<SendFence<'_>>,
+) -> Result<Ended, SummaryError> {
+    let plan = how.plan.map(|plan| PlanRun {
+        plan: plan.plan.clone(),
+        max_steps: FINALIZE_STEPS,
+    });
+    let how = Model {
+        model: how.model,
+        decision_id: how.decision_id,
+        output_tokens: how.output_tokens,
+        system: how.system,
+        deadline: how.deadline,
+        // The child exists, with its plan; a later send carries neither
+        // the plan nor the creating send's policies.
+        continuation: true,
+        creates_child: false,
+        keep_child: how.keep_child,
+        send: how.send,
+        cache_ttl: how.cache_ttl,
+        plan: plan.as_ref(),
+        attribution: how.attribution,
+    };
+    send_and_wait_guarded(client, child, send_id, message, &how, usage, None, fence).await
 }
 
 /// Why a code-reading child has no plan.

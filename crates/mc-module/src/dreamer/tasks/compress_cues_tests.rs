@@ -649,9 +649,9 @@ fn sent(id: i64, importance: Option<i64>, content: &str) -> Sent {
 
 #[test]
 fn the_fallback_cue_keeps_safe_archived_vectors_without_inverting_prohibitions() {
-    // Memory, the refused cue, and the cue 0.49's `deterministicFallbackCue`
-    // wrote in its place, except when it stripped a prohibition.
-    let cases: Vec<(Sent, String, String)> = vec![
+    // Keep the useful 0.49 fallbacks, but never invent a generic label or
+    // cut through a word just to produce a cue.
+    let cases: Vec<(Sent, String, Option<String>)> = vec![
         // The model's try, cut to its budget on a word.
         (
             sent(
@@ -660,15 +660,15 @@ fn the_fallback_cue_keeps_safe_archived_vectors_without_inverting_prohibitions()
                 "The repeater must remain stable for issue #31638.",
             ),
             "x ".repeat(49),
-            ["x"; 45].join(" "),
+            Some(["x"; 45].join(" ")),
         ),
         // The model's try without the memory's own id.
         (
             sent(7, Some(50), "Keep #7 stable."),
             "see #7 (ok)".into(),
-            "see  (ok)".into(),
+            Some("see  (ok)".into()),
         ),
-        // A neutral cue when there is no valid way to draw the prohibition.
+        // No cue when there is no valid way to draw the prohibition.
         (
             sent(
                 8,
@@ -676,16 +676,16 @@ fn the_fallback_cue_keeps_safe_archived_vectors_without_inverting_prohibitions()
                 "Never write the cache without the lock (it corrupts the index) and never skip it.",
             ),
             "must not write".into(),
-            LAST_RESORT_CUE.into(),
+            None,
         ),
-        (sent(9, Some(50), "((("), "(((".into(), "memory".into()),
-        (sent(9, None, "   "), "   ".into(), "memory".into()),
+        (sent(9, Some(50), "((("), "(((".into(), None),
+        (sent(9, None, "   "), "   ".into(), None),
         (
             sent(11, Some(80), &"word ".repeat(30)),
             "x".repeat(200),
-            "x".repeat(90),
+            Some(["word"; 18].join(" ")),
         ),
-        // The start of the memory's text, cut mid-word when it has no space.
+        // Neither the proposal nor the source can supply a whole word.
         (
             sent(
                 12,
@@ -693,7 +693,7 @@ fn the_fallback_cue_keeps_safe_archived_vectors_without_inverting_prohibitions()
                 &"supercalifragilisticexpialidocious".repeat(3),
             ),
             "(".into(),
-            "supercalifragilisticexpialidocioussupercalifragili".into(),
+            None,
         ),
         (
             sent(
@@ -702,23 +702,25 @@ fn the_fallback_cue_keeps_safe_archived_vectors_without_inverting_prohibitions()
                 "a\u{A0}b\u{3000}c d\te f g h i j k l m n o p q r s t u v w x y z aa bb cc dd ee ff gg",
             ),
             "(".into(),
-            "a\u{A0}b\u{3000}c d\te f g h i j k l m n o p q r s t u v w x y".into(),
+            Some("a\u{A0}b\u{3000}c d\te f g h i j k l m n o p q r s t u v w x y".into()),
         ),
         (
             sent(14, Some(50), "⊘ nothing to see (here"),
             ")".into(),
-            LAST_RESORT_CUE.into(),
+            None,
         ),
     ];
     for (memory, last_try, expected) in cases {
         let fallback = fallback_cue(&memory, &last_try, Budget::default());
         assert_eq!(fallback, expected, "{:?}", memory.content);
-        let importance = memory.importance.unwrap_or(50);
-        assert_eq!(
-            validate_cue(&fallback, importance, memory.id, Budget::default())
-                .map_err(|reason| reason.text().to_owned()),
-            Ok(())
-        );
+        if let Some(fallback) = fallback {
+            let importance = memory.importance.unwrap_or(DEFAULT_IMPORTANCE);
+            assert_eq!(
+                validate_cue(&fallback, importance, memory.id, Budget::default())
+                    .map_err(|reason| reason.text().to_owned()),
+                Ok(())
+            );
+        }
     }
 }
 
@@ -1017,6 +1019,63 @@ fn applying_never_writes_a_cue_for_a_memory_changed_or_retired_since_the_batch_r
 }
 
 #[test]
+fn a_stored_memory_placeholder_is_sent_and_replaced_even_with_a_current_hash() {
+    let store = store(&[
+        Row {
+            cue: Some("memory".into()),
+            ..cued(1)
+        },
+        cued(2),
+    ]);
+    let batches = store.batches();
+    assert_eq!(batches.iter().flat_map(ids).collect::<Vec<_>>(), [1]);
+    let applied = store.apply(&batches[0], &manifest(&[(1, "First rule anchor")]));
+    assert_eq!(applied.applied, 1);
+    assert_eq!(store.stored(1).0.as_deref(), Some("First rule anchor"));
+    assert!(store.batches().is_empty());
+}
+
+#[test]
+fn the_placeholder_cannot_be_written_by_the_model_or_fallback() {
+    let store = store(&[Row {
+        content: "Never publish unfinished reviews.".into(),
+        ..row(1)
+    }]);
+    for rejection in 1..=3 {
+        let batch = store.batches().remove(0);
+        let applied = store.apply(&batch, &manifest(&[(1, "memory")]));
+        assert_eq!(applied.applied, 0);
+        assert_eq!(applied.dropped.len(), 1);
+        let (cue, _, _, rejections, _, _) = store.stored(1);
+        assert_eq!(cue, None);
+        assert_eq!(rejections, rejection);
+    }
+}
+
+#[test]
+fn a_refusal_keeps_the_previous_cue_and_its_original_hash_and_time() {
+    let original = cued(1);
+    let store = store(&[Row {
+        content: "Never publish unfinished reviews.".into(),
+        ..original
+    }]);
+    store.execute("UPDATE memories SET mural_cue_at = 123 WHERE id = 1");
+    let before = store.stored(1);
+    for rejection in 1..=3 {
+        let batch = store.batches().remove(0);
+        let applied = store.apply(&batch, &manifest(&[(1, "broken (")]));
+        assert_eq!(applied.applied, 0);
+        assert_eq!(applied.dropped.len(), 1);
+        let after = store.stored(1);
+        assert_eq!(
+            (&after.0, &after.1, after.2),
+            (&before.0, &before.1, before.2)
+        );
+        assert_eq!(after.3, rejection);
+    }
+}
+
+#[test]
 fn the_third_refusal_for_the_same_text_writes_the_fallback_cue() {
     let store = store(&[Row {
         content: "The repeater must remain stable for issue #31638.".into(),
@@ -1049,11 +1108,7 @@ fn the_third_refusal_for_the_same_text_writes_the_fallback_cue() {
     let applied = refuse();
     let fallback = ["x"; 45].join(" ");
     assert_eq!(applied.applied, 1);
-    assert_eq!(applied.dropped[0].kind(), Some(Kind::UnsuitableText));
-    assert_eq!(
-        applied.dropped_texts(),
-        [format!("memory 1: cue refused (over-budget 97>90), rejection 3 of 3; wrote the fallback cue {fallback:?}")]
-    );
+    assert!(applied.dropped.is_empty(), "the fallback was written");
     let (cue, stored_hash, _, rejections, revision, _) = store.stored(1);
     assert_eq!(
         (cue, stored_hash, rejections, revision),
@@ -1108,7 +1163,7 @@ fn a_prohibition_cannot_lose_its_polarity_when_the_cue_is_refused() {
         });
     }
     let (cue, _, _, _, _, _) = store.stored(1);
-    assert!(cue.as_ref().is_none_or(|cue| cue == LAST_RESORT_CUE || cue.contains("⊘publish unfinished reviews")), "{cue:?}");
+    assert_eq!(cue, None, "no fallback can express the prohibition");
 }
 
 #[test]

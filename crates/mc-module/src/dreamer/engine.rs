@@ -2756,8 +2756,8 @@ impl Engine {
             };
             let write = |reply: Option<&TaskReply>| {
                 self.commit(db, &gate, |tx| match reply {
-                    Some(reply) => batch.apply(tx, reply, run_id),
-                    None => batch.skip(tx, run_id),
+                    Some(reply) => batch.apply_with_cue_writes(tx, reply, run_id),
+                    None => batch.skip(tx, run_id).map(|applied| (applied, Vec::new())),
                 })
             };
             // The project the run runs with may lose its pack between the
@@ -2886,7 +2886,12 @@ impl Engine {
                 }
             };
             match written {
-                Gated::Written(applied) => {
+                Gated::Written((applied, cue_writes)) => {
+                    if !cue_writes.is_empty() {
+                        if let Some(Value::Object(entry)) = end.batches.last_mut() {
+                            entry.insert("cue_writes".into(), json!(cue_writes));
+                        }
+                    }
                     batch.after_commit(db);
                     if applied.applied > 0 && batch.changes_memories() {
                         use crate::app_read::Change;

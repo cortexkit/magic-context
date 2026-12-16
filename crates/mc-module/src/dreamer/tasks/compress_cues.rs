@@ -6,16 +6,16 @@
 //! `compress-cues.ts`, `compress-cues-prompt.ts`, `cue-validation.ts` and
 //! `storage-mural-cues.ts`). A memory needs a cue when it has none, or when
 //! its cue was written from other text: a cue carries the SHA-256 of the text
-//! it was made from, the hash the mural checks before it shows the cue. The
-//! memories go to the model forty at a time.
+//! it was made from, the hash the mural checks before it shows the cue. A
+//! stored "memory" placeholder also needs replacing. The memories go to the
+//! model forty at a time.
 //!
 //! A reply must hold a complete `<cues>` manifest with one cue for each memory
-//! the batch sent. Each cue is then checked on its own: a cue that breaks the
-//! cue grammar is dropped and the rest of the batch is still written. The row
-//! counts how often a cue for its current text was refused. At the third
-//! refusal the task writes a cue cut from the model's last try or from the
-//! memory's own text instead, so a memory the model keeps failing on is not
-//! sent again on every run.
+//! the batch sent. Each cue is checked on its own, and only refused cues go
+//! back to the same child for correction. The row counts runs that still end
+//! in refusal. Starting with the third refusal, the task tries a fallback cut
+//! from the model's last try or from the memory's text. If that still cannot
+//! make a valid cue, any previous cue is left alone.
 //!
 //! A cue is display data derived from the memory, not part of what the
 //! memory says. Writing one records no undo history and no journal row, and
@@ -23,6 +23,7 @@
 //! that read the memory before the cue was written must still apply.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use regex::Regex;
 use rusqlite::{named_params, params, Connection, OptionalExtension, Transaction};
@@ -30,8 +31,8 @@ use serde_json::Value;
 
 use super::LIVE_MEMORY;
 use crate::dreamer::dropped::{Dropped, Kind};
-use crate::dreamer::run::{TaskInput, TaskReply};
-use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Task, TaskContext};
+use crate::dreamer::run::{Repair, TaskInput, TaskReply};
+use crate::dreamer::task::{task_prompts, Applied, Batch, CueWrite, Owner, Task, TaskContext};
 use crate::memory_writes::now_ms;
 use crate::mural::content_hash;
 use crate::summary::fit::Window;
@@ -43,12 +44,12 @@ const INPUT_FRAME: &str = "dreamer/compress-cues.input";
 /// At most this many memories go in one message: few enough that a model's
 /// context stays small and a failed batch leaves little to redo.
 pub(crate) const BATCH_SIZE: usize = 40;
-/// At this many refused cues for the same text, a fallback cue is written.
+/// At this many refused runs for the same text, try writing a fallback cue.
 pub(crate) const REJECTION_LATCH: i64 = 3;
 /// The importance a memory without one is shown and budgeted at.
 const DEFAULT_IMPORTANCE: i64 = 50;
-/// What a fallback cue is when nothing else passes the cue checks.
-const LAST_RESORT_CUE: &str = "memory";
+/// Older runs wrote this placeholder when they couldn't make a valid cue.
+const LEGACY_PLACEHOLDER: &str = "memory";
 
 /// The whitespace of a JavaScript regular expression's `\s` and of
 /// `String.prototype.trim`, which the 0.49 checks used. It differs from
@@ -150,6 +151,9 @@ fn validate_cue(cue: &str, importance: i64, id: i64, budget: Budget) -> Result<(
     if cue.is_empty() {
         return Err(Kind::UnsuitableText.reason("empty"));
     }
+    if cue == LEGACY_PLACEHOLDER {
+        return Err(Kind::UnsuitableText.reason("generic-placeholder"));
+    }
     let chars = budget.chars(importance);
     let length = cue.chars().count();
     if length > chars {
@@ -187,32 +191,26 @@ fn validate_cue(cue: &str, importance: i64, id: i64, budget: Budget) -> Result<(
     Ok(())
 }
 
-/// `value` trimmed and cut to `chars` characters, ending on a whole word
-/// when the cut leaves one.
+/// `value` trimmed and cut to `chars` characters without splitting a word.
 fn truncate(value: &str, chars: usize) -> String {
     let trimmed = js_trim(value);
-    let Some((end, _)) = trimmed.char_indices().nth(chars) else {
+    let Some((end, next)) = trimmed.char_indices().nth(chars) else {
         return trimmed.to_owned();
     };
     let prefix = &trimmed[..end];
-    // Cut at the start of the whitespace before the prefix's last word, which
-    // the cut may have split.
-    let without_last_word = prefix.trim_end_matches(|c: char| !js_space(c));
-    let boundary = without_last_word.trim_end_matches(js_space).len();
-    let kept = if without_last_word.is_empty() || boundary == 0 {
+    let kept = if js_space(next) {
         prefix
     } else {
-        &prefix[..boundary]
+        prefix.trim_end_matches(|c: char| !js_space(c))
     };
     js_trim(kept).to_owned()
 }
 
 /// The cue written in place of one refused for the third time: the model's
 /// last try made to fit, else the start of the memory's text. A prohibition
-/// needs its negative marker and, after it, the reason in parentheses; if the
-/// fallback can't hold both, use a neutral label rather than drawing the rule
-/// as a positive instruction.
-pub(crate) fn fallback_cue(memory: &Sent, last_try: &str, budget: Budget) -> String {
+/// needs its negative marker and the reason in parentheses; if the fallback
+/// can't hold both, don't draw the rule as a positive instruction.
+fn fallback_cue(memory: &Sent, last_try: &str, budget: Budget) -> Option<String> {
     let importance = memory.importance.unwrap_or(DEFAULT_IMPORTANCE);
     let chars = budget.chars(importance);
     let negative = memory.content.contains('⊘')
@@ -225,21 +223,21 @@ pub(crate) fn fallback_cue(memory: &Sent, last_try: &str, budget: Budget) -> Str
     let fit = |text: &str| truncate(&own_id(memory.id).replace_all(text, ""), chars);
     let model = fit(last_try);
     if passes(&model) {
-        return model;
+        return Some(model);
     }
     let slice = fit(&memory.content);
     if passes(&slice) {
-        return slice;
+        return Some(slice);
     }
     if !negative {
         let unmarked = slice.replace(['(', ')'], "");
         let unmarked = re(&format!("{JS_SPACE}+")).replace_all(&unmarked, " ");
         let unmarked = truncate(&unmarked, chars);
         if passes(&unmarked) {
-            return unmarked;
+            return Some(unmarked);
         }
     }
-    LAST_RESORT_CUE.into()
+    None
 }
 
 /// One live project memory as the task reads it.
@@ -256,10 +254,12 @@ pub(crate) struct Memory {
 }
 
 impl Memory {
-    /// Whether the memory has no cue written from its current text.
+    /// Whether the memory has no useful cue written from its current text.
     pub(crate) fn needs_cue(&self) -> bool {
         match (&self.cue, &self.cue_hash) {
-            (Some(_), Some(hash)) => *hash != content_hash(&self.content),
+            (Some(cue), Some(hash)) => {
+                cue == LEGACY_PLACEHOLDER || *hash != content_hash(&self.content)
+            }
             _ => true,
         }
     }
@@ -488,6 +488,46 @@ impl CompressCuesBatch {
     fn ids(&self) -> Vec<i64> {
         self.sent.iter().map(|memory| memory.id).collect()
     }
+
+    fn validate(&self, memory: &Sent, cue: &str) -> Result<(), Dropped> {
+        validate_cue(
+            cue,
+            memory.importance.unwrap_or(DEFAULT_IMPORTANCE),
+            memory.id,
+            self.budget,
+        )
+    }
+}
+
+struct CueRepair {
+    prompt: String,
+    proposals: Vec<ProposedCue>,
+    refused: Vec<i64>,
+}
+
+impl Repair for CueRepair {
+    fn prompt(&self) -> &str {
+        &self.prompt
+    }
+
+    fn merge(&self, reply: &str) -> Option<String> {
+        let corrected = validate_manifest(reply, &self.refused).ok()?;
+        let mut manifest = String::from("<cues>");
+        for proposal in &self.proposals {
+            let cue = corrected
+                .iter()
+                .find(|candidate| candidate.id == proposal.id)
+                .unwrap_or(proposal);
+            let escaped = cue
+                .cue
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let _ = write!(manifest, "<cue id=\"{}\">{escaped}</cue>", cue.id);
+        }
+        manifest.push_str("</cues>");
+        Some(manifest)
+    }
 }
 
 impl TaskInput for CompressCuesBatch {
@@ -504,10 +544,42 @@ impl TaskInput for CompressCuesBatch {
     fn accepts(&self, reply: &str) -> Result<(), String> {
         validate_manifest(reply, &self.ids()).map(|_| ())
     }
+
+    fn repair(&self, reply: &str) -> Option<Box<dyn Repair>> {
+        let proposals = validate_manifest(reply, &self.ids()).ok()?;
+        let mut refused = Vec::new();
+        let mut prompt = String::from(
+            "Correct only the refused cues listed below, using the original memory pool for their content. Reply with one <cues> manifest containing exactly one corrected <cue> per listed id. Omit all other ids. For a length refusal, the numbers are the measured characters and the maximum.\n\n",
+        );
+        for memory in &self.sent {
+            let proposal = proposals.iter().find(|proposal| proposal.id == memory.id)?;
+            if let Err(reason) = self.validate(memory, &proposal.cue) {
+                refused.push(memory.id);
+                let _ = writeln!(prompt, "memory {}: {}", memory.id, reason.text());
+            }
+        }
+        (!refused.is_empty()).then(|| {
+            Box::new(CueRepair {
+                prompt,
+                proposals,
+                refused,
+            }) as Box<dyn Repair>
+        })
+    }
 }
 
 impl Batch for CompressCuesBatch {
-    fn apply(&self, tx: &Transaction<'_>, reply: &TaskReply, _run: i64) -> Result<Applied, String> {
+    fn apply(&self, tx: &Transaction<'_>, reply: &TaskReply, run: i64) -> Result<Applied, String> {
+        self.apply_with_cue_writes(tx, reply, run)
+            .map(|(applied, _)| applied)
+    }
+
+    fn apply_with_cue_writes(
+        &self,
+        tx: &Transaction<'_>,
+        reply: &TaskReply,
+        _run: i64,
+    ) -> Result<(Applied, Vec<CueWrite>), String> {
         let proposals = validate_manifest(&reply.text, &self.ids())?;
         self.write(tx, &proposals)
             .map_err(|error| format!("writing mural cues: {error}"))
@@ -549,21 +621,19 @@ fn current(
     .optional()
 }
 
-/// Store `cue` (none for a refused one) for memory `id`, made from the text
-/// whose hash is `hash`, with `rejections` refusals counted for that text.
+/// Store a successful cue for memory `id`, with the hash of its source text.
 fn store_cue(
     tx: &Transaction<'_>,
     id: i64,
-    cue: Option<&str>,
+    cue: &str,
     hash: &str,
-    rejections: i64,
     now: i64,
 ) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE memories
-            SET mural_cue = ?2, mural_cue_hash = ?3, mural_cue_at = ?4, mural_cue_rejection_count = ?5
+            SET mural_cue = ?2, mural_cue_hash = ?3, mural_cue_at = ?4, mural_cue_rejection_count = 0
           WHERE id = ?1",
-        params![id, cue, hash, now, rejections],
+        params![id, cue, hash, now],
     )?;
     Ok(())
 }
@@ -572,12 +642,17 @@ impl CompressCuesBatch {
     /// Write what `proposals` hold, in `tx`. A memory that already has a cue
     /// for its current text is left alone; when that cue is the proposal's,
     /// it counts as neither applied nor dropped.
-    fn write(&self, tx: &Transaction<'_>, proposals: &[ProposedCue]) -> rusqlite::Result<Applied> {
+    fn write(
+        &self,
+        tx: &Transaction<'_>,
+        proposals: &[ProposedCue],
+    ) -> rusqlite::Result<(Applied, Vec<CueWrite>)> {
         let now = now_ms();
         let mut applied = Applied {
             proposed: proposals.len(),
             ..Applied::default()
         };
+        let mut cue_writes = Vec::new();
         for proposal in proposals {
             let id = proposal.id;
             let Some(sent) = self.sent.iter().find(|memory| memory.id == id) else {
@@ -598,7 +673,13 @@ impl CompressCuesBatch {
                 );
                 continue;
             }
-            if current.cue.is_some() && current.cue_hash.as_deref() == Some(sent.hash.as_str()) {
+            let same_hash = current.cue_hash.as_deref() == Some(sent.hash.as_str());
+            if current
+                .cue
+                .as_deref()
+                .is_some_and(|cue| cue != LEGACY_PLACEHOLDER)
+                && same_hash
+            {
                 if current.cue.as_deref() != Some(proposal.cue.as_str()) {
                     applied.dropped.push(Kind::NothingToDo.reason(format!(
                         "memory {id} already has a cue for its current text"
@@ -606,34 +687,48 @@ impl CompressCuesBatch {
                 }
                 continue;
             }
-            let importance = sent.importance.unwrap_or(DEFAULT_IMPORTANCE);
-            let Err(reason) = validate_cue(&proposal.cue, importance, id, self.budget) else {
-                store_cue(tx, id, Some(&proposal.cue), &sent.hash, 0, now)?;
-                applied.applied += 1;
+            let Err(reason) = self.validate(sent, &proposal.cue) else {
+                store_cue(tx, id, &proposal.cue, &sent.hash, now)?;
+                cue_writes.push(CueWrite { id, note: None });
                 continue;
             };
-            // The count belongs to the text it was made for: refusals for an
-            // older text don't count toward this one.
-            let rejections = if current.cue_hash.as_deref() == Some(sent.hash.as_str()) {
-                current.rejections + 1
+            // Text edits clear the counter. If an old cue is still stored,
+            // leave its hash alone so the mural won't draw it as current.
+            let rejections = if same_hash || current.cue.is_some() {
+                current.rejections.saturating_add(1).min(REJECTION_LATCH)
             } else {
                 1
             };
             if rejections >= REJECTION_LATCH {
-                let fallback = fallback_cue(sent, &proposal.cue, self.budget);
-                store_cue(tx, id, Some(&fallback), &sent.hash, 0, now)?;
-                applied.applied += 1;
-                applied.dropped.push(reason.map_text(|reason| format!(
-                    "memory {id}: cue refused ({reason}), rejection {rejections} of {REJECTION_LATCH}; wrote the fallback cue {fallback:?}"
-                )));
-            } else {
-                store_cue(tx, id, None, &sent.hash, rejections, now)?;
-                applied.dropped.push(reason.map_text(|reason| format!(
-                    "memory {id}: cue refused ({reason}), rejection {rejections} of {REJECTION_LATCH}"
-                )));
+                if let Some(fallback) = fallback_cue(sent, &proposal.cue, self.budget) {
+                    store_cue(tx, id, &fallback, &sent.hash, now)?;
+                    cue_writes.push(CueWrite {
+                        id,
+                        note: Some(format!(
+                            "Wrote a fallback cue after {rejections} refused runs; the last cue failed: {}",
+                            reason.text()
+                        )),
+                    });
+                    continue;
+                }
             }
+            tx.execute(
+                "UPDATE memories SET mural_cue_rejection_count = ?2,
+                        mural_cue_hash = CASE WHEN mural_cue IS NULL THEN ?3 ELSE mural_cue_hash END
+                  WHERE id = ?1",
+                params![id, rejections, &sent.hash],
+            )?;
+            let note = if rejections >= REJECTION_LATCH {
+                "; no valid fallback cue"
+            } else {
+                ""
+            };
+            applied.dropped.push(reason.map_text(|reason| format!(
+                "memory {id}: cue refused ({reason}), rejection {rejections} of {REJECTION_LATCH}{note}"
+            )));
         }
-        Ok(applied)
+        applied.applied = cue_writes.len();
+        Ok((applied, cue_writes))
     }
 }
 
