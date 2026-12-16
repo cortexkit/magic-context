@@ -38,9 +38,11 @@ import {
     clearHistorianFailureState,
     clearPersistedReasoningWatermark,
     clearThinkingBindingRecoveryIf,
+    type EmergencyRecoveryOrigin,
     getChannel1NudgeState,
     getChannel2NudgeState,
     getEmergencyInputSample,
+    getImageBudgetRefusedInput,
     getLastNudgeUndropped,
     getMergedReasoningStrippedIds,
     getOverflowState,
@@ -113,6 +115,7 @@ import {
 import { DegradedPassRefusalError, degradedPassError } from "./degraded-pass-refusal";
 import { deriveTriggerBudget } from "./derive-budgets";
 import { clearDiagnosticLogState, diagnosticStateChanged } from "./diagnostic-log-state";
+import type { EmergencyWireProjection } from "./emergency-drop";
 import { contextRefusalError, EmergencyFailClosedError } from "./emergency-fail-closed";
 import {
     escalationBands,
@@ -1018,6 +1021,11 @@ export function createTransform(deps: TransformDeps) {
             inputForFinalFit?: (
                 checkpointRebuildPermitted: boolean,
             ) => FinalWireTokenEstimateInput | undefined;
+            projectEmergencyWire?: (
+                messagesForSizing: () => readonly MessageLike[],
+                canEditWholePrefix: boolean,
+                imageBudgetRecovery: boolean,
+            ) => EmergencyWireProjection | undefined;
         },
         warmFitRetry?: { tokens: number; limit: number },
     ): Promise<void> => {
@@ -1791,11 +1799,10 @@ export function createTransform(deps: TransformDeps) {
         let overflowStateMutatedThisPass = false;
         let recoveryNoEligibleHeadCount =
             earlyStateSnapshot.protectedTail.recoveryNoEligibleHeadCount;
-        let emergencyRecoveryOrigin:
-            | "provider_overflow"
-            | "proactive_model_shrink"
-            | "history_boundary_over_window"
-            | null = null;
+        let emergencyRecoveryOrigin: EmergencyRecoveryOrigin | null = null;
+        const imageBudgetRecovery =
+            !compactionOff &&
+            earlyStateSnapshot.overflow.emergencyRecoveryOrigin === "image_budget_over_window";
         let usagePercentageSynthetic = false;
         // The host's input identity and, on a pass that starts with recovery
         // armed, the recovery state it starts from; a refused history cut
@@ -1964,6 +1971,18 @@ export function createTransform(deps: TransformDeps) {
                 // emergency drops that shrink an over-limit request never run.
                 failPass("overflow-state-read-failure", error);
             }
+        }
+        if (imageBudgetRecovery) {
+            // Subagents use the same latch for pressure, but not for history recovery.
+            const refusedTokens = getImageBudgetRefusedInput(
+                sessionId,
+                deps.getModelKey?.(sessionId),
+            );
+            contextUsageEarly = {
+                inputTokens: refusedTokens ?? contextUsageEarly.inputTokens,
+                percentage: Math.max(95, contextUsageEarly.percentage),
+            };
+            usagePercentageSynthetic = true;
         }
         // Resolve the model's stable context limit directly so the history
         // budget does not depend on volatile live-usage percentage (which is 0
@@ -4133,6 +4152,23 @@ export function createTransform(deps: TransformDeps) {
             protectedCount: protectionWindow.status.protectedCount,
             emergencyCeilingTokens,
             ...(refusedInputTokens === undefined ? {} : { refusedInputTokens }),
+            projectEmergencyWire: output.projectEmergencyWire
+                ? (canEditWholePrefix) =>
+                      output.projectEmergencyWire?.(
+                          () =>
+                              servedRequestForSizing(
+                                  pricedPassSizingInputFor(messages, {
+                                      meta: sessionMeta,
+                                      hardSignals: m0HardSignals,
+                                      headFolds: canEditWholePrefix && protectionFoldWillBust,
+                                      reasoning: undefined,
+                                  }),
+                                  { editsWholePrefix: canEditWholePrefix, clearsReasoning: false },
+                              ),
+                          canEditWholePrefix,
+                          imageBudgetRecovery,
+                      )
+                : undefined,
             pendingCompartmentInjection,
             prefixTrimSourceOrder,
             coveredHostInstructions,
@@ -4853,6 +4889,7 @@ export function createTransform(deps: TransformDeps) {
                 throw new Error("Cannot persist the last-good untagged-message record");
             }
         }
+        if (imageBudgetRecovery && !fullFeatureMode) clearEmergencyRecovery(db, sessionId);
         reclaim?.markRetired();
         reclaim?.settle?.();
         // The system date rides a bust, but on a prefix-bound model only one

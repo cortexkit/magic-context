@@ -1,6 +1,8 @@
 import { compareSemverCore } from "../../hooks/auto-update-checker/semver";
+import { estimateMessageTokens } from "../../hooks/magic-context/final-wire-token-estimate";
 import { isRecord } from "../../shared/record-type-guard";
-import type { V2Message } from "./types";
+import { projectRequestSizingMessages } from "./payload";
+import type { SessionContext, V2Message } from "./types";
 
 // OpenCode v2.4.6, v2.5.0 and v2.5.1 use the same image rules: model-request.ts
 // lines 160–205 and 517–529 validate before applying the fixed 25/15 MiB budget.
@@ -263,6 +265,30 @@ export function projectImageBudget(messages: V2Message[], model: ImageBudgetMode
     const validated = validateImages(messages, model);
     const budgeted = budgetImageSizingMessages(validated);
     return { messages: budgeted, evictedImages: budgeted !== validated };
+}
+
+/** Price changed tool results with the same projection as the final request. */
+export function imageBudgetToolTokenDeltas(
+    draft: SessionContext,
+    budgeted: V2Message[],
+    sources: ReadonlyMap<Part, unknown>,
+): Map<unknown, number> {
+    const deltas = new Map<unknown, number>();
+    for (const [i, after] of budgeted.entries()) {
+        const before = draft.messages[i]!;
+        if (before === after) continue;
+        for (const [j, result] of after.content.entries()) {
+            const original = before.content[j]!;
+            const source = sources.get(original);
+            if (original === result || !source) continue;
+            const count = (part: Part) =>
+                estimateMessageTokens(
+                    projectRequestSizingMessages(draft, [{ ...before, content: [part] }])[0]!,
+                ).toolCall;
+            deltas.set(source, (deltas.get(source) ?? 0) + count(result) - count(original));
+        }
+    }
+    return deltas;
 }
 
 /** Price a copy in host request order; the draft handed back to OpenCode is untouched. */

@@ -574,7 +574,11 @@ export function adaptPayload(
         // Sizing needs the same ordering as commit, including tool results that
         // are separated from their calls again here, but must not publish the
         // rendered messages or change the original synthetic heads.
-        render(publish: boolean, sourceMessages: readonly MessageLike[] = messages): V2Message[] {
+        render(
+            publish: boolean,
+            sourceMessages: readonly MessageLike[] = messages,
+            toolResultSources?: Map<Part, unknown>,
+        ): V2Message[] {
             let head = 0;
             const rendered: V2Message[] = [];
             // Only Anthropic gets the general empty-text guard. Images whose
@@ -746,6 +750,7 @@ export function adaptPayload(
                                             value: state.output,
                                         },
                         };
+                        toolResultSources?.set(result, part);
                         if (bridge.resultMessage === original) content.push(result);
                         else following.push({ ...bridge.resultMessage, content: [result] });
                     }

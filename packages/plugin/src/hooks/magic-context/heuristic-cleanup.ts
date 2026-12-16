@@ -100,6 +100,7 @@ export function applyHeuristicCleanup(
              * the reading never measured them, so they do not lower the floor.
              */
             sinceReading?: ReadonlySet<number>;
+            toolTokenDeltas?: ReadonlyMap<unknown, number>;
         };
         /**
          * Whether ordinary deduplication, injection stripping, and caveman
@@ -182,6 +183,7 @@ export function applyHeuristicCleanup(
                         ((emergency.usagePercentage ?? 0) < 95 &&
                             recentTags.has(tag.tagNumber) &&
                             hasSmallToolInput(targets.get(tag.tagNumber))),
+                    emergency.toolTokenDeltas,
                 );
                 return emergency.sinceReading?.has(tag.tagNumber)
                     ? { ...measured, sinceReading: true }

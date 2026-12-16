@@ -478,11 +478,13 @@ export function measureEmergencyTag<T extends EmergencyDropTag>(
     target: TagTarget | undefined,
     calibration: { toolsRatio: number; proseRatio: number },
     skeleton: boolean,
+    toolTokenDeltas?: ReadonlyMap<unknown, number>,
 ): T & EmergencyDropTag {
     const observation = target?.measureReclaim?.(skeleton);
     if (observation) {
         const before =
-            observation.beforeTools * calibration.toolsRatio +
+            toolsAfterBudget(observation.beforeTools, target, toolTokenDeltas) *
+                calibration.toolsRatio +
             observation.beforeProse * calibration.proseRatio;
         const after =
             observation.afterTools * calibration.toolsRatio +
@@ -499,6 +501,21 @@ export function measureEmergencyTag<T extends EmergencyDropTag>(
 }
 
 type EmergencyCalibration = { toolsRatio: number; proseRatio: number };
+
+export interface EmergencyWireProjection {
+    inputTokens: number;
+    toolTokenDeltas: ReadonlyMap<unknown, number>;
+}
+
+function toolsAfterBudget(
+    tokens: number,
+    target: TagTarget | undefined,
+    deltas: ReadonlyMap<unknown, number> | undefined,
+): number {
+    if (!deltas || !target?.mutationParts) return tokens;
+    for (const { part } of target.mutationParts) tokens += deltas.get(part) ?? 0;
+    return Math.max(0, tokens);
+}
 
 /**
  * What the tagged content of a request served, taken before a pass removes
@@ -520,11 +537,13 @@ function servedTagTokens(
     tag: Pick<EmergencyDropTag, "type">,
     target: TagTarget | undefined,
     calibration: EmergencyCalibration,
+    toolTokenDeltas?: ReadonlyMap<unknown, number>,
 ): number {
     const observation = target?.measureReclaim?.(false);
     if (observation)
         return (
-            observation.beforeTools * calibration.toolsRatio +
+            toolsAfterBudget(observation.beforeTools, target, toolTokenDeltas) *
+                calibration.toolsRatio +
             observation.beforeProse * calibration.proseRatio
         );
     const content = target?.getContent?.();
@@ -557,6 +576,7 @@ export function snapshotEmergencyServedMass(
     targets: ReadonlyMap<number, TagTarget>,
     calibration: EmergencyCalibration,
     servedMessages: readonly MessageLike[],
+    toolTokenDeltas?: ReadonlyMap<unknown, number>,
 ): EmergencyServedSnapshot {
     const servedParts = new Set<unknown>();
     for (const message of servedMessages) for (const part of message.parts) servedParts.add(part);
@@ -567,7 +587,7 @@ export function snapshotEmergencyServedMass(
         const target = targets.get(tag.tagNumber);
         tagTokens.set(tag.tagNumber, {
             type: tag.type,
-            tokens: servedTagTokens(tag, target, calibration),
+            tokens: servedTagTokens(tag, target, calibration, toolTokenDeltas),
         });
         for (const part of target?.dropReasoningParts ?? []) {
             if (!servedParts.has(part) || reasoning.has(part)) continue;

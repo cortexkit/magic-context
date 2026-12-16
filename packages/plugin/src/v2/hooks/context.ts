@@ -60,6 +60,7 @@ import {
 import {
     getPersistedCompactionMarkerState,
     loadPersistedUsage,
+    recordOverflowDetected,
 } from "../../features/magic-context/storage-meta-persisted";
 import { clearSession, readSessionMeta } from "../../features/magic-context/storage-meta-session";
 import { clearCachedM0 } from "../../features/magic-context/storage-meta-shared";
@@ -162,6 +163,7 @@ import {
 } from "../../hooks/magic-context/storage-busy-refusal";
 import { retirePendingSystemPromptDelivery } from "../../hooks/magic-context/system-prompt-delivery";
 import { createSystemPromptHashHandler } from "../../hooks/magic-context/system-prompt-hash";
+import type { MessageLike } from "../../hooks/magic-context/tag-messages";
 import {
     createTransform,
     rendersCompartmentHistory,
@@ -307,6 +309,7 @@ import {
     hasDeclaredImages,
     hasPostHookImageBudget,
     type ImageBudgetModel,
+    imageBudgetToolTokenDeltas,
     projectImageBudget,
 } from "./image-budget";
 import { type V2LkgCheckpointHead, type V2LkgHostInput, V2LkgSystemReplay } from "./lkg-system";
@@ -4617,26 +4620,69 @@ async function setupContext(
                     source.close();
                 }
             };
+            const draftForHostSizing = (
+                messages: V2Message[],
+                checkpointRebuildPermitted: boolean,
+            ) => {
+                let head: V2LkgCheckpointHead | undefined;
+                if (checkpoint && submitted !== undefined) {
+                    const rendered = structuredClone(checkpoint);
+                    if (rendered.id && checkpointRebuildPermitted && checkpointCovered())
+                        stripCheckpointRecentContext(rendered, submitted);
+                    head = { checkpoint: rendered, submitted, head: recordedHead };
+                }
+                return renderCheckpointForSizing(draft, messages, head);
+            };
             const transformInput = applyImageBudget
                 ? {
                       ...mapped,
-                      inputForFinalFit: (checkpointRebuildPermitted: boolean) => {
-                          let head: V2LkgCheckpointHead | undefined;
-                          if (checkpoint && submitted !== undefined) {
-                              const rendered = structuredClone(checkpoint);
-                              if (rendered.id && checkpointRebuildPermitted && checkpointCovered())
-                                  stripCheckpointRecentContext(rendered, submitted);
-                              head = { checkpoint: rendered, submitted, head: recordedHead };
+                      projectEmergencyWire: (
+                          messagesForSizing: () => readonly MessageLike[],
+                          checkpointRebuildPermitted: boolean,
+                          imageBudgetRecovery: boolean,
+                      ) => {
+                          const sources = new Map<V2Message["content"][number], unknown>();
+                          try {
+                              const sizingDraft = draftForHostSizing(
+                                  mapped.render(false, messagesForSizing(), sources),
+                                  checkpointRebuildPermitted,
+                              );
+                              const sizing = budgetedDraft(sizingDraft);
+                              if (!imageBudgetRecovery && !sizing.evictedImages) return undefined;
+                              const estimate = estimateCheckpointRequest(
+                                  sizingDraft,
+                                  sizing.messages,
+                              );
+                              return {
+                                  inputTokens:
+                                      estimate.pressureTokens ??
+                                      estimate.rawTokens ??
+                                      estimate.tokens,
+                                  toolTokenDeltas: imageBudgetToolTokenDeltas(
+                                      sizingDraft,
+                                      sizing.messages,
+                                      sources,
+                                  ),
+                              };
+                          } catch (error) {
+                              sessionLog(
+                                  draft.sessionID,
+                                  "v2 image budget: could not size emergency reclaim:",
+                                  error,
+                              );
+                              return undefined;
                           }
-                          const sizingDraft = renderCheckpointForSizing(
-                              draft,
+                      },
+                      inputForFinalFit: (checkpointRebuildPermitted: boolean) => {
+                          const sizingDraft = draftForHostSizing(
                               mapped.render(false),
-                              head,
+                              checkpointRebuildPermitted,
                           );
                           const sizing = budgetedDraft(sizingDraft);
                           // Keep the shared estimator unless we can model a fixed image-budget
                           // eviction or have a checkpoint carrier to include in the count.
-                          if (!head && !sizing.evictedImages) return undefined;
+                          if ((!checkpoint || submitted === undefined) && !sizing.evictedImages)
+                              return undefined;
                           return requestSizingInput(sizingDraft, sizing.messages);
                       },
                   }
@@ -5088,6 +5134,27 @@ async function setupContext(
             throw new V2ContextRefusal("Magic Context refused an oversized host checkpoint.");
         }
         const detail = `estimated input ${tokens} tokens exceeds the usable input limit of ${limit} tokens`;
+        if (kind === "image-budget" && db && !rustModeModuleClient) {
+            // The local refusal has no provider limit to learn. Arm the existing
+            // recovery path with the rejected input, not a new provider sample.
+            try {
+                recordOverflowDetected(
+                    db,
+                    draft.sessionID,
+                    undefined,
+                    fitModelKey(draft),
+                    "image_budget_over_window",
+                    undefined,
+                    tokens,
+                );
+            } catch (error) {
+                sessionLog(
+                    draft.sessionID,
+                    "v2 image budget: overflow recovery write failed:",
+                    error,
+                );
+            }
+        }
         pushNotification(
             "toast",
             {

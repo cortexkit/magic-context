@@ -24,6 +24,7 @@ import {
     clearEmergencyRecovery,
     clearPersistedTodoSyntheticAnchor,
     clearThinkingBindingRecoveryIf,
+    type EmergencyRecoveryOrigin,
     getChannel2NudgeState,
     getEmergencyRecoveryArmedAt,
     getOverflowState,
@@ -1365,11 +1366,7 @@ function hardWallUsagePercentage(
 function shouldDisarmRustEmergencyRecovery(input: {
     materialized: boolean;
     usagePercentage: number;
-    recoveryOrigin:
-        | "provider_overflow"
-        | "proactive_model_shrink"
-        | "history_boundary_over_window"
-        | null;
+    recoveryOrigin: EmergencyRecoveryOrigin | null;
     recoveryArmedAt: number | null;
     usageEntry: { updatedAt: number; hasUsageTokens?: boolean } | null | undefined;
     finalWireEstimate?: { tokens: number; trusted: boolean };
