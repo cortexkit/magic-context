@@ -2843,7 +2843,8 @@ async function setupContext(
                         if (event.type === "session.execution.failed") {
                             hostFoldIdle?.active(sessionID);
                             const error = hiddenTerminalError(event);
-                            if (error !== undefined) hiddenSessionErrors.set(sessionID, error);
+                            if (error !== undefined && hiddenChildHook.owns(sessionID))
+                                hiddenSessionErrors.set(sessionID, error);
                             if (error !== undefined && db && !compactionOff) {
                                 if (!armLatestThinkingFromEvent(sessionID, error))
                                     armBindingRecoveryFromEvent(sessionID, error, event.type);
