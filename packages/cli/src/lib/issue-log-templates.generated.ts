@@ -3638,6 +3638,7 @@ const TEMPLATE_DATA = [
 "[rpc] embed start failed:",
 "[rpc] embed status error:",
 "[rpc] embed-detail error:",
+"ck-mc: codemode tool call",
 "ck-mc: flow read admitted",
 "ctx-expand-ts-tag-history",
 "duplicate-compartment-end",
