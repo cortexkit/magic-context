@@ -1119,6 +1119,7 @@ const TEMPLATE_DATA = [
 "[dreamer] compiled smart-note sweep \x01: ran=\x01 surfaced=\x01 logic_failed=\x01 network_failed=\x01",
 "[magic-context] chunk scope repair revision unreadable; checking without the memo \x01",
 "[magic-context] slow write transaction: site=user_memory_candidate_insert held=\x01ms \x01",
+"[magic-context] storage mutex could not remove a dead writer's temporary ticket \x01: \x01\x020p",
 "channel2 ceiling nudge sent but token-confirm failed; lease state left unchanged: \x01",
 "compaction-marker drain: stale-skip (target-superseded) for ordinal \x01 endMessageId=\x01\x021i",
 "heuristic cleanup stage: stage=measureEmergencyTags elapsed=\x01ms active=\x01 candidates=\x01",
