@@ -1,6 +1,6 @@
 //! Fresh listings and local history facts for `import.scan`.
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -376,7 +376,7 @@ fn merge(
             page.rows
                 .iter()
                 .zip(history)
-                .map(|((_, row), facts)| scan_chat(&mut records, row, facts))
+                .map(|((_, row), facts)| scan_chat(&mut records, row, facts, &opencode))
                 .collect::<rusqlite::Result<Vec<_>>>()
         })
         .map_err(|error| {
@@ -469,6 +469,7 @@ fn proven_subagents(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
 struct OpencodeSessions {
     converted: HashSet<String>,
     children: HashSet<String>,
+    continued_on_v1: HashSet<String>,
 }
 
 fn read_opencode_sessions(conn: &Connection) -> rusqlite::Result<OpencodeSessions> {
@@ -483,23 +484,83 @@ fn read_opencode_sessions(conn: &Connection) -> rusqlite::Result<OpencodeSession
         sessions.converted.insert(id);
     }
 
-    // An in-place conversion keeps the v1 table. Its remaining children
-    // aren't converted, but they aren't main chats waiting to be imported.
     let has_v1: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'session')",
         [],
         |row| row.get(0),
     )?;
     if has_v1 {
-        let mut v1 = conn.prepare(
-            "SELECT v1.id FROM session v1 WHERE v1.parent_id != ''
-             AND NOT EXISTS (SELECT 1 FROM session_v2 v2 WHERE v2.id = v1.id)",
-        )?;
-        for id in v1.query_map([], |row| row.get(0))? {
-            sessions.children.insert(id?);
-        }
+        read_opencode1_sessions(conn, &mut sessions)?;
     }
     Ok(sessions)
+}
+
+fn read_opencode1_sessions(
+    conn: &Connection,
+    sessions: &mut OpencodeSessions,
+) -> rusqlite::Result<()> {
+    let mut statement = conn.prepare(
+        "SELECT v1.id, v1.time_updated, v2.time_updated, coalesce(v1.parent_id != '', 0)
+         FROM session v1 LEFT JOIN session_v2 v2 ON v2.id = v1.id",
+    )?;
+    // Break timestamp ties only when the latest message can be found from
+    // the end of each session's index, without reading its message rows.
+    let mut tails = if has_message_tail_index(conn, "message")?
+        && has_message_tail_index(conn, "session_message")?
+    {
+        Some((
+            conn.prepare("SELECT time_created FROM message WHERE session_id = ?1 ORDER BY time_created DESC LIMIT 1")?,
+            conn.prepare("SELECT time_created FROM session_message WHERE session_id = ?1 ORDER BY time_created DESC LIMIT 1")?,
+        ))
+    } else {
+        None
+    };
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let Some(v2_updated) = row.get::<_, Option<i64>>(2)? else {
+            if row.get::<_, bool>(3)? {
+                sessions.children.insert(id);
+            }
+            continue;
+        };
+        let v1_updated: i64 = row.get(1)?;
+        // The converter runs once. A later v1 tail is not in the v2 copy.
+        // If the user continued the chat on both versions and v2 is newer,
+        // times alone cannot tell which v1 turns were converted.
+        let continued = match (v1_updated.cmp(&v2_updated), &mut tails) {
+            (Ordering::Greater, _) => true,
+            (Ordering::Equal, Some((v1, v2))) => {
+                latest_message_time(v1, &id)? > latest_message_time(v2, &id)?
+            }
+            _ => false,
+        };
+        if continued {
+            sessions.converted.remove(&id);
+            sessions.continued_on_v1.insert(id);
+        }
+    }
+    Ok(())
+}
+
+fn has_message_tail_index(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (
+           SELECT 1 FROM pragma_index_list(?1) idx
+           JOIN pragma_index_info(idx.name) first ON first.seqno = 0 AND first.name = 'session_id'
+           JOIN pragma_index_info(idx.name) second ON second.seqno = 1 AND second.name = 'time_created'
+           WHERE idx.partial = 0
+         )",
+        [table],
+        |row| row.get(0),
+    )
+}
+
+fn latest_message_time(
+    statement: &mut rusqlite::Statement<'_>,
+    session: &str,
+) -> rusqlite::Result<Option<i64>> {
+    statement.query_row([session], |row| row.get(0)).optional()
 }
 
 fn background_holder(session: &str) -> bool {
@@ -591,6 +652,7 @@ fn opencode1_count(
         if !named.contains(session.as_str())
             && !subagents.contains(&session)
             && !opencode.converted.contains(&session)
+            && !opencode.continued_on_v1.contains(&session)
             && !opencode.children.contains(&session)
             && !background_holder(&session)
         {
@@ -604,6 +666,7 @@ fn scan_chat(
     records: &mut rusqlite::Statement<'_>,
     listed: &Listed,
     history: Option<History>,
+    opencode: &OpencodeSessions,
 ) -> rusqlite::Result<ScanChat> {
     let chat = &listed.chat;
     let mut reason = None;
@@ -635,12 +698,17 @@ fn scan_chat(
         if let Some(record) = record {
             (reason, imported) = record;
         }
-        if reason.is_none() && !chat.supported {
-            reason = Some(ScanReason::Unsupported);
-            code = chat
-                .unsupported
-                .as_ref()
-                .map(|unsupported| unsupported.code.clone());
+        if reason.is_none() {
+            if listed.harness == "opencode2" && opencode.continued_on_v1.contains(&chat.session) {
+                reason = Some(ScanReason::Unsupported);
+                code = Some("opencode1_after_conversion".into());
+            } else if !chat.supported {
+                reason = Some(ScanReason::Unsupported);
+                code = chat
+                    .unsupported
+                    .as_ref()
+                    .map(|unsupported| unsupported.code.clone());
+            }
         }
     }
     Ok(ScanChat {

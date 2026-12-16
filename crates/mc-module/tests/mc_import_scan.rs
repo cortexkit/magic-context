@@ -245,9 +245,9 @@ async fn drill_counts_only_unconverted_main_chats() {
     let host = Connection::open(&path).unwrap();
     host.execute_batch(
         "PRAGMA journal_mode=WAL;
-         CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT);
-         CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT);
-         INSERT INTO session VALUES ('listed-main', NULL), ('unlisted-main', NULL),
+         CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, time_updated INTEGER NOT NULL DEFAULT 1);
+         CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, time_updated INTEGER NOT NULL DEFAULT 1);
+         INSERT INTO session (id, parent_id) VALUES ('listed-main', NULL), ('unlisted-main', NULL),
            ('converted-child', 'listed-main'), ('listed-child', 'listed-main');
          INSERT INTO session_v2 SELECT * FROM session;",
     )
@@ -275,13 +275,69 @@ async fn drill_counts_only_unconverted_main_chats() {
         )
         .unwrap();
     host.execute_batch(
-        "INSERT INTO session VALUES ('unconverted-main', NULL),
+        "INSERT INTO session (id, parent_id) VALUES ('unconverted-main', NULL),
            ('unconverted-child', 'unconverted-main');",
     )
     .unwrap();
     let partial = stores.page(&listing, None, None).await;
     assert_eq!(partial.opencode1_chats, 1);
     assert_eq!(sessions(&partial), ["listed-main"]);
+}
+
+#[tokio::test]
+async fn drill_marks_chats_that_continued_on_opencode1_as_unsupported() {
+    let stores = Stores::new();
+    let legacy = stores.legacy(95);
+    legacy
+        .execute_batch(
+            "INSERT INTO tags (session_id, harness, tag_number) VALUES
+           ('stale', 'opencode', 5), ('also-stale-unlisted', 'opencode', 4),
+           ('current', 'opencode', 3), ('unconverted', 'opencode', 2), ('tied', 'opencode', 1);",
+        )
+        .unwrap();
+    let path = stores.old.with_file_name("opencode.db");
+    let host = Connection::open(&path).unwrap();
+    host.execute_batch(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, time_updated INTEGER NOT NULL);
+         CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, time_updated INTEGER NOT NULL);
+         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL);
+         CREATE INDEX message_session_time_created_id_idx ON message (session_id, time_created, id);
+         CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL);
+         CREATE INDEX session_message_session_time_created_id_idx ON session_message (session_id, time_created, id);
+         INSERT INTO session VALUES ('stale', NULL, 60), ('also-stale-unlisted', NULL, 80),
+           ('current', NULL, 50), ('unconverted', NULL, 90), ('tied', NULL, 50);
+         INSERT INTO session_v2 VALUES ('stale', NULL, 50), ('also-stale-unlisted', NULL, 70),
+           ('current', NULL, 50), ('tied', NULL, 50);
+         INSERT INTO message VALUES ('copied-stale', 'stale', 50), ('later-v1', 'stale', 60),
+           ('prior-id', 'current', 50), ('copied-tied', 'tied', 40), ('later-tied', 'tied', 50);
+         INSERT INTO session_message VALUES ('copied-stale', 'stale', 50),
+           ('converted-id', 'current', 50), ('copied-tied', 'tied', 40);",
+    ).unwrap();
+    let listing = drill_listing(
+        &path,
+        vec![
+            drill_chat("stale", "Incomplete conversion", 50, 1),
+            drill_chat(
+                "tied",
+                "Later message despite matching session times",
+                50,
+                1,
+            ),
+            drill_chat("current", "Complete conversion", 50, 1),
+        ],
+    );
+
+    let reply = stores.page(&listing, None, None).await;
+    for session in ["stale", "tied"] {
+        let stale = chat(&reply, session);
+        assert!(!stale.importable, "{session}");
+        assert_eq!(stale.reason, Some(ScanReason::Unsupported));
+        assert_eq!(stale.code.as_deref(), Some("opencode1_after_conversion"));
+    }
+    let current = chat(&reply, "current");
+    assert!(current.importable);
+    assert_eq!(current.history.as_ref().unwrap().highest_tag, 3);
+    assert_eq!(reply.opencode1_chats, 1);
 }
 
 #[tokio::test]
