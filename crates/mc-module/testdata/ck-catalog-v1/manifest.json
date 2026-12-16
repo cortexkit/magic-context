@@ -1,0 +1,216 @@
+{
+  "schema": "ck-catalog-v1/manifest",
+  "cases": [
+    {
+      "name": "manifest_title_persona",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"title\": \"Code and web\",\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "browse_entry": {
+        "title": "Code and web"
+      },
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "name": "manifest_title_flow",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/flow-board-tidy\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"flow\",\n  \"title\": \"Board tidy\",\n  \"summary\": \"Test-vector flow\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/flow\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"flow.json\",\n      \"sha256\": \"0b559dacc51b3d50d33404b4f01c456f97e9e286c35d676c129fda609b4ae16b\",\n      \"bytes\": 105\n    },\n    {\n      \"path\": \"flow.js\",\n      \"sha256\": \"0f06d3f096af2be7f577b49479db02c912120cc75a3ab728843eec276f6cbc60\",\n      \"bytes\": 27\n    }\n  ],\n  \"body\": {\n    \"manifest\": \"flow.json\",\n    \"script\": \"flow.js\"\n  }\n}\n",
+      "browse_entry": {
+        "title": "Board tidy"
+      },
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "name": "manifest_title_empty",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"title\": \"\",\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "title"
+      }
+    },
+    {
+      "name": "manifest_title_65_bytes",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"title\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "title"
+      }
+    },
+    {
+      "name": "manifest_title_leading_space",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"title\": \" Code and web\",\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "title"
+      }
+    },
+    {
+      "name": "manifest_title_trailing_space",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"title\": \"Code and web \",\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "title"
+      }
+    },
+    {
+      "name": "manifest_title_newline",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"title\": \"Code\\nand web\",\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "title"
+      }
+    },
+    {
+      "name": "manifest_title_bidi",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"title\": \"Code‮ and web\",\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "title"
+      }
+    },
+    {
+      "name": "manifest_title_64_bytes_utf8",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"title\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé\",\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "browse_entry": {
+        "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé"
+      },
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "name": "manifest_title_65_bytes_utf8",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"title\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé\",\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "title"
+      }
+    },
+    {
+      "name": "manifest_forked_from_persona",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"forked_from\": {\n    \"name\": \"@cortexkit/persona-swe-head\",\n    \"version\": \"1.2.0\"\n  },\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "name": "manifest_forked_from_other_scope",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"forked_from\": {\n    \"name\": \"@acme/persona-writer\",\n    \"version\": \"3.1.4\"\n  },\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "name": "manifest_forked_from_legacy_name",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"forked_from\": {\n    \"name\": \"@cortexkit/mutation-proof\",\n    \"version\": \"1.0.0\"\n  },\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "name": "manifest_forked_from_flow",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/flow-board-tidy\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"flow\",\n  \"forked_from\": {\n    \"name\": \"@acme/flow-board-tidy\",\n    \"version\": \"1.0.0\"\n  },\n  \"summary\": \"Test-vector flow\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/flow\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"flow.json\",\n      \"sha256\": \"0b559dacc51b3d50d33404b4f01c456f97e9e286c35d676c129fda609b4ae16b\",\n      \"bytes\": 105\n    },\n    {\n      \"path\": \"flow.js\",\n      \"sha256\": \"0f06d3f096af2be7f577b49479db02c912120cc75a3ab728843eec276f6cbc60\",\n      \"bytes\": 27\n    }\n  ],\n  \"body\": {\n    \"manifest\": \"flow.json\",\n    \"script\": \"flow.js\"\n  }\n}\n",
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "name": "manifest_forked_from_not_object",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"forked_from\": \"@cortexkit/persona-swe-head@1.2.0\",\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "forked_from"
+      }
+    },
+    {
+      "name": "manifest_forked_from_null",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"forked_from\": null,\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "forked_from"
+      }
+    },
+    {
+      "name": "manifest_forked_from_missing_name",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"forked_from\": {\n    \"version\": \"1.2.0\"\n  },\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "forked_from.name"
+      }
+    },
+    {
+      "name": "manifest_forked_from_bad_name",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"forked_from\": {\n    \"name\": \"not a name\",\n    \"version\": \"1.2.0\"\n  },\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "forked_from.name"
+      }
+    },
+    {
+      "name": "manifest_forked_from_noncanonical_name",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"forked_from\": {\n    \"name\": \"@CortexKit/persona-swe-head\",\n    \"version\": \"1.2.0\"\n  },\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "forked_from.name"
+      }
+    },
+    {
+      "name": "manifest_forked_from_extra_member",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"forked_from\": {\n    \"name\": \"@cortexkit/persona-swe-head\",\n    \"version\": \"1.2.0\",\n    \"extra\": \"copied\"\n  },\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "forked_from.extra"
+      }
+    },
+    {
+      "name": "manifest_forked_from_missing_version",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"forked_from\": {\n    \"name\": \"@cortexkit/persona-swe-head\"\n  },\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "forked_from.version"
+      }
+    },
+    {
+      "name": "manifest_forked_from_range_version",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"forked_from\": {\n    \"name\": \"@cortexkit/persona-swe-head\",\n    \"version\": \"^1.2.0\"\n  },\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "forked_from.version"
+      }
+    },
+    {
+      "name": "manifest_forked_from_version_above_safe_integer",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"forked_from\": {\n    \"name\": \"@cortexkit/persona-swe-head\",\n    \"version\": \"9007199254740992.0.0\"\n  },\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "forked_from.version"
+      }
+    },
+    {
+      "name": "manifest_forked_from_overlong_version",
+      "manifest_text": "{\n  \"schema\": \"ck-package/v1\",\n  \"name\": \"@cortexkit/persona-session-code-web\",\n  \"version\": \"1.0.1\",\n  \"kind\": \"persona\",\n  \"forked_from\": {\n    \"name\": \"@cortexkit/persona-swe-head\",\n    \"version\": \"1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n  },\n  \"summary\": \"Test-vector persona prompt\",\n  \"license\": \"MIT\",\n  \"source\": \"https://example.invalid/persona\",\n  \"requires\": {\n    \"capabilities\": [],\n    \"packages\": {}\n  },\n  \"files\": [\n    {\n      \"path\": \"PROMPT.md\",\n      \"sha256\": \"5d1b6abc6d34ff78374835fe406c80bc2b44c215520a6b779b1f138d2d32d685\",\n      \"bytes\": 29\n    }\n  ],\n  \"body\": {\n    \"prompt\": \"PROMPT.md\",\n    \"capabilities\": [],\n    \"flows\": [],\n    \"skills\": []\n  }\n}\n",
+      "expect": {
+        "ok": false,
+        "code": "manifest_invalid",
+        "field": "forked_from.version"
+      }
+    }
+  ]
+}

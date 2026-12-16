@@ -547,3 +547,32 @@ async fn a_pin_with_a_version_past_the_safe_integer_is_refused_before_any_read()
         .unwrap_err();
     assert_eq!(refusal.code, "invalid_params");
 }
+#[tokio::test(start_paused = true)]
+async fn check_accepts_a_pack_with_a_forked_from_like_the_pack_without_one() {
+    let loader: Arc<Loader> = Arc::default();
+    let plain = legal(|_| {});
+    let fake = Fake::serving(&[&plain]);
+    let accepted = check_one(&loader, &fake, &[(&plain, true)]).await;
+    assert_eq!(accepted["ok"], true, "{accepted}");
+    let forked = legal(|env| {
+        env["forked_from"] = json!({"name": "@acme/memory-upstream", "version": "1.2.3"});
+    });
+    let fake = Fake::serving(&[&forked]);
+    let answer = check_one(&loader, &fake, &[(&forked, true)]).await;
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["card_section"], accepted["card_section"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_refuses_a_pack_with_a_bad_forked_from() {
+    let loader: Arc<Loader> = Arc::default();
+    let pack = legal(|env| {
+        env["forked_from"] =
+            json!({"name": "@acme/memory-upstream", "version": "9007199254740992.0.0"});
+    });
+    let fake = Fake::serving(&[&pack]);
+    let answer = check_one(&loader, &fake, &[(&pack, true)]).await;
+    assert_eq!(answer["ok"], false, "{answer}");
+    let reason = answer["refusals"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("profile_schema_invalid"), "{reason}");
+}

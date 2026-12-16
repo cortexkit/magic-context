@@ -115,10 +115,12 @@ pub(super) fn validate_manifest(e: &Value) -> Result<()> {
         "schema", "name", "version", "kind", "summary", "license", "source", "requires", "files",
         "body",
     ];
-    // Display-only members a pack may carry beside the ten the module
-    // reads. None of them enters a digest, a prompt, a fingerprint or a
-    // reply; each is checked here and never read anywhere else.
-    let optional_keys = ["title"];
+    // Members a pack may carry beside the ten the module reads: the
+    // display-only title, and the publisher-claimed fork attribution.
+    // None of them enters a prompt, a reply, a fingerprint or the merged
+    // body; each is checked here and never read anywhere else. They still
+    // change the manifest-bytes digest, which pins the exact ck.json bytes.
+    let optional_keys = ["title", "forked_from"];
     if !e.is_object()
         || envelope_keys.iter().any(|k| e.get(k).is_none())
         || e.as_object()
@@ -133,6 +135,9 @@ pub(super) fn validate_manifest(e: &Value) -> Result<()> {
     }
     if let Some(title) = e.get("title") {
         validate_title(title)?;
+    }
+    if let Some(forked_from) = e.get("forked_from") {
+        validate_forked_from(forked_from)?;
     }
     // `@scope/name`, both parts lowercase kebab-case.
     static GRAMMAR: LazyLock<Regex> = LazyLock::new(|| {
@@ -242,6 +247,83 @@ fn validate_title(title: &Value) -> Result<()> {
         return Err(refuse("profile_schema_invalid", "invalid title"));
     }
     Ok(())
+}
+
+/// The catalog's optional fork attribution: an object with
+/// exactly `name` and `version`, publisher-claimed and display-only. The
+/// name is a canonical published name in any scope (ASCII lower case, each
+/// part lowercase kebab-case, the scope at most 39 bytes and the package at
+/// most 64), with no kind-prefix check, so a legacy origin keeps its name;
+/// the version is an exact semantic version without build metadata whose
+/// core stays within the catalog's safe-integer bound. A refusal names the
+/// same dotted field the catalog's own reader reports (`forked_from`,
+/// `forked_from.name`, `forked_from.version`, or the extra member's dotted
+/// path). The module never reads it for extends, requires, pins, install or
+/// trust: it is checked here and ignored everywhere else.
+fn validate_forked_from(forked_from: &Value) -> Result<()> {
+    let member = forked_from
+        .as_object()
+        .ok_or_else(|| refuse("profile_schema_invalid", "invalid forked_from"))?;
+    if let Some(extra) = member
+        .keys()
+        .find(|key| key.as_str() != "name" && key.as_str() != "version")
+    {
+        return Err(refuse(
+            "profile_schema_invalid",
+            format!("invalid forked_from.{extra}"),
+        ));
+    }
+    if !member.get("name").is_some_and(forked_from_name_ok) {
+        return Err(refuse("profile_schema_invalid", "invalid forked_from.name"));
+    }
+    if !member.get("version").is_some_and(forked_from_version_ok) {
+        return Err(refuse(
+            "profile_schema_invalid",
+            "invalid forked_from.version",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `name` is a canonical published package name: the catalog folds
+/// ASCII upper case before mapping, so a name that changes under that fold
+/// is not canonical. Each part is lowercase kebab-case, the scope at most
+/// 39 bytes and the package at most 64 bytes (both ASCII, so bytes and
+/// characters agree).
+fn forked_from_name_ok(name: &Value) -> bool {
+    // Runs of lowercase ASCII letters and digits joined by single hyphens:
+    // the catalog's scope and package-name part grammar.
+    static PART: LazyLock<Regex> =
+        LazyLock::new(|| compile_regex(r"^[a-z0-9]+(-[a-z0-9]+)*$").unwrap());
+    let Some(name) = name.as_str() else {
+        return false;
+    };
+    if name != name.to_ascii_lowercase() {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix('@') else {
+        return false;
+    };
+    let Some((scope, package)) = rest.split_once('/') else {
+        return false;
+    };
+    !package.contains('/')
+        && PART.is_match(scope)
+        && scope.len() <= 39
+        && PART.is_match(package)
+        && package.len() <= 64
+}
+
+/// Whether `version` is an exact package version of at most 64 bytes: a
+/// semantic version without build metadata whose core stays within the
+/// catalog's safe-integer bound. Ranges never parse as versions.
+fn forked_from_version_ok(version: &Value) -> bool {
+    let Some(version) = version.as_str() else {
+        return false;
+    };
+    version.len() <= 64
+        && semver::Version::parse(version)
+            .is_ok_and(|version| version.build.is_empty() && version_core_in_bounds(&version))
 }
 
 fn files_total(files: &BTreeMap<String, Vec<u8>>) -> usize {

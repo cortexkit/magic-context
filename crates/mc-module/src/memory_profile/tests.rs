@@ -530,6 +530,164 @@ fn a_bad_title_is_refused() {
     }
 }
 
+/// A pack carrying the optional publisher-claimed fork attribution loads
+/// with the same outcome as the pack without one: the merged body, name,
+/// version and role are identical, so the attribution never enters a
+/// prompt or a reply. The profile digest still differs: it pins the
+/// manifest bytes, and a manifest carrying the attribution has other bytes.
+#[test]
+fn an_optional_forked_from_loads_like_the_pack_without_one() {
+    let packages = bundled::packages();
+    let plain = load_chain(packages).unwrap();
+    for forked_from in [
+        json!({"name": "@acme/memory-upstream", "version": "1.2.3"}),
+        json!({"name": "@acme/memory-upstream", "version": "9007199254740991.0.0"}),
+        json!({"name": "@acme/memory-upstream", "version": "1.0.0-alpha.1"}),
+    ] {
+        let mut env = packages[1].env.clone();
+        env["forked_from"] = forked_from.clone();
+        let package = Package::decode(
+            &serde_json::to_vec(&env).unwrap(),
+            packages[1].files.clone(),
+        )
+        .unwrap_or_else(|error| panic!("forked_from {forked_from:?}: {error:?}"));
+        let profile = load_chain(&[packages[0].clone(), package]).unwrap();
+        assert_eq!(profile.body, plain.body, "forked_from {forked_from:?}");
+        assert_eq!(profile.name, plain.name, "forked_from {forked_from:?}");
+        assert_eq!(
+            profile.version, plain.version,
+            "forked_from {forked_from:?}"
+        );
+        assert_eq!(profile.role, plain.role, "forked_from {forked_from:?}");
+        // The digest pins the manifest bytes, so a manifest carrying the
+        // attribution is a different pin: same profile, other bytes.
+        assert_ne!(profile.digest, plain.digest, "forked_from {forked_from:?}");
+    }
+}
+
+/// Anything but exactly a package name and an in-bounds version is refused
+/// as `profile_schema_invalid`, with a message naming `forked_from`.
+#[test]
+fn a_bad_forked_from_is_refused() {
+    let cases: Vec<(&str, Value)> = vec![
+        ("missing version", json!({"name": "@acme/memory-upstream"})),
+        ("missing name", json!({"version": "1.2.3"})),
+        ("empty", json!({})),
+        (
+            "unknown member",
+            json!({"name": "@acme/memory-upstream", "version": "1.2.3", "reason": "why"}),
+        ),
+        (
+            "bad name",
+            json!({"name": "not-a-package", "version": "1.2.3"}),
+        ),
+        ("empty name", json!({"name": "", "version": "1.2.3"})),
+        (
+            "name of another shape",
+            json!({"name": "@ACME/memory-upstream", "version": "1.2.3"}),
+        ),
+        (
+            "bad version",
+            json!({"name": "@acme/memory-upstream", "version": "not-a-version"}),
+        ),
+        (
+            "version past the safe integer",
+            json!({"name": "@acme/memory-upstream", "version": "9007199254740992.0.0"}),
+        ),
+        (
+            "minor past the safe integer",
+            json!({"name": "@acme/memory-upstream", "version": "0.9007199254740992.0"}),
+        ),
+        (
+            "patch past the safe integer",
+            json!({"name": "@acme/memory-upstream", "version": "0.0.9007199254740992"}),
+        ),
+        (
+            "version with build metadata",
+            json!({"name": "@acme/memory-upstream", "version": "1.0.0+build"}),
+        ),
+        ("name number", json!({"name": 7, "version": "1.2.3"})),
+        (
+            "version number",
+            json!({"name": "@acme/memory-upstream", "version": 7}),
+        ),
+        ("null", Value::Null),
+        ("string", json!("@acme/memory-upstream")),
+        ("array", json!(["@acme/memory-upstream"])),
+    ];
+    for (name, forked_from) in cases {
+        let mut env = bundled::packages()[1].env.clone();
+        env["forked_from"] = forked_from.clone();
+        let refusal = Package::decode(
+            &serde_json::to_vec(&env).unwrap(),
+            bundled::packages()[1].files.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            refusal.code, "profile_schema_invalid",
+            "{name}: {forked_from:?}"
+        );
+        assert!(
+            refusal.detail.contains("forked_from"),
+            "{name}: {forked_from:?} refused without naming forked_from: {:?}",
+            refusal.detail
+        );
+    }
+}
+
+/// Every Amendment 14 `forked_from` vector decodes through the module's real
+/// manifest reader with the vector's outcome: an accepted attribution loads
+/// onto a memory-profile pack unchanged, and each refusal names the vector's
+/// dotted field. The vectors pin persona and flow packages, which ck-mc does
+/// not install, so each attribution rides a memory-profile pack through the
+/// same reader an install check runs. Vectors: prefrontal
+/// `test-vectors/ck-catalog-v1/manifest.json` at
+/// `cf6a0044233d066285a4a0212618ac24a79d9e67`, copied to
+/// `crates/mc-module/testdata/ck-catalog-v1/manifest.json` (sha256
+/// `3c266612...6d39`).
+#[test]
+fn amendment_14_forked_from_vectors_decode_like_the_catalog() {
+    let vectors: Value =
+        serde_json::from_str(include_str!("../../testdata/ck-catalog-v1/manifest.json")).unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    let forked: Vec<&Value> = cases
+        .iter()
+        .filter(|case| {
+            case["name"]
+                .as_str()
+                .is_some_and(|name| name.contains("forked_from"))
+        })
+        .collect();
+    assert_eq!(
+        forked.len(),
+        14,
+        "Amendment 14 pins fourteen forked_from cases"
+    );
+    for case in forked {
+        let name = case["name"].as_str().unwrap();
+        let manifest: Value =
+            serde_json::from_str(case["manifest_text"].as_str().unwrap()).unwrap();
+        let mut env = bundled::packages()[1].env.clone();
+        env["forked_from"] = manifest.get("forked_from").cloned().unwrap_or(Value::Null);
+        let decoded = Package::decode(
+            &serde_json::to_vec(&env).unwrap(),
+            bundled::packages()[1].files.clone(),
+        );
+        if case["expect"]["ok"] == true {
+            decoded.unwrap_or_else(|error| {
+                panic!("{name}: the catalog accepts it, refused here: {error:?}")
+            });
+        } else {
+            let refusal = decoded
+                .err()
+                .unwrap_or_else(|| panic!("{name}: the catalog refuses it, decoded here"));
+            assert_eq!(refusal.code, "profile_schema_invalid", "{name}");
+            let field = case["expect"]["field"].as_str().unwrap();
+            assert_eq!(refusal.detail, format!("invalid {field}"), "{name}");
+        }
+    }
+}
+
 #[test]
 fn schema_integer_accepts_integral_json_number() {
     let mut body = bundled::packages()[1].env["body"].clone();

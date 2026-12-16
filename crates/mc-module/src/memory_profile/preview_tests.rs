@@ -1005,3 +1005,24 @@ fn preview_refuses_a_proposal_with_a_range_past_the_safe_integer() {
         "invalid requires version range",
     );
 }
+#[test]
+fn preview_accepts_a_proposal_with_a_forked_from() {
+    let (_temp, conn) = database();
+    let proposal = child("@example/memory-project", ROOT, "^1");
+    let plain = preview(&conn, vec![proposal.clone(), bundled_base()]);
+    let mut forked = proposal;
+    forked["forked_from"] = json!({"name": "@example/memory-upstream", "version": "1.2.3"});
+    assert_eq!(preview(&conn, vec![forked, bundled_base()]), plain);
+}
+
+#[test]
+fn preview_refuses_a_proposal_with_a_bad_forked_from() {
+    let mut proposal = child("@example/memory-project", ROOT, "^1");
+    proposal["forked_from"] =
+        json!({"name": "@example/memory-upstream", "version": "9007199254740992.0.0"});
+    manifest_refusal(
+        vec![proposal, bundled_base()],
+        0,
+        "invalid forked_from.version",
+    );
+}

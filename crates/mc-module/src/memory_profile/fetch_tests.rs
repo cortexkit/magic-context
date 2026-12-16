@@ -563,3 +563,45 @@ async fn a_pack_with_a_version_past_the_safe_integer_is_refused() {
     assert_eq!(failed.code, "identity_invalid");
     assert_eq!(fake.read_count(), 0);
 }
+#[tokio::test(start_paused = true)]
+async fn a_pack_with_a_forked_from_loads_like_the_pack_without_one() {
+    let loader = loader();
+    let plain = legal(|_| {});
+    let fake = Fake::serving(&[&plain]);
+    let held = load(&loader, &fake, &plain, &[]).await.unwrap();
+    let profile = held.profile.as_ref().unwrap();
+    let body = profile.body.clone();
+    let pack = legal(|env| {
+        env["forked_from"] = json!({"name": "@acme/memory-upstream", "version": "1.2.3"});
+    });
+    let fake = Fake::serving(&[&pack]);
+    let held = load(&loader, &fake, &pack, &[])
+        .await
+        .unwrap_or_else(|failure| panic!("forked_from: {failure:?}"));
+    let profile = held.profile.as_ref().unwrap();
+    assert_eq!(profile.body, body);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pack_with_a_bad_forked_from_is_refused() {
+    let loader = loader();
+    for (name, forked_from) in [
+        (
+            "unknown member",
+            json!({"name": "@acme/memory-upstream", "version": "1.2.3", "reason": "why"}),
+        ),
+        (
+            "bad version",
+            json!({"name": "@acme/memory-upstream", "version": "not-a-version"}),
+        ),
+        (
+            "version past the safe integer",
+            json!({"name": "@acme/memory-upstream", "version": "9007199254740992.0.0"}),
+        ),
+    ] {
+        let pack = legal(|env| env["forked_from"] = forked_from.clone());
+        let fake = Fake::serving(&[&pack]);
+        let failed = failure(load(&loader, &fake, &pack, &[]).await);
+        assert_eq!(failed.code, "profile_schema_invalid", "{name}");
+    }
+}
