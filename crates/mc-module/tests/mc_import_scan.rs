@@ -205,6 +205,153 @@ fn old_bytes(stores: &Stores) -> [Vec<u8>; 2] {
         .map(|path| Sha256::digest(std::fs::read(path).unwrap()).to_vec())
 }
 
+const BACKGROUND_HOLDER: &str = "ses_mc_bg_1234567890abcdef1234567890abcdef";
+
+fn drill_listing(path: &std::path::Path, sessions: Vec<Value>) -> Recorded {
+    let listing = Recorded::default();
+    listing.set(
+        Feed::Opencode2,
+        None,
+        json!({"source":{"state":"ok","location":path,"skipped":0},"sessions":sessions,"next":null}),
+    );
+    listing.set(
+        Feed::Pi,
+        None,
+        json!({"source":{"state":"none","location":"/listing/pi/sessions","skipped":0},"sessions":[],"next":null}),
+    );
+    listing.set(Feed::OhMyPi, None, json!({"chats":[]}));
+    listing
+}
+
+fn drill_chat(session: &str, title: &str, updated_at_ms: i64, messages: u64) -> Value {
+    json!({"session":session,"title":title,"folder":"/work","created_at_ms":1,
+        "updated_at_ms":updated_at_ms,"message_count":messages,"subagent":"no","supported":true})
+}
+
+#[tokio::test]
+async fn drill_counts_only_unconverted_main_chats() {
+    let stores = Stores::new();
+    let legacy = stores.legacy(95);
+    legacy
+        .execute_batch(
+            "INSERT INTO tags (session_id, harness, tag_number) VALUES
+           ('listed-main', 'opencode', 5), ('unlisted-main', 'opencode', 1),
+           ('converted-child', 'opencode', 2), ('listed-child', 'opencode', 3);
+         INSERT INTO session_meta (session_id, harness, is_subagent) VALUES
+           ('legacy-marked-child', 'opencode', -1);",
+        )
+        .unwrap();
+    let path = stores.old.with_file_name("opencode.db");
+    let host = Connection::open(&path).unwrap();
+    host.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT);
+         CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT);
+         INSERT INTO session VALUES ('listed-main', NULL), ('unlisted-main', NULL),
+           ('converted-child', 'listed-main'), ('listed-child', 'listed-main');
+         INSERT INTO session_v2 SELECT * FROM session;",
+    )
+    .unwrap();
+    let listing = drill_listing(
+        &path,
+        vec![
+            drill_chat("listed-main", "Ordinary chat", 50, 3),
+            drill_chat("listed-child", "Child with a host parent", 60, 2),
+        ],
+    );
+
+    let all_converted = stores.page(&listing, None, None).await;
+    assert_eq!(all_converted.opencode1_chats, 0);
+    assert_eq!(sessions(&all_converted), ["listed-main"]);
+    let main = chat(&all_converted, "listed-main");
+    assert_eq!((main.title.as_str(), main.messages), ("Ordinary chat", 3));
+    assert!(main.importable);
+    assert_eq!(main.history.as_ref().unwrap().highest_tag, 5);
+
+    legacy
+        .execute_batch(
+            "INSERT INTO tags (session_id, harness, tag_number) VALUES
+           ('unconverted-main', 'opencode', 1), ('unconverted-child', 'opencode', 2);",
+        )
+        .unwrap();
+    host.execute_batch(
+        "INSERT INTO session VALUES ('unconverted-main', NULL),
+           ('unconverted-child', 'unconverted-main');",
+    )
+    .unwrap();
+    let partial = stores.page(&listing, None, None).await;
+    assert_eq!(partial.opencode1_chats, 1);
+    assert_eq!(sessions(&partial), ["listed-main"]);
+}
+
+#[tokio::test]
+async fn drill_unreadable_opencode_store_falls_back_without_proven_subagents_or_holder() {
+    let stores = Stores::new();
+    let legacy = stores.legacy(95);
+    legacy
+        .execute_batch(
+            "INSERT INTO tags (session_id, harness, tag_number) VALUES
+           ('listed-main', 'opencode', 1), ('unlisted-main', 'opencode', 2);
+         INSERT INTO session_meta (session_id, harness, is_subagent) VALUES
+           ('legacy-marked-child', 'opencode', 1);",
+        )
+        .unwrap();
+    legacy
+        .execute(
+            "INSERT INTO tags (session_id, harness, tag_number) VALUES (?1, 'opencode', 3)",
+            [BACKGROUND_HOLDER],
+        )
+        .unwrap();
+    let path = stores.old.with_file_name("opencode.db");
+    std::fs::write(&path, b"not SQLite").unwrap();
+    let listing = drill_listing(
+        &path,
+        vec![drill_chat("listed-main", "Ordinary chat", 50, 3)],
+    );
+    let reply = stores.page(&listing, None, None).await;
+    assert_eq!(reply.store.state, StoreState::Plugin);
+    assert_eq!(reply.opencode1_chats, 1);
+    assert_eq!(sessions(&reply), ["listed-main"]);
+}
+
+#[tokio::test]
+async fn drill_background_holder_is_never_listed_but_the_same_title_is_allowed() {
+    let stores = Stores::new();
+    let path = stores.old.with_file_name("opencode.db");
+    let host = Connection::open(&path).unwrap();
+    host.execute_batch(
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, metadata TEXT);
+         INSERT INTO session_v2 (id) VALUES ('ordinary');",
+    )
+    .unwrap();
+    host.execute(
+        "INSERT INTO session_v2 (id, metadata) VALUES (?1, ?2)",
+        [
+            BACKGROUND_HOLDER,
+            r#"{"magic_context":"background-holder"}"#,
+        ],
+    )
+    .unwrap();
+    let listing = drill_listing(
+        &path,
+        vec![
+            drill_chat(BACKGROUND_HOLDER, "Renamed holder", 60, 0),
+            drill_chat("ordinary", "Magic Context background runs", 50, 0),
+        ],
+    );
+    let reply = stores.page(&listing, None, Some(1)).await;
+    assert_eq!(reply.store.state, StoreState::None);
+    assert_eq!(sessions(&reply), ["ordinary"]);
+    assert!(chat(&reply, "ordinary").importable);
+    assert!(reply.next.is_none());
+
+    drop(host);
+    std::fs::remove_file(path).unwrap();
+    let unavailable = stores.page(&listing, None, Some(1)).await;
+    assert_eq!(sessions(&unavailable), ["ordinary"]);
+    assert!(unavailable.next.is_none());
+}
+
 #[tokio::test]
 async fn recorded_pages_merge_history_at_both_schemas_without_writes() {
     for schema in [95, 105] {

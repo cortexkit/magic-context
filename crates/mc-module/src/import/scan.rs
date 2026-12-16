@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cortexkit_role_compaction::wire::Refusal;
@@ -64,7 +64,7 @@ struct ThalamusPage {
 #[serde(deny_unknown_fields)]
 struct ThalamusSource {
     state: ThalamusState,
-    location: std::path::PathBuf,
+    location: PathBuf,
     #[serde(rename = "skipped")]
     _skipped: u64,
 }
@@ -142,7 +142,11 @@ impl Listed {
     }
 }
 
-async fn fetch(pages: &dyn ListingPages, feed: Feed) -> Option<Vec<Listed>> {
+async fn fetch(
+    pages: &dyn ListingPages,
+    feed: Feed,
+    mut opencode_path: Option<&mut Option<PathBuf>>,
+) -> Option<Vec<Listed>> {
     let mut result = Vec::new();
     let mut continuations = HashSet::new();
     let mut after = None;
@@ -161,6 +165,9 @@ async fn fetch(pages: &dyn ListingPages, feed: Feed) -> Option<Vec<Listed>> {
             let page: ThalamusPage = serde_json::from_value(body).ok()?;
             if matches!(page.source.state, ThalamusState::Unreadable) {
                 return None;
+            }
+            if let (Feed::Opencode2, Some(path)) = (feed, opencode_path.take()) {
+                *path = opencode_location(page.source);
             }
             (page.sessions, page.next)
         };
@@ -200,9 +207,13 @@ fn model_runner_chat(mut row: Value) -> Option<Result<ListedChat, serde_json::Er
 
 /// A converted OpenCode chat still needs the old message table's order.
 /// Only Thalamus's OpenCode feed may identify that database.
-pub(crate) async fn opencode_db(pages: &dyn ListingPages) -> Option<std::path::PathBuf> {
+pub(crate) async fn opencode_db(pages: &dyn ListingPages) -> Option<PathBuf> {
     let response = pages.page(Feed::Opencode2, None, 1).await.ok()?;
     let ThalamusPage { source, .. } = serde_json::from_value(response).ok()?;
+    opencode_location(source)
+}
+
+fn opencode_location(source: ThalamusSource) -> Option<PathBuf> {
     matches!(source.state, ThalamusState::Ok)
         .then_some(source.location)
         .filter(|path| path.is_absolute())
@@ -277,10 +288,11 @@ pub async fn scan(
         (Some(cursor.thalamus), Some(cursor.model_runner))
     });
     let positions = [Position::decode(thalamus)?, Position::decode(runner)?];
+    let mut opencode_path = None;
     let (oc, pi, runner) = tokio::join!(
-        fetch(pages, Feed::Opencode2),
-        fetch(pages, Feed::Pi),
-        fetch(pages, Feed::OhMyPi),
+        fetch(pages, Feed::Opencode2, Some(&mut opencode_path)),
+        fetch(pages, Feed::Pi, None),
+        fetch(pages, Feed::OhMyPi, None),
     );
     let thalamus = oc.zip(pi).map(|(mut oc, pi)| {
         oc.extend(pi);
@@ -293,6 +305,7 @@ pub async fn scan(
             positions,
             limit,
             &old_store_path,
+            opencode_path.as_deref(),
             &module,
         )
     })
@@ -305,17 +318,25 @@ fn merge(
     mut positions: [Position; 2],
     limit: usize,
     old_store_path: &Path,
+    opencode_path: Option<&Path>,
     module: &ContextDb,
 ) -> Result<ScanReply, Refusal> {
+    let opencode = opencode_path
+        .and_then(|path| old_store::read_database(path, 2, read_opencode_sessions, |_| true).ok())
+        .unwrap_or_default();
     let old = old_store::read(old_store_path, module, |conn| {
         let subagents = proven_subagents(conn)?;
-        let page = select(&providers, &positions, limit, &subagents);
+        let page = select(&providers, &positions, limit, &subagents, &opencode);
         let history = page
             .rows
             .iter()
             .map(|(_, row)| read_history(conn, row))
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok((page, history, opencode1_count(conn, &providers)?))
+        Ok((
+            page,
+            history,
+            opencode1_count(conn, &providers, &subagents, &opencode)?,
+        ))
     })
     .map_err(|old_store::Busy| busy())?;
     let mut store = old.status();
@@ -334,7 +355,7 @@ fn merge(
                 tracing::warn!(%error, "could not read import history");
                 store.state = StoreState::Unreadable;
             }
-            let page = select(&providers, &positions, limit, &HashSet::new());
+            let page = select(&providers, &positions, limit, &HashSet::new(), &opencode);
             let history = vec![None; page.rows.len()];
             (page, history, 0)
         }
@@ -403,12 +424,17 @@ fn select<'a>(
     positions: &[Position; 2],
     limit: usize,
     subagents: &HashSet<String>,
+    opencode: &OpencodeSessions,
 ) -> Page<'a> {
     let mut rows = Vec::new();
     for (provider, listing) in providers.iter().enumerate() {
         for row in listing.iter().flatten() {
+            let session = &row.chat.session;
+            let opencode_hidden = row.harness == "opencode2"
+                && (opencode.children.contains(session) || background_holder(session));
             if row.chat.subagent != ListedSubagent::Yes
-                && !subagents.contains(&row.chat.session)
+                && !subagents.contains(session)
+                && !opencode_hidden
                 && positions[provider].includes(row)
             {
                 rows.push((provider, row));
@@ -434,6 +460,55 @@ fn proven_subagents(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
         conn.prepare("SELECT session_id FROM session_meta WHERE is_subagent != 0")?;
     let rows = statement.query_map([], |row| row.get(0))?;
     rows.collect()
+}
+
+#[derive(Default)]
+struct OpencodeSessions {
+    converted: HashSet<String>,
+    children: HashSet<String>,
+}
+
+fn read_opencode_sessions(conn: &Connection) -> rusqlite::Result<OpencodeSessions> {
+    let mut sessions = OpencodeSessions::default();
+    let mut v2 = conn.prepare("SELECT id, coalesce(parent_id != '', 0) FROM session_v2")?;
+    let mut rows = v2.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if row.get::<_, bool>(1)? {
+            sessions.children.insert(id.clone());
+        }
+        sessions.converted.insert(id);
+    }
+
+    // An in-place conversion keeps the v1 table. Its remaining children
+    // aren't converted, but they aren't main chats waiting to be imported.
+    let has_v1: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'session')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_v1 {
+        let mut v1 = conn.prepare(
+            "SELECT v1.id FROM session v1 WHERE v1.parent_id != ''
+             AND NOT EXISTS (SELECT 1 FROM session_v2 v2 WHERE v2.id = v1.id)",
+        )?;
+        for id in v1.query_map([], |row| row.get(0))? {
+            sessions.children.insert(id?);
+        }
+    }
+    Ok(sessions)
+}
+
+fn background_holder(session: &str) -> bool {
+    // packages/plugin/src/v2/hidden-run-holder.ts mints this ID from the
+    // directory hash, with optional collision slots. Titles can be edited.
+    session.strip_prefix("ses_mc_bg_").is_some_and(|tail| {
+        let hash = tail
+            .strip_suffix("_2")
+            .or_else(|| tail.strip_suffix("_3"))
+            .unwrap_or(tail);
+        hash.len() == 32 && hash.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 fn read_history(conn: &Connection, listed: &Listed) -> rusqlite::Result<Option<History>> {
@@ -469,7 +544,12 @@ fn read_history(conn: &Connection, listed: &Listed) -> rusqlite::Result<Option<H
 
 // Only session-owned rows with a harness can establish which host held the
 // chat. Use columns present in schema 95 so the oldest store needs no upgrade.
-fn opencode1_count(conn: &Connection, providers: &Providers) -> rusqlite::Result<u64> {
+fn opencode1_count(
+    conn: &Connection,
+    providers: &Providers,
+    subagents: &HashSet<String>,
+    opencode: &OpencodeSessions,
+) -> rusqlite::Result<u64> {
     let named: HashSet<&str> = providers
         .iter()
         .flatten()
@@ -505,7 +585,14 @@ fn opencode1_count(conn: &Connection, providers: &Providers) -> rusqlite::Result
     let mut count = 0;
     while let Some(row) = rows.next()? {
         let session: String = row.get(0)?;
-        count += u64::from(!named.contains(session.as_str()));
+        if !named.contains(session.as_str())
+            && !subagents.contains(&session)
+            && !opencode.converted.contains(&session)
+            && !opencode.children.contains(&session)
+            && !background_holder(&session)
+        {
+            count += 1;
+        }
     }
     Ok(count)
 }
