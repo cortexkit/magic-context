@@ -467,7 +467,9 @@ async fn stopping_during_check_leaves_a_readable_marker_and_does_not_prompt_afte
         let mut run = Box::pin(owner.call_with_check("commands.run", request.clone(), &check));
         ready_to_release(run.as_mut(), entered).await;
         drop(run);
-        let owner = owner.restart();
+        drop(conn);
+        let owner = owner.restart().await;
+        let conn = owner.conn();
         assert_eq!(
             snapshot(&conn),
             before,
@@ -504,7 +506,9 @@ async fn neither_crash_after_yes_can_leave_an_unavailable_answer() {
         ready_to_release(run.as_mut(), entered).await;
         release.send(Ok(())).unwrap();
         assert!(run.await.is_err(), "did not reach {point:?}");
-        let owner = owner.restart();
+        drop(conn);
+        let owner = owner.restart().await;
+        let conn = owner.conn();
         assert_eq!(count_rows(&conn, "memories"), remaining);
         let store = Connection::open(owner.dir.path().join("sessions.db")).unwrap();
         assert_eq!(
@@ -512,6 +516,7 @@ async fn neither_crash_after_yes_can_leave_an_unavailable_answer() {
             0,
             "a prompt marker survived at {point:?}"
         );
+        drop(store);
         if remaining > 0 {
             let reply = owner
                 .call_with_check("commands.run", request, &|_, _| {

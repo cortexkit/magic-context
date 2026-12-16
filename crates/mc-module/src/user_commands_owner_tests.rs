@@ -73,10 +73,18 @@ impl Owner {
 
     /// Stop this module and start another on the same stores, as a restart
     /// of the module process does.
-    fn restart(self) -> Self {
+    async fn restart(self) -> Self {
         let Owner { dir, module } = self;
+        // The app reader owns its SQLite connections on a separate thread.
+        let reader_exit = module.observe_app_reader_exit();
         drop(module);
-        Self::open(dir)
+        reader_exit
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the old app reader must close its stores before reopening");
+        let restarted = Self::open(dir);
+        // Isolate crash recovery from the new reader's initial SQLite reads.
+        assert!(restarted.module.app_read().knows_project(PROJECT).await);
+        restarted
     }
 
     fn conn(&self) -> Connection {
@@ -718,7 +726,7 @@ async fn a_retried_request_after_a_restart_replays_its_answer_without_acting_aga
         .unwrap();
     assert_eq!(first["outcome"], "applied");
     drop(conn);
-    let owner = owner.restart();
+    let owner = owner.restart().await;
     let conn = owner.conn();
     let again = owner
         .run(
