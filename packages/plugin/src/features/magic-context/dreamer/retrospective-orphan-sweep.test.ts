@@ -1,7 +1,8 @@
 /// <reference types="bun-types" />
 
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 
+import * as logger from "../../../shared/logger";
 import { Database } from "../../../shared/sqlite";
 import { closeQuietly } from "../../../shared/sqlite-helpers";
 import {
@@ -240,13 +241,17 @@ describe("sweepOrphanedRetrospectiveChildren", () => {
         expect(deleted).toEqual(["unsettled-private"]);
     });
 
-    test("treats a delete error (404 / already removed) as success", async () => {
+    test.each([
+        "rejected request",
+        "SDK error response",
+    ])("counts a delete 404 as swept (%s)", async (failure) => {
         db = makeOpencodeDb();
         insert(db, "gone", RETROSPECTIVE_CHILD_TITLE, DIR, now - staleMs - 1);
         const client = {
             session: {
                 delete: mock(async () => {
-                    throw new Error("404 not found");
+                    if (failure === "rejected request") throw new Error("404 not found");
+                    return { error: { name: "NotFoundError" }, response: { status: 404 } };
                 }),
             },
         } as never;
@@ -259,6 +264,43 @@ describe("sweepOrphanedRetrospectiveChildren", () => {
             now,
         });
         expect(count).toBe(1);
+    });
+
+    test.each([
+        "rejected request",
+        "SDK error response",
+    ])("logs a transient delete failure without counting it as swept (%s)", async (failure) => {
+        db = makeOpencodeDb();
+        insert(db, "still-present", RETROSPECTIVE_CHILD_TITLE, DIR, now - staleMs - 1);
+        const client = {
+            session: {
+                delete: mock(async () => {
+                    if (failure === "rejected request") throw new Error("503 Service Unavailable");
+                    return {
+                        error: { message: "Service Unavailable" },
+                        response: { status: 503 },
+                    };
+                }),
+            },
+        } as never;
+        const logged = spyOn(logger, "log");
+        try {
+            const count = await sweepOrphanedRetrospectiveChildren({
+                opencodeDb: db,
+                client,
+                sessionDirectory: DIR,
+                staleMs,
+                now,
+            });
+            expect(count).toBe(0);
+            const lines = logged.mock.calls.map(([message]) => message);
+            expect(lines.some((line) => /still-present.*Service Unavailable/.test(line))).toBe(
+                true,
+            );
+            expect(lines.some((line) => line.includes(" swept "))).toBe(false);
+        } finally {
+            logged.mockRestore();
+        }
     });
 
     test("null db → no-op", async () => {

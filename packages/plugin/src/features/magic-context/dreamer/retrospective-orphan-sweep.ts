@@ -1,4 +1,5 @@
 import type { PluginContext } from "../../../plugin/types";
+import { describeError } from "../../../shared/error-message";
 import { log } from "../../../shared/logger";
 import type { Database } from "../../../shared/sqlite";
 import type { DreamTaskName } from "./task-registry";
@@ -238,11 +239,34 @@ export async function sweepOrphanedRetrospectiveChildren(args: {
     let deleted = 0;
     for (const row of rows) {
         try {
-            await client.session.delete({ path: { id: row.id } });
+            // The legacy SDK returns HTTP failures in the response envelope by default.
+            const result = await client.session.delete({
+                path: { id: row.id },
+                responseStyle: "fields",
+            });
+            if (result?.error !== undefined && result.response.status !== 404) {
+                log(
+                    `[magic-context] internal child orphan sweep: delete failed for ${row.id} (HTTP ${result.response.status}: ${describeError(result.error).brief})`,
+                );
+                continue;
+            }
             deleted += 1;
-        } catch {
-            // 404 / already removed by another sweeper / transient → treat as done.
-            deleted += 1;
+        } catch (error) {
+            const failure = describeError(error);
+            const cause = error instanceof Error ? describeError(error.cause) : undefined;
+            const status = failure.status ?? cause?.status;
+            if (
+                status === "404" ||
+                (status === undefined &&
+                    (failure.name === "NotFoundError" ||
+                        /^404\b/.test(failure.message || failure.stringForm)))
+            ) {
+                deleted += 1;
+            } else {
+                log(
+                    `[magic-context] internal child orphan sweep: delete failed for ${row.id} (${failure.brief})`,
+                );
+            }
         }
     }
     if (deleted > 0) {
