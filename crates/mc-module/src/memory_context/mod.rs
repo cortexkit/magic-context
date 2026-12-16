@@ -291,3 +291,6 @@ mod pack_reader_tests;
 
 #[cfg(test)]
 pub(crate) mod project_pack_tests;
+
+#[cfg(test)]
+mod projects_place_reader_tests;

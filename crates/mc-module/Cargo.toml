@@ -89,7 +89,7 @@ cortexkit-role-user-commands = "=0.1.6"
 # Search query embeddings: one HTTPS POST per explicit search, no redirects.
 # A session's memory context comes from Entorhinal, in these
 # published request and reply types.
-cortexkit-agent-identity = "=0.1.9"
+cortexkit-agent-identity = "=0.2.0"
 cortexkit-project-identity = "=0.1.6"
 # Profile versions compare as semantic versions.
 semver = "1"

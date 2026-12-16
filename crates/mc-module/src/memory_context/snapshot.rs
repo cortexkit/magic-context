@@ -16,6 +16,11 @@ pub(super) fn digest(project: &ProjectContext) -> String {
     ) {
         snapshot.project_pack = Presence::Missing;
     }
+    // Older replies sent null for a missing document. Preserve the digest
+    // across the wire change without discarding historical document metadata.
+    if matches!(snapshot.document, Presence::Missing) {
+        snapshot.document = Presence::Present(None);
+    }
     let canonical =
         serde_jcs::to_vec(&snapshot).expect("context contains only JCS-compatible fields");
     format!("{:x}", Sha256::digest(canonical))

@@ -10,6 +10,7 @@ const CONTEXT: &str = "memory-context-v1";
 const PACK: &str = "memory-pack-v1";
 const OLD: &str = "pre-1.4";
 const NEW: &str = "v1.4";
+const NO_DOCUMENT: &str = "nodoc";
 
 const SHARED_PACK_FILES: &[&str] = &[
     "agent-part-via-persona.json",
@@ -27,11 +28,13 @@ const NEW_PACK_FILES: &[&str] = &[
 ];
 
 fn exchanges(version: &str, group: &str, file: &str) -> Vec<Value> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/entorhinal-memory")
-        .join(version)
-        .join(group)
-        .join(file);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let set = match (version, group) {
+        (NO_DOCUMENT, CONTEXT) => root.join("entorhinal-memory-context-v1.4"),
+        (NO_DOCUMENT, PACK) => root.join("entorhinal-memory-pack-v1.8"),
+        _ => root.join("entorhinal-memory").join(version).join(group),
+    };
+    let path = set.join(file);
     let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     let rows: Vec<_> = serde_json::from_slice(&bytes).unwrap();
     assert!(!rows.is_empty(), "{}", path.display());
@@ -60,49 +63,86 @@ fn project(version: &str) -> ContextAnswer<ProjectContext> {
 #[test]
 fn both_releases_decode_every_recorded_context_reply() {
     for version in [OLD, NEW] {
-        for exchange in exchanges(version, CONTEXT, "context-project.json") {
-            assert_eq!(exchange["op"], "context.project");
-            assert!(
-                matches!(
-                    decode::<ProjectContext>(&exchange["reply"]),
-                    ContextAnswer::Answer(_)
-                ),
-                "{version}: {exchange}"
-            );
-        }
-        for file in ["context-session.json", "context-session-populated.json"] {
-            for exchange in exchanges(version, CONTEXT, file) {
-                assert_eq!(exchange["op"], "context.session");
-                let reply = &exchange["reply"];
-                if reply["code"] == "gone" {
-                    assert!(
-                        matches!(
-                            decode::<SessionContext>(reply),
-                            ContextAnswer::Refused {
-                                code: RefusalCode::Gone,
-                                ..
-                            }
-                        ),
-                        "{version}/{file}: {exchange}"
-                    );
-                } else {
-                    session(reply);
-                }
-            }
-        }
         let additions = if version == NEW { NEW_PACK_FILES } else { &[] };
-        for file in SHARED_PACK_FILES.iter().chain(additions) {
-            for exchange in exchanges(version, PACK, file) {
-                assert_eq!(exchange["op"], "context.session");
-                let reply = &exchange["reply"];
-                session(reply);
-                assert_eq!(
-                    reply["result"].get("project_pack").is_some(),
-                    *file != "no-project.json"
+        assert_recorded_context_replies(version, additions);
+    }
+}
+
+fn assert_recorded_context_replies(version: &str, additional_packs: &[&str]) {
+    for exchange in exchanges(version, CONTEXT, "context-project.json") {
+        assert_eq!(exchange["op"], "context.project");
+        assert!(
+            matches!(
+                decode::<ProjectContext>(&exchange["reply"]),
+                ContextAnswer::Answer(_)
+            ),
+            "{version}: {exchange}"
+        );
+    }
+    for file in ["context-session.json", "context-session-populated.json"] {
+        for exchange in exchanges(version, CONTEXT, file) {
+            assert_eq!(exchange["op"], "context.session");
+            let reply = &exchange["reply"];
+            if reply["code"] == "gone" {
+                assert!(
+                    matches!(
+                        decode::<SessionContext>(reply),
+                        ContextAnswer::Refused {
+                            code: RefusalCode::Gone,
+                            ..
+                        }
+                    ),
+                    "{version}/{file}: {exchange}"
                 );
+            } else {
+                session(reply);
             }
         }
     }
+    for file in SHARED_PACK_FILES.iter().chain(additional_packs) {
+        for exchange in exchanges(version, PACK, file) {
+            assert_eq!(exchange["op"], "context.session");
+            let reply = &exchange["reply"];
+            session(reply);
+            assert_eq!(
+                reply["result"].get("project_pack").is_some(),
+                *file != "no-project.json"
+            );
+        }
+    }
+}
+
+#[test]
+fn memory_recordings_without_document_decode() {
+    assert_recorded_context_replies(NO_DOCUMENT, NEW_PACK_FILES);
+
+    let rows = exchanges(NO_DOCUMENT, PACK, "cutover.json");
+    let mut project_replies = 0;
+    let mut session_replies = 0;
+    for exchange in rows {
+        let reply = &exchange["reply"];
+        let pack = match exchange["op"].as_str().unwrap() {
+            "context.project" => {
+                assert!(reply["result"].get("document").is_none());
+                let ContextAnswer::Answer(project) = decode::<ProjectContext>(reply) else {
+                    panic!("cutover project reply did not decode: {exchange}");
+                };
+                project_replies += 1;
+                project.project_pack
+            }
+            "context.session" => {
+                session_replies += 1;
+                session(reply).project_pack
+            }
+            "project.get_pack" => continue,
+            other => panic!("unexpected cutover method: {other}"),
+        };
+        let Presence::Present(ProjectPack::Set { pack, .. }) = pack else {
+            panic!("expected a set cutover pack: {exchange}");
+        };
+        assert_eq!(pack.name, "@example/project-memory");
+    }
+    assert_eq!((project_replies, session_replies), (4, 4));
 }
 
 fn remove_pack_metadata(reply: &mut Value) {

@@ -7,14 +7,23 @@ use sha2::{Digest, Sha256};
 use super::*;
 
 fn exchanges(file: &str) -> Vec<Value> {
+    read_exchanges("entorhinal-memory-context-v1.1/recordings", file)
+}
+
+fn read_exchanges(set: &str, file: &str) -> Vec<Value> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/entorhinal-memory-context-v1.1/recordings")
+        .join("testdata")
+        .join(set)
         .join(file);
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
 pub(crate) fn project_pack_reply(case: &str) -> Value {
-    let rows = exchanges(&format!("context-project-pack-{case}.json"));
+    project_pack_reply_from("entorhinal-memory-context-v1.1/recordings", case)
+}
+
+fn project_pack_reply_from(set: &str, case: &str) -> Value {
+    let rows = read_exchanges(set, &format!("context-project-pack-{case}.json"));
     let [exchange] = rows.as_slice() else {
         panic!("expected one recorded {case} exchange");
     };
@@ -59,6 +68,26 @@ fn round2_sample_third_party() {
         panic!("expected the third-party pack record");
     };
     assert_eq!(pack.name, "@example/project-memory");
+}
+
+#[test]
+fn project_pack_samples_without_document_keep_their_pack_records() {
+    for (case, expected_pack) in [
+        ("unset", None),
+        ("set-certified", Some("@cortexkit/memory-swe")),
+        ("set-third-party", Some("@example/project-memory")),
+    ] {
+        let reply = project_pack_reply_from("entorhinal-memory-context-v1.4", case);
+        let project = accepted(&reply);
+        assert!(reply["result"].get("document").is_none(), "{case}");
+        match project.project_pack {
+            Presence::Present(ProjectPack::Unset { .. }) => assert_eq!(expected_pack, None),
+            Presence::Present(ProjectPack::Set { pack, .. }) => {
+                assert_eq!(Some(pack.name.as_str()), expected_pack);
+            }
+            other => panic!("expected a project pack record for {case}: {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -116,4 +145,18 @@ fn round2_snapshot_digest_keeps_other_project_fields() {
         snapshot_digest(&accepted(first)),
         snapshot_digest(&accepted(&changed))
     );
+}
+
+#[test]
+fn omitting_a_null_document_preserves_the_legacy_snapshot_digest() {
+    let rows = read_exchanges("entorhinal-context-v1.3", "project.json");
+    let omitted = &rows[0]["reply"];
+    assert!(omitted["result"].get("document").is_none());
+    let mut explicit_null = omitted.clone();
+    explicit_null["result"]["document"] = Value::Null;
+
+    // The null reply's snapshot digest with cortexkit-agent-identity 0.1.9.
+    let legacy = "0135e919d0cbcb525ee3c10fdac3d433e6912d31e09a3ea6e17e2c236810d48a";
+    assert_eq!(snapshot_digest(&accepted(&explicit_null)), legacy);
+    assert_eq!(snapshot_digest(&accepted(omitted)), legacy);
 }

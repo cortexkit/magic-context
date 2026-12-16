@@ -42,29 +42,49 @@ fn round_trip<T: ContextReply>(bytes: &[u8], recorded_refusal: bool) -> Result<(
     Ok(())
 }
 
+macro_rules! recording {
+    ($set:literal, $file:literal, $count:literal) => {
+        (
+            $file,
+            include_str!(concat!(
+                "../../testdata/entorhinal-context-",
+                $set,
+                "/",
+                $file
+            )),
+            $count,
+        )
+    };
+}
+
 #[test]
 fn install_set_context_replies_round_trip() {
-    const FILES: [(&str, &str, usize); 6] = {
-        macro_rules! recording {
-            ($file:literal, $count:literal) => {
-                (
-                    $file,
-                    include_str!(concat!("../../testdata/entorhinal-context-v1/", $file)),
-                    $count,
-                )
-            };
-        }
-        [
-            recording!("flow-status.json", 2),
-            recording!("ignored-agent-pins.json", 2),
-            recording!("legacy-project-with-agent-pins.json", 2),
-            recording!("pin-status-projection.json", 13),
-            ("served.json", SERVED, 13),
-            recording!("third-party-legacy-pack.json", 1),
-        ]
-    };
+    assert_context_round_trips(&[
+        recording!("v1", "flow-status.json", 2),
+        recording!("v1", "ignored-agent-pins.json", 2),
+        recording!("v1", "legacy-project-with-agent-pins.json", 2),
+        recording!("v1", "pin-status-projection.json", 13),
+        ("served.json", SERVED, 13),
+        recording!("v1", "third-party-legacy-pack.json", 1),
+    ]);
+}
+
+#[test]
+fn install_set_context_replies_round_trip_without_document() {
+    assert_context_round_trips(&[
+        recording!("v1.3", "flow-status.json", 2),
+        recording!("v1.3", "ignored-agent-pins.json", 2),
+        recording!("v1.3", "legacy-project-with-agent-pins.json", 2),
+        recording!("v1.3", "pin-status-projection.json", 13),
+        recording!("v1.3", "project.json", 4),
+        recording!("v1.3", "served.json", 13),
+        recording!("v1.3", "third-party-legacy-pack.json", 1),
+    ]);
+}
+
+fn assert_context_round_trips(files: &[(&str, &str, usize)]) {
     let mut failures = Vec::new();
-    for (file, contents, count) in FILES {
+    for &(file, contents, count) in files {
         let rows: Vec<Exchange<'_>> = serde_json::from_str(contents).unwrap();
         assert_eq!(rows.len(), count, "{file}");
         for (index, row) in rows.iter().enumerate() {
