@@ -25,6 +25,7 @@ pub(crate) mod idle;
 mod memories;
 mod pages;
 pub(crate) mod persistence;
+pub(crate) mod project_removal;
 pub(crate) mod row;
 mod search;
 pub(crate) mod sessions;

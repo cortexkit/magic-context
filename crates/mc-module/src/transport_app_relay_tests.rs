@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use subc_client_rs::RouteHandle;
 
+#[path = "transport_project_removal_tests.rs"]
+mod project_removal_tests;
+
 const DESKTOP: &str = "fed-app:sample-device";
 const PHONE: &str = "fed-phone:sample-device";
 
@@ -339,6 +342,8 @@ fn internal_service_declares_the_relayed_reads_and_the_local_docs_read() {
         .map(|(method, _)| method.to_owned())
         .collect();
     expected.push("dreamer.docs_proposal".into());
+    expected.push(crate::app_read::project_removal::REVIEW.into());
+    expected.push(crate::app_read::project_removal::STATUS.into());
     let mut service = service;
     service.sort();
     expected.sort();

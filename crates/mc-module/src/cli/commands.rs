@@ -183,6 +183,17 @@ commands! {
         usage_exit: 1,
         ..Spec::level("rollback-context-118", Command::Root, "Prepare a context store for a build from before agent memories were shared.")
     },
+    Rollback119 => Spec {
+        synopsis: "--db PATH [--check]",
+        writes: "Downgrades mc.db from schema 119 to 118, discarding local project removal reviews. Project data stays. Stop every program using the store first.",
+        options: &[
+            ("--db PATH", "Select the mc.db to downgrade."),
+            ("--check", "Verify the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it."),
+        ],
+        notes: "Run it before rollback-context-118 when going back further.",
+        usage_exit: 1,
+        ..Spec::level("rollback-context-119", Command::Root, "Prepare a context store for a build from before project removal reviews.")
+    },
     TagFloor => Spec {
         synopsis: "--harness <harness> --session <session id> [--json]",
         options: &[

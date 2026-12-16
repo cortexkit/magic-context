@@ -43,9 +43,12 @@ fn queued(conn: &Connection) -> Vec<(i64, String)> {
 }
 
 #[test]
-fn a_fresh_schema_118_captures_agent_memories() {
+fn a_fresh_store_captures_agent_memories() {
     let conn = ContextDb::fresh_in_memory();
-    assert_eq!(super::live_schema_version(&conn).unwrap(), 118);
+    assert_eq!(
+        super::live_schema_version(&conn).unwrap(),
+        i64::from(crate::context_db::SCHEMA_VERSION)
+    );
     let outbox_sequence: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name = 'replica_outbox')",
@@ -78,7 +81,10 @@ fn schema_118_backfills_agent_memories_without_rejoining_or_requeuing_other_owne
     for _ in 0..2 {
         let db = ContextDb::open(&path).unwrap();
         db.with_connection(|conn| {
-            assert_eq!(super::live_schema_version(conn).unwrap(), 118);
+            assert_eq!(
+                super::live_schema_version(conn).unwrap(),
+                i64::from(crate::context_db::SCHEMA_VERSION)
+            );
             assert_eq!(
                 queued(conn),
                 [(agent, "create".into()), (archived, "create".into())]
@@ -120,6 +126,7 @@ fn rollback_118_drops_only_queued_agent_sends_and_restores_the_117_capture_rules
         (agent, project)
     });
     drop(db);
+    crate::context_db::rollback_context_119(&path).unwrap();
     check_rollback_context_118(&path).unwrap();
     rollback_context_118(&path).unwrap();
     assert!(check_rollback_context_118(&path)

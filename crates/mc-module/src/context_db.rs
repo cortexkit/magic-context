@@ -23,6 +23,9 @@ pub use crate::context_migrations::agent_replica_118::{
     check_rollback_context_118, rollback_context_118,
 };
 pub use crate::context_migrations::cjk_117::{check_rollback_context_117, rollback_context_117};
+pub use crate::context_migrations::removal_119::{
+    check_rollback_context_119, rollback_context_119,
+};
 pub use crate::context_migrations::retire_114::Fence as RetireFence;
 pub use crate::context_migrations::{
     check_rollback_context_113, check_rollback_context_114, check_rollback_context_114_with,

@@ -1,0 +1,397 @@
+use super::*;
+use crate::app_read::project_removal::{ReceiptEntry, Scope, Selection};
+use crate::replica::sharing::State;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+const REVIEW: &str = "project.removal_review";
+const STATUS: &str = "project.removal_status";
+const COMPUTER: &str = "0123456789abcdef0123456789abcdef";
+const NOW: i64 = 1_800_000_000_000;
+const DAYS_30: i64 = 30 * 24 * 60 * 60 * 1000;
+const NEVER_SEEN: &str = "pj-never-seen";
+
+fn removal_handler(fixture: &Fixture, sharing: State) -> Handler {
+    let mut handler = handler(fixture);
+    handler.module.set_test_removal_sharing(sharing);
+    handler.removal_inputs = Some(RemovalTestInputs {
+        computer: COMPUTER.into(),
+        now: AtomicI64::new(NOW),
+        receipts: Mutex::default(),
+    });
+    handler
+}
+
+fn removal_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.context().execute_batch(&format!(
+        "UPDATE replica_state SET stream_seq = 42 WHERE id = 1;
+         UPDATE memories SET global_id = 'portable.m2', revision = 4 WHERE id =
+              (SELECT MIN(id) FROM memories WHERE level = 'project' AND owner_id = '{PROJECT}');
+         INSERT INTO session_projects(session_id, harness, project_path, updated_at) VALUES
+             ('s', 'opencode2', '{PROJECT}', 1), ('legacy', 'opencode', '{PROJECT}', 1),
+             ('outside', 'pi', 'pj-outside', 1);
+         INSERT INTO primers(project_path, question, answer, created_at, updated_at, last_observed_at)
+             VALUES ('{PROJECT}', 'How?', 'Like this.', 1, 1, 1);"
+    )).unwrap();
+    fixture
+}
+
+async fn desktop(handler: &Handler) -> AppCaller {
+    bound_caller(
+        handler,
+        operator_app_tests::with_desktop_stamp(bind(internal(), Principal::Direct, DESKTOP)),
+    )
+    .await
+}
+
+async fn review_reply(handler: &Handler, caller: &AppCaller, project: &str) -> Value {
+    reply(
+        handler,
+        caller,
+        &json!({"method": REVIEW, "params": {"project_id": project}}),
+    )
+    .await
+}
+
+fn group<'a>(result: &'a Value, id: &str) -> &'a Value {
+    result["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["group"] == id)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn removal_review_splits_global_ids_and_digests_the_shared_revisions() {
+    let fixture = removal_fixture();
+    let handler = removal_handler(&fixture, State::On);
+    let caller = desktop(&handler).await;
+    let first = review_reply(&handler, &caller, PROJECT).await;
+    let result = &first["result"];
+    assert_eq!(result["sharing"], "on");
+    let shared = group(result, "memories_shared");
+    assert_eq!(shared["counts"]["memories"], 1);
+    assert_eq!(shared["shared_view"]["synced_through"], 42);
+    assert!(
+        group(result, "memories_local")["counts"]["memories"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(group(result, "answers_shared")["shared_view"]["count"], 0);
+    assert_eq!(group(result, "answers_local")["counts"]["answers"], 1);
+    let before = &shared["shared_view"]["ids_digest"];
+    assert_eq!(
+        *before,
+        format!("{:x}", Sha256::digest(br#"[["portable.m2",4]]"#))
+    );
+    let identical = review_reply(&handler, &caller, PROJECT).await;
+    assert_eq!(
+        group(&identical["result"], "memories_shared")["shared_view"]["ids_digest"],
+        *before
+    );
+    assert_ne!(
+        identical["result"]["review_digest"],
+        result["review_digest"]
+    );
+    fixture
+        .context()
+        .execute(
+            "UPDATE memories SET revision = 5 WHERE global_id = 'portable.m2'",
+            [],
+        )
+        .unwrap();
+    let changed = review_reply(&handler, &caller, PROJECT).await;
+    assert_ne!(
+        group(&changed["result"], "memories_shared")["shared_view"]["ids_digest"],
+        *before
+    );
+    let empty = review_reply(&handler, &caller, NEVER_SEEN).await;
+    let empty = &empty["result"];
+    assert_eq!(empty["groups"].as_array().unwrap().len(), 2);
+    for shared in ["memories_shared", "answers_shared"] {
+        assert_eq!(group(empty, shared)["shared_view"]["count"], 0);
+    }
+}
+
+#[tokio::test]
+async fn removal_review_lists_only_the_projects_chats_without_guessing_runner() {
+    let fixture = removal_fixture();
+    let handler = removal_handler(&fixture, State::On);
+    let caller = desktop(&handler).await;
+    let answer = review_reply(&handler, &caller, PROJECT).await;
+    assert_eq!(
+        group(&answer["result"], "chats")["chats"],
+        json!([
+            {"harness":"opencode", "session_id":"legacy"},
+            {"harness":"opencode2", "session_id":"s", "runner":"thalamus-harness"}
+        ])
+    );
+    assert_eq!(group(&answer["result"], "chats")["counts"]["chats"], 2);
+}
+
+#[tokio::test]
+async fn removal_review_off_and_store_changes_only_the_kept_review() {
+    fn snapshot(conn: &rusqlite::Connection) -> BTreeMap<String, Vec<String>> {
+        let names = conn.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name <> 'project_removal_reviews'").unwrap()
+            .query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        names
+            .into_iter()
+            .map(|name| {
+                let mut rows = conn.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
+                let columns = rows.column_count();
+                let mut values = rows
+                    .query_map([], |row| {
+                        (0..columns)
+                            .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })
+                    .unwrap()
+                    .map(|row| format!("{:?}", row.unwrap()))
+                    .collect::<Vec<_>>();
+                values.sort_unstable();
+                (name, values)
+            })
+            .collect()
+    }
+
+    let fixture = removal_fixture();
+    let handler = removal_handler(&fixture, State::Disabled);
+    let caller = desktop(&handler).await;
+    let context = fixture.context();
+    let sessions = rusqlite::Connection::open(fixture.dir.path().join("sessions.db")).unwrap();
+    let before = (snapshot(&context), snapshot(&sessions));
+    let answer = review_reply(&handler, &caller, PROJECT).await;
+    let result = &answer["result"];
+    assert_eq!(result["sharing"], "off");
+    assert_eq!(result["computer"], COMPUTER);
+    assert_eq!(result["expires_at_ms"], NOW + DAYS_30);
+    assert!(result["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| !row["group"].as_str().unwrap().ends_with("_shared")));
+    let kept: i64 = context
+        .query_row("SELECT count(*) FROM project_removal_reviews", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(kept, 1);
+    assert_eq!(before, (snapshot(&context), snapshot(&sessions)));
+    let empty = review_reply(&handler, &caller, NEVER_SEEN).await;
+    assert_eq!(empty["result"]["groups"], json!([]));
+}
+
+#[tokio::test]
+async fn removal_review_refuses_malformed_project_id_and_wrong_caller() {
+    let fixture = removal_fixture();
+    let handler = removal_handler(&fixture, State::Disabled);
+    let caller = desktop(&handler).await;
+    let request =
+        serde_json::to_vec(&json!({"method":REVIEW,"params":{"project_id":"pj-"}})).unwrap();
+    let Err(invalid) = handler.app_dispatch(&request, &caller).await else {
+        panic!("malformed project id accepted")
+    };
+    assert_eq!(invalid.code, "invalid_params");
+    assert_eq!(invalid.detail, Some(json!({"field": "project_id"})));
+    let phone = bound_caller(&handler, bind(management(), callosum(), PHONE)).await;
+    let Err(forbidden) = handler.app_dispatch(&request, &phone).await else {
+        panic!("phone accepted")
+    };
+    assert_eq!(forbidden.code, "unknown_method");
+}
+
+#[tokio::test]
+async fn removal_status_without_receipt_does_not_invent_groups() {
+    let fixture = removal_fixture();
+    let handler = removal_handler(&fixture, State::Disabled);
+    let caller = desktop(&handler).await;
+    let answer = reply(
+        &handler,
+        &caller,
+        &json!({"method":STATUS,"params":{"removal_id":"other-id"}}),
+    )
+    .await;
+    assert_eq!(
+        answer["result"],
+        json!({"removal_id":"other-id", "computer":COMPUTER,"receipt":"none","groups":[]})
+    );
+}
+
+fn add_receipt(handler: &Handler, removal_id: &str, digest: &str, computer: &str) {
+    handler
+        .removal_inputs
+        .as_ref()
+        .unwrap()
+        .receipts
+        .lock()
+        .unwrap()
+        .insert(
+            removal_id.into(),
+            vec![ReceiptEntry {
+                component: "magic-context".into(),
+                computer: computer.into(),
+                review_digest: digest.into(),
+                groups: vec![Selection {
+                    group: "memories_local".into(),
+                    scope: Scope::ThisComputer,
+                }],
+            }],
+        );
+}
+
+async fn status_reply(handler: &Handler, caller: &AppCaller, id: &str) -> Value {
+    reply(
+        handler,
+        caller,
+        &json!({"method":STATUS,"params":{"removal_id":id}}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn removal_status_expiry_is_fixed_and_sweep_erases_items_then_digest() {
+    let fixture = removal_fixture();
+    let handler = removal_handler(&fixture, State::Disabled);
+    let caller = desktop(&handler).await;
+    let first = review_reply(&handler, &caller, PROJECT).await;
+    let digest = first["result"]["review_digest"].as_str().unwrap();
+    let expires = NOW + DAYS_30;
+    assert_eq!(first["result"]["expires_at_ms"], expires);
+    add_receipt(&handler, "known-id", digest, COMPUTER);
+    add_receipt(&handler, "missing-id", "another-review", COMPUTER);
+    add_receipt(
+        &handler,
+        "for-another-computer",
+        digest,
+        "ffffffffffffffffffffffffffffffff",
+    );
+    let now = &handler.removal_inputs.as_ref().unwrap().now;
+    let conn = fixture.context();
+    let pending =
+        |state: &str| json!({"group":"memories_local","scope":"this_computer","status":state});
+
+    now.store(expires - 1, Ordering::Relaxed);
+    assert_eq!(
+        status_reply(&handler, &caller, "known-id").await["result"]["groups"],
+        json!([pending("pending")])
+    );
+    assert_eq!(
+        status_reply(&handler, &caller, "missing-id").await["result"]["groups"],
+        json!([pending("not_reviewed_here")])
+    );
+    assert_eq!(
+        status_reply(&handler, &caller, "for-another-computer").await["result"],
+        json!({"removal_id":"for-another-computer", "computer":COMPUTER,"receipt":"known","groups":[]})
+    );
+    let kept = || {
+        conn.query_row("SELECT expires_at_ms, groups_json FROM project_removal_reviews WHERE review_digest = ?1", [digest], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))).unwrap()
+    };
+    assert_eq!(kept().0, expires);
+    assert!(kept().1.is_some());
+
+    now.store(expires, Ordering::Relaxed);
+    assert_eq!(
+        status_reply(&handler, &caller, "known-id").await["result"]["groups"],
+        json!([pending("review_expired")])
+    );
+    assert_eq!(kept(), (expires, None));
+    let later = review_reply(&handler, &caller, PROJECT).await;
+    assert_ne!(later["result"]["review_digest"], digest);
+    assert_eq!(
+        status_reply(&handler, &caller, "known-id").await["result"]["groups"],
+        json!([pending("review_expired")])
+    );
+
+    now.store(expires + 3 * DAYS_30, Ordering::Relaxed);
+    assert_eq!(
+        status_reply(&handler, &caller, "known-id").await["result"]["groups"],
+        json!([pending("not_reviewed_here")])
+    );
+    let found: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_removal_reviews WHERE review_digest = ?1)",
+            [digest],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!found);
+}
+
+#[tokio::test]
+async fn removal_handler_samples() {
+    let Some(output) = std::env::var_os("MC_REMOVAL_SAMPLES") else {
+        return;
+    };
+    let output = std::path::PathBuf::from(output);
+    fs::create_dir_all(&output).unwrap();
+    let mut files = BTreeMap::new();
+    let fixture = removal_fixture();
+    let handler = removal_handler(&fixture, State::On);
+    let caller = desktop(&handler).await;
+    let on = review_reply(&handler, &caller, PROJECT).await;
+    assert_eq!(on["result"]["groups"].as_array().unwrap().len(), 7);
+    files.insert("review-sharing-on.json", on);
+
+    handler.module.set_test_removal_sharing(State::Disabled);
+    let off = review_reply(&handler, &caller, PROJECT).await;
+    let digest = off["result"]["review_digest"].as_str().unwrap();
+    add_receipt(&handler, "sample-pending", digest, COMPUTER);
+    add_receipt(
+        &handler,
+        "sample-not-reviewed-here",
+        &"0".repeat(64),
+        COMPUTER,
+    );
+    files.insert(
+        "status-pending.json",
+        status_reply(&handler, &caller, "sample-pending").await,
+    );
+    files.insert(
+        "status-not-reviewed-here.json",
+        status_reply(&handler, &caller, "sample-not-reviewed-here").await,
+    );
+    files.insert(
+        "status-no-receipt.json",
+        status_reply(&handler, &caller, "sample-no-receipt").await,
+    );
+    files.insert("review-sharing-off.json", off);
+    files.insert(
+        "review-empty.json",
+        review_reply(&handler, &caller, NEVER_SEEN).await,
+    );
+
+    handler
+        .removal_inputs
+        .as_ref()
+        .unwrap()
+        .now
+        .store(NOW + DAYS_30, Ordering::Relaxed);
+    files.insert(
+        "status-review-expired.json",
+        status_reply(&handler, &caller, "sample-pending").await,
+    );
+    let phone = bound_caller(&handler, bind(management(), callosum(), PHONE)).await;
+    for (name, caller, project) in [
+        ("review-malformed-project-id.json", &caller, "pj-"),
+        ("review-wrong-caller.json", &phone, PROJECT),
+    ] {
+        let body =
+            serde_json::to_vec(&json!({"method":REVIEW,"params":{"project_id":project}})).unwrap();
+        let Err(refusal) = handler.app_dispatch(&body, caller).await else {
+            panic!("expected a refusal")
+        };
+        files.insert(name, json!(refusal));
+    }
+    let mut checksums = String::new();
+    for (filename, reply) in files {
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&reply).unwrap());
+        checksums.push_str(&format!(
+            "{:x}  {filename}\n",
+            Sha256::digest(bytes.as_bytes())
+        ));
+        fs::write(output.join(filename), bytes).unwrap();
+    }
+    fs::write(output.join("SHA256SUMS"), checksums).unwrap();
+}

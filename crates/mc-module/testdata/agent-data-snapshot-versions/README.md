@@ -27,4 +27,9 @@ current store.
   `de98f0469522b91eabfdc6923e005da69c422460`. Use the same `machines(&["s1"])`
   and `seed(&conn, "s1", PROJECT)` fixture, then record
   `snapshot::read(&mut conn, &key("s1")).unwrap().bytes` without adding the
-  separate word search witness.
+   separate word search witness.
+- `context-db-118.snapshot`: the same seeded chat in a schema 118 database,
+  recorded on the Linux build server with `record_context_118_snapshot`.
+  Set `MC_RECORD_CONTEXT_118` to the output path and run the ignored test
+  by name. Migration 119 adds only local removal reviews and does not change
+  the tables carried by this snapshot.

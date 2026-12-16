@@ -122,6 +122,7 @@ context primers_fts_docsize kept id,sz the full-text index of kept primers
 context primers_fts_idx kept pgno,segid,term the full-text index of kept primers
 context project_key_files unrelated content,content_hash,generated_at,generated_by_model,generation_config_hash,local_token_estimate,path,project_path,stale_reason holds nothing of a chat
 context project_key_files_version unrelated project_path,version holds nothing of a chat
+context project_removal_reviews unrelated expires_at_ms,groups_json,project_id,review_digest keeps project review item identities and revisions, not chat text
 context project_state unrelated project_memory_epoch,project_path,updated_at holds nothing of a chat
 context recomp_compartments deleted content,created_at,end_block_index,end_message,end_message_id,episode_type,harness,id,importance,p1,p2,p3,p4,pass_number,rebase_status,sequence,session_id,start_block_index,start_message,start_message_id,title the session's summaries and rows derived from them
 context recomp_facts deleted category,content,created_at,harness,id,pass_number,session_id the session's summaries and rows derived from them

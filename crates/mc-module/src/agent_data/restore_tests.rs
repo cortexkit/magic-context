@@ -657,6 +657,28 @@ async fn every_older_readable_version_has_a_recorded_snapshot_that_installs() {
     }
 }
 
+#[test]
+#[ignore = "records the schema 118 archive fixture when MC_RECORD_CONTEXT_118 is set"]
+fn record_context_118_snapshot() {
+    let output = std::env::var_os("MC_RECORD_CONTEXT_118").expect("snapshot output path");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
+    crate::context_db::rollback_context_119(&path).unwrap();
+    let mut conn =
+        crate::sqlite_checkpoint::open_context(&path, rusqlite::OpenFlags::default()).unwrap();
+    seed(&conn, "s1", PROJECT);
+    let archive = snapshot::read(&mut conn, &key("s1")).unwrap();
+    assert_eq!(
+        snapshot::decode(&archive.bytes)
+            .unwrap()
+            .header
+            .schema_version,
+        118
+    );
+    std::fs::write(output, archive.bytes).unwrap();
+}
+
 // The journal reader of the build before 0.4.2, copied whole: every type of
 // `agent-data/journal.json` as that build declared it. A journal this build
 // writes during a restore must decode with it and encode back to the same

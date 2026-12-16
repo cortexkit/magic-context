@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use rusqlite::Connection;
 
-use super::{check_rollback_context_118, insert, rollback_context_118, store_117, ContextDb};
+use super::{check_rollback_context_118, insert, rollback_context_118, store_117};
 use crate::context_db::live_schema_version;
 use crate::rehearsal_test_support::{guarded_copy, plain_file, sidecar_of, SIDECARS};
 use crate::sqlite_checkpoint::immutable;
@@ -151,12 +151,11 @@ fn rehearse(path: &Path, mode: &str, expected_unsent: Option<i64>) -> Result<()>
     );
 
     let step = Instant::now();
-    let db = ContextDb::open(path)?;
+    let mut conn = crate::sqlite_checkpoint::open_context(path, rusqlite::OpenFlags::default())?;
+    crate::context_migrations::upgrade_through(&mut conn, BEFORE, AFTER as u32)?;
     let open_ms = millis(step);
-    let after = db.with_connection(|conn| -> Result<_> {
-        assert_eq!(live_schema_version(conn)?, AFTER);
-        snapshot(conn)
-    })?;
+    assert_eq!(live_schema_version(&conn)?, AFTER);
+    let after = snapshot(&conn)?;
     assert_counts(&before, &after, 1, unsent);
     let limit = before.outbox_seq.unwrap_or(0) + unsent;
     let expected_seq = if unsent == 0 {
@@ -176,7 +175,7 @@ fn rehearse(path: &Path, mode: &str, expected_unsent: Option<i64>) -> Result<()>
             .any(|line| { line.trim() == "WHEN NOT EXISTS (SELECT 1 FROM replica_applying)" }),
         "the new memory insert trigger must also capture agent rows"
     );
-    drop(db);
+    drop(conn);
     println!(
         "[rehearse-118] step=upgrade {BEFORE}->{AFTER} backfilled={unsent} outbox={} outbox_seq={:?} open_ms={open_ms:.3} ms={:.3}",
         after.counts[OUTBOX], after.outbox_seq, millis(step)

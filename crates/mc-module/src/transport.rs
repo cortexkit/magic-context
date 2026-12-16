@@ -2251,6 +2251,8 @@ impl Drop for SwitchWatchRegistration<'_> {
 pub struct Handler {
     module: Module<SubcRunnerClient>,
     bus: Option<Arc<crate::bus::Bus>>,
+    #[cfg(test)]
+    removal_inputs: Option<RemovalTestInputs>,
     /// Every bound route, by channel: what the daemon said about it at bind.
     bound: Mutex<HashMap<u16, Bound>>,
     /// Run routes and the classic head tool routes that can authorize them.
@@ -2285,6 +2287,13 @@ pub struct Handler {
     flow_bound: Mutex<HashMap<u16, FlowRoute>>,
     flow_logs: ReadLogWindows,
     answer_routes: Mutex<HashMap<u16, AnswerRoute>>,
+}
+
+#[cfg(test)]
+struct RemovalTestInputs {
+    computer: String,
+    now: std::sync::atomic::AtomicI64,
+    receipts: Mutex<HashMap<String, crate::app_read::project_removal::Receipt>>,
 }
 
 /// What the daemon stamped on a flow-scoped route at bind.
@@ -2511,6 +2520,8 @@ const DESKTOP_ONLY_RELAYED_APP_METHODS: &[&str] = &[
     "dreamer.run",
     "sessions.page",
     "notes.page",
+    crate::app_read::project_removal::REVIEW,
+    crate::app_read::project_removal::STATUS,
 ];
 
 fn management_app_methods() -> impl Iterator<Item = &'static str> {
@@ -3055,6 +3066,8 @@ impl Handler {
         Self {
             module,
             bus: None,
+            #[cfg(test)]
+            removal_inputs: None,
             bound: Mutex::default(),
             program_routes: Mutex::default(),
             app_bound: Mutex::default(),
@@ -3385,6 +3398,15 @@ impl Handler {
                 let subscription = self.module.app_watch(caller.quota(), params).await?;
                 return Ok(Some(AppAnswer::Watch(subscription)));
             }
+            if matches!(
+                method,
+                crate::app_read::project_removal::REVIEW | crate::app_read::project_removal::STATUS
+            ) {
+                let value = self.project_removal_read(method, &params).await?;
+                return Ok(Some(AppAnswer::Read(crate::app_read::reply_bytes(
+                    method, value,
+                )?)));
+            }
             let pending = self.module.app_request(method, params);
             let value = if let Some(ctx) = ctx.filter(|_| method == crate::app_read::FIT_METHOD) {
                 // Drop the fit reply channel when the app drops the request.
@@ -3404,6 +3426,39 @@ impl Handler {
             self.app_refusals
                 .record(caller, request["method"].as_str(), refusal);
         })
+    }
+
+    async fn project_removal_read(&self, method: &str, params: &Value) -> Result<Value, Refusal> {
+        use crate::app_read::project_removal::{computer_unavailable, Request};
+        let request = Request::parse(method, params)?;
+        #[cfg(test)]
+        if let Some(inputs) = &self.removal_inputs {
+            let receipt = match &request {
+                Request::Status(id) => inputs.receipts.lock().unwrap().get(id).cloned(),
+                Request::Review(_) => None,
+            };
+            return self
+                .module
+                .project_removal_read(
+                    request,
+                    inputs.computer.clone(),
+                    receipt,
+                    inputs.now.load(std::sync::atomic::Ordering::Relaxed),
+                )
+                .await;
+        }
+        let computer = self
+            .bus
+            .as_ref()
+            .ok_or_else(computer_unavailable)?
+            .box_id()
+            .await
+            .map_err(|_| computer_unavailable())?;
+        // Receipt reads are not connected yet. Without a local receipt we
+        // cannot tie this removal id to any review or selected group.
+        self.module
+            .project_removal_read(request, computer, None, crate::memory_writes::now_ms())
+            .await
     }
 
     /// An op on a route ck-mc bound, received at `Instant::now()`.
