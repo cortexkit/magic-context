@@ -110,6 +110,17 @@ test("a session this process has not served is unknown, never equal", () => {
     expect(getServedRecordForTest("s")?.count).toBe(5);
 });
 
+test("the served check samples an OpenCode 2 signature-only thinking block", () => {
+    const messages = session(8);
+    messages[5]!.parts.unshift({
+        type: "reasoning",
+        text: "",
+        providerMetadata: { anthropic: { signature: "signed" } },
+    });
+    commitServedRequest({ sessionId: "s", host: "opencode2", messages, ...OPUS });
+    expect(getServedRecordForTest("s")?.keptThinkingIndex).toBe(5);
+});
+
 test("a request that only appends to the record is append only and logs nothing", () => {
     const base = session(6);
     serve("s", base);

@@ -1,6 +1,10 @@
 import { isRecord } from "../../shared/record-type-guard";
 import { estimateTokens } from "./read-session-formatting";
-import { reasoningStepCost, reasoningTextAndOpaque } from "./reasoning-budget";
+import {
+    hasOpaqueReasoningProviderMetadata,
+    reasoningStepCost,
+    reasoningTextAndOpaque,
+} from "./reasoning-budget";
 import { findLatestAssistantReasoningMutationExemptMessage } from "./strip-content";
 import type { MessageLike } from "./tag-messages";
 
@@ -67,7 +71,12 @@ export function captureOpencodeReasoningBudgetStatus(
                         : undefined,
                 ignored: part.ignored === true,
                 redacted: part.redacted === true,
-                metadata: part.metadata === undefined ? undefined : {},
+                // Preserve opacity without retaining signatures or ciphertext.
+                metadata:
+                    part.metadata !== undefined ||
+                    hasOpaqueReasoningProviderMetadata(part.providerMetadata)
+                        ? {}
+                        : undefined,
                 signature: part.signature === undefined ? undefined : true,
                 thinkingSignature: part.thinkingSignature === undefined ? undefined : true,
             }));

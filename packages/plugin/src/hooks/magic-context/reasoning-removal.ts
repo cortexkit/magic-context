@@ -22,6 +22,7 @@ import { isRecord } from "../../shared/record-type-guard";
 import {
     isNeutralizedReasoningPart,
     makeWholeMessageSentinel,
+    neutralizedReasoningSource,
     restoreNeutralizedReasoningPart,
 } from "./sentinel";
 import { findLatestAssistantReasoningMutationExemptMessage } from "./strip-content";
@@ -29,7 +30,7 @@ import type { MessageLike } from "./tag-messages";
 
 const REMOVABLE_REASONING_TYPES = new Set(["reasoning", "thinking", "redacted_thinking"]);
 
-function isReasoningPart(part: unknown): boolean {
+function isReasoningPart(part: unknown): part is Record<string, unknown> {
     return isRecord(part) && REMOVABLE_REASONING_TYPES.has(String(part.type));
 }
 
@@ -92,8 +93,19 @@ function isProtectedReasoningDetail(detail: unknown): boolean {
  */
 function reasoningPayloadLeavesWithParts(message: MessageLike): boolean {
     for (const part of message.parts) {
-        const details = openRouterReasoningDetails(part);
-        if (details?.some(isProtectedReasoningDetail)) return false;
+        if (openRouterReasoningDetails(part)?.some(isProtectedReasoningDetail)) return false;
+        // The native OpenRouter adapter replays details from the reasoning
+        // part itself, not from copies on the tool calls.
+        const source = neutralizedReasoningSource(part);
+        if (isReasoningPart(source) && isRecord(source.providerMetadata)) {
+            const router = source.providerMetadata.openrouter;
+            if (
+                isRecord(router) &&
+                Array.isArray(router.reasoningDetails) &&
+                router.reasoningDetails.some(isProtectedReasoningDetail)
+            )
+                return false;
+        }
     }
     return true;
 }

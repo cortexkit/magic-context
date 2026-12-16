@@ -1,5 +1,5 @@
 import { isRecord } from "../../shared/record-type-guard";
-import { isInActiveAnthropicTurn } from "./active-anthropic-turn";
+import { hasAnthropicPartMetadata, isInActiveAnthropicTurn } from "./active-anthropic-turn";
 import { removeReasoningParts } from "./reasoning-removal";
 import { isAnthropicFamilyRoute } from "./sentinel";
 import {
@@ -174,7 +174,7 @@ export function isAnthropicThinkingPart(
     return (
         isRecord(part) &&
         THINKING_TYPES.has(String(part.type ?? part.kind)) &&
-        (familyRoute || (isRecord(part.metadata) && isRecord(part.metadata.anthropic)))
+        (familyRoute || hasAnthropicPartMetadata(part))
     );
 }
 

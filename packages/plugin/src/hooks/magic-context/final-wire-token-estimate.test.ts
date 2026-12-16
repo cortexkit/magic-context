@@ -19,6 +19,7 @@ import {
     estimateMessageTokens,
     estimateOutgoingWireForRefusal,
     type FinalWireTokenEstimate,
+    opaqueThinkingFallbackSteps,
     openCode2ThinkingPayload,
 } from "./final-wire-token-estimate";
 import { estimateTokens } from "./read-session-formatting";
@@ -633,5 +634,21 @@ describe("OpenCode 2 signature-only reasoning", () => {
         ])
             expect(conversation(part)).toBe(0);
         expect(openCode2ThinkingPayload({ type: "reasoning", text: "" })).toBeUndefined();
+    });
+
+    it("reports the opaque fallback already charged for OpenCode 2 Anthropic thinking", () => {
+        const messages = [
+            {
+                info: { role: "assistant" },
+                parts: [
+                    {
+                        type: "reasoning",
+                        text: "",
+                        providerMetadata: { anthropic: { signature: "sig" } },
+                    },
+                ],
+            },
+        ] as unknown as MessageLike[];
+        expect(opaqueThinkingFallbackSteps(messages)).toBe(1);
     });
 });

@@ -545,13 +545,18 @@ export function opaqueThinkingFallbackSteps(messages: readonly MessageLike[]): n
                     signature?: string;
                     metadata?: { anthropic?: { signature?: string; redactedData?: string } };
                 };
+                const nativeThinking =
+                    p.type === "reasoning" ? openCode2ThinkingPayload(part) : undefined;
                 return (
                     !p.ignored &&
                     (p.type === "redacted_thinking" ||
                         (p.type === "reasoning" &&
                             (p.redacted ||
                                 p.metadata?.anthropic?.redactedData ||
-                                (!p.text && p.metadata?.anthropic?.signature))) ||
+                                nativeThinking === "redacted" ||
+                                (!p.text &&
+                                    (p.metadata?.anthropic?.signature ||
+                                        nativeThinking === "signature")))) ||
                         (p.type === "thinking" && (p.redacted || (!p.thinking && p.signature))))
                 );
             })

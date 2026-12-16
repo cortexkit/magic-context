@@ -1163,6 +1163,28 @@ describe("the removal lane never changes bytes without taking reasoning off the 
         );
         expect(JSON.stringify(message)).toBe(before);
     });
+
+    it("openrouter Gemini: OpenCode 2 keeps the native reasoning part that carries the tool signature", () => {
+        const message = routeStep("deepseek");
+        Object.assign(message.parts[1]!, {
+            text: "",
+            providerMetadata: {
+                openrouter: {
+                    reasoningDetails: [
+                        {
+                            type: "reasoning.encrypted",
+                            id: "call-x",
+                            data: "signed",
+                            format: "google-gemini-v1",
+                        },
+                    ],
+                },
+            },
+        });
+        const before = JSON.stringify(message);
+        expect(removeReasoningParts([message], new Set(["assistant-x"]), "openrouter")).toBe(0);
+        expect(JSON.stringify(message)).toBe(before);
+    });
 });
 
 describe("replay and route guards", () => {

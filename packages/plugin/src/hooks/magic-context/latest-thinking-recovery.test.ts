@@ -68,6 +68,19 @@ test("accepted legacy thinking never arms restoration or changes replay state", 
     expect(JSON.stringify(messages)).toBe(before);
 });
 
+test("latest-thinking recovery recognizes the OpenCode 2 signed original", () => {
+    const { db, messages, prepare } = fixture();
+    messages[1]!.parts[0] = {
+        type: "reasoning",
+        text: "",
+        providerMetadata: { anthropic: { signature: "signed-original" } },
+    } as MessageLike["parts"][number];
+    addMergedReasoningStrippedIds(db, "session", ["binding_mismatch:a"]);
+    expect(prepare()).toEqual({ restore: false, ended: false });
+    armLatestThinkingRecovery(db, "session");
+    expect(prepare()).toEqual({ restore: true, ended: false });
+});
+
 test("a rejected turn restores original thinking and its envelope durably while it is the provider's latest turn", () => {
     const { db, messages, prepare } = fixture();
     addMergedReasoningStrippedIds(db, "session", ["binding_mismatch:a", "@tool-sweep-scoped"]);
