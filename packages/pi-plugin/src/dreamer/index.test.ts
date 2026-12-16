@@ -30,8 +30,10 @@ import {
 import { initializeDatabase } from "@magic-context/core/features/magic-context/storage-db";
 import { getSubagentInvocations } from "@magic-context/core/features/magic-context/storage-subagent-invocations";
 import { extractLatestAssistantText } from "@magic-context/core/shared/assistant-message-extractor";
+import { teardownChildSession } from "@magic-context/core/shared/child-session-teardown";
 import * as logger from "@magic-context/core/shared/logger";
 import {
+	abortChildRun,
 	getPromptFailureDetail,
 	promptSyncWithValidatedOutputRetry,
 } from "@magic-context/core/shared/model-suggestion-retry";
@@ -2358,6 +2360,187 @@ describe("Pi dreamer wiring", () => {
 			),
 		).toContain(JSON.stringify(text));
 		expect(refresh).not.toHaveBeenCalled();
+	});
+
+	test("session.abort stops a timed-out child, keeps its partial decisions readable, and teardown evicts it", async () => {
+		db = createDb();
+		let capturedClient: CapturedDreamClient | null = null;
+		__test.setStartDreamScheduleTimerFactory(async (registration) => {
+			capturedClient = registration.client as unknown as CapturedDreamClient;
+			return mock(() => {});
+		});
+		const text = '<mappings><memory id="1" independent="true"/>';
+		const runStarted = deferred<void>();
+		__test.setPiSubagentRunnerFactory(
+			() =>
+				({
+					// Like a real child, the run settles a moment after it is aborted.
+					run: (options: { signal?: AbortSignal }) =>
+						new Promise((resolve) => {
+							runStarted.resolve();
+							options.signal?.addEventListener("abort", () =>
+								setTimeout(
+									() =>
+										resolve({
+											ok: false,
+											reason: "aborted",
+											error: "aborted",
+											durationMs: 0,
+											meta: {
+												mappingMessages: [
+													{
+														role: "assistant",
+														content: [{ type: "text", text }],
+													},
+												],
+											},
+										}),
+									20,
+								),
+							);
+						}),
+				}) as never,
+		);
+		registerPiDreamerProject(
+			dreamerOptions({ database: db, projectIdentity: "git:pi-abort-map" }),
+		);
+		const client = requireCapturedClient(capturedClient);
+		const created = (await client.session.create({
+			body: { title: "magic-context-dream-map-memories" },
+		})) as { id: string };
+		// The shared timeout path stops waiting on the prompt, then aborts the child.
+		const prompt = client.session
+			.prompt({
+				path: { id: created.id },
+				body: { agent: "dreamer-memory-mapper", parts: [{ text: "map" }] },
+			})
+			.catch((error: unknown) => error);
+		await runStarted.promise;
+		const logged: string[] = [];
+		// The failure path reads right after the abort returns, without waiting on
+		// the original prompt: the abort must already have waited for the result.
+		await abortChildRun(client as never, created.id);
+		expect(
+			JSON.stringify(
+				await client.session.messages({ path: { id: created.id } }),
+			),
+		).toContain(JSON.stringify(text));
+		expect(await prompt).toBeInstanceOf(Error);
+
+		await teardownChildSession({
+			client: client as never,
+			sessionId: created.id,
+			promptSettled: false,
+			privacySensitive: true,
+			context: "[test]",
+			log: (message) => logged.push(message),
+		});
+		expect(__test.hasSession(created.id)).toBe(false);
+	});
+
+	test("session.abort on a settled or unknown session is a no-op", async () => {
+		db = createDb();
+		let capturedClient: CapturedDreamClient | null = null;
+		__test.setStartDreamScheduleTimerFactory(async (registration) => {
+			capturedClient = registration.client as unknown as CapturedDreamClient;
+			return mock(() => {});
+		});
+		__test.setPiSubagentRunnerFactory(
+			() =>
+				({
+					run: async () => ({ ok: true, assistantText: "done", durationMs: 0 }),
+				}) as never,
+		);
+		registerPiDreamerProject(
+			dreamerOptions({ database: db, projectIdentity: "git:pi-abort-noop" }),
+		);
+		const client = requireCapturedClient(
+			capturedClient,
+		) as CapturedDreamClient & {
+			session: { abort: (args: unknown) => Promise<unknown> };
+		};
+		const created = (await client.session.create({})) as { id: string };
+		await client.session.prompt({
+			path: { id: created.id },
+			body: { system: "system", parts: [{ text: "run" }] },
+		});
+		await expect(
+			client.session.abort({ path: { id: created.id } }),
+		).resolves.toEqual({});
+		await expect(
+			client.session.abort({ path: { id: "missing" } }),
+		).resolves.toEqual({});
+		expect(__test.hasSession(created.id)).toBe(true);
+	});
+
+	test("archiving a child whose run never settled evicts it, and a late result cannot restore it", async () => {
+		db = createDb();
+		let capturedClient: CapturedDreamClient | null = null;
+		__test.setStartDreamScheduleTimerFactory(async (registration) => {
+			capturedClient = registration.client as unknown as CapturedDreamClient;
+			return mock(() => {});
+		});
+		const gate = deferred<unknown>();
+		const runStarted = deferred<void>();
+		__test.setPiSubagentRunnerFactory(
+			() =>
+				({
+					run: () => {
+						runStarted.resolve();
+						return gate.promise;
+					},
+				}) as never,
+		);
+		registerPiDreamerProject(
+			dreamerOptions({ database: db, projectIdentity: "git:pi-archive-late" }),
+		);
+		const client = requireCapturedClient(
+			capturedClient,
+		) as CapturedDreamClient & {
+			readChildTokenBudget: (id: string) => unknown;
+		};
+		const ids: string[] = [];
+		const prompts: Promise<unknown>[] = [];
+		for (let i = 0; i < 3; i++) {
+			const created = (await client.session.create({
+				body: { title: "magic-context-dream-verify" },
+			})) as { id: string };
+			ids.push(created.id);
+			prompts.push(
+				client.session
+					.prompt({
+						path: { id: created.id },
+						body: { system: "system", parts: [{ text: "verify" }] },
+					})
+					.catch((error: unknown) => error),
+			);
+		}
+		await runStarted.promise;
+		for (const id of ids)
+			await teardownChildSession({
+				client: client as never,
+				sessionId: id,
+				promptSettled: false,
+				privacySensitive: true,
+				context: "[test]",
+				log: () => {},
+			});
+		// The runs are still pending; a run that never settles must not pin them.
+		expect(ids.some((id) => __test.hasSession(id))).toBe(false);
+		gate.resolve({
+			ok: false,
+			reason: "timeout",
+			error: "slow",
+			durationMs: 0,
+			meta: { tokenBudget: { budget: 10, spent: 4, finalizeFired: false } },
+		});
+		await Promise.all(prompts);
+		expect(ids.some((id) => __test.hasSession(id))).toBe(false);
+		expect(ids.map((id) => client.readChildTokenBudget(id))).toEqual([
+			undefined,
+			undefined,
+			undefined,
+		]);
 	});
 
 	test("Pi mapping stream commits an emitted decision after runner abort", async () => {

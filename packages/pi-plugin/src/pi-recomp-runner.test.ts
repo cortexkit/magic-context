@@ -97,10 +97,11 @@ test("historian client forwards cancellation and rejects a late result", async (
 		body: { parts: [{ text: "rebuild" }] },
 	});
 	await Promise.resolve();
+	expect(runnerSignal?.aborted).toBe(false);
 
 	controller.abort();
 	gate.resolve();
 	await expect(prompt).rejects.toThrow("prompt aborted by external signal");
-	expect(runnerSignal).toBe(controller.signal);
+	expect(runnerSignal?.aborted).toBe(true);
 	expect(runCalls).toBe(1);
 });
