@@ -81,7 +81,8 @@ fn other_publication(db: &ContextDb, job: &Job) -> Job {
     other.continuation.child.session.session = "other-summary".into();
     db.with_connection(|conn| conn.execute(
         "INSERT INTO memory_publications(publication_id, project_path, source_session_id, commit_order, committed_at)
-         SELECT ?1, 'project', 'other', MAX(commit_order) + 1, 0 FROM memory_publications", [&other.continuation.publication_id],
+         SELECT ?1, 'project', 'other', MAX(commit_order) + 1, ?2 FROM memory_publications",
+        params![other.continuation.publication_id, crate::memory_writes::now_ms()],
     )).unwrap();
     other
 }

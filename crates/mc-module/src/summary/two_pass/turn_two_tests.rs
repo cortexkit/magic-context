@@ -590,8 +590,8 @@ pub(super) fn store_with_candidates() -> (tempfile::TempDir, ContextDb, Job) {
     db.with_connection(|conn| -> rusqlite::Result<()> {
         conn.execute(
             "INSERT INTO memory_publications(publication_id, project_path, source_session_id, commit_order, committed_at)
-                 VALUES (?1, 'project', 'head', 1, 0)",
-            [&job.continuation.publication_id],
+                 VALUES (?1, 'project', 'head', 1, ?2)",
+            params![job.continuation.publication_id, crate::memory_writes::now_ms()],
         )?;
         conn.execute(
             "INSERT INTO memory_pending_facts(project_path, publication_id, fact_index, category, content)

@@ -73,7 +73,8 @@ pub const PROMPT_MAX: usize = 160_000;
 /// Recovery visits after which a send whose outcome is still unknown is
 /// given up.
 pub const UNKNOWN_MAX_VISITS: i64 = 3;
-/// How long a send stays open when nothing can reach it.
+/// How long recovery may rely on a child: the runner can delete an unkept
+/// child a day after its last activity.
 pub const UNREACHABLE_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 /// How long one send or check may take.
 const TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -2765,13 +2766,11 @@ fn release_at_restart_in(tx: &Transaction<'_>) -> rusqlite::Result<Vec<(String, 
 /// Recover this chat's open second turns that no job is working on. Every
 /// stage an earlier process left open was released at start
 /// ([`release_at_restart`]), so each is this process's own. A recorded
-/// reply is resolved without sending again; otherwise the send is made
-/// again under its own send id, which the runner answers with the run it
-/// already started. A stage whose memory pack, pack registry generation or
-/// reader changed is released instead ([`RELEASED_ON_PACK_CHANGE`]). A
-/// stage this session recovers doesn't keep its facts in flight for ever:
-/// an outcome still unknown after three visits, or a stage nothing can
-/// reach for a day, is given up.
+/// reply is resolved without sending again. An unanswered send is made
+/// again under its own send id only while the child is young enough to
+/// still be retained. A stage whose memory pack, pack registry generation
+/// or reader changed is released instead ([`RELEASED_ON_PACK_CHANGE`]). An
+/// outcome still unknown after three visits is given up.
 ///
 /// A send that meets an account wait revokes its stage and stops the
 /// recovery: every other stage would ask the same runner for the same
@@ -2930,8 +2929,15 @@ async fn recover_one<C: RunnerClient>(
     let Some(mut carrier) =
         Carrier::from_stage(&row, job.project_root.clone(), job.continuation.keep_child)
     else {
-        if crate::memory_writes::now_ms() - row.started_at >= UNREACHABLE_MAX_AGE_MS {
-            give_up("carrier_unreachable", "expired")?;
+        let reason = if crate::memory_writes::now_ms() - row.started_at >= UNREACHABLE_MAX_AGE_MS {
+            Some("carrier_unreachable")
+        } else if row.reply.is_none() {
+            child_reattach_refusal(db, stage)?
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            give_up(reason, "expired")?;
         }
         return Ok(None);
     };
@@ -2944,6 +2950,44 @@ async fn recover_one<C: RunnerClient>(
     )
     .await
     .map(Option::flatten)
+}
+
+/// A delayed second turn may never have reached the child. Its age tells us
+/// nothing about when the runner can delete the conversation and execute the
+/// same send ID in an empty one. Use the oldest evidence from turn one.
+fn child_reattach_refusal(
+    db: &ContextDb,
+    stage: &str,
+) -> Result<Option<&'static str>, Unrecovered> {
+    let timestamps = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT (
+                     SELECT MIN(first.started_at) FROM memory_stage_attempts first
+                     WHERE first.project_path = pending.project_path
+                       AND first.publication_id = pending.publication_id
+                       AND first.session_id = pending.session_id AND first.harness = pending.harness
+                       AND first.carrier = pending.carrier AND first.stage = 'turn_one'
+                       AND first.state = 'published'
+                 ), publication.committed_at
+                 FROM memory_stage_attempts pending
+                 LEFT JOIN memory_publications publication ON publication.publication_id = pending.publication_id
+                 WHERE pending.stage_key = ?1",
+                [stage],
+                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()
+        })
+        .map_err(|error| Unrecovered::Unverified(error.to_string()))?;
+    let Some(started) =
+        timestamps.and_then(|(first, published)| first.into_iter().chain(published).min())
+    else {
+        return Ok(Some("child_age_unknown"));
+    };
+    Ok(
+        (crate::memory_writes::now_ms().saturating_sub(started) >= UNREACHABLE_MAX_AGE_MS)
+            .then_some("too_old"),
+    )
 }
 
 async fn reattach<C: RunnerClient>(
@@ -2960,6 +3004,10 @@ async fn reattach<C: RunnerClient>(
     }
     let expected = Expected::from_request(&row.request);
     if row.reply.is_none() {
+        if let Some(reason) = child_reattach_refusal(db, stage)? {
+            give_up(reason, "expired")?;
+            return Ok(None);
+        }
         let prompt = row.request["prompt"].as_str().unwrap_or("").to_owned();
         let system = run::two_pass_system(
             &job.continuation.prompts.system,

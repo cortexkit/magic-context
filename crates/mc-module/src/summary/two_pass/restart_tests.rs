@@ -149,6 +149,109 @@ fn snapshot(db: &ContextDb) -> Snapshot {
     (stages, fact_states(db), memories(db), receipts)
 }
 
+const HOUR_MS: i64 = 60 * 60 * 1000;
+const STORED_SEND: &str = "the-previous-send";
+
+/// Stage an unanswered send with a recorded ID that same-process recovery can revisit.
+async fn unanswered(
+    db: &ContextDb,
+    job: &Job,
+    stage_age: i64,
+    publication_age: Option<i64>,
+    first_turn_age: Option<i64>,
+) -> String {
+    let stage = reserved(db, job).await.stage;
+    set_state(db, &stage, "sending");
+    assert!(record_transport(db, &stage, STORED_SEND, None));
+    let now = crate::memory_writes::now_ms();
+    db.with_connection(|conn| -> rusqlite::Result<()> {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET started_at = ?2 WHERE stage_key = ?1",
+            params![stage, now - stage_age],
+        )?;
+        conn.execute(
+            "UPDATE memory_publications SET committed_at = ?2 WHERE publication_id = ?1",
+            params![job.continuation.publication_id, publication_age.map(|age| now - age)],
+        )?;
+        if let Some(age) = first_turn_age {
+            conn.execute(
+                "INSERT INTO memory_stage_attempts
+                    (stage_key, project_path, publication_id, run_attempt, stage, session_id, harness,
+                     child_session_id, carrier, state, request_json, started_at)
+                 SELECT 'first-turn', project_path, publication_id, 1, 'turn_one', session_id, harness,
+                        child_session_id, carrier, 'published', '{}', ?2
+                 FROM memory_stage_attempts WHERE stage_key = ?1",
+                params![stage, now - age],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    stage
+}
+
+async fn assert_abandoned(db: &ContextDb, job: &Job, stage: &str, reason: &str) {
+    let client = Client::new(vec![active()], vec![reply()]);
+    assert_eq!(recover(&client, db, job).await.unwrap(), None);
+    assert!(
+        client.sends.lock().unwrap().is_empty(),
+        "recovery resent the stage"
+    );
+    assert_eq!(row(db, stage).state, "expired");
+    assert_eq!(fact_states(db), vec![("retryable".into(), 1); 2]);
+    let reasons = db
+        .with_connection(|conn| {
+            conn.prepare("SELECT reason FROM memory_pending_facts ORDER BY id")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap();
+    assert_eq!(reasons, [reason; 2]);
+}
+
+#[tokio::test]
+async fn turn_two_reattach_does_not_resend_after_a_day() {
+    let (_dir, db, job) = store_with_candidates();
+    let age = 24 * HOUR_MS + 1;
+    let stage = unanswered(&db, &job, age, Some(age), None).await;
+    assert_abandoned(&db, &job, &stage, "too_old").await;
+}
+
+#[tokio::test]
+async fn turn_two_reattach_resends_to_a_child_less_than_a_day_old() {
+    let (_dir, db, job) = store_with_candidates();
+    let age = 24 * HOUR_MS - 60 * 1000;
+    let stage = unanswered(&db, &job, age, Some(age), None).await;
+    let client = Client::new(vec![active()], vec![reply()]);
+    assert_eq!(recover(&client, &db, &job).await.unwrap(), None);
+    let sends = client.sends.lock().unwrap();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].0, job.continuation.child);
+    assert_eq!(sends[0].1.send_id, STORED_SEND);
+    assert_eq!(row(&db, &stage).state, "resolved");
+}
+
+#[tokio::test]
+async fn turn_two_reattach_counts_from_turn_one_not_the_later_stage() {
+    let (_dir, db, job) = store_with_candidates();
+    let stage = unanswered(
+        &db,
+        &job,
+        23 * HOUR_MS,
+        Some(24 * HOUR_MS - 60 * 1000),
+        Some(25 * HOUR_MS),
+    )
+    .await;
+    assert_abandoned(&db, &job, &stage, "too_old").await;
+}
+
+#[tokio::test]
+async fn turn_two_reattach_does_not_resend_without_the_childs_age() {
+    let (_dir, db, job) = store_with_candidates();
+    let stage = unanswered(&db, &job, HOUR_MS, None, None).await;
+    assert_abandoned(&db, &job, &stage, "child_age_unknown").await;
+}
+
 fn assert_no_runner_call(module: &crate::module::Module<Client>) {
     let client = module.runner_client();
     assert!(client.sends.lock().unwrap().is_empty());
