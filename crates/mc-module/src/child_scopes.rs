@@ -380,7 +380,11 @@ impl ChildScopes {
                             "{folder_digest}\0{project}\0{run}"
                         )))
                     ),
-                    None => format!("mc-child-project-v1-{folder_digest}"),
+                    // A new record carries this process's incarnation, so it never
+                    // matches a ref the daemon already ended, such as one whose
+                    // stored record was lost. Later processes resend the stored
+                    // record unchanged.
+                    None => format!("mc-child-project-{}-{folder_digest}", self.incarnation),
                 };
                 (scope_ref, 1)
             },
