@@ -726,6 +726,7 @@ async fn stop_session_manifest_and_role_describe_declare_the_provider_capability
             "doctor/v1",
             cortexkit_role_user_commands::PROVIDES,
             cortexkit_role_tool_provider::PROVIDES,
+            "call-modes/v1",
             step::PROVIDES,
             scope::BIND_NO_PROJECT_CAPABILITY,
             scope::SCOPE_WORKDIR_CAPABILITY,

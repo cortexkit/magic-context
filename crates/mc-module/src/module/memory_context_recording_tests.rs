@@ -896,8 +896,40 @@ async fn assert_project_pack_ignored(case: &str) {
         "stored context bytes for bundled SWE 1.3.0 when there is no project pack"
     );
     assert_eq!(output, old_output, "Setup and prompt bytes for {case}");
-    assert_eq!(format!("{:x}", Sha256::digest(&output)),
+    let mut classic_output: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let mut classic_catalog: serde_json::Value =
+        serde_json::from_str(classic_output["catalog"].as_str().unwrap()).unwrap();
+    let mut opt_ins = Vec::new();
+    for tool in classic_catalog["tools"].as_array_mut().unwrap() {
+        if let Some(modes) = tool.as_object_mut().unwrap().remove("modes") {
+            assert_eq!(modes, json!(["classic", "codemode"]));
+            opt_ins.push(tool["name"].as_str().unwrap());
+        }
+    }
+    opt_ins.sort_unstable();
+    assert_eq!(
+        opt_ins,
+        ["ctx_expand", "ctx_memory", "ctx_note", "ctx_search"]
+    );
+    // Apart from the four opt-ins and the two digests derived from them,
+    // the catalog and every other part of the original setup stay pinned.
+    let fields = classic_catalog.as_object_mut().unwrap();
+    fields.remove("catalog_digest");
+    fields.remove("generation");
+    let digest = format!("{:x}", Sha256::digest(serde_jcs::to_vec(fields).unwrap()));
+    fields.insert("catalog_digest".into(), json!(digest));
+    fields.insert("generation".into(), json!(digest));
+    classic_output["catalog"] = json!(serde_jcs::to_string(&classic_catalog).unwrap());
+    assert_eq!(
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&classic_output).unwrap())
+        ),
         "e459be30469f0977bf8ade383707ca79fd26ab15b993762f51bc203b054fbbc8",
+        "only codemode opt-ins may change the bundled SWE 1.3.0 setup bytes"
+    );
+    assert_eq!(format!("{:x}", Sha256::digest(&output)),
+        "a461f514edc4c61551ebc6c0be28b9729b6e996b76a1210883278d2c3aefe240",
         "Setup, view, catalog and historian prompt bytes for bundled SWE 1.3.0 when there is no project pack");
 
     if let Some(dir) = std::env::var_os("MC_ROUND2_STORE_ROWS") {

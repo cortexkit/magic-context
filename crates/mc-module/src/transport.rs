@@ -5781,10 +5781,22 @@ mod user_commands_tests {
         ))
     );
     #[cfg(unix)]
-    lab_refuses_only!(
-        dreamer_lab_refuses_only_non_classic,
-        |r: &mut RouteBindRequest| r.call_mode = subc_client_rs::CallMode::Codemode
-    );
+    #[tokio::test]
+    async fn dreamer_lab_refuses_only_non_classic() {
+        // The daemon derives `classic` for an unscoped local peer. An
+        // inconsistent bind must be refused before it installs a route.
+        let request = lab_owner_bind().with_call_mode(CallMode::Codemode);
+        assert_lab_run_bind_refused(&handler(), &request).await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_lab_run_bind_refused(handler: &Handler, request: &RouteBindRequest) {
+        let decision = handler.on_bind(request).await;
+        assert!(format!("{decision:?}").contains("codemode_route_not_admitted"));
+        let channel = request.handle.channel;
+        assert!(!handler.local_lab_routes.lock().unwrap().contains(&channel));
+        assert!(handler.command(channel, LAB_MALFORMED).await.is_none());
+    }
     #[cfg(unix)]
     lab_refuses_only!(
         dreamer_lab_refuses_only_unobserved_status,
@@ -5852,7 +5864,6 @@ mod user_commands_tests {
         );
         for request in [
             with_peer(Principal::Direct, uid ^ 1),
-            with_peer(Principal::Direct, uid).with_call_mode(subc_client_rs::CallMode::Codemode),
             with_peer(Principal::Direct, uid).with_scope(subc_protocol::scope::ScopeStamp::new(
                 Principal::Direct,
                 "head",
@@ -5872,6 +5883,25 @@ mod user_commands_tests {
                 "caller_not_admitted"
             );
         }
+        let owner = Principal::Reserved {
+            module_id: "prefrontal".into(),
+        };
+        let run = ScopeStamp::new(owner.clone(), "program", 1, ScopeKind::Ephemeral)
+            .with_owner_authorized(true)
+            .with_parent(Some(ScopeParent::new(owner, "head", 1)))
+            .with_parent_state(Some(subc_protocol::scope::ParentState::Linked))
+            .with_attributes(
+                subc_protocol::scope::ScopeAttributes::new()
+                    .with_agent_id(Some("agent".into()))
+                    .with_run_id(Some("run".into()))
+                    .with_delegates(true),
+            );
+        let request = route(Principal::Reserved {
+            module_id: "basal".into(),
+        })
+        .with_scope(run);
+        assert_eq!(request.call_mode, CallMode::Codemode);
+        assert_lab_run_bind_refused(&handler, &request).await;
     }
 }
 
