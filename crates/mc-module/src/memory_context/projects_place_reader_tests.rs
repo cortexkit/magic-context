@@ -65,7 +65,14 @@ async fn projects_place_replies_decode_on_their_readers() {
                         });
                     if case == "list" {
                         assert_eq!(list.workspaces[0].workspace_id, "wk-studio");
-                        assert_eq!(roots.for_project("pj-atlas"), ["/fixture/atlas"]);
+                        // The recording's root is a Unix path, which isn't absolute on
+                        // Windows, so the registry reader drops it there.
+                        let atlas: &[&str] = if cfg!(windows) {
+                            &[]
+                        } else {
+                            &["/fixture/atlas"]
+                        };
+                        assert_eq!(roots.for_project("pj-atlas"), atlas);
                         assert!(roots.for_project("pj-notes").is_empty());
                     }
                     assert_eq!(
