@@ -1646,3 +1646,110 @@ async fn a_coding_projects_schedule_and_run_keep_their_vector() {
         )]
     );
 }
+
+async fn tick_settled(
+    engine: &Arc<Engine>,
+    db: &Arc<ContextDb>,
+    client: &Arc<Client>,
+    settings: &Settings,
+) {
+    DispatchFence::tick(engine, db, client, settings, now_ms())
+        .settled(engine)
+        .await;
+}
+
+/// A task whose profile no longer declares it is settled as skipped either
+/// way, but logged only once: two consecutive skips log one WARN line, and
+/// the pair logs again after the task has run for its owner.
+#[tokio::test]
+async fn a_missing_declaration_logs_its_skip_once_until_the_task_runs_again() {
+    let (_dir, db) = store();
+    let engine = engine(1);
+    let settings = Settings::default();
+    engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, 1);
+    // The profile the engine runs with stops declaring the task: the
+    // schedule stays, the declaration is gone. Swapped in directly so the
+    // stored schedules survive the change.
+    let mut bare = (*profile()).clone();
+    bare.body["tasks"] = json!([]);
+    let bare = Arc::new(bare);
+    let see = |next: &Arc<Profile>| {
+        engine
+            .projects
+            .lock()
+            .unwrap()
+            .get_mut(PROJECT)
+            .unwrap()
+            .profile = Arc::clone(next);
+    };
+
+    let capture = crate::test_log::capture();
+    // The task runs: nothing is reported.
+    tick_settled(
+        &engine,
+        &db,
+        &Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")])),
+        &settings,
+    )
+    .await;
+    assert_eq!(runs(&db).len(), 1);
+    assert_eq!(runs(&db)[0].1.as_deref(), Some("applied"));
+    assert_eq!(capture.count("no longer declares"), 0);
+
+    // Two slots skip without the declaration: one WARN line.
+    see(&bare);
+    make_due(&db);
+    tick_settled(
+        &engine,
+        &db,
+        &Arc::new(Client::new(&["p/a"], &[])),
+        &settings,
+    )
+    .await;
+    make_due(&db);
+    tick_settled(
+        &engine,
+        &db,
+        &Arc::new(Client::new(&["p/a"], &[])),
+        &settings,
+    )
+    .await;
+    let (_, status, error, _) = schedule(&db);
+    assert_eq!(status.as_deref(), Some("skipped"));
+    assert!(error.unwrap().contains("no longer declares"));
+    assert_eq!(capture.count("no longer declares"), 1);
+    let line = capture
+        .text()
+        .lines()
+        .find(|line| line.contains("no longer declares"))
+        .unwrap()
+        .to_owned();
+    assert!(line.contains("WARN"), "{line}");
+    assert!(line.contains(PROJECT), "{line}");
+    assert!(line.contains("swe:classify-memories"), "{line}");
+
+    // The task runs again for its owner: the pair is forgotten.
+    see(&profile());
+    make_due(&db);
+    tick_settled(
+        &engine,
+        &db,
+        &Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")])),
+        &settings,
+    )
+    .await;
+    assert_eq!(runs(&db).len(), 2);
+    assert_eq!(runs(&db)[1].1.as_deref(), Some("applied"));
+
+    // The declaration is gone again: the skip logs again.
+    see(&bare);
+    make_due(&db);
+    tick_settled(
+        &engine,
+        &db,
+        &Arc::new(Client::new(&["p/a"], &[])),
+        &settings,
+    )
+    .await;
+    assert_eq!(capture.count("no longer declares"), 2);
+}

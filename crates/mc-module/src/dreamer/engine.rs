@@ -337,6 +337,10 @@ pub struct Engine {
     running: Mutex<HashSet<OwnerKey>>,
     /// Consecutive routing readiness refusals for each owner's scheduled task.
     routing_refusals: Mutex<HashMap<(OwnerKey, String), u8>>,
+    /// (owner, task) pairs whose skip this process already logged, so a
+    /// nightly schedule does not log the same skip again every slot. A pair
+    /// is forgotten when its task runs again for its owner.
+    reported_skips: Mutex<HashSet<(OwnerKey, String)>>,
     /// Workspaces whose schedules a round is checking with Entorhinal.
     checking: Mutex<HashSet<String>>,
     /// The embedding provider the person's settings configure for a
@@ -398,6 +402,7 @@ impl Engine {
             refused: Mutex::default(),
             running: Mutex::default(),
             routing_refusals: Mutex::default(),
+            reported_skips: Mutex::default(),
             checking: Mutex::default(),
             embedding: None,
             keeper_settings: None,
@@ -1262,6 +1267,55 @@ impl Engine {
         }
     }
 
+    /// Whether `due`'s skip is reported anew: true the first time this
+    /// process skips (`due.owner`, `due.task`), false while the pair stays
+    /// reported. A nightly schedule would otherwise log the same skip every
+    /// slot until someone notices.
+    fn report_skip(&self, due: &store::Due) -> bool {
+        self.reported_skips
+            .lock()
+            .expect("dreamer reported skips")
+            .insert((due.owner.clone(), due.task.clone()))
+    }
+
+    /// Log skipping `due`'s task with `reason` at WARN, once per (owner,
+    /// task) per process: a configuration problem, such as the profile no
+    /// longer declaring the task or its folder being gone, that stays until
+    /// someone fixes it.
+    fn warn_skip_once(&self, due: &store::Due, reason: &str) {
+        if self.report_skip(due) {
+            tracing::warn!(
+                task = %due.task,
+                owner_id = %due.owner.owner_id,
+                %reason,
+                "ck-mc: dreamer: skipped a task for its owner"
+            );
+        }
+    }
+
+    /// Log skipping `due`'s task with `reason` at INFO, once per (owner,
+    /// task) per process: a normal outcome, such as the keeper being
+    /// switched off for the project, that needs no fixing.
+    fn info_skip_once(&self, due: &store::Due, reason: &str) {
+        if self.report_skip(due) {
+            tracing::info!(
+                task = %due.task,
+                owner_id = %due.owner.owner_id,
+                %reason,
+                "ck-mc: dreamer: skipped a task for its owner"
+            );
+        }
+    }
+
+    /// Forget the reported skip of (`due.owner`, `due.task`), so the next
+    /// skip logs again: the task ran again for its owner meanwhile.
+    fn clear_reported_skip(&self, due: &store::Due) {
+        self.reported_skips
+            .lock()
+            .expect("dreamer reported skips")
+            .remove(&(due.owner.clone(), due.task.clone()));
+    }
+
     /// Give each workspace a project seen in this process is in a schedule
     /// for every task of its shared memories ([`Task::workspace`]) that the
     /// workspace's carrier project declares ([`Self::workspace_carrier`]),
@@ -1691,16 +1745,16 @@ impl Engine {
             .find(|declaration| declaration["id"].as_str() == Some(due.task.as_str()))
             .cloned()
         else {
-            settle(Settled::Skipped {
-                reason: format!("the project's profile no longer declares {}", due.task),
-            });
+            let reason = format!("the project's profile no longer declares {}", due.task);
+            self.warn_skip_once(&due, &reason);
+            settle(Settled::Skipped { reason });
             return;
         };
         let kind = declaration["kind"].as_str().unwrap_or_default().to_owned();
         if kind == keeper::KIND && !self.keeper_listed(carrier, settings) {
-            settle(Settled::Skipped {
-                reason: "the keeper is not enabled for this project".into(),
-            });
+            let reason = "the keeper is not enabled for this project".to_owned();
+            self.info_skip_once(&due, &reason);
+            settle(Settled::Skipped { reason });
             return;
         }
         let roots = match self.task_roots(carrier, &kind, root, true) {
@@ -1715,6 +1769,7 @@ impl Engine {
         let reader = match roots.reader(client, &kind, &declaration).await {
             Ok(reader) => reader,
             Err(missing) => {
+                self.warn_skip_once(&due, &missing);
                 settle(Settled::Skipped { reason: missing });
                 return;
             }
@@ -1722,6 +1777,9 @@ impl Engine {
         let members = match self.members_for(client, &due.owner, &kind).await {
             Ok(members) => members,
             Err(settled) => {
+                if let Settled::Skipped { reason } = &settled {
+                    self.info_skip_once(&due, reason);
+                }
                 settle(settled);
                 return;
             }
@@ -1755,9 +1813,9 @@ impl Engine {
             Ok(true) => {}
             Ok(false) => {
                 close(leases).await;
-                settle(Settled::Skipped {
-                    reason: format!("another writer holds {} memories", whose(&due.owner)),
-                });
+                let reason = format!("another writer holds {} memories", whose(&due.owner));
+                self.info_skip_once(&due, &reason);
+                settle(Settled::Skipped { reason });
                 return;
             }
             Err(error) => {
@@ -1901,6 +1959,9 @@ impl Engine {
 
     /// Record the run and its schedule together, then release the owner's lock.
     fn finish_due(&self, db: &ContextDb, due: &store::Due, run: Option<i64>, end: &RunEnd) {
+        // The task ran again for its owner: forget its reported skip, so
+        // the next skip logs again.
+        self.clear_reported_skip(due);
         if end.outcome != "waiting" || end.error.as_deref() != Some(ROUTING_NOT_READY) {
             self.clear_routing_refusals(due);
         }
