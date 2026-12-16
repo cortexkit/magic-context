@@ -1,0 +1,3 @@
+[
+  {"op":"project.clear_pack","request":{"project_id":"served-project","request_key":"clear-pack"},"principal":{"kind":"direct"},"reply":{"result":{"generation":5,"noop":false,"project_id":"served-project","state":"unset"}}}
+]

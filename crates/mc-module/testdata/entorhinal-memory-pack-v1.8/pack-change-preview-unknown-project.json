@@ -1,0 +1,3 @@
+[
+  {"op":"project.pack_change_preview","request":{"name":"@example/project-memory","project_id":"absent"},"principal":{"kind":"reserved","module_id":"phone"},"reply":{"code":"project_unknown","detail":null,"message":"absent"}}
+]

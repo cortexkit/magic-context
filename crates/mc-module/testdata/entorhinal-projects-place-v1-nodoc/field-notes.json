@@ -1,0 +1,4 @@
+[
+  {"case":"field-notes-domain","request":{"method":"context.project","params":{"folder":"/fixture/notes"}},"principal":{"kind":"direct"},"reply":{"result":{"domain":null,"members_digest":null,"project_id":"pj-notes","project_pack":{"project_id":"pj-notes","state":"unset"},"stamp":{"generation":13,"incarnation":"0123456789abcdef","logPosition":0},"via":"root","workspace_id":null}}},
+  {"case":"field-notes-memory-pack","request":{"method":"project.get_pack","params":{"project_id":"pj-notes"}},"principal":{"kind":"direct"},"reply":{"result":{"project_id":"pj-notes","state":"unset"}}}
+]

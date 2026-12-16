@@ -1,0 +1,3 @@
+[
+  {"op":"project.set_pack","request":{"name":"@example/project-memory","project_id":"served-project","request_key":"blocked","version":"2.0.0"},"principal":{"kind":"direct"},"reply":{"code":"version_tombstoned","detail":{"code":"version_tombstoned","name":"@example/project-memory","reason":"fixture withdrawal","version":"2.0.0"},"message":"version_tombstoned"}}
+]
