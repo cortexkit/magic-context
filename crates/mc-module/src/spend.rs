@@ -1,5 +1,6 @@
-//! Metered retrieval calls are reported to Astrocyte independently of search.
+//! Metered retrieval calls require admission and report usage to Astrocyte.
 
+use std::borrow::Cow;
 use std::collections::{hash_map::RandomState, VecDeque};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,8 +20,20 @@ pub(crate) const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 
+mod budget;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+pub(crate) use budget::{
+    malformed_card, Retrieval, Route as BudgetRoute, RouteFailure, NOTICE, SKIPPED,
+};
+
+pub(crate) fn with_notice(mut answer: String, budget_blocked: bool) -> String {
+    if budget_blocked {
+        answer.push('\n');
+        answer.push_str(NOTICE);
+    }
+    answer
+}
 
 /// A producer's end of the queue, shared by every settings snapshot.
 #[derive(Clone, Debug)]
@@ -39,6 +52,7 @@ struct Queue {
     cap: usize,
     ready: Notify,
     state: Mutex<State>,
+    budget: OnceLock<budget::Budget>,
 }
 
 #[derive(Default, Debug)]
@@ -88,7 +102,15 @@ impl Reporter {
             cap,
             ready: Notify::new(),
             state: Mutex::default(),
+            budget: OnceLock::new(),
         }))
+    }
+
+    pub(crate) fn bind_budget(&self, route: impl BudgetRoute) {
+        assert!(
+            self.0.budget.set(budget::Budget::new(route)).is_ok(),
+            "budget route already bound"
+        );
     }
 
     fn enqueue(&self, report: Report) {
@@ -174,45 +196,50 @@ pub(crate) struct Context {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 pub(crate) struct Owner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) project_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) agent_id: Option<String>,
 }
 
 impl Owner {
     fn is_empty(&self) -> bool {
-        self.project_id.is_none() && self.agent_id.is_none()
+        self.project_id.is_none()
     }
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 struct Report {
-    producer: &'static str,
+    producer: Cow<'static, str>,
     producer_ref: String,
-    charge_basis: &'static str,
+    charge_basis: Cow<'static, str>,
     occurred_at_ms: u64,
     provider: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     account_ref: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget_request_id: Option<String>,
+    #[serde(default)]
     #[serde(skip_serializing_if = "Owner::is_empty")]
     owner: Owner,
     measurements: [Measurement; 1],
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 struct Measurement {
-    role: &'static str,
-    unit: &'static str,
-    kind: &'static str,
-    source: &'static str,
+    role: Cow<'static, str>,
+    unit: Cow<'static, str>,
+    kind: Cow<'static, str>,
+    source: Cow<'static, str>,
     #[serde(flatten)]
     quantity: Option<Quantity>,
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 struct Quantity {
     quantity_units: i64,
     quantity_exponent: u8,
@@ -252,20 +279,22 @@ impl Context {
         Some(Receipt {
             reporter,
             successful: false,
+            hold: None,
             report: Some(Report {
-                producer: "magic-context",
+                producer: "magic-context".into(),
                 producer_ref: new_ref(),
-                charge_basis: "metered_api",
+                charge_basis: "metered_api".into(),
                 occurred_at_ms: crate::clock_note::now_ms(),
                 provider: provider.to_owned(),
                 model: model.map(str::to_owned),
                 account_ref,
+                budget_request_id: None,
                 owner: self.owner.clone(),
                 measurements: [Measurement {
-                    role: "input",
-                    unit: "token",
-                    kind: "billed",
-                    source: "provider",
+                    role: "input".into(),
+                    unit: "token".into(),
+                    kind: "billed".into(),
+                    source: "provider".into(),
                     quantity: None,
                 }],
             }),
@@ -278,20 +307,48 @@ impl Context {
         endpoint: &str,
         model: Option<&str>,
         key: Option<&ApiKey>,
+        work: Retrieval<'_>,
         request: reqwest::RequestBuilder,
-    ) -> Result<Reply, reqwest::Error> {
+    ) -> Result<Reply, SendError> {
         let mut receipt = self.attempt(endpoint, model, key);
-        let response = request.send().await?;
+        if let Some(receipt) = &mut receipt {
+            if let Some(budget) = receipt.reporter.0.budget.get() {
+                let report = receipt.report.as_mut().expect("new spend report");
+                if let Some(allow) = budget
+                    .check(report, work)
+                    .await
+                    .map_err(|()| SendError::Budget)?
+                {
+                    report.budget_request_id = Some(allow.request_id);
+                    receipt.hold = allow.hold;
+                }
+            }
+        }
+        let response = request.send().await.map_err(SendError::Http)?;
         if let Some(receipt) = &mut receipt {
             receipt.successful = response.status().is_success();
+            if let Some(mut hold) = receipt.hold.take() {
+                if receipt.successful {
+                    // A success header proves the provider did the paid work,
+                    // even if the body is lost or the search is cancelled.
+                    hold.spent();
+                }
+            }
         }
         Ok(Reply { response, receipt })
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum SendError {
+    Budget,
+    Http(reqwest::Error),
+}
+
 struct Receipt {
     reporter: Reporter,
     successful: bool,
+    hold: Option<budget::Hold>,
     report: Option<Report>,
 }
 

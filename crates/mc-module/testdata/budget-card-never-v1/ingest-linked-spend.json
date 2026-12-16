@@ -1,0 +1,42 @@
+{
+  "ledger_link": {
+    "charge_nanos": 720,
+    "hold_id": "example-hold",
+    "request_id": "example-embedding"
+  },
+  "reply": {
+    "result": {
+      "disposition": "recorded",
+      "event_id": "example-event",
+      "quarantine_evidence_written": 0,
+      "transitions_written": 0,
+      "waiting_for_target": false
+    }
+  },
+  "request": {
+    "method": "spend.event.ingest",
+    "params": {
+      "account_ref": "apikey:voyage",
+      "budget_request_id": "example-embedding",
+      "charge_basis": "metered_api",
+      "measurements": [
+        {
+          "kind": "billed",
+          "quantity_exponent": 0,
+          "quantity_units": 12,
+          "role": "input",
+          "source": "provider",
+          "unit": "token"
+        }
+      ],
+      "model": "voyage-4",
+      "occurred_at_ms": 1767340800002,
+      "owner": {
+        "project_id": "pj-spend-sample"
+      },
+      "producer": "magic-context",
+      "producer_ref": "example-usage",
+      "provider": "voyage"
+    }
+  }
+}

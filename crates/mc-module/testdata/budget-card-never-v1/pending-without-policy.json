@@ -1,0 +1,27 @@
+{
+  "reply": {
+    "result": {
+      "card_id": "example-card",
+      "decision": "pending",
+      "limit": {
+        "id": "pj-spend-sample",
+        "limit_nanos": 10000000,
+        "period": "day",
+        "resets_at_ms": 1767398400000,
+        "scope": "project",
+        "spent_nanos": 0
+      }
+    }
+  },
+  "request": {
+    "method": "budget.verdict",
+    "params": {
+      "credential_id": "apikey:voyage",
+      "est_cost_nanos": 15000000,
+      "kind": "embedding",
+      "project_id": "pj-spend-sample",
+      "request_id": "example-embedding-at-limit"
+    }
+  },
+  "spender_principal": "magic-context"
+}

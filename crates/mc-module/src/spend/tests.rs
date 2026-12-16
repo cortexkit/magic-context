@@ -7,13 +7,13 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 mod samples;
+pub(crate) mod verdicts;
 
 const EMBED: &str = r#"{"data":[{"embedding":[1,0]}],"usage":{"total_tokens":12}}"#;
 const RERANK: &str = r#"{"data":[{"index":0,"relevance_score":0.5}],"usage":{"total_tokens":23}}"#;
 const NO_USAGE: &str = r#"{"data":[{"embedding":[1,0]}]}"#;
 const ACCOUNT: &str = "apikey:voyage";
 const PROJECT: &str = "pj-search";
-const AGENT: &str = "ag-alfonso";
 
 struct TestVault(Notify, &'static str);
 
@@ -33,7 +33,7 @@ impl Source for TestVault {
     }
 }
 
-async fn configured(
+pub(crate) async fn configured(
     endpoint: &Endpoint,
     reporter: &Reporter,
     load_key: bool,
@@ -114,13 +114,7 @@ async fn received_bytes(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<u8> {
         .expect("the stand-in route stopped")
 }
 
-fn assert_body(
-    mut actual: Value,
-    model: &str,
-    units: Option<u64>,
-    agent: Option<&str>,
-    since: u64,
-) -> String {
+fn assert_body(mut actual: Value, model: &str, units: Option<u64>, since: u64) -> String {
     let params = actual["params"].as_object_mut().unwrap();
     let reference = params
         .remove("producer_ref")
@@ -137,10 +131,6 @@ fn assert_body(
         measurements["quantity_units"] = json!(units);
         measurements["quantity_exponent"] = json!(0);
     }
-    let mut owner = json!({"project_id": PROJECT});
-    if let Some(agent) = agent {
-        owner["agent_id"] = json!(agent);
-    }
     assert_eq!(
         actual,
         json!({
@@ -148,7 +138,7 @@ fn assert_body(
             "params": {
                 "producer": "magic-context", "charge_basis": "metered_api",
                 "provider": "127.0.0.1", "model": model, "account_ref": ACCOUNT,
-                "owner": owner, "measurements": [measurements],
+                "owner": {"project_id": PROJECT}, "measurements": [measurements],
             }
         })
     );
@@ -160,12 +150,10 @@ async fn embedding_and_rerank_report_the_exact_ingest_envelopes() {
     let endpoint = Endpoint::hanging().await;
     let reporter = Reporter::default();
     let mut rx = record(&reporter);
-    let (mut embedding, rerank) = configured(&endpoint, &reporter, true).await;
-    let Reranker::Remote(mut rerank) = rerank else {
+    let (embedding, rerank) = configured(&endpoint, &reporter, true).await;
+    let Reranker::Remote(rerank) = rerank else {
         panic!("expected a remote reranker")
     };
-    embedding.set_spend_agent(Some(AGENT));
-    rerank.spend.owner.agent_id = Some(AGENT.into());
     let since = crate::clock_note::now_ms();
 
     endpoint.respond(200, EMBED, false);
@@ -173,13 +161,7 @@ async fn embedding_and_rerank_report_the_exact_ingest_envelopes() {
         embedding.embed_search_query("query").await,
         Some(vec![1.0, 0.0])
     );
-    let embed_ref = assert_body(
-        received(&mut rx).await,
-        "voyage-4",
-        Some(12),
-        Some(AGENT),
-        since,
-    );
+    let embed_ref = assert_body(received(&mut rx).await, "voyage-4", Some(12), since);
 
     endpoint.respond(200, RERANK, false);
     assert_eq!(
@@ -188,13 +170,7 @@ async fn embedding_and_rerank_report_the_exact_ingest_envelopes() {
             .unwrap(),
         [0.5]
     );
-    let rerank_ref = assert_body(
-        received(&mut rx).await,
-        "rerank-2.5",
-        Some(23),
-        Some(AGENT),
-        since,
-    );
+    let rerank_ref = assert_body(received(&mut rx).await, "rerank-2.5", Some(23), since);
     assert_ne!(embed_ref, rerank_ref);
 }
 
@@ -210,7 +186,7 @@ async fn missing_usage_omits_both_quantity_fields() {
         .embed_documents(&["memory".into()])
         .await
         .is_some());
-    assert_body(received(&mut rx).await, "voyage-4", None, None, since);
+    assert_body(received(&mut rx).await, "voyage-4", None, since);
 }
 
 #[tokio::test]
@@ -225,7 +201,7 @@ async fn a_provider_rejection_with_usage_is_reported() {
         embedding.embed_search_query_traced("query").await.1,
         "rate_limited"
     );
-    assert_body(received(&mut rx).await, "voyage-4", Some(7), None, since);
+    assert_body(received(&mut rx).await, "voyage-4", Some(7), since);
 }
 
 #[tokio::test]
@@ -234,6 +210,7 @@ async fn synapse_keyless_and_presend_refusals_do_not_report() {
 
     let endpoint = Endpoint::hanging().await;
     let reporter = Reporter::default();
+    let mut budget = verdicts::tracker(&reporter, []);
     let (embedding, rerank) = configured(&endpoint, &reporter, false).await;
     let Reranker::Remote(rerank) = rerank else {
         panic!("expected a remote reranker")
@@ -274,6 +251,10 @@ async fn synapse_keyless_and_presend_refusals_do_not_report() {
     assert!(synapse.embed_search_query("local query").await.is_some());
     assert_eq!(local.params("embed.query").len(), 1);
     assert!(reporter.0.state.lock().unwrap().pending.is_empty());
+    assert!(
+        budget.try_recv().is_err(),
+        "free calls must not request a verdict"
+    );
 }
 
 #[test]

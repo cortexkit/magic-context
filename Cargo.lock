@@ -813,9 +813,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-budget"
-version = "0.1.5"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bb868e527f3a798254b76db9ed604bfeedf40a944c2fb520012481082fa4ff2"
+checksum = "546bcf32868ff48741c5703d7a6b121b4e634f5f099d90fc350b4723a8be1bfb"
 dependencies = [
  "serde",
  "serde_json",
@@ -1868,6 +1868,7 @@ dependencies = [
  "cortexkit-persona",
  "cortexkit-project-identity",
  "cortexkit-role-agent-data",
+ "cortexkit-role-budget",
  "cortexkit-role-compaction",
  "cortexkit-role-llm-runner 0.10.12",
  "cortexkit-role-routing",

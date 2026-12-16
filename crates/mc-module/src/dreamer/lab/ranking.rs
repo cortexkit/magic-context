@@ -157,7 +157,7 @@ impl Scorer<'_> {
         query: &str,
         prepared: &mut PreparedHistory,
         deadline: Instant,
-    ) {
+    ) -> bool {
         // Score groups one at a time so a search does not compete with itself
         // for the scorer. Give the person's words first use of the time budget.
         for group in prepared.scoring_order() {
@@ -181,6 +181,10 @@ impl Scorer<'_> {
                 Ok(scores) => group.reorder(&scores),
                 Err(Skipped(reason)) => {
                     self.runtime.failures.fetch_add(1, Ordering::Relaxed);
+                    if reason == crate::spend::SKIPPED {
+                        // The caller discards the entire semantic and reranked pool.
+                        return true;
+                    }
                     if matches!(self.runtime.settings, Reranker::Remote(_)) {
                         rerank::log_fallback(&reason);
                     }
@@ -188,6 +192,7 @@ impl Scorer<'_> {
                 }
             }
         }
+        false
     }
 
     async fn score(

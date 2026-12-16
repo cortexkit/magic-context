@@ -890,6 +890,7 @@ impl Lab {
         )
         .await
         .map_err(|_| TIMEOUT.to_owned())?;
+        let budget_blocked = embedded.budget_blocked;
         self.read_frozen(deadline, TIMEOUT, move |lab, conn| {
             crate::search::lab::memory_search(
                 FrozenMemoryRead(conn),
@@ -899,6 +900,7 @@ impl Lab {
             )
         })
         .await
+        .map(|answer| crate::spend::with_notice(answer, budget_blocked))
     }
 
     async fn history_search(
@@ -946,37 +948,52 @@ impl Lab {
             self.person_snapshot(deadline.into_std()),
         );
         let embedded = embedded.map_err(|_| TIMEOUT.to_owned())?;
+        let mut budget_blocked = embedded.budget_blocked;
         let people = people?;
-        let pool = scorer.as_ref().ok().map(ranking::Scorer::pool);
-        let mut prepared = self
-            .clone()
-            .read_frozen(deadline.into_std(), TIMEOUT, move |lab, conn| {
-                let mut people = people.lock().expect("lab person snapshot");
-                frozen::search_with_limit(
-                    &mut people.index,
-                    deadline
-                        .into_std()
-                        .saturating_duration_since(Instant::now()),
-                    TIMEOUT,
-                    |people| {
-                        lab.history.prepare(
-                            conn,
-                            &input,
-                            semantic(&embedded),
-                            pool,
-                            summaries_only,
-                            people,
-                        )
-                    },
-                )
-            })
-            .await?;
-        let reason = match &scorer {
-            Ok(scorer) => {
-                scorer.apply(&query, &mut prepared, deadline).await;
-                "no_candidates"
+        let input = Arc::new(input);
+        let prepare = |embedded, pool| {
+            let (people, input) = (people.clone(), input.clone());
+            self.clone()
+                .read_frozen(deadline.into_std(), TIMEOUT, move |lab, conn| {
+                    let mut people = people.lock().expect("lab person snapshot");
+                    frozen::search_with_limit(
+                        &mut people.index,
+                        deadline
+                            .into_std()
+                            .saturating_duration_since(Instant::now()),
+                        TIMEOUT,
+                        |people| {
+                            lab.history.prepare(
+                                conn,
+                                &input,
+                                semantic(&embedded),
+                                pool,
+                                summaries_only,
+                                people,
+                            )
+                        },
+                    )
+                })
+        };
+        let pool = (!budget_blocked)
+            .then(|| scorer.as_ref().ok().map(ranking::Scorer::pool))
+            .flatten();
+        let mut prepared = prepare(embedded, pool).await?;
+        if !budget_blocked {
+            if let Ok(scorer) = &scorer {
+                if scorer.apply(&query, &mut prepared, deadline).await {
+                    budget_blocked = true;
+                    prepared = prepare(QueryEmbedding::default(), None).await?;
+                }
             }
-            Err(reason) => reason.0.as_str(),
+        }
+        let reason = if budget_blocked {
+            crate::spend::SKIPPED
+        } else {
+            scorer
+                .as_ref()
+                .err()
+                .map_or("no_candidates", |reason| reason.0.as_str())
         };
         let mut record = self.history_record.lock().expect("lab history record");
         let result = prepared.render(
@@ -1001,7 +1018,7 @@ impl Lab {
             },
         )?;
         record.shown.extend(result.shown);
-        Ok(result.text)
+        Ok(crate::spend::with_notice(result.text, budget_blocked))
     }
 
     async fn person_snapshot(self: &Arc<Self>, deadline: Instant) -> Result<Snapshot, String> {
@@ -1172,17 +1189,28 @@ impl Lab {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct QueryEmbedding {
+    vector: Option<(Vec<f32>, String, String)>,
+    pub(crate) budget_blocked: bool,
+}
+
 pub(crate) async fn embed(
     provider: Option<&crate::embedding::Provider>,
     query: &str,
-) -> Option<(Vec<f32>, String, String)> {
-    match provider {
-        Some(provider) if !query.is_empty() => provider
-            .embed_search_query_traced(query)
-            .await
-            .0
+) -> QueryEmbedding {
+    let Some(provider) = provider.filter(|_| !query.is_empty()) else {
+        return QueryEmbedding::default();
+    };
+    let (result, _) = provider.search_query_outcome(query).await;
+    let budget_blocked = result
+        .as_ref()
+        .is_err_and(|reason| *reason == crate::embedding::SearchFailure::Budget);
+    QueryEmbedding {
+        vector: result
+            .ok()
             .map(|vector| (vector, provider.model_id(), provider.chunk_model_id())),
-        _ => None,
+        budget_blocked,
     }
 }
 
@@ -1195,10 +1223,9 @@ fn sidekick_checkout(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("sidekick checkout path must be UTF-8: {}", path.display()))
 }
 
-pub(crate) fn semantic(
-    embedded: &Option<(Vec<f32>, String, String)>,
-) -> Option<crate::search::sources::Semantic<'_>> {
+pub(crate) fn semantic(embedded: &QueryEmbedding) -> Option<crate::search::sources::Semantic<'_>> {
     embedded
+        .vector
         .as_ref()
         .map(|(vector, model, chunk)| crate::search::sources::Semantic {
             vector,

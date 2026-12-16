@@ -3,6 +3,104 @@ use crate::embedding::circuit_tests::{without_auto_advance, Endpoint};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+const BUDGET_NOTICE: &str =
+    "Matched by words only: meaning search was skipped because of the project's spending limit.";
+
+#[tokio::test(start_paused = true)]
+async fn budget_refuse_and_timeout_return_only_full_text_with_one_notice() {
+    use crate::spend::tests::verdicts::{tracker, Answer, REFUSE};
+    for (answer, hangs) in [(Answer::Reply(REFUSE), false), (Answer::Hang, true)] {
+        let endpoint = Endpoint::hanging().await;
+        let reporter = crate::spend::Reporter::default();
+        let mut verdicts = tracker(&reporter, [answer]);
+        let (embedding, rerank) = crate::spend::tests::configured(&endpoint, &reporter, true).await;
+        let (mut session, client, _, _, mut settings) = fixture();
+        let _dir = budget_search_store(&mut session, &embedding);
+        settings.embedding = Some(embedding);
+        settings.rerank = rerank;
+        let input =
+            serde_json::json!({"query": "how does the zebra parser work", "sources": ["memory"]});
+        let output = without_auto_advance("search after a tracker refusal or timeout", async {
+            let search = session.tool(&client, &settings, "ctx_search", &input);
+            tokio::pin!(search);
+            tokio::select! {
+                result = verdicts.recv() => assert_eq!(result.unwrap()["method"], "budget.verdict"),
+                _ = &mut search => panic!("the search never asked for a verdict"),
+            }
+            if hangs {
+                tokio::time::advance(Duration::from_millis(299)).await;
+                assert!(futures_util::poll!(&mut search).is_pending());
+                tokio::time::advance(Duration::from_millis(1)).await;
+            }
+            search.await.unwrap()
+        })
+        .await;
+        assert_budget_word_answer(&output);
+        assert_eq!(endpoint.connections.load(Ordering::SeqCst), 0);
+        assert!(
+            verdicts.try_recv().is_err(),
+            "no paid rerank after a refused embedding"
+        );
+    }
+}
+
+#[tokio::test]
+async fn budget_refused_rerank_discards_an_already_embedded_search() {
+    use crate::spend::tests::verdicts::{tracker, Answer, ALLOW, REFUSE};
+    let endpoint = Endpoint::hanging().await;
+    let reporter = crate::spend::Reporter::default();
+    let mut verdicts = tracker(&reporter, [Answer::Reply(ALLOW), Answer::Reply(REFUSE)]);
+    let (embedding, rerank) = crate::spend::tests::configured(&endpoint, &reporter, true).await;
+    let (mut session, client, _, _, mut settings) = fixture();
+    let _dir = budget_search_store(&mut session, &embedding);
+    settings.embedding = Some(embedding);
+    settings.rerank = rerank;
+    endpoint.respond(200, r#"{"data":[{"embedding":[1,0]}]}"#, false);
+    let input =
+        serde_json::json!({"query": "how does the zebra parser work", "sources": ["memory"]});
+    let output = session
+        .tool(&client, &settings, "ctx_search", &input)
+        .await
+        .unwrap();
+    assert_budget_word_answer(&output);
+    assert_eq!(verdicts.try_recv().unwrap()["params"]["kind"], "embedding");
+    assert_eq!(verdicts.try_recv().unwrap()["params"]["kind"], "search");
+    assert_eq!(endpoint.connections.load(Ordering::SeqCst), 1);
+}
+
+fn assert_budget_word_answer(output: &str) {
+    assert!(
+        output.contains("zebra parser survives keyword fallback"),
+        "{output}"
+    );
+    assert!(!output.contains("cadmium velvet container"), "{output}");
+    assert_eq!(output.matches(BUDGET_NOTICE).count(), 1, "{output}");
+}
+
+fn budget_search_store(
+    session: &mut Session,
+    provider: &crate::embedding::Provider,
+) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    ContextDb::create_for_tests(&path).unwrap();
+    let db = ContextDb::open(&path).unwrap();
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,first_seen_at,created_at,updated_at,last_seen_at) VALUES
+             (1,'project','test-project','swe:architecture','ARCHITECTURE','zebra parser survives keyword fallback','h1',1,1,1,1),
+             (2,'project','test-project','swe:architecture','ARCHITECTURE','cadmium velvet container','h2',1,1,1,1)",
+        ).unwrap();
+        conn.execute("INSERT INTO memory_embeddings VALUES(2,?1,?2)", rusqlite::params![crate::embedding::encode(&[1.0,0.0]), provider.model_id()]).unwrap();
+    });
+    session.db = Some(Arc::new(db));
+    session.project = Some(Project {
+        id: "test-project".into(),
+        root: dir.path().to_string_lossy().into_owned(),
+    });
+    dir
+}
+
 #[tokio::test(start_paused = true)]
 async fn ctx_search_returns_keyword_results_within_the_query_embedding_budget() {
     let mut server = Endpoint::hanging().await;

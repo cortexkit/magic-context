@@ -15,7 +15,6 @@ struct Sample {
     model: &'static str,
     path: &'static str,
     body: &'static str,
-    agent: Option<&'static str>,
 }
 
 const SAMPLES: [Sample; 4] = [
@@ -26,7 +25,6 @@ const SAMPLES: [Sample; 4] = [
         model: "voyage-4",
         path: "embeddings",
         body: EMBED,
-        agent: None,
     },
     Sample {
         file: "voyage-rerank-search.request.json",
@@ -35,7 +33,6 @@ const SAMPLES: [Sample; 4] = [
         model: "rerank-2.5",
         path: "rerank",
         body: RERANK,
-        agent: Some("ag-spend-sample"),
     },
     Sample {
         file: "voyage-embedding-no-usage.request.json",
@@ -44,7 +41,6 @@ const SAMPLES: [Sample; 4] = [
         model: "voyage-4",
         path: "embeddings",
         body: NO_USAGE,
-        agent: None,
     },
     Sample {
         file: "other-endpoint-embedding.request.json",
@@ -53,7 +49,6 @@ const SAMPLES: [Sample; 4] = [
         model: "example-embedding-v1",
         path: "embeddings",
         body: EMBED,
-        agent: None,
     },
 ];
 
@@ -77,8 +72,26 @@ async fn send(sample: &Sample, ordinal: usize, ctx: &Context, local: &Endpoint) 
         );
     // The logical endpoint supplies the provider label, but the HTTP response
     // comes from loopback. Fix only the generated identity and clock for replay.
+    let texts = ["fixture text".to_owned()];
+    let work = if sample.path == "rerank" {
+        Retrieval::Rerank {
+            query: "fixture query",
+            documents: &texts,
+        }
+    } else {
+        Retrieval::Embedding {
+            inputs: &texts,
+            background: true,
+        }
+    };
     let mut reply = ctx
-        .send(sample.endpoint, Some(sample.model), Some(&key), request)
+        .send(
+            sample.endpoint,
+            Some(sample.model),
+            Some(&key),
+            work,
+            request,
+        )
         .await
         .unwrap();
     let report = reply.receipt.as_mut().unwrap().report.as_mut().unwrap();
@@ -100,7 +113,6 @@ async fn spend_report_samples_match_live_wire_bytes() {
             reporter: Some(reporter.clone()),
             owner: Owner {
                 project_id: Some("pj-spend-sample".into()),
-                agent_id: sample.agent.map(str::to_owned),
             },
         };
         send(sample, ordinal, &context, &endpoint).await;

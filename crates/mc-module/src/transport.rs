@@ -466,7 +466,35 @@ pub struct SharedConsumer {
 impl SharedConsumer {
     #[doc(hidden)]
     pub fn start_spend_reports(&self, reporter: crate::spend::Reporter) {
+        reporter.bind_budget(self.clone());
         tokio::spawn(reporter.drain(self.clone()));
+    }
+
+    async fn spend_call(
+        &self,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, subc_client_rs::CallError> {
+        let consumer = self
+            .get()
+            .await
+            .map_err(|error| subc_client_rs::CallError::NotSent(error.into()))?;
+        RunnerConsumer {
+            consumer,
+            runtime: &self.runtime,
+        }
+        .call(
+            RouteTarget::ManagementSurface {
+                module_id: crate::spend::MODULE.to_owned(),
+            },
+            BindIdentity::new("magic-context", "spend"),
+            body,
+            CallOptions {
+                timeout,
+                ..CallOptions::default()
+            },
+        )
+        .await
     }
 
     /// The connection, made now if no caller has made it yet. Under a daemon
@@ -500,27 +528,7 @@ impl SharedConsumer {
 impl crate::spend::Route for SharedConsumer {
     async fn push(&self, body: Vec<u8>) -> crate::spend::Delivery {
         use crate::spend::Delivery;
-        let Ok(consumer) = self.get().await else {
-            return Delivery::Retry;
-        };
-        let wire = RunnerConsumer {
-            consumer,
-            runtime: &self.runtime,
-        };
-        match wire
-            .call(
-                RouteTarget::ManagementSurface {
-                    module_id: crate::spend::MODULE.to_owned(),
-                },
-                BindIdentity::new("magic-context", "spend"),
-                body,
-                CallOptions {
-                    timeout: crate::spend::PUSH_TIMEOUT,
-                    ..CallOptions::default()
-                },
-            )
-            .await
-        {
+        match self.spend_call(body, crate::spend::PUSH_TIMEOUT).await {
             Ok(bytes) => Delivery::reply(&bytes),
             Err(error)
                 if error
@@ -531,6 +539,33 @@ impl crate::spend::Route for SharedConsumer {
             }
             Err(_) => Delivery::Retry,
         }
+    }
+}
+
+#[async_trait]
+impl crate::spend::BudgetRoute for SharedConsumer {
+    async fn call(
+        &self,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, crate::spend::RouteFailure> {
+        use crate::spend::RouteFailure;
+        self.spend_call(body, timeout).await.map_err(|error| {
+            // Only the daemon's route-open refusal proves there is no tracker.
+            // Installed but down is `target_unavailable` or `module_warming`.
+            if matches!(error.not_sent_cause(), Some(subc_client_rs::NotSentCause::RouteOpenRefused { code })
+                if code == subc_protocol::error_codes::UNKNOWN_MODULE)
+                && error.never_forwarded() == Some(true)
+            {
+                RouteFailure::NotInstalled
+            } else if error.established_refusal().is_some_and(|body| {
+                crate::spend::malformed_card(&body.code, body.detail.as_ref())
+            }) {
+                RouteFailure::MalformedCard
+            } else {
+                RouteFailure::Unavailable
+            }
+        })
     }
 }
 

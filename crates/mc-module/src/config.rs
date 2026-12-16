@@ -645,7 +645,6 @@ impl Loader {
                 reporter: Some(reporter.clone()),
                 owner: crate::spend::Owner {
                     project_id: project_id.map(str::to_owned),
-                    agent_id: None,
                 },
             };
             if let Some(embedding) = &mut settings.embedding {

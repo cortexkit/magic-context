@@ -1,0 +1,13 @@
+{
+  "reply": {
+    "result": {
+      "released": true
+    }
+  },
+  "request": {
+    "method": "budget.release",
+    "params": {
+      "hold_id": "example-hold"
+    }
+  }
+}

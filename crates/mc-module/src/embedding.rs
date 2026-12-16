@@ -103,6 +103,7 @@ pub(crate) enum SearchFailure {
     Unavailable,
     TimedOut,
     Failed,
+    Budget,
 }
 
 pub(crate) fn remote_selected(embedding: &Value) -> bool {
@@ -119,12 +120,6 @@ impl Provider {
     pub(crate) fn set_spend_project(&mut self, project_id: Option<&str>) {
         if let Self::Http(http) = self {
             http.spend.owner.project_id = project_id.map(str::to_owned);
-        }
-    }
-
-    pub(crate) fn set_spend_agent(&mut self, agent_id: Option<&str>) {
-        if let Self::Http(http) = self {
-            http.spend.owner.agent_id = agent_id.map(str::to_owned);
         }
     }
 
@@ -326,6 +321,7 @@ impl Provider {
                 let (vector, timing) = http.embed_search_query_traced(query).await;
                 let vector = vector.ok_or(match timing {
                     "timeout" | "timeout,probe" => SearchFailure::TimedOut,
+                    crate::spend::SKIPPED => SearchFailure::Budget,
                     _ => SearchFailure::Failed,
                 });
                 (vector, timing)
@@ -557,12 +553,7 @@ impl Http {
         cap_input(&mut input, budget);
         let input_type = self.query_input_type.as_ref().or(self.input_type.as_ref());
         let (vectors, outcome) = self
-            .request(
-                vec![input],
-                input_type.map(String::as_str),
-                "search query",
-                timeout,
-            )
+            .request(vec![input], input_type.map(String::as_str), false, timeout)
             .await;
         (
             vectors.and_then(|mut vectors| vectors.swap_remove(0)),
@@ -594,14 +585,9 @@ impl Http {
                 input
             })
             .collect();
-        self.request(
-            inputs,
-            self.input_type.as_deref(),
-            "document",
-            self.fetch_timeout,
-        )
-        .await
-        .0
+        self.request(inputs, self.input_type.as_deref(), true, self.fetch_timeout)
+            .await
+            .0
     }
 
     /// One `/embeddings` request, without redirects or proxies, and a word on
@@ -610,7 +596,7 @@ impl Http {
         &self,
         inputs: Vec<String>,
         input_type: Option<&str>,
-        what: &str,
+        background: bool,
         timeout: Duration,
     ) -> (Option<Vec<Option<Vec<f32>>>>, &'static str) {
         let Some(attempt) = Attempt::claim(&self.circuit) else {
@@ -624,6 +610,11 @@ impl Http {
                 plain
             }
         };
+        let what = if background {
+            "document"
+        } else {
+            "search query"
+        };
         // Bound headers and body together. Dropping this future for caller
         // cancellation only releases the probe; an internal expiry counts once.
         // A vault key's second send (after a 401 and a fresh read) shares
@@ -631,7 +622,10 @@ impl Http {
         let sends = crate::vault::send_with_key(self.api_key.as_ref(), |key| {
             let inputs = &inputs;
             async move {
-                match self.send(inputs, input_type, timeout, key.as_ref()).await {
+                match self
+                    .send(inputs, input_type, timeout, key.as_ref(), background)
+                    .await
+                {
                     Err(RequestFailure::Unauthorized) => Sent::Unauthorized,
                     other => Sent::Answered(other),
                 }
@@ -663,6 +657,7 @@ impl Http {
             Ok(Err(RequestFailure::RateLimited)) => {
                 (None, outcome("rate_limited", "rate_limited,probe"))
             }
+            Ok(Err(RequestFailure::Budget)) => (None, crate::spend::SKIPPED),
             Ok(Err(RequestFailure::Unavailable | RequestFailure::Unauthorized)) => {
                 tracing::warn!(operation = %what, "ck-mc: embedding failed or timed out");
                 attempt.failure();
@@ -684,6 +679,7 @@ impl Http {
         input_type: Option<&str>,
         timeout: Duration,
         key: Option<&KeyInUse>,
+        background: bool,
     ) -> Result<Vec<Option<Vec<f32>>>, RequestFailure> {
         let count = inputs.len();
         let mut body = json!({"model": self.model, "input": inputs});
@@ -711,10 +707,14 @@ impl Http {
                 &self.endpoint,
                 Some(&self.model),
                 self.api_key.as_ref(),
+                crate::spend::Retrieval::Embedding { inputs, background },
                 request.body(body.to_string()),
             )
             .await
-            .map_err(RequestFailure::of)?;
+            .map_err(|error| match error {
+                crate::spend::SendError::Budget => RequestFailure::Budget,
+                crate::spend::SendError::Http(error) => RequestFailure::of(error),
+            })?;
         let status = response.status();
         if status != 200 {
             response.discard();
@@ -745,6 +745,7 @@ impl Http {
 }
 
 enum RequestFailure {
+    Budget,
     RateLimited,
     Unavailable,
     /// HTTP 401: the key was refused. A vault key is read again and the

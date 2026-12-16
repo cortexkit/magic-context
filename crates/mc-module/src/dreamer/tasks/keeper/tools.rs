@@ -338,7 +338,7 @@ impl Attempt {
             }
             embedded.map_err(|_| format!("{name} timed out"))?
         } else {
-            None
+            lab::QueryEmbedding::default()
         };
         if name == "git_read" {
             let request: git::Request = serde_json::from_value(args).map_err(display)?;
@@ -368,6 +368,7 @@ impl Attempt {
             drop(self.admit()?);
             return Ok(reply);
         }
+        let budget_blocked = embedded.budget_blocked;
         let name = name.to_owned();
         let work = tokio::task::spawn_blocking(move || match name.as_str() {
             "submit" => self.submit(args, deadline),
@@ -396,6 +397,7 @@ impl Attempt {
             .await
             .map_err(display)?
             .map_err(display)?
+            .map(|answer| crate::spend::with_notice(answer, budget_blocked))
     }
 
     fn read_until<T>(

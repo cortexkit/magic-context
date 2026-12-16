@@ -1,0 +1,21 @@
+{
+  "reply": {
+    "result": {
+      "decision": "allow",
+      "hold_expires_at_ms": 1767342600000,
+      "hold_id": "example-hold"
+    }
+  },
+  "request": {
+    "method": "budget.verdict",
+    "params": {
+      "card": "never",
+      "credential_id": "apikey:voyage",
+      "est_cost_nanos": 1500,
+      "kind": "embedding",
+      "project_id": "pj-spend-sample",
+      "request_id": "example-embedding"
+    }
+  },
+  "spender_principal": "magic-context"
+}

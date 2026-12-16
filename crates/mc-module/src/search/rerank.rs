@@ -1287,13 +1287,24 @@ pub async fn remote_scores(
                     endpoint,
                     remote.model.as_deref(),
                     remote.api_key.as_ref(),
+                    crate::spend::Retrieval::Rerank {
+                        query,
+                        documents: texts,
+                    },
                     request.body(body.clone()),
                 )
                 .await
             {
                 Ok(response) => response,
-                Err(error) if error.is_timeout() => return Sent::Answered(Err(skipped("timeout"))),
-                Err(_) => return Sent::Answered(Err(skipped("remote_error"))),
+                Err(crate::spend::SendError::Budget) => {
+                    return Sent::Answered(Err(skipped(crate::spend::SKIPPED)))
+                }
+                Err(crate::spend::SendError::Http(error)) if error.is_timeout() => {
+                    return Sent::Answered(Err(skipped("timeout")))
+                }
+                Err(crate::spend::SendError::Http(_)) => {
+                    return Sent::Answered(Err(skipped("remote_error")))
+                }
             };
             let status = response.status();
             if status == 401 {

@@ -4,6 +4,55 @@ use crate::search::rerank;
 const METAL: &str = "gte-reranker-modernbert-base-metal";
 
 #[tokio::test]
+async fn budget_refused_lab_searches_return_words_without_a_paid_rerank() {
+    use crate::embedding::circuit_tests::Endpoint;
+    use crate::spend::tests::verdicts::{tracker, Answer, REFUSE};
+    let endpoint = Endpoint::hanging().await;
+    let reporter = crate::spend::Reporter::default();
+    let mut verdicts = tracker(
+        &reporter,
+        [
+            Answer::Reply(REFUSE),
+            Answer::Reply(REFUSE),
+            Answer::Reply(REFUSE),
+        ],
+    );
+    let (embedding, rerank) = crate::spend::tests::configured(&endpoint, &reporter, true).await;
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec_value();
+    spec["tools"] = json!(["history_search", "memory_search"]);
+    let mut lab = Lab::load(fixture.start(&spec).await.unwrap(), Some(embedding)).unwrap();
+    lab.ranking = ranking::Runtime::new(Arc::new(Client::new(&[], &[])), rerank);
+    let lab = Arc::new(lab);
+    let query = json!({"query": "how does sharedterm work here"});
+    for (tool, token) in [
+        ("memory_search", "id=7"),
+        ("history_search", "indexed project message"),
+    ] {
+        let output = lab.clone().tool(tool, query.clone()).await.unwrap();
+        assert!(output.contains(token), "{output}");
+        assert_eq!(output.matches(crate::spend::NOTICE).count(), 1, "{output}");
+        assert_eq!(verdicts.try_recv().unwrap()["params"]["kind"], "embedding");
+    }
+    assert!(
+        verdicts.try_recv().is_err(),
+        "embedding refusal must skip reranking"
+    );
+    let mut lab = Arc::try_unwrap(lab).ok().unwrap();
+    lab.embedding = None;
+    let output = Arc::new(lab).tool("history_search", query).await.unwrap();
+    assert!(output.contains("indexed project message"), "{output}");
+    assert_eq!(output.matches(crate::spend::NOTICE).count(), 1, "{output}");
+    assert_eq!(verdicts.try_recv().unwrap()["params"]["kind"], "search");
+    assert_eq!(
+        endpoint
+            .connections
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+#[tokio::test]
 async fn lab_history_scores_prose_groups_and_logs_group_local_fallbacks() {
     const QUERY: &str = "How does sharedterm work here?";
     const CUDA: &str = "gte-reranker-modernbert-base-cuda";

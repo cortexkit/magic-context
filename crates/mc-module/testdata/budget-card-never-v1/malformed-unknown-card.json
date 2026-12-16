@@ -1,0 +1,21 @@
+{
+  "reply": {
+    "code": "malformed",
+    "detail": {
+      "field": "card"
+    },
+    "message": "Malformed budget request"
+  },
+  "request": {
+    "method": "budget.verdict",
+    "params": {
+      "card": "later",
+      "credential_id": "apikey:voyage",
+      "est_cost_nanos": 15000000,
+      "kind": "embedding",
+      "project_id": "pj-spend-sample",
+      "request_id": "example-invalid-embedding"
+    }
+  },
+  "spender_principal": "magic-context"
+}
