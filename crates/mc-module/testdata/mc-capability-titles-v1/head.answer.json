@@ -24,9 +24,9 @@
       "title": "Session notes"
     }
   },
-  "catalog_digest": "850ccf83175af6501f429c0dd9013c916f691962bb3ff091ae96265be92528d8",
+  "catalog_digest": "8e52e43299f5ba2cb9ccd47a027a35077599ac28fa250413a39251a57e7054ed",
   "composition_digest": "c7dd640f65180d13af85feec11f66b90b7a184ef351485c4e68c7b974be5cb1c",
-  "generation": "850ccf83175af6501f429c0dd9013c916f691962bb3ff091ae96265be92528d8",
+  "generation": "8e52e43299f5ba2cb9ccd47a027a35077599ac28fa250413a39251a57e7054ed",
   "system_text": {
     "composition_digest": "c7dd640f65180d13af85feec11f66b90b7a184ef351485c4e68c7b974be5cb1c",
     "item_digest": "d8f6f5d3884833c00c2c9f219a3b9155884cbb7b174847402821c3022a123428",
@@ -105,6 +105,10 @@
         },
         "type": "object"
       },
+      "modes": [
+        "classic",
+        "codemode"
+      ],
       "name": "ctx_expand",
       "read_only": true,
       "result_ops": [
@@ -177,6 +181,10 @@
         ],
         "type": "object"
       },
+      "modes": [
+        "classic",
+        "codemode"
+      ],
       "name": "ctx_note",
       "result_ops": [
         "prepend",
@@ -244,6 +252,10 @@
         ],
         "type": "object"
       },
+      "modes": [
+        "classic",
+        "codemode"
+      ],
       "name": "ctx_memory",
       "result_ops": [
         "prepend",
@@ -293,6 +305,10 @@
         },
         "type": "object"
       },
+      "modes": [
+        "classic",
+        "codemode"
+      ],
       "name": "ctx_search",
       "read_only": true,
       "result_ops": [

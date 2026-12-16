@@ -1,8 +1,8 @@
 //! `tool.catalog` and `role.describe` against pinned payloads.
 //!
-//! `src/catalog/fixtures/tool-catalog/` holds the exact bytes the module must serve
-//! for each example request under `config.json` (prompt surface, tool enablement,
-//! and guidance feature flags), and
+//! `src/catalog/fixtures/tool-catalog/` pins the classic catalog bytes for each
+//! example request under `config.json` (prompt surface, tool enablement, and
+//! guidance feature flags), independently of the codemode opt-in metadata, and
 //! `testdata/tool-catalog-guidance-matrix.json` the digest of every guidance text
 //! for every combination of config inputs. Both are written by
 //! `crates/mc-module/gen/gen-tool-catalog.ts` from the same shared definition
@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use cortexkit_role_tool_provider::{
-    catalog::{check_capability_guides, CatalogAnswer},
-    check_capability_tag,
+    catalog::{check_capability_guides, check_modes, CatalogAnswer},
+    check_capability_tag, CallMode,
 };
 
 use serde_json::{json, Value};
@@ -231,7 +231,7 @@ fn examples() -> Vec<(String, Value, Vec<u8>)> {
 }
 
 #[test]
-fn every_example_request_gets_exactly_the_pinned_answer_bytes() {
+fn every_example_request_preserves_pinned_bytes_except_codemode_metadata() {
     let config = example_catalog_config();
     let examples = examples();
     assert_eq!(examples.len(), 12, "the fixture pins twelve examples");
@@ -240,6 +240,29 @@ fn every_example_request_gets_exactly_the_pinned_answer_bytes() {
             .unwrap_or_else(|error| panic!("{name}: {error:?}"));
         let answer: CatalogAnswer = serde_json::from_slice(&actual).unwrap();
         check_capability_guides(&answer).unwrap_or_else(|error| panic!("{name}: {error}"));
+        for tool in &answer.tools {
+            check_modes(tool).unwrap();
+            let expected = match tool.name.as_str() {
+                "ctx_expand" | "ctx_search" | "ctx_memory" | "ctx_note" => {
+                    Some(vec![CallMode::Classic, CallMode::Codemode])
+                }
+                _ => None,
+            };
+            assert_eq!(tool.modes, expected, "{name}: {}", tool.name);
+        }
+        if request["digest_only"] == true {
+            let mut full_request = request.clone();
+            full_request.as_object_mut().unwrap().remove("digest_only");
+            let full = tool_catalog::catalog_answer(&full_request, &config).unwrap();
+            assert_eq!(answer.catalog_digest, full["catalog_digest"]);
+            let classic: Value = serde_json::from_slice(&without_modes(full)).unwrap();
+            assert_eq!(
+                serde_jcs::to_vec(&json!({"catalog_digest": classic["catalog_digest"], "generation": classic["generation"]})).unwrap(),
+                expected
+            );
+            continue;
+        }
+        let actual = without_modes(serde_json::from_slice(&actual).unwrap());
         assert!(
             actual == expected,
             "{name}: served\n{}\npinned\n{}",
@@ -247,6 +270,20 @@ fn every_example_request_gets_exactly_the_pinned_answer_bytes() {
             String::from_utf8_lossy(&expected)
         );
     }
+}
+
+fn without_modes(mut catalog: Value) -> Vec<u8> {
+    let fields = catalog.as_object_mut().unwrap();
+    let digest = fields.remove("catalog_digest").unwrap();
+    assert_eq!(fields.remove("generation").unwrap(), digest);
+    assert_eq!(sha256_hex(&serde_jcs::to_vec(fields).unwrap()), digest);
+    for tool in fields.get_mut("tools").unwrap().as_array_mut().unwrap() {
+        tool.as_object_mut().unwrap().remove("modes");
+    }
+    let digest = sha256_hex(&serde_jcs::to_vec(fields).unwrap());
+    fields.insert("catalog_digest".into(), json!(digest));
+    fields.insert("generation".into(), json!(digest));
+    serde_jcs::to_vec(fields).unwrap()
 }
 
 #[test]
@@ -668,9 +705,8 @@ fn plain_preflight_answer_bytes_stay_pinned() {
     let request = json!({"preset": "head", "params": {}});
     let expected = std::fs::read(examples_dir().join("preflight.answer.jcs")).unwrap();
     let actual = tool_catalog::catalog_answer_bytes(&request, &example_catalog_config()).unwrap();
-    assert_eq!(actual, expected);
     let answer: Value = serde_json::from_slice(&actual).unwrap();
-    assert_eq!(answer["catalog_digest"], answer["generation"]);
+    assert_eq!(without_modes(answer), expected);
 }
 
 #[test]

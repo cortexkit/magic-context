@@ -1203,6 +1203,13 @@ mod pin_tests {
     }
 }
 
+pub(crate) fn serves_codemode(name: &str) -> bool {
+    matches!(
+        name,
+        "ctx_expand" | "ctx_search" | "ctx_memory" | "ctx_note"
+    )
+}
+
 fn catalog_tool(
     tool: &ToolDefinition,
     surface: Surface,
@@ -1280,6 +1287,10 @@ fn catalog_tool(
         "description": description,
         "input_schema": schema,
     });
+    if serves_codemode(&tool.name) {
+        use cortexkit_role_tool_provider::CallMode;
+        entry["modes"] = json!([CallMode::Classic, CallMode::Codemode]);
+    }
     // The role sends the mark only as `true`; an unmarked tool omits it.
     if tool.read_only {
         entry["read_only"] = Value::Bool(true);

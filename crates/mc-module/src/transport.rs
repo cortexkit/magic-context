@@ -30,15 +30,15 @@ use step::subscription::{
     Declaration, DeclareRequest, DeclaredSubscription, Hook, OnUnavailable, Op,
 };
 use subc_client_rs::{
-    async_trait, BindDecision, CallOptions, ConsumerOptions, HandlerOutcome, ModuleHandler,
-    RequestCtx, RouteBindRequest, SubcConsumer,
+    async_trait, BindDecision, CallMode, CallOptions, ConsumerOptions, HandlerOutcome,
+    ModuleHandler, RequestCtx, RouteBindRequest, RouteHandle, SubcConsumer,
 };
 use subc_protocol::manifest::{
     CapabilityDeclarations, Concurrency, ConsumerRole, ExecutionMode, IdentityScope,
     LaunchNonceSource, ModuleManifest, OperationDelivery, ProviderRole, Tool,
 };
 use subc_protocol::provider_declarations::ProviderDeclarations;
-use subc_protocol::scope::ScopeSelector;
+use subc_protocol::scope::{ParentState, ScopeKind, ScopeParent, ScopeSelector, ScopeStamp};
 use subc_protocol::tool_call::ToolCallRequest;
 use subc_protocol::Principal;
 use subc_protocol::{BindIdentity, RouteTarget};
@@ -324,6 +324,7 @@ fn build_manifest(
         // into no plan: no tools, no compaction, no `pre_user` hook.
         cortexkit_role_tool_provider::PROVIDES.to_owned(),
         cortexkit_role_tool_provider::STOP_SESSION_V1.to_owned(),
+        subc_protocol::call_mode::CALL_MODES_CAPABILITY.to_owned(),
         step::PROVIDES.to_owned(),
         subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_owned(),
         subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_owned(),
@@ -446,6 +447,8 @@ pub struct SubcRunnerClient {
     child_call_replies: std::collections::BTreeMap<&'static str, Value>,
     #[cfg(test)]
     pub(crate) test_runner_send: Option<Box<TestRunnerSend>>,
+    #[cfg(test)]
+    test_runner_entries: Option<(SessionRef, ReadPage)>,
     #[cfg(test)]
     captured_catalogs: Option<Arc<std::sync::Mutex<Vec<Vec<u8>>>>>,
     #[cfg(test)]
@@ -624,6 +627,8 @@ impl SubcRunnerClient {
             child_call_replies: Default::default(),
             #[cfg(test)]
             test_runner_send: None,
+            #[cfg(test)]
+            test_runner_entries: None,
             #[cfg(test)]
             captured_catalogs: None,
             #[cfg(test)]
@@ -1359,6 +1364,12 @@ impl RunnerClient for SubcRunnerClient {
         session: &SessionRef,
         request: ReadRequest,
     ) -> Result<ReadPage, ClientError> {
+        #[cfg(test)]
+        if let Some((key, page)) = &self.test_runner_entries {
+            if session == key {
+                return Ok(page.clone());
+            }
+        }
         let reply = self
             .call_raw(
                 session,
@@ -2239,6 +2250,8 @@ pub struct Handler {
     bus: Option<Arc<crate::bus::Bus>>,
     /// Every bound route, by channel: what the daemon said about it at bind.
     bound: Mutex<HashMap<u16, Bound>>,
+    /// Run routes and the classic head tool routes that can authorize them.
+    program_routes: Mutex<HashMap<u16, ProgramBinding>>,
     app_bound: Mutex<HashMap<u16, AppCaller>>,
     app_refusals: AppRefusalLog,
     command_bound: Mutex<HashMap<u16, Principal>>,
@@ -2276,6 +2289,28 @@ pub struct Handler {
 struct FlowRoute {
     principal: Option<Principal>,
     scope: Option<subc_protocol::scope::ScopeStamp>,
+}
+
+struct ProgramBinding {
+    handle: RouteHandle,
+    kind: ProgramRoute,
+}
+
+enum ProgramRoute {
+    Head {
+        scope: ScopeParent,
+        route: Box<Route>,
+        live: bool,
+    },
+    Run(Arc<ScopeStamp>),
+}
+
+fn codemode_chat_unavailable(reason: &'static str) -> Refusal {
+    Refusal::new(
+        "codemode_chat_unavailable",
+        "The program cannot use the head chat's Magic Context tools.",
+        Some(json!({"reason": reason})),
+    )
 }
 
 /// Who a route's answers go to, recorded at bind so a slow answer can be
@@ -3023,6 +3058,7 @@ impl Handler {
             module,
             bus: None,
             bound: Mutex::default(),
+            program_routes: Mutex::default(),
             app_bound: Mutex::default(),
             app_refusals: AppRefusalLog::default(),
             command_bound: Mutex::default(),
@@ -3386,7 +3422,7 @@ impl Handler {
         arrived: Instant,
         handle: Option<&subc_client_rs::ModuleHandle>,
     ) -> Result<Vec<u8>, Refusal> {
-        self.dispatch_at_with_timing(channel, body, arrived, handle, &mut None)
+        self.dispatch_at_with_timing(channel, body, arrived, handle, None, &mut None)
             .await
     }
 
@@ -3398,8 +3434,24 @@ impl Handler {
         body: &[u8],
         arrived: Instant,
         handle: Option<&subc_client_rs::ModuleHandle>,
+        request_route: Option<RouteHandle>,
         keeper_read: &mut Option<Arc<KeeperReadTiming>>,
     ) -> Result<Vec<u8>, Refusal> {
+        let run = self
+            .program_routes
+            .lock()
+            .expect("program routes")
+            .get(&channel)
+            .and_then(|binding| match &binding.kind {
+                ProgramRoute::Run(scope) => Some((binding.handle, Arc::clone(scope))),
+                ProgramRoute::Head { .. } => None,
+            });
+        if let Some((bound_handle, stamp)) = run {
+            if request_route.is_some_and(|handle| handle != bound_handle) {
+                return Err(codemode_chat_unavailable("route_changed"));
+            }
+            return self.codemode_tool(&stamp, body, arrived).await;
+        }
         // Every route was checked at bind (`on_bind`): one known role, and a
         // bound session unless it is a module-level hook or tool route, which
         // answers discovery only.
@@ -3618,6 +3670,81 @@ impl Handler {
         if let Some(answer) = self.role_op(route, &call, handle).await {
             return answer;
         }
+        self.session_tool(route, call, body, arrived).await
+    }
+
+    async fn codemode_tool(
+        &self,
+        stamp: &ScopeStamp,
+        body: &[u8],
+        arrived: Instant,
+    ) -> Result<Vec<u8>, Refusal> {
+        let call = tool_call(body);
+        tracing::info!(
+            tool = call.as_ref().map_or("(invalid request)", |call| &call.name),
+            agent_id = stamp.attributes.agent_id.as_deref().unwrap_or(""),
+            run_id = stamp.attributes.run_id.as_deref().unwrap_or(""),
+            call_mode = "codemode",
+            "ck-mc: codemode tool call"
+        );
+        let call = call?;
+        if !crate::catalog::serves_codemode(&call.name) {
+            return Err(Refusal::new(
+                "call_mode_unsupported",
+                "This tool is not available in codemode.",
+                Some(json!({"tool": call.name, "mode": "codemode"})),
+            ));
+        }
+        let route = self.resolve_program_chat(stamp)?;
+        self.session_tool(&route, call, body, arrived).await
+    }
+
+    fn resolve_program_chat(&self, stamp: &ScopeStamp) -> Result<Route, Refusal> {
+        let parent = match stamp.parent_state {
+            Some(ParentState::Linked) => stamp.parent.as_ref(),
+            Some(ParentState::Pending) => return Err(codemode_chat_unavailable("parent_pending")),
+            Some(ParentState::Ended) => return Err(codemode_chat_unavailable("parent_ended")),
+            _ => None,
+        }
+        .ok_or_else(|| codemode_chat_unavailable("parent_unlinked"))?;
+        if !stamp.owner_authorized || !stamp.attributes.delegates {
+            return Err(codemode_chat_unavailable("not_delegated"));
+        }
+        let bindings = self.program_routes.lock().expect("program routes");
+        // The link only names a scope. The live head route, at exactly the
+        // stamped epoch, supplies all of the chat's access context.
+        let mut heads = bindings.values().filter_map(|binding| match &binding.kind {
+            ProgramRoute::Head {
+                scope,
+                route,
+                live: true,
+            } if scope == parent => Some(route.as_ref()),
+            _ => None,
+        });
+        let head = heads
+            .next()
+            .ok_or_else(|| codemode_chat_unavailable("no_head_route"))?;
+        if heads.any(|route| route != head) {
+            return Err(codemode_chat_unavailable("ambiguous_head"));
+        }
+        let agent = stamp
+            .attributes
+            .agent_id
+            .as_deref()
+            .filter(|id| !id.is_empty());
+        if agent.is_none() || head.agent_id.as_deref() != agent {
+            return Err(codemode_chat_unavailable("agent_mismatch"));
+        }
+        Ok(head.clone())
+    }
+
+    async fn session_tool(
+        &self,
+        route: &Route,
+        call: ToolCallRequest,
+        body: &[u8],
+        arrived: Instant,
+    ) -> Result<Vec<u8>, Refusal> {
         // A tool call acts on the session its route is bound to; a route
         // bound to no session answers the catalog only.
         if route.session.harness == MODULE_LEVEL_HARNESS {
@@ -4077,13 +4204,12 @@ impl ModuleHandler for Handler {
         }
     }
 
-    /// Record who opened the route and for which session. Only a module the
-    /// daemon attests can open one: the runner's identity is the attested
-    /// module, the session is the route's bind identity, and the project is
-    /// the scope stamp's, so nothing that decides whose data a call reaches
-    /// comes from the caller's own words.
+    /// Record the daemon's bind before serving anything from the route. A
+    /// classic session route takes the attested runner and bound session;
+    /// a program route takes no chat identity from its opener.
     async fn on_bind(&self, request: &RouteBindRequest) -> BindDecision {
-        let session = (request.identity.harness != MODULE_LEVEL_HARNESS
+        let session = (request.call_mode != CallMode::Codemode
+            && request.identity.harness != MODULE_LEVEL_HARNESS
             && !request.identity.session.is_empty())
         .then(|| request.identity.session.clone());
         let caller = match &request.principal {
@@ -4097,6 +4223,10 @@ impl ModuleHandler for Handler {
         self.bound
             .lock()
             .expect("bound routes")
+            .remove(&request.handle.channel);
+        self.program_routes
+            .lock()
+            .expect("program routes")
             .remove(&request.handle.channel);
         self.app_bound
             .lock()
@@ -4143,6 +4273,16 @@ impl ModuleHandler for Handler {
             .lock()
             .expect("flow routes")
             .remove(&request.handle.channel);
+        match &request.call_mode {
+            CallMode::Unknown(mode) => {
+                return BindDecision::reject(
+                    "unknown_call_mode",
+                    format!("Unknown call mode {mode:?}."),
+                );
+            }
+            CallMode::Codemode => return self.bind_program(request),
+            CallMode::Classic | CallMode::Flow => {}
+        }
         // A route to the catalog consumer service is judged by its caller
         // alone, Entorhinal, and reaches the two consumer operations and
         // nothing else.
@@ -4205,7 +4345,9 @@ impl ModuleHandler for Handler {
         // Then: a route bound under a flow's scope reaches the flow
         // operations and nothing else, on any surface, so it is never judged
         // as a runner's, an app's or a command caller's route.
-        if crate::docs_proposals::flow::flow_scoped(request.scope.as_ref()) {
+        if request.call_mode == CallMode::Flow
+            || crate::docs_proposals::flow::flow_scoped(request.scope.as_ref())
+        {
             self.flow_bound.lock().expect("flow routes").insert(
                 request.handle.channel,
                 FlowRoute {
@@ -4416,6 +4558,28 @@ impl ModuleHandler for Handler {
             matches!(&scope.owner,
             Principal::Reserved { module_id } if module_id == crate::MODULE_ID)
         });
+        let classic_chat = role == RouteRole::Tools
+            && request.call_mode == CallMode::Classic
+            && route.session.harness != MODULE_LEVEL_HARNESS
+            && !route.session.session.is_empty();
+        if let Some(scope) = request
+            .scope
+            .as_ref()
+            .filter(|scope| classic_chat && scope.kind == ScopeKind::Head && scope.owner_authorized)
+        {
+            let scope = ScopeParent::new(scope.owner.clone(), &scope.scope_ref, scope.scope_epoch);
+            self.program_routes.lock().expect("program routes").insert(
+                request.handle.channel,
+                ProgramBinding {
+                    handle: request.handle,
+                    kind: ProgramRoute::Head {
+                        scope,
+                        route: Box::new(route.clone()),
+                        live: false,
+                    },
+                },
+            );
+        }
         self.bound.lock().expect("bound routes").insert(
             request.handle.channel,
             Bound {
@@ -4425,6 +4589,40 @@ impl ModuleHandler for Handler {
             },
         );
         BindDecision::accept()
+    }
+
+    async fn on_bound(&self, handle: &RouteHandle) {
+        if let Some(ProgramBinding {
+            kind: ProgramRoute::Head { live, .. },
+            ..
+        }) = self
+            .program_routes
+            .lock()
+            .expect("program routes")
+            .get_mut(&handle.channel)
+            .filter(|binding| binding.handle == *handle)
+        {
+            *live = true;
+        }
+    }
+
+    async fn on_route_gone(&self, handle: &RouteHandle) {
+        let mut routes = self.program_routes.lock().expect("program routes");
+        if routes
+            .get(&handle.channel)
+            .is_some_and(|binding| binding.handle == *handle)
+        {
+            routes.remove(&handle.channel);
+        }
+    }
+
+    async fn check_resume(
+        &self,
+        _handle: &subc_client_rs::ModuleHandle,
+    ) -> Result<(), subc_client_rs::ResumeRefused> {
+        // A new daemon connection has no live routes from the old connection.
+        self.program_routes.lock().expect("program routes").clear();
+        Ok(())
     }
 
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
@@ -4457,6 +4655,39 @@ impl ModuleHandler for Handler {
 }
 
 impl Handler {
+    fn bind_program(&self, request: &RouteBindRequest) -> BindDecision {
+        if !matches!(&request.target, RouteTarget::ToolProvider { module_id } if module_id == crate::MODULE_ID)
+            || !matches!(
+                RouteRole::declared(request.role_versions.as_ref()),
+                Some(RouteRole::Tools | RouteRole::Discovery)
+            )
+            || !matches!(&request.principal, Some(Principal::Reserved { module_id }) if module_id == "basal")
+        {
+            return BindDecision::reject(
+                "codemode_route_not_admitted",
+                "Only the attested program carrier may open a codemode tool route.",
+            );
+        }
+        let Some(stamp) = request.scope.as_ref().filter(|scope| {
+            scope.kind == ScopeKind::Ephemeral
+                && matches!(&scope.owner, Principal::Reserved { module_id } if module_id == "prefrontal")
+                && scope.attributes.run_id.as_ref().is_some_and(|id| !id.is_empty())
+        }) else {
+            return BindDecision::reject(
+                "codemode_route_not_admitted",
+                "A codemode tool route needs a daemon-stamped program scope.",
+            );
+        };
+        self.program_routes.lock().expect("program routes").insert(
+            request.handle.channel,
+            ProgramBinding {
+                handle: request.handle,
+                kind: ProgramRoute::Run(Arc::new(stamp.clone())),
+            },
+        );
+        BindDecision::accept()
+    }
+
     async fn chat_erase(&self, channel: u16, body: &[u8]) -> Option<HandlerOutcome> {
         if crate::user_commands::method(body).as_deref() != Some(crate::module::chat_erase::METHOD)
         {
@@ -4655,6 +4886,7 @@ impl Handler {
                 body,
                 arrived,
                 Some(&ctx.module_handle()),
+                Some(ctx.route_handle()),
                 keeper_read,
             )
             .await
@@ -4775,6 +5007,10 @@ fn may_have_arrived(outcome_unknown: bool, never_forwarded: Option<bool>) -> boo
 #[cfg(test)]
 #[path = "transport_lifecycle_tests.rs"]
 mod lifecycle_tests;
+
+#[cfg(test)]
+#[path = "transport_codemode_tests.rs"]
+mod codemode_tests;
 
 #[cfg(test)]
 #[path = "transport_stop_session_tests.rs"]
@@ -6184,6 +6420,9 @@ mod flow_tests {
             BindIdentity::new("flow", "flow-docs"),
         );
         request.principal = Some(principal);
+        if scope.attributes.run_id.is_none() {
+            request.call_mode = CallMode::Flow;
+        }
         request.scope = Some(scope);
         request.role_versions = role.map(|(name, version)| {
             std::collections::BTreeMap::from([(name.to_owned(), version.to_owned())])
