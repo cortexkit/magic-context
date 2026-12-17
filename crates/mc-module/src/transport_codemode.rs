@@ -100,7 +100,29 @@ impl Handler {
                 Some(json!({"tool": call.name, "mode": "codemode"})),
             ));
         }
-        let route = self.resolve_program_chat(stamp)?;
+        let route = self.resolve_program_chat(stamp).inspect_err(|refusal| {
+            // The caller sees only the code; the reason and the stamp facts
+            // it rests on are what an operator needs to find the gap.
+            let reason = refusal
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            tracing::warn!(
+                target: "mc_module::transport",
+                reason,
+                tool = call.name.as_str(),
+                run_id = stamp.attributes.run_id.as_deref().unwrap_or(""),
+                agent_id = stamp.attributes.agent_id.as_deref().unwrap_or(""),
+                parent_state = ?stamp.parent_state,
+                parent = ?stamp.parent,
+                owner_authorized = stamp.owner_authorized,
+                delegates = stamp.attributes.delegates,
+                head_scopes = ?self.live_head_scopes(),
+                "ck-mc: codemode call has no usable head chat"
+            );
+        })?;
         if discovery_op || role == RouteRole::Discovery {
             return self.discovery_call(&route, &call, handle).await;
         }
@@ -144,6 +166,21 @@ impl Handler {
             return Err(codemode_chat_unavailable("agent_mismatch"));
         }
         Ok(head.clone())
+    }
+
+    /// The head scopes a program can be linked to right now, for the refusal log.
+    fn live_head_scopes(&self) -> Vec<String> {
+        self.program_routes
+            .lock()
+            .expect("program routes")
+            .values()
+            .filter_map(|binding| match &binding.kind {
+                ProgramRoute::Head {
+                    scope, live: true, ..
+                } => Some(format!("{scope:?}")),
+                _ => None,
+            })
+            .collect()
     }
 }
 

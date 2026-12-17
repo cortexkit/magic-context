@@ -2990,6 +2990,7 @@ const TEMPLATE_DATA = [
 "[magic-context] Synapse shadow query failed:",
 "[magic-context] Synapse shadow write failed:",
 "[magic-context] v2 usage subscription failed",
+"ck-mc: codemode call has no usable head chat",
 "ck-mc: dreamer: rechecking a due slot failed",
 "ck-mc: dreamer: skipped a task for its owner",
 "ck-mc: entorhinal changes: watching a marker",
