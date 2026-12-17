@@ -126,6 +126,12 @@ impl Handler {
         if discovery_op || role == RouteRole::Discovery {
             return self.discovery_call(&route, &call, handle).await;
         }
+        // The program host (Prefrontal) links runs to the head chat without
+        // granting agent authority. A link lets programs read the head agent's
+        // memories and notes; changing them requires both delegation facts.
+        if !(stamp.owner_authorized && stamp.attributes.delegates) {
+            require_program_read(&call)?;
+        }
         self.session_tool(&route, call, body, arrived).await
     }
 
@@ -137,9 +143,6 @@ impl Handler {
             _ => None,
         }
         .ok_or_else(|| codemode_chat_unavailable("parent_unlinked"))?;
-        if !stamp.owner_authorized || !stamp.attributes.delegates {
-            return Err(codemode_chat_unavailable("not_delegated"));
-        }
         let bindings = self.program_routes.lock().expect("program routes");
         // The link only names a scope. The live head route, at exactly the
         // stamped epoch, supplies all of the chat's access context.
@@ -182,6 +185,23 @@ impl Handler {
             })
             .collect()
     }
+}
+
+fn require_program_read(call: &ToolCallRequest) -> Result<(), Refusal> {
+    let (action, read_action) = match call.name.as_str() {
+        "ctx_expand" | "ctx_search" => return Ok(()),
+        "ctx_memory" => (crate::memory_tool::action(&call.arguments), Some("get")),
+        "ctx_note" => (crate::notes::action(&call.arguments), Some("read")),
+        _ => ("", None),
+    };
+    if Some(action) == read_action {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        "codemode_read_only",
+        "Programs can only read Magic Context. Call this tool directly to change memories or notes.",
+        Some(json!({"tool": call.name, "action": action})),
+    ))
 }
 
 fn codemode_chat_unavailable(reason: &'static str) -> Refusal {

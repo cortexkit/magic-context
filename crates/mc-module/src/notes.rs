@@ -243,20 +243,25 @@ fn text<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
 }
 
 /// The action a `ctx_note` call asks for.
-fn action(args: &Map<String, Value>) -> String {
-    match args.get("action").and_then(Value::as_str) {
-        Some(action @ ("write" | "read" | "update" | "dismiss")) => action.to_owned(),
-        Some(_) => "read".into(),
+pub(crate) fn action(input: &Value) -> &str {
+    match input.get("action").and_then(Value::as_str) {
+        Some(action @ ("write" | "read" | "update" | "dismiss")) => action,
+        Some(_) => "read",
         // Models that fill every field send an empty content on a read.
-        None if text(args, "content").is_some() => "write".into(),
-        None => "read".into(),
+        None if input
+            .as_object()
+            .and_then(|args| text(args, "content"))
+            .is_some() =>
+        {
+            "write"
+        }
+        None => "read",
     }
 }
 
 /// Whether a `ctx_note` call asks to change notes, not only read them.
 pub(crate) fn writes(input: &Value) -> bool {
-    let empty = Map::new();
-    action(input.as_object().unwrap_or(&empty)) != "read"
+    action(input) != "read"
 }
 
 /// Run one `ctx_note` call. `anchor` is the number of the newest message, if
@@ -270,16 +275,16 @@ pub fn run(
 ) -> Result<String, String> {
     let empty = Map::new();
     let args = input.as_object().unwrap_or(&empty);
-    let action = action(args);
+    let action = action(input);
     let listed = args.get("note_ids").and_then(Value::as_array).map(Vec::len);
-    let targeted = match action.as_str() {
-        "dismiss" | "update" => Some(note_ids(&action, args.get("note_ids"))?),
+    let targeted = match action {
+        "dismiss" | "update" => Some(note_ids(action, args.get("note_ids"))?),
         "read" if listed.is_some_and(|count| count > 0) => {
-            Some(note_ids(&action, args.get("note_ids"))?)
+            Some(note_ids(action, args.get("note_ids"))?)
         }
         _ => None,
     };
-    match action.as_str() {
+    match action {
         "write" => {
             let content = text(args, "content")
                 .ok_or("Error: 'content' is required when action is 'write'.")?;

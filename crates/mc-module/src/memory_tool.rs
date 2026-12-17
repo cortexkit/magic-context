@@ -261,6 +261,10 @@ pub(crate) fn call(
     call_with_keeper(conn, who, input, ordinal, &Default::default(), None)
 }
 
+pub(crate) fn action(input: &Value) -> &str {
+    input.get("action").and_then(Value::as_str).unwrap_or("")
+}
+
 pub(crate) fn call_with_keeper(
     conn: &mut Connection,
     who: &Writer,
@@ -270,7 +274,7 @@ pub(crate) fn call_with_keeper(
     keeper: Option<&proposals::Policy<'_>>,
 ) -> Result<Reply, String> {
     let store = |error: rusqlite::Error| error.to_string();
-    let action = input.get("action").and_then(Value::as_str).unwrap_or("");
+    let action = action(input);
     match action {
         "write" => {
             let content = text(input, "content")

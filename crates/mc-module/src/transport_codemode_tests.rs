@@ -40,24 +40,22 @@ fn head(channel: u16, epoch: u64, session: &str, agent: Option<&str>) -> RouteBi
 }
 
 fn run(epoch: u64, state: ParentState, agent: Option<&str>) -> RouteBindRequest {
-    tool_bind(RUN, "basal", "harness-decoy", "session-decoy").with_scope(
-        ScopeStamp::new(reserved("prefrontal"), "program", 4, ScopeKind::Ephemeral)
-            .with_parent(Some(ScopeParent::new(
-                reserved("prefrontal"),
-                "head",
-                epoch,
-            )))
-            .with_parent_state(Some(state))
-            .with_project_id(Some("project-decoy".into()))
-            .with_workdir(Some("/fixture/decoy".into()))
-            .with_owner_authorized(true)
-            .with_attributes(
-                ScopeAttributes::new()
-                    .with_agent_id(agent.map(str::to_owned))
-                    .with_run_id(Some("run-one".into()))
-                    .with_delegates(true),
-            ),
-    )
+    tool_bind(RUN, "basal", "harness-decoy", "session-decoy")
+        .with_call_mode(CallMode::Codemode)
+        .with_scope(
+            ScopeStamp::new(reserved("prefrontal"), "program", 4, ScopeKind::Ephemeral)
+                .with_parent(Some(ScopeParent::new(
+                    reserved("prefrontal"),
+                    "head",
+                    epoch,
+                )))
+                .with_parent_state(Some(state))
+                .with_attributes(
+                    ScopeAttributes::new()
+                        .with_agent_id(agent.map(str::to_owned))
+                        .with_run_id(Some("run-one".into())),
+                ),
+        )
 }
 
 struct Fixture {
@@ -130,6 +128,14 @@ impl Fixture {
             .map(|body| serde_json::from_slice(&body).unwrap())
     }
 
+    fn store_changes(&self) -> u64 {
+        self.handler
+            .module
+            .store_db()
+            .unwrap()
+            .with_connection(|conn| conn.total_changes())
+    }
+
     async fn refusal(&self, name: &str, tool: &str, code: &str, detail: Value) {
         // A body field cannot stand in for the agent the daemon stamped.
         let arguments = json!({"query": "fixture", "agent_id": AGENT});
@@ -148,7 +154,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn every_program_tool_answers_for_the_parent_chat_not_the_bind_identity() {
+async fn non_delegating_program_reads_from_the_parent_chat_not_the_bind_identity() {
     let f = Fixture::open(true);
     // The run can bind first; the chat's current classic route is required
     // when the call arrives, not when Basal opens the program's route.
@@ -305,14 +311,17 @@ async fn refuses_run_without_a_matching_live_head_route() {
 }
 
 #[tokio::test]
-async fn refuses_pending_and_ended_parent_links() {
+async fn refuses_pending_ended_and_unlinked_parents() {
     let f = Fixture::new();
-    f.bind(&head(HEAD, 1, "session-one", Some(AGENT))).await;
+    f.bind(&head(HEAD, 1, HEAD_CHAT, Some(AGENT))).await;
     for (state, reason) in [
-        (ParentState::Pending, "parent_pending"),
-        (ParentState::Ended, "parent_ended"),
+        (Some(ParentState::Pending), "parent_pending"),
+        (Some(ParentState::Ended), "parent_ended"),
+        (None, "parent_unlinked"),
     ] {
-        f.bind(&run(1, state, Some(AGENT))).await;
+        let mut bind = run(1, ParentState::Linked, Some(AGENT));
+        bind.scope.as_mut().unwrap().parent_state = state;
+        f.bind(&bind).await;
         f.refusal(
             reason,
             "ctx_search",
@@ -405,26 +414,117 @@ async fn refuses_unknown_mode_at_bind() {
 }
 
 #[tokio::test]
-async fn refuses_a_run_without_both_daemon_delegation_facts() {
-    let f = Fixture::new();
+async fn program_write_actions_require_both_daemon_delegation_facts() {
+    let f = Fixture::open(true);
     f.bind(&head(HEAD, 1, HEAD_CHAT, Some(AGENT))).await;
-    for (name, owner_authorized, delegates) in [
-        ("unauthorized-owner", false, true),
-        ("non-delegating-run", true, false),
-    ] {
+    for (owner_authorized, delegates) in [(false, false), (false, true), (true, false)] {
         let mut bind = run(1, ParentState::Linked, Some(AGENT));
         let scope = bind.scope.as_mut().unwrap();
         scope.owner_authorized = owner_authorized;
         scope.attributes.delegates = delegates;
         f.bind(&bind).await;
-        f.refusal(
-            name,
-            "ctx_search",
-            "codemode_chat_unavailable",
-            json!({"reason":"not_delegated"}),
-        )
-        .await;
+        for (tool, action, arguments) in [
+            (
+                "ctx_memory",
+                "write",
+                json!({"action":"write","category":"swe:architecture","content":"Unprivileged addition."}),
+            ),
+            (
+                "ctx_memory",
+                "update",
+                json!({"action":"update","ids":[1],"content":"Unprivileged update."}),
+            ),
+            (
+                "ctx_memory",
+                "archive",
+                json!({"action":"archive","ids":[1]}),
+            ),
+            (
+                "ctx_memory",
+                "merge",
+                json!({"action":"merge","ids":[1,2],"content":"Unprivileged merge."}),
+            ),
+            (
+                "ctx_memory",
+                "restore",
+                json!({"action":"restore","ids":[1]}),
+            ),
+            (
+                "ctx_memory",
+                "accept",
+                json!({"action":"accept","ids":[1,2],"content":"Unprivileged acceptance."}),
+            ),
+            ("ctx_memory", "keep", json!({"action":"keep","ids":[1]})),
+            (
+                "ctx_note",
+                "write",
+                json!({"action":"write","content":"Unprivileged note."}),
+            ),
+            (
+                "ctx_note",
+                "write",
+                json!({"content":"Unprivileged implicit note."}),
+            ),
+            (
+                "ctx_note",
+                "update",
+                json!({"action":"update","note_ids":[1],"content":"Unprivileged update."}),
+            ),
+            (
+                "ctx_note",
+                "dismiss",
+                json!({"action":"dismiss","note_ids":[1]}),
+            ),
+        ] {
+            let before = f.store_changes();
+            let error = f.call(RUN, tool, arguments).await.unwrap_err();
+            assert_eq!(error.code, "codemode_read_only", "{tool}.{action}");
+            assert_eq!(
+                error.message,
+                "Programs can only read Magic Context. Call this tool directly to change memories or notes."
+            );
+            assert_eq!(error.detail, Some(json!({"tool": tool, "action": action})));
+            assert_eq!(
+                f.store_changes(),
+                before,
+                "{tool}.{action} wrote to the store"
+            );
+        }
     }
+}
+
+#[tokio::test]
+async fn owner_authorized_delegating_program_can_still_write() {
+    let f = Fixture::open(true);
+    f.bind(&head(HEAD, 1, HEAD_CHAT, Some(AGENT))).await;
+    let mut bind = run(1, ParentState::Linked, Some(AGENT));
+    let scope = bind.scope.as_mut().unwrap();
+    scope.owner_authorized = true;
+    scope.attributes.delegates = true;
+    f.bind(&bind).await;
+
+    let before = f.store_changes();
+    let reply = f
+        .call(
+            RUN,
+            "ctx_note",
+            json!({"action":"write","content":"Delegated note."}),
+        )
+        .await
+        .unwrap();
+    assert_ne!(reply["isError"], true, "{reply}");
+    assert!(f.store_changes() > before);
+    let reply = f
+        .call(HEAD, "ctx_note", json!({"action":"read"}))
+        .await
+        .unwrap();
+    assert!(
+        reply["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Delegated note."),
+        "{reply}"
+    );
 }
 
 #[tokio::test]
