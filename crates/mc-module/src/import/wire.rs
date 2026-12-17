@@ -134,9 +134,17 @@ pub struct Source {
 pub struct CheckParams {
     pub import_id: String,
     pub source: Source,
-    pub project_id: String,
-    #[serde(deserialize_with = "agent_id")]
-    pub agent_id: String,
+    /// The check reads only `source`, so a caller may run it before the
+    /// project or its Fonso exists. Older callers still send these; they are
+    /// validated when present and otherwise unused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional_agent_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -166,6 +174,10 @@ fn agent_id<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
         return Err(de::Error::custom("agent_id is empty"));
     }
     Ok(id)
+}
+
+fn optional_agent_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    agent_id(d).map(Some)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

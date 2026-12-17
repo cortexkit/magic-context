@@ -196,6 +196,25 @@ fn import_requests_refuse_unknown_members_and_invalid_params() {
         assert_invalid(&serde_json::to_vec(&mutated).unwrap());
     }
     assert_invalid(br#"{"method":"import.scan","params":{"limit":1,"limit":2}}"#);
+
+    // A check needs only the import and the source, so a caller can run it
+    // before the project's Fonso exists. Callers that still send the project
+    // and agent are accepted, and an agent id that is sent must not be empty.
+    let check: Value = serde_json::from_str(&sample("check.request.json")).unwrap();
+    assert_eq!(check["params"].as_object().unwrap().len(), 2);
+    let mut older = check.clone();
+    older["params"]["project_id"] = json!("pj-example");
+    older["params"]["agent_id"] = json!("agent-example");
+    let Request::Check(params) = Request::decode(&serde_json::to_vec(&older).unwrap()).unwrap()
+    else {
+        panic!("wrong method");
+    };
+    assert_eq!(
+        (params.project_id.as_deref(), params.agent_id.as_deref()),
+        (Some("pj-example"), Some("agent-example"))
+    );
+    older["params"]["agent_id"] = json!("");
+    assert_invalid(&serde_json::to_vec(&older).unwrap());
 }
 
 #[test]
