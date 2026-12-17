@@ -4085,6 +4085,7 @@ const SOURCE_FILE_DATA = [
 "10:resolve.rs",
 "m:odule.rs",
 "r:/chat_erase.rs",
+"s:project_removal.rs",
 "n:ve_batches.rs",
 "x:/checkpoints.rs",
 "y:fts.rs",
