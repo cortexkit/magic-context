@@ -147,7 +147,9 @@ export function isNestedPiToolResult(
 		return true;
 	if (harness !== "omp" || typeof event.toolCallId !== "string") return false;
 	const id = event.toolCallId;
-	return OMP_NESTED_TOOL_CALL_ID_PREFIXES.some((prefix) => id.startsWith(prefix));
+	return OMP_NESTED_TOOL_CALL_ID_PREFIXES.some((prefix) =>
+		id.startsWith(prefix),
+	);
 }
 
 /**
@@ -164,7 +166,11 @@ export function appendReminderToPiToolResult<C>(
 		structuredContent?: unknown;
 	},
 	block: PiTextContent,
-): { content: Array<C | PiTextContent>; details?: unknown; structuredContent?: unknown } {
+): {
+	content: Array<C | PiTextContent>;
+	details?: unknown;
+	structuredContent?: unknown;
+} {
 	const change: {
 		content: Array<C | PiTextContent>;
 		details?: unknown;

@@ -13,12 +13,13 @@ const MAX_OPEN_CODE_MODE_CALLS = 256;
 
 export interface CodeModeCallTracker {
     /** Record a call from `execute.before`, after the call was accepted. */
-    started(tool: string, id: string): void;
+    started(tool: string, id: string | undefined): void;
     /**
      * Report a call from `execute.after`. Returns true for a call a Code Mode
      * script made. The outer `execute` call's own completion forgets its id.
+     * A call without an id is never treated as nested.
      */
-    finished(tool: string, id: string): boolean;
+    finished(tool: string, id: string | undefined): boolean;
 }
 
 export function createCodeModeCallTracker(): CodeModeCallTracker {
@@ -28,7 +29,7 @@ export function createCodeModeCallTracker(): CodeModeCallTracker {
     const open = new Set<string>();
     return {
         started(tool, id) {
-            if (tool !== OPENCODE2_CODE_MODE_TOOL) return;
+            if (tool !== OPENCODE2_CODE_MODE_TOOL || id === undefined) return;
             open.delete(id);
             open.add(id);
             if (open.size > MAX_OPEN_CODE_MODE_CALLS) {
@@ -37,6 +38,7 @@ export function createCodeModeCallTracker(): CodeModeCallTracker {
             }
         },
         finished(tool, id) {
+            if (id === undefined) return false;
             if (tool === OPENCODE2_CODE_MODE_TOOL) {
                 open.delete(id);
                 return false;

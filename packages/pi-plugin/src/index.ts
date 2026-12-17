@@ -236,7 +236,6 @@ import {
 import {
 	type PiHarnessKind,
 	resolvePiHarnessDetection,
-	resolvePiHarnessKind,
 } from "./pi-harness-kind";
 import { buildPiHistorianCommandOptions } from "./pi-historian-command-options";
 import { notePiLkgProviderUsage } from "./pi-lkg";
@@ -2971,7 +2970,7 @@ async function startPiMagicContextRuntime(
 			// still counts as the agent reducing.
 			const nested = isNestedPiToolResult(
 				event as { toolCallId?: unknown; parentToolCallId?: unknown },
-				resolvePiHarnessKind(),
+				PI_HARNESS_KIND,
 			);
 			if (nested && event.toolName === "ctx_reduce") {
 				markPiChannel1Reduced(sessionId, db);

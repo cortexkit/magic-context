@@ -20,7 +20,7 @@ import {
 	setPiChannel1Baseline,
 } from "./ctx-reduce-nudge-pi";
 import magicContextPiExtension from "./index";
-import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
+import { resolvePiHarnessDetection } from "./pi-harness-kind";
 
 // Issue 1147: a tool called from inside a script (Pi's Codemode, Oh My Pi's
 // eval cells) has its result returned to the script, not the model. The
@@ -153,7 +153,8 @@ async function toolResult(sessionId: string, event: unknown) {
 function reminded(result: Awaited<ReturnType<typeof toolResult>>): boolean {
 	return (
 		result?.content.some(
-			(block) => block.type === "text" && block.text?.includes(CHANNEL1_SENTINEL),
+			(block) =>
+				block.type === "text" && block.text?.includes(CHANNEL1_SENTINEL),
 		) ?? false
 	);
 }
@@ -179,13 +180,11 @@ beforeAll(async () => {
 	const opened = openDatabase();
 	if (!opened) throw new Error("test store unavailable");
 	db = opened;
-	__setPiHarnessKindForTesting("pi");
 }, 30_000);
 
 afterAll(async () => {
 	await runtime.emit("session_shutdown", {}, ctxFor("issue-1147-shutdown"));
 	for (const sessionId of sessions) clearPiChannel1State(sessionId);
-	__setPiHarnessKindForTesting(undefined);
 	cleanupTestTempDir(dir);
 });
 
@@ -221,9 +220,8 @@ describe("issue 1147: a nested tool result is never changed", () => {
 
 	it("an outer structured result keeps structuredContent and details with the reminder appended", async () => {
 		const sessionId = armedSession("outer-structured");
-		const { parentToolCallId: _parent, ...event } = nestedStructuredResult(
-			"toolu_structured",
-		);
+		const { parentToolCallId: _parent, ...event } =
+			nestedStructuredResult("toolu_structured");
 		const result = await toolResult(sessionId, event);
 		expect(reminded(result)).toBe(true);
 		expect(result?.content.slice(0, -1)).toEqual(event.content);
@@ -243,28 +241,23 @@ describe("issue 1147: a nested tool result is never changed", () => {
 		expect(getPiChannel1Baseline(sessionId)?.reducedSinceRefresh).toBe(true);
 	});
 
-	it("Oh My Pi: a script call's id prefix marks it nested; the same id on Pi does not", async () => {
-		const nestedId = "js-read-0b1c2d3e-0000-4000-8000-000000000000";
-		const plain = (toolCallId: string) => ({
-			...outerResult(toolCallId),
+	it("a script call's id prefix marks a result nested on Oh My Pi only", async () => {
+		// The handler uses the host the extension booted on.
+		const { kind } = await resolvePiHarnessDetection();
+		const sessionId = armedSession(`prefix-${kind}`);
+		const event = {
+			...outerResult("js-read-0b1c2d3e-0000-4000-8000-000000000000"),
 			toolName: "read",
-		});
-		try {
-			__setPiHarnessKindForTesting("omp");
-			const ompSession = armedSession("omp");
-			const event = plain(nestedId);
-			const original = JSON.stringify(event);
-			expect(await toolResult(ompSession, event)).toBeUndefined();
+		};
+		const original = JSON.stringify(event);
+		const result = await toolResult(sessionId, event);
+		if (kind === "omp") {
+			expect(result).toBeUndefined();
 			expect(JSON.stringify(event)).toBe(original);
-			expect(getPiChannel1Baseline(ompSession)?.turnDeltaT).toBe(0);
-			expect(reminded(await toolResult(ompSession, plain("toolu_omp")))).toBe(
-				true,
-			);
-		} finally {
-			__setPiHarnessKindForTesting("pi");
+			expect(getPiChannel1Baseline(sessionId)?.turnDeltaT).toBe(0);
+		} else {
+			expect(reminded(result)).toBe(true);
 		}
-		const piSession = armedSession("pi-prefix");
-		expect(reminded(await toolResult(piSession, plain(nestedId)))).toBe(true);
 	});
 });
 
@@ -328,7 +321,12 @@ describe("issue 1147: Pi 1.10.0's own runner and Codemode executor", () => {
 			tools: [lookup],
 			sessionManager: { getSessionId: () => sessionId, getBranch: () => [] },
 			executeTool: async (name: string, args: Record<string, unknown>) => {
-				const toolCall = { type: "toolCall", id: `${OUTER}/1`, name, arguments: args };
+				const toolCall = {
+					type: "toolCall",
+					id: `${OUTER}/1`,
+					name,
+					arguments: args,
+				};
 				const result = {
 					content: [{ type: "text", text: JSON.stringify(STRUCTURED) }],
 					details: { source: "lookup" },
@@ -416,10 +414,10 @@ describe("issue 1147: where Oh My Pi's nested call ids come from", () => {
 				"utf8",
 			);
 			expect(bridge).toContain(
-				"const toolCallId = `js-${name}-${crypto.randomUUID()}`;",
+				`const toolCallId = \`js-\${name}-\${crypto.randomUUID()}\`;`,
 			);
 			expect(bridge).toContain(
-				"const toolCallId = `prelude-${request.name}-${crypto.randomUUID()}`;",
+				`const toolCallId = \`prelude-\${request.name}-\${crypto.randomUUID()}\`;`,
 			);
 			const types = readFileSync(
 				join(root, "src", "extensibility", "extensions", "types.ts"),
