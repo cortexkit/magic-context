@@ -1,5 +1,9 @@
 import { compareSemverCore } from "../../hooks/auto-update-checker/semver";
-import { estimateMessageTokens } from "../../hooks/magic-context/final-wire-token-estimate";
+import {
+    estimateMessageTokens,
+    estimatePartImageTokens,
+} from "../../hooks/magic-context/final-wire-token-estimate";
+import { estimateTokens } from "../../hooks/magic-context/read-session-formatting";
 import { isRecord } from "../../shared/record-type-guard";
 import { projectRequestSizingMessages } from "./payload";
 import type { SessionContext, V2Message } from "./types";
@@ -273,6 +277,38 @@ export function projectImageBudget(
     const validated = validateImages(messages, model);
     const budgeted = budgetImageSizingMessages(validated, version);
     return { messages: budgeted, evictedImages: budgeted !== validated };
+}
+
+/** Price the untrimmed draft when a refreshed model list cannot prove what OpenCode evicts. */
+export function untrimmedImageTokenOverhead(messages: V2Message[]) {
+    const images: { part: Part; bucket: "conversation" | "toolCall" }[] = [];
+    let bytes = 0;
+    for (const message of messages) {
+        for (const part of message.content) {
+            const size = assetBytes(part);
+            if (size !== undefined) {
+                bytes += size;
+                images.push({ part, bucket: "conversation" });
+            }
+            for (const item of toolContent(part) ?? []) {
+                const fileSize = fileBytes(item);
+                if (fileSize === undefined) continue;
+                bytes += fileSize;
+                images.push({
+                    part: { type: "file", mime: item.mime, url: item.uri },
+                    bucket: "toolCall",
+                });
+            }
+        }
+    }
+    if (bytes <= IMAGE_BYTES_TRIGGER) return undefined;
+    const noticeTokens = estimateTokens(IMAGE_REMOVED_NOTICE);
+    const extra = { conversation: 0, toolCall: 0 };
+    for (const { part, bucket } of images) {
+        // A removal notice can cost more than keeping a tiny image.
+        extra[bucket] += Math.max(0, noticeTokens - estimatePartImageTokens(part));
+    }
+    return extra;
 }
 
 /** Price changed tool results with the same projection as the final request. */

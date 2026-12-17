@@ -314,6 +314,7 @@ import {
     type ImageBudgetModel,
     imageBudgetToolTokenDeltas,
     projectImageBudget,
+    untrimmedImageTokenOverhead,
 } from "./image-budget";
 import { type V2LkgCheckpointHead, type V2LkgHostInput, V2LkgSystemReplay } from "./lkg-system";
 import { modelFacingToolText } from "./model-facing-tool-text";
@@ -627,8 +628,15 @@ function requestSizingInput(draft: SessionContext, budgetedMessages?: V2Message[
     };
 }
 
-function estimateCheckpointRequest(draft: SessionContext, budgetedMessages?: V2Message[]) {
-    return estimateFinalWireInputTokens(requestSizingInput(draft, budgetedMessages));
+function estimateCheckpointRequest(
+    draft: SessionContext,
+    budgetedMessages?: V2Message[],
+    sizeUntrimmed = false,
+) {
+    return estimateFinalWireInputTokens(
+        requestSizingInput(draft, budgetedMessages),
+        sizeUntrimmed ? untrimmedImageTokenOverhead(draft.messages) : undefined,
+    );
 }
 
 /**
@@ -1467,11 +1475,11 @@ async function setupContext(
     };
     let fitCatalogInFlight: { generation: number; read: Promise<void> } | undefined;
     // Generate can be the first request after a reload; it does not run recordUsage.
-    const prepareFitCatalog = async (draft: SessionContext) => {
+    const prepareFitCatalog = async (draft: SessionContext, forceRefresh = false) => {
         const key = fitModelKey(draft);
         const generation = fitCatalogGeneration;
         if (fitCatalogInFlight?.generation === generation) return fitCatalogInFlight.read;
-        if (checkedFitModels.get(key)) return;
+        if (!forceRefresh && checkedFitModels.get(key)) return;
         checkedFitModels.set(key, true);
         const read = (async () => {
             const catalog = catalogProvidersPayload(await Promise.resolve(context.model.list()));
@@ -5047,7 +5055,12 @@ async function setupContext(
     };
     const refuseOversizedRequest = async (
         draft: SessionContext,
-        { managedContext = false, generate = false, generateReplay = false } = {},
+        {
+            managedContext = false,
+            generate = false,
+            generateReplay = false,
+            fitGenerationAtStart = fitCatalogGeneration,
+        } = {},
     ) => {
         const hasCheckpoint = draft.messages.some((message) =>
             message.content.some(
@@ -5060,17 +5073,38 @@ async function setupContext(
         const checkBudget = applyImageBudget && (managedContext || generate);
         if (!hasCheckpoint && !checkBudget) return;
         const checkReplay = applyImageBudget && generateReplay;
-        if (
+        const key = fitModelKey(draft);
+        const imagesInvalidated = () =>
+            checkBudget &&
+            managedContext &&
+            fitGenerationAtStart !== fitCatalogGeneration &&
+            hasDeclaredImages(draft.messages);
+        const refreshInvalidatedImages = async () => {
+            // A second update may arrive while model.list is pending. Retry once;
+            // if it happens again, size the untrimmed draft instead of waiting for another refresh.
+            for (let attempt = 0; attempt < 2; attempt++) {
+                const generation = fitCatalogGeneration;
+                await withoutSqliteTransformPass(() => prepareFitCatalog(draft, true));
+                if (fitCatalogGeneration === generation) break;
+            }
+        };
+        if (imagesInvalidated()) await refreshInvalidatedImages();
+        else if (
             checkBudget &&
             generate &&
-            hasDeclaredImages(draft.messages) &&
-            !imageBudgetModels.get(fitModelKey(draft))
+            !imageBudgetModels.get(key) &&
+            hasDeclaredImages(draft.messages)
         )
             await prepareFitCatalog(draft);
-        const sizing = applyImageBudget ? budgetedDraft(draft) : undefined;
-        // A no-eviction draft stays on its existing path unless it contains a
-        // checkpoint or appends a side question to a saved request.
-        if (!hasCheckpoint && !checkReplay && !sizing?.evictedImages) return;
+        let sizing = applyImageBudget ? budgetedDraft(draft) : undefined;
+        const useUntrimmedSizing = () =>
+            imagesInvalidated() && !imageBudgetModels.get(key)?.runtimeProvider;
+        let sizeUntrimmed = useUntrimmedSizing();
+        // Check a draft with no projected eviction only for a checkpoint, a side question
+        // appended to a saved request, or missing model metadata that leaves eviction unknown.
+        const shouldSize = () =>
+            hasCheckpoint || checkReplay || sizing?.evictedImages || sizeUntrimmed;
+        if (!shouldSize()) return;
         const resolveLimit = () => {
             const { providerID, id } = draft.model;
             const context = { db: storage.current() ?? undefined, sessionID: draft.sessionID };
@@ -5086,11 +5120,17 @@ async function setupContext(
             : (draft.model.limit?.input ?? draft.model.limit?.context);
         if (!applyImageBudget && !limit) return;
         if (applyImageBudget && limit === undefined) {
+            const generation = fitCatalogGeneration;
             await prepareFitCatalog(draft);
+            if (imagesInvalidated() && generation !== fitCatalogGeneration) {
+                await refreshInvalidatedImages();
+                sizing = budgetedDraft(draft);
+                sizeUntrimmed = useUntrimmedSizing();
+                if (!shouldSize()) return;
+            }
             limit = resolveLimit();
         }
         if (limit === undefined) {
-            const key = fitModelKey(draft);
             if (!loggedUnknownFitLimits.get(key)) {
                 loggedUnknownFitLimits.set(key, true);
                 sessionLog(
@@ -5107,7 +5147,7 @@ async function setupContext(
               : "image-budget";
         let estimate: ReturnType<typeof estimateCheckpointRequest>;
         try {
-            estimate = estimateCheckpointRequest(draft, sizing?.messages);
+            estimate = estimateCheckpointRequest(draft, sizing?.messages, sizeUntrimmed);
         } catch (cause) {
             await refuseBeforeProvider(
                 context.session,
@@ -5210,6 +5250,7 @@ async function setupContext(
             const anchor =
                 compactionOff || hiddenChild ? undefined : generateReplayAnchor(draft.messages);
             beginServedRequest(draft.sessionID);
+            const fitGenerationAtStart = fitCatalogGeneration;
             let returned = false;
             let outcome: Awaited<ReturnType<typeof runManagedContext>>;
             try {
@@ -5242,6 +5283,7 @@ async function setupContext(
                 if (!compactionOff)
                     await refuseOversizedRequest(draft, {
                         managedContext: outcome === "managed" && !hiddenChild,
+                        fitGenerationAtStart,
                     });
                 if (
                     !deletedSessions.has(draft.sessionID) &&

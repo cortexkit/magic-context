@@ -686,6 +686,7 @@ export function estimateFrozenRequestInputTokens(
 
 export function estimateFinalWireInputTokens(
     input: FinalWireTokenEstimateInput,
+    messageTokenOverhead?: MessageTokenEstimate,
 ): FinalWireTokenEstimate {
     const messageTokens = input.messages.reduce<MessageTokenEstimate>(
         (total, message) => {
@@ -694,7 +695,10 @@ export function estimateFinalWireInputTokens(
             total.toolCall += next.toolCall;
             return total;
         },
-        { conversation: 0, toolCall: 0 },
+        {
+            conversation: messageTokenOverhead?.conversation ?? 0,
+            toolCall: messageTokenOverhead?.toolCall ?? 0,
+        },
     );
     const measuredToolDefinitions =
         input.toolDefinitionTokens ??
