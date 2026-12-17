@@ -1087,7 +1087,8 @@ mod pin_tests {
     /// Each earlier schema must be a narrower form of the current one, or a
     /// call in its shape could mean something else now. Earlier `ctx_memory`
     /// schemas lacked some keeper actions; two also limit `category` to coding tags,
-    /// and the oldest lacks the optional `level`.
+    /// and the oldest lacks the optional `level`. The earlier `ctx_expand`
+    /// schema lacks the optional `offset`.
     #[test]
     fn an_earlier_schema_is_a_narrower_form_of_the_current_one() {
         let tool = definition().tool("ctx_memory").unwrap();
@@ -1136,6 +1137,26 @@ mod pin_tests {
                 );
                 seen.insert(digest);
             }
+        }
+        // Earlier `ctx_expand` schemas lacked the optional `offset`.
+        let expand = definition().tool("ctx_expand").unwrap();
+        for surface in [Surface::Full, Surface::Light] {
+            let Ok(mut schema) = input_schema(expand, surface) else {
+                continue;
+            };
+            let required = schema["required"].as_array().cloned().unwrap_or_default();
+            assert!(!required.contains(&json!("offset")), "offset stays optional");
+            assert!(schema["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("offset")
+                .is_some());
+            let digest = catalog::schema_digest(&schema).unwrap();
+            assert!(
+                HONOURED_EARLIER.contains(&("ctx_expand", digest.as_str())),
+                "{surface:?}: {digest}"
+            );
+            seen.insert(digest);
         }
         // Nothing is honoured that this test did not derive.
         assert_eq!(seen.len(), HONOURED_EARLIER.len());
