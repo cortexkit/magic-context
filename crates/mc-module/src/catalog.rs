@@ -940,6 +940,8 @@ pub(crate) struct PinRefusal {
 ///   profile; those five tags are still what a coding session writes under.
 /// - `ctx_memory` before the keeper added `restore` to the action enum.
 /// - `ctx_memory` with `restore` but without `accept` and `keep`.
+/// - `ctx_expand` before the optional `offset`; a call without it reads from
+///   the start of the item, exactly as before.
 const HONOURED_EARLIER: &[(&str, &str)] = &[
     (
         "ctx_memory",
@@ -956,6 +958,10 @@ const HONOURED_EARLIER: &[(&str, &str)] = &[
     (
         "ctx_memory",
         "bef9f90f57a07e9e37d958c7c234c77da4a06008e5c47425eef987c12763012a",
+    ),
+    (
+        "ctx_expand",
+        "f54234afb812c68a51ecf0e16d282c2c559c3170e689b9c19b3a07a9fde7cac0",
     ),
 ];
 
