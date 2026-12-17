@@ -1891,15 +1891,20 @@ fn extract_tool_call_summaries(blocks: &[BoundaryBlock]) -> Vec<String> {
         let SelKind::ToolCall { name, input } = &block.kind else {
             continue;
         };
-        if let Some(description) = input
+        let description = input
             .get("description")
             .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-        {
-            summaries.push(format!("TC: {description}"));
+            .filter(|value| !value.is_empty());
+        let key_arg = extract_key_arg(input);
+        if let Some(description) = description {
+            summaries.push(match key_arg {
+                Some(key_arg) if key_arg != description => {
+                    format!("TC: {description} — {key_arg}")
+                }
+                _ => format!("TC: {description}"),
+            });
             continue;
         }
-        let key_arg = extract_key_arg(input);
         if let Some(key_arg) = key_arg {
             summaries.push(format!("TC: {name}({key_arg})"));
         } else {
@@ -2145,6 +2150,44 @@ mod tests {
         // ASCII letters and digits still join a word, so these are not hashes or verbs.
         assert!(extract_commit_hashes("x1a2b3c4d").is_empty());
         assert!(!commit_verb_regex().is_match("recommitted"));
+    }
+
+    #[test]
+    fn tool_call_summaries_keep_key_arguments_alongside_a_description() {
+        let block = |name: &str, input: serde_json::Value| BoundaryBlock {
+            id: format!("{name}#call"),
+            ordinal: 1,
+            kind: SelKind::ToolCall {
+                name: name.to_string(),
+                input,
+            },
+            provider_executed: false,
+            byte_size: 0,
+            arc_id: None,
+            original: Arc::from("{}"),
+            original_token_count: 0,
+            rendered: None,
+            ignored: false,
+        };
+        let summaries = extract_tool_call_summaries(&[
+            block(
+                "shell",
+                serde_json::json!({"command":"cat PLAYBOOK.md\n| head","description":"Read the playbook"}),
+            ),
+            block("shell", serde_json::json!({"command":"git status --short"})),
+            block(
+                "read",
+                serde_json::json!({"filePath":"src/index.ts","description":"Read the entry"}),
+            ),
+        ]);
+        assert_eq!(
+            summaries,
+            vec![
+                "TC: Read the playbook — cat PLAYBOOK.md | head",
+                "TC: shell(git status --short)",
+                "TC: Read the entry — src/index.ts",
+            ]
+        );
     }
 
     /// The TypeScript lane truncates a key argument at 60 UTF-16 code units, so 40 emoji

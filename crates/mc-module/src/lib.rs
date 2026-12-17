@@ -17681,14 +17681,7 @@ fn verbose_expand_key_argument(input: &Value) -> String {
         return String::new();
     };
     for key in [
-        "filePath",
-        "path",
-        "pattern",
-        "query",
-        "symbol",
-        "module",
-        "action",
-        "description",
+        "filePath", "path", "pattern", "query", "symbol", "module", "action",
     ] {
         if let Some(value) = input
             .get(key)
@@ -17698,7 +17691,26 @@ fn verbose_expand_key_argument(input: &Value) -> String {
             return truncate_expand_preview(value, CTX_EXPAND_VERBOSE_ARGUMENT_PREVIEW_CHARS);
         }
     }
-    String::new()
+    let description = input
+        .get("description")
+        .and_then(Value::as_str)
+        .map(|value| truncate_expand_preview(value, CTX_EXPAND_VERBOSE_ARGUMENT_PREVIEW_CHARS))
+        .filter(|value| !value.is_empty());
+    if let Some(command) = input.get("command").and_then(Value::as_str) {
+        let command = truncate_expand_preview(
+            &command.split_whitespace().collect::<Vec<_>>().join(" "),
+            crate::boundary::COMMAND_ARG_MAX_UNITS,
+        );
+        if !command.is_empty() {
+            return match description {
+                Some(description) if description != command => {
+                    format!("{description} — {command}")
+                }
+                _ => command,
+            };
+        }
+    }
+    description.unwrap_or_default()
 }
 
 fn expand_tool_output_text(output: &ck_wire::CkToolOutput) -> String {
@@ -31336,6 +31348,21 @@ mod tests {
         assert_eq!(bounded.last_ordinal, 10);
         assert!(bounded.truncated);
         assert!(!bounded.text.contains("[11] U (user)"));
+    }
+
+    #[test]
+    fn verbose_expand_key_argument_keeps_shell_command_with_description() {
+        assert_eq!(
+            verbose_expand_key_argument(&json!({
+                "command": "cat PLAYBOOK.md\n| head",
+                "description": "Read the playbook"
+            })),
+            "Read the playbook — cat PLAYBOOK.md | head"
+        );
+        assert_eq!(
+            verbose_expand_key_argument(&json!({"command": "git status --short"})),
+            "git status --short"
+        );
     }
 
     #[test]

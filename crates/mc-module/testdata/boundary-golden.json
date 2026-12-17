@@ -179,12 +179,12 @@
       "budget_stop": 10000,
       "expected": {
         "formatted_blocks": [
-          "[1-3] A: TC: read(src/index.ts) / TC: run unit tests / All checks passed."
+          "[1-3] A: TC: read(src/index.ts) / TC: run unit tests — cargo test / All checks passed."
         ],
         "block_tokens": [
-          28
+          31
         ],
-        "tokens": 28,
+        "tokens": 31,
         "has_more": false,
         "message_count": 3,
         "commit_cluster_count": 0

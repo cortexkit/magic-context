@@ -54,6 +54,32 @@ describe("renderVerboseRange", () => {
         }
     });
 
+    test("shows shell commands next to host-injected descriptions and without them", () => {
+        const cleanup = provide([
+            {
+                ordinal: 10,
+                id: "msg_shell",
+                role: "assistant",
+                parts: [
+                    ocTool(
+                        "shell",
+                        "shell:1",
+                        { command: "cat PLAYBOOK.md\n| head", description: "Read the playbook" },
+                        "ok",
+                    ),
+                    ocTool("shell", "shell:2", { command: "git status --short" }, "ok"),
+                ],
+            },
+        ]);
+        try {
+            const out = renderVerboseRange(SESSION, 10, 10, 15_000);
+            expect(out.text).toContain("tool shell(Read the playbook — cat PLAYBOOK.md | head)");
+            expect(out.text).toContain("tool shell(git status --short)");
+        } finally {
+            cleanup();
+        }
+    });
+
     test("labels tool-result-only user turns without changing real user or assistant turns", () => {
         const cleanup = provide([
             {
