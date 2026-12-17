@@ -161,6 +161,39 @@ pub fn offline_manifest_for(module_id: &str, agent_data: bool) -> ModuleManifest
     build_manifest(module_id, agent_data, || None)
 }
 
+// Automations admits program calls only for tools declared in the manifest.
+// Use tool.catalog's full head schemas with smart notes enabled to cover every
+// supported argument. Each call is still checked against the chat's own settings.
+fn codemode_manifest_tools() -> impl Iterator<Item = Tool> {
+    let mut config =
+        crate::config::Config::from(crate::pass::Settings::default()).catalog_config(None);
+    config.smart_notes_enabled = true;
+    let mut catalog = crate::catalog::catalog_answer(
+        &json!({"preset": "head", "params": {"tool_descs": "full", "compacting": true}}),
+        &config,
+    )
+    .expect("the bundled head catalog renders");
+    let Value::Array(tools) = catalog["tools"].take() else {
+        unreachable!("the head catalog returns tools");
+    };
+    tools.into_iter().filter_map(|mut tool| {
+        let name = tool["name"].as_str().expect("catalog tool name");
+        if !crate::catalog::serves_codemode(name) {
+            return None;
+        }
+        Some(Tool {
+            name: name.to_owned(),
+            description: tool["description"].as_str().map(str::to_owned),
+            execution_mode: if tool["read_only"].as_bool() == Some(true) {
+                ExecutionMode::Pure
+            } else {
+                ExecutionMode::Mutating
+            },
+            schema: tool["input_schema"].take(),
+        })
+    })
+}
+
 fn build_manifest(
     module_id: &str,
     agent_data: bool,
@@ -168,7 +201,7 @@ fn build_manifest(
 ) -> ModuleManifest {
     let mut provides = vec![
         ProviderRole::ToolProvider {
-            tools: vec![Tool {
+            tools: std::iter::once(Tool {
                 name: "ctx_reduce".into(),
                 description: Some(format!(
                     "Drop tagged items you no longer need ({COMPACTION_PROVIDES})."
@@ -179,7 +212,9 @@ fn build_manifest(
                     "properties": {"drop": {"type": "string"}},
                     "required": ["drop"],
                 }),
-            }],
+            })
+            .chain(codemode_manifest_tools())
+            .collect(),
             identity_scope: vec![IdentityScope::Session],
             concurrency: Concurrency::ModuleManaged,
             emits_push: false,
@@ -6096,6 +6131,52 @@ mod attribution_read_tests {
 
 #[cfg(test)]
 mod manifest_tests {
+    #[test]
+    fn codemode_tools_are_declared_once_with_the_head_catalog_schemas() {
+        let mut config =
+            crate::config::Config::from(crate::pass::Settings::default()).catalog_config(None);
+        config.smart_notes_enabled = true;
+        let catalog = crate::catalog::catalog_answer_bytes(
+            &super::json!({"preset": "head", "params": {"tool_descs": "full", "compacting": true}}),
+            &config,
+        )
+        .unwrap();
+        let catalog: super::Value = serde_json::from_slice(&catalog).unwrap();
+
+        for agent_data in [false, true] {
+            let manifest =
+                serde_json::to_value(super::offline_manifest_for("magic-context", agent_data))
+                    .unwrap();
+            let mut declarations = std::collections::BTreeMap::new();
+            for role in manifest["provides"].as_array().unwrap() {
+                for tool in role["tools"].as_array().into_iter().flatten() {
+                    let name = tool["name"].as_str().unwrap();
+                    assert!(
+                        declarations.insert(name, (role, tool)).is_none(),
+                        "duplicate manifest declaration for {name}"
+                    );
+                }
+            }
+            for name in ["ctx_expand", "ctx_search", "ctx_memory", "ctx_note"] {
+                let (role, tool) = declarations
+                    .get(name)
+                    .unwrap_or_else(|| panic!("manifest does not declare {name}"));
+                assert_eq!(role["role"], "tool_provider", "{name}");
+                let catalog_tool = catalog["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|tool| tool["name"] == name)
+                    .unwrap_or_else(|| panic!("catalog does not offer {name}"));
+                assert_eq!(
+                    serde_jcs::to_vec(&tool["schema"]).unwrap(),
+                    serde_jcs::to_vec(&catalog_tool["input_schema"]).unwrap(),
+                    "manifest schema differs from tool.catalog for {name}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn callosum_declares_only_relayed_management_operations() {
         let manifest = super::manifest("magic-context");

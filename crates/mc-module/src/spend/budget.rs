@@ -84,6 +84,23 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Verdict, ReplyDecodeError> {
     wire::decode_verdict_reply_with_approval(bytes).map(|reply| reply.verdict)
 }
 
+fn log_verdict(request_id: &str, verdict: &Verdict) {
+    let (decision, hold_id) = match verdict {
+        Verdict::Allow { hold_id, .. } => ("allow", hold_id.as_deref()),
+        Verdict::Refuse { .. } => ("refuse", None),
+        Verdict::Pending { .. } => ("pending", None),
+        Verdict::Ask { .. } => ("ask", None),
+        Verdict::Declined { .. } => ("declined", None),
+        _ => ("unknown", None),
+    };
+    tracing::debug!(
+        request_id,
+        decision,
+        hold_id,
+        "ck-mc: Spending Tracker verdict"
+    );
+}
+
 pub(super) struct Budget {
     route: Arc<dyn Route>,
     card_logged: AtomicBool,
@@ -150,22 +167,24 @@ impl Budget {
         let result =
             tokio::time::timeout(VERDICT_TIMEOUT, self.route.call(body, VERDICT_TIMEOUT)).await;
         let verdict = match result {
-            Ok(Ok(bytes)) => match decode(&bytes) {
-                Ok(Verdict::Allow { hold_id, .. }) => Ok(Some(Allow {
-                    request_id: request.request_id,
-                    hold: hold_id.map(|id| Hold {
-                        route: self.route.clone(),
-                        id: Some(id),
-                    }),
-                })),
-                Ok(Verdict::Refuse { .. }) => Err(Blocked::Refused),
-                Err(ReplyDecodeError::Refused { code, detail, .. })
-                    if malformed_card(&code, detail.as_ref()) =>
-                {
-                    self.old_tracker()
+            Ok(Ok(bytes)) => {
+                match decode(&bytes).inspect(|verdict| log_verdict(&request.request_id, verdict)) {
+                    Ok(Verdict::Allow { hold_id, .. }) => Ok(Some(Allow {
+                        request_id: request.request_id,
+                        hold: hold_id.map(|id| Hold {
+                            route: self.route.clone(),
+                            id: Some(id),
+                        }),
+                    })),
+                    Ok(Verdict::Refuse { .. }) => Err(Blocked::Refused),
+                    Err(ReplyDecodeError::Refused { code, detail, .. })
+                        if malformed_card(&code, detail.as_ref()) =>
+                    {
+                        self.old_tracker()
+                    }
+                    _ => Err(Blocked::Unavailable),
                 }
-                _ => Err(Blocked::Unavailable),
-            },
+            }
             Ok(Err(RouteFailure::NotInstalled)) => Ok(None),
             Ok(Err(RouteFailure::MalformedCard)) => self.old_tracker(),
             _ => Err(Blocked::Unavailable),
