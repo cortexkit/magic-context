@@ -428,8 +428,8 @@ export default function MemoryBrowser(props: MemoryBrowserProps = {}) {
         : "";
     const prompt =
       permanentCount === ids.length
-        ? `Set ${ids.length} memor${ids.length === 1 ? "y" : "ies"} to active?${permanentClause}`
-        : `Restore ${ids.length} memor${ids.length === 1 ? "y" : "ies"}? Restored memories re-enter injection as active.${permanentClause}`;
+        ? `Set ${ids.length} memor${ids.length === 1 ? "y" : "ies"} to active?${permanentClause} Memories whose expiry has passed are restored without an expiry date.`
+        : `Restore ${ids.length} memor${ids.length === 1 ? "y" : "ies"}? Restored memories re-enter injection as active. Memories whose expiry has passed are restored without an expiry date.${permanentClause}`;
     const confirmed = await ask(prompt, { title: "Confirm Restore", kind: "warning" });
     if (!confirmed) return;
     try {
@@ -447,7 +447,7 @@ export default function MemoryBrowser(props: MemoryBrowserProps = {}) {
     if (ids.length === 0) return;
     if (!listsSettled()) return;
     const confirmed = await ask(
-      `Make ${ids.length} memor${ids.length === 1 ? "y" : "ies"} permanent? Permanent memories always stay in injection and never expire.`,
+      `Make ${ids.length} memor${ids.length === 1 ? "y" : "ies"} permanent? Permanent memories always stay in injection and never expire; any expiry date is cleared.`,
       { title: "Confirm Permanent", kind: "warning" },
     );
     if (!confirmed) return;
