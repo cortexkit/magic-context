@@ -316,6 +316,7 @@ import {
     projectImageBudget,
 } from "./image-budget";
 import { type V2LkgCheckpointHead, type V2LkgHostInput, V2LkgSystemReplay } from "./lkg-system";
+import { modelFacingToolText } from "./model-facing-tool-text";
 import {
     catalogProvidersPayload,
     modelLimitCacheWarm,
@@ -954,29 +955,6 @@ export function createV2ThresholdDeps(
         executeThresholdPercentage: config.execute_threshold_percentage,
         executeThresholdTokens: config.execute_threshold_tokens,
     };
-}
-
-function toolResultText(result: { content?: unknown } | undefined): string {
-    const content = result?.content ?? (result as { output?: unknown } | undefined)?.output;
-    if (typeof content === "string") return content;
-    if (content && typeof content === "object" && !Array.isArray(content)) {
-        const record = content as { text?: unknown; value?: unknown };
-        if (typeof record.text === "string") return record.text;
-        if (typeof record.value === "string") return record.value;
-        return "";
-    }
-    if (!Array.isArray(content)) return "";
-    return content
-        .map((part) => {
-            if (typeof part === "string") return part;
-            if (!part || typeof part !== "object") return "";
-            const record = part as { type?: unknown; text?: unknown; value?: unknown };
-            if (typeof record.text === "string") return record.text;
-            if (typeof record.value === "string") return record.value;
-            return "";
-        })
-        .filter(Boolean)
-        .join("\n");
 }
 
 /**
@@ -2153,17 +2131,19 @@ async function setupContext(
         if (draft.status && draft.status !== "completed") return;
         try {
             toolDuties ??= createToolExecuteAfterHook({ db, channel1StateBySession: channel1 });
-            const text = toolResultText(draft.result);
+            // Only text the model will receive, and that this hook can extend, is
+            // handed to the duties. Anything else reaches them as an empty
+            // output, which the reminder skips before counting, so a reminder
+            // is never recorded as fired without being delivered.
+            const view = modelFacingToolText(draft.result);
+            const text = view?.text ?? "";
             const output = { output: text };
             await toolDuties({ ...draft, args: draft.input, nested }, output);
             // A result a Code Mode script receives stays exactly as the tool
-            // returned it.
-            if (!nested && draft.result && output.output !== text) {
-                const content = draft.result.content;
-                if (typeof content === "string") draft.result.content = output.output;
-                else if (Array.isArray(content) && output.output.startsWith(text))
-                    content.push({ type: "text", text: output.output.slice(text.length) });
-            }
+            // returned it. If a duty rewrote an array result's text instead of
+            // extending it (only the read cap for Magic Context's background
+            // memory-mapping agent does), the result is left as it was.
+            if (!nested && view && output.output !== text) view.deliver(output.output);
             const baseline = channel1.get(draft.sessionID);
             await deliverPendingChannel2(context, db, draft.sessionID, baseline);
         } catch (error) {

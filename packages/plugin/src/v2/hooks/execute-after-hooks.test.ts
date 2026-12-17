@@ -13,13 +13,16 @@ import { Database } from "../../shared/sqlite";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
 import { createCodeModeCallTracker, OPENCODE2_CODE_MODE_TOOL } from "./code-mode-calls";
 import { registerContext } from "./context";
+import { modelFacingToolText } from "./model-facing-tool-text";
 import * as storageGate from "./storage-gate";
 import type { SessionContext, V2Context } from "./types";
 
 // Issue 1147: OpenCode 2's Code Mode `execute` tool runs a script whose tool
 // calls fire `execute.before`/`execute.after` with the inner tool's name and the
 // outer `execute` call's id. Their results go back to the script, so the
-// ctx_reduce reminder must not touch or count them.
+// reminder that asks the agent to call ctx_reduce must not touch or count them.
+// A reminder also counts as fired only when the result can carry it to the
+// model.
 
 describe("OpenCode 2 Code Mode call tracker", () => {
     test("the reserved tool name is OpenCode 2's Code Mode tool", () => {
@@ -242,5 +245,92 @@ describe("issue 1147: OpenCode 2 Code Mode results", () => {
         });
         await run("execute.after", later);
         expect((later.result as { content: unknown[] }).content).toHaveLength(2);
+    });
+});
+
+describe("modelFacingToolText follows what OpenCode 2 sends the model", () => {
+    test("a string content is the text, replaced on delivery", () => {
+        const result: { content?: unknown; output?: unknown } = { content: "abc", output: 1 };
+        const view = modelFacingToolText(result);
+        expect(view?.text).toBe("abc");
+        expect(view?.deliver("abc+")).toBe(true);
+        expect(result).toEqual({ content: "abc+", output: 1 });
+    });
+
+    test("a non-empty content array is the text, extended by a new text part", () => {
+        const content = [
+            { type: "text", text: "a" },
+            { type: "file", uri: "x", mime: "image/png" },
+        ];
+        const result = { content, output: { a: 1 } };
+        const view = modelFacingToolText(result);
+        expect(view?.text).toBe("a");
+        expect(view?.deliver("a+")).toBe(true);
+        expect(content.at(-1)).toEqual({ type: "text", text: "+" });
+        expect(result.output).toEqual({ a: 1 });
+        // A rewrite that does not extend the text cannot be carried.
+        expect(modelFacingToolText({ content: [{ type: "text", text: "a" }] })?.deliver("b")).toBe(
+            false,
+        );
+    });
+
+    for (const content of [undefined, []]) {
+        test(`with ${content === undefined ? "no" : "an empty"} content array, a string output is the text and is delivered as content`, () => {
+            const result: { content?: unknown; output?: unknown } = { content, output: "out" };
+            const view = modelFacingToolText(result);
+            expect(view?.text).toBe("out");
+            expect(view?.deliver("out+")).toBe(true);
+            expect(result).toEqual({ content: "out+", output: "out" });
+        });
+    }
+
+    test("a structured output sent as JSON, or no result, has no text to extend", () => {
+        expect(modelFacingToolText({ output: { text: "hello" } })).toBeUndefined();
+        expect(modelFacingToolText({ content: { text: "hello" } })).toBeUndefined();
+        expect(modelFacingToolText({})).toBeUndefined();
+        expect(modelFacingToolText(undefined)).toBeUndefined();
+    });
+});
+
+describe("issue 1147 follow-up: a reminder counts as fired only when delivered", () => {
+    let counter = 0;
+    const arm = () => {
+        const sessionID = `${SESSION}-delivery-${++counter}`;
+        (deps.channel1StateBySession as Map<string, Channel1State>).set(sessionID, firingState());
+        return sessionID;
+    };
+
+    for (const content of [undefined, []]) {
+        test(`a string output with ${content === undefined ? "no" : "an empty"} content array gets the reminder in the content the model sees; output stays`, async () => {
+            const sessionID = arm();
+            const draft = call("read", `call-out-${counter}`, {
+                sessionID,
+                status: "completed",
+                result: { output: "plain output", ...(content ? { content } : {}) },
+            });
+            await run("execute.after", draft);
+            const result = draft.result as { output: unknown; content?: unknown };
+            expect(result.output).toBe("plain output");
+            expect(typeof result.content).toBe("string");
+            expect(result.content as string).toStartWith("plain output");
+            expect(result.content as string).toContain(CHANNEL1_SENTINEL);
+            // Counted, and delivered above.
+            const states = deps.channel1StateBySession as Map<string, Channel1State>;
+            expect(states.get(sessionID)?.turnDeltaT).toBeGreaterThan(0);
+        });
+    }
+
+    test("a structured output the model gets as JSON is left alone and not counted", async () => {
+        const sessionID = arm();
+        const draft = call("lookup", "call-structured", {
+            sessionID,
+            status: "completed",
+            result: { output: { text: "structured text", count: 2 } },
+        });
+        const original = JSON.stringify(draft);
+        await run("execute.after", draft);
+        expect(JSON.stringify(draft)).toBe(original);
+        const states = deps.channel1StateBySession as Map<string, Channel1State>;
+        expect(states.get(sessionID)?.turnDeltaT).toBe(0);
     });
 });

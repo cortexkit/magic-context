@@ -165,7 +165,7 @@ export interface V2Context {
                 id?: string;
                 input: unknown;
                 status?: string;
-                result?: { content?: unknown };
+                result?: { content?: unknown; output?: unknown };
             }) => void | Promise<void>,
         ): Promise<unknown>;
     };
