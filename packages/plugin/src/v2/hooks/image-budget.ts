@@ -4,8 +4,8 @@ import { isRecord } from "../../shared/record-type-guard";
 import { projectRequestSizingMessages } from "./payload";
 import type { SessionContext, V2Message } from "./types";
 
-// OpenCode v2.4.6, v2.5.0 and v2.5.1 use the same image rules: model-request.ts
-// lines 160–205 and 517–529 validate before applying the fixed 25/15 MiB budget.
+// OpenCode validates images before applying the fixed 25/15 MiB budget in
+// model-request.ts. From 2.6.0 a byte-only cut leaves remote images in place.
 // The host's separate non-image budgets and learned retry bounds are not modeled.
 const FIRST_HOST_VERSION = "2.4.6";
 const IMAGE_BYTES_TRIGGER = 25 * 1024 * 1024;
@@ -14,8 +14,12 @@ export const IMAGE_REMOVED_NOTICE =
     "[This image was removed to reduce the request size and is no longer visible. Do not make claims about its contents from memory. If needed, retrieve it again with an available tool or ask the user to attach it again.]";
 
 export function hasPostHookImageBudget(version: string | undefined): boolean {
+    return atLeastHostVersion(version, FIRST_HOST_VERSION);
+}
+
+function atLeastHostVersion(version: string | undefined, minimum: string): boolean {
     if (version === undefined) return false;
-    const order = compareSemverCore(version, FIRST_HOST_VERSION) ?? -1;
+    const order = compareSemverCore(version, minimum) ?? -1;
     return order > 0 || (order === 0 && !version.split("+", 1)[0].includes("-"));
 }
 
@@ -89,7 +93,7 @@ function isText(bytes: Uint8Array): boolean {
     );
 }
 
-// Image validation in all three pins delegates to mime.ts:9–30 and the
+// Image validation delegates to mime.ts:9–30 and the
 // container sniffer in packages/ai/src/utils/media-type.ts:10–67.
 function sniffImageInput(bytes: Uint8Array): string | undefined {
     if (starts(bytes, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "image/png";
@@ -260,10 +264,14 @@ function validateImages(messages: V2Message[], model: ImageBudgetModel): V2Messa
 }
 
 /** Project declared images through validation before the fixed byte budget. */
-export function projectImageBudget(messages: V2Message[], model: ImageBudgetModel | undefined) {
+export function projectImageBudget(
+    messages: V2Message[],
+    model: ImageBudgetModel | undefined,
+    version?: string,
+) {
     if (!model) return { messages, evictedImages: false };
     const validated = validateImages(messages, model);
-    const budgeted = budgetImageSizingMessages(validated);
+    const budgeted = budgetImageSizingMessages(validated, version);
     return { messages: budgeted, evictedImages: budgeted !== validated };
 }
 
@@ -292,7 +300,7 @@ export function imageBudgetToolTokenDeltas(
 }
 
 /** Price a copy in host request order; the draft handed back to OpenCode is untouched. */
-export function budgetImageSizingMessages(messages: V2Message[]): V2Message[] {
+export function budgetImageSizingMessages(messages: V2Message[], version?: string): V2Message[] {
     const sizes: number[] = [];
     let cut = 0;
     let kept = 0;
@@ -314,14 +322,22 @@ export function budgetImageSizingMessages(messages: V2Message[]): V2Message[] {
     }
     if (cut === 0) return messages;
 
+    const keepRemote = atLeastHostVersion(version, "2.6.0");
+    const shouldReplace = (size: number | undefined) => {
+        if (cut === 0 || size === undefined) return false;
+        cut--;
+        // A remote image occupies a slot but contributes no inline bytes.
+        return !keepRemote || size !== 0;
+    };
     const notice = { type: "text", text: IMAGE_REMOVED_NOTICE };
     return messages.map((message) => {
         if (cut === 0) return message;
         let changed = false;
         const content = message.content.map((part) => {
             if (cut === 0) return part;
-            if (assetBytes(part) !== undefined) {
-                cut--;
+            const size = assetBytes(part);
+            if (size !== undefined) {
+                if (!shouldReplace(size)) return part;
                 changed = true;
                 return notice;
             }
@@ -329,8 +345,7 @@ export function budgetImageSizingMessages(messages: V2Message[]): V2Message[] {
             if (!items) return part;
             let replaced = false;
             const value = items.map((item) => {
-                if (cut === 0 || fileBytes(item) === undefined) return item;
-                cut--;
+                if (!shouldReplace(fileBytes(item))) return item;
                 replaced = true;
                 return notice;
             });

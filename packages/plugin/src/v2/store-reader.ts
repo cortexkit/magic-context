@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { hostname } from "node:os";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { Statement } from "better-sqlite3";
 import type { RawMessageOrdinalAnchor } from "../hooks/magic-context/read-session-raw";
 import {
     assertOpenCodeStoreGeneration,
+    openCodeDataDir,
     resolveOpenCodeDbPath,
     sourceOpenCodeDatabaseFilename,
 } from "../shared/opencode-db-path";
@@ -28,6 +29,14 @@ export function gaDatabasePath(
     env: NodeJS.ProcessEnv = process.env,
 ): string {
     return resolveOpenCodeDbPath("v2", { dataHome, channel, env }).path;
+}
+
+/** An absolute OPENCODE_DB moves the database, not OpenCode's media files. */
+export function gaStorePaths(dataHome: string, channel: string, env = process.env) {
+    return {
+        database: gaDatabasePath(dataHome, channel, env),
+        blobs: join(openCodeDataDir(env, dataHome), "blobs"),
+    };
 }
 
 // GA core-session-message.excerpt.js and oc-audit-7a31b5c0f7.md:166-184.
@@ -106,6 +115,7 @@ export interface StoreRow<T extends MessageType = MessageType> {
     time_created?: number;
     data: T extends "idle" ? IdleData : T extends "compaction" ? CompactionData : MessageData;
 }
+export type MediaBlob = string | { data: string; savedPath: string };
 interface RawRow extends Omit<StoreRow, "data"> {
     data: string;
 }
@@ -305,6 +315,8 @@ interface ReaderConnection {
     partTable?: boolean;
     /** Whether this database has OpenCode's media `blob` table (2.3 and later). */
     blobTable?: boolean;
+    /** Whether this database has OpenCode's disk-backed blob metadata (2.6 and later). */
+    diskBlobTable?: boolean;
 }
 
 function fileIdentity(path: string): string {
@@ -392,8 +404,8 @@ export class V2StoreReaderPool {
             throw new Error("Invalid reader capacity");
     }
 
-    open(path: string): V2StoreReader {
-        return new V2StoreReader(path, this);
+    open(path: string, blobsRoot?: string): V2StoreReader {
+        return new V2StoreReader(path, this, blobsRoot);
     }
 
     acquire(path: string): ReaderConnection {
@@ -533,6 +545,7 @@ export class V2StoreReader {
     constructor(
         private readonly path: string,
         private readonly pool?: V2StoreReaderPool,
+        private readonly blobsRoot?: string,
     ) {
         this.connection = pool ? pool.acquire(path) : connect(path);
         this.db = this.connection.db;
@@ -757,25 +770,51 @@ export class V2StoreReader {
         });
     }
     /**
-     * The bytes of an attachment OpenCode stored in its media `blob` table, base64-encoded
-     * the way the host's own history loader encodes them. With `experimental.media_blob`
-     * (OpenCode 2.3 and later) a message row keeps only `uri: "media:<hash>"` for an
-     * attachment, and the host reads the bytes back by hash before it renders the row.
+     * The base64 payload behind a stored `media:<sha256>` reference. OpenCode 2.6
+     * keeps the bytes on disk and also names the saved file in the request; older
+     * attachments may still be in the legacy table and have no saved path.
      *
-     * Returns null when the table has no row for the hash, and undefined when this
-     * database has no blob table at all (OpenCode 2.0 and 2.1, which never write such a
-     * reference). Whether the table exists is checked once per connection; the row itself
-     * is read from this store on every call, so the answer is always what the host would
-     * read now. Read errors propagate: a store that cannot be read fails the pass like any
-     * other read of it.
+     * Returns null when the payload is absent, and undefined when the database has
+     * neither blob table. Corruption and read failures propagate instead of being
+     * mistaken for a missing attachment.
      */
-    mediaBlob(hash: string): string | null | undefined {
+    mediaBlob(hash: string, sessionID: string): MediaBlob | null | undefined {
+        if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error("Invalid media blob hash");
+        // OpenCode 2.5 already uses blob_v2 for other assets, but has no session refs.
+        this.connection.diskBlobTable ??= Boolean(
+            this.prepare(
+                `SELECT 1 WHERE (SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name IN ('blob_v2', 'blob_ref_v2')) = 2`,
+            ).get(),
+        );
+        if (
+            this.connection.diskBlobTable &&
+            this.prepare(
+                `SELECT 1 FROM blob_v2 AS b JOIN blob_ref_v2 AS r ON r.blob_id = b.id
+                 WHERE b.session_id = ? AND r.session_id = b.session_id AND b.hash = ? LIMIT 1`,
+            ).get(sessionID, hash)
+        ) {
+            if (!this.blobsRoot) throw new Error("OpenCode media blob directory is not configured");
+            const savedPath = join(this.blobsRoot, hash);
+            let bytes: Buffer | undefined;
+            try {
+                bytes = readFileSync(savedPath);
+            } catch (error) {
+                if (!(error instanceof Error && "code" in error && error.code === "ENOENT"))
+                    throw error;
+            }
+            if (bytes !== undefined) {
+                if (createHash("sha256").update(bytes).digest("hex") !== hash)
+                    throw new Error(`OpenCode media blob ${hash} failed SHA-256 verification`);
+                return { data: bytes.toString("base64"), savedPath };
+            }
+        }
         this.connection.blobTable ??= Boolean(
             this.prepare(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'blob'",
             ).get(),
         );
-        if (!this.connection.blobTable) return undefined;
+        if (!this.connection.blobTable) return this.connection.diskBlobTable ? null : undefined;
         const row = this.prepare("SELECT data FROM blob WHERE hash = ?").get(hash) as
             | { data: unknown }
             | null

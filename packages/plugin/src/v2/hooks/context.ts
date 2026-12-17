@@ -282,6 +282,7 @@ import { V2MessageTimesCache } from "../message-times";
 import { SHUTDOWN_WAIT_MS, shutdownTurn } from "../shutdown-budget";
 import {
     gaDatabasePath,
+    gaStorePaths,
     RAW_MESSAGE_TYPES,
     type V2StoreReader,
     V2StoreReaderPool,
@@ -1544,7 +1545,7 @@ async function setupContext(
             model && runtimeProvider
                 ? { imageInput: model.imageInput, runtimeProvider }
                 : undefined;
-        return projectImageBudget(draft.messages, sizingModel);
+        return projectImageBudget(draft.messages, sizingModel, context.app?.version);
     };
     const liveConfigReader = pluginConfigReader(directory, config);
     const embeddings = createV2EmbeddingScope(
@@ -1865,8 +1866,13 @@ async function setupContext(
     };
     cleanup.synthetic = () => clearSyntheticCandidates(context);
     const messageTimesCache = new V2MessageTimesCache();
-    const openStoreReader = () =>
-        readerPool.open(gaDatabasePath(getDataDir(), process.env.OPENCODE_CHANNEL ?? "latest"));
+    const openStoreReader = () => {
+        const { database, blobs } = gaStorePaths(
+            getDataDir(),
+            process.env.OPENCODE_CHANNEL ?? "latest",
+        );
+        return readerPool.open(database, blobs);
+    };
     const revertMessageCleanup = new V2RevertMessageCleanup(openStoreReader);
     const dropRequestStorageNotices = (draft: SessionContext) =>
         dropStorageNotices(

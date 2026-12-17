@@ -20,9 +20,8 @@ import { HEAD_IDS } from "./payload";
 import type { SessionContext, V2Message } from "./types";
 
 test("every pinned OpenCode version using the post-hook image budget has been checked upstream", () => {
-    // 2.5.0 and 2.5.1: packages/core/src/session/model-request.ts keeps 2.4.6's
-    // post-hook byte counts, oldest-first eviction and 25/15 MiB thresholds.
-    const checkedVersions = ["2.4.6", "2.5.0", "2.5.1"];
+    // 2.5 keeps 2.4.6's rules; 2.6 still uses the same byte thresholds.
+    const checkedVersions = ["2.4.6", "2.5.0", "2.5.1", "2.6.0"];
     expect(versions.compatibility.filter(hasPostHookImageBudget)).toEqual(checkedVersions);
     expect(hasPostHookImageBudget("2.4.5")).toBe(false);
     expect(hasPostHookImageBudget("2.4.6-rc.1")).toBe(false);
@@ -520,6 +519,31 @@ test("tool data URIs include the prefix in the budget; remote URLs and audio add
     // At 25 MiB + one URI character the tool file itself crosses the trigger.
     inline.uri += "A";
     expect(budgetImageSizingMessages(messages)[0]?.content[0]?.text).toBe(IMAGE_REMOVED_NOTICE);
+});
+
+test("the 2.6 byte-only cut skips remote images but still advances past their slots", () => {
+    const url = "https://example.test/remote.png";
+    const remote = { type: "media", media: Media.url(url, { mediaType: "image/png" }) };
+    const remoteFile = { type: "file", mime: "image/png", uri: url };
+    const [old, newest] = fiveImages();
+    const notice = { type: "text", text: IMAGE_REMOVED_NOTICE };
+    const draft: V2Message[] = [
+        { role: "user", content: [remote] },
+        {
+            role: "tool",
+            content: [{ type: "tool-result", result: { type: "content", value: [remoteFile] } }],
+        },
+        { role: "user", content: [old!, newest!] },
+    ];
+    const legacy = projectImageBudget(draft, vision, "2.5.1");
+    expect(legacy.messages[0]?.content).toEqual([notice]);
+    expect(legacy.messages[1]?.content[0]?.result).toEqual({ type: "text", value: notice.text });
+    expect(legacy.messages[2]?.content).toEqual([notice, notice]);
+
+    const current = projectImageBudget(draft, vision, "2.6.0");
+    expect(current.evictedImages).toBe(true);
+    expect(current.messages.slice(0, 2)).toEqual(draft.slice(0, 2));
+    expect(current.messages[2]?.content).toEqual([notice, notice]);
 });
 
 test("a tool image removed by the budget contributes the notice as tool result text", () => {

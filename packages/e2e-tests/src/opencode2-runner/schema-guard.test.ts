@@ -56,11 +56,16 @@ test("an unpinned 2.4 host requires its exact external schema rather than the pi
 	expect(schemaGeneration("opencode v2.4.2", "2.4.2")).toBe("2.4");
 	expect(() => schemaGeneration("opencode v2.4.2")).toThrow("No e2e LLM schema bundle");
 	expect(() => schemaGeneration("opencode v2.4.2", "2.4.1")).toThrow("No e2e LLM schema bundle");
-	expect(() => schemaGeneration("opencode v2.6.0", "2.6.0")).toThrow("No e2e LLM schema bundle");
 });
 
 test("an unpinned 2.5 host requires its exact external schema rather than the pinned oracle", () => {
 	expect(schemaGeneration("opencode v2.5.0", "2.5.0")).toBe("2.5");
 	expect(() => schemaGeneration("opencode v2.5.0")).toThrow("No e2e LLM schema bundle");
 	expect(() => schemaGeneration("opencode v2.5.0", "2.4.6")).toThrow("No e2e LLM schema bundle");
+});
+
+test("an unpinned 2.6 host requires its exact external schema rather than the pinned oracle", () => {
+	expect(schemaGeneration("opencode v2.6.0", "2.6.0")).toBe("2.6");
+	expect(() => schemaGeneration("opencode v2.6.0")).toThrow("No e2e LLM schema bundle");
+	expect(() => schemaGeneration("opencode v2.6.0", "2.5.1")).toThrow("No e2e LLM schema bundle");
 });

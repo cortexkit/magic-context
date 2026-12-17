@@ -185,6 +185,40 @@ test("Code Mode removal and an empty catalog restate the catalog; deltas restate
     ).toEqual(["r1", "r2"]);
 });
 
+test("OpenCode 2.6 catalog updates retire only rows whose other instructions are also restated", () => {
+    const delta =
+        "Code Mode catalog updated.\n\nAdded or updated tools (replaces any earlier signature):\nADDED";
+    const replacement =
+        "Code Mode catalog updated. This catalog replaces the previous one:\n\n# Code Mode\nNEW";
+    const removed =
+        "The `execute` tool is no longer available. Permitted tools are now available as direct tool calls.";
+    const initial = rows(
+        ["old", renderCodeModeCatalog(["OLD"]), [codeMode]],
+        ["delta", delta, [codeMode]],
+    );
+    expect(codeModeCatalogKind(initial[1]!.data)).toBe("incremental");
+    expect(codeModeCatalogKind({ text: "Code Mode catalog updated." })).toBe("incremental");
+    expect(retired(initial)).toEqual([]);
+
+    const update = rows([
+        "replacement",
+        instructionRow(replacement, renderMcpGuidance([docs])),
+        [codeMode, mcp],
+    ]);
+    expect(codeModeCatalogKind(update[0]!.data)).toBe("combined-replacement");
+    expect(retired([...initial, ...update])).toEqual(["delta", "old"]);
+
+    const removal = rows([
+        "removed",
+        instructionRow(removed, "Keep project-specific instructions."),
+        [codeMode, "core/instructions"],
+    ]);
+    expect(retired([...initial, ...update, ...removal])).toEqual(["delta", "old"]);
+    expect(
+        retired([...initial, ...update, ...removal, ...rows(["mcp", MCP_GUIDANCE_REMOVED, [mcp]])]),
+    ).toEqual(["delta", "old", "replacement"]);
+});
+
 test("a row carrying the date is retired only once a newer date line restates it", () => {
     const day = (offset: number) => changedDate(new Date(Date.UTC(2026, 10, 6 + offset, 12)));
     const before: [string, string, string[]] = ["d0", day(0), [date]];

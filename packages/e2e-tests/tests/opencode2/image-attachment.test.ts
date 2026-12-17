@@ -59,7 +59,7 @@ for (const mode of [
 	"alias-from-xai-host-only",
 	"alias-from-xai",
 ] as const) {
-	test.skipIf(!["2.4.6", "2.5.0", "2.5.1"].some((checked) => checked === version))(
+	test.skipIf(!["2.4.6", "2.5.0", "2.5.1", "2.6.0"].some((checked) => checked === version))(
 		`host budget probe: ${mode}`,
 		async () => {
 			const fixture = isolation();
@@ -193,7 +193,7 @@ for (const mode of [
 	);
 }
 
-test.skipIf(!["2.4.5", "2.4.6", "2.5.0", "2.5.1"].some((checked) => checked === version))(
+test.skipIf(!["2.4.5", "2.4.6", "2.5.0", "2.5.1", "2.6.0"].some((checked) => checked === version))(
 	"the exact host image budget can make a five-image turn fit after Magic Context's hook",
 	async () => {
 		const fixture = isolation();
@@ -372,13 +372,13 @@ for (const attach of ["inline", "file-uri"] as const) {
 // own rendering of the same row before the fold, and must never fall back to the text
 // note that replaces an attachment the restore cannot rebuild.
 type Body = { input?: unknown[] };
-const imageElements = (body: Body) => {
+const attachmentElements = (body: Body) => {
 	const item = (body.input ?? []).find((entry) => JSON.stringify(entry).includes("IMAGE-TURN")) as
 		| { content?: unknown[] }
 		| undefined;
 	return JSON.stringify(
-		(item?.content ?? []).filter((part) => JSON.stringify(part).includes(PNG_BASE64)),
-	);
+		(item?.content ?? []).filter((part) => !JSON.stringify(part).includes("IMAGE-TURN")),
+	).replace(/§\d+§ /g, "");
 };
 
 for (const arm of ["same-process", "after-restart"] as const) {
@@ -390,6 +390,7 @@ for (const arm of ["same-process", "after-restart"] as const) {
 			// A small window lets one reported high-usage turn make the host compact.
 			modelContextLimit: 16_000,
 			modelOutputLimit: 1024,
+			extraConfig: { experimental: { media_blob: true } },
 			magicContextConfig: {
 				historian: { disable: true },
 				dreamer: { disable: true },
@@ -444,8 +445,10 @@ for (const arm of ["same-process", "after-restart"] as const) {
 			]);
 			mock.setDefault({ text: "pressure answer", usage: { input_tokens: 15_000, output_tokens: 10 } });
 			// The host's own rendering of the image row, before any checkpoint exists.
-			const hostRendered = imageElements((await turn("PRESSURE-TURN")).at(-1)!);
+			const hostRendered = attachmentElements((await turn("PRESSURE-TURN")).at(-1)!);
 			expect(hostRendered).toContain(PNG_BASE64);
+			if (Bun.semver.satisfies(host.version, ">=2.6.0"))
+				expect(hostRendered).toContain("is also saved, read-only, at");
 			mock.setDefault({ text: "ok", usage: { input_tokens: 100, output_tokens: 20 } });
 			const after = [await turn("AFTER-FOLD-1")];
 			if (arm === "after-restart") {
@@ -470,11 +473,15 @@ for (const arm of ["same-process", "after-restart"] as const) {
 					.history(session.id)
 					.find((row) => row.type === "user" && JSON.stringify(row.data).includes("IMAGE-TURN"));
 				expect(reader.sequenceForId(session.id, imageRow!.id)!).toBeLessThan(cut!.seq);
+				if (Bun.semver.satisfies(host.version, ">=2.3.0")) {
+					const [file] = imageRow!.data.files as Array<{ uri?: string }>;
+					expect(file?.uri).toMatch(/^media:[0-9a-f]{64}$/);
+				}
 			} finally {
 				reader.close();
 			}
 			for (const bodies of after)
-				for (const body of bodies) expect(imageElements(body)).toBe(hostRendered);
+				for (const body of bodies) expect(attachmentElements(body)).toBe(hostRendered);
 			expect(log()).not.toContain("attachment replaced by a note");
 		} catch (error) {
 			console.error(host.stderr().slice(-3000), log().slice(-6000));

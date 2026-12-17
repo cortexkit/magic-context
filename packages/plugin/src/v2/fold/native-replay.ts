@@ -1110,7 +1110,8 @@ export class NativeFoldReplay {
             return opened;
         };
         const blobs = {
-            mediaBlob: (hash: string) => (reader ??= open()).mediaBlob(hash),
+            mediaBlob: (hash: string, sessionID: string) =>
+                (reader ??= open()).mediaBlob(hash, sessionID),
         };
         try {
             return pending.rows
