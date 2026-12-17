@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 
 use super::fixture_tests::everything;
 use super::fixture_tests::{dump, seed_session, session_tables, store, GONE, HARNESS, OTHER};
@@ -644,6 +644,64 @@ fn observations_go_and_each_shared_one_queues_one_delete() {
         assert_eq!(left, expected, "capturing: {capturing}");
         assert_eq!(outbox(&conn) - before, if capturing { gone } else { 0 });
     }
+}
+
+#[test]
+fn project_removal_chat_deleter_does_not_remove_observations_or_candidates() {
+    for project_removal in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = seeded(dir.path());
+        let count = |conn: &rusqlite::Connection, table| {
+            conn.query_row(
+                &format!("SELECT count(*) FROM {table} WHERE session_id = ?1"),
+                [GONE],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let observations = count(&conn, "memory_observations");
+        let candidates = count(&conn, "primer_candidates");
+        assert!(observations > 0);
+        assert!(candidates > 0);
+        if project_removal {
+            crate::retire::delete::erase_project_chat(&mut conn, GONE, HARNESS.into()).unwrap();
+        } else {
+            crate::retire::delete::erase_chat(&mut conn, GONE, HARNESS.into(), None).unwrap();
+        }
+        assert_eq!(
+            count(&conn, "memory_observations"),
+            if project_removal { observations } else { 0 }
+        );
+        assert_eq!(
+            count(&conn, "primer_candidates"),
+            if project_removal { candidates } else { 0 }
+        );
+    }
+}
+
+#[test]
+fn project_removal_preserves_chat_ownership_stamps() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = seeded(dir.path());
+    let stamps = [
+        ("head-runner", "agent-head", "head"),
+        ("other-runner", "agent-delegate", "delegated"),
+    ];
+    for (runner, agent, role) in stamps {
+        conn.execute(
+            "INSERT INTO session_agent (runner,harness,session,agent_id,role,first_seen_at) VALUES (?1,?2,?3,?4,?5,1)",
+            params![runner, HARNESS, GONE, agent, role],
+        ).unwrap();
+    }
+    crate::retire::delete::erase_project_chat(&mut conn, GONE, HARNESS.into()).unwrap();
+    let kept: Vec<(String, String, String)> = conn.prepare(
+        "SELECT runner, agent_id, role FROM session_agent WHERE harness = ?1 AND session = ?2 ORDER BY runner",
+    ).unwrap().query_map(params![HARNESS, GONE], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+     .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!(
+        kept,
+        stamps.map(|(runner, agent, role)| (runner.to_owned(), agent.to_owned(), role.to_owned()))
+    );
 }
 
 /// How many outbox rows the observations of one session queue.

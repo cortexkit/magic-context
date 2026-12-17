@@ -50,6 +50,8 @@ use crate::dreamer::tasks::keeper::tools::{self as keeper_tools, ReadTiming as K
 mod catalog;
 #[path = "transport_codemode.rs"]
 mod codemode;
+#[path = "transport_project_removal.rs"]
+mod project_removal;
 
 /// A `harness_move.list_page` reply as it travels on the chat's
 /// `compaction-runner` route: the page itself, bare. The compaction
@@ -3474,39 +3476,6 @@ impl Handler {
             self.app_refusals
                 .record(caller, request["method"].as_str(), refusal);
         })
-    }
-
-    async fn project_removal_read(&self, method: &str, params: &Value) -> Result<Value, Refusal> {
-        use crate::app_read::project_removal::{computer_unavailable, Request};
-        let request = Request::parse(method, params)?;
-        #[cfg(test)]
-        if let Some(inputs) = &self.removal_inputs {
-            let receipt = match &request {
-                Request::Status(id) => inputs.receipts.lock().unwrap().get(id).cloned(),
-                Request::Review(_) => None,
-            };
-            return self
-                .module
-                .project_removal_read(
-                    request,
-                    inputs.computer.clone(),
-                    receipt,
-                    inputs.now.load(std::sync::atomic::Ordering::Relaxed),
-                )
-                .await;
-        }
-        let computer = self
-            .bus
-            .as_ref()
-            .ok_or_else(computer_unavailable)?
-            .box_id()
-            .await
-            .map_err(|_| computer_unavailable())?;
-        // Receipt reads are not connected yet. Without a local receipt we
-        // cannot tie this removal id to any review or selected group.
-        self.module
-            .project_removal_read(request, computer, None, crate::memory_writes::now_ms())
-            .await
     }
 
     /// An op on a route ck-mc bound, received at `Instant::now()`.

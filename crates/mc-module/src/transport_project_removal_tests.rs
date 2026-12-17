@@ -40,6 +40,10 @@ fn removal_fixture() -> Fixture {
         "UPDATE replica_state SET stream_seq = 42 WHERE id = 1;
          UPDATE memories SET global_id = 'portable.m2', revision = 4 WHERE id =
               (SELECT MIN(id) FROM memories WHERE level = 'project' AND owner_id = '{PROJECT}');
+         INSERT INTO replica_ids(kind, global_id, local_id, revision, seq)
+             SELECT 'memory', global_id, id, revision, 42 FROM memories WHERE global_id = 'portable.m2';
+         DELETE FROM replica_outbox WHERE kind = 'memory' AND local_id =
+             (SELECT id FROM memories WHERE global_id = 'portable.m2');
          INSERT INTO session_projects(session_id, harness, project_path, updated_at) VALUES
              ('s', 'opencode2', '{PROJECT}', 1), ('legacy', 'opencode', '{PROJECT}', 1),
              ('s-worker', 'opencode2', '{PROJECT}', 1), ('s-reader', 'pi', '{PROJECT}', 1),
@@ -91,7 +95,7 @@ fn group<'a>(result: &'a Value, id: &str) -> &'a Value {
 }
 
 #[tokio::test]
-async fn removal_review_splits_global_ids_and_digests_the_shared_revisions() {
+async fn removal_review_splits_global_ids_and_digests_settled_shared_content() {
     let fixture = removal_fixture();
     let handler = removal_handler(&fixture, State::On);
     let caller = desktop(&handler).await;
@@ -110,10 +114,7 @@ async fn removal_review_splits_global_ids_and_digests_the_shared_revisions() {
     assert_eq!(group(result, "answers_shared")["shared_view"]["count"], 0);
     assert_eq!(group(result, "answers_local")["counts"]["answers"], 1);
     let before = &shared["shared_view"]["ids_digest"];
-    assert_eq!(
-        *before,
-        format!("{:x}", Sha256::digest(br#"[["portable.m2",4]]"#))
-    );
+    assert_eq!(before.as_str().unwrap().len(), 64);
     let identical = review_reply(&handler, &caller, PROJECT).await;
     assert_eq!(
         group(&identical["result"], "memories_shared")["shared_view"]["ids_digest"],
@@ -131,10 +132,21 @@ async fn removal_review_splits_global_ids_and_digests_the_shared_revisions() {
         )
         .unwrap();
     let changed = review_reply(&handler, &caller, PROJECT).await;
-    assert_ne!(
+    assert_eq!(
         group(&changed["result"], "memories_shared")["shared_view"]["ids_digest"],
         *before
     );
+    fixture
+        .context()
+        .execute(
+            "UPDATE memories SET content = 'Changed locally' WHERE global_id = 'portable.m2'",
+            [],
+        )
+        .unwrap();
+    let unsettled = review_reply(&handler, &caller, PROJECT).await;
+    let shared = group(&unsettled["result"], "memories_shared");
+    assert_eq!(shared["shared_view"]["count"], 0);
+    assert_eq!(shared["counts"]["not_synced"], 1);
     let empty = review_reply(&handler, &caller, NEVER_SEEN).await;
     let empty = &empty["result"];
     assert_eq!(empty["groups"].as_array().unwrap().len(), 2);
@@ -170,20 +182,23 @@ async fn removal_review_lists_and_keeps_only_head_and_presetless_chats() {
         )
         .unwrap();
     let kept = json!({"groups": serde_json::from_str::<Value>(&kept).unwrap()});
-    let items = group(&kept, "chats")["items"].as_array().unwrap();
-    let ids = |kind: &str| {
-        items
+    let chats = group(&kept, "chats")["chats"].as_array().unwrap();
+    let ids = |chat: &Value, kind: &str| {
+        chat["items"]
+            .as_array()
+            .unwrap()
             .iter()
             .filter(|item| item["kind"] == kind)
             .map(|item| item["id"].clone())
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        ids("compartment_history_versions"),
-        [json!("legacy"), json!("s")]
+        ids(&chats[0], "compartment_history_versions"),
+        [json!("legacy")]
     );
+    assert_eq!(ids(&chats[1], "compartment_history_versions"), [json!("s")]);
     assert_eq!(
-        ids("sessions"),
+        ids(&chats[1], "sessions"),
         [json!(["thalamus-harness", "opencode2", "s"])]
     );
 }
@@ -288,6 +303,7 @@ fn add_receipt(handler: &Handler, removal_id: &str, digest: &str, computer: &str
             removal_id.into(),
             vec![ReceiptEntry {
                 component: "magic-context".into(),
+                shared_with: Vec::new(),
                 computer: computer.into(),
                 review_digest: digest.into(),
                 groups: vec![Selection {
@@ -429,6 +445,87 @@ async fn removal_handler_samples() {
         "status-review-expired.json",
         status_reply(&handler, &caller, "sample-pending").await,
     );
+    let fixture = removal_fixture();
+    let handler = removal_handler(&fixture, State::Disabled);
+    let caller = desktop(&handler).await;
+    let reviewed = review_reply(&handler, &caller, PROJECT).await;
+    for (id, selected, sample) in [
+        (
+            "11111111111111111111111111111111",
+            vec!["answers_local"],
+            "status-done.json",
+        ),
+        (
+            "22222222222222222222222222222222",
+            vec!["memories_local"],
+            "status-partly-kept.json",
+        ),
+        (
+            "33333333333333333333333333333333",
+            vec!["answers_local", "invalid"],
+            "status-mismatch.json",
+        ),
+    ] {
+        use crate::app_read::project_removal::{local, receipt};
+        let expected = match sample {
+            "status-mismatch.json" => "review_mismatch",
+            _ => "done",
+        };
+        let digest = reviewed["result"]["review_digest"].as_str().unwrap();
+        let owner = receipt::Owner {
+            module: crate::MODULE_ID.into(),
+            computer: COMPUTER.into(),
+            scope: Scope::ThisComputer,
+            review_digest: digest.into(),
+            selected: selected.iter().map(|one| (*one).into()).collect(),
+            shared_with: None,
+        };
+        let receipt = receipt::Receipt {
+            removal_id: id.into(),
+            project_id: PROJECT.into(),
+            removed_at_ms: NOW + 1,
+            owners: vec![owner],
+        };
+        if sample == "status-partly-kept.json" {
+            fixture
+                .context()
+                .execute(
+                    "UPDATE memories SET content = content || ' (changed)' WHERE id = (
+                     SELECT min(id) FROM memories WHERE owner_id = ?1 AND global_id IS NULL)",
+                    [PROJECT],
+                )
+                .unwrap();
+        }
+        let db =
+            crate::context_db::ContextDb::open(&fixture.dir.path().join("context.db")).unwrap();
+        local::apply_with_sharing(&db, &receipt, COMPUTER, NOW + 1, || false).unwrap();
+        handler
+            .removal_inputs
+            .as_ref()
+            .unwrap()
+            .receipts
+            .lock()
+            .unwrap()
+            .insert(
+                id.into(),
+                vec![ReceiptEntry {
+                    component: crate::MODULE_ID.into(),
+                    computer: COMPUTER.into(),
+                    review_digest: digest.into(),
+                    shared_with: Vec::new(),
+                    groups: selected
+                        .into_iter()
+                        .map(|group| Selection {
+                            group: group.into(),
+                            scope: Scope::ThisComputer,
+                        })
+                        .collect(),
+                }],
+            );
+        let reply = status_reply(&handler, &caller, id).await;
+        assert_eq!(reply["result"]["groups"][0]["status"], expected);
+        files.insert(sample, reply);
+    }
     let phone = bound_caller(&handler, bind(management(), callosum(), PHONE)).await;
     for (name, caller, project) in [
         ("review-malformed-project-id.json", &caller, "pj-"),

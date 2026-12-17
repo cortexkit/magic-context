@@ -79,6 +79,7 @@ use crate::memory_writes::now_ms;
 enum Opening {
     /// Its body.
     Body(Body),
+    Removal(super::removal::Tombstone),
     /// It can never be applied, for this reason: recorded and skipped.
     Skip(Rejection),
     /// It may open later: the round ends before it. `missing` is the fleet
@@ -138,7 +139,8 @@ impl Replica {
                 admission.checkpoint().await?;
             }
             let body = match opening {
-                Opening::Body(body) => Ok(body),
+                Opening::Body(body) => Ok(Incoming::Row(body)),
+                Opening::Removal(body) => Ok(Incoming::Removal(body)),
                 Opening::Skip(rejection) => Err(rejection),
                 Opening::Hold {
                     why,
@@ -297,11 +299,24 @@ impl Replica {
                 })
             };
             openings.push(match opened.next() {
-                Some(Opened::Plaintext(bytes)) => match decode(&bytes, &envelope, &message.subject)
-                {
-                    Ok(body) => Opening::Body(body),
-                    Err(reason) => skip(reason),
-                },
+                Some(Opened::Plaintext(bytes)) => {
+                    match decode(&bytes, &envelope, &message.subject) {
+                        Ok(body) => Opening::Body(body),
+                        Err(reason)
+                            if reason == format!("unknown kind {}", super::removal::KIND) =>
+                        {
+                            match super::removal::Tombstone::decode(
+                                &bytes,
+                                &envelope,
+                                &message.subject,
+                            ) {
+                                Ok(body) => Opening::Removal(body),
+                                Err(reason) => skip(reason),
+                            }
+                        }
+                        Err(reason) => skip(reason),
+                    }
+                }
                 Some(Opened::Refused { code, .. }) if code == super::seal::ENVELOPE_INVALID => {
                     // Decided here without the vault: the envelope holds
                     // nothing the vault ever sealed.
@@ -591,6 +606,11 @@ enum Applied {
     Skipped,
 }
 
+enum Incoming {
+    Row(Body),
+    Removal(super::removal::Tombstone),
+}
+
 /// Apply one message, count a routine skip, or record a bad message;
 /// either way the stream position moves past it. A store error leaves the
 /// position where it was: the transaction rolls back, nothing of the
@@ -599,22 +619,25 @@ fn apply_message(
     conn: &mut Connection,
     box_id: &str,
     message: &HubMessage,
-    body: Result<Body, Rejection>,
+    body: Result<Incoming, Rejection>,
 ) -> rusqlite::Result<Vec<Change>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
     let changes = match body {
-        Ok(body) => match apply_body(&tx, box_id, message.seq, &message.subject, &body)? {
-            Applied::Changed(changes) => changes,
-            Applied::Skipped => {
-                tx.execute(
-                    "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, '1')
+        Ok(Incoming::Removal(body)) => apply_removal(&tx, box_id, &message.subject, &body)?,
+        Ok(Incoming::Row(body)) => {
+            match apply_body(&tx, box_id, message.seq, &message.subject, &body)? {
+                Applied::Changed(changes) => changes,
+                Applied::Skipped => {
+                    tx.execute(
+                        "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, '1')
                      ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
-                    [super::ROUTINE_SKIPS_KEY],
-                )?;
-                Vec::new()
+                        [super::ROUTINE_SKIPS_KEY],
+                    )?;
+                    Vec::new()
+                }
             }
-        },
+        }
         Err(rejection) => {
             reject(&tx, message, &rejection)?;
             Vec::new()
@@ -707,11 +730,12 @@ struct Known {
     seq: Option<i64>,
     written: Option<i64>,
     undone: Option<i64>,
+    subject: Option<String>,
 }
 
 fn known(tx: &Connection, global: &str) -> rusqlite::Result<Option<Known>> {
     tx.query_row(
-        "SELECT local_id, deleted_at, revision, seq, written, undone FROM replica_ids
+        "SELECT local_id, deleted_at, revision, seq, written, undone, subject FROM replica_ids
           WHERE global_id = ?1",
         [global],
         |row| {
@@ -722,6 +746,7 @@ fn known(tx: &Connection, global: &str) -> rusqlite::Result<Option<Known>> {
                 seq: row.get(3)?,
                 written: row.get(4)?,
                 undone: row.get(5)?,
+                subject: row.get(6)?,
             })
         },
     )
@@ -820,6 +845,25 @@ fn apply_body(
     body: &Body,
 ) -> rusqlite::Result<Applied> {
     let table = table(&body.kind);
+    if let Some(snapshot) = &body.snapshot {
+        let reviewed_replay = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_removal_tombstones
+                           WHERE global_id = ?1 AND computer = ?2 AND state IN ('pending', 'sent', 'applied'))",
+            params![body.global_id, box_id],
+            |row| row.get::<_, bool>(0),
+        )? && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_removal_tombstones
+                           WHERE global_id = ?1 AND digest = ?2 AND computer = ?3 AND state IN ('pending', 'sent', 'applied'))",
+            params![body.global_id, super::removal::digest(snapshot.clone()), box_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if reviewed_replay {
+            // An in-flight copy can echo after the conditional delete. It
+            // still settles its own outbox record, but not the deleted row.
+            settle_own(tx, body)?;
+            return Ok(Applied::Skipped);
+        }
+    }
     if body.change != "delete" && applied_before(tx, body)? {
         return Ok(Applied::Skipped);
     }
@@ -948,6 +992,100 @@ fn apply_body(
     }
     decides(tx, body, seq, subject)?;
     arrive(tx, box_id, table, local, seq, body).map(Applied::Changed)
+}
+
+fn apply_removal(
+    tx: &Transaction<'_>,
+    box_id: &str,
+    subject: &str,
+    body: &super::removal::Tombstone,
+) -> rusqlite::Result<Vec<Change>> {
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM project_removal_tombstones WHERE removal_id = ?1 AND global_id = ?2 AND computer = ?3)",
+        params![body.removal_id, body.global_id, box_id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(Vec::new());
+    }
+    let table = table(&body.row_kind);
+    let found = known(tx, &body.global_id)?;
+    let subject_matches = found.as_ref().and_then(|row| row.subject.as_deref()) == Some(subject);
+    let local = found.as_ref().and_then(|row| row.local);
+    let local = match local {
+        Some(local) if exists(tx, table, local)? => Some(local),
+        _ => None,
+    };
+    let covered = body.shared_with.iter().any(|id| id == box_id);
+    let mut changes = Vec::new();
+    let mut state = "kept";
+    if let Some(local) = local {
+        let current = super::removal::content_digest(tx, table.kind, local)?;
+        if covered && subject_matches && current.as_deref() == Some(&body.digest) {
+            changes = purge_for_removal(tx, table, local, &body.global_id)?;
+            state = "applied";
+        } else if current.is_some() && own_changes(tx, table, local)?.is_empty() {
+            let revision: i64 = tx.query_row(
+                &format!("SELECT revision FROM {} WHERE id = ?1", table.name),
+                [local],
+                |row| row.get(0),
+            )?;
+            let revision = revision
+                .max(found.and_then(|found| found.revision).unwrap_or_default())
+                .saturating_add(1);
+            super::raise_to(tx, table, local, revision)?;
+            super::publish::queue_again(tx, table.kind, local, revision, &super::store_id(tx)?)?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO project_removal_tombstones (removal_id,computer,global_id,row_kind,digest,subject,state)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![body.removal_id, box_id, body.global_id, body.row_kind, body.digest, subject, state],
+    )?;
+    Ok(changes)
+}
+
+pub(super) fn purge_for_removal(
+    tx: &Transaction<'_>,
+    table: &Table,
+    local: i64,
+    global: &str,
+) -> rusqlite::Result<Vec<Change>> {
+    let mut changes = owner_change(tx, table, local)?
+        .into_iter()
+        .collect::<Vec<_>>();
+    if table.kind == "memory" {
+        let fact = fact_of(tx, local)?;
+        // Keeper rows owned by this memory are derived data, just like
+        // embeddings and search rows; the person's purge removes them too.
+        crate::memory_writes::person::purge_replica_tombstone(tx, local)?;
+        tx.execute("DELETE FROM replica_derived WHERE local_id = ?1", [local])?;
+        changes.extend(survivor_deleted(tx, local)?);
+        if let Some(fact) = fact {
+            settle_fact(tx, &fact)?;
+        }
+    } else {
+        tx.execute(
+            &format!("DELETE FROM {} WHERE id = ?1", table.name),
+            [local],
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM replica_outbox WHERE kind = ?1 AND local_id = ?2 AND state NOT IN ('sending', 'published')",
+        params![table.kind, local],
+    )?;
+    tx.execute(
+        "DELETE FROM replica_pending_links WHERE kind = ?1 AND local_id = ?2",
+        params![table.kind, local],
+    )?;
+    tx.execute("DELETE FROM replica_restore WHERE global_id = ?1", [global])?;
+    tx.execute("DELETE FROM replica_passed WHERE global_id = ?1", [global])?;
+    // Do not write deleted_at. Unlike a person delete, a later arrival may
+    // hold another revision which must be allowed to recreate this global id.
+    tx.execute(
+        "UPDATE replica_ids SET local_id = NULL WHERE global_id = ?1",
+        [global],
+    )?;
+    Ok(changes)
 }
 
 /// The outbox rows that waited for this computer's own message `body` to

@@ -1558,6 +1558,7 @@ async fn audit_q5_describe_no_runner_bytes_and_live_db_version_mismatch() {
             formats::format(116),
             formats::format(117),
             formats::format(118),
+            formats::format(119),
             current
         ])
     );

@@ -501,20 +501,29 @@ pub(crate) fn finish_delete(
     Ok(counts)
 }
 
-/// Whether chat id `session` is closed on this computer: a retire is
-/// deleting it, deleted it, or parked its delete. A store without the table closes nothing.
+/// Whether chat id `session` is closed by a retire or a started project removal.
+/// A store from before either fence was added has no holds of that kind.
 pub(crate) fn closed_chat(conn: &Connection, session: &str) -> rusqlite::Result<bool> {
-    let present: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_chats')",
+    let (retire, removal): (bool, bool) = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_chats'),
+                EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'project_removal_chats')",
         [],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if !present {
+    if !retire && !removal {
         return Ok(false);
     }
-    conn.query_row(&format!("SELECT {}", closed_sql("?1")), [session], |row| {
-        row.get(0)
-    })
+    // The setup hold is in memory. Move-in can run in another process, so
+    // it must refuse again from the durable decision, including after a crash.
+    let removal_sql =
+        "EXISTS (SELECT 1 FROM project_removal_chats WHERE session = ?1 AND state = 'started')";
+    let check = match (retire, removal) {
+        (true, true) => format!("{} OR {removal_sql}", closed_sql("?1")),
+        (true, false) => closed_sql("?1"),
+        _ => removal_sql.to_owned(),
+    };
+    conn.prepare_cached(&format!("SELECT {check}"))?
+        .query_row([session], |row| row.get(0))
 }
 
 /// The `schema_migrations_meta` key that records the last unknown read of

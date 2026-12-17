@@ -19,42 +19,56 @@ pub(super) fn read(
     let mut memories_local = Group::new("memories_local", Local, &["memories", "observations"]);
     let mut answers_shared = Group::new("answers_shared", All, &["answers"]);
     let mut answers_local = Group::new("answers_local", Local, &["answers"]);
-    for (table, selection, count) in [
-        (
-            "memories",
-            "level = 'project' AND owner_id = ?1",
-            "memories",
-        ),
-        ("memory_observations", "project_id = ?1", "observations"),
-        ("primers", "project_path = ?1", "answers"),
-    ] {
+    memories_shared.counts.insert("not_synced", 0);
+    answers_shared.counts.insert("not_synced", 0);
+    for (table, selection, count) in REPLICATED {
         let (shared, local) = if table == "primers" {
             (&mut answers_shared, &mut answers_local)
         } else {
             (&mut memories_shared, &mut memories_local)
         };
-        context
-            .prepare(&format!(
-                "SELECT id, revision, global_id FROM {table} WHERE {selection}"
-            ))?
-            .query_and_then([project], |row| {
-                Ok::<_, rusqlite::Error>(Item {
+        let mut stmt = context.prepare(&format!(
+            "SELECT id, revision, global_id, r.* FROM {table} r WHERE {selection}"
+        ))?;
+        let columns = local_revision_columns(table, &stmt, 3);
+        let mut rows = stmt.query([project])?;
+        while let Some(row) = rows.next()? {
+            let global_id: Option<String> = row.get(2)?;
+            let (group, revision) = match (global_id.is_some(), sharing) {
+                (true, false) => {
+                    *local.counts.entry("not_synced").or_default() += 1;
+                    continue;
+                }
+                (true, true) => {
+                    let replica = crate::replica::removal::table_for_store(table)
+                        .expect("reviewed replica table");
+                    let Some(digest) = crate::replica::removal::settled_digest(
+                        context,
+                        replica.kind,
+                        row.get(0)?,
+                        global_id.as_deref().expect("shared row"),
+                    )?
+                    else {
+                        *shared.counts.entry("not_synced").or_default() += 1;
+                        continue;
+                    };
+                    (&mut *shared, json!(digest))
+                }
+                (false, _) => (
+                    &mut *local,
+                    json!(row_revision(row, columns.iter().copied())?),
+                ),
+            };
+            group.push(
+                Item {
                     kind: table,
                     id: json!(row.get::<_, i64>(0)?),
-                    revision: json!(row.get::<_, i64>(1)?),
-                    global_id: row.get(2)?,
-                })
-            })?
-            .try_for_each(|item| {
-                let mut item = item?;
-                if sharing && item.global_id.is_some() {
-                    shared.push(item, Some(count));
-                } else {
-                    item.global_id = None;
-                    local.push(item, Some(count));
-                }
-                Ok::<(), rusqlite::Error>(())
-            })?;
+                    revision,
+                    global_id,
+                },
+                Some(count),
+            );
+        }
     }
     let mut chats = Group::new("chats", Local, &["chats", "summaries", "notes_in_chats"]);
     read_chats(context, sessions, project, &mut chats)?;
@@ -102,16 +116,60 @@ pub(super) fn read(
     Ok(groups)
 }
 
+pub(super) const REPLICATED: [(&str, &str, &str); 3] = [
+    (
+        "memories",
+        "level = 'project' AND owner_id = ?1",
+        "memories",
+    ),
+    ("memory_observations", "project_id = ?1", "observations"),
+    ("primers", "project_path = ?1", "answers"),
+];
+
+pub(super) fn local_revision_columns(
+    table: &str,
+    stmt: &rusqlite::Statement<'_>,
+    offset: usize,
+) -> Vec<usize> {
+    stmt.column_names()
+        .enumerate()
+        .skip(offset)
+        .filter_map(|(column, name)| {
+            // Identity and replica bookkeeping are checked separately. Memory
+            // reads advance counters, timestamps and updated_at; primer embeddings
+            // are derived and can be saved without editing the stored answer.
+            let derived = match table {
+                "memories" => matches!(
+                    name,
+                    "seen_count"
+                        | "retrieval_count"
+                        | "last_seen_at"
+                        | "last_retrieved_at"
+                        | "updated_at"
+                ),
+                "primers" => matches!(name, "question_embedding" | "question_embedding_model_id"),
+                _ => false,
+            };
+            (!derived && !matches!(name, "id" | "global_id" | "revision")).then_some(column)
+        })
+        .collect()
+}
+
 fn read_records(conn: &Connection, project: &str, records: &mut Group) -> rusqlite::Result<()> {
+    for (table, selection, count) in record_tables() {
+        scan(conn, table, selection, project, records, count)?;
+    }
+    Ok(())
+}
+
+pub(super) fn record_tables() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
+    let mut tables = Vec::new();
     for table in ["dream_task_runs", "dream_schedules", "dream_locks"] {
-        scan(
-            conn,
+        tables.push((
             table,
             "r.level = 'project' AND r.owner_id = ?1",
-            project,
-            records,
             (table == "dream_task_runs").then_some("task_runs"),
-        )?;
+        ));
     }
     for table in crate::context_migrations::KEEPER_TABLES {
         let selection = match table {
@@ -126,42 +184,33 @@ fn read_records(conn: &Connection, project: &str, records: &mut Group) -> rusqli
             }
             _ => "r.project_id = ?1",
         };
-        scan(
-            conn,
-            table,
-            selection,
-            project,
-            records,
-            Some("keeper_rows"),
-        )?;
+        tables.push((table, selection, Some("keeper_rows")));
     }
-    scan(
-        conn,
-        "docs_proposals",
-        "r.project = ?1",
-        project,
-        records,
-        Some("docs_proposals"),
-    )?;
+    tables.push(("docs_proposals", "r.project = ?1", Some("docs_proposals")));
     for (table, count) in [
         ("primer_candidates", Some("answer_candidates")),
-        ("git_commits", Some("indexed_commits")),
         ("git_commit_embeddings", None),
-        ("git_commit_fts_rowid_map", None),
+        ("git_commits", Some("indexed_commits")),
         ("git_sweep_coordinator", None),
         ("retrospective_processed_windows", None),
     ] {
-        scan(conn, table, "r.project_path = ?1", project, records, count)?;
+        tables.push((table, "r.project_path = ?1", count));
     }
-    Ok(())
+    tables
 }
 
-fn read_chats(
+pub(super) fn record_order(kind: &str) -> usize {
+    record_tables()
+        .iter()
+        .position(|(table, ..)| *table == kind)
+        .unwrap_or(usize::MAX)
+}
+
+pub(super) fn eligible_chats(
     context: &Connection,
     sessions: Option<&Connection>,
     project: &str,
-    group: &mut Group,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<(Vec<Chat>, HashSet<String>)> {
     let clean_slate = crate::preset::HistorySource::is_clean_slate("p");
     let mut project_chats = context.prepare(&format!(
         "SELECT p.harness, p.session_id, {clean_slate}
@@ -202,21 +251,50 @@ fn read_chats(
                 harness,
                 session_id,
                 runner,
+                items: Vec::new(),
             });
         }
     }
+    Ok((chats, excluded_ids))
+}
+
+fn read_chats(
+    context: &Connection,
+    sessions: Option<&Connection>,
+    project: &str,
+    group: &mut Group,
+) -> rusqlite::Result<()> {
+    let (mut chats, excluded_ids) = eligible_chats(context, sessions, project)?;
     if chats.is_empty() {
         return Ok(());
     }
     group.counts.insert("chats", chats.len());
-    let keys = json!({
-        "project": project,
-        "pairs": chats.iter().map(|chat| (&chat.harness, &chat.session_id)).collect::<Vec<_>>(),
-        "ids": chats.iter().map(|chat| &chat.session_id)
-            .filter(|&id| !excluded_ids.contains(id)).collect::<Vec<_>>(),
-    })
-    .to_string();
+    for chat in &mut chats {
+        let ids = if excluded_ids.contains(&chat.session_id) {
+            Vec::new()
+        } else {
+            vec![&chat.session_id]
+        };
+        let keys = json!({
+            "project": project,
+            "pairs": [[&chat.harness, &chat.session_id]],
+            "ids": ids,
+        })
+        .to_string();
+        let start = group.items.len();
+        read_chat_rows(context, sessions, &keys, group)?;
+        chat.items = group.items[start..].to_vec();
+    }
+    group.chats = Some(chats);
+    Ok(())
+}
 
+fn read_chat_rows(
+    context: &Connection,
+    sessions: Option<&Connection>,
+    keys: &str,
+    group: &mut Group,
+) -> rusqlite::Result<()> {
     for table in tables::DELETED {
         let count = match table.name {
             // These have their own groups even when they name a source chat.
@@ -247,7 +325,7 @@ fn read_chats(
                 in_publication()
             ),
         };
-        scan(context, table.name, &selection, &keys, group, count)?;
+        scan(context, table.name, &selection, keys, group, count)?;
     }
     for (table, selection) in [
         ("session_agent", chat_pair("r.harness", "r.session")),
@@ -258,7 +336,7 @@ fn read_chats(
         ),
         ("rescore_items", chat_id("r.target_session_id")),
     ] {
-        scan(context, table, &selection, &keys, group, None)?;
+        scan(context, table, &selection, keys, group, None)?;
     }
 
     if let Some(sessions) = sessions {
@@ -272,14 +350,36 @@ fn read_chats(
                     "r.id IN (SELECT r.id FROM state_text_refs r WHERE {belongs})
                      AND r.id NOT IN (SELECT r.id FROM state_text_refs r WHERE NOT ({belongs}))"
                 );
-                scan(sessions, table, &selection, &keys, group, None)?;
+                scan(sessions, table, &selection, keys, group, None)?;
             } else {
-                scan(sessions, table, &belongs, &keys, group, None)?;
+                scan(sessions, table, &belongs, keys, group, None)?;
             }
         }
     }
-    group.chats = Some(chats);
     Ok(())
+}
+
+pub(super) fn read_chat(
+    context: &Connection,
+    sessions: Option<&Connection>,
+    project: &str,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<Vec<Item>> {
+    let matching = context.query_row(
+        "SELECT count(*) = 1 AND count(*) FILTER (WHERE project_path = ?1 AND harness = ?2) = 1
+         FROM session_projects WHERE session_id = ?3",
+        params![project, harness, session],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !matching {
+        return Ok(Vec::new());
+    }
+    let keys =
+        json!({"project": project, "pairs": [[harness, session]], "ids": [session]}).to_string();
+    let mut group = Group::new("chats", Scope::ThisComputer, &[]);
+    read_chat_rows(context, sessions, &keys, &mut group)?;
+    Ok(group.items)
 }
 
 fn in_publication() -> String {
@@ -373,7 +473,10 @@ fn row_id(row: &Row<'_>, columns: &[usize]) -> rusqlite::Result<Value> {
 
 /// Hash every persisted column in schema order. The SQLite type tag and
 /// length keep equal-looking values (such as text and blob) distinct.
-fn row_revision(row: &Row<'_>, columns: std::ops::Range<usize>) -> rusqlite::Result<String> {
+pub(super) fn row_revision(
+    row: &Row<'_>,
+    columns: impl IntoIterator<Item = usize>,
+) -> rusqlite::Result<String> {
     let mut hash = Sha256::new();
     for column in columns {
         match row.get_ref(column)? {

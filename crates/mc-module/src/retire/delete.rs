@@ -191,10 +191,32 @@ pub(crate) fn erase_chat(
     Ok(())
 }
 
+/// A verified project receipt authorizes erasing this chat's reviewed data.
+/// Observations and answer candidates belong to separately selectable groups.
+pub(crate) fn erase_project_chat(
+    conn: &mut Connection,
+    session: &str,
+    harness: String,
+) -> Result<(), String> {
+    let records = MoveRecords::read(conn).map_err(|error| error.to_string())?;
+    let warnings = SearchOwnerWarnings::default();
+    delete_chat_rows(
+        conn,
+        session,
+        Purpose::ProjectRemoval,
+        &records,
+        BTreeSet::from([harness]),
+        &warnings,
+    )?;
+    warnings.log();
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum Purpose<'a> {
     Retire(&'a str),
     Erase(Option<&'a Stamp>),
+    ProjectRemoval,
 }
 
 fn delete_chat_rows(
@@ -255,10 +277,12 @@ fn delete_overwriting(
         // `super::scrub`).
         let mut material = super::scrub::collect(conn, session)
             .map_err(|error| format!("collecting the chat's facts: {error}"))?;
-        material.observations.extend(
-            super::scrub::observations(conn, session)
-                .map_err(|error| format!("collecting the chat's observations: {error}"))?,
-        );
+        if !matches!(purpose, Purpose::ProjectRemoval) {
+            material.observations.extend(
+                super::scrub::observations(conn, session)
+                    .map_err(|error| format!("collecting the chat's observations: {error}"))?,
+            );
+        }
         if !material.nothing() {
             super::scrub::save(conn, session, &material)
                 .map_err(|error| format!("saving the chat's fact ids: {error}"))?;
@@ -268,7 +292,17 @@ fn delete_overwriting(
         delete_agent_memory(conn, agent, &mut removed)?;
     }
     for step in steps {
-        if matches!(purpose, Purpose::Erase(_)) && step.table == "session_meta" {
+        if matches!(purpose, Purpose::ProjectRemoval)
+            && matches!(
+                step.table.as_str(),
+                "memory_observations" | "primer_candidates"
+            )
+        {
+            continue;
+        }
+        if matches!(purpose, Purpose::Erase(_) | Purpose::ProjectRemoval)
+            && step.table == "session_meta"
+        {
             // Until the erase finishes, keep the preset marker as evidence
             // for a retry even when there is no saved runner state.
             continue;
@@ -282,7 +316,9 @@ fn delete_overwriting(
             apply_keyed_step(conn, &step, session, &mut removed)?;
             continue;
         }
-        let rows = if matches!(purpose, Purpose::Erase(_)) && step.scope == Scope::MessageText {
+        let rows = if matches!(purpose, Purpose::Erase(_) | Purpose::ProjectRemoval)
+            && step.scope == Scope::MessageText
+        {
             // Check the FTS table itself during chat.erase, so even a stray
             // row missing from the rowid map is erased.
             conn.prepare("SELECT rowid FROM message_history_fts WHERE session_id=?1 ORDER BY rowid")
@@ -510,13 +546,13 @@ fn delete_overwriting(
         removed.rows += rows;
         writer.finish()?;
     }
-    if let Purpose::Erase(stamp) = purpose {
+    if matches!(purpose, Purpose::Erase(_) | Purpose::ProjectRemoval) {
         // Keep the ownership proof and preset marker until the context rows
         // are gone, then clear both in the same commit. Erase leaves no receipt.
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        if let Some(stamp) = stamp {
+        if let Purpose::Erase(Some(stamp)) = purpose {
             let deleted = stamp
                 .delete_delegated(&tx, session)
                 .map_err(|error| error.to_string())?;
@@ -525,6 +561,8 @@ fn delete_overwriting(
             }
             removed.rows += 1;
         }
+        // Project removal keeps the stamp, like retire: it is evidence of who
+        // opened the chat, not chat content.
         removed.rows += tx
             .execute("DELETE FROM session_meta WHERE session_id=?1", [session])
             .map_err(|error| error.to_string())? as u64;

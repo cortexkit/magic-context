@@ -48,6 +48,7 @@ const NEVER_MOVED: &[&str] = &[
     "keeper_passes",
     "keeper_proposals",
     "project_removal_reviews",
+    "project_removal_tombstones",
     "rescore_snapshots",
 ];
 

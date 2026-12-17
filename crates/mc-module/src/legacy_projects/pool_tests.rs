@@ -624,7 +624,7 @@ fn kept_reviews_stay_with_their_original_project_during_moves_and_joins() {
     db.with_connection(|conn| {
         legacy_project(conn);
         conn.execute(
-            "INSERT INTO project_removal_reviews VALUES
+            "INSERT INTO project_removal_reviews (review_digest, project_id, expires_at_ms, groups_json) VALUES
                 ('legacy-digest', ?1, 15000, NULL), ('join-digest', 'pj-a', 20000, '[]')",
             [KEY],
         )

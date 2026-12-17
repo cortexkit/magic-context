@@ -192,6 +192,38 @@ pub(crate) fn read(
     store_id: &str,
     id: i64,
 ) -> rusqlite::Result<Option<Map<String, Value>>> {
+    read_with_links(conn, kind, id, |local| link_target(conn, store_id, local))
+}
+
+/// A review cannot assign an id or queue a link target. A row with any
+/// unresolved link cannot be used as evidence of the content held by peers.
+pub(crate) fn read_for_removal(
+    conn: &Connection,
+    kind: &str,
+    id: i64,
+) -> rusqlite::Result<Option<Map<String, Value>>> {
+    let mut unresolved = false;
+    let snapshot = read_with_links(conn, kind, id, |local| {
+        let global = conn
+            .query_row(
+                "SELECT global_id FROM memories WHERE id = ?1",
+                [local],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        unresolved |= global.is_none();
+        Ok(global)
+    })?;
+    Ok(if unresolved { None } else { snapshot })
+}
+
+fn read_with_links(
+    conn: &Connection,
+    kind: &str,
+    id: i64,
+    mut link: impl FnMut(i64) -> rusqlite::Result<Option<String>>,
+) -> rusqlite::Result<Option<Map<String, Value>>> {
     let table = super::table(kind);
     let Some(mut snapshot) = columns(conn, table, id)? else {
         return Ok(None);
@@ -212,7 +244,7 @@ pub(crate) fn read(
     }
     for column in LINK_COLUMNS {
         let target = match snapshot[column].as_i64() {
-            Some(target) => link_target(conn, store_id, target)?,
+            Some(target) => link(target)?,
             None => None,
         };
         snapshot.insert(column.to_owned(), json!(target));
@@ -228,7 +260,7 @@ pub(crate) fn read(
                 .collect();
             let mut globals = Vec::new();
             for source in ids {
-                if let Some(global) = link_target(conn, store_id, source)? {
+                if let Some(global) = link(source)? {
                     globals.push(Value::String(global));
                 }
             }
@@ -277,7 +309,7 @@ pub(crate) fn read(
             .collect::<rusqlite::Result<_>>()?;
         let mut carried = Vec::new();
         for (other, decision_key) in links {
-            if let Some(global) = link_target(conn, store_id, other)? {
+            if let Some(global) = link(other)? {
                 carried.push(json!({end: global, "decision_key": decision_key}));
             }
         }

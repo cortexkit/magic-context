@@ -790,6 +790,7 @@ type PayloadPause = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 /// `down` refuses every session, as a bus that is down or a missing ck-bus
 /// does.
 pub(crate) struct TestBus {
+    account: AccountNames,
     pub stream: cortexkit_bus_inmemory::InMemoryBus,
     pub kv: cortexkit_bus_inmemory::InMemoryBus,
     pub sent: Mutex<Vec<Sent>>,
@@ -820,8 +821,17 @@ enum WatchEnd {
 
 impl TestBus {
     pub(crate) fn new() -> Arc<Self> {
+        Self::with_account(account())
+    }
+
+    pub(crate) fn on_computer(id: &str) -> Arc<Self> {
+        Self::with_account(AccountNames::derive(&format!("box_{id}")).unwrap())
+    }
+
+    fn with_account(account: AccountNames) -> Arc<Self> {
         use cortexkit_bus_inmemory::{InMemoryBus, InMemoryConfig};
         Arc::new(Self {
+            account,
             stream: InMemoryBus::new(InMemoryConfig::default()),
             kv: InMemoryBus::new(InMemoryConfig::default()),
             sent: Mutex::new(Vec::new()),
@@ -991,11 +1001,12 @@ impl SessionFactory for TestSessions {
             return Err("ckbus_refused".into());
         }
         self.0.opened.fetch_add(1, Ordering::Relaxed);
-        Ok(
-            BusSession::fixed(account(), Box::new(TestPublisher(self.0.clone())))
-                .with_registers(Box::new(TestRegisters(self.0.clone())))
-                .with_payloads(Box::new(TestPayloads(self.0.clone()))),
+        Ok(BusSession::fixed(
+            self.0.account.clone(),
+            Box::new(TestPublisher(self.0.clone())),
         )
+        .with_registers(Box::new(TestRegisters(self.0.clone())))
+        .with_payloads(Box::new(TestPayloads(self.0.clone()))))
     }
 
     async fn replace(

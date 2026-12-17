@@ -166,6 +166,139 @@ impl Evidence {
 }
 
 impl<C: RunnerClient + Router> Module<C> {
+    pub(crate) async fn erase_reviewed_project_chats(
+        &self,
+        db: &crate::context_db::ContextDb,
+        receipt: &crate::app_read::project_removal::receipt::Receipt,
+        computer: &str,
+    ) -> Result<(), String> {
+        use crate::app_read::project_removal::local::{count_added_chats, reviewed_chats};
+
+        let Some(chats) =
+            reviewed_chats(db, receipt, computer).map_err(|error| error.to_string())?
+        else {
+            return Ok(());
+        };
+        let host = self.retire_host().ok_or("no context store is open")?;
+        let gate = self.journal().gate().clone();
+        let reviewed = chats
+            .iter()
+            .map(|chat| (chat.harness.clone(), chat.session_id.clone()))
+            .collect();
+        for chat in chats {
+            let session = chat.session_id.clone();
+            let harness = chat.harness.clone();
+            let removal = receipt.removal_id.clone();
+            let progress = db
+                .with_connection(|conn| project_chat_progress(conn, &removal, &session, computer))
+                .map_err(|error| error.to_string())?;
+            if matches!(progress.as_deref(), Some("done" | "kept")) {
+                continue;
+            }
+            let started = progress.as_deref() == Some("started");
+            if !started {
+                // Setup checks this gate and queues work under the same lock.
+                let _setups = self.inner.set_up.lock().expect("setup sessions");
+                if !gate.try_hold_erasing(&session) {
+                    return Err("a retire or move still holds the reviewed chat".into());
+                }
+            }
+            let result = async {
+                if !started {
+                    if host.frozen(&session) || !matches!(host.imports(), Imports::Read(imports) if imports.iter().all(|one| one.session != session)) {
+                        return Err("a move still holds the reviewed chat".into());
+                    }
+                    host.stop(&session).await;
+                    let holders = host.holders(&session)?;
+                    let harnesses = retire::holders::context_harnesses(&host, &session).await?;
+                    let unique = harnesses.iter().all(|one| *one == chat.harness)
+                        && holders.iter().all(|(runner, harness)| {
+                            *harness == chat.harness && chat.runner.as_ref().is_none_or(|reviewed| reviewed == runner)
+                        })
+                        && holders.iter().map(|(runner, _)| runner).collect::<BTreeSet<_>>().len() <= 1;
+                    let sessions = host.store.as_ref().map(|store| store.path.clone());
+                    let (project, removal) = (receipt.project_id.clone(), removal.clone());
+                    let issuer = computer.to_owned();
+                    let selected_session = session.clone();
+                    let matched = retire::on_writer(&host, move |conn| {
+                        use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+                        let mut decide = || -> rusqlite::Result<bool> {
+                            let epoch = rows::plan_epoch(conn)?;
+                            let sessions = sessions.as_ref().map(|path| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)).transpose()?;
+                            let matched = unique && chat.unchanged(conn, sessions.as_ref(), &project)?;
+                            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                            if rows::plan_epoch(&tx)? != epoch || !rows::unfinished_plans(&tx, &selected_session)?.is_empty()
+                                || retire::move_records::MoveRecords::read(&tx)?.unfinished_keys(&selected_session).next().is_some()
+                                || retire::move_records::source_is_applying(&tx, &selected_session, [chat.harness.as_str()])?
+                            {
+                                return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None));
+                            }
+                            // The receipt and kept review authorize this chat, even
+                            // when public chat.erase would not allow its preset.
+                            // A started decision outlives the in-memory erase hold.
+                            tx.execute(
+                                "INSERT INTO project_removal_chats (removal_id, computer, session, state) VALUES (?1, ?2, ?3, ?4)",
+                                rusqlite::params![removal, issuer, selected_session, if matched { "started" } else { "kept" }],
+                            )?;
+                            tx.commit()?;
+                            Ok(matched)
+                        };
+                        decide().map_err(|error| error.to_string())
+                    }).await?;
+                    if !matched {
+                        return Ok(());
+                    }
+                }
+                let holders = host.holders(&session)?;
+                let erased_session = session.clone();
+                retire::on_writer(&host, move |conn| {
+                    retire::delete::erase_project_chat(conn, &erased_session, harness)?;
+                    retire::wal::try_reset(conn)?;
+                    Ok(())
+                }).await?;
+                for (runner, harness) in holders {
+                    host.clear_sessions_db(&runner, &harness, &session)?;
+                    self.inner.app_read.forget_session(
+                        &SessionRef::new(runner, harness, session.clone()),
+                        crate::app_read::ForgetScope::Runner,
+                    );
+                }
+                host.reset_sessions_log()?;
+                db.with_connection(|conn| conn.execute(
+                    "UPDATE project_removal_chats SET state = 'done' WHERE removal_id = ?1 AND session = ?2 AND computer = ?3 AND state = 'started'",
+                    rusqlite::params![removal, session, computer],
+                )).map_err(|error| error.to_string())?;
+                Ok::<_, String>(())
+            }.await;
+            if result.is_ok()
+                || db
+                    .with_connection(|conn| {
+                        project_chat_progress(conn, &removal, &session, computer)
+                    })
+                    .is_ok_and(|state| state.as_deref() != Some("started"))
+            {
+                gate.release_erasing(&session);
+            }
+            result?;
+        }
+        let project = receipt.project_id.clone();
+        let removal = receipt.removal_id.clone();
+        let computer = computer.to_owned();
+        let sessions = host.store.as_ref().map(|store| store.path.clone());
+        retire::on_writer(&host, move |conn| {
+            let added = count_added_chats(conn, sessions.as_deref(), &project, &reviewed)
+                .map_err(|error| error.to_string())?;
+            conn.execute(
+                "UPDATE project_removal_groups SET state = 'done', work_json = NULL,
+                    deleted = (SELECT count(*) FROM project_removal_chats WHERE removal_id = ?1 AND computer = ?2 AND state = 'done'),
+                    kept_changed = ?3 + (SELECT count(*) FROM project_removal_chats WHERE removal_id = ?1 AND computer = ?2 AND state = 'kept')
+                 WHERE removal_id = ?1 AND computer = ?2 AND group_id = 'chats' AND scope = 'this_computer' AND state = 'deleting'",
+                rusqlite::params![removal, computer, added as i64],
+            ).map_err(|error| error.to_string())?;
+            Ok(())
+        }).await
+    }
+
     pub(crate) async fn erase_chat(&self, request: Request) -> Result<Value, Refusal> {
         for (field, value) in [("harness", &request.harness), ("session", &request.session)] {
             if value.trim().is_empty() {
@@ -292,6 +425,20 @@ impl<C: RunnerClient + Router> Module<C> {
         host.reset_sessions_log().map_err(unavailable)?;
         Ok(json!({"erased": true}))
     }
+}
+
+fn project_chat_progress(
+    conn: &rusqlite::Connection,
+    removal: &str,
+    session: &str,
+    computer: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT state FROM project_removal_chats WHERE removal_id = ?1 AND session = ?2 AND computer = ?3",
+        rusqlite::params![removal, session, computer],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 fn saved_evidence(

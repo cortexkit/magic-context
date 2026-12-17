@@ -64,6 +64,7 @@ pub mod live;
 mod move_status;
 pub mod nats;
 pub mod publish;
+pub(crate) mod removal;
 pub mod schema;
 pub mod seal;
 pub(crate) mod sharing;

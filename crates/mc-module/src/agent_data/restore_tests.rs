@@ -700,10 +700,24 @@ async fn every_older_readable_version_has_a_recorded_snapshot_that_installs() {
 #[ignore = "records the schema 118 archive fixture when MC_RECORD_CONTEXT_118 is set"]
 fn record_context_118_snapshot() {
     let output = std::env::var_os("MC_RECORD_CONTEXT_118").expect("snapshot output path");
+    record_context_snapshot(output, 118);
+}
+
+#[test]
+#[ignore = "records the schema 119 archive fixture when MC_RECORD_CONTEXT_119 is set"]
+fn record_context_119_snapshot() {
+    let output = std::env::var_os("MC_RECORD_CONTEXT_119").expect("snapshot output path");
+    record_context_snapshot(output, 119);
+}
+
+fn record_context_snapshot(output: std::ffi::OsString, version: i64) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-    crate::context_db::rollback_context_119(&path).unwrap();
+    crate::context_db::rollback_context_120(&path).unwrap();
+    if version == 118 {
+        crate::context_db::rollback_context_119(&path).unwrap();
+    }
     let mut conn =
         crate::sqlite_checkpoint::open_context(&path, rusqlite::OpenFlags::default()).unwrap();
     seed(&conn, "s1", PROJECT);
@@ -713,7 +727,7 @@ fn record_context_118_snapshot() {
             .unwrap()
             .header
             .schema_version,
-        118
+        version
     );
     std::fs::write(output, archive.bytes).unwrap();
 }

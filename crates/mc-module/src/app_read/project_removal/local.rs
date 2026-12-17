@@ -1,0 +1,424 @@
+//! Authorize selected groups from the stored project-removal review, then delete in small batches.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::inventory;
+use super::local_delete::{delete_local, LocalOutcome};
+use super::receipt::Receipt;
+use super::Scope;
+use crate::context_db::ContextDb;
+
+const BATCH_ROWS: usize = 32;
+const BATCH_WINDOW: Duration = Duration::from_millis(18);
+
+struct AuthorizedGroup {
+    id: String,
+    scope: Scope,
+    roster: Vec<String>,
+}
+
+pub(crate) fn discard_foreign(db: &ContextDb, computer: &str) -> rusqlite::Result<Vec<String>> {
+    let (release, discarded) = db.with_connection(|conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let release = tx.prepare("SELECT session FROM project_removal_chats WHERE state = 'started' AND computer <> ?1")?
+            .query_map([computer], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut discarded = Vec::new();
+        for table in ["project_removal_chats", "project_removal_groups", "project_removal_tombstones"] {
+            let rows = tx.prepare(&format!("DELETE FROM {table} WHERE computer <> ?1 RETURNING removal_id, computer"))?
+                .query_map([computer], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            discarded.extend(rows.into_iter().map(|(removal, issuer)| (table, removal, issuer)));
+        }
+        tx.commit()?;
+        Ok::<_, rusqlite::Error>((release, discarded))
+    })?;
+    for (table, removal_id, issuer) in discarded {
+        tracing::info!(%table, %removal_id, %issuer, "ck-mc: discarded project removal progress from another computer");
+    }
+    Ok(release)
+}
+
+#[cfg(test)]
+#[path = "local_tests.rs"]
+mod tests;
+
+#[derive(Deserialize)]
+struct ReviewedGroup {
+    group: String,
+    scope: Scope,
+    items: Vec<ReviewedItem>,
+    #[serde(default)]
+    chats: Vec<ReviewedChat>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct ReviewedItem {
+    kind: String,
+    id: Value,
+    revision: Value,
+    #[serde(default)]
+    global_id: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ReviewedChat {
+    pub(crate) harness: String,
+    pub(crate) session_id: String,
+    pub(crate) runner: Option<String>,
+    items: Vec<ReviewedItem>,
+}
+
+#[cfg(test)]
+fn apply(db: &ContextDb, receipt: &Receipt, computer: &str, now: i64) -> rusqlite::Result<()> {
+    apply_with_sharing(db, receipt, computer, now, || false)
+}
+
+pub(crate) fn apply_with_sharing(
+    db: &ContextDb,
+    receipt: &Receipt,
+    computer: &str,
+    now: i64,
+    sharing_on: impl Fn() -> bool,
+) -> rusqlite::Result<()> {
+    let active = authorize(db, receipt, computer, now, sharing_on())?;
+    for AuthorizedGroup {
+        id: group,
+        scope,
+        roster,
+    } in active
+    {
+        let action = Action {
+            receipt,
+            group: &group,
+            scope,
+            computer,
+            roster: &roster,
+        };
+        while (scope == Scope::ThisComputer || sharing_on()) && batch(db, &action)? {}
+        use crate::app_read::Change;
+        match group.as_str() {
+            "memories_local" | "memories_shared" => {
+                db.changed(Change::project_memories(&receipt.project_id))
+            }
+            "notes" => db.changed(Change::Notes {
+                project: receipt.project_id.clone(),
+                session: None,
+            }),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn authorize(
+    db: &ContextDb,
+    receipt: &Receipt,
+    computer: &str,
+    now: i64,
+    sharing_on: bool,
+) -> rusqlite::Result<Vec<AuthorizedGroup>> {
+    db.with_connection(|conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut active = Vec::new();
+        for owner in receipt.owners.iter().filter(|owner| owner.computer == computer && owner.module == crate::MODULE_ID) {
+            let kept = tx.query_row(
+                "SELECT expires_at_ms, groups_json, computer FROM project_removal_reviews
+                 WHERE review_digest = ?1 AND project_id = ?2",
+                params![owner.review_digest, receipt.project_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?)),
+            ).optional()?;
+            let groups: Result<Vec<ReviewedGroup>, &str> = match kept {
+                None => Err("not_reviewed_here"),
+                Some((expires, ..)) if expires <= now => Err("review_expired"),
+                Some((_, None, _) | (_, _, None)) => Err("review_expired"),
+                Some((_, _, Some(issuer))) if issuer != computer => Err("not_reviewed_here"),
+                Some((_, Some(groups), Some(_))) => serde_json::from_str(&groups).map_err(|_| "review_mismatch"),
+            };
+            let groups = groups.and_then(|groups| {
+                owner.selected.iter().all(|selected| groups.iter().any(|g| g.group == *selected && g.scope == owner.scope))
+                    .then_some(groups).ok_or("review_mismatch")
+            });
+            for group in &owner.selected {
+                let mut work = None;
+                let state = match &groups {
+                    Err(reason) => *reason,
+                    Ok(_) if owner.scope == Scope::AllComputers && !sharing_on => "pending",
+                    Ok(groups) => {
+                        let reviewed = groups.iter().find(|g| g.group == *group && g.scope == owner.scope).expect("selections checked");
+                        if group == "chats" {
+                            work = Some(serde_json::to_string(&reviewed.chats).expect("reviewed chats serialize"));
+                            tx.execute(
+                                "INSERT INTO project_removal_groups (removal_id, computer, group_id, scope, state, work_json)
+                                 VALUES (?1, ?2, ?3, 'this_computer', 'deleting', ?4) ON CONFLICT DO NOTHING",
+                                params![receipt.removal_id, computer, group, work],
+                            )?;
+                            continue;
+                        }
+                        let mut items: Vec<_> = reviewed.items.iter().collect();
+                        if group == "records" {
+                            items.sort_by_key(|item| inventory::record_order(&item.kind));
+                        }
+                        work = Some(serde_json::to_string(&items).expect("reviewed items serialize"));
+                        "deleting"
+                    }
+                };
+                tx.execute(
+                    "INSERT INTO project_removal_groups (removal_id, computer, group_id, scope, state, work_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (removal_id, computer, group_id, scope) DO UPDATE
+                     SET state = excluded.state, work_json = excluded.work_json
+                     WHERE project_removal_groups.state = 'pending'",
+                    params![receipt.removal_id, computer, group, owner.scope.as_str(), state, work],
+                )?;
+                if group != "chats" && (owner.scope == Scope::ThisComputer || sharing_on) && tx.query_row(
+                    "SELECT state = 'deleting' FROM project_removal_groups
+                     WHERE removal_id = ?1 AND group_id = ?2 AND scope = ?3 AND computer = ?4",
+                    params![receipt.removal_id, group, owner.scope.as_str(), computer],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    active.push(AuthorizedGroup {
+                        id: group.clone(), scope: owner.scope, roster: owner.shared_with.clone().unwrap_or_default(),
+                    });
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(active)
+    })
+}
+
+impl ReviewedChat {
+    pub(crate) fn unchanged(
+        &self,
+        conn: &Connection,
+        sessions: Option<&Connection>,
+        project: &str,
+    ) -> rusqlite::Result<bool> {
+        let current =
+            inventory::read_chat(conn, sessions, project, &self.harness, &self.session_id)?;
+        let pairs = |items: &[ReviewedItem]| {
+            let mut rows: Vec<_> = items
+                .iter()
+                .map(|one| {
+                    (
+                        one.kind.clone(),
+                        one.id.to_string(),
+                        one.revision.to_string(),
+                    )
+                })
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        let mut current: Vec<_> = current
+            .into_iter()
+            .map(|one| {
+                (
+                    one.kind.to_owned(),
+                    one.id.to_string(),
+                    one.revision.to_string(),
+                )
+            })
+            .collect();
+        current.sort_unstable();
+        Ok(!current.is_empty() && current == pairs(&self.items))
+    }
+}
+
+pub(crate) fn reviewed_chats(
+    db: &ContextDb,
+    receipt: &Receipt,
+    computer: &str,
+) -> rusqlite::Result<Option<Vec<ReviewedChat>>> {
+    let Some((_, work)) =
+        db.with_connection(|conn| work(conn, receipt, "chats", Scope::ThisComputer, computer))?
+    else {
+        return Ok(None);
+    };
+    serde_json::from_str(&work).map(Some).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
+
+pub(crate) fn count_added_chats(
+    context: &Connection,
+    sessions: Option<&std::path::Path>,
+    project: &str,
+    reviewed: &std::collections::BTreeSet<(String, String)>,
+) -> rusqlite::Result<usize> {
+    let sessions = sessions
+        .map(|path| Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY))
+        .transpose()?;
+    let (chats, _) = inventory::eligible_chats(context, sessions.as_ref(), project)?;
+    Ok(chats
+        .into_iter()
+        .map(|chat| (chat.harness, chat.session_id))
+        .filter(|key| !reviewed.contains(key))
+        .count())
+}
+
+fn work(
+    conn: &Connection,
+    receipt: &Receipt,
+    group: &str,
+    scope: Scope,
+    computer: &str,
+) -> rusqlite::Result<Option<(i64, String)>> {
+    conn.query_row(
+        "SELECT next_item, work_json FROM project_removal_groups
+         WHERE removal_id = ?1 AND group_id = ?2 AND scope = ?3 AND computer = ?4 AND state = 'deleting'",
+        params![receipt.removal_id, group, scope.as_str(), computer],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
+struct Action<'a> {
+    receipt: &'a Receipt,
+    group: &'a str,
+    scope: Scope,
+    computer: &'a str,
+    roster: &'a [String],
+}
+
+fn batch(db: &ContextDb, action: &Action<'_>) -> rusqlite::Result<bool> {
+    let (receipt, group, scope) = (action.receipt, action.group, action.scope);
+    let Some((start, work_json)) =
+        db.with_connection(|conn| work(conn, receipt, group, scope, action.computer))?
+    else {
+        return Ok(false);
+    };
+    let items = serde_json::from_str::<Vec<ReviewedItem>>(&work_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let start_index = usize::try_from(start).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if start_index == items.len() {
+        let added = count_added(db, action, &items)?;
+        db.with_connection(|conn| {
+            conn.execute(
+                "UPDATE project_removal_groups SET state = 'done', work_json = NULL,
+                        kept_changed = kept_changed + ?3
+                 WHERE removal_id = ?1 AND group_id = ?2 AND scope = ?4 AND computer = ?5 AND state = 'deleting'",
+                params![receipt.removal_id, group, added as i64, scope.as_str(), action.computer],
+            )
+        })?;
+        return Ok(false);
+    }
+    db.with_connection(|conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = tx.query_row(
+            "SELECT next_item FROM project_removal_groups WHERE removal_id = ?1 AND group_id = ?2
+             AND scope = ?3 AND computer = ?4 AND state = 'deleting'",
+            params![receipt.removal_id, group, scope.as_str(), action.computer],
+            |row| row.get::<_, i64>(0),
+        ).optional()?;
+        if current != Some(start) {
+            return Ok(current.is_some());
+        }
+        let mut next = start;
+        let mut deleted = 0;
+        let mut kept = 0;
+        let begun = Instant::now();
+        for item in items
+            .get(start_index..)
+            .ok_or(rusqlite::Error::InvalidQuery)?
+            .iter()
+            .take(BATCH_ROWS)
+        {
+            let outcome = if scope == Scope::ThisComputer {
+                delete_local(
+                    &tx,
+                    &receipt.project_id,
+                    group,
+                    &item.kind,
+                    &item.id,
+                    &item.revision,
+                )?
+            } else {
+                use crate::replica::removal::{self, Reviewed};
+                let global = item
+                    .global_id
+                    .as_deref()
+                    .ok_or(rusqlite::Error::InvalidQuery)?;
+                let digest = item
+                    .revision
+                    .as_str()
+                    .ok_or(rusqlite::Error::InvalidQuery)?;
+                match removal::delete_reviewed(
+                    &tx,
+                    Reviewed {
+                        removal: &receipt.removal_id,
+                        project: &receipt.project_id,
+                        computer: action.computer,
+                        shared_with: action.roster,
+                        table: &item.kind,
+                        global,
+                        digest,
+                    },
+                )? {
+                    Some(true) => LocalOutcome::Deleted,
+                    Some(false) => LocalOutcome::Kept,
+                    None => LocalOutcome::Gone,
+                }
+            };
+            match outcome {
+                LocalOutcome::Deleted => deleted += 1,
+                LocalOutcome::Kept => kept += 1,
+                LocalOutcome::Gone => {}
+            }
+            next += 1;
+            if begun.elapsed() >= BATCH_WINDOW {
+                break;
+            }
+        }
+        tx.execute(
+            "UPDATE project_removal_groups SET next_item = ?3, deleted = deleted + ?4,
+                    kept_changed = kept_changed + ?5
+             WHERE removal_id = ?1 AND group_id = ?2 AND scope = ?6 AND computer = ?7",
+            params![
+                receipt.removal_id,
+                group,
+                next,
+                deleted,
+                kept,
+                scope.as_str(),
+                action.computer
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    })
+}
+
+fn count_added(
+    db: &ContextDb,
+    action: &Action<'_>,
+    items: &[ReviewedItem],
+) -> rusqlite::Result<usize> {
+    let reviewed: HashSet<_> = items
+        .iter()
+        .map(|item| (item.kind.as_str(), item.id.to_string()))
+        .collect();
+    let conn = Connection::open_with_flags(&db.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let groups = inventory::read(
+        &conn,
+        None,
+        &action.receipt.project_id,
+        action.scope == Scope::AllComputers,
+    )?;
+    Ok(groups
+        .iter()
+        .find(|current| current.id == action.group)
+        .map_or(0, |current| {
+            current
+                .items
+                .iter()
+                .filter(|item| !reviewed.contains(&(item.kind, item.id.to_string())))
+                .count()
+        }))
+}

@@ -694,8 +694,8 @@ fn only_the_check_can_create_an_approval_and_only_the_sinks_can_delete() {
     tombstone_sites.sort();
     assert_eq!(
         tombstone_sites,
-        ["memory_writes_person.rs", "replica/apply.rs"],
-        "the replica deletion entrance escaped its path"
+        ["app_read/project_removal/local_delete.rs", "memory_writes_person.rs", "replica/apply.rs"],
+        "the permanent purge must be reached only through the approved owner, verified project receipt or replica paths"
     );
     assert_eq!(
         approval_sites,

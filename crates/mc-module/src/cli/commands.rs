@@ -194,6 +194,17 @@ commands! {
         usage_exit: 1,
         ..Spec::level("rollback-context-119", Command::Root, "Prepare a context store for a build from before project removal reviews.")
     },
+    Rollback120 => Spec {
+        synopsis: "--db PATH [--check]",
+        writes: "Downgrades mc.db from schema 120 to 119. Completed deletions cannot be undone. Stop every program using the store first.",
+        options: &[
+            ("--db PATH", "Select the mc.db to downgrade."),
+            ("--check", "Verify the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it."),
+        ],
+        notes: "Finish or let in-flight removals complete before rolling back. Run it before rollback-context-119 when going back further.",
+        usage_exit: 1,
+        ..Spec::level("rollback-context-120", Command::Root, "Prepare a context store for a build that does not act on project removals.")
+    },
     TagFloor => Spec {
         synopsis: "--harness <harness> --session <session id> [--json]",
         options: &[

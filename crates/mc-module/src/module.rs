@@ -48,6 +48,7 @@ pub(crate) mod chat_erase;
 mod project_packs;
 #[cfg(test)]
 mod project_packs_tests;
+mod project_removal;
 #[path = "summary/stretch/write/worker.rs"]
 mod stretch_worker;
 #[cfg(test)]
@@ -1054,38 +1055,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         }
     }
 
-    pub(crate) async fn project_removal_read(
-        &self,
-        request: crate::app_read::project_removal::Request,
-        computer: String,
-        receipt: Option<crate::app_read::project_removal::Receipt>,
-        now: i64,
-    ) -> Result<Value, cortexkit_role_compaction::wire::Refusal> {
-        use crate::app_read::{
-            error,
-            project_removal::{self, Request},
-        };
-        let unavailable = || error("store_unavailable", "The memory store could not be read.");
-        let db = self.inner.db.clone().ok_or_else(unavailable)?;
-        let store = self.inner.store.as_ref().map(|store| store.path.clone());
-        let sharing = self.inner.sharing.get();
-        tokio::task::spawn_blocking(move || match request {
-            Request::Review(project) => {
-                project_removal::review(&db, store.as_deref(), &project, &computer, sharing, now)
-            }
-            Request::Status(removal_id) => {
-                project_removal::status(&db, &removal_id, &computer, receipt, now)
-            }
-        })
-        .await
-        .map_err(|_| unavailable())?
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_removal_sharing(&self, state: crate::replica::sharing::State) {
-        self.inner.sharing.set(state);
-    }
-
     /// An app watch, refused when it names a session a move holds.
     pub async fn app_watch(
         &self,
@@ -2086,7 +2055,21 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             };
             gate.hold_retired(session, state);
         }
-        Ok(closed.len())
+        let project_started = db
+            .with_connection(|conn| {
+                conn.prepare("SELECT session FROM project_removal_chats WHERE state = 'started'")?
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|error| {
+                format!("the project removal's started chats could not be read: {error}")
+            })?;
+        for session in &project_started {
+            if !gate.try_hold_erasing(session) {
+                return Err("a started project removal conflicts with another chat hold".into());
+            }
+        }
+        Ok(closed.len() + project_started.len())
     }
 
     /// Stop every loaded chat with id `session` whose data a retire may

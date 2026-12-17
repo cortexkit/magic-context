@@ -311,10 +311,15 @@ async fn move_release_journal_matches_the_legacy_bytes() {
     let token = format!("\"baseline\": \"{marked}\"");
     let body = std::str::from_utf8(&bytes).unwrap();
     assert_eq!(body.matches(&token).count(), 1);
-    assert_eq!(
-        body.replacen(&token, &format!("\"baseline\": \"{raw}\""), 1),
-        include_str!("../../testdata/agent-data-legacy-move-journal.json"),
+    let with_legacy_baseline = body.replacen(&token, &format!("\"baseline\": \"{raw}\""), 1);
+    let old = include_str!("../../testdata/agent-data-legacy-move-journal.json");
+    // Schema 120 changes the snapshot header and hence its digest, but no
+    // other current journal bytes should differ from the legacy witness.
+    let expected = old.replace("context.db/119", "context.db/120").replace(
+        "3b7990fab921039df430dfa91de863ef262e297c8323d55497526bdbe09a444f",
+        "af6cfbf7dd9a60bb1f1e8ede734bbc3e9dd1fd996585065f504df7ec63b02f5e",
     );
+    assert_eq!(with_legacy_baseline, expected);
     let legacy: LegacyJournal = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(serde_json::to_vec_pretty(&legacy).unwrap(), bytes);
     let refused = f.module.journal().gate().check(&key("s1")).unwrap_err();

@@ -210,6 +210,7 @@ impl Replica {
             return Ok(report);
         }
         self.catch_up(admission).await?;
+        report.sent = self.publish_removals(admission).await?;
         admission.boundary().await?;
         let old_projects = admission.old_projects();
         let (claimed, unaddressable, changes) = self

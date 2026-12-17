@@ -77,6 +77,10 @@ impl Sharing {
         *self.0.borrow()
     }
 
+    pub(crate) fn subscribe(&self) -> watch::Receiver<State> {
+        self.0.subscribe()
+    }
+
     pub(crate) fn set(&self, state: State) {
         self.0.send_if_modified(|current| {
             if *current == state {

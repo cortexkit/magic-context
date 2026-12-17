@@ -30,6 +30,7 @@ use crate::routing::Router;
 #[derive(Clone, Default)]
 pub(crate) struct Client {
     asked: Arc<Mutex<BTreeMap<String, usize>>>,
+    removal_listed: Arc<tokio::sync::Notify>,
 }
 
 impl Client {
@@ -80,7 +81,17 @@ impl RunnerClient for Client {
     ) -> Option<Result<Vec<u8>, EntorhinalRefusal>> {
         let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let method = request["method"].as_str().unwrap_or_default().to_owned();
-        *self.asked.lock().unwrap().entry(method).or_default() += 1;
+        *self
+            .asked
+            .lock()
+            .unwrap()
+            .entry(method.clone())
+            .or_default() += 1;
+        if method == "project.removal_receipts" {
+            assert_eq!(request["params"], serde_json::json!({}));
+            self.removal_listed.notify_one();
+            return Some(Ok(br#"{"result":{"receipts":[]}}"#.to_vec()));
+        }
         None
     }
 }
@@ -122,6 +133,31 @@ fn setup(module: &Module<Client>, session: &str, project: &str, folder: &str) {
 fn marker(generation: u64) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({"generation": generation, "incarnation": "inc-1"}))
         .unwrap()
+}
+
+#[tokio::test]
+async fn project_removal_lists_receipts_at_start_before_any_marker_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::context_db::ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
+    let client = Client::default();
+    let module = Module::new(client.clone(), Settings::default(), Some(db), None);
+    let bus = TestBus::on_computer("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let (watch, task) = module.spawn_project_removal(bus.bus()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), client.removal_listed.notified())
+        .await
+        .unwrap();
+    assert_eq!(client.asked("project.removal_receipts"), 1);
+    bus.kv
+        .put(crate::app_read::project_removal::receipt::MARKER, marker(1))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), client.removal_listed.notified())
+        .await
+        .unwrap();
+    assert_eq!(client.asked("project.removal_receipts"), 2);
+    drop(watch);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]

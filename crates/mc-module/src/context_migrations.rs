@@ -26,6 +26,8 @@ mod catch_up;
 pub(crate) mod cjk_117;
 #[path = "context_migrations_119.rs"]
 pub(crate) mod removal_119;
+#[path = "context_migrations_120.rs"]
+pub(crate) mod removal_120;
 
 #[cfg(test)]
 #[path = "context_migrations_117_tests.rs"]
@@ -47,7 +49,7 @@ pub(crate) use catch_up::RELEASED_PLUGIN_VERSION as OLDEST_PLUGIN_SCHEMA;
 pub(crate) const FIRST_MODULE_VERSION: u32 = 106;
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = removal_119::VERSION as u32;
+pub const SCHEMA_VERSION: u32 = removal_120::VERSION as u32;
 
 const HISTORY_STRETCHES_VERSION: i64 = 113;
 const SESSION_AGENT_VERSION: i64 = 114;
@@ -170,6 +172,12 @@ const MIGRATIONS: &[Migration] = &[
         description: "local project removal reviews with fixed expiry",
         rebuilds_referenced_table: false,
         up: removal_119::upgrade,
+    },
+    Migration {
+        version: removal_120::VERSION as u32,
+        description: "local progress for verified project removals",
+        rebuilds_referenced_table: false,
+        up: removal_120::upgrade,
     },
 ];
 

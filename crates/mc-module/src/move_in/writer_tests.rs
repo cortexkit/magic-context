@@ -260,7 +260,7 @@ fn trace(event: TraceEvent<'_>) {
             // name the ids; the commit point reads the same closed state
             // (`move_in::refuse_retired`).
             let allowed_retire_check = normalized
-                == "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_chats')"
+                == "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_chats'), EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'project_removal_chats')"
                 || normalized.starts_with(
                     "SELECT EXISTS (SELECT 1 FROM retire_chats retire_closed WHERE retire_closed.session = ",
                 )

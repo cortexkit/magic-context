@@ -222,13 +222,21 @@ async fn r2_cross_plain_move_back_over_closed_copy() {
             .any(|key| line.rsplit_once(' ').is_some_and(|(name, _)| &name == key))
     });
     got.sort();
-    assert_eq!(
-        got,
-        expected
-            .lines()
-            .filter_map(|line| line.strip_prefix("R2MOVE stable "))
-            .collect::<Vec<_>>()
-    );
+    let mut expected: Vec<_> = expected
+        .lines()
+        .filter_map(|line| line.strip_prefix("R2MOVE stable "))
+        .collect();
+    // Only the archive replies and journal hashes that embed their schema
+    // 120 snapshot headers differ. Keep every other line of the old witness.
+    for line in include_str!("../../testdata/harness-change-move/cross-schema-120.txt").lines() {
+        let (key, _) = line.split_once(' ').unwrap();
+        let previous = expected
+            .iter_mut()
+            .find(|old| old.split_once(' ').is_some_and(|(k, _)| k == key))
+            .unwrap();
+        *previous = line;
+    }
+    assert_eq!(got, expected);
 }
 
 /// An archived (closed) chat's project-keyed rows across a

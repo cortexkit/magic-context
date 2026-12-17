@@ -70,7 +70,6 @@ pub fn rollback_context_119(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context_db::ContextDb;
 
     #[test]
     fn migration_119_fresh_upgrade_and_rollback_preserve_the_old_schema() {
@@ -92,19 +91,22 @@ mod tests {
         let original = schema(&conn);
         conn.execute("UPDATE replica_state SET stream_seq = 123", [])
             .unwrap();
-        drop(conn);
-
-        let db = ContextDb::open(&path).unwrap();
-        db.with_connection(|conn| {
-            assert_eq!(live_schema_version(conn).unwrap(), VERSION);
-            assert_eq!(schema(conn), schema(&ContextDb::fresh_in_memory()));
-            conn.execute(
-                "INSERT INTO project_removal_reviews VALUES ('digest', 'pj-test', 1234, '[]')",
-                [],
-            )
+        upgrade_through(&mut conn, 118, VERSION as u32).unwrap();
+        assert_eq!(live_schema_version(&conn).unwrap(), VERSION);
+        let fresh_path = dir.path().join("fresh.db");
+        let mut fresh =
+            crate::sqlite_checkpoint::open_context(&fresh_path, OpenFlags::default()).unwrap();
+        fresh
+            .execute_batch(&crate::context_db::FRESH_SCHEMA.replace(":applied_at", "0"))
             .unwrap();
-        });
-        drop(db);
+        upgrade_through(&mut fresh, i64::from(PLUGIN_SCHEMA_VERSION), VERSION as u32).unwrap();
+        assert_eq!(schema(&conn), schema(&fresh));
+        conn.execute(
+            "INSERT INTO project_removal_reviews VALUES ('digest', 'pj-test', 1234, '[]')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
 
         check_rollback_context_119(&path).unwrap();
         rollback_context_119(&path).unwrap();

@@ -25,10 +25,12 @@ fn base_reader_refuses_project_removal_tombstone() {
             "actor": "project_removal"
         },
         "row_kind": "memory",
+        "digest": "d".repeat(64),
         "removal_id": "cccccccccccccccccccccccccccccccc",
         "shared_with": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
     });
     let bytes = serde_jcs::to_vec(&body).unwrap();
+    super::super::removal::Tombstone::decode(&bytes, &envelope, &subject).unwrap();
     assert_eq!(
         decode(&bytes, &envelope, &subject).unwrap_err(),
         "unknown kind project_removal_tombstone"

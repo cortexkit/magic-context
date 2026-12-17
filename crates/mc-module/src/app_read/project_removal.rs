@@ -6,7 +6,7 @@ use std::path::Path;
 
 use cortexkit_role_compaction::wire::Refusal;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -15,6 +15,9 @@ use crate::context_db::ContextDb;
 use crate::replica::sharing::State;
 
 mod inventory;
+pub(crate) mod local;
+mod local_delete;
+pub(crate) mod receipt;
 
 pub(crate) const REVIEW: &str = "project.removal_review";
 pub(crate) const STATUS: &str = "project.removal_status";
@@ -50,7 +53,7 @@ impl Request {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Scope {
     ThisComputer,
@@ -69,13 +72,14 @@ pub(crate) struct ReceiptEntry {
     pub computer: String,
     pub review_digest: String,
     pub groups: Vec<Selection>,
+    pub shared_with: Vec<String>,
 }
 
 /// Input to status, independent of how receipts arrive. Until receipt reads
 /// are connected, production always passes `None`.
 pub(crate) type Receipt = Vec<ReceiptEntry>;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Item {
     kind: &'static str,
     id: Value,
@@ -90,6 +94,8 @@ struct Chat {
     session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     runner: Option<String>,
+    #[serde(skip_serializing)]
+    items: Vec<Item>,
 }
 
 struct Group {
@@ -158,7 +164,7 @@ impl Group {
                 .map(|item| {
                     (
                         item.global_id.as_deref().expect("shared item global id"),
-                        item.revision.as_i64().expect("shared item revision"),
+                        item.revision.as_str().expect("shared item content digest"),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -169,6 +175,15 @@ impl Group {
             reply["chats"] = json!(chats);
         }
         reply
+    }
+}
+
+impl Scope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ThisComputer => "this_computer",
+            Self::AllComputers => "all_computers",
+        }
     }
 }
 
@@ -225,7 +240,10 @@ pub(crate) fn review(
     let mut digest_groups = Vec::new();
     let mut kept_groups = Vec::new();
     for mut group in groups {
-        if group.items.is_empty() && group.scope == Scope::ThisComputer {
+        if group.items.is_empty()
+            && group.scope == Scope::ThisComputer
+            && !group.counts.contains_key("not_synced")
+        {
             continue;
         }
         group
@@ -240,7 +258,19 @@ pub(crate) fn review(
             .collect::<Vec<_>>());
         digest_groups.push(digest_group);
         group_replies.push(reply);
-        kept_groups.push(json!({"group": group.id, "scope": group.scope, "items": group.items}));
+        let kept = if let Some(chats) = group.chats {
+            let chats: Vec<_> = chats
+                .into_iter()
+                .map(|chat| {
+                    json!({"harness": chat.harness, "session_id": chat.session_id,
+                        "runner": chat.runner, "items": chat.items})
+                })
+                .collect();
+            json!({"group": group.id, "scope": group.scope, "items": [], "chats": chats})
+        } else {
+            json!({"group": group.id, "scope": group.scope, "items": group.items})
+        };
+        kept_groups.push(kept);
     }
     let review_digest = digest(
         &json!({"review_id": review_id, "project_id": project_id, "computer": computer, "created_at_ms": now, "groups": digest_groups}),
@@ -253,8 +283,8 @@ pub(crate) fn review(
     db.with_connection(|conn| {
         let tx = conn.transaction()?;
         sweep(&tx, now)?;
-        tx.execute("INSERT INTO project_removal_reviews (review_digest, project_id, expires_at_ms, groups_json) VALUES (?1, ?2, ?3, ?4)",
-            params![review_digest, project_id, expires_at, Value::Array(kept_groups).to_string()])?;
+        tx.execute("INSERT INTO project_removal_reviews (review_digest, project_id, expires_at_ms, groups_json, computer) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![review_digest, project_id, expires_at, Value::Array(kept_groups).to_string(), computer])?;
         tx.commit()
     }).map_err(pages::store_error)?;
     Ok(reply)
@@ -272,22 +302,59 @@ pub(crate) fn status(
         let tx = conn.transaction()?;
         sweep(&tx, now)?;
         let mut rows = Vec::new();
-        for entry in receipt.into_iter().flatten().filter(|entry| entry.component == "magic-context" && entry.computer == computer) {
+        for entry in receipt.into_iter().flatten().filter(|entry| entry.component == crate::MODULE_ID) {
             for selection in entry.groups {
+                if entry.computer != computer {
+                    if selection.scope == Scope::AllComputers && entry.shared_with.iter().any(|covered| covered == computer) {
+                        let (applied, kept) = tombstone_counts(&tx, removal_id, &selection.group, computer, "applied", "kept")?;
+                        rows.push(if applied + kept > 0 {
+                            json!({"group": selection.group, "scope": selection.scope, "status": "received",
+                                "deleted": applied, "kept_changed": kept})
+                        } else {
+                            json!({"group": selection.group, "scope": selection.scope, "status": "pending"})
+                        });
+                    }
+                    continue;
+                }
                 // Check membership for a live review, not just possession of
                 // its digest. An expired review no longer holds any groups.
                 let state = tx.query_row(
                     "SELECT CASE
-                         WHEN expires_at_ms <= ?2 THEN 'review_expired'
+                         WHEN expires_at_ms <= ?2 OR groups_json IS NULL OR computer IS NULL THEN 'review_expired'
+                         WHEN computer <> ?6 THEN 'not_reviewed_here'
                          WHEN EXISTS (SELECT 1 FROM json_each(groups_json)
                              WHERE json_extract(value, '$.group') = ?3 AND json_extract(value, '$.scope') = ?4)
                          THEN 'pending'
                          ELSE 'not_reviewed_here' END
                      FROM project_removal_reviews WHERE review_digest = ?1 AND expires_at_ms > ?5",
-                    params![entry.review_digest, now, selection.group, json!(selection.scope).as_str(), now - KEEP_ERASED_MS],
+                     params![entry.review_digest, now, selection.group, json!(selection.scope).as_str(), now - KEEP_ERASED_MS, computer],
                     |row| row.get::<_, String>(0),
                 ).optional()?.unwrap_or_else(|| "not_reviewed_here".to_owned());
-                rows.push(json!({"group": selection.group, "scope": selection.scope, "status": state}));
+                 let progress = tx.query_row(
+                     "SELECT state, deleted, kept_changed FROM project_removal_groups
+                      WHERE removal_id = ?1 AND group_id = ?2 AND scope = ?3 AND computer = ?4",
+                     params![removal_id, selection.group, selection.scope.as_str(), computer],
+                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+                 ).optional()?;
+                 rows.push(match progress {
+                     Some((state, deleted, kept_changed)) if state == "done" => {
+                         let mut row = json!({"group": selection.group, "scope": selection.scope,
+                             "status": state, "deleted": deleted, "kept_changed": kept_changed});
+                         if selection.scope == Scope::AllComputers {
+                             let (sent, pending) = tombstone_counts(&tx, removal_id, &selection.group, computer, "sent", "pending")?;
+                             row["tombstones_sent"] = json!(sent);
+                             if pending > 0 {
+                                 row["status"] = json!("pending");
+                             }
+                         }
+                         row
+                     }
+                     Some((state, ..)) if state != "deleting" => json!({
+                         "group": selection.group, "scope": selection.scope, "status": state
+                     }),
+                     Some(_) => json!({"group": selection.group, "scope": selection.scope, "status": "pending"}),
+                     None => json!({"group": selection.group, "scope": selection.scope, "status": state}),
+                 });
             }
         }
         tx.commit()?;
@@ -295,6 +362,24 @@ pub(crate) fn status(
     }).map_err(pages::store_error)?;
     Ok(
         json!({"removal_id": removal_id, "computer": computer, "receipt": receipt_state, "groups": groups}),
+    )
+}
+
+fn tombstone_counts(
+    conn: &Connection,
+    removal: &str,
+    group: &str,
+    computer: &str,
+    one: &str,
+    two: &str,
+) -> rusqlite::Result<(i64, i64)> {
+    conn.query_row(
+        "SELECT count(*) FILTER (WHERE state = ?3), count(*) FILTER (WHERE state = ?4)
+         FROM project_removal_tombstones WHERE removal_id = ?1 AND computer = ?5
+         AND ((?2 = 'memories_shared' AND row_kind IN ('memory', 'observation'))
+              OR (?2 = 'answers_shared' AND row_kind = 'primer'))",
+        params![removal, group, one, two, computer],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )
 }
 
