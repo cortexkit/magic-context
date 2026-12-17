@@ -284,6 +284,12 @@ test("a committed OpenCode 2 revert serves the same bytes as the unedited branch
 			expect(oldTag?.status).toBe("active");
 			await stage();
 			await client.session.revert.clear({ sessionID: edited });
+			// Clearing a staged revert wakes the execution coordinator, but the
+			// clear response does not wait for that execution to settle.
+			await client.session.wait(
+				{ sessionID: edited },
+				{ signal: AbortSignal.timeout(20_000) },
+			);
 			expect(raw.messageCount(edited)).toBe(beforeRevert);
 			expect(tagForMessage(edited, dropped.id)).toEqual(oldTag);
 			await stage();
