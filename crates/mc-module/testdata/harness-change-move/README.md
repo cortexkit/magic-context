@@ -18,3 +18,10 @@ session ID. Its list has no source runner entries. The current test compares
 its reads and lists to that recording byte for byte.
 
 App recordings normalize only `as_of_ms` and process-specific watch cursors.
+
+At schema 120, the expected current-build outputs are pinned in
+`quiet-operations.sha256` (whole context and session stores),
+`same-id-bytes.sha256` and `legacy-resume.sha256` (projected rows and replies).
+They account for the three new removal tables and the review issuer column.
+`cross-schema-120.txt` pins only the replies and journal hashes that embed
+the new snapshot header; the rest still uses the original cross-move witness.

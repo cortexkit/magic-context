@@ -9,10 +9,11 @@
       "mc-agent-data-session/1+context.db/116",
       "mc-agent-data-session/1+context.db/117",
       "mc-agent-data-session/1+context.db/118",
-      "mc-agent-data-session/1+context.db/119"
+      "mc-agent-data-session/1+context.db/119",
+      "mc-agent-data-session/1+context.db/120"
     ],
     "writes": {
-      "broca-session": "mc-agent-data-session/1+context.db/119"
+      "broca-session": "mc-agent-data-session/1+context.db/120"
     }
   },
   "ref_kinds": [

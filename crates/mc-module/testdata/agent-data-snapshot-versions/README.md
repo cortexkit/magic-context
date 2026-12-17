@@ -33,3 +33,9 @@ current store.
   Set `MC_RECORD_CONTEXT_118` to the output path and run the ignored test
   by name. Migration 119 adds only local removal reviews and does not change
   the tables carried by this snapshot.
+- `context-db-119.snapshot`: the same seeded chat in a schema 119 database,
+  recorded on Linux using the ignored `record_context_119_snapshot` test
+  with `MC_RECORD_CONTEXT_119` set to the output path. Its SHA-256 agrees with
+  the prepared snapshot in `../agent-data-legacy-move-journal.json`:
+  `3b7990fab921039df430dfa91de863ef262e297c8323d55497526bdbe09a444f`.
+  Migration 120 adds only local removal state; the carried tables are unchanged.
