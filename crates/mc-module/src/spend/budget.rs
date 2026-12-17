@@ -9,13 +9,9 @@ use cortexkit_role_budget::{self as wire, CardPolicy, Kind, ReplyDecodeError, Ve
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::{Report, PUSH_TIMEOUT, RETRY_FIRST, RETRY_MAX};
+use super::{catalog::Catalog, Report, PUSH_TIMEOUT, RETRY_FIRST, RETRY_MAX};
 
 const VERDICT_TIMEOUT: Duration = Duration::from_millis(300);
-
-// Matches the Model Catalog's `voyage/voyage-4` `rate.input` (curated 10 Dec).
-// This estimates admission only; the tracker prices the charge from reported usage.
-const FALLBACK_NANODOLLARS_PER_INPUT_TOKEN: u64 = 60;
 
 pub(crate) const SKIPPED: &str = "spending_limit";
 pub(crate) const NOTICE: &str =
@@ -50,7 +46,7 @@ impl Retrieval<'_> {
         )
     }
 
-    fn estimate(&self) -> u64 {
+    fn estimated_input_tokens(&self) -> u64 {
         let tokens = |text: &str| crate::tokens::bytes(text.len() as u64);
         let (texts, extra) = match *self {
             Self::Embedding { inputs, .. } => (inputs, 0),
@@ -60,8 +56,6 @@ impl Retrieval<'_> {
             .iter()
             .fold(extra, |total, text| total.saturating_add(tokens(text)))
             .max(1)
-            .saturating_mul(FALLBACK_NANODOLLARS_PER_INPUT_TOKEN)
-            .min(wire::MAX_NANOS)
     }
 }
 
@@ -143,6 +137,7 @@ impl Budget {
         &self,
         report: &Report,
         work: Retrieval<'_>,
+        catalog: &Catalog,
     ) -> Result<Option<Allow>, ()> {
         let background = work.background();
         let project = &report.owner.project_id;
@@ -158,8 +153,13 @@ impl Budget {
             // again without delaying the drains of other projects.
             return Err(());
         }
+        let estimate = catalog.estimate(
+            &report.provider,
+            report.model.as_deref(),
+            work.estimated_input_tokens(),
+        );
         let mut request =
-            wire::VerdictRequest::new(report.producer_ref.clone(), work.kind(), work.estimate())
+            wire::VerdictRequest::new(report.producer_ref.clone(), work.kind(), estimate)
                 .with_card(CardPolicy::Never)
                 .with_credential_id(&report.account_ref);
         request.project_id.clone_from(project);

@@ -1322,6 +1322,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
+name = "fusiform-protocol"
+version = "0.27.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b93d213780a0bf7b7c86ac437d94fec8b5ef4d6e7712908d059bd27e8f9da6"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1880,6 +1890,7 @@ dependencies = [
  "cortexkit-tokens",
  "dhat",
  "filetime",
+ "fusiform-protocol",
  "futures-util",
  "iana-time-zone",
  "mc-mock-runner",

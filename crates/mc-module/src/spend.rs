@@ -21,11 +21,13 @@ const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 
 mod budget;
+mod catalog;
 #[cfg(test)]
 pub(crate) mod tests;
 pub(crate) use budget::{
     malformed_card, Retrieval, Route as BudgetRoute, RouteFailure, NOTICE, SKIPPED,
 };
+pub(crate) use catalog::{Route as CatalogRoute, MODULE as CATALOG_MODULE};
 
 pub(crate) fn with_notice(mut answer: String, budget_blocked: bool) -> String {
     if budget_blocked {
@@ -53,6 +55,7 @@ struct Queue {
     ready: Notify,
     state: Mutex<State>,
     budget: OnceLock<budget::Budget>,
+    catalog: catalog::Catalog,
 }
 
 #[derive(Default, Debug)]
@@ -103,6 +106,7 @@ impl Reporter {
             ready: Notify::new(),
             state: Mutex::default(),
             budget: OnceLock::new(),
+            catalog: catalog::Catalog::default(),
         }))
     }
 
@@ -111,6 +115,10 @@ impl Reporter {
             self.0.budget.set(budget::Budget::new(route)).is_ok(),
             "budget route already bound"
         );
+    }
+
+    pub(crate) async fn refresh_catalog(self, route: impl CatalogRoute) {
+        self.0.catalog.refresh_forever(route).await;
     }
 
     fn enqueue(&self, report: Report) {
@@ -315,7 +323,7 @@ impl Context {
             if let Some(budget) = receipt.reporter.0.budget.get() {
                 let report = receipt.report.as_mut().expect("new spend report");
                 if let Some(allow) = budget
-                    .check(report, work)
+                    .check(report, work, &receipt.reporter.0.catalog)
                     .await
                     .map_err(|()| SendError::Budget)?
                 {

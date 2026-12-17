@@ -510,6 +510,7 @@ impl SharedConsumer {
     #[doc(hidden)]
     pub fn start_spend_reports(&self, reporter: crate::spend::Reporter) {
         reporter.bind_budget(self.clone());
+        tokio::spawn(reporter.clone().refresh_catalog(self.clone()));
         tokio::spawn(reporter.drain(self.clone()));
     }
 
@@ -564,6 +565,30 @@ impl SharedConsumer {
             .map_err(|error| format!("connect interrupted: {error}"))?
             .map_err(|error| format!("connect: {error:?}"))?;
         Ok(self.cell.get().expect("connected consumer"))
+    }
+}
+
+#[async_trait]
+impl crate::spend::CatalogRoute for SharedConsumer {
+    async fn read(&self, body: Vec<u8>, timeout: Duration) -> Option<Vec<u8>> {
+        let consumer = self.get().await.ok()?;
+        RunnerConsumer {
+            consumer,
+            runtime: &self.runtime,
+        }
+        .call(
+            RouteTarget::ToolProvider {
+                module_id: crate::spend::CATALOG_MODULE.to_owned(),
+            },
+            BindIdentity::new("magic-context", "spend-catalog"),
+            body,
+            CallOptions {
+                timeout,
+                ..CallOptions::default()
+            },
+        )
+        .await
+        .ok()
     }
 }
 
