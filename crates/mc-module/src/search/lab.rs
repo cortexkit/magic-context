@@ -137,8 +137,7 @@ fn memory_search_inner<I: Iterator<Item = i64>>(
         if !hits.is_empty() {
             hits.sort_by_key(|hit| hit.archived);
             hits.truncate(limit);
-            let ids = hits.iter().map(|hit| hit.id).collect();
-            return Ok((render_memories(hits, query), ids));
+            return Ok(render_memories(&hits, query));
         }
     }
 
@@ -150,8 +149,7 @@ fn memory_search_inner<I: Iterator<Item = i64>>(
     if remaining > 0 {
         hits.extend(archived_matches(conn, project, query, remaining, reader)?);
     }
-    let ids = hits.iter().map(|hit| hit.id).collect();
-    Ok((render_memories(hits, query), ids))
+    Ok(render_memories(&hits, query))
 }
 
 fn visibility(reader: Option<&super::MemoryReader>, alias: &str, parameter: u8) -> String {
@@ -231,11 +229,20 @@ fn archived_matches(
     }
 }
 
-fn render_memories(hits: Vec<Memory>, query: &str) -> String {
+fn render_memories(hits: &[Memory], query: &str) -> (String, Vec<i64>) {
     if hits.is_empty() {
-        return format!("No results for {query:?}.");
+        let answer = format!("No results for {query:?}.");
+        let answer = if search_fits(&answer, "") {
+            answer
+        } else {
+            format!(
+                "No results for {:?} (query shortened).",
+                text::preview(query)
+            )
+        };
+        return (answer, Vec::new());
     }
-    hits.into_iter().enumerate().map(|(index, hit)| {
+    let rows = hits.iter().enumerate().map(|(index, hit)| {
         let status = if hit.archived { "archived" } else { "active" };
         let importance = hit.importance.map_or_else(|| "unset".into(), |n| n.to_string());
         let date = format_date(Some(hit.created));
@@ -245,7 +252,22 @@ fn render_memories(hits: Vec<Memory>, query: &str) -> String {
         );
         format!("[{}] [memory] id={} category={} status={status} date={date} importance={importance}\n{content}",
             index + 1, hit.id, hit.category)
-    }).collect::<Vec<_>>().join("\n\n")
+    }).collect::<Vec<_>>();
+    for shown in (0..=rows.len()).rev() {
+        let mut reply = rows[..shown].join("\n\n");
+        if let Some(next) = hits.get(shown) {
+            reply.push_str(&format!("\n\n{} more memories match. Narrow the query or read the next one with memory_search(query=\"#{}\").", hits.len() - shown, next.id));
+        }
+        if search_fits(&reply, "") {
+            return (reply, hits[..shown].iter().map(|hit| hit.id).collect());
+        }
+    }
+    unreachable!("a memory search continuation fits without rows")
+}
+
+fn search_fits(reply: &str, footer: &str) -> bool {
+    // Leave room for the caller's notice when the embedding budget is exhausted.
+    crate::tool_output::fits(&format!("{reply}{footer}\n{}", crate::spend::NOTICE))
 }
 
 fn checked_query<'a>(tool: &str, input: &'a Value, extra: &[&str]) -> Result<&'a str, String> {
@@ -861,6 +883,11 @@ impl PreparedHistory {
     ) -> SearchResult {
         const MOST: &str = "Most relevant";
         const NEWEST: &str = "Newest about this";
+        let omitted = |count| {
+            format!("\n\n{count} history hits left out to fit the reply. Narrow the query or date range.")
+        };
+        let reserve = omitted(usize::MAX);
+        let mut hidden = 0;
         let mut text = Vec::new();
         let mut shown = Vec::new();
         let mut log = SearchLog {
@@ -874,6 +901,8 @@ impl PreparedHistory {
         let (floor, ranks) = pooled_floor(&self.groups, floor);
         let now = crate::memory_writes::now_ms();
         for (group_index, group) in self.groups.iter().enumerate() {
+            let first_log = log.hits.len();
+            let first_shown = shown.len();
             let reranked = group.hits.iter().any(|hit| hit.rerank_score.is_some());
             log.reranked.insert(group.key, reranked);
             if !reranked {
@@ -970,12 +999,19 @@ impl PreparedHistory {
                 section(most, "none"),
                 section(newest, "none newer than the hits above")
             ));
+            if !search_fits(&text.join("\n\n"), &reserve) {
+                text.pop();
+                shown.truncate(first_shown);
+                for hit in &mut log.hits[first_log..] {
+                    hidden += usize::from(hit.section.take().is_some());
+                }
+            }
         }
-        SearchResult {
-            text: text.join("\n\n"),
-            shown,
-            log,
+        let mut text = text.join("\n\n");
+        if hidden > 0 {
+            text.push_str(&omitted(hidden));
         }
+        SearchResult { text, shown, log }
     }
 }
 
@@ -1675,7 +1711,10 @@ fn render_read(
         let room = CAP
             .saturating_sub(answer.chars().count() + header.chars().count() + tail.chars().count());
         let (_, too_long) = char_prefix(body, room);
-        if !too_long && room != 0 {
+        if !too_long
+            && room != 0
+            && crate::tool_output::fits(&format!("{answer}{header}{body}{tail}"))
+        {
             answer.push_str(&header);
             answer.push_str(body);
             if offset == 0 {
@@ -1700,6 +1739,15 @@ fn render_read(
                 return Err("history_read reference or title is too long to fit".into());
             }
             let (prefix, _) = char_prefix(body, room);
+            let end = crate::tool_output::prefix_end(
+                &format!("{answer}{header}"),
+                prefix,
+                &format!("{}{tail}", next(offset.saturating_add(CAP))),
+            );
+            if end == 0 {
+                return Err("history_read reference or title is too long to fit".into());
+            }
+            let prefix = &prefix[..end];
             let cut = prefix
                 .char_indices()
                 .rev()

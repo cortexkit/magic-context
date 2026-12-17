@@ -394,11 +394,23 @@ async fn git(root: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<String
     }
     let truncated = out.len() > MAX_OUTPUT;
     out.truncate(MAX_OUTPUT);
-    let mut text = String::from_utf8_lossy(&out).into_owned();
-    if truncated {
-        text.push_str("\n[git output truncated]");
+    Ok(git_reply(
+        String::from_utf8_lossy(&out).into_owned(),
+        truncated,
+    ))
+}
+
+fn git_reply(mut text: String, truncated: bool) -> String {
+    let footer = "\n[git output truncated; narrow the paths or refs in git_read to see more.]";
+    if !truncated && crate::tool_output::fits(&text) {
+        return text;
     }
-    Ok(text)
+    let cut = crate::tool_output::prefix_end("", &text, footer);
+    if cut < text.len() {
+        text.truncate(text[..cut].rfind('\n').map_or(cut, |at| at));
+    }
+    text.push_str(footer);
+    text
 }
 
 #[cfg(test)]

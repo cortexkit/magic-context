@@ -17,9 +17,11 @@ use serde_json::Value;
 
 use crate::reads::{self, EntryReader};
 use crate::summary::chunk;
+use crate::tool_output;
 
 /// The most a range answer shows, in tokens.
 pub const TOKEN_BUDGET: u64 = 15_000;
+const DISPLAY_LINE_BYTES: usize = 8_192;
 
 const TAG_INPUT_ERROR: &str = "Error: tag must be one positive integer: 12, \"12\", \"§12§\", \"§12\", \"tag 12\", or \"[dropped §12§]\" (surrounding whitespace is allowed).";
 
@@ -340,9 +342,22 @@ pub async fn run<C: EntryReader>(
     counter: crate::count::Counter,
     numbers_unknown: NumbersUnknown<'_>,
 ) -> Result<String, String> {
-    match mode(input)? {
-        Mode::Tag(tag) => by_tag(client, session, limits, tag, numbers_unknown).await,
-        Mode::Message(number) => by_message(client, session, limits, number).await,
+    let mode = mode(input)?;
+    let offset = match input.get("offset") {
+        None => 0,
+        Some(value) => {
+            if matches!(mode, Mode::Range { .. }) || input["verbose"].as_bool() == Some(true) {
+                return Err("Error: offset requires tag or message without verbose.".into());
+            }
+            value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("Error: offset must be a non-negative integer.")?
+        }
+    };
+    match mode {
+        Mode::Tag(tag) => by_tag(client, session, limits, tag, offset, numbers_unknown).await,
+        Mode::Message(number) => by_message(client, session, limits, number, offset).await,
         Mode::Range {
             start,
             end,
@@ -379,6 +394,7 @@ async fn by_tag<C: EntryReader>(
     session: &SessionRef,
     limits: reads::Limits,
     tag: u64,
+    offset: usize,
     numbers: NumbersUnknown<'_>,
 ) -> Result<String, String> {
     if numbers.refused.contains(&tag) {
@@ -400,7 +416,11 @@ async fn by_tag<C: EntryReader>(
         None => format!(
             "no tag {tag} in this session; if {tag} came from a <session-history> heading or a ctx_search hit, it is an ordinal: use message={tag}"
         ),
-        Some((entry, part)) => recovered_part(entry, part, None).unwrap_or_default(),
+        Some((entry, part)) => single_item(
+            &recovered_part(entry, part, None).unwrap_or_default(),
+            offset,
+            &format!("tag={tag}"),
+        ),
     })
 }
 
@@ -409,6 +429,7 @@ async fn by_message<C: EntryReader>(
     session: &SessionRef,
     limits: reads::Limits,
     number: u64,
+    offset: usize,
 ) -> Result<String, String> {
     // Ordinals count from 1, so a message's number is its ordinal.
     let entries = reads::full_range(client, session, number, number + 1, limits, |_| true).await?;
@@ -417,11 +438,19 @@ async fn by_message<C: EntryReader>(
             "No message at ordinal {number} in this session's stored history — it was deleted (session prune/revert) or the ordinal is wrong, so it can't be recovered. Re-run the tool if you still need the data."
         ));
     };
-    let rendered: Vec<String> = crate::neutral::all_parts(&entry)
-        .filter_map(|part| recovered_part(&entry, part, None))
+    Ok(single_item(
+        &full_message(&entry),
+        offset,
+        &format!("message={number}"),
+    ))
+}
+
+fn full_message(entry: &Entry) -> String {
+    let rendered: Vec<String> = crate::neutral::all_parts(entry)
+        .filter_map(|part| recovered_part(entry, part, None))
         .collect();
     let mut lines = vec![
-        format!("[{number}] {} — full recovery:", role_label(&entry)),
+        format!("[{}] {} — full recovery:", entry.ordinal, role_label(entry)),
         String::new(),
     ];
     if rendered.is_empty() {
@@ -431,7 +460,49 @@ async fn by_message<C: EntryReader>(
     } else {
         lines.extend(rendered);
     }
-    Ok(lines.join("\n"))
+    lines.join("\n")
+}
+
+fn display_lines(text: &str) -> String {
+    let mut display = String::new();
+    for mut line in text.split_inclusive('\n') {
+        while line.strip_suffix('\n').unwrap_or(line).len() > DISPLAY_LINE_BYTES {
+            let cut = line.floor_char_boundary(DISPLAY_LINE_BYTES);
+            display.push_str(&line[..cut]);
+            display.push('\n');
+            line = &line[cut..];
+        }
+        display.push_str(line);
+    }
+    display
+}
+
+fn single_item(text: &str, offset: usize, selector: &str) -> String {
+    use cortexkit_role_tool_provider::result::text_lines;
+    let display = display_lines(text);
+    let start = if offset == 0 {
+        0
+    } else if let Some((at, _)) = display.match_indices('\n').nth(offset - 1) {
+        at + 1
+    } else {
+        display.len()
+    };
+    let rest = &display[start..];
+    if offset > 0 && rest.is_empty() {
+        return format!("No more display lines for {selector} at offset {offset}.");
+    }
+    if tool_output::fits(rest) {
+        return rest.to_owned();
+    }
+    let footer = |offset| format!("Continue with ctx_expand({selector}, offset={offset})");
+    let end = tool_output::prefix_end("", rest, &footer(text_lines(&display)));
+    // Even an entirely JSON-escaped display line fits under the byte limit.
+    let end = rest[..end].rfind('\n').expect("one display line fits") + 1;
+    format!(
+        "{}{footer}",
+        &rest[..end],
+        footer = footer(offset + text_lines(&rest[..end]))
+    )
 }
 
 async fn range<C: EntryReader>(
@@ -446,10 +517,8 @@ async fn range<C: EntryReader>(
     // The chunk stops at the budget; the read stops once it has read more
     // text than the budget could show.
     let byte_cap = TOKEN_BUDGET * 8;
-    let entries = reads::full_range(client, session, start, end + 1, limits, |read| {
-        read.iter().map(entry_bytes).sum::<u64>() > byte_cap
-    })
-    .await?;
+    let (entries, hit_read_budget) =
+        read_range(client, session, limits, start, end, byte_cap).await?;
     // The summary formatter skips host text and parts the model never saw.
     // A range containing either uses per-part recovery so neither is lost.
     if entries.iter().any(|entry| {
@@ -457,17 +526,22 @@ async fn range<C: EntryReader>(
             || crate::neutral::has_verified_host_frames(entry)
             || crate::neutral::all_parts(entry).any(|part| !crate::neutral::carries_part(part))
     }) {
-        return Ok(recovery_blocks(&entries, start, end, counter, false, false));
+        return Ok(recovery_blocks(
+            &entries,
+            start,
+            end,
+            counter,
+            false,
+            hit_read_budget,
+        ));
     }
     let Some(mut chunk) = chunk::build(&entries, TOKEN_BUDGET, counter) else {
         return Ok(format!(
             "No messages found in range {start}-{asked_end}. The range may be outside this session's history."
         ));
     };
-    // Token counts do not bound UTF-8 bytes. Keep whole messages under the
-    // wire budget, reserving space for the heading and continuation notice.
-    let body_budget = cortexkit_role_tool_provider::result::MAX_MODEL_VISIBLE_BYTES - 512;
-    if crate::tool_output::bytes(&chunk.input) > body_budget {
+    // Measure the rendered page, including its heading and continuation.
+    if !tool_output::fits(&chunk_page(&chunk, end)) {
         let mut low = entries
             .iter()
             .position(|entry| {
@@ -479,7 +553,7 @@ async fn range<C: EntryReader>(
         while low < high {
             let mid = low + (high - low).div_ceil(2);
             if chunk::build(&entries[..mid], TOKEN_BUDGET, counter)
-                .is_some_and(|candidate| crate::tool_output::bytes(&candidate.input) <= body_budget)
+                .is_some_and(|candidate| tool_output::fits(&chunk_page(&candidate, end)))
             {
                 low = mid;
             } else {
@@ -487,27 +561,41 @@ async fn range<C: EntryReader>(
             }
         }
         chunk = chunk::build(&entries[..low], TOKEN_BUDGET, counter).expect("recoverable prefix");
+        if !tool_output::fits(&chunk_page(&chunk, end)) {
+            return Ok(recovery_blocks(
+                &entries,
+                start,
+                end,
+                counter,
+                false,
+                hit_read_budget,
+            ));
+        }
     }
+    Ok(chunk_page(&chunk, end))
+}
+
+fn chunk_page(chunk: &chunk::Chunk, end: u64) -> String {
     let shown_end = chunk.validation.end_index;
     let lines = chunk.input.split_once('\n').map_or("", |(_, rest)| rest);
-    let mut out = vec![
-        format!(
-            "Messages {}-{shown_end} ({} messages, ~{} tokens):",
-            chunk.validation.start_index,
-            shown_end - chunk.validation.start_index + 1,
-            chunk.token_estimate
-        ),
-        String::new(),
-        crate::tool_output::within(lines.to_owned(), body_budget),
-    ];
+    let mut out = format!(
+        "Messages {}-{shown_end} ({} messages, ~{} tokens):\n\n{lines}",
+        chunk.validation.start_index,
+        shown_end - chunk.validation.start_index + 1,
+        chunk.token_estimate
+    );
     if shown_end < end {
-        out.push(String::new());
-        out.push(format!(
-            "Truncated at message {shown_end} (budget: ~{TOKEN_BUDGET} tokens or 65,536 bytes). Call again with start={} end={end} for more.",
-            shown_end + 1
-        ));
+        out.push_str(&range_footer(shown_end, end, false));
     }
-    Ok(out.join("\n"))
+    out
+}
+
+fn range_footer(last: u64, end: u64, preview: bool) -> String {
+    let mode = if preview { " verbose=true" } else { "" };
+    format!(
+        "\n\nTruncated at message {last}. Call again with start={} end={end}{mode} for more.",
+        last + 1
+    )
 }
 
 async fn verbose_range<C: EntryReader>(
@@ -518,13 +606,8 @@ async fn verbose_range<C: EntryReader>(
     end: u64,
     counter: crate::count::Counter,
 ) -> Result<String, String> {
-    let byte_cap = TOKEN_BUDGET * 8;
-    let mut hit_read_budget = false;
-    let entries = reads::full_range(client, session, start, end + 1, limits, |read| {
-        hit_read_budget = read.iter().map(entry_bytes).sum::<u64>() > byte_cap;
-        hit_read_budget
-    })
-    .await?;
+    let (entries, hit_read_budget) =
+        read_range(client, session, limits, start, end, TOKEN_BUDGET * 8).await?;
     Ok(recovery_blocks(
         &entries,
         start,
@@ -533,6 +616,23 @@ async fn verbose_range<C: EntryReader>(
         true,
         hit_read_budget,
     ))
+}
+
+async fn read_range<C: EntryReader>(
+    client: &C,
+    session: &SessionRef,
+    limits: reads::Limits,
+    start: u64,
+    end: u64,
+    byte_cap: u64,
+) -> Result<(Vec<Entry>, bool), String> {
+    let mut hit_read_budget = false;
+    let entries = reads::full_range(client, session, start, end + 1, limits, |read| {
+        hit_read_budget = read.iter().map(entry_bytes).sum::<u64>() > byte_cap;
+        hit_read_budget
+    })
+    .await?;
+    Ok((entries, hit_read_budget))
 }
 
 fn recovery_blocks(
@@ -548,12 +648,10 @@ fn recovery_blocks(
             "No messages found in range {start}-{end}. The range may be outside this session's history."
         );
     }
-    let mut blocks = Vec::new();
+    let mut body = String::new();
     let mut used = 0;
     let mut last = start - 1;
     let mut truncated = false;
-    let body_budget = cortexkit_role_tool_provider::result::MAX_MODEL_VISIBLE_BYTES - 512;
-    let mut bytes = 0;
     for entry in entries {
         let number = entry.ordinal;
         let parts = if preview {
@@ -577,42 +675,79 @@ fn recovery_blocks(
             format!("{header}\n{}", parts.join("\n"))
         };
         let cost = counter.count(&block);
-        if (used + cost > TOKEN_BUDGET
-            || bytes + crate::tool_output::bytes(&block) + 2 > body_budget)
-            && !blocks.is_empty()
-        {
+        let previous_len = body.len();
+        if previous_len != 0 {
+            body.push_str("\n\n");
+        }
+        body.push_str(&block);
+        let page_fits = tool_output::fits(&recovery_page(
+            start,
+            number,
+            end,
+            preview,
+            number < end,
+            &body,
+        ));
+        if previous_len != 0 && (used + cost > TOKEN_BUDGET || !page_fits) {
+            body.truncate(previous_len);
             truncated = true;
+            break;
+        }
+        if !page_fits {
+            // A range cursor skips whole messages. Point at the single-item
+            // reader before advancing past a message that cannot fit here.
+            let notice = format!(
+                "\n\nThis message does not fit here. Read it with ctx_expand(message={number})."
+            );
+            let heading = recovery_heading(start, number, preview);
+            let footer = if number < end {
+                notice.clone() + &range_footer(number, end, preview)
+            } else {
+                notice.clone()
+            };
+            let block = display_lines(&block);
+            let cut = tool_output::prefix_end(&heading, &block, &footer);
+            let cut = block[..cut].rfind('\n').map_or(cut, |at| at);
+            body.clear();
+            body.push_str(&block[..cut]);
+            body.push_str(&notice);
+            last = number;
+            truncated = number < end;
             break;
         }
         used += cost;
         last = number;
-        let block = crate::tool_output::within(block, body_budget);
-        bytes += crate::tool_output::bytes(&block) + 2;
-        blocks.push(block);
     }
-    let heading = if preview {
-        format!("Messages {start}-{last} (verbose). Entries with nothing to show are left out. Recover any ordinal in this range, listed or not, with ctx_expand(message=<ordinal>):")
+    recovery_page(
+        start,
+        last,
+        end,
+        preview,
+        truncated || (hit_read_budget && last < end),
+        &body,
+    )
+}
+
+fn recovery_heading(start: u64, last: u64, preview: bool) -> String {
+    if preview {
+        format!("Messages {start}-{last} (verbose). Entries with nothing to show are left out. Recover any ordinal in this range, listed or not, with ctx_expand(message=<ordinal>):\n\n")
     } else {
-        format!("Messages {start}-{last} (full recovery). Recover any one in full with ctx_expand(message=<ordinal>):")
-    };
-    let mut out = vec![
-        heading,
-        String::new(),
-        if blocks.is_empty() {
-            "No entries to list.".into()
-        } else {
-            blocks.join("\n\n")
-        },
-    ];
-    if truncated || (hit_read_budget && last < end) {
-        out.push(String::new());
-        let mode = if preview { " verbose=true" } else { "" };
-        out.push(format!(
-            "Truncated at message {last} (budget: ~{TOKEN_BUDGET} tokens or 65,536 bytes). Call again with start={} end={end}{mode} for more.",
-            last + 1
-        ));
+        format!("Messages {start}-{last} (full recovery). Recover any one in full with ctx_expand(message=<ordinal>):\n\n")
     }
-    out.join("\n")
+}
+
+fn recovery_page(start: u64, last: u64, end: u64, preview: bool, more: bool, body: &str) -> String {
+    let body = if body.is_empty() {
+        "No entries to list."
+    } else {
+        body
+    };
+    let mut out = recovery_heading(start, last, preview);
+    out.push_str(body);
+    if more {
+        out.push_str(&range_footer(last, end, preview));
+    }
+    out
 }
 
 fn entry_bytes(entry: &Entry) -> u64 {

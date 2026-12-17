@@ -108,7 +108,13 @@ fn order(mut notes: Vec<StoredNote>) -> Vec<StoredNote> {
     notes
 }
 
-pub fn render_glance(notes: Vec<StoredNote>, limit: usize, offset: usize, now_ms: i64) -> String {
+fn render_glance(
+    notes: Vec<StoredNote>,
+    limit: usize,
+    offset: usize,
+    now_ms: i64,
+    filter: Option<&str>,
+) -> String {
     let ordered = order(notes);
     let total = ordered.len();
     let page: Vec<&StoredNote> = ordered.iter().skip(offset).take(limit).collect();
@@ -116,17 +122,46 @@ pub fn render_glance(notes: Vec<StoredNote>, limit: usize, offset: usize, now_ms
         return EMPTY_READ_REPLY.to_owned();
     }
     let rows: Vec<String> = page.iter().map(|note| glance_row(note, now_ms)).collect();
-    let remaining = total.saturating_sub(offset + page.len());
-    let footer = if remaining > 0 {
-        format!(
-            "\n\nShowing {} of {total} — {remaining} older: ctx_note(action=\"read\", offset={})",
-            page.len(),
-            offset + page.len()
-        )
-    } else {
-        String::new()
+    let footer = |count| {
+        let next = offset + count;
+        let remaining = total - next;
+        if remaining > 0 {
+            let filter = filter.map_or_else(String::new, |value| format!(", filter={value:?}"));
+            format!("\n\nShowing {count} of {total} — {remaining} older: ctx_note(action=\"read\", offset={next}{filter})")
+        } else {
+            String::new()
+        }
     };
-    format!("## Notes\n\n{}{footer}", rows.join("\n"))
+    let render = |count| {
+        let body = format!("## Notes\n\n{}{}", rows[..count].join("\n"), footer(count));
+        let hint = read_guidance(&body);
+        format!("{body}{hint}")
+    };
+    let whole = render(page.len());
+    if crate::tool_output::fits(&whole) {
+        return whole;
+    }
+    if !crate::tool_output::fits(&render(1)) {
+        let body = format!("## Notes\n\n{}", rows[0]);
+        let guidance = format!(
+            "\n\nRead the note with ctx_note(action=\"read\", note_ids=[{}]).{}{}",
+            page[0].id,
+            footer(1),
+            read_guidance(&body)
+        );
+        return crate::tool_output::read_preview(body, &guidance);
+    }
+    let mut low = 1;
+    let mut high = page.len() - 1;
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if crate::tool_output::fits(&render(mid)) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    render(low)
 }
 
 fn note_body(note: &StoredNote, now_ms: i64) -> String {
@@ -171,16 +206,13 @@ fn note_body(note: &StoredNote, now_ms: i64) -> String {
 
 /// Every read reply ends with the anchor hint (when a note carries an
 /// anchor) and the dismiss footer.
-fn finish_read(body: String) -> String {
-    if body == EMPTY_READ_REPLY {
-        return body;
-    }
-    let hint = if body.contains("↳ @msg ") {
-        "\n\n↳ @msg N marks the conversation tail when a note was written. To see what led to it: ctx_expand(start=N-x, end=N) (pick x for how far back to look)."
+fn read_guidance(body: &str) -> &'static str {
+    const DISMISS: &str = "\n\nTo dismiss a stale note: ctx_note(action=\"dismiss\", note_ids=[N])";
+    if body.contains("↳ @msg ") {
+        concat!("\n\n↳ @msg N marks the conversation tail when a note was written. To see what led to it: ctx_expand(start=N-x, end=N) (pick x for how far back to look).", "\n\nTo dismiss a stale note: ctx_note(action=\"dismiss\", note_ids=[N])")
     } else {
-        ""
-    };
-    format!("{body}{hint}\n\nTo dismiss a stale note: ctx_note(action=\"dismiss\", note_ids=[N])")
+        DISMISS
+    }
 }
 
 fn write_reply(id: i64, active: &[StoredNote], now_ms: i64) -> String {
@@ -342,7 +374,10 @@ pub fn run(
                 );
             };
             if db.update_note_content(id, scope, content, now_ms)? {
-                Ok(format!("Updated note #{id}:\nContent: {content}"))
+                Ok(crate::tool_output::read_preview(
+                    format!("Updated note #{id}:\nContent: {content}"),
+                    "",
+                ))
             } else {
                 Err(format!(
                     "Error: Note #{id} not found in your session/project or has no compatible fields to update."
@@ -361,10 +396,13 @@ pub fn run(
                             })
                         })
                         .collect::<Result<_, String>>()?;
-                    format!("## Notes by ID\n\n{}", lines.join("\n\n"))
+                    let body = format!("## Notes by ID\n\n{}", lines.join("\n\n"));
+                    let hint = read_guidance(&body);
+                    crate::tool_output::read_preview(body, hint)
                 }
                 None => {
-                    let notes = match args.get("filter").and_then(Value::as_str) {
+                    let filter = args.get("filter").and_then(Value::as_str);
+                    let notes = match filter {
                         None | Some("") => {
                             let mut notes = db.session_notes(scope, &["active"])?;
                             notes.extend(db.project_smart_notes(scope, &["ready", "pending"])?);
@@ -395,10 +433,13 @@ pub fn run(
                         positive("limit").unwrap_or(DEFAULT_READ_LIMIT),
                         positive("offset").unwrap_or(0),
                         now_ms,
+                        filter.filter(|value| {
+                            matches!(*value, "all" | "active" | "pending" | "ready" | "dismissed")
+                        }),
                     )
                 }
             };
-            Ok(finish_read(body))
+            Ok(body)
         }
         other => Err(format!("Error: unknown action '{other}'.")),
     }
@@ -450,11 +491,11 @@ mod tests {
             note(2, "dismissed", &"t".repeat(90), 40 * day),
             note(3, "active", "Newest", 40 * day + 1),
         ];
-        let glance = render_glance(notes, 2, 0, 41 * day);
+        let glance = render_glance(notes, 2, 0, 41 * day, Some("all"));
         assert_eq!(
             glance,
             format!(
-                "## Notes\n\n#3 · 23h · Newest\n#2 · 1d · {}… · dismissed\n\nShowing 2 of 3 — 1 older: ctx_note(action=\"read\", offset=2)",
+                "## Notes\n\n#3 · 23h · Newest\n#2 · 1d · {}… · dismissed\n\nShowing 2 of 3 — 1 older: ctx_note(action=\"read\", offset=2, filter=\"all\")\n\nTo dismiss a stale note: ctx_note(action=\"dismiss\", note_ids=[N])",
                 "t".repeat(80)
             )
         );

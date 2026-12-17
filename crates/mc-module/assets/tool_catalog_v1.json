@@ -84,6 +84,10 @@
           },
           "message": {
             "type": "number"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
           }
         },
         "additionalProperties": false
@@ -329,7 +333,8 @@
         "start": "First message ordinal of the range (a <session-history> heading's start, or a ctx_search hit), not a tag number.",
         "end": "Last message ordinal of the range, inclusive, not a tag number.",
         "verbose": "With start/end: one entry per message with ordinal and per-part preview instead of the transcript.",
-        "message": "Message ordinal from a <session-history> heading or a ctx_search hit, not a tag number. Returns that one message in full. Use alone."
+        "message": "Message ordinal from a <session-history> heading or a ctx_search hit, not a tag number. Returns that one message in full. Use alone.",
+        "offset": "With tag or message only, skip this many display lines (default 0); display lines include headings and wrap original lines at 8,192 UTF-8 bytes."
       },
       "ctx_note": {
         "action": "write | read | update | dismiss.",
@@ -369,7 +374,8 @@
         "start": "First message ordinal of the range (a <session-history> heading's start, or a ctx_search hit), not a tag number.",
         "end": "Last message ordinal of the range, inclusive, not a tag number.",
         "verbose": "With start/end: one entry per message with previews instead of the transcript.",
-        "message": "Message ordinal from a <session-history> heading or a ctx_search hit, not a tag number. Returns that one message in full. Use alone."
+        "message": "Message ordinal from a <session-history> heading or a ctx_search hit, not a tag number. Returns that one message in full. Use alone.",
+        "offset": "With tag or message only, skip this many display lines (default 0); display lines include headings and wrap original lines at 8,192 UTF-8 bytes."
       },
       "ctx_note": {
         "action": "write | read | update | dismiss.",

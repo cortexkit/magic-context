@@ -410,6 +410,98 @@ async fn history_read_caps_pages_and_continues_long_unicode_summaries() {
 }
 
 #[tokio::test]
+async fn history_read_wire_limits_preserve_the_exact_summary_offset() {
+    use cortexkit_role_tool_provider::result::{
+        legacy_model_visible_bytes, model_visible_lines, ContentPart, ToolResult,
+        MAX_MODEL_VISIBLE_BYTES, MAX_MODEL_VISIBLE_LINES,
+    };
+    let fixture = Fixture::new();
+    let conn = fixture.open_frozen();
+    let bodies = ["x\n".repeat(5_000) + "end", "🦀".repeat(20_000)];
+    for (i, body) in bodies.iter().enumerate() {
+        let ordinal = 30 + i as i64;
+        stored_summary(
+            &conn,
+            "session-p",
+            ordinal,
+            ordinal,
+            "Long",
+            ("short tier", body),
+        );
+    }
+    drop(conn);
+    let mut spec = fixture.spec_value();
+    spec["tools"] = json!(["history_read"]);
+    spec["history_sessions"] = json!(["session-p"]);
+    let lab = Arc::new(Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap());
+    for (i, expected) in bodies.iter().enumerate() {
+        let ordinal = 30 + i;
+        let mut input = json!({"ref":format!("{ordinal}-{ordinal}")});
+        let mut recovered = String::new();
+        loop {
+            let reply = lab.clone().tool("history_read", input).await.unwrap();
+            let result = ToolResult::new(vec![ContentPart::text(&reply)]);
+            assert!(model_visible_lines(&result) <= MAX_MODEL_VISIBLE_LINES);
+            assert!(
+                legacy_model_visible_bytes(&serde_json::to_value(result).unwrap())
+                    <= MAX_MODEL_VISIBLE_BYTES
+            );
+            let body = reply.split_once('\n').unwrap().1;
+            if let Some((head, continuation)) =
+                body.split_once("\n\nContinue this summary: history_read ")
+            {
+                recovered.push_str(head);
+                input = serde_json::from_str(continuation).unwrap();
+                assert_eq!(input["offset"], recovered.chars().count());
+            } else {
+                recovered.push_str(body);
+                break;
+            }
+        }
+        assert_eq!(&recovered, expected);
+    }
+}
+
+#[tokio::test]
+async fn lab_memory_search_keeps_a_recoverable_next_hit_when_short_lines_fill_the_reply() {
+    use cortexkit_role_tool_provider::result::{text_lines, MAX_MODEL_VISIBLE_LINES};
+    let fixture = Fixture::new();
+    let conn = fixture.open_frozen();
+    let content = format!("Begin{}End", "\n".repeat(580));
+    for id in 10..=14 {
+        conn.execute("INSERT INTO memories (id,level,owner_id,category,origin_category,content,normalized_hash,first_seen_at,created_at,updated_at,last_seen_at)
+                      VALUES (?1,'project','p','swe:architecture','ARCHITECTURE',?2,?1,1,1,1,1)", rusqlite::params![id, content]).unwrap();
+    }
+    drop(conn);
+    let lab =
+        Arc::new(Lab::load(fixture.start(&fixture.spec_value()).await.unwrap(), None).unwrap());
+    let query = (10..=14)
+        .map(|id| format!("#{id}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let answer = lab
+        .clone()
+        .tool("memory_search", json!({"query":query,"limit":20}))
+        .await
+        .unwrap();
+    assert!(text_lines(&answer) <= MAX_MODEL_VISIBLE_LINES);
+    let next = answer
+        .rsplit_once("memory_search(query=\"#")
+        .unwrap()
+        .1
+        .strip_suffix("\").")
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    assert_eq!(next, 10 + answer.matches("[memory] id=").count() as i64);
+    let rest = lab
+        .tool("memory_search", json!({"query":format!("#{next}")}))
+        .await
+        .unwrap();
+    assert!(rest.contains(&format!("[memory] id={next}")));
+}
+
+#[tokio::test]
 async fn lab_memory_blocks_locate_origins_by_ordinals_then_time_and_omit_unattributable_sources() {
     let fixture = Fixture::new();
     let conn = fixture.open_frozen();

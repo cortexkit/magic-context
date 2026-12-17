@@ -3517,7 +3517,7 @@ impl Handler {
             .dispatch_program(channel, body, arrived, handle, request_route)
             .await
         {
-            return answer;
+            return answer.map_err(bound_tool_refusal);
         }
         // Every route was checked at bind (`on_bind`): one known role, and a
         // bound session unless it is a module-level hook or tool route, which
@@ -3550,22 +3550,31 @@ impl Handler {
                 if bound.lab_scope {
                     let keeper_miss = match keeper_tools::current(&bound.route) {
                         Ok(keeper) => {
-                            let call = tool_call(body)?;
+                            let call = tool_call(body).map_err(bound_tool_refusal)?;
                             if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
-                                return self.stop_session(stop_route, &call).await;
+                                return self
+                                    .stop_session(stop_route, &call)
+                                    .await
+                                    .map_err(bound_tool_refusal);
                             }
                             return keeper_tool(body, keeper, &bound.route, discovery, keeper_read)
-                                .await;
+                                .await
+                                .map_err(bound_tool_refusal);
                         }
                         Err(miss) => miss,
                     };
                     let lab_miss = match self.module.lab_child(&bound.route) {
                         Ok(lab) => {
-                            let call = tool_call(body)?;
+                            let call = tool_call(body).map_err(bound_tool_refusal)?;
                             if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
-                                return self.stop_session(stop_route, &call).await;
+                                return self
+                                    .stop_session(stop_route, &call)
+                                    .await
+                                    .map_err(bound_tool_refusal);
                             }
-                            return lab_tool(body, lab, discovery).await;
+                            return lab_tool(body, lab, discovery)
+                                .await
+                                .map_err(bound_tool_refusal);
                         }
                         Err(miss) => miss,
                     };
@@ -3582,15 +3591,15 @@ impl Handler {
                     }
                 }
                 if discovery {
-                    return self.discovery(&bound.route, body, handle).await;
+                    return self
+                        .discovery(&bound.route, body, handle)
+                        .await
+                        .map_err(bound_tool_refusal);
                 }
                 return self
                     .tool_at(&bound.route, body, arrived, handle)
                     .await
-                    .map_err(|mut refusal| {
-                        refusal.message = crate::tool_output::bounded(refusal.message);
-                        refusal
-                    });
+                    .map_err(bound_tool_refusal);
             }
             RouteRole::Hooks => self.hook(&bound.route, body).await?,
         };
@@ -3954,6 +3963,11 @@ fn now_ms() -> u64 {
 fn tool_call(body: &[u8]) -> Result<ToolCallRequest, Refusal> {
     serde_json::from_slice(body)
         .map_err(|error| Refusal::invalid_params("", format!("not a tool call: {error}")))
+}
+
+fn bound_tool_refusal(mut refusal: Refusal) -> Refusal {
+    refusal.message = crate::tool_output::bounded(refusal.message);
+    refusal
 }
 
 pub(crate) async fn lab_tool(

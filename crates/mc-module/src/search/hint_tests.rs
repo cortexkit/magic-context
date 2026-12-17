@@ -1,5 +1,64 @@
 use super::*;
 
+#[test]
+fn search_admits_whole_ranked_hits_before_byte_and_line_caps() {
+    use cortexkit_role_tool_provider::result::{
+        legacy_model_visible_bytes, model_visible_lines, ContentPart, ToolResult,
+        MAX_MODEL_VISIBLE_BYTES, MAX_MODEL_VISIBLE_LINES,
+    };
+    let scope = Scope {
+        harness: "mock",
+        session: "s1",
+        project: None,
+        workspace: None,
+        agent: None,
+        memory_reader: crate::memory_profile::visibility::Reader::for_session(None),
+        cutoff: i64::MAX,
+        visible_messages: None,
+        seen: &BTreeMap::new(),
+        memory_enabled: true,
+        git_commits_enabled: false,
+        git_repository: None,
+        semantic: None,
+    };
+    for content in ["雪".repeat(9_000), "x\n".repeat(1_100)] {
+        let hits = (1..=3)
+            .map(|id| {
+                Hit::Chunk(ChunkHit {
+                    compartment_id: id,
+                    title: "Needle".into(),
+                    start: id,
+                    end: id,
+                    window: (id, id),
+                    score: 1.0 / id as f64,
+                    match_type: "lexical",
+                    snippet: (id > 1).then(|| content.clone()),
+                })
+            })
+            .collect();
+        let answer = reply(
+            &scope,
+            Prepared {
+                query: "needle".into(),
+                hits,
+                pool: vec![],
+                texts: vec![],
+                limit: 3,
+                diagnostics: Diagnostics::default(),
+            },
+        );
+        let result = ToolResult::new(vec![ContentPart::text(&answer)]);
+        assert!(model_visible_lines(&result) <= MAX_MODEL_VISIBLE_LINES);
+        assert!(
+            legacy_model_visible_bytes(&serde_json::to_value(result).unwrap())
+                <= MAX_MODEL_VISIBLE_BYTES
+        );
+        assert!(answer.contains("compartment_id=2"));
+        assert!(!answer.contains("compartment_id=3"));
+        assert!(answer.contains("1 result(s) left out") && answer.contains("Narrow the query"));
+    }
+}
+
 fn memory(preview: &str, full_content: &str) -> Hit {
     Hit::Memory(MemoryHit {
         id: 1,

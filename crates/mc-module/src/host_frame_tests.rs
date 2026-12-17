@@ -362,7 +362,7 @@ async fn marked_range_continuation_recovers_full_tool_output() {
     let (session, client, _, _, _) = fixture();
     let mut long = text(2, "long page");
     long.parts[0].body = PartBody::Text {
-        text: "0123456789".repeat(5_800).into(),
+        text: "0123456789".repeat(4_600).into(),
     };
     let raw = format!("{}UNABRIDGED END", "payload ".repeat(1_000));
     let mut second = frame(3, Role::System);

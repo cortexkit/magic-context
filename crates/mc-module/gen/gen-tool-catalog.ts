@@ -321,12 +321,11 @@ function renderVariant(
 }
 
 /**
- * Parameter descriptions the module words on its own. The plugin has neither
- * the module's memory levels nor the keeper's actions, so the parity
- * check leaves out the parameters that describe them. All other parameters
- * of the five shared tools must still equal the plugin's strings.
+ * Parameter descriptions that differ because the module's arguments differ.
+ * All other parameters of the five shared tools match the plugin's strings.
  */
 const MODULE_ONLY_PARAMETERS: Partial<Record<ToolId, readonly string[]>> = {
+	ctx_expand: ["offset"],
 	ctx_memory: ["action", "content", "category", "ids", "level"],
 	// The module requires `content` on every call; the 0.49-line plugins don't, so the descriptions differ on purpose.
 	ctx_note: ["content"],

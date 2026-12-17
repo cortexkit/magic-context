@@ -525,42 +525,81 @@ fn diagnostic_lines(hits: &[Hit], diagnostics: &Diagnostics) -> Vec<String> {
     lines
 }
 
-fn format_results(query: &str, hits: &[Hit], session: &str, diagnostics: &Diagnostics) -> String {
+fn format_results(
+    query: &str,
+    hits: &[Hit],
+    session: &str,
+    diagnostics: &Diagnostics,
+    notices: &str,
+) -> (String, usize) {
     let lines = diagnostic_lines(hits, diagnostics);
     if hits.is_empty() {
         if !lines.is_empty() {
-            return format!(
-                "No hidden results found for \"{query}\".\n\n{}",
-                lines.join("\n")
+            return (
+                crate::tool_output::bounded(format!(
+                    "No hidden results found for \"{query}\".\n\n{}{notices}",
+                    lines.join("\n")
+                )),
+                0,
             );
         }
-        return format!(
-            "No results found for \"{query}\" across notes, memories, primers, git commits, or message history."
-        );
+        return (crate::tool_output::bounded(format!(
+            "No results found for \"{query}\" across notes, memories, primers, git commits, or message history.{notices}"
+        )), 0);
     }
     let now = now_ms();
-    let mut parts: Vec<String> = hits
+    let rows: Vec<String> = hits
         .iter()
         .enumerate()
         .map(|(index, hit)| format_hit(hit, index + 1, session, now))
         .collect();
-    if !lines.is_empty() {
-        parts.push(lines.join("\n"));
+    let render = |count: usize, query: &str, diagnostics: bool| {
+        let mut parts: Vec<&str> = rows[..count].iter().map(String::as_str).collect();
+        let diagnostic = lines.join("\n");
+        if diagnostics && !lines.is_empty() {
+            parts.push(&diagnostic);
+        }
+        let shown = &hits[..count];
+        if shown.iter().any(|hit| matches!(hit, Hit::Message(_))) {
+            parts.push("Use ctx_expand(start, end) with the range from any message result above to read the conversation context.");
+        }
+        if shown.iter().any(|hit| {
+            matches!(hit, Hit::Note(note) if note.anchor_ordinal.is_some() && note.session_id.as_deref() == Some(session))
+        }) {
+            parts.push("Use ctx_expand(start=N-10, end=N) around any note @msg anchor above to read the surrounding conversation context.");
+        }
+        let remaining = hits.len() - count;
+        let continuation = format!("{remaining} result(s) left out to fit the reply. Narrow the query, set from/to, or lower limit.");
+        if remaining > 0 {
+            parts.push(&continuation);
+        }
+        format!(
+            "Found {} result{} for \"{query}\":\n\n{}{notices}",
+            hits.len(),
+            if hits.len() == 1 { "" } else { "s" },
+            parts.join("\n\n")
+        )
+    };
+    for count in (1..=hits.len()).rev() {
+        let page = render(count, query, true);
+        if crate::tool_output::fits(&page) {
+            return (page, count);
+        }
     }
-    if hits.iter().any(|hit| matches!(hit, Hit::Message(_))) {
-        parts.push("Use ctx_expand(start, end) with the range from any message result above to read the conversation context.".into());
+    // The query echo or suppressed-hit diagnostics can themselves be large.
+    let page = render(0, query, true);
+    if crate::tool_output::fits(&page) {
+        return (page, 0);
     }
-    if hits.iter().any(|hit| {
-        matches!(hit, Hit::Note(note) if note.anchor_ordinal.is_some() && note.session_id.as_deref() == Some(session))
-    }) {
-        parts.push("Use ctx_expand(start=N-10, end=N) around any note @msg anchor above to read the surrounding conversation context.".into());
+    let brief = text::preview(query);
+    for count in (0..=hits.len()).rev() {
+        let page = render(count, &brief, false);
+        if crate::tool_output::fits(&page) {
+            return (page, count);
+        }
     }
-    format!(
-        "Found {} result{} for \"{query}\":\n\n{}",
-        hits.len(),
-        if hits.len() == 1 { "" } else { "s" },
-        parts.join("\n\n")
-    )
+    // Notices are normally short, but may quote a remote rerank failure.
+    (crate::tool_output::bounded(render(0, &brief, false)), 0)
 }
 
 /// Memories by id, in the order asked, leaving out ones the model sees.
@@ -699,7 +738,9 @@ pub fn by_ids(conn: &Connection, scope: &Scope, input: &Value) -> Option<Result<
             &found.unwrap_or_default(),
             scope.session,
             &diagnostics,
-        ))
+            "",
+        )
+        .0)
     })
 }
 
@@ -1161,8 +1202,25 @@ pub fn prepare_stamped(
 
 /// Count the memories the reply returns as retrieved, and write the reply.
 pub fn finish(conn: &mut Connection, scope: &Scope, prepared: Prepared) -> String {
-    let returned: Vec<i64> = prepared
-        .hits
+    render_reply(Some(conn), scope, prepared, "")
+}
+
+/// A fork passes no writer, so rendering its read never changes retrieval counts.
+pub(crate) fn render_reply(
+    conn: Option<&mut Connection>,
+    scope: &Scope,
+    prepared: Prepared,
+    notices: &str,
+) -> String {
+    let (page, shown) = format_results(
+        &prepared.query,
+        &prepared.hits,
+        scope.session,
+        &prepared.diagnostics,
+        notices,
+    );
+    let Some(conn) = conn else { return page };
+    let returned: Vec<i64> = prepared.hits[..shown]
         .iter()
         .filter_map(|hit| match hit {
             Hit::Memory(memory) => Some(memory.id),
@@ -1176,20 +1234,15 @@ pub fn finish(conn: &mut Connection, scope: &Scope, prepared: Prepared) -> Strin
             "ck-mc: session: counting memory retrievals failed"
         );
     }
-    reply(scope, prepared)
+    page
 }
 
 /// Write the reply without counting any retrieval, for a call that must
 /// leave memories as it found them: retrieval counts feed memory ranking and
 /// the dreamer's memory curation, so a call on a fork of a session counts none.
+#[cfg(test)]
 pub fn reply(scope: &Scope, prepared: Prepared) -> String {
-    let Prepared {
-        query,
-        hits,
-        diagnostics,
-        ..
-    } = prepared;
-    format_results(&query, &hits, scope.session, &diagnostics)
+    render_reply(None, scope, prepared, "")
 }
 
 /// Run one `ctx_search` call over every lane without a rerank; a query of

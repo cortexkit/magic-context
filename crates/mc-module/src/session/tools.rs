@@ -475,11 +475,21 @@ impl Session {
             }
         }
         timing.results(prepared.results());
+        let notices = if budget_blocked {
+            [Some(crate::spend::NOTICE), None]
+        } else {
+            [meaning_note, skipped_note.as_deref()]
+        };
+        let mut footer = String::new();
+        for line in notices.into_iter().flatten() {
+            footer.push('\n');
+            footer.push_str(line);
+        }
         // Counting retrievals is the reply's one write, and it feeds memory
         // ranking and the dreamer's memory curation; a fork's reply skips it,
         // and so never waits for the shared connection either.
-        let (mut answer, stamps) = if fork {
-            let answer = crate::search::reply(&scope.scope(None), prepared);
+        let (answer, stamps) = if fork {
+            let answer = crate::search::render_reply(None, &scope.scope(None), prepared, &footer);
             let mut stamps = crate::tool_timing::Stamps::default();
             stamps.mark("finish");
             (answer, stamps)
@@ -490,7 +500,12 @@ impl Session {
                 db.with_connection(|conn| {
                     let mut stamps = crate::tool_timing::Stamps::default();
                     stamps.mark("write_wait");
-                    let answer = crate::search::finish(conn, &scope.scope(None), prepared);
+                    let answer = crate::search::render_reply(
+                        Some(conn),
+                        &scope.scope(None),
+                        prepared,
+                        &footer,
+                    );
                     stamps.mark("finish");
                     (answer, stamps)
                 })
@@ -498,15 +513,6 @@ impl Session {
             .await
         };
         timing.append(&stamps);
-        let lines = if budget_blocked {
-            [Some(crate::spend::NOTICE), None]
-        } else {
-            [meaning_note, skipped_note.as_deref()]
-        };
-        for line in lines.into_iter().flatten() {
-            answer.push('\n');
-            answer.push_str(line);
-        }
         Ok(answer)
     }
 

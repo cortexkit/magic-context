@@ -378,7 +378,10 @@ pub(crate) fn call_with_keeper(
             if !missing.is_empty() {
                 parts.push(missing.join("\n"));
             }
-            Ok(Reply::read(parts.join("\n\n")))
+            Ok(Reply::read(crate::tool_output::read_preview(
+                parts.join("\n\n"),
+                "",
+            )))
         }
         "update" | "archive" | "merge" => mutate(conn, who, action, input, reader),
         "restore" => {
