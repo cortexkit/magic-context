@@ -211,6 +211,76 @@ async fn range_hides_housekeeping_but_keeps_useful_parts_and_exact_recovery() {
     );
 }
 
+/// A description, which some hosts add to every shell call, never hides the
+/// call's key argument, in either range form: both show, joined by ` — `.
+/// With no key argument, or one equal to the description, the description
+/// stands alone; with no description the call shows as `name(key arg)`.
+#[tokio::test]
+async fn both_range_forms_keep_the_key_argument_beside_a_description() {
+    let calls = [
+        (
+            "shell",
+            json!({"command": "cat PLAYBOOK.md\n  | head", "description": "Read the playbook"}),
+            "TC: Read the playbook — cat PLAYBOOK.md | head",
+            "tool shell(Read the playbook — cat PLAYBOOK.md | head)",
+        ),
+        (
+            "shell",
+            json!({"command": "make", "description": "make"}),
+            "TC: make",
+            "tool shell(make)",
+        ),
+        (
+            "shell",
+            json!({"command": "git status\n --short"}),
+            "TC: shell(git status --short)",
+            "tool shell(git status --short)",
+        ),
+        (
+            "read",
+            json!({"filePath": "src/index.ts", "description": "Read the entry"}),
+            "TC: Read the entry — src/index.ts",
+            "tool read(Read the entry — src/index.ts)",
+        ),
+        (
+            "task",
+            json!({"prompt": "Look around", "description": "Explore"}),
+            "TC: Explore",
+            "tool task(Explore)",
+        ),
+        (
+            "read",
+            json!({"filePath": "src/lib.rs"}),
+            "TC: read(src/lib.rs)",
+            "tool read(src/lib.rs)",
+        ),
+    ];
+    let parts = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, input, _, _))| tool(&format!("call{i}"), name, input.clone(), "ok"))
+        .collect();
+    let transcript = Transcript(vec![
+        row(1, Role::User, vec![text("Look at the project.")]),
+        row(2, Role::Assistant, parts),
+    ]);
+    let normal = transcript.expand(json!({"start":1,"end":2})).await;
+    let verbose = transcript
+        .expand(json!({"start":1,"end":2,"verbose":true}))
+        .await;
+    let line: Vec<_> = calls.iter().map(|(_, _, line, _)| *line).collect();
+    assert!(
+        normal.contains(&format!("[2] A: {}", line.join(" / "))),
+        "{normal}"
+    );
+    for (_, _, _, preview) in &calls {
+        assert!(
+            verbose.contains(&format!("    • {preview} → output ~")),
+            "{verbose}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn normal_range_with_unsent_content_still_hides_reduce_calls() {
     let mut transcript = model_runner();

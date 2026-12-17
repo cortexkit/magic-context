@@ -409,7 +409,7 @@ async fn recent_lines_are_the_summarizers_lines_for_the_newest_messages_within_b
     let text = answer["text"].as_str().unwrap();
     assert_eq!(text, joined(&all));
     assert_eq!(answer["from_message"], 1);
-    assert!(text.contains("\n[2-6] A: commits: 1a2b3c4d5e Looking at the parser now. / TC: read(src/parse.rs) / TC: Run the parser tests / "));
+    assert!(text.contains("\n[2-6] A: commits: 1a2b3c4d5e Looking at the parser now. / TC: read(src/parse.rs) / TC: Run the parser tests — cargo test / "));
     assert!(!text.contains("Inbox digest"));
     assert_eq!(answer["tokens"], counter.count(text));
 }

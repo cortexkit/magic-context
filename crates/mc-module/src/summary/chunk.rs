@@ -1110,15 +1110,11 @@ fn render_user<'a>(
     (!parts.is_empty()).then_some(('U', parts))
 }
 
-/// `TC: <description>` when the call states one, else `TC: name(key arg)`.
+/// `TC: name(key arg)`, or `TC: <description>` when the call states one. A
+/// description can be one the host adds to every call (some add one to each
+/// shell call), so it never hides the key argument: both show, as
+/// `TC: <description> — <key arg>` ([`with_description`]).
 fn tool_summary(name: &str, input: &Value) -> String {
-    if let Some(description) = input
-        .get("description")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-    {
-        return format!("TC: {description}");
-    }
     let key = ["filePath", "path", "pattern", "query"]
         .iter()
         .find_map(|key| input.get(*key).and_then(Value::as_str).map(truncate_arg))
@@ -1129,17 +1125,40 @@ fn tool_summary(name: &str, input: &Value) -> String {
         })
         // A shell call's command, on one line: the summarizer never sees tool
         // output, so without it the call says nothing about the work.
-        .or_else(|| {
-            input
-                .get("command")
-                .and_then(Value::as_str)
-                .map(|command| truncate_units(&normalize(command), COMMAND_ARG_MAX_UNITS))
-                .filter(|command| !command.is_empty())
-        });
+        .or_else(|| command_arg(input));
+    if let Some(description) = input
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        return format!("TC: {}", with_description(description, key));
+    }
     match key {
         Some(key) => format!("TC: {name}({key})"),
         None => format!("TC: {name}"),
     }
+}
+
+/// A call's stated description followed by its key argument, as
+/// `<description> — <key arg>`; the description alone when the call has no
+/// key argument or the key argument repeats it. Every one-line rendering of a
+/// tool call (the summarizer's lines, which plain `ctx_expand` shares, and
+/// the verbose `ctx_expand` preview) joins the two this way.
+pub(crate) fn with_description(description: &str, key: Option<String>) -> String {
+    match key {
+        Some(key) if key != description => format!("{description} — {key}"),
+        _ => description.to_owned(),
+    }
+}
+
+/// A shell call's command as a key argument: on one line, cut at
+/// [`COMMAND_ARG_MAX_UNITS`]. `None` when the call has no command or a blank one.
+pub(crate) fn command_arg(input: &Value) -> Option<String> {
+    input
+        .get("command")
+        .and_then(Value::as_str)
+        .map(|command| truncate_units(&normalize(command), COMMAND_ARG_MAX_UNITS))
+        .filter(|command| !command.is_empty())
 }
 
 /// Longest command a `TC:` line keeps, in UTF-16 units like the plugin's
@@ -1760,8 +1779,8 @@ mod tests {
     }
 
     /// A shell call with no description keeps its command, on one line and
-    /// cut at 200 UTF-16 units, as the plugin's `extractKeyArg` does. A stated
-    /// description still wins, and a blank command adds nothing.
+    /// cut at 200 UTF-16 units, as the plugin's `extractKeyArg` does, and a
+    /// blank command adds nothing.
     #[test]
     fn shell_calls_without_a_description_keep_their_command() {
         assert_eq!(
@@ -1773,16 +1792,58 @@ mod tests {
             format!("TC: bash({}…)", "a".repeat(200))
         );
         assert_eq!(
-            tool_summary(
-                "bash",
-                &json!({"command": "make", "description": "Build it"})
-            ),
-            "TC: Build it"
-        );
-        assert_eq!(
             tool_summary("bash", &json!({"command": " \n "})),
             "TC: bash"
         );
+    }
+
+    /// A description, which some hosts add to every shell call, leads the line
+    /// but never hides the key argument: `TC: <description> — <key arg>`. With
+    /// no key argument, or one equal to the description, the description
+    /// stands alone; with no description the line is `TC: name(key arg)`.
+    #[test]
+    fn a_description_keeps_the_key_argument_beside_it() {
+        let cases = [
+            // Shell: description and a different command, flattened to one line.
+            (
+                "shell",
+                json!({"command": "cat PLAYBOOK.md\n  | head", "description": "Read the playbook"}),
+                "TC: Read the playbook — cat PLAYBOOK.md | head",
+            ),
+            // Shell: a command equal to the description, or a blank one.
+            (
+                "bash",
+                json!({"command": "make", "description": "make"}),
+                "TC: make",
+            ),
+            (
+                "bash",
+                json!({"command": " \n ", "description": "Build it"}),
+                "TC: Build it",
+            ),
+            // Shell without a description.
+            ("bash", json!({"command": "make"}), "TC: bash(make)"),
+            // Other tools: the same three cases.
+            (
+                "read",
+                json!({"filePath": "src/index.ts", "description": "Read the entry"}),
+                "TC: Read the entry — src/index.ts",
+            ),
+            (
+                "task",
+                json!({"prompt": "Look around", "description": "Explore"}),
+                "TC: Explore",
+            ),
+            (
+                "read",
+                json!({"filePath": "src/index.ts"}),
+                "TC: read(src/index.ts)",
+            ),
+            ("task", json!({"prompt": "Look around"}), "TC: task"),
+        ];
+        for (name, input, expected) in cases {
+            assert_eq!(tool_summary(name, &input), expected, "{input}");
+        }
     }
 
     #[test]
@@ -1824,7 +1885,7 @@ mod tests {
         let chunk = build(&entries, 10_000, crate::count::Counter::for_model(None)).unwrap();
         assert_eq!(
             chunk.input,
-            "Messages 1-6:\n\n[1] U: Fix the bug.\n[2-5] A: commits: abc1234 TC: read(src/a.rs) / TC: Build it / Committed with the fix.\n[6] U: U (answered \"Ship it?\"): Yes"
+            "Messages 1-6:\n\n[1] U: Fix the bug.\n[2-5] A: commits: abc1234 TC: read(src/a.rs) / TC: Build it — make / Committed with the fix.\n[6] U: U (answered \"Ship it?\"): Yes"
         );
         let validation = &chunk.validation;
         assert_eq!((validation.start_index, validation.end_index), (1, 6));

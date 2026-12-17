@@ -184,25 +184,28 @@ fn truncate(value: &str, max: usize) -> String {
     }
 }
 
-/// The one argument that best says what a tool call was about.
+/// The words that best say what a tool call was about: its key argument, or a
+/// shell call's command, joined after its description when it states one
+/// ([`chunk::with_description`]), as the summarizer's lines show a call.
 fn key_arg(input: &Value) -> String {
-    for key in [
-        "filePath",
-        "path",
-        "pattern",
-        "query",
-        "symbol",
-        "module",
-        "action",
-        "description",
-    ] {
-        if let Some(Value::String(value)) = input.get(key) {
-            if !value.is_empty() {
-                return truncate(value, 60);
-            }
-        }
+    let key = [
+        "filePath", "path", "pattern", "query", "symbol", "module", "action",
+    ]
+    .into_iter()
+    .find_map(|key| match input.get(key) {
+        Some(Value::String(value)) => Some(truncate(value, 60)).filter(|value| !value.is_empty()),
+        _ => None,
+    })
+    .or_else(|| chunk::command_arg(input));
+    let description = match input.get("description") {
+        Some(Value::String(description)) => truncate(description, 60),
+        _ => String::new(),
+    };
+    if description.is_empty() {
+        key.unwrap_or_default()
+    } else {
+        chunk::with_description(&description, key)
     }
-    String::new()
 }
 
 fn attachments_line(names: Vec<String>) -> Option<String> {
