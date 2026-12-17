@@ -250,7 +250,8 @@ impl<C: RunnerClient + Router> Module<C> {
                 if !held {
                     if gate.retired(&session) == Some(Retired::Deleted) {
                         // Retire also closes the gate when it parks a failing
-                        // delete. Only empty inventories prove the chat is gone.
+                        // delete. Only an inventory with no chat content left
+                        // (identity evidence aside) proves the chat is gone.
                         let sessions = host.store.as_ref().map(|store| store.path.clone());
                         let project = receipt.project_id.clone();
                         let issuer = computer.to_owned();

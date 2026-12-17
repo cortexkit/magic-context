@@ -234,6 +234,76 @@ async fn project_removal_finishes_when_a_reviewed_chat_was_retired_or_is_absent(
     }
 }
 
+/// A finished retire keeps the chat's agent stamp and its import record's
+/// tombstone on purpose. Those rows alone must not keep the removal waiting
+/// (which would also block rolling the store back), while a parked retire
+/// that still holds real chat rows must.
+#[tokio::test]
+async fn project_removal_finishes_a_retired_chat_that_keeps_only_identity_evidence() {
+    for (evidence, kept) in [
+        (
+            "INSERT INTO session_agent (runner,harness,session,agent_id,role,first_seen_at)
+                VALUES ('thalamus-harness','opencode','a-first','agent-head','head',1)",
+            "SELECT count(*) FROM session_agent WHERE session = 'a-first'",
+        ),
+        (
+            "INSERT INTO mc_import_records (source_harness,source_session,destination_harness,
+                destination_session,destination_runner,state,import_id,agent_id,session_ref,
+                list_checksum,request_digest,completed_at_ms)
+                VALUES ('pi','legacy','opencode','a-first','thalamus-harness','done','import',
+                'agent-head','ref','sum','digest',1)",
+            "SELECT count(*) FROM mc_import_records WHERE destination_session = 'a-first'
+                AND state = 'retired' AND import_id IS NULL",
+        ),
+    ] {
+        let (dir, db, module) = chat_fixture();
+        db.with_connection(|conn| conn.execute_batch(evidence))
+            .unwrap();
+        let removal = reviewed_chats(&db);
+        // The retire closed the chat but parked its delete: the notes remain.
+        module
+            .journal()
+            .gate()
+            .hold_retired("a-first", Retired::Deleted);
+        let held = module
+            .erase_reviewed_project_chats(&db, &removal, BOX_ID)
+            .await
+            .expect_err("a parked retire still holds the chat's rows");
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].kind, ProjectChatFailureKind::RetireHoldsChat);
+        assert_eq!(chat_progress(&db), ("deleting".into(), 0, 0));
+        assert!(crate::context_db::check_rollback_context_120(&db.path).is_err());
+
+        db.with_connection(|conn| {
+            let records = crate::retire::move_records::MoveRecords::read(conn).unwrap();
+            crate::retire::delete::delete_with_harnesses(
+                conn,
+                crate::retire::delete::Target {
+                    session: "a-first",
+                    agent: "agent-head",
+                },
+                &records,
+                std::collections::BTreeSet::from(["opencode".to_owned()]),
+                &crate::retire::delete::SearchOwnerWarnings::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                conn.query_row(kept, [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                1,
+                "retire keeps the identity evidence"
+            );
+        });
+        module
+            .erase_reviewed_project_chats(&db, &removal, BOX_ID)
+            .await
+            .unwrap();
+        assert_eq!(chat_progress(&db), ("done".into(), 2, 0));
+        crate::context_db::check_rollback_context_120(&db.path).unwrap();
+        drop(dir);
+    }
+}
+
 #[tokio::test]
 async fn project_removal_waits_for_both_stores_when_retire_gate_says_deleted() {
     let (dir, db, _) = chat_fixture();

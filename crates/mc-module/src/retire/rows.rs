@@ -21,12 +21,8 @@ impl ImportScrub {
             "SELECT rowid FROM {} WHERE destination_session = ?1",
             self.table
         );
-        if let ImportAction::Tombstone { payload } = self.action {
-            sql.push_str(" AND (state <> 'retired'");
-            for column in payload {
-                sql.push_str(&format!(" OR {column} IS NOT NULL"));
-            }
-            sql.push(')');
+        if let Some(finished) = self.tombstone_sql("") {
+            sql.push_str(&format!(" AND NOT ({finished})"));
         }
         conn.prepare(&sql)?
             .query_map([session], |row| row.get(0))?

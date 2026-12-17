@@ -561,8 +561,9 @@ fn delete_overwriting(
             }
             removed.rows += 1;
         }
-        // Project removal keeps the stamp, like retire: it is evidence of who
-        // opened the chat, not chat content.
+        // Project removal keeps the stamp, like retire: it is identity
+        // evidence of who opened the chat, not chat content
+        // (`tables::identity_evidence`).
         removed.rows += tx
             .execute("DELETE FROM session_meta WHERE session_id=?1", [session])
             .map_err(|error| error.to_string())? as u64;

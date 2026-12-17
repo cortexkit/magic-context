@@ -293,14 +293,12 @@ impl ReviewedChat {
         sessions: Option<&Connection>,
         project: &str,
     ) -> rusqlite::Result<ChatRevision> {
-        let Some(current) =
-            inventory::read_chat(tx, sessions, project, &self.harness, &self.session_id)?
-        else {
-            return Ok(ChatRevision::Changed);
-        };
-        if current.is_empty() {
-            return Ok(ChatRevision::Gone);
-        }
+        let current =
+            match inventory::read_chat(tx, sessions, project, &self.harness, &self.session_id)? {
+                inventory::CurrentChat::Unowned => return Ok(ChatRevision::Changed),
+                inventory::CurrentChat::Gone => return Ok(ChatRevision::Gone),
+                inventory::CurrentChat::Rows(rows) => rows,
+            };
         let pairs = |items: &[ReviewedItem]| {
             let mut rows: Vec<_> = items
                 .iter()

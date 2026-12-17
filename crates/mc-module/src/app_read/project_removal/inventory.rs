@@ -399,15 +399,7 @@ fn read_chat_rows(
         };
         scan(context, table.name, &selection, keys, group, count)?;
     }
-    for (table, selection) in [
-        ("session_agent", chat_pair("r.harness", "r.session")),
-        ("mc_import_replies", chat_id("r.destination_session")),
-        (
-            "mc_import_records",
-            chat_pair("r.destination_harness", "r.destination_session"),
-        ),
-        ("rescore_items", chat_id("r.target_session_id")),
-    ] {
+    for (table, selection) in chat_record_tables() {
         scan(context, table, &selection, keys, group, None)?;
     }
 
@@ -431,13 +423,39 @@ fn read_chat_rows(
     Ok(())
 }
 
+/// The chat's rows in the stamp, import and rescore tables, which name the
+/// chat in their own columns.
+fn chat_record_tables() -> [(&'static str, String); 4] {
+    [
+        (tables::STAMP_TABLE, chat_pair("r.harness", "r.session")),
+        ("mc_import_replies", chat_id("r.destination_session")),
+        (
+            "mc_import_records",
+            chat_pair("r.destination_harness", "r.destination_session"),
+        ),
+        ("rescore_items", chat_id("r.target_session_id")),
+    ]
+}
+
+/// What a reviewed chat holds now.
+pub(super) enum CurrentChat {
+    /// Another project or harness claims the chat id, or rows remain
+    /// without the ownership that would authorize erasing them.
+    Unowned,
+    /// No chat content remains in either store. Identity evidence that a
+    /// finished retire keeps on purpose (`tables::identity_evidence`) may.
+    Gone,
+    /// The chat's rows, identity evidence included, as a review lists them.
+    Rows(Vec<Item>),
+}
+
 pub(super) fn read_chat(
     context: &Connection,
     sessions: Option<&Connection>,
     project: &str,
     harness: &str,
     session: &str,
-) -> rusqlite::Result<Option<Vec<Item>>> {
+) -> rusqlite::Result<CurrentChat> {
     let (owners, matches) = context.query_row(
         "SELECT count(*), count(*) FILTER (WHERE project_path = ?1 AND harness = ?2)
          FROM session_projects WHERE session_id = ?3",
@@ -445,14 +463,39 @@ pub(super) fn read_chat(
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
     )?;
     if owners > 0 && (owners, matches) != (1, 1) {
-        return Ok(None);
+        return Ok(CurrentChat::Unowned);
     }
     let keys =
         json!({"project": project, "pairs": [[harness, session]], "ids": [session]}).to_string();
     let mut group = Group::new("chats", Scope::ThisComputer, &[]);
     read_chat_rows(context, sessions, &keys, &mut group)?;
+    let mut evidence = Group::new("chats", Scope::ThisComputer, &[]);
+    for (table, condition) in tables::identity_evidence("r.") {
+        let (_, selection) = chat_record_tables()
+            .into_iter()
+            .find(|(name, _)| *name == table)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let selection = format!("({selection}) AND ({condition})");
+        scan(context, table, &selection, &keys, &mut evidence, None)?;
+    }
+    let evidence: HashSet<_> = evidence
+        .items
+        .iter()
+        .map(|item| (item.kind, item.id.to_string()))
+        .collect();
+    if group
+        .items
+        .iter()
+        .all(|item| evidence.contains(&(item.kind, item.id.to_string())))
+    {
+        return Ok(CurrentChat::Gone);
+    }
     // Missing ownership cannot authorize an erase of leftover rows.
-    Ok((owners > 0 || group.items.is_empty()).then_some(group.items))
+    Ok(if owners > 0 {
+        CurrentChat::Rows(group.items)
+    } else {
+        CurrentChat::Unowned
+    })
 }
 
 fn in_publication() -> String {

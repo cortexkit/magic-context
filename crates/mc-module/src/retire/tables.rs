@@ -267,6 +267,44 @@ pub(crate) const IMPORT_SCRUB: &[ImportScrub] = &[
     },
 ];
 
+/// Who started each chat. Retire and project removal keep every row: it is
+/// identity evidence, not chat content. Only `chat.erase` of a delegated
+/// chat deletes its stamp (see `delete_overwriting`).
+pub(crate) const STAMP_TABLE: &str = "session_agent";
+
+impl ImportScrub {
+    /// The condition that holds for a row this scrub has finished: a
+    /// tombstone that keeps only the source and destination identities.
+    /// `None` for a table whose rows the scrub deletes. Column names get
+    /// `prefix` (such as `"r."`) so the condition fits an aliased query.
+    pub(crate) fn tombstone_sql(&self, prefix: &str) -> Option<String> {
+        let ImportAction::Tombstone { payload } = self.action else {
+            return None;
+        };
+        let mut sql = format!("{prefix}state = 'retired'");
+        for column in payload {
+            sql.push_str(&format!(" AND {prefix}{column} IS NULL"));
+        }
+        Some(sql)
+    }
+}
+
+/// Identity evidence: the rows a finished retire keeps of a chat on purpose.
+/// The stamp in [`STAMP_TABLE`] records who started the chat, and a finished
+/// [`IMPORT_SCRUB`] tombstone stops the same legacy chat being imported
+/// again. Each entry is a table and the SQL condition (columns prefixed with
+/// `prefix`) that selects its evidence rows. Anything else a chat still has
+/// is content.
+pub(crate) fn identity_evidence(prefix: &str) -> Vec<(&'static str, String)> {
+    std::iter::once((STAMP_TABLE, "1".to_owned()))
+        .chain(
+            IMPORT_SCRUB
+                .iter()
+                .filter_map(|step| Some((step.table, step.tombstone_sql(prefix)?))),
+        )
+        .collect()
+}
+
 /// Tables that refer to a session or to a deleted row and keep their rows.
 /// The record of why each stays; the tests hold the schema to it.
 #[cfg(test)]
