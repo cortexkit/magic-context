@@ -487,6 +487,75 @@ test("a model update invalidates the provider used for image eviction", async ()
     }
 });
 
+test.each([
+    [287, "available"],
+    [288, "missing"],
+] as const)("main image admission survives mid-pass catalog invalidation (%i, %s route)", async (seed, route) => {
+    const update = Promise.withResolvers<void>();
+    const processed = Promise.withResolvers<void>();
+    const model = `image-budget-invalidation-${route}`;
+    let updated = false;
+    let arm = false;
+    const f = await oc2ContextFixture(seed, {
+        area: "image-budget-invalidation",
+        appVersion: "2.5.0",
+        provider: "xai",
+        model,
+        limit: { context: 20_000, output: 1_024 },
+        listModels: () =>
+            updated && route === "missing"
+                ? []
+                : [
+                      {
+                          id: model,
+                          providerID: "xai",
+                          canonical: "openai",
+                          modelID: model,
+                          package: "@opencode/ai/providers/openai-compatible",
+                          capabilities: { input: ["text", "image"] },
+                          limit: { context: 20_000, output: 1_024 },
+                      },
+                  ],
+        eventStream: async function* () {
+            await update.promise;
+            yield { type: "model.updated" };
+            processed.resolve();
+        },
+    });
+    const postprocessOriginal = postprocess.runPostTransformPhase;
+    const post = spyOn(postprocess, "runPostTransformPhase").mockImplementation(async (args) => {
+        const result = await postprocessOriginal(args);
+        if (arm) {
+            updated = true;
+            update.resolve();
+            await processed.promise;
+        }
+        return result;
+    });
+    try {
+        await f.pass();
+        f.respond(1, 10_000);
+        f.user("Review these images.", 1000);
+        arm = true;
+        const attempt = await f.attempt((draft) => {
+            // Tiny PNGs are cheaper on the wire than their removal notices.
+            draft.messages[0]!.content.push(...tinyImages(550), {
+                type: "media",
+                media: Media.base64(`R0lGODlh${"A".repeat(26 * 1024 * 1024)}`, "image/gif"),
+            });
+        });
+        expect(updated).toBe(true);
+        expect(attempt.logs).toContainEqual(
+            expect.stringContaining("arm=image-budget-over-window"),
+        );
+        expect(attempt.error).toBeDefined();
+    } finally {
+        update.resolve();
+        post.mockRestore();
+        await f.cleanup();
+    }
+});
+
 test("tool data URIs include the prefix in the budget; remote URLs and audio add no image bytes", () => {
     const mib = 1024 * 1024;
     const old = { type: "media", media: Media.base64("A".repeat(15 * mib), "image/png") };
