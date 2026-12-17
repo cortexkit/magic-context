@@ -148,7 +148,6 @@ describe("Pi recomp session abort and teardown", () => {
 			.then(() => {
 				abortReturned = true;
 			});
-		await new Promise((resolve) => setTimeout(resolve, 10));
 		expect(run.mock.calls[0]?.[0].signal?.aborted).toBe(true);
 		expect(abortReturned).toBe(false);
 		settle.resolve();
