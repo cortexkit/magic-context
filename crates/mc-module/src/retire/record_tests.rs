@@ -2,7 +2,8 @@
 //! once and never changed: it is the module's own fact, which can only keep
 //! a chat stored when it names another agent than Entorhinal's list. If a
 //! code path could rewrite it, a wrong answer could turn a live agent's chat
-//! into a retired one's here.
+//! into a retired one's here. Project removal deletes a delegated stamp
+//! only along with its chat, after checking the preset and ownership.
 
 use std::path::Path;
 
@@ -34,13 +35,14 @@ fn a_record_is_written_once_and_a_later_setup_does_not_change_it() {
     assert_eq!(stored, ("agent-a".into(), "head".into(), 5));
 }
 
-/// Every statement of the module's own code that names `session_agent`
-/// either reads it or adds a row with `INSERT OR IGNORE`. No statement
-/// updates or deletes a row, replaces one, or puts a trigger on the table;
-/// only the rollback of migration 114 drops the table as a whole, through
-/// the migration's own table list.
+/// No statement updates or replaces a stamp, or puts a trigger on the
+/// table. `chat.erase` can delete one delegated stamp by all its identity
+/// columns. Only migration 114's rollback drops the table as a whole.
 #[test]
-fn no_code_path_updates_or_deletes_the_record_of_who_started_a_chat() {
+fn only_the_scoped_chat_erase_statement_can_mutate_an_existing_stamp() {
+    const ERASE: &str =
+        "DELETE FROM session_agent WHERE session = ?1 AND runner = ?2 AND harness = ?3
+                        AND agent_id = ?4 AND role = ?5";
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     crate::embedded_text_tests::rust_sources(&root, &mut files);
@@ -54,10 +56,17 @@ fn no_code_path_updates_or_deletes_the_record_of_who_started_a_chat() {
         regex::Regex::new(r"(?is)session_agent[^;]*ON\s+CONFLICT[^;]*DO\s+UPDATE").unwrap();
     let mut found = Vec::new();
     let mut added = 0;
+    let mut erased = 0;
     for file in files {
         let text = crate::embedded_text_tests::source_text(&file);
         let name = crate::embedded_text_tests::relative_name(&root, &file);
         for hit in writes.find_iter(&text) {
+            let statement = text[hit.start()..].split('"').next().unwrap();
+            if name == "retire/rows.rs" && statement.split_whitespace().eq(ERASE.split_whitespace())
+            {
+                erased += 1;
+                continue;
+            }
             found.push(format!("{name}: {}", hit.as_str()));
         }
         for hit in upsert.find_iter(&text) {
@@ -77,4 +86,5 @@ fn no_code_path_updates_or_deletes_the_record_of_who_started_a_chat() {
     );
     // The scan sees the one writer, so it would see a second.
     assert_eq!(added, 1, "the Setup record's INSERT OR IGNORE");
+    assert_eq!(erased, 1, "the scoped chat erase delete");
 }

@@ -1,5 +1,7 @@
 use super::*;
+use crate::catalog::Preset;
 use crate::preset::HistorySource;
+use crate::retire::rows::{self, Role};
 use crate::store::{Durable, Store};
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
@@ -25,30 +27,6 @@ impl Fixture {
         let db =
             crate::context_db::ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
         let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        for (session, preset, source) in [
-            (
-                QUICK,
-                crate::catalog::Preset::Session,
-                HistorySource::CleanSlate,
-            ),
-            (HEAD, crate::catalog::Preset::Head, HistorySource::Primary),
-        ] {
-            store
-                .save(
-                    &key(session),
-                    &Durable {
-                        preset: Some(preset.as_str().into()),
-                        version: 3,
-                        ..Durable::default()
-                    },
-                )
-                .unwrap();
-            db.with_connection(|conn| {
-                conn.execute("INSERT INTO session_meta (session_id,harness,is_subagent) VALUES (?1,?2,?3)", params![session,HARNESS,source.column_value()]).unwrap();
-                conn.execute("INSERT INTO tags (session_id,harness,message_id,type,tag_number) VALUES (?1,?2,'m1','text',1)", params![session,HARNESS]).unwrap();
-                conn.execute("INSERT INTO message_history_fts (session_id,message_id,message_ordinal,role,content) VALUES (?1,'m1',1,'user',?2)", params![session, format!("Text from {session}")]).unwrap();
-            });
-        }
         let handler = Handler::new(Module::new(
             SubcRunnerClient::new(
                 dir.path().join("unused.sock"),
@@ -58,7 +36,31 @@ impl Fixture {
             Some(db),
             Some(store),
         ));
-        Self { _dir: dir, handler }
+        let fixture = Self { _dir: dir, handler };
+        fixture.seed(QUICK, Some(Preset::Session), HistorySource::CleanSlate);
+        fixture.seed(HEAD, Some(Preset::Head), HistorySource::Primary);
+        fixture
+    }
+
+    fn seed(&self, session: &str, preset: Option<Preset>, source: HistorySource) {
+        let module = &self.handler.module;
+        module
+            .serving_store()
+            .unwrap()
+            .save(
+                &key(session),
+                &Durable {
+                    preset: preset.map(|preset| preset.as_str().into()),
+                    version: 3,
+                    ..Durable::default()
+                },
+            )
+            .unwrap();
+        module.store_db().unwrap().with_connection(|conn| {
+            conn.execute("INSERT INTO session_meta (session_id,harness,is_subagent) VALUES (?1,?2,?3)", params![session,HARNESS,source.column_value()]).unwrap();
+            conn.execute("INSERT INTO tags (session_id,harness,message_id,type,tag_number) VALUES (?1,?2,'m1','text',1)", params![session,HARNESS]).unwrap();
+            conn.execute("INSERT INTO message_history_fts (session_id,message_id,message_ordinal,role,content) VALUES (?1,'m1',1,'user',?2)", params![session, format!("Text from {session}")]).unwrap();
+        });
     }
 
     async fn bind(&self, channel: u16, caller: &str) -> BindDecision {
@@ -110,6 +112,86 @@ impl Fixture {
             ].map(|sql| conn.query_row(sql, [session], |row| row.get(0)).optional().unwrap())
         });
         (context, module.serving_store().unwrap().load(&key(session)))
+    }
+
+    fn seed_archive(&self, session: &str) {
+        self.handler.module.store_db().unwrap().with_connection(|conn| {
+            for sql in [
+                "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,title,content,created_at)
+                 VALUES (?1,?2,1,1,1,'Summary','Text from the chat',1)",
+                "INSERT INTO notes(session_id,harness,type,content,created_at,updated_at)
+                 VALUES (?1,?2,'session','A note from the chat',1,1)",
+                "INSERT INTO historian_runs(session_id,harness,run_kind,status,created_at)
+                 VALUES (?1,?2,'incremental','published',1)",
+            ] {
+                conn.execute(sql, params![session, HARNESS]).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid)
+                 SELECT session_id,message_ordinal,rowid FROM message_history_fts WHERE session_id=?1",
+                [session],
+            ).unwrap();
+        });
+        rusqlite::Connection::open(self._dir.path().join("sessions.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO view_decisions(runner,harness,session,view_version,at_ms,record)
+                 VALUES (?1,?2,?3,1,1,'{}')",
+                params![key(session).runner, HARNESS, session],
+            )
+            .unwrap();
+    }
+
+    fn assert_archive_rows(&self, session: &str, expected: i64) {
+        self.handler
+            .module
+            .store_db()
+            .unwrap()
+            .with_connection(|conn| {
+                for table in [
+                    "compartments",
+                    "compartment_history_versions",
+                    "notes",
+                    "historian_runs",
+                    "message_fts_rowid_map",
+                ] {
+                    let count: i64 = conn
+                        .query_row(
+                            &format!("SELECT count(*) FROM {table} WHERE session_id=?1"),
+                            [session],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(count, expected, "{table} for {session}");
+                }
+            });
+        let view_count: i64 = rusqlite::Connection::open(self._dir.path().join("sessions.db"))
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM view_decisions WHERE session=?1",
+                [session],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(view_count, expected, "view decisions for {session}");
+    }
+
+    fn stamp(&self, session: SessionRef, role: Role) {
+        let stamp = rows::Row {
+            session,
+            agent_id: "alfonso".into(),
+            role,
+        };
+        let db = self.handler.module.store_db().unwrap();
+        assert!(db.with_connection(|conn| rows::insert(conn, &stamp, 1).unwrap()));
+    }
+
+    fn stamps(&self, session: &str) -> Vec<(String, String, String)> {
+        self.handler
+            .module
+            .store_db()
+            .unwrap()
+            .with_connection(|conn| rows::stamps(conn, session).unwrap())
     }
 }
 
@@ -184,6 +266,149 @@ async fn chat_erase_records_real_handler_samples_and_leaves_the_head_untouched()
             sums,
             std::fs::read_to_string(root.join("SHA256SUMS")).unwrap()
         );
+    }
+}
+
+async fn assert_subagent_is_erased(preset: Preset, stamped: bool) {
+    let f = Fixture::new();
+    let session = "delegated-chat";
+    f.seed(session, Some(preset), HistorySource::Subagent);
+    if stamped {
+        f.stamp(key(session), Role::Delegated);
+    }
+    f.seed_archive(session);
+    f.seed_archive(HEAD);
+    assert!(f.rows(session).0.iter().all(Option::is_some));
+    assert!(f.rows(session).1.is_some());
+    f.assert_archive_rows(session, 1);
+    let head_before = f.rows(HEAD);
+    f.bind(1, "prefrontal").await;
+
+    let request = request(session);
+    assert_eq!(
+        f.call(1, &request).await,
+        json!({"result": {"erased": true}})
+    );
+    assert_eq!(f.rows(session), ([None, None, None], None));
+    assert!(f.stamps(session).is_empty());
+    f.assert_archive_rows(session, 0);
+    assert_eq!(f.rows(HEAD), head_before);
+    f.assert_archive_rows(HEAD, 1);
+    assert_eq!(
+        f.call(1, &request).await,
+        json!({"result": {"erased": false, "reason": "absent"}})
+    );
+}
+
+#[tokio::test]
+async fn chat_erase_removes_stamped_worker_chat_and_archive_rows() {
+    assert_subagent_is_erased(Preset::Worker, true).await;
+}
+
+#[tokio::test]
+async fn chat_erase_removes_reader_chat_and_archive_rows() {
+    assert_subagent_is_erased(Preset::Reader, false).await;
+}
+
+#[tokio::test]
+async fn chat_erase_keeps_the_stamp_if_the_final_context_delete_fails() {
+    let f = Fixture::new();
+    let session = "retry-worker";
+    f.seed(session, Some(Preset::Worker), HistorySource::Subagent);
+    f.stamp(key(session), Role::Delegated);
+    let db = f.handler.module.store_db().unwrap();
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER reject_marker_delete BEFORE DELETE ON session_meta
+             WHEN OLD.session_id = 'retry-worker' BEGIN SELECT RAISE(ABORT, 'try again'); END;",
+        )
+        .unwrap()
+    });
+    f.bind(1, "prefrontal").await;
+
+    let request = request(session);
+    let reply = f.call(1, &request).await;
+    assert_eq!(reply["error"]["code"], "store_unavailable", "{reply}");
+    assert!(reply["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("try again"));
+    assert_eq!(f.stamps(session).len(), 1);
+    assert!(f.rows(session).0[0].is_some());
+
+    db.with_connection(|conn| {
+        conn.execute_batch("DROP TRIGGER reject_marker_delete")
+            .unwrap()
+    });
+    assert_eq!(
+        f.call(1, &request).await,
+        json!({"result": {"erased": true}})
+    );
+    assert!(f.stamps(session).is_empty());
+    assert_eq!(f.rows(session), ([None, None, None], None));
+}
+
+#[tokio::test]
+async fn chat_erase_refuses_a_subagent_without_a_preset_and_conflicting_markers() {
+    let f = Fixture::new();
+    f.bind(1, "prefrontal").await;
+    for (session, preset, source) in [
+        ("preset-less", None, HistorySource::Subagent),
+        ("head-subagent", Some(Preset::Head), HistorySource::Subagent),
+        (
+            "worker-primary",
+            Some(Preset::Worker),
+            HistorySource::Primary,
+        ),
+        (
+            "reader-clean-slate",
+            Some(Preset::Reader),
+            HistorySource::CleanSlate,
+        ),
+    ] {
+        f.seed(session, preset, source);
+        let before = f.rows(session);
+        assert_eq!(
+            f.call(1, &request(session)).await["error"]["code"],
+            "not_a_session",
+            "{session}"
+        );
+        assert_eq!(f.rows(session), before);
+    }
+}
+
+#[tokio::test]
+async fn chat_erase_refuses_head_stamps_and_delegated_stamps_for_another_owner() {
+    let f = Fixture::new();
+    f.bind(1, "prefrontal").await;
+    f.stamp(key(HEAD), Role::Head);
+    for (session, stamp, role) in [
+        ("worker-head-stamp", key("worker-head-stamp"), Role::Head),
+        (
+            "wrong-runner",
+            SessionRef::new("thalamus", HARNESS, "wrong-runner"),
+            Role::Delegated,
+        ),
+        (
+            "wrong-harness",
+            SessionRef::new("broca", "pi", "wrong-harness"),
+            Role::Delegated,
+        ),
+    ] {
+        f.seed(session, Some(Preset::Worker), HistorySource::Subagent);
+        f.stamp(stamp, role);
+    }
+    for session in [HEAD, "worker-head-stamp", "wrong-runner", "wrong-harness"] {
+        let before = f.rows(session);
+        let stamps = f.stamps(session);
+        assert_eq!(stamps.len(), 1, "{session}");
+        assert_eq!(
+            f.call(1, &request(session)).await["error"]["code"],
+            "not_a_session",
+            "{session}"
+        );
+        assert_eq!(f.rows(session), before);
+        assert_eq!(f.stamps(session), stamps);
     }
 }
 

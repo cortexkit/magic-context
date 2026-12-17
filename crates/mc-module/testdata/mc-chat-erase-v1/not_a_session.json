@@ -11,7 +11,7 @@
   "response": {
     "error": {
       "code": "not_a_session",
-      "message": "This chat is not an unambiguous Magic Context session chat."
+      "message": "Magic Context cannot verify that this chat is eligible for chat.erase."
     }
   }
 }

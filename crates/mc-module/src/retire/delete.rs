@@ -27,6 +27,7 @@ use rusqlite::{Connection, OptionalExtension};
 use super::{
     metadata,
     move_records::MoveRecords,
+    rows::Stamp,
     tables::{ImportAction, Scope, DELETED, IMPORT_SCRUB},
 };
 use crate::move_batches::{
@@ -161,26 +162,27 @@ pub(crate) fn delete_with_harnesses(
     delete_chat_rows(
         conn,
         target.session,
-        Some(target.agent),
+        Purpose::Retire(target.agent),
         records,
         harnesses,
         search_owners,
     )
 }
 
-/// A standalone chat has no agent memory to retire. The caller has already
+/// Erase a chat without retiring any agent memory. The caller has already
 /// proved that no other chat uses this bare id, which the shared FTS requires.
-pub(crate) fn erase_quick_chat(
+pub(crate) fn erase_chat(
     conn: &mut Connection,
     session: &str,
     harness: String,
+    stamp: Option<&Stamp>,
 ) -> Result<(), String> {
     let records = MoveRecords::read(conn).map_err(|error| error.to_string())?;
     let warnings = SearchOwnerWarnings::default();
     delete_chat_rows(
         conn,
         session,
-        None,
+        Purpose::Erase(stamp),
         &records,
         BTreeSet::from([harness]),
         &warnings,
@@ -189,10 +191,16 @@ pub(crate) fn erase_quick_chat(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Purpose<'a> {
+    Retire(&'a str),
+    Erase(Option<&'a Stamp>),
+}
+
 fn delete_chat_rows(
     conn: &mut Connection,
     session: &str,
-    agent: Option<&str>,
+    purpose: Purpose<'_>,
     records: &MoveRecords,
     mut harnesses: BTreeSet<String>,
     search_owners: &SearchOwnerWarnings,
@@ -209,7 +217,7 @@ fn delete_chat_rows(
                 .into_iter()
                 .map(|(_, harness, _)| harness),
         );
-        delete_overwriting(conn, session, agent, records, &harnesses, search_owners)
+        delete_overwriting(conn, session, purpose, records, &harnesses, search_owners)
     })();
     let restored = conn
         .pragma_update(None, "secure_delete", before)
@@ -223,14 +231,16 @@ fn delete_chat_rows(
 fn delete_overwriting(
     conn: &mut Connection,
     session: &str,
-    agent: Option<&str>,
+    purpose: Purpose<'_>,
     records: &MoveRecords,
     harnesses: &BTreeSet<String>,
     search_owners: &SearchOwnerWarnings,
 ) -> Result<Removed, String> {
     // An empty id is what observations copied from another computer carry;
     // it never names a chat of this one.
-    if session.trim().is_empty() || agent.is_some_and(|agent| !super::usable_agent(agent)) {
+    if session.trim().is_empty()
+        || matches!(purpose, Purpose::Retire(agent) if !super::usable_agent(agent))
+    {
         return Err("refusing to delete rows of an empty chat id or agent".into());
     }
     let steps = steps(conn)?;
@@ -254,11 +264,11 @@ fn delete_overwriting(
                 .map_err(|error| format!("saving the chat's fact ids: {error}"))?;
         }
     }
-    if let Some(agent) = agent {
+    if let Purpose::Retire(agent) = purpose {
         delete_agent_memory(conn, agent, &mut removed)?;
     }
     for step in steps {
-        if agent.is_none() && step.table == "session_meta" {
+        if matches!(purpose, Purpose::Erase(_)) && step.table == "session_meta" {
             // Until the erase finishes, keep the preset marker as evidence
             // for a retry even when there is no saved runner state.
             continue;
@@ -272,9 +282,9 @@ fn delete_overwriting(
             apply_keyed_step(conn, &step, session, &mut removed)?;
             continue;
         }
-        let rows = if agent.is_none() && step.scope == Scope::MessageText {
-            // Quick chats should have no indexed text. Check the FTS table
-            // itself so even a stray row missing from the rowid map is erased.
+        let rows = if matches!(purpose, Purpose::Erase(_)) && step.scope == Scope::MessageText {
+            // Check the FTS table itself during chat.erase, so even a stray
+            // row missing from the rowid map is erased.
             conn.prepare("SELECT rowid FROM message_history_fts WHERE session_id=?1 ORDER BY rowid")
                 .and_then(|mut statement| {
                     statement.query_map([session], |row| row.get(0))?.collect()
@@ -500,12 +510,25 @@ fn delete_overwriting(
         removed.rows += rows;
         writer.finish()?;
     }
-    if agent.is_none() {
-        // A quick chat has no agent ownership record and leaves no deletion
-        // receipt. Clear its preset marker only after the other rows.
-        removed.rows += conn
+    if let Purpose::Erase(stamp) = purpose {
+        // Keep the ownership proof and preset marker until the context rows
+        // are gone, then clear both in the same commit. Erase leaves no receipt.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if let Some(stamp) = stamp {
+            let deleted = stamp
+                .delete_delegated(&tx, session)
+                .map_err(|error| error.to_string())?;
+            if deleted != 1 {
+                return Err("the chat's delegated stamp changed during erase".into());
+            }
+            removed.rows += 1;
+        }
+        removed.rows += tx
             .execute("DELETE FROM session_meta WHERE session_id=?1", [session])
             .map_err(|error| error.to_string())? as u64;
+        tx.commit().map_err(|error| error.to_string())?;
     }
     Ok(removed)
 }

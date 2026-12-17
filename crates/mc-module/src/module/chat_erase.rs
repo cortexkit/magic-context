@@ -1,12 +1,13 @@
-//! Prefrontal calls this after its runner releases the quick chat. The
-//! retire hold covers the bare id because some archive tables omit harness.
+//! Prefrontal calls this after its runner releases a quick chat or when
+//! project removal deletes a worker or reader chat. The retire hold covers
+//! the bare id because some archive tables omit harness.
 
 use super::*;
 use crate::agent_data::gate::{Gate, Retired};
 use crate::agent_data::journal::Imports;
 use crate::catalog::Preset;
 use crate::preset::HistorySource;
-use crate::retire::{self, Host};
+use crate::retire::{self, rows, Host};
 use cortexkit_role_compaction::wire::Refusal;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
@@ -34,7 +35,7 @@ fn chat_live() -> Refusal {
 fn not_a_session() -> Refusal {
     Refusal::new(
         "not_a_session",
-        "This chat is not an unambiguous Magic Context session chat.",
+        "Magic Context cannot verify that this chat is eligible for chat.erase.",
         None,
     )
 }
@@ -75,9 +76,18 @@ enum Begin {
 #[derive(Default)]
 struct Evidence {
     exists: bool,
-    clean: bool,
+    kind: Option<Kind>,
     other: Option<String>,
     runners: BTreeSet<String>,
+    stamp: Option<rows::Stamp>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Preset(Preset),
+    /// Archive metadata also marks plugin child chats as subagents. A marker
+    /// can corroborate a worker or reader preset, but cannot prove one.
+    Subagent,
 }
 
 impl Evidence {
@@ -95,25 +105,63 @@ impl Evidence {
         Ok(())
     }
 
-    fn preset(&mut self, clean: bool, origin: String) {
-        self.clean |= clean;
-        if !clean {
-            self.other = Some(origin);
+    fn preset(&mut self, preset: Option<Preset>, origin: String) {
+        let kind = preset
+            .filter(|preset| matches!(preset, Preset::Session | Preset::Worker | Preset::Reader))
+            .map(Kind::Preset);
+        self.record(kind, origin);
+    }
+
+    fn record(&mut self, kind: Option<Kind>, origin: String) {
+        match (self.kind, kind) {
+            (_, None) => self.other = Some(origin),
+            (None, _)
+            | (Some(Kind::Subagent), Some(Kind::Preset(Preset::Worker | Preset::Reader))) => {
+                self.kind = kind;
+            }
+            (Some(Kind::Preset(Preset::Worker | Preset::Reader)), Some(Kind::Subagent)) => {}
+            (known, new) if known == new => {}
+            _ => self.other = Some(origin),
         }
     }
 
+    fn record_stamps(
+        &mut self,
+        request: &Request,
+        mut stamps: Vec<rows::Stamp>,
+    ) -> Result<(), Refusal> {
+        if stamps.is_empty() && self.stamp.is_none() {
+            return Ok(());
+        }
+        if let [stamp] = stamps.as_slice() {
+            if matches!(
+                self.kind,
+                Some(Kind::Preset(Preset::Worker | Preset::Reader))
+            ) && stamp.role == rows::Role::Delegated.as_str()
+                && stamp.harness == request.harness
+                && self.runners.contains(&stamp.runner)
+                && self.stamp.as_ref().is_none_or(|first| first == stamp)
+            {
+                self.stamp = stamps.pop();
+                return Ok(());
+            }
+        }
+        Err(conflict(request, stamps))
+    }
+
     fn approved(&self, request: &Request) -> Result<bool, Refusal> {
+        let erasable = matches!(self.kind, Some(Kind::Preset(_)));
         if let Some(other) = &self.other {
-            return Err(if self.clean {
+            return Err(if erasable {
                 conflict(request, other)
             } else {
                 not_a_session()
             });
         }
-        if self.exists && !self.clean {
+        if self.exists && !erasable {
             return Err(not_a_session());
         }
-        Ok(self.clean)
+        Ok(erasable)
     }
 }
 
@@ -169,7 +217,7 @@ impl<C: RunnerClient + Router> Module<C> {
         {
             evidence.owner(request, &key.runner, &key.harness)?;
             evidence.preset(
-                setup.preset.clean_slate(),
+                Some(setup.preset),
                 format!("live {key:?} ({})", setup.preset.as_str()),
             );
         }
@@ -225,7 +273,7 @@ impl<C: RunnerClient + Router> Module<C> {
         evidence.approved(&request)?;
         let held = request.clone();
         retire::on_writer(&host, move |conn| {
-            retire::delete::erase_quick_chat(conn, &held.session, held.harness)?;
+            retire::delete::erase_chat(conn, &held.session, held.harness, evidence.stamp.as_ref())?;
             // Deleted text must not be left in the checkpointed WAL if the
             // store is idle. On a busy reader the normal checkpoint still runs.
             retire::wal::try_reset(conn)?;
@@ -257,10 +305,7 @@ fn saved_evidence(
             evidence.owner(request, runner, harness)?;
             let key = SessionRef::new(runner.clone(), harness.clone(), request.session.clone());
             if let Some(name) = store.load(&key).and_then(|state| state.preset) {
-                evidence.preset(
-                    Preset::parse(&name).is_some_and(Preset::clean_slate),
-                    format!("saved {key:?} ({name})"),
-                );
+                evidence.preset(Preset::parse(&name), format!("saved {key:?} ({name})"));
             }
         }
     }
@@ -295,7 +340,11 @@ async fn read_context_evidence(
             } else {
                 false
             };
-            Ok((retire::rows::stamps(conn, &owned.session)?, marker, indexed))
+            Ok((
+                rows::Stamp::read_all(conn, &owned.session)?,
+                marker,
+                indexed,
+            ))
         };
         read().map_err(|error| error.to_string())
     })
@@ -304,15 +353,17 @@ async fn read_context_evidence(
     for harness in harnesses {
         evidence.owner(request, "", &harness)?;
     }
-    if !stamps.is_empty() {
-        return Err(conflict(request, stamps));
-    }
     if let Some(value) = marker {
-        evidence.preset(
-            value == Some(HistorySource::CleanSlate.column_value()),
-            format!("session_meta kind {value:?}"),
-        );
+        let kind = match value {
+            Some(value) if value == HistorySource::CleanSlate.column_value() => {
+                Some(Kind::Preset(Preset::Session))
+            }
+            Some(value) if value == HistorySource::Subagent.column_value() => Some(Kind::Subagent),
+            _ => None,
+        };
+        evidence.record(kind, format!("session_meta kind {value:?}"));
     }
+    evidence.record_stamps(request, stamps)?;
     evidence.exists |= indexed;
     Ok(())
 }

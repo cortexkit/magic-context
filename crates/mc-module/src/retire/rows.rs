@@ -68,8 +68,8 @@ pub(crate) fn closed_sql(column: &str) -> String {
 
 use cortexkit_role_compaction::read::SessionRef;
 
-/// A chat's role for its agent. A record only: no code decides anything by
-/// it.
+/// A chat's role for its agent. Project removal can erase a delegated chat
+/// with a matching worker or reader preset, but a head only goes through retire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
     /// The agent's own chat.
@@ -96,10 +96,10 @@ pub(crate) struct Row {
 }
 
 /// Record `row`, the agent a chat's Setup names, unless the chat has a
-/// record already. A record is written once and never changed or deleted:
-/// it is the module's own fact of who started the chat, and one that names
-/// another agent than Entorhinal's list keeps the chat stored. Returns
-/// whether a row was added.
+/// record already. The module never changes this record: a stamp that names
+/// another agent than Entorhinal's list keeps the chat stored. Project
+/// removal deletes a matching delegated stamp with its chat. Returns whether
+/// a row was added.
 pub(crate) fn insert(conn: &Connection, row: &Row, now_ms: i64) -> rusqlite::Result<bool> {
     // An empty or blank agent id names no agent, and an empty runner,
     // harness or chat id names no chat: never record them.
@@ -143,6 +143,52 @@ pub(crate) fn stamps(
     )?
     .query_map([session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
     .collect()
+}
+
+/// The role as stored, so an unrecognized role cannot authorize chat.erase.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    pub runner: String,
+    pub harness: String,
+    pub agent_id: String,
+    pub role: String,
+}
+
+impl Stamp {
+    pub(crate) fn read_all(conn: &Connection, session: &str) -> rusqlite::Result<Vec<Self>> {
+        conn.prepare_cached(
+            "SELECT runner, harness, agent_id, role FROM session_agent WHERE session = ?1
+             ORDER BY runner, harness",
+        )?
+        .query_map([session], |row| {
+            Ok(Self {
+                runner: row.get(0)?,
+                harness: row.get(1)?,
+                agent_id: row.get(2)?,
+                role: row.get(3)?,
+            })
+        })?
+        .collect()
+    }
+
+    /// Delete only the delegated stamp that the erase already checked.
+    pub(crate) fn delete_delegated(
+        &self,
+        conn: &Connection,
+        session: &str,
+    ) -> rusqlite::Result<usize> {
+        conn.execute(
+            "DELETE FROM session_agent WHERE session = ?1 AND runner = ?2 AND harness = ?3
+               AND agent_id = ?4 AND role = ?5",
+            params![
+                session,
+                self.runner,
+                self.harness,
+                self.agent_id,
+                Role::Delegated.as_str()
+            ],
+        )
+    }
 }
 
 /// What a retire decided for chat id `session`: its state and agent.
