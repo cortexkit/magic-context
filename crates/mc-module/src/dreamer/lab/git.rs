@@ -407,7 +407,7 @@ fn git_reply(mut text: String, truncated: bool) -> String {
     }
     let cut = crate::tool_output::prefix_end("", &text, footer);
     if cut < text.len() {
-        text.truncate(text[..cut].rfind('\n').map_or(cut, |at| at));
+        text.truncate(text[..cut].rfind('\n').unwrap_or(cut));
     }
     text.push_str(footer);
     text

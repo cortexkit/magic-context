@@ -707,7 +707,7 @@ fn recovery_blocks(
             };
             let block = display_lines(&block);
             let cut = tool_output::prefix_end(&heading, &block, &footer);
-            let cut = block[..cut].rfind('\n').map_or(cut, |at| at);
+            let cut = block[..cut].rfind('\n').unwrap_or(cut);
             body.clear();
             body.push_str(&block[..cut]);
             body.push_str(&notice);
