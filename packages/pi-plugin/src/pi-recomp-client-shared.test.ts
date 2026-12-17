@@ -148,6 +148,8 @@ describe("Pi recomp session abort and teardown", () => {
 			.then(() => {
 				abortReturned = true;
 			});
+		// One microtask: an abort that returned early would have run its .then by now.
+		await Promise.resolve();
 		expect(run.mock.calls[0]?.[0].signal?.aborted).toBe(true);
 		expect(abortReturned).toBe(false);
 		settle.resolve();
