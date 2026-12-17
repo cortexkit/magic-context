@@ -3,6 +3,10 @@
 use super::*;
 use subc_protocol::scope::ParentState;
 
+const RESIDENCE_DEADLINE: Duration = Duration::from_secs(2);
+const RESIDENCE_CACHE_TTL: Duration = Duration::from_secs(30);
+const RESIDENCE_CACHE_CAPACITY: usize = 32;
+
 impl Handler {
     pub(super) fn bind_program(&self, request: &RouteBindRequest) -> BindDecision {
         // Basal carries runs and Prefrontal owns their scopes (Subconscious docs/scopes.md §4a–§4b).
@@ -97,29 +101,35 @@ impl Handler {
                 Some(json!({"tool": call.name, "mode": "codemode"})),
             ));
         }
-        let route = self.resolve_program_chat(stamp).inspect_err(|refusal| {
-            // The caller sees only the code; the reason and the stamp facts
-            // it rests on are what an operator needs to find the gap.
-            let reason = refusal
-                .detail
-                .as_ref()
-                .and_then(|detail| detail.get("reason"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            tracing::warn!(
-                target: "mc_module::transport",
-                reason,
-                tool = call.name.as_str(),
-                run_id = stamp.attributes.run_id.as_deref().unwrap_or(""),
-                agent_id = stamp.attributes.agent_id.as_deref().unwrap_or(""),
-                parent_state = ?stamp.parent_state,
-                parent = ?stamp.parent,
-                owner_authorized = stamp.owner_authorized,
-                delegates = stamp.attributes.delegates,
-                head_scopes = ?self.live_head_scopes(),
-                "ck-mc: codemode call has no usable head chat"
-            );
-        })?;
+        let route = self
+            .resolve_program_chat(stamp)
+            .await
+            .inspect_err(|refusal| {
+                // The caller sees only the code; the reason and the stamp facts
+                // it rests on are what an operator needs to find the gap.
+                let reason = refusal
+                    .detail
+                    .as_ref()
+                    .and_then(|detail| detail.get("reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let ambiguous_routes = (reason == "ambiguous_head")
+                    .then(|| self.live_head_routes(stamp.parent.as_ref()));
+                tracing::warn!(
+                    target: "mc_module::transport",
+                    reason,
+                    tool = call.name.as_str(),
+                    run_id = stamp.attributes.run_id.as_deref().unwrap_or(""),
+                    agent_id = stamp.attributes.agent_id.as_deref().unwrap_or(""),
+                    parent_state = ?stamp.parent_state,
+                    parent = ?stamp.parent,
+                    owner_authorized = stamp.owner_authorized,
+                    delegates = stamp.attributes.delegates,
+                    head_scopes = ?self.live_head_scopes(),
+                    head_routes = ?ambiguous_routes,
+                    "ck-mc: codemode call has no usable head chat"
+                );
+            })?;
         if discovery_op {
             return self.discovery_call(&route, &call, handle).await;
         }
@@ -132,7 +142,7 @@ impl Handler {
         self.session_tool(&route, call, body, arrived).await
     }
 
-    fn resolve_program_chat(&self, stamp: &ScopeStamp) -> Result<Route, Refusal> {
+    async fn resolve_program_chat(&self, stamp: &ScopeStamp) -> Result<Route, Refusal> {
         let parent = match stamp.parent_state {
             Some(ParentState::Linked) => stamp.parent.as_ref(),
             Some(ParentState::Pending) => return Err(codemode_chat_unavailable("parent_pending")),
@@ -140,32 +150,143 @@ impl Handler {
             _ => None,
         }
         .ok_or_else(|| codemode_chat_unavailable("parent_unlinked"))?;
-        let bindings = self.program_routes.lock().expect("program routes");
-        // The link only names a scope. The live head route, at exactly the
-        // stamped epoch, supplies all of the chat's access context.
-        let mut heads = bindings.values().filter_map(|binding| match &binding.kind {
-            ProgramRoute::Head {
-                scope,
-                route,
-                live: true,
-            } if scope == parent => Some(route.as_ref()),
-            _ => None,
-        });
-        let head = heads
-            .next()
-            .ok_or_else(|| codemode_chat_unavailable("no_head_route"))?;
-        if heads.any(|route| route != head) {
-            return Err(codemode_chat_unavailable("ambiguous_head"));
+        let mut heads = Vec::new();
+        {
+            let bindings = self.program_routes.lock().expect("program routes");
+            // The link only names a scope. The live head route, at exactly the
+            // stamped epoch, supplies all of the chat's access context.
+            for route in bindings.values().filter_map(|binding| match &binding.kind {
+                ProgramRoute::Head {
+                    scope,
+                    route,
+                    live: true,
+                } if scope == parent => Some(route.as_ref()),
+                _ => None,
+            }) {
+                if !heads.contains(route) {
+                    heads.push(route.clone());
+                }
+            }
         }
         let agent = stamp
             .attributes
             .agent_id
             .as_deref()
             .filter(|id| !id.is_empty());
-        if agent.is_none() || head.agent_id.as_deref() != agent {
-            return Err(codemode_chat_unavailable("agent_mismatch"));
+        if let [head] = heads.as_slice() {
+            return check_program_agent(head, agent).map(|()| head.clone());
         }
-        Ok(head.clone())
+        let agent = agent.ok_or_else(|| codemode_chat_unavailable("agent_mismatch"))?;
+        // Classic tool routes close when ck-mc restarts and reopen only on the
+        // chat's next direct Magic Context call. Entorhinal's residence record
+        // survives that gap, and also follows harness switches and moves, so it
+        // is the authority when the live route set is absent or ambiguous.
+        let residence = self.residence_route(agent).await?;
+        if heads.is_empty() {
+            return Ok(residence);
+        }
+        // With several live routes, residence only identifies the current chat;
+        // the attested route still supplies its project, workdir and agent.
+        let head = heads
+            .into_iter()
+            .find(|route| route.session == residence.session)
+            .ok_or_else(|| codemode_chat_unavailable("ambiguous_head"))?;
+        check_program_agent(&head, Some(agent)).map(|()| head)
+    }
+
+    async fn residence_route(&self, agent: &str) -> Result<Route, Refusal> {
+        if let Some(route) = self
+            .residence_cache
+            .lock()
+            .expect("codemode residence cache")
+            .get(agent)
+            .filter(|(read_at, _)| read_at.elapsed() < RESIDENCE_CACHE_TTL)
+            .map(|(_, route)| route.clone())
+        {
+            return Ok(route);
+        }
+        // One bounded read performs no retries. Pages, when present, advance by
+        // their cursors under this same deadline rather than starting new waits.
+        let route = tokio::time::timeout(RESIDENCE_DEADLINE, self.read_residence_route(agent))
+            .await
+            .map_err(|_| codemode_chat_unavailable("residence_unavailable"))?
+            .map_err(codemode_chat_unavailable)?;
+        let mut cache = self
+            .residence_cache
+            .lock()
+            .expect("codemode residence cache");
+        cache.retain(|_, (read_at, _)| read_at.elapsed() < RESIDENCE_CACHE_TTL);
+        if cache.len() >= RESIDENCE_CACHE_CAPACITY && !cache.contains_key(agent) {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, (read_at, _))| *read_at)
+                .map(|(agent, _)| agent.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(agent.to_owned(), (Instant::now(), route.clone()));
+        Ok(route)
+    }
+
+    async fn read_residence_route(&self, agent: &str) -> Result<Route, &'static str> {
+        use cortexkit_agent_identity::{AgentSessionsParams, Request};
+
+        let identity = crate::agent_data::resolve::lookup_identity();
+        let client = self.module.runner_client();
+        let mut cursor = None;
+        let mut cursors = HashSet::new();
+        let mut sessions = Vec::new();
+        loop {
+            if !cursors.insert(cursor.clone()) {
+                return Err("residence_unavailable");
+            }
+            let body = serde_json::to_vec(&Request::new(
+                "agent.sessions",
+                AgentSessionsParams::new(agent.to_owned(), cursor, None, Some(true)),
+            ))
+            .expect("agent sessions request is JSON");
+            let Some(Ok(bytes)) = client.entorhinal_call(&identity, body).await else {
+                return Err("residence_unavailable");
+            };
+            let page = decode_agent_sessions(&bytes).ok_or("residence_unavailable")?;
+            sessions.extend(page.sessions);
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let head = select_head(sessions).ok_or("no_head_residence")?;
+        let runner = head
+            .runner
+            .filter(|runner| !runner.is_empty())
+            .ok_or("no_runner")?;
+        let (Some(harness), Some(session)) = (head.harness, head.session) else {
+            return Err("residence_unavailable");
+        };
+        let workdir = head.project_root;
+        let project = if let Some(root) = workdir.as_deref() {
+            match crate::memory_context::read_project(client, &identity, root).await {
+                crate::memory_context::ContextAnswer::Answer(reply) => {
+                    reply.project_id.map(|id| Project {
+                        id,
+                        root: root.to_owned(),
+                    })
+                }
+                crate::memory_context::ContextAnswer::Refused { .. }
+                | crate::memory_context::ContextAnswer::NotAnswering => {
+                    return Err("residence_unavailable");
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Route {
+            session: SessionRef::new(runner, harness, session),
+            project,
+            workdir,
+            agent_id: Some(agent.to_owned()),
+        })
     }
 
     /// The head scopes a program can be linked to right now, for the refusal log.
@@ -182,6 +303,57 @@ impl Handler {
             })
             .collect()
     }
+    /// The differing live routes for an ambiguous parent, for the refusal log.
+    fn live_head_routes(&self, parent: Option<&ScopeParent>) -> Vec<Route> {
+        self.program_routes
+            .lock()
+            .expect("program routes")
+            .values()
+            .filter_map(|binding| match &binding.kind {
+                ProgramRoute::Head {
+                    scope,
+                    route,
+                    live: true,
+                } if Some(scope) == parent => Some(route.as_ref().clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn check_program_agent(head: &Route, agent: Option<&str>) -> Result<(), Refusal> {
+    if agent.is_none() || head.agent_id.as_deref() != agent {
+        return Err(codemode_chat_unavailable("agent_mismatch"));
+    }
+    Ok(())
+}
+
+pub(super) fn decode_agent_sessions(
+    bytes: &[u8],
+) -> Option<cortexkit_agent_identity::AgentSessionsReply> {
+    serde_json::from_slice::<cortexkit_agent_identity::Success<_>>(bytes)
+        .ok()
+        .map(|reply| reply.result)
+}
+
+pub(super) fn select_head(
+    sessions: Vec<cortexkit_agent_identity::AgentSessionRecord>,
+) -> Option<cortexkit_agent_identity::AgentSessionRecord> {
+    use cortexkit_agent_identity::SessionLiveness;
+
+    let heads = sessions
+        .into_iter()
+        .filter(|row| row.role.is_none() && row.ended_at_ms.is_none())
+        .collect::<Vec<_>>();
+    if let Some(active) = heads
+        .iter()
+        .filter(|row| matches!(row.liveness, SessionLiveness::Active))
+        .max_by_key(|row| row.registered_at_ms)
+        .cloned()
+    {
+        return Some(active);
+    }
+    heads.into_iter().max_by_key(|row| row.registered_at_ms)
 }
 
 fn require_program_read(call: &ToolCallRequest) -> Result<(), Refusal> {

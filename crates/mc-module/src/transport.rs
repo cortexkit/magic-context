@@ -493,6 +493,8 @@ pub struct SubcRunnerClient {
     captured_synapse: Option<CapturedSynapse>,
     #[cfg(test)]
     fleet_reply: Option<Mutex<Value>>,
+    #[cfg(test)]
+    test_entorhinal: Option<Arc<codemode_tests::TestEntorhinal>>,
 }
 
 /// ck-mc's connection to the daemon as a consumer, made on first use and
@@ -673,6 +675,8 @@ impl SubcRunnerClient {
             captured_synapse: None,
             #[cfg(test)]
             fleet_reply: None,
+            #[cfg(test)]
+            test_entorhinal: None,
         }
     }
 
@@ -1764,6 +1768,10 @@ impl RunnerClient for SubcRunnerClient {
         body: Vec<u8>,
     ) -> Option<Result<Vec<u8>, crate::client::EntorhinalRefusal>> {
         #[cfg(test)]
+        if let Some(test) = &self.test_entorhinal {
+            return test.call(body).await;
+        }
+        #[cfg(test)]
         if let Some(reply) = &self.fleet_reply {
             assert_eq!(
                 session,
@@ -2292,6 +2300,8 @@ pub struct Handler {
     bound: Mutex<HashMap<u16, Bound>>,
     /// Run routes and the classic head tool routes that can authorize them.
     program_routes: Mutex<HashMap<u16, ProgramBinding>>,
+    /// Recently resolved head residences, keyed by the stamped agent id.
+    residence_cache: Mutex<HashMap<String, (Instant, Route)>>,
     app_bound: Mutex<HashMap<u16, AppCaller>>,
     app_refusals: AppRefusalLog,
     command_bound: Mutex<HashMap<u16, Principal>>,
@@ -3104,6 +3114,7 @@ impl Handler {
             removal_inputs: None,
             bound: Mutex::default(),
             program_routes: Mutex::default(),
+            residence_cache: Mutex::default(),
             app_bound: Mutex::default(),
             app_refusals: AppRefusalLog::default(),
             command_bound: Mutex::default(),

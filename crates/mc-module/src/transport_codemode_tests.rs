@@ -11,6 +11,110 @@ const HISTORY: &str = "The head chat discussed a foxglove migration.";
 const NOTE: &str = "The head chat wants to review staging.";
 const MEMORY: &str = "The head project's quokka build uses the release profile.";
 
+#[derive(Clone, Debug)]
+enum TestEntorhinalAnswer {
+    Reply(Value),
+    Refusal,
+    Pending,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct TestEntorhinal {
+    answers: Mutex<HashMap<String, TestEntorhinalAnswer>>,
+    calls: Mutex<Vec<Value>>,
+}
+
+impl TestEntorhinal {
+    pub(super) async fn call(
+        &self,
+        body: Vec<u8>,
+    ) -> Option<Result<Vec<u8>, crate::client::EntorhinalRefusal>> {
+        let request: Value = serde_json::from_slice(&body).expect("test Entorhinal request");
+        let method = request["method"].as_str().expect("test method").to_owned();
+        self.calls.lock().unwrap().push(request);
+        let answer = self.answers.lock().unwrap().get(&method).cloned();
+        match answer {
+            Some(TestEntorhinalAnswer::Reply(reply)) => {
+                Some(Ok(serde_json::to_vec(&reply).unwrap()))
+            }
+            Some(TestEntorhinalAnswer::Refusal) => Some(Err(crate::client::EntorhinalRefusal {
+                code: "unavailable".into(),
+                message: "test Entorhinal refusal".into(),
+                detail: None,
+            })),
+            Some(TestEntorhinalAnswer::Pending) => std::future::pending().await,
+            None => None,
+        }
+    }
+
+    fn answer(&self, method: &str, reply: Value) {
+        self.answers
+            .lock()
+            .unwrap()
+            .insert(method.into(), TestEntorhinalAnswer::Reply(reply));
+    }
+
+    fn refuse(&self, method: &str) {
+        self.answers
+            .lock()
+            .unwrap()
+            .insert(method.into(), TestEntorhinalAnswer::Refusal);
+    }
+
+    fn pending(&self, method: &str) {
+        self.answers
+            .lock()
+            .unwrap()
+            .insert(method.into(), TestEntorhinalAnswer::Pending);
+    }
+
+    fn calls(&self, method: &str) -> Vec<Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call["method"] == method)
+            .cloned()
+            .collect()
+    }
+}
+
+fn sessions_reply(sessions: Value) -> Value {
+    json!({"result": {
+        "incarnation": "codemode-test",
+        "next_cursor": null,
+        "sessions": sessions,
+    }})
+}
+
+fn residence_row(session: &str, runner: Option<&str>, liveness: &str, registered: i64) -> Value {
+    json!({
+        "runner": runner,
+        "session": session,
+        "harness": "harness-one",
+        "ref_kind": "broca-session",
+        "ref": format!("ref-{session}"),
+        "project_root": "/fixture/head",
+        "registered_at_ms": registered,
+        "ended_at_ms": null,
+        "liveness": liveness,
+        "network": "unknown",
+    })
+}
+
+fn project_reply(project_id: Option<&str>) -> Value {
+    use cortexkit_agent_identity::{ContextProjectReply, ContextStamp, Success, Via};
+    serde_json::to_value(Success::new(ContextProjectReply::new(
+        project_id.map(str::to_owned),
+        None,
+        None,
+        Via::new("root"),
+        None,
+        ContextStamp::new("codemode-test".into(), 1, 0),
+    )))
+    .unwrap()
+}
+
 fn reserved(module: &str) -> Principal {
     Principal::Reserved {
         module_id: module.into(),
@@ -61,6 +165,7 @@ fn run(epoch: u64, state: ParentState, agent: Option<&str>) -> RouteBindRequest 
 struct Fixture {
     _dir: tempfile::TempDir,
     handler: Handler,
+    entorhinal: Arc<TestEntorhinal>,
 }
 
 impl Fixture {
@@ -102,13 +207,19 @@ impl Fixture {
             )).unwrap();
             store
         });
+        let entorhinal = Arc::new(TestEntorhinal::default());
+        client.test_entorhinal = Some(Arc::clone(&entorhinal));
         let handler = Handler::new(Module::new(
             client,
             crate::pass::Settings::default(),
             Some(db),
             store,
         ));
-        Self { _dir: dir, handler }
+        Self {
+            _dir: dir,
+            handler,
+            entorhinal,
+        }
     }
 
     async fn bind(&self, request: &RouteBindRequest) {
@@ -219,16 +330,19 @@ async fn assert_head_discovery(declare_tool_role: bool) {
         r#"{"prompt_surface":{"default":"light"}}"#,
     )
     .unwrap();
-    let client = SubcRunnerClient::new(
+    let entorhinal = Arc::new(TestEntorhinal::default());
+    let mut client = SubcRunnerClient::new(
         dir.path().join("no-daemon"),
         Arc::new(ChildScopes::new("codemode-discovery")),
     );
+    client.test_entorhinal = Some(Arc::clone(&entorhinal));
     let config = crate::config::Config::Files(crate::config::Loader::with_user_path(
         dir.path().join("user.jsonc"),
     ));
     let f = Fixture {
         _dir: dir,
         handler: Handler::new(Module::new(client, config, None, None)),
+        entorhinal,
     };
 
     let mut chat = head(HEAD, 1, HEAD_CHAT, Some(AGENT));
@@ -262,9 +376,11 @@ async fn assert_head_discovery(declare_tool_role: bool) {
         );
     }
     f.handler.on_route_gone(&chat.handle).await;
+    f.entorhinal
+        .answer("agent.sessions", sessions_reply(json!([])));
     let error = f.call(RUN, TOOL_CATALOG, catalog).await.unwrap_err();
     assert_eq!(error.code, "codemode_chat_unavailable");
-    assert_eq!(error.detail, Some(json!({"reason":"no_head_route"})));
+    assert_eq!(error.detail, Some(json!({"reason":"no_head_residence"})));
 }
 
 #[tokio::test]
@@ -290,6 +406,224 @@ fn sample(name: &str, request: Value, response: Value) {
     .unwrap();
 }
 
+fn decode_sample_pages(bytes: &str) -> Vec<cortexkit_agent_identity::AgentSessionsReply> {
+    let records: Vec<Value> = serde_json::from_str(bytes).unwrap();
+    records
+        .iter()
+        .filter(|record| record["request"]["method"] == "agent.sessions")
+        .map(|record| {
+            let reply = serde_json::to_vec(&record["reply"]).unwrap();
+            codemode::decode_agent_sessions(&reply).expect("staged agent.sessions reply decodes")
+        })
+        .collect()
+}
+
+#[test]
+fn staged_agent_session_samples_decode_with_the_production_reader() {
+    let runners = decode_sample_pages(include_str!(
+        "../testdata/agent-sessions-v1.22/sessions-head-runners.json"
+    ));
+    assert_eq!(runners.len(), 2);
+    assert!(runners[0].sessions[0].runner.is_none());
+    assert!(runners[0]
+        .sessions
+        .iter()
+        .any(|row| row.runner.as_deref() == Some("thalamus-harness")));
+
+    let roles = decode_sample_pages(include_str!(
+        "../testdata/agent-sessions-v1.22/sessions-open-roles.json"
+    ));
+    assert_eq!(roles.len(), 1);
+    let head = codemode::select_head(roles.into_iter().next().unwrap().sessions).unwrap();
+    assert_eq!(head.session.as_deref(), Some("roles-head"));
+
+    let open = decode_sample_pages(include_str!(
+        "../testdata/agent-sessions-v1.22/sessions-open.json"
+    ));
+    assert_eq!(open.len(), 2);
+    assert!(open[0].next_cursor.is_some());
+    assert!(open[1].next_cursor.is_none());
+    let head =
+        codemode::select_head(open.into_iter().flat_map(|page| page.sessions).collect()).unwrap();
+    assert_eq!(head.session.as_deref(), Some("broca-live"));
+}
+
+#[test]
+fn residence_prefers_the_newest_active_head_then_the_newest_open_head() {
+    let records = |rows: Value| {
+        codemode::decode_agent_sessions(&serde_json::to_vec(&sessions_reply(rows)).unwrap())
+            .unwrap()
+            .sessions
+    };
+    let active = codemode::select_head(records(json!([
+        residence_row("older", Some("runner-one"), "active", 10),
+        residence_row("newer", Some("runner-one"), "active", 20),
+        residence_row("newest-unknown", Some("runner-one"), "unknown", 30),
+    ])))
+    .unwrap();
+    assert_eq!(active.session.as_deref(), Some("newer"));
+
+    let open = codemode::select_head(records(json!([
+        residence_row("older", Some("runner-one"), "unknown", 10),
+        residence_row("newer", Some("runner-one"), "gone", 20),
+    ])))
+    .unwrap();
+    assert_eq!(open.session.as_deref(), Some("newer"));
+}
+
+#[tokio::test]
+async fn residence_recovers_a_head_without_a_live_route_and_caches_the_route() {
+    let f = Fixture::open(true);
+    f.entorhinal.answer(
+        "agent.sessions",
+        sessions_reply(json!([residence_row(
+            HEAD_CHAT,
+            Some("runner-one"),
+            "active",
+            10
+        ),])),
+    );
+    f.entorhinal
+        .answer("context.project", project_reply(Some(PROJECT)));
+    f.bind(&run(1, ParentState::Linked, Some(AGENT))).await;
+
+    for _ in 0..2 {
+        let reply = f
+            .call(
+                RUN,
+                "ctx_search",
+                json!({"query": "quokka build", "sources": ["memory"]}),
+            )
+            .await
+            .unwrap();
+        assert_ne!(reply["isError"], true, "{reply}");
+        assert!(reply["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(MEMORY));
+    }
+    let sessions = f.entorhinal.calls("agent.sessions");
+    assert_eq!(sessions.len(), 1, "the second read uses the cached route");
+    assert_eq!(
+        sessions[0]["params"],
+        json!({"agent_id": AGENT, "open": true})
+    );
+    let projects = f.entorhinal.calls("context.project");
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0]["params"], json!({"folder": "/fixture/head"}));
+}
+
+#[tokio::test]
+async fn residence_head_without_a_runner_is_refused() {
+    let f = Fixture::new();
+    f.entorhinal.answer(
+        "agent.sessions",
+        sessions_reply(json!([residence_row(HEAD_CHAT, None, "active", 10),])),
+    );
+    f.bind(&run(1, ParentState::Linked, Some(AGENT))).await;
+    let error = f
+        .call(RUN, "ctx_search", json!({"query": "fixture"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "codemode_chat_unavailable");
+    assert_eq!(error.detail, Some(json!({"reason": "no_runner"})));
+    assert!(f.entorhinal.calls("context.project").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn residence_refusal_and_timeout_are_unavailable() {
+    for pending in [false, true] {
+        let f = Fixture::new();
+        if pending {
+            f.entorhinal.pending("agent.sessions");
+        } else {
+            f.entorhinal.refuse("agent.sessions");
+        }
+        f.bind(&run(1, ParentState::Linked, Some(AGENT))).await;
+        let error = f
+            .call(RUN, "ctx_search", json!({"query": "fixture"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "codemode_chat_unavailable");
+        assert_eq!(
+            error.detail,
+            Some(json!({"reason": "residence_unavailable"}))
+        );
+    }
+}
+
+#[tokio::test]
+async fn residence_project_refusal_is_unavailable() {
+    let f = Fixture::new();
+    f.entorhinal.answer(
+        "agent.sessions",
+        sessions_reply(json!([residence_row(
+            HEAD_CHAT,
+            Some("runner-one"),
+            "active",
+            10
+        )])),
+    );
+    f.entorhinal.refuse("context.project");
+    f.bind(&run(1, ParentState::Linked, Some(AGENT))).await;
+    let error = f
+        .call(RUN, "ctx_search", json!({"query": "fixture"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "codemode_chat_unavailable");
+    assert_eq!(
+        error.detail,
+        Some(json!({"reason": "residence_unavailable"}))
+    );
+}
+
+#[tokio::test]
+async fn residence_selects_one_of_the_ambiguous_live_routes() {
+    let f = Fixture::open(true);
+    f.bind(&head(HEAD, 1, HEAD_CHAT, Some(AGENT))).await;
+    f.bind(&head(HEAD + 2, 1, "session-two", Some(AGENT))).await;
+    f.entorhinal.answer(
+        "agent.sessions",
+        sessions_reply(json!([residence_row(
+            HEAD_CHAT,
+            Some("runner-one"),
+            "active",
+            10
+        ),])),
+    );
+    f.entorhinal
+        .answer("context.project", project_reply(Some(PROJECT)));
+    f.bind(&run(1, ParentState::Linked, Some(AGENT))).await;
+    let reply = f
+        .call(
+            RUN,
+            "ctx_search",
+            json!({"query": "quokka build", "sources": ["memory"]}),
+        )
+        .await
+        .unwrap();
+    assert_ne!(reply["isError"], true, "{reply}");
+    assert!(reply["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(MEMORY));
+}
+
+#[tokio::test]
+async fn a_live_head_route_never_reads_residence() {
+    let f = Fixture::open(true);
+    f.bind(&head(HEAD, 1, HEAD_CHAT, Some(AGENT))).await;
+    f.bind(&run(1, ParentState::Linked, Some(AGENT))).await;
+    f.call(
+        RUN,
+        "ctx_search",
+        json!({"query": "quokka build", "sources": ["memory"]}),
+    )
+    .await
+    .unwrap();
+    assert!(f.entorhinal.calls.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn refuses_tools_without_codemode() {
     let f = Fixture::new();
@@ -306,12 +640,14 @@ async fn refuses_tools_without_codemode() {
 #[tokio::test]
 async fn refuses_run_without_a_matching_live_head_route() {
     let f = Fixture::new();
+    f.entorhinal
+        .answer("agent.sessions", sessions_reply(json!([])));
     f.bind(&run(1, ParentState::Linked, Some(AGENT))).await;
     f.refusal(
         "no-head-route",
         "ctx_search",
         "codemode_chat_unavailable",
-        json!({"reason": "no_head_route"}),
+        json!({"reason": "no_head_residence"}),
     )
     .await;
     f.bind(&head(HEAD, 2, "session-two", Some(AGENT))).await;
@@ -319,7 +655,7 @@ async fn refuses_run_without_a_matching_live_head_route() {
         "old-parent-epoch",
         "ctx_search",
         "codemode_chat_unavailable",
-        json!({"reason": "no_head_route"}),
+        json!({"reason": "no_head_residence"}),
     )
     .await;
     f.bind(&run(2, ParentState::Linked, Some(AGENT))).await;
@@ -377,19 +713,48 @@ async fn refuses_two_sessions_under_one_head_epoch() {
     let f = Fixture::new();
     f.bind(&head(HEAD, 1, "session-one", Some(AGENT))).await;
     f.bind(&head(HEAD + 2, 1, "session-two", Some(AGENT))).await;
+    f.entorhinal.answer(
+        "agent.sessions",
+        sessions_reply(json!([residence_row(
+            "session-three",
+            Some("runner-one"),
+            "active",
+            10
+        ),])),
+    );
+    f.entorhinal
+        .answer("context.project", project_reply(Some(PROJECT)));
     f.bind(&run(1, ParentState::Linked, Some(AGENT))).await;
-    f.refusal(
-        "ambiguous-head",
+    let (result, logs) = crate::test_log::logged_async(f.call(
+        RUN,
         "ctx_search",
-        "codemode_chat_unavailable",
-        json!({"reason": "ambiguous_head"}),
-    )
+        json!({"query": "fixture", "agent_id": AGENT}),
+    ))
     .await;
+    let error = result.unwrap_err();
+    assert_eq!(error.code, "codemode_chat_unavailable");
+    assert_eq!(error.detail, Some(json!({"reason": "ambiguous_head"})));
+    let warning = logs
+        .lines()
+        .find(|line| line.contains("ck-mc: codemode call has no usable head chat"))
+        .unwrap();
+    for field in [
+        "head_routes",
+        "session-one",
+        "session-two",
+        "project-one",
+        "/fixture/head",
+        "agent-one",
+    ] {
+        assert!(warning.contains(field), "{warning} missing {field}");
+    }
 }
 
 #[tokio::test]
 async fn refuses_new_calls_after_the_head_route_closes() {
     let f = Fixture::new();
+    f.entorhinal
+        .answer("agent.sessions", sessions_reply(json!([])));
     let head = head(HEAD, 1, "session-one", Some(AGENT));
     f.bind(&run(1, ParentState::Linked, Some(AGENT))).await;
     let decision = f.handler.on_bind(&head).await;
@@ -401,7 +766,7 @@ async fn refuses_new_calls_after_the_head_route_closes() {
         "head-route-before-ack",
         "ctx_search",
         "codemode_chat_unavailable",
-        json!({"reason": "no_head_route"}),
+        json!({"reason": "no_head_residence"}),
     )
     .await;
     f.handler.on_bound(&head.handle).await;
@@ -414,7 +779,7 @@ async fn refuses_new_calls_after_the_head_route_closes() {
         "head-route-closed",
         "ctx_search",
         "codemode_chat_unavailable",
-        json!({"reason": "no_head_route"}),
+        json!({"reason": "no_head_residence"}),
     )
     .await;
 }
