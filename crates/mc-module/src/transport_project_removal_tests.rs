@@ -562,6 +562,42 @@ async fn removal_handler_samples() {
         "status":"done", "deleted":2, "kept_changed":1, "tombstones_sent":1, "not_sent":1}])
     );
     files.insert("status-not-sent.json", reply);
+    // Another computer issued this removal; the shared group covers this one,
+    // whose tombstones have arrived.
+    let id = "55555555555555555555555555555555";
+    fixture.context().execute_batch(&format!(
+        "INSERT INTO project_removal_tombstones (removal_id, computer, global_id, row_kind, subject, state)
+         VALUES ('{id}','{COMPUTER}','sample.r1','memory','sample','applied'),
+                ('{id}','{COMPUTER}','sample.r2','memory','sample','applied'),
+                ('{id}','{COMPUTER}','sample.r3','observation','sample','kept');"
+    )).unwrap();
+    handler
+        .removal_inputs
+        .as_ref()
+        .unwrap()
+        .receipts
+        .lock()
+        .unwrap()
+        .insert(
+            id.into(),
+            vec![ReceiptEntry {
+                component: crate::MODULE_ID.into(),
+                computer: "ffffffffffffffffffffffffffffffff".into(),
+                review_digest: digest.into(),
+                shared_with: vec!["ffffffffffffffffffffffffffffffff".into(), COMPUTER.into()],
+                groups: vec![Selection {
+                    group: "memories_shared".into(),
+                    scope: Scope::AllComputers,
+                }],
+            }],
+        );
+    let reply = status_reply(&handler, &caller, id).await;
+    assert_eq!(
+        reply["result"]["groups"],
+        json!([{"group":"memories_shared", "scope":"all_computers",
+        "status":"received", "deleted":2, "kept_changed":1}])
+    );
+    files.insert("status-received.json", reply);
     let phone = bound_caller(&handler, bind(management(), callosum(), PHONE)).await;
     for (name, caller, project) in [
         ("review-malformed-project-id.json", &caller, "pj-"),
