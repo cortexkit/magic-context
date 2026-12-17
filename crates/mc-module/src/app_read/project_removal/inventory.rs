@@ -3,6 +3,7 @@
 
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, Row};
+use std::collections::HashSet;
 
 use super::{json, Chat, Digest, Group, Item, Scope, Sha256, Value};
 use crate::retire::tables::{self, Scope as ChatScope};
@@ -161,14 +162,60 @@ fn read_chats(
     project: &str,
     group: &mut Group,
 ) -> rusqlite::Result<()> {
-    let mut chats = context.prepare(
-        "SELECT harness, session_id FROM session_projects WHERE project_path = ?1 ORDER BY harness, session_id",
-    )?.query_map([project], |row| Ok(Chat { harness: row.get(0)?, session_id: row.get(1)?, runner: None }))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let clean_slate = crate::preset::HistorySource::is_clean_slate("p");
+    let mut project_chats = context.prepare(&format!(
+        "SELECT p.harness, p.session_id, {clean_slate}
+           FROM session_projects p WHERE p.project_path = ?1 ORDER BY p.harness, p.session_id"
+    ))?;
+    let mut candidates = project_chats.query([project])?;
+    let mut chats = Vec::new();
+    let mut excluded_ids = HashSet::new();
+    let mut state = sessions
+        .map(|sessions| {
+            sessions.prepare(
+                "SELECT CASE WHEN COUNT(DISTINCT runner) = 1 THEN NULLIF(MIN(runner), '') END,
+                COALESCE(MAX(non_head), 0)
+           FROM (
+               SELECT runner, json_extract(state, '$.preset') <> 'head' AS non_head
+                 FROM sessions WHERE harness = ?1 AND session = ?2
+               UNION ALL
+               SELECT runner, 0 FROM memory_contexts WHERE harness = ?1 AND session = ?2
+           )",
+            )
+        })
+        .transpose()?;
+    while let Some(row) = candidates.next()? {
+        let (harness, session_id, clean_slate) = (row.get(0)?, row.get(1)?, row.get::<_, bool>(2)?);
+        let (runner, non_head) = match &mut state {
+            Some(state) => state.query_row(params![harness, session_id], |row| {
+                Ok((row.get(0)?, row.get::<_, bool>(1)?))
+            })?,
+            None => (None, false),
+        };
+        // Desktop gets quick sessions from Prefrontal, which owns runner chat
+        // deletion, even if ck-mc only has their clean-slate marker. A saved
+        // non-head preset also excludes the chat; a missing preset alone doesn't.
+        if clean_slate || non_head {
+            excluded_ids.insert(session_id);
+        } else {
+            chats.push(Chat {
+                harness,
+                session_id,
+                runner,
+            });
+        }
+    }
     if chats.is_empty() {
         return Ok(());
     }
     group.counts.insert("chats", chats.len());
+    let keys = json!({
+        "project": project,
+        "pairs": chats.iter().map(|chat| (&chat.harness, &chat.session_id)).collect::<Vec<_>>(),
+        "ids": chats.iter().map(|chat| &chat.session_id)
+            .filter(|&id| !excluded_ids.contains(id)).collect::<Vec<_>>(),
+    })
+    .to_string();
 
     for table in tables::DELETED {
         let count = match table.name {
@@ -200,7 +247,7 @@ fn read_chats(
                 in_publication()
             ),
         };
-        scan(context, table.name, &selection, project, group, count)?;
+        scan(context, table.name, &selection, &keys, group, count)?;
     }
     for (table, selection) in [
         ("session_agent", chat_pair("r.harness", "r.session")),
@@ -211,41 +258,23 @@ fn read_chats(
         ),
         ("rescore_items", chat_id("r.target_session_id")),
     ] {
-        scan(context, table, &selection, project, group, None)?;
+        scan(context, table, &selection, &keys, group, None)?;
     }
 
     if let Some(sessions) = sessions {
-        let keys = json!(chats
-            .iter()
-            .map(|chat| (&chat.harness, &chat.session_id))
-            .collect::<Vec<_>>())
-        .to_string();
-        let belongs = "EXISTS (SELECT 1 FROM json_each(?1) k WHERE r.harness = k.value ->> 0 AND r.session = k.value ->> 1)";
+        let belongs = chat_pair("r.harness", "r.session");
         for &(_, table, _) in tables::DELETED_ELSEWHERE
             .iter()
             .filter(|(store, _, _)| *store == "sessions")
         {
-            let selection = if table == "state_texts" {
-                "r.id IN (SELECT r.id FROM state_text_refs r WHERE EXISTS (SELECT 1 FROM json_each(?1) k
-                                WHERE r.harness = k.value ->> 0 AND r.session = k.value ->> 1))
-                 AND r.id NOT IN (SELECT r.id FROM state_text_refs r WHERE NOT EXISTS (SELECT 1 FROM json_each(?1) k
-                                WHERE r.harness = k.value ->> 0 AND r.session = k.value ->> 1))"
+            if table == "state_texts" {
+                let selection = format!(
+                    "r.id IN (SELECT r.id FROM state_text_refs r WHERE {belongs})
+                     AND r.id NOT IN (SELECT r.id FROM state_text_refs r WHERE NOT ({belongs}))"
+                );
+                scan(sessions, table, &selection, &keys, group, None)?;
             } else {
-                belongs
-            };
-            scan(sessions, table, selection, &keys, group, None)?;
-        }
-        let mut runners = sessions.prepare(
-            "SELECT runner FROM sessions WHERE harness = ?1 AND session = ?2
-             UNION SELECT runner FROM memory_contexts WHERE harness = ?1 AND session = ?2",
-        )?;
-        for chat in &mut chats {
-            let mut rows = runners.query(params![chat.harness, chat.session_id])?;
-            if let Some(row) = rows.next()? {
-                let runner: String = row.get(0)?;
-                if !runner.is_empty() && rows.next()?.is_none() {
-                    chat.runner = Some(runner);
-                }
+                scan(sessions, table, &belongs, &keys, group, None)?;
             }
         }
     }
@@ -261,15 +290,15 @@ fn in_publication() -> String {
 }
 
 fn chat_pair(harness: &str, id: &str) -> String {
-    format!("EXISTS (SELECT 1 FROM session_projects p WHERE p.project_path = ?1 AND p.harness = {harness} AND p.session_id = {id})")
+    format!("({harness}, {id}) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?1, '$.pairs'))")
 }
 
 fn chat_id(id: &str) -> String {
-    // Older tables key by session id alone. If that id is also mapped to
-    // another project, there is no evidence that the ambiguous row is ours.
+    // Older tables key by session id alone. The ids already omit collisions
+    // with excluded chats; a collision with another project is ambiguous too.
     format!(
-        "{id} IN (SELECT p.session_id FROM session_projects p WHERE p.project_path = ?1)
-          AND {id} NOT IN (SELECT p.session_id FROM session_projects p WHERE p.project_path <> ?1)"
+        "{id} IN (SELECT value FROM json_each(?1, '$.ids'))
+          AND {id} NOT IN (SELECT p.session_id FROM session_projects p WHERE p.project_path <> (?1 ->> 'project'))"
     )
 }
 

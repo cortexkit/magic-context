@@ -23,15 +23,43 @@ fn removal_handler(fixture: &Fixture, sharing: State) -> Handler {
 
 fn removal_fixture() -> Fixture {
     let fixture = Fixture::new();
-    fixture.context().execute_batch(&format!(
+    let context = fixture.context();
+    let store = crate::store::Store::open(&fixture.dir.path().join("sessions.db")).unwrap();
+    for (session, preset) in [("quick", "session"), ("unknown", "future-preset")] {
+        store
+            .save(
+                &SessionRef::new("thalamus-harness", "opencode2", session),
+                &crate::store::Durable {
+                    preset: Some(preset.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    context.execute_batch(&format!(
         "UPDATE replica_state SET stream_seq = 42 WHERE id = 1;
          UPDATE memories SET global_id = 'portable.m2', revision = 4 WHERE id =
               (SELECT MIN(id) FROM memories WHERE level = 'project' AND owner_id = '{PROJECT}');
          INSERT INTO session_projects(session_id, harness, project_path, updated_at) VALUES
              ('s', 'opencode2', '{PROJECT}', 1), ('legacy', 'opencode', '{PROJECT}', 1),
+             ('s-worker', 'opencode2', '{PROJECT}', 1), ('s-reader', 'pi', '{PROJECT}', 1),
+             ('quick', 'opencode2', '{PROJECT}', 1), ('unknown', 'opencode2', '{PROJECT}', 1),
+             ('quick-marker-only', 'opencode2', '{PROJECT}', 1),
              ('outside', 'pi', 'pj-outside', 1);
+         INSERT INTO session_meta (harness, session_id, is_subagent) VALUES
+             ('opencode2', 'quick-marker-only', {clean_slate}), ('opencode', 'legacy', 1);
+         INSERT INTO compartments (session_id, sequence, start_message, end_message,
+             start_message_id, end_message_id, title, content, p1, p2, p3, p4, importance,
+             created_at, harness)
+             SELECT session_id, 1, 1, 1, 'm1', 'm1', 'Earlier work', 'Summary', 'detail', 'short',
+                    'tiny', 'cue', 70, 40, harness
+               FROM session_projects WHERE project_path = '{PROJECT}' AND session_id <> 's';
+         INSERT INTO notes (type, status, content, harness, session_id, project_path, created_at, updated_at)
+             SELECT 'session', 'active', 'A note.', harness, session_id, project_path, 1, 1
+               FROM session_projects WHERE project_path = '{PROJECT}' AND session_id <> 's';
          INSERT INTO primers(project_path, question, answer, created_at, updated_at, last_observed_at)
-             VALUES ('{PROJECT}', 'How?', 'Like this.', 1, 1, 1);"
+             VALUES ('{PROJECT}', 'How?', 'Like this.', 1, 1, 1);",
+        clean_slate = crate::preset::HistorySource::CleanSlate.column_value(),
     )).unwrap();
     fixture
 }
@@ -116,7 +144,7 @@ async fn removal_review_splits_global_ids_and_digests_the_shared_revisions() {
 }
 
 #[tokio::test]
-async fn removal_review_lists_only_the_projects_chats_without_guessing_runner() {
+async fn removal_review_lists_and_keeps_only_head_and_presetless_chats() {
     let fixture = removal_fixture();
     let handler = removal_handler(&fixture, State::On);
     let caller = desktop(&handler).await;
@@ -128,7 +156,36 @@ async fn removal_review_lists_only_the_projects_chats_without_guessing_runner() 
             {"harness":"opencode2", "session_id":"s", "runner":"thalamus-harness"}
         ])
     );
-    assert_eq!(group(&answer["result"], "chats")["counts"]["chats"], 2);
+    assert_eq!(
+        group(&answer["result"], "chats")["counts"],
+        json!({"chats": 2, "summaries": 2, "notes_in_chats": 3})
+    );
+
+    let kept: String = fixture
+        .context()
+        .query_row(
+            "SELECT groups_json FROM project_removal_reviews WHERE review_digest = ?1",
+            [answer["result"]["review_digest"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let kept = json!({"groups": serde_json::from_str::<Value>(&kept).unwrap()});
+    let items = group(&kept, "chats")["items"].as_array().unwrap();
+    let ids = |kind: &str| {
+        items
+            .iter()
+            .filter(|item| item["kind"] == kind)
+            .map(|item| item["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids("compartment_history_versions"),
+        [json!("legacy"), json!("s")]
+    );
+    assert_eq!(
+        ids("sessions"),
+        [json!(["thalamus-harness", "opencode2", "s"])]
+    );
 }
 
 #[tokio::test]
