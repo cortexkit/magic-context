@@ -1,4 +1,5 @@
 use super::*;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -37,10 +38,22 @@ pub(crate) struct Endpoint {
     task: tokio::task::JoinHandle<()>,
 }
 
+fn endpoint_url(addr: SocketAddr) -> String {
+    // The circuit breaker keeps state by URL after the listener closes, and
+    // the kernel can give a new listener the same port.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("http://{addr}/v1/fixture-{id}")
+}
+
 impl Endpoint {
     pub(crate) async fn hanging() -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        Self::serve(listener)
+    }
+
+    fn serve(listener: tokio::net::TcpListener) -> Self {
+        let url = endpoint_url(listener.local_addr().unwrap());
         let connections = Arc::new(AtomicUsize::new(0));
         let reply: Arc<Mutex<Reply>> = Arc::default();
         let responses = reply.clone();
@@ -113,6 +126,31 @@ impl Drop for Endpoint {
 }
 
 const VALID: &str = r#"{"model":"test-model","data":[{"embedding":[1,0]}]}"#;
+
+#[tokio::test(start_paused = true)]
+async fn reused_loopback_port_does_not_inherit_the_previous_fixtures_open_circuit() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Reserve the address throughout to force reuse without racing the kernel
+    // for a free port. Leave behind the state of a fixture that opened its circuit.
+    let old_url = endpoint_url(listener.local_addr().unwrap());
+    let old_circuit = Circuit::for_endpoint(&old_url);
+    for _ in 0..3 {
+        Attempt::claim(&old_circuit).unwrap().failure();
+    }
+    assert!(Attempt::claim(&old_circuit).is_none());
+    drop(old_circuit);
+
+    let server = Endpoint::serve(listener);
+    server.respond(200, VALID, false);
+    let provider = server.provider();
+    let result = without_auto_advance(
+        "HTTP to a new fixture on a reused port",
+        provider.embed_search_query_traced("query"),
+    )
+    .await;
+    assert_eq!(result, (Some(vec![1.0, 0.0]), "ok"));
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+}
 
 #[tokio::test(start_paused = true)]
 async fn three_serial_hangs_open_the_circuit_across_provider_reconstruction() {
