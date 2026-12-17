@@ -6725,6 +6725,7 @@ struct MemoryMutationTarget {
     project_path: String,
     category: Option<String>,
     status: Option<String>,
+    expires_at: Option<i64>,
 }
 
 fn lookup_memory_mutation_target(
@@ -6732,13 +6733,14 @@ fn lookup_memory_mutation_target(
     memory_id: i64,
 ) -> Result<MemoryMutationTarget, rusqlite::Error> {
     conn.query_row(
-        "SELECT project_path, category, status FROM memories WHERE id = ?1",
+        "SELECT project_path, category, status, expires_at FROM memories WHERE id = ?1",
         params![memory_id],
         |row| {
             Ok(MemoryMutationTarget {
                 project_path: row.get(0)?,
                 category: row.get(1)?,
                 status: row.get(2)?,
+                expires_at: row.get(3)?,
             })
         },
     )
@@ -6754,7 +6756,8 @@ fn fetch_memory_mutation_targets(
 
     let placeholders = memory_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let sql = format!(
-        "SELECT id, project_path, category, status FROM memories WHERE id IN ({placeholders})"
+        "SELECT id, project_path, category, status, expires_at \
+         FROM memories WHERE id IN ({placeholders})"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(memory_ids.iter()), |row| {
@@ -6764,11 +6767,26 @@ fn fetch_memory_mutation_targets(
                 project_path: row.get(1)?,
                 category: row.get(2)?,
                 status: row.get(3)?,
+                expires_at: row.get(4)?,
             },
         ))
     })?;
 
     rows.collect::<Result<HashMap<_, _>, _>>()
+}
+
+/// Changing a memory's status can retire its expiry date. Making a memory
+/// permanent drops the deadline (that is what permanent means, and the read
+/// predicate excludes expired rows even when they are permanent); restoring an
+/// already expired memory to `active` drops it too, or the restore would leave
+/// the row out of injection. A future expiry on a memory that becomes `active`
+/// stays: it is the memory's normal lifetime.
+fn status_change_clears_expiry(new_status: &str, expires_at: Option<i64>, now_ms: i64) -> bool {
+    match new_status {
+        "permanent" => expires_at.is_some(),
+        "active" => expires_at.is_some_and(|deadline| deadline <= now_ms),
+        _ => false,
+    }
 }
 
 fn fetch_memory_project_paths_in_tx(
@@ -6991,7 +7009,13 @@ pub fn update_memory_status(
     // archived-origin left active<->permanent invalidating nothing.
     let prior_status = target.status.as_deref();
     let into_injectable = new_status == "active" || new_status == "permanent";
-    let needs_epoch_bump = into_injectable && prior_status != Some(new_status);
+    // Read the clock once: the expiry decision, the row's updated_at and the
+    // deadline comparison must agree, and the comparison must match the read
+    // predicate (`expires_at IS NULL OR expires_at > now`).
+    let now = now_millis();
+    let was_expired = target.expires_at.is_some_and(|deadline| deadline <= now);
+    let clears_expiry = status_change_clears_expiry(new_status, target.expires_at, now);
+    let needs_epoch_bump = into_injectable && (prior_status != Some(new_status) || was_expired);
     let project_identity = if needs_epoch_bump {
         Some(normalize_stored_project_path(&target.project_path))
     } else {
@@ -7002,10 +7026,12 @@ pub fn update_memory_status(
     // Phase B: re-check the target row, mutate, and queue/bump in one tx.
     let tx = crate::writer_diagnostics::begin(conn, concat!(file!(), ":", line!()))?;
     verify_memory_project_path_unchanged(&tx, memory_id, &target.project_path)?;
-    tx.execute(
-        "UPDATE memories SET status = ?1, updated_at = ?2 WHERE id = ?3",
-        params![new_status, now_millis(), memory_id],
-    )?;
+    let sql = if clears_expiry {
+        "UPDATE memories SET status = ?1, updated_at = ?2, expires_at = NULL WHERE id = ?3"
+    } else {
+        "UPDATE memories SET status = ?1, updated_at = ?2 WHERE id = ?3"
+    };
+    tx.execute(sql, params![new_status, now, memory_id])?;
     // Resolve workspace fan-out INSIDE the write transaction so a concurrent
     // add-member committing between Phase A and here can't leave a new member's
     // epoch un-bumped (it would then miss this restored memory).
@@ -7240,15 +7266,27 @@ pub fn bulk_update_memory_status(
         .collect();
     // Both `active` and `permanent` re-enter the m[0] baseline, so a bulk
     // status change INTO either counts as a restore for epoch-bump purposes
-    // (matches update_memory_status). Only bump for rows whose status ACTUALLY
-    // changes — a no-op (already in new_status) must not bust the epoch and
-    // force a needless m[0]/m[1] rematerialization (mirrors the single-row
-    // `prior_status != Some(new_status)` gate).
+    // (matches update_memory_status). Only bump for rows that ACTUALLY change:
+    // a different status, or an expired deadline that this call retires and so
+    // brings the row back into injection. A no-op (already in new_status with
+    // no expired deadline) must not bust the epoch and force a needless
+    // m[0]/m[1] rematerialization.
     let is_restore = new_status == "active" || new_status == "permanent";
     let is_archive = new_status == "archived";
+    // Read the clock once: the expiry decision, the rows' updated_at and the
+    // changed-path gate must all agree on it.
+    let now = now_millis();
+    let clear_expiry_ids: Vec<i64> = phase_a_targets
+        .iter()
+        .filter(|(_, target)| status_change_clears_expiry(new_status, target.expires_at, now))
+        .map(|(id, _)| *id)
+        .collect();
     let changed_paths: HashMap<i64, String> = phase_a_targets
         .iter()
-        .filter(|(_, target)| target.status.as_deref() != Some(new_status))
+        .filter(|(_, target)| {
+            target.status.as_deref() != Some(new_status)
+                || (is_restore && target.expires_at.is_some_and(|deadline| deadline <= now))
+        })
         .map(|(id, target)| (*id, target.project_path.clone()))
         .collect();
     let phase_a_identities = if is_restore {
@@ -7260,7 +7298,6 @@ pub fn bulk_update_memory_status(
     let placeholders = memory_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let sql =
         format!("UPDATE memories SET status = ?, updated_at = ? WHERE id IN ({placeholders})");
-    let now = now_millis();
 
     // Phase B: bulk re-verify, bulk update, then queue per archive or bump per restore.
     let tx = crate::writer_diagnostics::begin(conn, concat!(file!(), ":", line!()))?;
@@ -7275,6 +7312,21 @@ pub fn bulk_update_memory_status(
         }
         tx.execute(&sql, params_from_iter(params_vec))?
     };
+    // Retire the deadlines this call makes obsolete. The decision comes from
+    // the same Phase A snapshot and `now` as the epoch gate above, so a row is
+    // never cleared without its path being bumped when that changes what
+    // injects.
+    if !clear_expiry_ids.is_empty() {
+        let clear_placeholders = clear_expiry_ids
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
+        tx.execute(
+            &format!("UPDATE memories SET expires_at = NULL WHERE id IN ({clear_placeholders})"),
+            params_from_iter(clear_expiry_ids.iter()),
+        )?;
+    }
     // Resolve workspace fan-out INSIDE the write transaction (same TOCTOU fix as
     // update_memory_status): a concurrent add-member must not slip a new member
     // in with a stale epoch between Phase A and the bump.

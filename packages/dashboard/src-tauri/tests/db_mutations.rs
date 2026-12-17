@@ -119,6 +119,37 @@ fn insert_memory(conn: &Connection, project_path: &str, status: &str) -> i64 {
     conn.last_insert_rowid()
 }
 
+/// A deadline in the past relative to the wall clock the status changes read.
+const EXPIRED: i64 = 1;
+/// A deadline far enough ahead that no test run reaches it.
+const FUTURE: i64 = 9_999_999_999_999;
+
+fn set_expires_at(conn: &Connection, id: i64, expires_at: Option<i64>) {
+    conn.execute(
+        "UPDATE memories SET expires_at = ?1 WHERE id = ?2",
+        params![expires_at, id],
+    )
+    .expect("set expires_at");
+}
+
+fn expires_at(conn: &Connection, id: i64) -> Option<i64> {
+    conn.query_row(
+        "SELECT expires_at FROM memories WHERE id = ?1",
+        params![id],
+        |row| row.get(0),
+    )
+    .expect("expires_at")
+}
+
+fn memory_status(conn: &Connection, id: i64) -> String {
+    conn.query_row(
+        "SELECT status FROM memories WHERE id = ?1",
+        params![id],
+        |row| row.get(0),
+    )
+    .expect("memory status")
+}
+
 fn memory_epoch(conn: &Connection, project_path: &str) -> i64 {
     conn.query_row(
         "SELECT project_memory_epoch FROM project_state WHERE project_path = ?1",
@@ -296,6 +327,199 @@ fn bulk_archive_memory_status_queues_one_mutation_per_memory_without_epoch_bumps
             ),
         ]
     );
+}
+
+#[test]
+fn bulk_restore_mixed_selection_changes_and_bumps_only_actually_changed_rows() {
+    let mut conn = make_db();
+    // a1: no-op (active -> active); a2: archived -> active (changes).
+    let a1 = insert_memory(&conn, "git:project-a", "active");
+    let a2 = insert_memory(&conn, "git:project-a", "archived");
+    // b1: permanent -> active (changes).
+    let b1 = insert_memory(&conn, "git:project-b", "permanent");
+    // c1: no-op, and the only selected row on its path (path must not bump).
+    let c1 = insert_memory(&conn, "git:project-c", "active");
+    seed_project_state(&conn, "git:project-a", 4, 0);
+    seed_project_state(&conn, "git:project-b", 6, 0);
+    seed_project_state(&conn, "git:project-c", 3, 0);
+
+    let affected =
+        db::bulk_update_memory_status(&mut conn, &[a1, a2, b1, c1], "active").expect("restore");
+
+    // affected counts matched rows, not changed ones: the UPDATE has no status
+    // predicate, so all four selected rows are written even though two of them
+    // keep their status.
+    assert_eq!(affected, 4);
+    for id in [a1, a2, b1, c1] {
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM memories WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .expect("status");
+        assert_eq!(status, "active");
+    }
+    // Only the paths whose rows actually transitioned bump the epoch; the
+    // all-no-op path (git:project-c) must not bust it.
+    assert_eq!(memory_epoch(&conn, "git:project-a"), 5);
+    assert_eq!(memory_epoch(&conn, "git:project-b"), 7);
+    assert_eq!(memory_epoch(&conn, "git:project-c"), 3);
+    // A restore never queues memory mutations (unlike archive).
+    assert!(mutation_log_rows(&conn).is_empty());
+}
+
+#[test]
+fn bulk_make_permanent_mixed_selection_changes_and_bumps_only_actually_changed_rows() {
+    let mut conn = make_db();
+    // a1: active -> permanent (changes); a2: permanent -> permanent (no-op).
+    let a1 = insert_memory(&conn, "git:project-a", "active");
+    let a2 = insert_memory(&conn, "git:project-a", "permanent");
+    // b1: archived -> permanent (changes).
+    let b1 = insert_memory(&conn, "git:project-b", "archived");
+    // c1: permanent -> permanent (no-op), and the only selected row on its path.
+    let c1 = insert_memory(&conn, "git:project-c", "permanent");
+    seed_project_state(&conn, "git:project-a", 4, 0);
+    seed_project_state(&conn, "git:project-b", 6, 0);
+    seed_project_state(&conn, "git:project-c", 3, 0);
+    let ids = [a1, a2, b1, c1];
+
+    let affected =
+        db::bulk_update_memory_status(&mut conn, &ids, "permanent").expect("bulk permanent");
+
+    assert_eq!(affected, 4);
+    for id in ids {
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM memories WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .expect("status");
+        assert_eq!(status, "permanent");
+    }
+    // Same no-op guard as the restore-to-active path: only the paths whose
+    // rows actually transitioned bump the epoch.
+    assert_eq!(memory_epoch(&conn, "git:project-a"), 5);
+    assert_eq!(memory_epoch(&conn, "git:project-b"), 7);
+    assert_eq!(memory_epoch(&conn, "git:project-c"), 3);
+    assert!(mutation_log_rows(&conn).is_empty());
+}
+
+#[test]
+fn making_a_memory_permanent_clears_its_expiry() {
+    let mut conn = make_db();
+    let id = insert_memory(&conn, "git:project-a", "active");
+    set_expires_at(&conn, id, Some(FUTURE));
+    seed_project_state(&conn, "git:project-a", 9, 0);
+
+    db::update_memory_status(&mut conn, id, "permanent").expect("pin status");
+
+    assert_eq!(memory_status(&conn, id), "permanent");
+    assert_eq!(expires_at(&conn, id), None);
+    assert_eq!(memory_epoch(&conn, "git:project-a"), 10);
+    assert!(mutation_log_rows(&conn).is_empty());
+}
+
+#[test]
+fn restoring_an_expired_memory_clears_its_expiry() {
+    let mut conn = make_db();
+    let id = insert_memory(&conn, "git:project-a", "archived");
+    set_expires_at(&conn, id, Some(EXPIRED));
+    seed_project_state(&conn, "git:project-a", 9, 0);
+
+    db::update_memory_status(&mut conn, id, "active").expect("restore status");
+
+    assert_eq!(memory_status(&conn, id), "active");
+    assert_eq!(expires_at(&conn, id), None);
+    assert_eq!(memory_epoch(&conn, "git:project-a"), 10);
+    assert!(mutation_log_rows(&conn).is_empty());
+}
+
+#[test]
+fn bulk_make_permanent_clears_expiry_and_bumps_only_paths_that_change_injection() {
+    let mut conn = make_db();
+    // a: active + future expiry -> permanent (status and expiry change).
+    let a = insert_memory(&conn, "git:project-a", "active");
+    set_expires_at(&conn, a, Some(FUTURE));
+    // b: archived + expired -> permanent (status and expiry change).
+    let b = insert_memory(&conn, "git:project-b", "archived");
+    set_expires_at(&conn, b, Some(EXPIRED));
+    // c: permanent + future expiry (expiry is cleared, but injection does not
+    // change, so its path must not bump).
+    let c = insert_memory(&conn, "git:project-c", "permanent");
+    set_expires_at(&conn, c, Some(FUTURE));
+    // d: permanent with no deadline (nothing changes at all).
+    let d = insert_memory(&conn, "git:project-d", "permanent");
+    // e: permanent + expired (expiry is retired, bringing the row back).
+    let e = insert_memory(&conn, "git:project-e", "permanent");
+    set_expires_at(&conn, e, Some(EXPIRED));
+    seed_project_state(&conn, "git:project-a", 4, 0);
+    seed_project_state(&conn, "git:project-b", 6, 0);
+    seed_project_state(&conn, "git:project-c", 3, 0);
+    seed_project_state(&conn, "git:project-d", 2, 0);
+    seed_project_state(&conn, "git:project-e", 5, 0);
+    let ids = [a, b, c, d, e];
+
+    let affected =
+        db::bulk_update_memory_status(&mut conn, &ids, "permanent").expect("bulk permanent");
+
+    assert_eq!(affected, 5);
+    for id in ids {
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM memories WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .expect("status");
+        assert_eq!(status, "permanent");
+        assert_eq!(expires_at(&conn, id), None);
+    }
+    assert_eq!(memory_epoch(&conn, "git:project-a"), 5);
+    assert_eq!(memory_epoch(&conn, "git:project-b"), 7);
+    assert_eq!(memory_epoch(&conn, "git:project-c"), 3);
+    assert_eq!(memory_epoch(&conn, "git:project-d"), 2);
+    assert_eq!(memory_epoch(&conn, "git:project-e"), 6);
+    assert!(mutation_log_rows(&conn).is_empty());
+}
+
+#[test]
+fn bulk_restore_clears_expired_deadlines_and_keeps_future_ones() {
+    let mut conn = make_db();
+    // a: archived + expired -> active (status and expiry change).
+    let a = insert_memory(&conn, "git:project-a", "archived");
+    set_expires_at(&conn, a, Some(EXPIRED));
+    // b: active + expired -> active (status same, but retiring the deadline
+    // brings the row back into injection).
+    let b = insert_memory(&conn, "git:project-b", "active");
+    set_expires_at(&conn, b, Some(EXPIRED));
+    // c: active + future expiry -> active (no change; the deadline stays).
+    let c = insert_memory(&conn, "git:project-c", "active");
+    set_expires_at(&conn, c, Some(FUTURE));
+    // d: active with no deadline (nothing changes).
+    let d = insert_memory(&conn, "git:project-d", "active");
+    seed_project_state(&conn, "git:project-a", 4, 0);
+    seed_project_state(&conn, "git:project-b", 6, 0);
+    seed_project_state(&conn, "git:project-c", 3, 0);
+    seed_project_state(&conn, "git:project-d", 2, 0);
+    let ids = [a, b, c, d];
+
+    let affected = db::bulk_update_memory_status(&mut conn, &ids, "active").expect("bulk restore");
+
+    assert_eq!(affected, 4);
+    for id in ids {
+        assert_eq!(memory_status(&conn, id), "active");
+    }
+    assert_eq!(expires_at(&conn, a), None);
+    assert_eq!(expires_at(&conn, b), None);
+    assert_eq!(expires_at(&conn, c), Some(FUTURE));
+    assert_eq!(expires_at(&conn, d), None);
+    assert_eq!(memory_epoch(&conn, "git:project-a"), 5);
+    assert_eq!(memory_epoch(&conn, "git:project-b"), 7);
+    assert_eq!(memory_epoch(&conn, "git:project-c"), 3);
+    assert_eq!(memory_epoch(&conn, "git:project-d"), 2);
+    assert!(mutation_log_rows(&conn).is_empty());
 }
 
 #[test]
