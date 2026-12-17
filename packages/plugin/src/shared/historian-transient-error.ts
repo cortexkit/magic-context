@@ -35,6 +35,8 @@ export function isTransientHiddenHistorianFailure(error: unknown): boolean {
     if (isHostTimeoutError(error)) return false;
     const failure = hiddenTerminalFailure(error) ?? hiddenProviderFailure(error);
     const { status, kinds, texts } = failure;
+    // OpenCode 2 reports Zen quota exhaustion separately from ordinary rate limits.
+    if (kinds.includes("provider.free-limit")) return false;
     const labels = kinds.join(" ");
     // A provider can report a context refusal under a generic status or mention a
     // retry-like code in its prose. Neither changes the rejected prompt's size.

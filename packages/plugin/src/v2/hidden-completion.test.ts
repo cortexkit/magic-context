@@ -1912,6 +1912,7 @@ describe("OpenCode 2 hidden child completion", () => {
         id: string,
         failures: number,
         terminalEvent = true,
+        fallbackModel?: string,
     ) {
         let attempts = 0;
         const state = await setup("host-generation-1", {
@@ -1949,6 +1950,7 @@ describe("OpenCode 2 hidden child completion", () => {
                 sequenceOffset: 0,
                 dumpLabelBase: "v2-historian-retry",
                 model: "mock/cheap",
+                ...(fallbackModel ? { fallbackModels: [fallbackModel] } : {}),
             });
             return { result, attempts, models: state.requests.map(({ model }) => model.id) };
         } finally {
@@ -1987,6 +1989,34 @@ describe("OpenCode 2 hidden child completion", () => {
         expect(observed.models).toEqual(["cheap", "cheap", "cheap"]);
         expect(observed.result.ok).toBe(true);
     }, 20_000);
+
+    const freeTierQuotaError = {
+        type: "provider.free-limit",
+        status: 429,
+        message:
+            "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.",
+        response: {
+            body: JSON.stringify({ type: "error", error: { type: "FreeUsageLimitError" } }),
+        },
+    };
+
+    test("OC2 historian does not retry a typed free-tier quota error", async () => {
+        const observed = await historianRequestsBeforeSettling(freeTierQuotaError, "clean-id", 1);
+        expect(observed.models).toEqual(["cheap"]);
+        expect(observed.result.ok).toBe(false);
+    });
+
+    test("OC2 historian uses the configured fallback after a typed free-tier quota error", async () => {
+        const observed = await historianRequestsBeforeSettling(
+            freeTierQuotaError,
+            "clean-id",
+            1,
+            true,
+            "mock/fallback",
+        );
+        expect(observed.models).toEqual(["cheap", "fallback"]);
+        expect(observed.result.ok).toBe(true);
+    });
 
     test("OC2 historian does not retry an explicit context refusal with transient-looking prose", async () => {
         const observed = await historianRequestsBeforeSettling(
