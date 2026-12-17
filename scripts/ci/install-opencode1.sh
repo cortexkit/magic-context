@@ -48,10 +48,10 @@ if [[ "${1:-}" == --resume-after-first && "${CI_INSTALL_EXACT_CACHE_HIT:-}" == t
     publish_path
     exit 0
   fi
-  echo 'OpenCode 1 cache: binary missing or failed integrity check; retrying the upstream installer.' >&2
+  echo 'OpenCode 1 cache: binary missing or failed integrity check; retrying the registry install.' >&2
 fi
 
-# The upstream installer extracts into TMPDIR and then moves the binary into
+# The installer extracts into TMPDIR and then moves the binary into
 # the home. Keep both on the same filesystem so that move is atomic.
 mkdir -p "$HOME/.opencode"
 scratch="$(mktemp -d "$HOME/.opencode/ci-install.XXXXXXXX")"
@@ -69,7 +69,7 @@ cleanup() {
     exit "$status"
 }
 trap cleanup EXIT
-OPENCODE_VERSION="$version" TMPDIR="$scratch/attempt" GITHUB_ACTIONS=false \
+OPENCODE_VERSION="$version" TMPDIR="$scratch/attempt" \
   python3 scripts/ci/retry-install.py --label "OpenCode 1 ($version)" --timeout 120 \
     --no-retry-exit 64 \
     --reset "$scratch/attempt" "$@" -- bash -e -c 'mkdir -p "$TMPDIR"; exec bash tests/docker/install-opencode.sh'
