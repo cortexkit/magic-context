@@ -2351,7 +2351,6 @@ enum ProgramRoute {
     },
     Run {
         scope: Arc<ScopeStamp>,
-        role: RouteRole,
     },
 }
 
@@ -2942,7 +2941,7 @@ enum RouteRole {
     Compaction,
     Tools,
     Hooks,
-    /// A route that declared no role. `tool-provider/v1` lets a consumer
+    /// A classic route that declared no role. `tool-provider/v1` lets a consumer
     /// reach `role.describe` and `tool.catalog` by name on any route (core
     /// fetches a plan's catalog that way), so such a route gets those two
     /// ops and nothing else.

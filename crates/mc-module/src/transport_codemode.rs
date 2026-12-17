@@ -8,12 +8,16 @@ impl Handler {
         // Basal carries runs and Prefrontal owns their scopes (Subconscious docs/scopes.md §4a–§4b).
         const PROGRAM_CARRIER: &str = "basal";
         const RUN_SCOPE_OWNER: &str = "prefrontal";
-        let Some(role @ (RouteRole::Tools | RouteRole::Discovery)) =
-            RouteRole::declared(request.role_versions.as_ref()).filter(|_| {
-                matches!(&request.target, RouteTarget::ToolProvider { module_id } if module_id == crate::MODULE_ID)
-                    && matches!(&request.principal, Some(Principal::Reserved { module_id }) if module_id == PROGRAM_CARRIER)
-            })
-        else {
+        // Automations opens program routes by their tool-provider target and
+        // doesn't declare a role. Reject incompatible roles if supplied, but
+        // don't use the declaration to limit what an admitted program can call.
+        if !matches!(&request.target, RouteTarget::ToolProvider { module_id } if module_id == crate::MODULE_ID)
+            || !matches!(&request.principal, Some(Principal::Reserved { module_id }) if module_id == PROGRAM_CARRIER)
+            || !matches!(
+                RouteRole::declared(request.role_versions.as_ref()),
+                Some(RouteRole::Tools | RouteRole::Discovery)
+            )
+        {
             return BindDecision::reject(
                 "codemode_route_not_admitted",
                 "Only the attested program carrier may open a codemode tool route.",
@@ -35,7 +39,6 @@ impl Handler {
                 handle: request.handle,
                 kind: ProgramRoute::Run {
                     scope: Arc::new(stamp.clone()),
-                    role,
                 },
             },
         );
@@ -50,30 +53,24 @@ impl Handler {
         handle: Option<&subc_client_rs::ModuleHandle>,
         request_route: Option<RouteHandle>,
     ) -> Option<Result<Vec<u8>, Refusal>> {
-        let (bound_handle, stamp, role) = self
+        let (bound_handle, stamp) = self
             .program_routes
             .lock()
             .expect("program routes")
             .get(&channel)
             .and_then(|binding| match &binding.kind {
-                ProgramRoute::Run { scope, role } => {
-                    Some((binding.handle, Arc::clone(scope), *role))
-                }
+                ProgramRoute::Run { scope } => Some((binding.handle, Arc::clone(scope))),
                 ProgramRoute::Head { .. } => None,
             })?;
         if request_route.is_some_and(|handle| handle != bound_handle) {
             return Some(Err(codemode_chat_unavailable("route_changed")));
         }
-        Some(
-            self.codemode_tool(&stamp, role, body, arrived, handle)
-                .await,
-        )
+        Some(self.codemode_tool(&stamp, body, arrived, handle).await)
     }
 
     async fn codemode_tool(
         &self,
         stamp: &ScopeStamp,
-        role: RouteRole,
         body: &[u8],
         arrived: Instant,
         handle: Option<&subc_client_rs::ModuleHandle>,
@@ -123,7 +120,7 @@ impl Handler {
                 "ck-mc: codemode call has no usable head chat"
             );
         })?;
-        if discovery_op || role == RouteRole::Discovery {
+        if discovery_op {
             return self.discovery_call(&route, &call, handle).await;
         }
         // The program host (Prefrontal) links runs to the head chat without

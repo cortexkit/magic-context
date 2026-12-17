@@ -154,6 +154,33 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn program_route_without_role_versions_can_read() {
+    let f = Fixture::open(true);
+    f.bind(&head(HEAD, 1, HEAD_CHAT, Some(AGENT))).await;
+    let mut program = run(1, ParentState::Linked, Some(AGENT));
+    program.role_versions = None;
+    program.consumer_capabilities = Some(
+        ["tool-result/v1", "held-reply/v1", "held-update/v1"]
+            .map(str::to_owned)
+            .into(),
+    );
+    f.bind(&program).await;
+    let reply = f
+        .call(
+            RUN,
+            "ctx_search",
+            json!({"query": "quokka build", "sources": ["memory"]}),
+        )
+        .await
+        .unwrap();
+    assert_ne!(reply["isError"], true, "{reply}");
+    assert!(reply["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(MEMORY));
+}
+
+#[tokio::test]
 async fn non_delegating_program_reads_from_the_parent_chat_not_the_bind_identity() {
     let f = Fixture::open(true);
     // The run can bind first; the chat's current classic route is required
@@ -234,13 +261,6 @@ async fn assert_head_discovery(declare_tool_role: bool) {
             "{name} must return the classic head's bytes"
         );
     }
-    if !declare_tool_role {
-        let error = f
-            .call(RUN, "ctx_search", json!({"query": "fixture"}))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, codes::UNKNOWN_ROUTE_ROLE);
-    }
     f.handler.on_route_gone(&chat.handle).await;
     let error = f.call(RUN, TOOL_CATALOG, catalog).await.unwrap_err();
     assert_eq!(error.code, "codemode_chat_unavailable");
@@ -248,7 +268,7 @@ async fn assert_head_discovery(declare_tool_role: bool) {
 }
 
 #[tokio::test]
-async fn codemode_discovery_on_undeclared_route_serves_the_head_catalog_only() {
+async fn codemode_discovery_on_undeclared_route_serves_the_head_catalog() {
     assert_head_discovery(false).await;
 }
 
