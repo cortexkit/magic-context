@@ -16,8 +16,9 @@ use std::collections::BTreeSet;
 
 pub(crate) const METHOD: &str = "chat.erase";
 /// The capability claim saying `chat.erase` accepts worker and reader chats,
-/// not only quick-session chats.
-pub(crate) const WORKERS_PROVIDES: &str = "magic-context:chat.erase-workers/v1";
+/// not only quick-session chats. Claims use the daemon's `<name>/v<N>`
+/// grammar: lowercase letters, digits and hyphens only.
+pub(crate) const WORKERS_PROVIDES: &str = "magic-context-chat-erase-workers/v1";
 const WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Deserialize)]

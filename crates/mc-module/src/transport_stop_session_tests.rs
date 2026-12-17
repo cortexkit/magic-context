@@ -723,7 +723,7 @@ async fn stop_session_manifest_and_role_describe_declare_the_provider_capability
             cp::COMPACTION_STATEMENT_SEQ_PROVIDES,
             "mc-app-read/v1",
             "mc-context-read/v1",
-            "magic-context:chat.erase-workers/v1",
+            "magic-context-chat-erase-workers/v1",
             "doctor/v1",
             cortexkit_role_user_commands::PROVIDES,
             cortexkit_role_tool_provider::PROVIDES,
