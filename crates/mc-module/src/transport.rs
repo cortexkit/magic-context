@@ -358,6 +358,11 @@ fn build_manifest(
         cortexkit_role_compaction::COMPACTION_STATEMENT_SEQ_PROVIDES.to_owned(),
         "mc-app-read/v1".to_owned(),
         "mc-context-read/v1".to_owned(),
+        // Prefrontal releases a worker or reader chat only when `chat.erase`
+        // accepts those chat classes, so their summaries never outlive the
+        // chat. It reads this claim from the daemon catalog instead of
+        // probing a mutating operation.
+        crate::module::chat_erase::WORKERS_PROVIDES.to_owned(),
         "doctor/v1".to_owned(),
         cortexkit_role_user_commands::PROVIDES.to_owned(),
         // Core finds tool providers and step-transform providers in
