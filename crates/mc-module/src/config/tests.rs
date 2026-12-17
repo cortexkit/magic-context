@@ -369,6 +369,37 @@ fn reasoning_budget_uses_provider_wildcard_after_model_keys() {
 }
 
 #[test]
+fn platform_routes_inherit_family_settings_without_overriding_sign_in() {
+    for (platform, family, wildcard) in [
+        ("anthropic-platform/claude-opus-5-5", OPUS, "anthropic/*"),
+        (
+            "openai-platform/gpt-6.2-sol",
+            "openai/gpt-6.2-sol",
+            "openai/*",
+        ),
+    ] {
+        let user = json!({
+            "execute_threshold_percentage": {family: 72},
+            "keep_reasoning_tokens": {wildcard: 4_000},
+        });
+        let inherited = resolve_for_test(user.clone(), json!({}), platform, 100_000);
+        assert_eq!(inherited.execute_threshold_percentage, 72.0, "{platform}");
+        assert_eq!(inherited.keep_reasoning_tokens, 4_000, "{platform}");
+
+        let user = json!({
+            "execute_threshold_percentage": {family: 72, platform: 78},
+            "keep_reasoning_tokens": {wildcard: 4_000, platform: 6_000},
+        });
+        let paid = resolve_for_test(user.clone(), json!({}), platform, 100_000);
+        assert_eq!(paid.execute_threshold_percentage, 78.0, "{platform}");
+        assert_eq!(paid.keep_reasoning_tokens, 6_000, "{platform}");
+        let sign_in = resolve_for_test(user, json!({}), family, 100_000);
+        assert_eq!(sign_in.execute_threshold_percentage, 72.0, "{family}");
+        assert_eq!(sign_in.keep_reasoning_tokens, 4_000, "{family}");
+    }
+}
+
+#[test]
 fn reasoning_map_drops_only_invalid_entry() {
     assert_eq!(
         resolve_for_test(

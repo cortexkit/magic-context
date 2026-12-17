@@ -1614,8 +1614,9 @@ fn model_ref_lookup_order(reference: &str) -> Vec<String> {
 
 /// The keys `prompt_surface.models` is searched with, most specific first:
 /// the plugin's `modelKeyLookupOrder` (`packages/plugin/src/shared/prompt-surface.ts`).
-/// Each provider spelling with the full model id, then the bare model id, then
-/// both again with the model id cut at its last `-`, and finally `provider/*`.
+/// Each provider spelling (paid route before its family) with the full model
+/// id, then the bare model id, then both again with the model id cut at its
+/// last `-`, and finally `provider/*`.
 pub(crate) fn model_key_candidates(model_key: &str) -> Vec<String> {
     let Some(slash) = model_key.find('/') else {
         return Vec::new();
@@ -1623,13 +1624,25 @@ pub(crate) fn model_key_candidates(model_key: &str) -> Vec<String> {
     if slash == 0 || slash == model_key.len() - 1 {
         return Vec::new();
     }
-    let prefixes: Vec<String> = model_ref_lookup_order(model_key)
+    let provider = &model_key[..slash];
+    let family = crate::model_family::provider_family(provider);
+    let family_key;
+    let lookup = if family == provider {
+        model_key
+    } else {
+        family_key = format!("{family}{}", &model_key[slash..]);
+        &family_key
+    };
+    let mut prefixes: Vec<String> = model_ref_lookup_order(lookup)
         .into_iter()
         .map(|reference| match reference.find('/') {
             Some(at) => reference[..at].to_string(),
             None => reference,
         })
         .collect();
+    if family != provider {
+        prefixes.insert(0, provider.to_owned());
+    }
     let mut candidates: Vec<String> = Vec::new();
     let mut push = |candidate: String| {
         if !candidates.contains(&candidate) {

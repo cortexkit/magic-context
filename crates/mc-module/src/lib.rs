@@ -121,6 +121,7 @@ pub(crate) mod memory_render;
 mod memory_render_sim_tests;
 pub mod memory_tool;
 pub mod memory_writes;
+mod model_family;
 pub mod module;
 mod move_batches;
 pub mod move_in;

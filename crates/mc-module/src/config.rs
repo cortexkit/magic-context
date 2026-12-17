@@ -1444,15 +1444,15 @@ pub(crate) fn integer(value: &Value) -> Option<u64> {
     })
 }
 
-/// The keys a per-model setting is looked up under, most specific first: the
-/// provider's shared name, then the name the model was given, then its native
-/// alias, each with the full model name before shorter ones. A shorter name
-/// drops the last dash-separated part, so `claude-opus-5-5` also matches an
-/// entry for `claude-opus-5`.
+/// Per-model keys, from most to least specific. At each model length, try the
+/// shared provider name, the given name, then the native alias. A paid route
+/// tries its given name before the shared family name. Drop one dash-separated
+/// part at a time, so `claude-opus-5-5` also matches `claude-opus-5`.
 pub(crate) fn model_key_lookup_order(model_key: &str) -> Vec<String> {
     let slash = model_key.find('/');
     let provider = slash.map_or("", |at| &model_key[..at]);
-    let canonical = match provider {
+    let family = crate::model_family::provider_family(provider);
+    let canonical = match family {
         "openai-codex" => "openai",
         "google-antigravity" => "google",
         "opencode-zen" => "opencode",
@@ -1465,7 +1465,11 @@ pub(crate) fn model_key_lookup_order(model_key: &str) -> Vec<String> {
         other => other,
     };
     let mut providers: Vec<&str> = Vec::new();
-    for candidate in [canonical, provider, native] {
+    let mut candidates = [canonical, provider, native];
+    if family != provider {
+        candidates.swap(0, 1);
+    }
+    for candidate in candidates {
         if !candidate.is_empty() && !providers.contains(&candidate) {
             providers.push(candidate);
         }

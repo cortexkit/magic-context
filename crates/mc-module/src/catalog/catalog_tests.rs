@@ -1335,6 +1335,53 @@ fn model_keys_are_searched_in_the_plugins_order() {
 }
 
 #[test]
+fn platform_routes_inherit_family_prompt_surfaces_but_prefer_paid_overrides() {
+    for (platform, family, wildcard) in [
+        (
+            "anthropic-platform/claude-opus-5-5",
+            "anthropic/claude-opus-5-5",
+            "anthropic/*",
+        ),
+        (
+            "openai-platform/gpt-6.2-sol",
+            "openai/gpt-6.2-sol",
+            "openai/*",
+        ),
+    ] {
+        let mut config = example_catalog_config();
+        config.surface_default = Surface::Full;
+        config.surface_models = [(wildcard.to_owned(), Surface::Light)].into();
+        assert_eq!(
+            config.surface_for_model(Some(platform)),
+            Surface::Light,
+            "{platform}"
+        );
+
+        config
+            .surface_models
+            .insert(family.to_owned(), Surface::Full);
+        assert_eq!(
+            config.surface_for_model(Some(platform)),
+            Surface::Full,
+            "{platform}"
+        );
+        config
+            .surface_models
+            .insert(platform.to_owned(), Surface::Light);
+        assert_eq!(
+            config.surface_for_model(Some(platform)),
+            Surface::Light,
+            "{platform}"
+        );
+        assert_eq!(
+            config.surface_for_model(Some(family)),
+            Surface::Full,
+            "{family}"
+        );
+    }
+}
+
+#[test]
 fn refusals_name_the_offending_field() {
     let config = example_catalog_config();
     for (arguments, field) in [

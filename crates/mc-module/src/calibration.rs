@@ -332,11 +332,12 @@ pub fn derive_window_geometry(
         .overlay
         .as_ref()
         .and_then(WindowOverlayFacts::geometry);
-    let geometry = geometry_fact.unwrap_or(match provider_id {
-        "anthropic" | "xai" => WindowGeometry::SharedTruncating,
-        "google" | "google-antigravity" => WindowGeometry::Separate,
-        _ => WindowGeometry::SharedUpfront,
-    });
+    let geometry =
+        geometry_fact.unwrap_or(match crate::model_family::provider_family(provider_id) {
+            "anthropic" | "xai" => WindowGeometry::SharedTruncating,
+            "google" | "google-antigravity" => WindowGeometry::Separate,
+            _ => WindowGeometry::SharedUpfront,
+        });
     let pre_carved = input.is_some_and(|input| soft_context.is_none_or(|window| input < window));
     let override_reserve = options
         .output_reserve_override
@@ -720,21 +721,32 @@ fn family_seed(provider: &str, model: &str) -> Option<&'static SeedEntry> {
 
 fn selected_seed(key: &str) -> (Option<&'static SeedEntry>, &'static str) {
     let table = seeds();
-    let direct = table
-        .iter()
-        .filter(|entry| key.starts_with(&entry.prefix))
-        .max_by_key(|entry| entry.prefix.len());
-    if let Some(seed) = direct {
+    let direct = |key: &str| {
+        table
+            .iter()
+            .filter(|entry| key.starts_with(&entry.prefix))
+            .max_by_key(|entry| entry.prefix.len())
+    };
+    if let Some(seed) = direct(key) {
         return (Some(seed), "seed");
     }
     let Some((provider, model)) = key.split_once('/') else {
         return (None, "seed");
     };
+    let family = crate::model_family::provider_family(provider);
+    if family != provider {
+        // A seed measured on the sign-in route is inherited, not measured on
+        // the paid route. An explicit paid-route seed always wins above.
+        let family_key = format!("{family}/{model}");
+        if let Some(seed) = direct(&family_key) {
+            return (Some(seed), "family-fallback");
+        }
+    }
     if table
         .iter()
-        .any(|entry| entry.prefix.starts_with(&format!("{provider}/")))
+        .any(|entry| entry.prefix.starts_with(&format!("{family}/")))
     {
-        let inherited = family_seed(provider, model);
+        let inherited = family_seed(family, model);
         return (
             inherited,
             if inherited.is_some() {
@@ -855,6 +867,44 @@ mod tests {
         catalog: Option<ModelWindowLimit>,
         options: WindowGeometryOptions,
         expected: Option<WindowGeometryResult>,
+    }
+
+    #[test]
+    fn platform_routes_use_family_geometry_with_their_own_limits() {
+        let options = WindowGeometryOptions {
+            provider_limit: Some(ModelWindowLimit {
+                context: Some(200_000.0),
+                output: Some(24_000.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (provider, geometry, usable_hard) in [
+            (
+                "anthropic-platform",
+                WindowGeometry::SharedTruncating,
+                195_904.0,
+            ),
+            ("openai-platform", WindowGeometry::SharedUpfront, 176_000.0),
+        ] {
+            let result = derive_window_geometry(provider, None, &options).unwrap();
+            assert_eq!(result.geometry, geometry, "{provider}");
+            assert_eq!(result.usable_soft, 176_000.0, "{provider}");
+            assert_eq!(result.usable_hard, usable_hard, "{provider}");
+            assert_eq!(result.derivation.absolute_wall, 200_000.0, "{provider}");
+        }
+
+        let pi = WindowGeometryOptions {
+            harness: Some(WindowHarness::Pi),
+            ..options
+        };
+        assert_eq!(
+            derive_window_geometry("openai-platform", None, &pi)
+                .unwrap()
+                .usable_hard,
+            195_904.0,
+            "paid OpenAI must not inherit Pi's Codex reserve"
+        );
     }
 
     #[test]
@@ -1021,6 +1071,30 @@ mod tests {
             assert_eq!(thawed.system_ratio, result.system_ratio, "{key}");
             assert_eq!(thawed.seeded, result.seeded, "{key}");
         }
+    }
+
+    #[test]
+    fn platform_calibration_inherits_family_seeds_without_relabeling_the_route() {
+        for (platform, family) in [
+            (
+                "anthropic-platform/claude-haiku-5-5",
+                "anthropic/claude-haiku-5-5",
+            ),
+            ("openai-platform/gpt-6.1-sol", "openai/gpt-6.1-sol"),
+        ] {
+            let paid = DecisionCalibration::freeze_for_model(Some(platform));
+            let canonical = DecisionCalibration::freeze_for_model(Some(family));
+            assert_eq!(paid.source, "family-fallback", "{platform}");
+            assert_eq!(paid.system_ratio, canonical.system_ratio, "{platform}");
+            assert_eq!(paid.tools_ratio, canonical.tools_ratio, "{platform}");
+            assert_eq!(paid.prose_ratio, canonical.prose_ratio, "{platform}");
+            assert_eq!(paid.provider_id, platform.split_once('/').unwrap().0);
+            assert_eq!(paid.model_id, canonical.model_id, "{platform}");
+        }
+
+        // A Cerebras measurement is not a seed for the OpenAI API route.
+        assert!(DecisionCalibration::for_model(Some("cerebras/gpt-oss-120b")).seeded);
+        assert!(!DecisionCalibration::for_model(Some("openai-platform/gpt-oss-120b")).seeded);
     }
 
     #[test]
