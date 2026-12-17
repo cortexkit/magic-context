@@ -7,7 +7,7 @@ use cortexkit_role_compaction::wire::Refusal;
 use mc_module::context_db::ContextDb;
 use mc_module::import::scan::{scan, Feed, ListingPages};
 use mc_module::import::wire::{
-    ListingPosition, ListingStatus, Request, ScanChat, ScanCursor, ScanParams, ScanReason,
+    ListingPosition, ListingStatus, Reply, Request, ScanChat, ScanCursor, ScanParams, ScanReason,
     ScanReply, StoreState, Subagent,
 };
 use rusqlite::{params, Connection};
@@ -68,6 +68,37 @@ const OMP_TAIL: &str = r#"{
      "subagent":"no","supported":false,"unsupported":{"code":"blob_missing","entry":"m1"}}
   ]
 }"#;
+
+// The recorded Thalamus reply is embedded so tests can replay it without the external corpus.
+const MEDIA_LIST_REPLY: &str = r#"{
+  "result": {
+    "next": null,
+    "sessions": [
+      {
+        "created_at_ms": 100,
+        "folder": "/fixture/open-code",
+        "installed": null,
+        "message_count": 1,
+        "session": "ses_00000000000000000000000000000001",
+        "subagent": "no",
+        "supported": false,
+        "title": "Split fixture",
+        "unsupported": {
+          "code": "opencode_media_blob",
+          "entry": "msg_media"
+        },
+        "updated_at_ms": 100,
+        "writer_version": "2.6.2"
+      }
+    ],
+    "source": {
+      "location": "/tmp/.tmpDMtYHr/opencode/opencode.db",
+      "skipped": 0,
+      "state": "ok"
+    }
+  }
+}
+"#;
 
 type RecordedPages = HashMap<(Feed, Option<String>), Value>;
 
@@ -182,6 +213,43 @@ fn chat<'a>(reply: &'a ScanReply, session: &str) -> &'a ScanChat {
         .iter()
         .find(|row| row.session == session)
         .unwrap_or_else(|| panic!("missing {session}"))
+}
+
+#[tokio::test]
+async fn opencode_media_listing_regenerates_scan_sample() {
+    assert_eq!(
+        format!("{:x}", Sha256::digest(MEDIA_LIST_REPLY.as_bytes())),
+        "83c56b0beb3651301d60cece62f137095833d35491b0a2ab6f548c8f19e4acfe",
+        "embedded listing must match Thalamus's media-list.reply.json"
+    );
+    let Reply { result } = serde_json::from_str::<Reply<Value>>(MEDIA_LIST_REPLY).unwrap();
+    let listing = Recorded::default();
+    listing.set(Feed::Opencode2, None, result);
+    listing.set(
+        Feed::Pi,
+        None,
+        json!({"source":{"state":"none","location":"/listing/pi/sessions","skipped":0},"sessions":[],"next":null}),
+    );
+    listing.set(Feed::OhMyPi, None, json!({"chats":[]}));
+
+    let result = Stores::new().page(&listing, None, None).await;
+    assert_eq!(result.listings.thalamus, ListingStatus::Ok);
+    let [chat] = result.chats.as_slice() else {
+        panic!("expected one chat: {result:?}");
+    };
+    assert!(!chat.importable);
+    assert_eq!(chat.reason, Some(ScanReason::Unsupported));
+    assert_eq!(chat.code.as_deref(), Some("opencode_media_blob"));
+
+    let bytes = serde_json::to_vec(&Reply { result }).unwrap();
+    assert_eq!(
+        std::str::from_utf8(&bytes).unwrap(),
+        include_str!("../testdata/mc-import-media-v1/scan.reply.json")
+    );
+    assert_eq!(
+        format!("{:x}  scan.reply.json\n", Sha256::digest(bytes)),
+        include_str!("../testdata/mc-import-media-v1/SHA256SUMS")
+    );
 }
 
 fn populate_legacy(conn: &Connection) {
