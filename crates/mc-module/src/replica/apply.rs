@@ -486,6 +486,10 @@ fn decode(bytes: &[u8], envelope: &Envelope, subject: &str) -> Result<Body, Stri
     Ok(body)
 }
 
+#[cfg(test)]
+#[path = "removal_compat_tests.rs"]
+mod removal_compat_tests;
+
 /// The memory levels a snapshot may carry.
 const LEVELS: [&str; 4] = ["project", "workspace", "global", "agent"];
 
