@@ -1101,6 +1101,11 @@ fn frozen_legacy_sources_keep_the_original_text_revision() {
             "Ids from <project-memory> or <workspace-memory>: one for update, 1+ for archive, 2+ for merge, 1–20 for get. Write: empty list.",
         ]),
     ] {
+        // The frozen catalog predates single-item expansion offsets.
+        parameters[surface]["ctx_expand"]
+            .as_object_mut()
+            .unwrap()
+            .remove("offset");
         for (field, old) in ["action", "content", "category", "ids"].into_iter().zip(fields) {
             parameters[surface]["ctx_memory"][field] = json!(old);
         }

@@ -911,8 +911,7 @@ async fn assert_project_pack_ignored(case: &str) {
         opt_ins,
         ["ctx_expand", "ctx_memory", "ctx_note", "ctx_search"]
     );
-    // Apart from the four opt-ins and the two digests derived from them,
-    // the catalog and every other part of the original setup stay pinned.
+    // Pin both the classic catalog and the variant that advertises codemode.
     let fields = classic_catalog.as_object_mut().unwrap();
     fields.remove("catalog_digest");
     fields.remove("generation");
@@ -921,16 +920,16 @@ async fn assert_project_pack_ignored(case: &str) {
     fields.insert("generation".into(), json!(digest));
     classic_output["catalog"] = json!(serde_jcs::to_string(&classic_catalog).unwrap());
     assert_eq!(
-        format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&classic_output).unwrap())
+        (
+            format!("{:x}", Sha256::digest(serde_json::to_vec(&classic_output).unwrap())),
+            format!("{:x}", Sha256::digest(&output)),
         ),
-        "e459be30469f0977bf8ade383707ca79fd26ab15b993762f51bc203b054fbbc8",
-        "only codemode opt-ins may change the bundled SWE 1.3.0 setup bytes"
+        (
+            "34075dc6ebb4655057b8e48c4c1046ac62c5856ae04151cfdd61b5e27528a952".to_owned(),
+            "7ca5977b0f3e707b17127e5894e047b8197f946756c5c372155d6505c421b7a3".to_owned(),
+        ),
+        "Setup, view, catalog and historian prompt bytes for bundled SWE 1.3.0 when there is no project pack (classic, then codemode)"
     );
-    assert_eq!(format!("{:x}", Sha256::digest(&output)),
-        "a461f514edc4c61551ebc6c0be28b9729b6e996b76a1210883278d2c3aefe240",
-        "Setup, view, catalog and historian prompt bytes for bundled SWE 1.3.0 when there is no project pack");
 
     if let Some(dir) = std::env::var_os("MC_ROUND2_STORE_ROWS") {
         let dir = std::path::PathBuf::from(dir);
