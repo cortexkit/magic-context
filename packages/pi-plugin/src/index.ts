@@ -186,7 +186,9 @@ import {
 } from "./context-handler";
 import { piCtxReduceCallable } from "./ctx-reduce-callable-pi";
 import {
+	appendReminderToPiToolResult,
 	clearPiChannel1State,
+	isNestedPiToolResult,
 	markPiChannel1Reduced,
 	maybeChannel1ReminderForToolResult,
 	maybeDeliverChannel2Pi,
@@ -234,6 +236,7 @@ import {
 import {
 	type PiHarnessKind,
 	resolvePiHarnessDetection,
+	resolvePiHarnessKind,
 } from "./pi-harness-kind";
 import { buildPiHistorianCommandOptions } from "./pi-historian-command-options";
 import { notePiLkgProviderUsage } from "./pi-lkg";
@@ -2962,15 +2965,31 @@ async function startPiMagicContextRuntime(
 				clearPiChannel1State(sessionId);
 				return;
 			}
-			const block = maybeChannel1ReminderForToolResult({
-				db,
-				sessionId,
-				toolName: event.toolName,
-				content: event.content,
-			});
+			// A result a script's call produced goes back to the script, not the
+			// model: it is left untouched and is not measured, so the reminder
+			// waits for the next result the model sees. A ctx_reduce a script ran
+			// still counts as the agent reducing.
+			const nested = isNestedPiToolResult(
+				event as { toolCallId?: unknown; parentToolCallId?: unknown },
+				resolvePiHarnessKind(),
+			);
+			if (nested && event.toolName === "ctx_reduce") {
+				markPiChannel1Reduced(sessionId, db);
+			}
+			const block = nested
+				? null
+				: maybeChannel1ReminderForToolResult({
+						db,
+						sessionId,
+						toolName: event.toolName,
+						content: event.content,
+					});
 			if (db) maybeDeliverChannel2Pi(pi, db, sessionId);
 			if (!block) return;
-			return { content: [...event.content, block] };
+			return appendReminderToPiToolResult(
+				event as typeof event & { structuredContent?: unknown },
+				block,
+			) as { content: typeof event.content; details?: unknown };
 		} catch (err) {
 			log(
 				`tool_result hook failed (continuing): ${err instanceof Error ? err.message : String(err)}`,

@@ -295,6 +295,7 @@ import {
     observeSyntheticAdmissionEvent,
     syntheticCandidates,
 } from "./channel2";
+import { createCodeModeCallTracker } from "./code-mode-calls";
 import { registerV2Commands } from "./commands";
 import { stripCopiedTagNotation } from "./copied-tag-notation";
 import { DeletedSessionTombstones } from "./deleted-session-tombstones";
@@ -2135,22 +2136,29 @@ async function setupContext(
     let passDuties: ReturnType<typeof createChatMessageHook> | undefined;
     let toolDuties: ReturnType<typeof createToolExecuteAfterHook> | undefined;
     const droppedInputGuard = createDroppedInputGuard();
-    await context.tool.hook("execute.before", (draft) =>
+    const codeModeCalls = createCodeModeCallTracker();
+    await context.tool.hook("execute.before", (draft) => {
         assertExecutableToolInput(droppedInputGuard, {
             sessionID: draft.sessionID,
             toolName: draft.tool,
             input: draft.input,
-        }),
-    );
+        });
+        codeModeCalls.started(draft.tool, draft.id);
+    });
     await context.tool.hook("execute.after", async (draft) => {
+        // Decided before anything else so the outer call's own completion
+        // always forgets its id, whatever its status.
+        const nested = codeModeCalls.finished(draft.tool, draft.id);
         if (!db) return;
         if (draft.status && draft.status !== "completed") return;
         try {
             toolDuties ??= createToolExecuteAfterHook({ db, channel1StateBySession: channel1 });
             const text = toolResultText(draft.result);
             const output = { output: text };
-            await toolDuties({ ...draft, args: draft.input }, output);
-            if (draft.result && output.output !== text) {
+            await toolDuties({ ...draft, args: draft.input, nested }, output);
+            // A result a Code Mode script receives stays exactly as the tool
+            // returned it.
+            if (!nested && draft.result && output.output !== text) {
                 const content = draft.result.content;
                 if (typeof content === "string") draft.result.content = output.output;
                 else if (Array.isArray(content) && output.output.startsWith(text))
