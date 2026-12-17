@@ -136,8 +136,9 @@ fn assert_body(mut actual: Value, model: &str, units: Option<u64>, since: u64) -
         json!({
             "method": "spend.event.ingest",
             "params": {
-                "producer": "magic-context", "charge_basis": "metered_api",
+                "producer": "magic-context",
                 "provider": "127.0.0.1", "model": model, "account_ref": ACCOUNT,
+                "auth_selection": ACCOUNT,
                 "owner": {"project_id": PROJECT}, "measurements": [measurements],
             }
         })

@@ -221,12 +221,17 @@ impl Owner {
 struct Report {
     producer: Cow<'static, str>,
     producer_ref: String,
-    charge_basis: Cow<'static, str>,
     occurred_at_ms: u64,
     provider: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     account_ref: String,
+    /// The vault credential that paid. The Spending Tracker values the call
+    /// by the vault's charge basis for this credential, so the record sends
+    /// no `charge_basis` of its own; without this member it stays unpriced.
+    /// Records captured before this member existed decode with it empty.
+    #[cfg_attr(test, serde(default))]
+    auth_selection: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     budget_request_id: Option<String>,
     #[serde(default)]
@@ -291,10 +296,10 @@ impl Context {
             report: Some(Report {
                 producer: "magic-context".into(),
                 producer_ref: new_ref(),
-                charge_basis: "metered_api".into(),
                 occurred_at_ms: crate::clock_note::now_ms(),
                 provider: provider.to_owned(),
                 model: model.map(str::to_owned),
+                auth_selection: account_ref.clone(),
                 account_ref,
                 budget_request_id: None,
                 owner: self.owner.clone(),
