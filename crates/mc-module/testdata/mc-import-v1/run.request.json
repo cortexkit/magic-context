@@ -9,7 +9,7 @@
     "destination": {
       "harness": "opencode2",
       "session": "ses_installed_example",
-      "runner": "thalamus",
+      "runner": "thalamus-harness",
       "session_ref": "session:example/opaque"
     },
     "project_id": "pj-example",
