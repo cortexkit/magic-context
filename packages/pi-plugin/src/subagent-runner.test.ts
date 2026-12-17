@@ -31,6 +31,11 @@ import {
 } from "@magic-context/core/features/magic-context/storage-db";
 import { getSubagentInvocations } from "@magic-context/core/features/magic-context/storage-subagent-invocations";
 import { buildHistorianFailureNotice } from "@magic-context/core/hooks/magic-context/compartment-runner-validation";
+import {
+	_resetFreeTierNoticesForTesting,
+	type FreeTierNotice,
+	registerFreeTierNoticeSink,
+} from "@magic-context/core/shared/free-tier-notice";
 import * as loggerModule from "@magic-context/core/shared/logger";
 import type { SubagentRunOptions } from "@magic-context/core/shared/subagent-runner";
 import { __temperatureTest } from "@magic-context/core/shared/subagent-temperature";
@@ -5789,6 +5794,12 @@ for (const targetHarness of ["pi", "omp"] as const) {
 				() => {},
 			);
 			const raw = `403 {"type":"FreeTierError","message":"OpenCode's free tier can only be used from within OpenCode.","private":"PRIVATE_BODY_SENTINEL"}`;
+			_resetFreeTierNoticesForTesting();
+			const notices: FreeTierNotice[] = [];
+			registerFreeTierNoticeSink("pi-test", (notice) => {
+				notices.push(notice);
+				return true;
+			});
 			try {
 				const pending = runner.run({
 					...baseOptions,
@@ -5856,7 +5867,17 @@ for (const targetHarness of ["pi", "omp"] as const) {
 						String(call[1]).includes("opencode_zen_free_tier"),
 					),
 				).toBe(true);
+				// The person sees the refusal once, with this host's setting keys.
+				expect(notices).toHaveLength(1);
+				expect(notices[0]?.message).toContain(
+					"opencode/free refuses Magic Context's background work on its free tier.",
+				);
+				expect(notices[0]?.message).toContain(
+					`\`historian.${targetHarness}.model\``,
+				);
+				expect(JSON.stringify(notices)).not.toContain("PRIVATE_BODY_SENTINEL");
 			} finally {
+				_resetFreeTierNoticesForTesting();
 				logs.mockRestore();
 				closeDatabase();
 				if (previous === undefined)

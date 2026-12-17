@@ -210,6 +210,7 @@ import {
 	shutdownPiProjectEmbeddings,
 } from "./embedding-bootstrap";
 import { registerPiFailClosedSurface } from "./fail-closed-pi";
+import { bindFreeTierNotice } from "./free-tier-notice";
 import { loadPiHostOverflowCheck } from "./host-overflow-check-pi";
 import { schedulePiAssistantIndexOnMessageEnd } from "./message-end-index-pi";
 import {
@@ -2025,6 +2026,7 @@ async function startPiMagicContextRuntime(
 	pi.on("session_start", async (event, ctx) => {
 		const cloneSession = beginPiCloneSessionStart(event, ctx);
 		bindStaleBuildNotice(ctx, import.meta.url);
+		bindFreeTierNotice(ctx);
 		// Pi emits session_start for new, resumed, and reloaded sessions. Re-read
 		// this cwd's config before setting the active tools so a memory.enabled
 		// change takes effect at the next session without restarting Pi.

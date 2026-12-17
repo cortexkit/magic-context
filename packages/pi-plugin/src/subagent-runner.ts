@@ -31,6 +31,7 @@ import { probeChildSpawnFence } from "@magic-context/core/features/magic-context
 import { openDatabase } from "@magic-context/core/features/magic-context/storage";
 import type { SubagentKind } from "@magic-context/core/features/magic-context/storage-subagent-invocations";
 import { recordChildInvocation } from "@magic-context/core/features/magic-context/subagent-token-capture";
+import { reportFreeTierRefusal } from "@magic-context/core/shared/free-tier-notice";
 import {
 	ompModelRefToCanonical,
 	piHostModelRefLookupOrder,
@@ -1673,6 +1674,11 @@ export class PiSubagentRunner implements SubagentRunner {
 						sessionLog(
 							options.accountingSessionId ?? "subagent",
 							classified.error,
+						);
+						reportFreeTierRefusal(
+							typeof options.model === "string" ? options.model : undefined,
+							options.agent.includes("historian") ? "historian" : "dreamer",
+							this.invocation.targetHarness,
 						);
 					}
 					result = classified;

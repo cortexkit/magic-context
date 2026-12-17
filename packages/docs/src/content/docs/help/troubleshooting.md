@@ -129,6 +129,27 @@ After each Magic Context release, update both hosts before using either one, so 
 
 ---
 
+## Free models refuse background work (OpenCode Zen)
+
+**Symptom:** Magic Context tells you that a model such as `opencode/deepseek-v4.1-flash-free` refuses its background work on the free tier, or summaries and nightly tasks run on a fallback model you didn't expect to pay for.
+
+**Why it happens:** OpenCode Zen's free models accept ordinary OpenCode chats but refuse Magic Context's background runs (historian summaries, `/ctx-recomp` and dreamer tasks) with a free usage limit error. Pi and Oh My Pi get a different refusal for the same models: Zen's free tier only serves requests made from within OpenCode. Magic Context then moves on to the next model in that chain, or stops the run if none is left.
+
+**Fix:** In `magic-context.jsonc`, choose a model outside Zen's free tier for summaries and nightly tasks, and leave the free model out of their `fallback_models`:
+
+```jsonc
+{
+  "historian": { "opencode": { "model": "provider/model" } },
+  "dreamer": { "opencode": { "model": "provider/model" } }
+}
+```
+
+On Pi the keys are `historian.pi.model` and `dreamer.pi.model`; on Oh My Pi, `historian.omp.model` and `dreamer.omp.model`. A task override under `dreamer.<harness>.tasks.<task>.model` replaces the dreamer model for that task.
+
+The notice appears once per model until the host restarts: as a toast on OpenCode 1, as a dialog in the OpenCode 2 terminal, and as a warning on Pi and Oh My Pi. OpenCode 2 Desktop and headless servers have no place to show it, so there it is only in the plugin log, and `doctor --issue` includes that log line.
+
+---
+
 ## `/compact` doesn't shrink the next request in OpenCode 2
 
 Starting with OpenCode 2.3.1, OpenCode can prepare a compaction after a high-usage reply. If `/compact` uses that prepared answer, Magic Context keeps your history, but the next request doesn't get smaller.
