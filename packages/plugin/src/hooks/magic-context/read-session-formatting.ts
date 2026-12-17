@@ -111,19 +111,24 @@ export function extractToolCallSummaries(parts: unknown[]): string[] {
         const input = state.input as Record<string, unknown> | null;
         const metadata = state.metadata as Record<string, unknown> | null;
 
-        // Prefer the call's own description. A shell call does not always have
-        // one (Pi's bash tool takes none), so extractKeyArg falls back to its command.
+        // Descriptions can be host-injected and must not hide the call's key
+        // argument (e.g. a shell command). A shell call also does not always
+        // have one (Pi's bash tool takes none), so extractKeyArg falls back to its command.
         const description =
             (input && typeof input.description === "string" && input.description) ||
             (metadata && typeof metadata.description === "string" && metadata.description);
+        const toolName = p.tool as string;
+        const keyArg = extractKeyArg(toolName, input);
         if (description) {
-            summaries.push(`TC: ${description}`);
+            summaries.push(
+                keyArg && keyArg !== description
+                    ? `TC: ${description} — ${keyArg}`
+                    : `TC: ${description}`,
+            );
             continue;
         }
 
         // Fall back to tool_name(key_arg) for common tools
-        const toolName = p.tool as string;
-        const keyArg = extractKeyArg(toolName, input);
         summaries.push(keyArg ? `TC: ${toolName}(${keyArg})` : `TC: ${toolName}`);
     }
     return summaries;

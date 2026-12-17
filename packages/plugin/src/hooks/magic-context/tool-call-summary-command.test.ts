@@ -31,12 +31,25 @@ describe("tool-call summary lines for shell calls", () => {
         ).toEqual(["TC: bash(git status --short)"]);
     });
 
-    it("keep the description first when the call has one", () => {
+    it("keep the command alongside a host-injected description", () => {
         expect(
             extractToolCallSummaries([
                 toolPart("shell", { command: "cat PLAYBOOK.md", description: "Read the playbook" }),
             ]),
-        ).toEqual(["TC: Read the playbook"]);
+        ).toEqual(["TC: Read the playbook — cat PLAYBOOK.md"]);
+        expect(
+            extractToolCallSummaries([
+                toolPart("read", { filePath: "src/index.ts", description: "Read the entry" }),
+            ]),
+        ).toEqual(["TC: Read the entry — src/index.ts"]);
+        expect(
+            extractToolCallSummaries([toolPart("question", { description: "Ask the user" })]),
+        ).toEqual(["TC: Ask the user"]);
+        expect(
+            extractToolCallSummaries([
+                toolPart("shell", { command: "  \n  ", description: "Run nothing" }),
+            ]),
+        ).toEqual(["TC: Run nothing"]);
     });
 
     it("put a multi-line command on one line and cut it at 200 characters", () => {

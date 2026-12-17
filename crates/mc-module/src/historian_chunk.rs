@@ -1901,16 +1901,20 @@ fn build_tool_expansion_lookup(
 }
 
 fn format_tool_summary(name: &str, input: &Value) -> String {
-    if let Some(description) = input
+    let description = input
         .get("description")
         .and_then(Value::as_str)
-        .filter(|v| !v.is_empty())
-    {
-        format!("TC: {description}")
-    } else if let Some(key_arg) = extract_key_arg(input) {
-        format!("TC: {name}({key_arg})")
-    } else {
-        format!("TC: {name}")
+        .filter(|v| !v.is_empty());
+    let key_arg = extract_key_arg(input);
+    if let Some(description) = description {
+        return match key_arg {
+            Some(key_arg) if key_arg != description => format!("TC: {description} — {key_arg}"),
+            _ => format!("TC: {description}"),
+        };
+    }
+    match key_arg {
+        Some(key_arg) => format!("TC: {name}({key_arg})"),
+        None => format!("TC: {name}"),
     }
 }
 
@@ -2276,10 +2280,10 @@ mod tests {
         );
     }
 
-    /// A shell call with no description is summarized with its command, on one line; a
-    /// description still comes first, as in the TypeScript formatter.
+    /// A shell call is summarized with its command, on one line, even when a
+    /// host-injected description is present; the command still follows it.
     #[test]
-    fn shell_call_summaries_keep_the_command_when_no_description_is_given() {
+    fn shell_call_summaries_keep_the_command_with_or_without_a_description() {
         assert_eq!(
             format_tool_summary("shell", &json!({"command": "cat PLAYBOOK.md\n| head"})),
             "TC: shell(cat PLAYBOOK.md | head)"
@@ -2289,7 +2293,14 @@ mod tests {
                 "shell",
                 &json!({"command": "cat PLAYBOOK.md", "description": "Read the playbook"})
             ),
-            "TC: Read the playbook"
+            "TC: Read the playbook — cat PLAYBOOK.md"
+        );
+        assert_eq!(
+            format_tool_summary(
+                "read",
+                &json!({"filePath": "src/index.ts", "description": "Read it"})
+            ),
+            "TC: Read it — src/index.ts"
         );
         assert_eq!(
             format_tool_summary("bash", &json!({"command": "x".repeat(250)})),
