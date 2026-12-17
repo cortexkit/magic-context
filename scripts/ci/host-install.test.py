@@ -106,7 +106,7 @@ class HostInstallTests(unittest.TestCase):
         python.chmod(0o755)
         result = self.run_ci("oc1", "1.18.30", "--resume-after-first", CI_INSTALL_EXACT_CACHE_HIT="true")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("failed integrity check; retrying the upstream installer", result.stderr)
+        self.assertIn("failed integrity check; retrying the registry install", result.stderr)
         self.assertFalse((self.root / "executed-cache").exists())
 
 

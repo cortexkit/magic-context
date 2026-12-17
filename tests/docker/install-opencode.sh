@@ -4,21 +4,8 @@
 # Search GitHub's release list first, then use the opencode-ai npm registry
 # metadata when shared runner egress exhausts GitHub's API quota.
 #
-# The official one-liner (`curl -fsSL https://opencode.ai/install | bash`) fails in
-# two silent or recurring ways from CI:
-#   - a transient reset on the installer fetch leaves bash reading an empty script,
-#     the pipeline exits 0, the Docker layer is marked DONE, and every test in the
-#     image later fails with `opencode: not found` (release gate, 2026-09-18);
-#   - with no version pinned the installer resolves "latest" through
-#     api.github.com, which is rate-limited per source IP and routinely exhausted
-#     on shared runner egress ("Failed to fetch version information", release
-#     gates on 2026-09-13, 09-15 and again locally on 09-18).
-# So: download the installer to a file (its fetch has its own exit status),
-# install the tested OpenCode 1.x host (or an explicit OPENCODE_VERSION), retry each
-# network step with backoff, and assert the binary runs before the layer ends.
-# This script installs OpenCode 1.x through its release installer. OpenCode 2 is not
-# installed this way: its images install `@opencode/cli` from npm (see
-# tests/docker/opencode2/Dockerfile), and this installer cannot unpack a 2.x release.
+# Install the standalone binary from the exact npm platform package. The moving
+# upstream installer no longer looks for the package names OpenCode 1 publishes.
 set -euo pipefail
 
 retry() {
@@ -28,7 +15,7 @@ retry() {
     local attempt=0 delay remaining
     while (( attempt < limit && (deadline == 0 || SECONDS < deadline) )); do
         attempt=$((attempt + 1))
-        if "$@"; then return 0; fi
+        if "$@"; then return 0; elif [[ $? == 64 ]]; then return 64; fi
         if (( attempt == limit )); then break; fi
         delay=$((attempt * delay_step))
         if (( deadline != 0 )); then
@@ -51,7 +38,7 @@ if [ "$version" = latest ]; then
         local remaining=$((lookup_deadline - SECONDS))
         if (( remaining <= 0 )); then return 1; fi
         if (( remaining > 30 )); then remaining=30; fi
-        curl -fsS --connect-timeout 15 --max-time "$remaining" "$@"
+        curl -q -fsS --connect-timeout 15 --max-time "$remaining" "$@"
     }
 
     select_stable_version() {
@@ -126,24 +113,97 @@ if [ "${OPENCODE_VERSION:-}" = latest ]; then
     echo "install-opencode: resolved latest version via $version_source"
 fi
 
-installer="$(mktemp)"
-trap 'rm -f "$installer"' EXIT
-
-fetch_installer() {
-    curl -fsSL --connect-timeout 15 --max-time 120 https://opencode.ai/install -o "$installer" \
-        && [ -s "$installer" ]
-}
-retry "installer fetch" 5 5 0 fetch_installer
-echo "install-opencode: installing opencode v${version}"
-
-run_installer() { bash "$installer" --version "$version"; }
-retry "installer run" 5 5 0 run_installer
-
-# The installer writes to $HOME/.opencode/bin (/root inside the images, the runner's
-# home on a CI host).
-export PATH="$HOME/.opencode/bin:$PATH"
-if ! command -v opencode >/dev/null 2>&1; then
-    echo "install-opencode: installer completed but no opencode binary on PATH" >&2
-    exit 1
+version="${version#v}"
+if [[ ! "$version" =~ ^1\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    echo "install-opencode: expected an exact OpenCode 1 version, got $version" >&2
+    exit 64
 fi
-opencode --version
+
+case "$(uname -s)" in
+    Linux) os=linux ;;
+    Darwin) os=darwin ;;
+    *) echo "install-opencode: unsupported operating system: $(uname -s)" >&2; exit 64 ;;
+esac
+case "$(uname -m)" in
+    x86_64) arch=x64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) echo "install-opencode: unsupported architecture: $(uname -m)" >&2; exit 64 ;;
+esac
+target="$os-$arch"
+if [[ "$arch" == x64 ]]; then
+    if [[ "$os" == linux ]] && ! grep -qw avx2 /proc/cpuinfo; then
+        target+=-baseline
+    elif [[ "$os" == darwin && "$(sysctl -n hw.optional.avx2_0 2>/dev/null || true)" != 1 ]]; then
+        target+=-baseline
+    fi
+fi
+if [[ "$os" == linux && "$(ldd --version 2>&1 || true)" == *musl* ]]; then
+    target+=-musl
+fi
+
+package="opencode-$target"
+registry=https://registry.npmjs.org
+bin="$HOME/.opencode/bin"
+mkdir -p "$bin"
+scratch="$(mktemp -d "${TMPDIR:-$HOME/.opencode}/opencode1.XXXXXXXX")"
+trap 'rm -rf -- "$scratch"' EXIT
+
+fetch_package() {
+    local url="$1" file="$2" description="$3" status
+    # Do not follow redirects: all artifact requests must stay on the registry.
+    status="$(curl -q -sS --connect-timeout 15 --max-time 120 -w '%{http_code}' -o "$file" "$url")" || return 1
+    case "$status" in
+        200) [ -s "$file" ] ;;
+        404)
+            echo "install-opencode: OpenCode $version binary for $target is not yet published on npm ($description: HTTP 404)" >&2
+            return 64
+            ;;
+        *) echo "install-opencode: $description: HTTP $status" >&2; return 1 ;;
+    esac
+}
+
+retry "OpenCode release metadata fetch" 5 5 0 fetch_package \
+    "$registry/opencode-ai/$version" "$scratch/release.json" "opencode-ai@$version"
+platform_version="$(node -e '
+    const [file, name] = process.argv.slice(1);
+    console.log(require(file).optionalDependencies?.[name] ?? "");
+' "$scratch/release.json" "$package")"
+if [[ "$platform_version" != "$version" ]]; then
+    echo "install-opencode: opencode-ai@$version does not list $package@$version; no published binary for $target" >&2
+    exit 64
+fi
+
+retry "OpenCode platform metadata fetch" 5 5 0 fetch_package \
+    "$registry/$package/$platform_version" "$scratch/platform.json" "$package@$platform_version"
+tarball="$registry/$package/-/$package-$platform_version.tgz"
+integrity="$(node -e '
+    const [file, url] = process.argv.slice(1);
+    const { dist } = require(file);
+    if (dist?.tarball !== url || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(dist?.integrity ?? "")) {
+        console.error("install-opencode: platform metadata did not contain the expected npm tarball and SHA-512 integrity");
+        process.exit(1);
+    }
+    console.log(dist.integrity);
+' "$scratch/platform.json" "$tarball")"
+retry "OpenCode tarball fetch" 5 5 0 fetch_package "$tarball" "$scratch/package.tgz" "$package tarball"
+node -e '
+    const [file, expected] = process.argv.slice(1);
+    const hash = require("node:crypto").createHash("sha512");
+    require("node:fs").createReadStream(file).on("data", chunk => hash.update(chunk)).on("end", () => {
+        if (`sha512-${hash.digest("base64")}` !== expected) {
+            console.error("install-opencode: OpenCode tarball failed npm integrity verification");
+            process.exitCode = 64;
+        }
+    });
+' "$scratch/package.tgz" "$integrity"
+
+echo "install-opencode: installing opencode v$version"
+tar -xOzf "$scratch/package.tgz" package/bin/opencode > "$scratch/opencode"
+chmod 755 "$scratch/opencode"
+actual="$("$scratch/opencode" --version)"
+if [[ "$actual" != "$version" ]]; then
+    echo "install-opencode: expected binary version $version, got $actual" >&2
+    exit 64
+fi
+mv -f "$scratch/opencode" "$bin/opencode"
+printf '%s\n' "$actual"
