@@ -37,9 +37,22 @@ const idle = (seq: number): Row => [seq, "idle", { outcome: "failed", error: out
 // synthetic continuation instructions at 11/18, and the terminal idle at 25.
 const cappedHistory = [answer(5), synthetic(11), answer(12), synthetic(18), answer(19), idle(25)];
 
+// Longer than Bun's CI test timeout: these cases check store rows, not prompt deadlines.
+const STORE_CASE_PROMPT_TIMEOUT_MS = 60_000;
+const previousChildIds: string[] = [];
+
 async function withCarrier(
     check: (attempt: (rows: Row[]) => Promise<HiddenCompletion>) => Promise<void>,
 ) {
+    const hook = new HiddenChildHook();
+    // On a fresh hook, a fixture ID can only be refused here if it was marked
+    // stopped process-wide. Consume the IDs so only this case reports the leak.
+    for (const id of previousChildIds.splice(0)) {
+        expect(
+            () => hook.compactionSummary(id),
+            `Previous output-limit store case left child ${id} marked stopped`,
+        ).not.toThrow();
+    }
     const { dir, cleanup } = createTestTempDir("oc2-output-limit-store-");
     const path = join(dir, "fixture.db");
     const store = new Database(path);
@@ -48,9 +61,12 @@ async function withCarrier(
         seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT)`);
     db.exec("CREATE TABLE schema_migrations_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     const insert = store.prepare("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)");
-    const hook = new HiddenChildHook();
-    let children = 0;
-    const create = mock(async () => ({ id: `child-${++children}` }));
+    const create = mock(async () => {
+        // The retirement record outlives this hook and executor, so never reuse a fake ID.
+        const id = `store-test-child-${crypto.randomUUID()}`;
+        previousChildIds.push(id);
+        return { id };
+    });
     let attemptRows: Row[] = [];
     let baseline = 0;
     const host: HiddenChildHost = {
@@ -108,7 +124,7 @@ async function withCarrier(
         kind: "historian",
         system: "historian system",
         model: "mock/cheap",
-        timeoutMs: 1000,
+        timeoutMs: STORE_CASE_PROMPT_TIMEOUT_MS,
         title: "ignored",
         directory: dir,
     });
