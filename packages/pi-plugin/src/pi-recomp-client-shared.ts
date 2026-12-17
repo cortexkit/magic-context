@@ -26,9 +26,20 @@ export function createPiHistorianClient(args: {
 	notify: (text: string) => void;
 }) {
 	const sessions = new Map<string, unknown[]>();
+	// The run in flight per session, so `session.abort` can stop it.
+	const activeRuns = new Map<
+		string,
+		{ controller: AbortController; settled: Promise<void> }
+	>();
 	let counter = 0;
+	// Archive and delete are final: a run still settling loses its write right.
+	function evict(sessionId: string): void {
+		sessions.delete(sessionId);
+		activeRuns.delete(sessionId);
+	}
 	async function prompt(input: unknown): Promise<Record<string, never>> {
-		if (args.signal?.aborted)
+		const callSignal = readSignal(input);
+		if (args.signal?.aborted || callSignal?.aborted)
 			throw new Error("prompt aborted by external signal");
 		const body = readBody(input);
 		const sessionId = readPathId(input);
@@ -52,7 +63,15 @@ export function createPiHistorianClient(args: {
 			input && typeof input === "object" && "cacheTail" in input
 				? input.cacheTail
 				: undefined;
-		const result = await args.runner.run({
+		// The shared timeout path aborts the per-call signal; the outer signal
+		// covers the whole recomp; the session controller serves `session.abort`.
+		const controller = new AbortController();
+		const signal = AbortSignal.any(
+			[args.signal, callSignal, controller.signal].filter(
+				(entry): entry is AbortSignal => entry !== undefined,
+			),
+		);
+		const runPromise = args.runner.run({
 			agent: "magic-context-historian",
 			systemPrompt: args.systemPrompt,
 			userMessage: promptText,
@@ -69,16 +88,35 @@ export function createPiHistorianClient(args: {
 				: args.thinkingLevel,
 			accountingSessionId: args.accountingSessionId,
 			accountingSubagent: "recomp",
-			signal: args.signal,
+			signal,
 		});
-		if (args.signal?.aborted)
-			throw new Error("prompt aborted by external signal");
+		const activeRun = {
+			controller,
+			settled: runPromise.then(
+				() => {},
+				() => {},
+			),
+		};
+		activeRuns.set(sessionId, activeRun);
+		let result: Awaited<typeof runPromise>;
+		// Only the session's current run, on a session still live, may store its reply.
+		let ownsSession = false;
+		try {
+			result = await runPromise;
+		} finally {
+			if (activeRuns.get(sessionId) === activeRun) {
+				activeRuns.delete(sessionId);
+				ownsSession = sessions.has(sessionId);
+			}
+		}
+		if (signal.aborted) throw new Error("prompt aborted by external signal");
 		if (!result.ok) {
 			throw new Error(
 				`Pi recomp historian failed (${result.reason}): ${result.error}`,
 			);
 		}
-		sessions.set(sessionId, [makeMessage("assistant", result.assistantText)]);
+		if (ownsSession)
+			sessions.set(sessionId, [makeMessage("assistant", result.assistantText)]);
 		return {};
 	}
 	return {
@@ -96,12 +134,39 @@ export function createPiHistorianClient(args: {
 			messages: async (input: unknown) => ({
 				data: sessions.get(readPathId(input)) ?? [],
 			}),
+			// Stops the session's run, not just the caller's wait on it.
+			abort: async (input: unknown) => {
+				const activeRun = activeRuns.get(readPathId(input));
+				if (!activeRun) return {};
+				activeRun.controller.abort();
+				await activeRun.settled;
+				return {};
+			},
+			// Shared teardown archives an unsettled child for OpenCode's age-gated
+			// sweep. This in-memory facade has no sweep, so archiving evicts it.
+			update: async (input: unknown) => {
+				if (!isArchiveRequest(input)) return {};
+				evict(readPathId(input));
+				return {};
+			},
 			delete: async (input: unknown) => {
-				sessions.delete(readPathId(input));
+				evict(readPathId(input));
 				return {};
 			},
 		},
 	};
+}
+
+function readSignal(input: unknown): AbortSignal | undefined {
+	if (typeof input !== "object" || input === null) return undefined;
+	const signal = (input as { signal?: unknown }).signal;
+	return signal instanceof AbortSignal ? signal : undefined;
+}
+
+function isArchiveRequest(input: unknown): boolean {
+	if (typeof input !== "object" || input === null) return false;
+	const body = (input as { body?: { time?: { archived?: unknown } } }).body;
+	return typeof body?.time?.archived === "number";
 }
 
 function readPathId(input: unknown): string {
