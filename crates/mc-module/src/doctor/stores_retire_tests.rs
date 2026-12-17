@@ -302,9 +302,11 @@ fn the_left_stored_finding_names_the_unknown_tables_of_both_stores() {
     assert_eq!(findings.len(), 2);
     let store = format!("{:?}", findings[0]);
     assert!(store.contains("retire.store_not_known"), "{store}");
+    assert!(store.contains("a retired Fonso"), "{store}");
     assert!(store.contains("context.summary_quotes"), "{store}");
     assert!(store.contains("sessions.future_notes"), "{store}");
     let text = format!("{:?}", findings[1]);
+    assert!(text.contains("a retired Fonso"), "{text}");
     assert!(text.contains("context.summary_quotes"), "{text}");
     assert!(text.contains("sessions.future_notes"), "{text}");
     assert!(text.contains("unknown_table_1_code"), "{text}");
@@ -550,6 +552,7 @@ fn a_parked_delete_and_moved_chats_with_nothing_here_are_reported() {
     let text = format!("{findings:?}");
     assert!(text.contains("retire.parked"), "{text}");
     assert!(text.contains("retire.moved_chats_not_here"), "{text}");
+    assert!(text.contains("a retired Fonso"), "{text}");
     assert!(text.contains("nothing_stored_here"), "{text}");
     assert!(!text.contains("retire.left_stored"), "{text}");
 }
@@ -581,6 +584,7 @@ fn an_unknown_list_member_the_module_recorded_is_reported_with_its_place_and_tim
         text.contains("has a member this build does not know"),
         "{text}"
     );
+    assert!(text.contains("retired Fonsos'"), "{text}");
     assert!(text.contains("result.chats-3-.new_member"), "{text}");
     assert!(text.contains("1700000000000"), "{text}");
 }

@@ -306,10 +306,11 @@ fn build_manifest(
                 },
                 description: match method {
                     crate::docs_proposals::flow::EVENTS_GET => Some(
-                        "Memory lists and documentation proposals addressed to this Alfonso".into(),
+                        "Memory lists and documentation proposals addressed to this Fonso".into(),
                     ),
                     crate::docs_proposals::flow::STATE => Some(
-                        "Whether a documentation proposal addressed to this Alfonso is still pending".into(),
+                        "Whether a documentation proposal addressed to this Fonso is still pending"
+                            .into(),
                     ),
                     _ => None,
                 },
@@ -7179,11 +7180,11 @@ mod flow_tests {
         for (op, description) in [
             (
                 "events_get",
-                "Memory lists and documentation proposals addressed to this Alfonso",
+                "Memory lists and documentation proposals addressed to this Fonso",
             ),
             (
                 "docs_proposals.state",
-                "Whether a documentation proposal addressed to this Alfonso is still pending",
+                "Whether a documentation proposal addressed to this Fonso is still pending",
             ),
         ] {
             let declared = surface["operations"]

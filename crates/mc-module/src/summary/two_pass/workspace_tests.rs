@@ -227,6 +227,7 @@ async fn workspace_head_facts_choose_own_or_shared_memory_and_not_a_project() {
         let (prompt, request) = sent(&client, &db);
         assert!(
             prompt.contains("workspace head with no project")
+                && prompt.contains("this Fonso, the agent this session belongs to")
                 && prompt.contains("holds for every one"),
             "{prompt}"
         );

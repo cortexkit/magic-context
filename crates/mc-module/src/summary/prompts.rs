@@ -263,7 +263,7 @@ impl SummaryPrompts {
             text.insert_str(self.decisions_end, &format!("\n{}", workspace.text()));
         }
         if self.workspace_head {
-            text.insert_str(self.decisions_end, "\nThis session belongs to a workspace head with no project. In these instructions, storing a fact for this project means storing it only for this Alfonso. Do not select any member project as its owner.");
+            text.insert_str(self.decisions_end, "\nThis session belongs to a workspace head with no project. In these instructions, storing a fact for this project means storing it only for this Fonso, the agent this session belongs to. Do not select any member project as its owner.");
         }
         // The fact ids are filled in after the rule goes in, and only where
         // the decisions frame names them, so a workspace or project name

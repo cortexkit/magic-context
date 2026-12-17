@@ -1813,7 +1813,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 .and_then(|authority| authority.staged_agent(&fact.project))
                 .is_some()
             {
-                tracing::info!(fact_id = %fact.id, reason = %why, "ck-mc: turn two: a fact asked to be stored for the workspace, but it is stored for its Alfonso");
+                tracing::info!(fact_id = %fact.id, reason = %why, "ck-mc: turn two: a fact asked to be stored for the workspace, but it is stored for its Fonso");
             } else {
                 tracing::info!(
                     fact_id = %fact.id,
@@ -3248,7 +3248,7 @@ async fn workspace_rule_for<C: RunnerClient>(
                 .insert(workspace.clone());
             if first {
                 if job.own_agent().is_some() {
-                    tracing::warn!(%workspace, "ck-mc: turn two: Entorhinal did not say which projects the workspace holds; the second turn offers no workspace level, so new memories stay with their Alfonso");
+                    tracing::warn!(%workspace, "ck-mc: turn two: Entorhinal did not say which projects the workspace holds; the second turn offers no workspace level, so new memories stay with their Fonso");
                 } else {
                     tracing::warn!(
                         %workspace,

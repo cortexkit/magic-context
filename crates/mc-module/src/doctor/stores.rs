@@ -412,7 +412,7 @@ fn retire_left_stored(
         findings.push(finding(
             "retire.parked",
             Severity::Warning,
-            "The delete of some chats of a retired Alfonso failed the same way at three starts in a row and is no longer tried; those chats stay closed and part of their data may remain.",
+            "The delete of some chats of a retired Fonso failed the same way at three starts in a row and is no longer tried; those chats stay closed and part of their data may remain.",
             vec![count("count", parked)],
         ));
     }
@@ -486,7 +486,7 @@ fn retire_left_stored(
         findings.push(finding(
             "retire.left_stored",
             Severity::Info,
-            "Some chats of a retired Alfonso were left stored on this computer, because a condition of their delete does not hold.",
+            "Some chats of a retired Fonso were left stored on this computer, because a condition of their delete does not hold.",
             details,
         ));
     }
@@ -588,7 +588,7 @@ fn retire_store_not_known(
     findings.push(finding(
         "retire.store_not_known",
         Severity::Warning,
-        "A store holds tables or triggers this build does not fully know, so retire deletes no chat of a retired Alfonso until the module is updated.",
+        "A store holds tables or triggers this build does not fully know, so retire deletes no chat of a retired Fonso until the module is updated.",
         details,
     ));
     Ok(())
@@ -618,7 +618,7 @@ fn retire_refs(conn: &Connection, findings: &mut Vec<Finding>) -> rusqlite::Resu
         findings.push(finding(
             "retire.moved_chats_not_here",
             Severity::Info,
-            "Some moved chats of a retired Alfonso were never opened on this computer and nothing of them was found to delete here.",
+            "Some moved chats of a retired Fonso were never opened on this computer and nothing of them was found to delete here.",
             details,
         ));
     }
@@ -641,7 +641,7 @@ fn retire_list_member(conn: &Connection, findings: &mut Vec<Finding>) -> rusqlit
     findings.push(finding(
         "retire.list_member_unknown",
         Severity::Warning,
-        "The module's last recorded observation: Entorhinal's list of retired Alfonsos' chats has a member this build does not know, so retire is paused until the module is updated.",
+        "The module's last recorded observation: Entorhinal's list of retired Fonsos' chats has a member this build does not know, so retire is paused until the module is updated.",
         vec![
             code("member_path_code", &path),
             evidence(
