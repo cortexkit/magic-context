@@ -230,8 +230,8 @@ fn read_records(conn: &Connection, project: &str, records: &mut Group) -> rusqli
 
 pub(super) fn record_tables() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
     let mut tables = Vec::new();
-    // Leases coordinate current work; neither dream_locks nor the Git sweep
-    // coordinator is project data a removal can offer or delete.
+    // The dreamer and Git sweep leases coordinate current work. Reviews omit
+    // them because they do not belong to the project's stored content.
     for table in ["dream_task_runs", "dream_schedules"] {
         tables.push((
             table,
