@@ -56,7 +56,7 @@ pub(super) fn read(
                 }
                 (false, _) => (
                     &mut *local,
-                    json!(row_revision(row, columns.iter().copied())?),
+                    json!(local_row_revision(table, row, columns.iter().copied())?),
                 ),
             };
             group.push(
@@ -208,12 +208,17 @@ pub(super) fn stored_revision_columns(
                         | "failures"
                         | "watermark_json"
                 ),
+                // The dreamer records which version of its lease each batch
+                // ran under without changing the run's decisions or outcome.
+                "dream_task_runs" => name == "leases_json",
                 // refresh_primers::promote fills in missing question vectors.
                 "primer_candidates" => {
                     matches!(name, "question_embedding" | "question_embedding_model_id")
                 }
                 // upkeep's commit indexer stamps when it wrote the index row.
                 "git_commits" => name == "indexed_at",
+                // Upkeep can regenerate a vector without changing its commit.
+                "git_commit_embeddings" => matches!(name, "embedding" | "created_at"),
                 _ => false,
             };
             (!derived).then_some(column)
@@ -545,9 +550,48 @@ pub(super) fn row_revision(
     row: &Row<'_>,
     columns: impl IntoIterator<Item = usize>,
 ) -> rusqlite::Result<String> {
+    revision(row, columns, None)
+}
+
+pub(super) fn local_row_revision(
+    table: &str,
+    row: &Row<'_>,
+    columns: impl IntoIterator<Item = usize>,
+) -> rusqlite::Result<String> {
+    let metadata = (table == "memories")
+        .then(|| row.as_ref().column_index("metadata_json"))
+        .transpose()?;
+    revision(row, columns, metadata)
+}
+
+fn revision(
+    row: &Row<'_>,
+    columns: impl IntoIterator<Item = usize>,
+    metadata: Option<usize>,
+) -> rusqlite::Result<String> {
     let mut hash = Sha256::new();
     for column in columns {
-        match row.get_ref(column)? {
+        let value = row.get_ref(column)?;
+        let normalized;
+        let value = match value {
+            ValueRef::Text(bytes) if metadata == Some(column) => {
+                match serde_json::from_slice::<Value>(bytes) {
+                    Ok(mut metadata @ Value::Object(_)) => {
+                        crate::replica::removal::strip_metadata_bookkeeping(&mut metadata);
+                        if metadata.is_null() {
+                            ValueRef::Null
+                        } else {
+                            normalized =
+                                serde_jcs::to_vec(&metadata).expect("memory metadata is JSON");
+                            ValueRef::Text(&normalized)
+                        }
+                    }
+                    _ => value,
+                }
+            }
+            _ => value,
+        };
+        match value {
             ValueRef::Null => hash.update([0]),
             ValueRef::Integer(value) => {
                 hash.update([1]);
@@ -558,7 +602,7 @@ pub(super) fn row_revision(
                 hash.update(value.to_bits().to_be_bytes());
             }
             ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
-                hash.update([if matches!(row.get_ref(column)?, ValueRef::Text(_)) {
+                hash.update([if matches!(value, ValueRef::Text(_)) {
                     3
                 } else {
                     4

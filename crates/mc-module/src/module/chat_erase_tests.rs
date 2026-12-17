@@ -235,6 +235,67 @@ async fn project_removal_finishes_when_a_reviewed_chat_was_retired_or_is_absent(
 }
 
 #[tokio::test]
+async fn project_removal_waits_for_both_stores_when_retire_gate_says_deleted() {
+    let (dir, db, _) = chat_fixture();
+    let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    let key = SessionRef::new("thalamus-harness", "opencode", "a-first");
+    store.save(&key, &crate::store::Durable::default()).unwrap();
+    let module = Module::new(
+        crate::transport::SubcRunnerClient::new(
+            dir.path().join("unused.sock"),
+            Arc::new(crate::child_scopes::ChildScopes::new("test")),
+        ),
+        Settings::default(),
+        Some(ContextDb::open(&db.path).unwrap()),
+        Some(store),
+    );
+    let removal = reviewed_chats(&db);
+    module
+        .journal()
+        .gate()
+        .hold_retired(&key.session, Retired::Deleted);
+
+    let held = module
+        .erase_reviewed_project_chats(&db, &removal, BOX_ID)
+        .await
+        .expect_err("a parked retire can leave the chat intact");
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].kind, ProjectChatFailureKind::RetireHoldsChat);
+    assert_eq!(chat_progress(&db), ("deleting".into(), 0, 0));
+    db.with_connection(|conn| {
+        assert_eq!(
+            conn.query_row("SELECT session_id FROM notes", [], |row| row
+                .get::<_, String>(0))
+                .unwrap(),
+            key.session
+        );
+        conn.execute_batch(
+            "DELETE FROM notes WHERE session_id = 'a-first';
+             DELETE FROM session_projects WHERE session_id = 'a-first';",
+        )
+        .unwrap();
+    });
+    let held = module
+        .erase_reviewed_project_chats(&db, &removal, BOX_ID)
+        .await
+        .expect_err("the session store still has the chat");
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].kind, ProjectChatFailureKind::RetireHoldsChat);
+    assert_eq!(chat_progress(&db), ("deleting".into(), 0, 0));
+
+    module
+        .retire_host()
+        .unwrap()
+        .clear_sessions_db(&key.runner, &key.harness, &key.session)
+        .unwrap();
+    module
+        .erase_reviewed_project_chats(&db, &removal, BOX_ID)
+        .await
+        .unwrap();
+    assert_eq!(chat_progress(&db), ("done".into(), 2, 0));
+}
+
+#[tokio::test]
 async fn project_removal_retries_held_chat_without_stopping_other_chats() {
     let (_dir, db, module) = chat_fixture();
     let removal = reviewed_chats(&db);

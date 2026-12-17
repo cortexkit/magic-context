@@ -300,3 +300,100 @@ fn local_project_removal_ignores_checks_and_schedule_progress_and_keeps_leases()
         assert_eq!(rows, ("2".into(), "swe:curate".into(), 1, 1));
     });
 }
+
+#[test]
+fn local_project_removal_ignores_memory_retry_metadata_but_keeps_changed_evidence() {
+    let f = Fixture::new();
+    f.execute("INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,
+                                    first_seen_at,created_at,updated_at,last_seen_at,metadata_json)
+               VALUES (1,'project','pj-removal','swe:architecture','ARCHITECTURE','Retry only','h1',1,1,1,1,
+                           '{\"dreamerVerifiedCommit\":\"same\"}'),
+                      (2,'project','pj-removal','swe:architecture','ARCHITECTURE','Changed proof','h2',1,1,1,1,
+                           '{\"dreamerVerifiedCommit\":\"old\"}');");
+    let receipt = f.receipt(&["memories_local"]);
+    f.execute("UPDATE memories SET metadata_json = json_set(metadata_json,
+                '$.dreamerMappingAttempt', json('{\"revision\":1,\"at\":2}'),
+                '$.dreamerCheckedAt', 2, '$.dreamerCheckedRevision', 1, '$.dreamerNotCode', 1);
+               UPDATE memories SET metadata_json = json_set(metadata_json, '$.dreamerVerifiedCommit', 'new') WHERE id = 2;");
+    apply(&f.db, &receipt, COMPUTER, NOW + 1).unwrap();
+    assert_eq!(
+        f.db.with_connection(|conn| conn.query_row(
+            "SELECT group_concat(id) FROM memories",
+            [],
+            |row| row.get::<_, String>(0)
+        ))
+        .unwrap(),
+        "2"
+    );
+}
+
+#[test]
+fn local_project_removal_deletes_consumed_observations_not_the_promoted_memory() {
+    use crate::memory_writes::person;
+
+    let f = Fixture::new();
+    f.execute("INSERT INTO memory_observations (id,content,session_id,project_id,created_at)
+               VALUES (1,'Promoted','session','pj-removal',1), (2,'Dismissed','session','pj-removal',1);");
+    let receipt = f.receipt(&["memories_local"]);
+    let promoted = f.db.with_connection(|conn| {
+        let promoted = person::promote(conn, 1, ("swe:architecture", "ARCHITECTURE")).unwrap();
+        assert_eq!(person::dismiss_observations(conn, &[2]).unwrap(), 1);
+        promoted
+    });
+    apply(&f.db, &receipt, COMPUTER, NOW + 1).unwrap();
+    f.db.with_connection(|conn| {
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM memory_observations", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT content FROM memories WHERE id = ?1 AND level = 'global'",
+                [promoted],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "Promoted"
+        );
+    });
+}
+
+#[test]
+fn local_project_removal_ignores_record_leases_and_derived_commit_vectors() {
+    let f = Fixture::new();
+    f.execute(
+        "INSERT INTO dream_task_runs (id,task,kind,level,owner_id,profile,started_at) VALUES
+                      (1,'swe:verify','verify','project','pj-removal','work',1),
+                      (2,'swe:verify','verify','project','pj-removal','work',2);
+               INSERT INTO git_commits (sha,project_path,short_sha,message,committed_at,indexed_at)
+                  VALUES ('id','pj-removal','id','Still the reviewed commit',1,1);
+               INSERT INTO git_commit_embeddings (project_path,sha,model_id,embedding,created_at)
+                  VALUES ('pj-removal','id','test',x'0102',1);",
+    );
+    let receipt = f.receipt(&["records"]);
+    f.execute(
+        "UPDATE dream_task_runs SET leases_json = '{\"generation\":2}';
+               UPDATE dream_task_runs SET outcome = 'failed', error = 'new error' WHERE id = 2;
+               UPDATE git_commit_embeddings SET embedding = x'0304', created_at = 2;",
+    );
+    apply(&f.db, &receipt, COMPUTER, NOW + 1).unwrap();
+    let (runs, deleted, kept) =
+        f.db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT (SELECT group_concat(id) FROM dream_task_runs), deleted, kept_changed
+           FROM project_removal_groups WHERE group_id = 'records'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!((runs.as_str(), deleted, kept), ("2", 3, 1));
+}

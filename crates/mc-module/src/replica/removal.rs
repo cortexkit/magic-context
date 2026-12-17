@@ -84,9 +84,30 @@ pub(crate) fn bookkeeping(kind: &str, column: &str) -> bool {
             column,
             "total_support" | "last_observed_at" | "answer_refreshed_at"
         ),
-        // review_user_memories stamps observations it has already considered.
+        // The automatic reviewer and the person's promote and dismiss actions
+        // stamp consumption. The observation remains selected; a promoted
+        // memory is a separate row and does not go with it.
         "observation" => column == "consumed_at",
         _ => false,
+    }
+}
+
+/// A retry updates when and at which revision the dreamer last attempted a
+/// mapping or verification, not the evidence it found. Keep the verification
+/// time, commit, spans and other evidence in the reviewed content.
+pub(crate) fn strip_metadata_bookkeeping(metadata: &mut Value) {
+    if let Value::Object(object) = metadata {
+        for key in [
+            "dreamerMappingAttempt",
+            "dreamerCheckedAt",
+            crate::dreamer::tasks::verify::CHECKED_REVISION_KEY,
+            crate::dreamer::tasks::verify::NOT_CODE_KEY,
+        ] {
+            object.remove(key);
+        }
+        if object.is_empty() {
+            *metadata = Value::Null;
+        }
     }
 }
 
@@ -96,12 +117,8 @@ pub(crate) fn bookkeeping(kind: &str, column: &str) -> bool {
 /// identities; applying them sorts the local ids, so their order can differ.
 pub(super) fn digest(kind: &str, mut snapshot: Map<String, Value>) -> String {
     snapshot.retain(|column, _| !bookkeeping(kind, column));
-    if snapshot
-        .get("metadata_json")
-        .and_then(Value::as_object)
-        .is_some_and(Map::is_empty)
-    {
-        snapshot.insert("metadata_json".into(), Value::Null);
+    if let Some(metadata) = snapshot.get_mut("metadata_json") {
+        strip_metadata_bookkeeping(metadata);
     }
     for field in ["merged_from", "supersedes", "conflicts"] {
         if let Some(Value::Array(links)) = snapshot.get_mut(field) {
@@ -136,17 +153,29 @@ pub(crate) fn settled_digest(
     id: i64,
     global: &str,
 ) -> rusqlite::Result<Option<String>> {
-    let settled = conn.query_row(
-        "SELECT seq IS NOT NULL AND deleted_at IS NULL AND NOT EXISTS (
-            SELECT 1 FROM replica_outbox o WHERE o.kind = ?1 AND o.local_id = ?2 AND o.state <> 'raised'
-         ) FROM replica_ids WHERE global_id = ?3 AND kind = ?1 AND local_id = ?2",
-        params![kind, id, global],
-        |row| row.get::<_, bool>(0),
-    ).optional()?.unwrap_or(false);
-    if !settled {
+    if !is_settled(conn, kind, id, global)? {
         return Ok(None);
     }
     content_digest(conn, kind, id)
+}
+
+pub(super) fn is_settled(
+    conn: &Connection,
+    kind: &str,
+    id: i64,
+    global: &str,
+) -> rusqlite::Result<bool> {
+    // An unclaimed write may not name the global id yet; a frozen or sent
+    // write keeps that id until its echo settles, even if the local id moved.
+    Ok(conn.query_row(
+        "SELECT seq IS NOT NULL AND deleted_at IS NULL AND NOT EXISTS (
+             SELECT 1 FROM replica_outbox o WHERE o.kind = ?1 AND o.local_id = ?2 AND o.state <> 'raised'
+         ) AND NOT EXISTS (
+             SELECT 1 FROM replica_outbox o WHERE o.global_id = ?3 AND o.state <> 'raised'
+          ) FROM replica_ids WHERE global_id = ?3 AND kind = ?1 AND local_id = ?2",
+        params![kind, id, global],
+        |row| row.get::<_, bool>(0),
+    ).optional()?.unwrap_or(false))
 }
 
 pub(crate) struct Reviewed<'a> {
@@ -265,28 +294,32 @@ impl Replica {
             return Ok(0);
         }
         admission.boundary().await?;
-        let mut old = admission.old_projects();
+        let listed = admission.old_projects();
+        let old = self
+            .db
+            .with_connection(|conn| listed.with_recorded(conn))
+            .map_err(|error| error.to_string())?;
         self.abandon_old_removals(&old)?;
         let pending = self.db.with_connection(|conn| {
             conn.prepare(
-                "SELECT payload, subject, project_id FROM project_removal_tombstones WHERE state = 'pending' AND computer = ?1
+                "SELECT payload, subject FROM project_removal_tombstones WHERE state = 'pending' AND computer = ?1
                    AND NOT EXISTS (SELECT 1 FROM json_each(?3) WHERE value = project_id)
-                 ORDER BY removal_id, global_id LIMIT ?2",
-            )?.query_map(params![self.box_id, BATCH as i64, old.json()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
+                  ORDER BY removal_id, global_id LIMIT ?2",
+            )?.query_map(params![self.box_id, BATCH as i64, old.json()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()
         }).map_err(|error| error.to_string())?;
         if pending.is_empty() {
             return Ok(0);
         }
         let mut batch = Vec::new();
-        for (payload, subject, project) in pending {
+        for (payload, subject) in pending {
             let body =
                 serde_json::from_str::<Tombstone>(&payload).map_err(|error| error.to_string())?;
-            batch.push((body, subject, project));
+            batch.push((body, subject));
         }
         let inputs: Vec<_> = batch
             .iter()
-            .map(|(body, subject, _)| SealInput {
+            .map(|(body, subject)| SealInput {
                 aad: wire::aad(&body.global_id, body.revision, subject),
                 plaintext: zeroize::Zeroizing::new(
                     serde_jcs::to_vec(body).expect("a removal tombstone serializes"),
@@ -305,14 +338,23 @@ impl Replica {
                 .into());
         }
         let mut sent = 0;
-        for ((body, subject, project), sealed) in batch.into_iter().zip(sealed) {
+        for ((body, subject), sealed) in batch.into_iter().zip(sealed) {
             admission.checkpoint().await?;
             let listed = admission.old_projects();
-            if !std::sync::Arc::ptr_eq(&old, &listed) {
-                self.abandon_old_removals(&listed)?;
-                old = listed;
-            }
+            // A join can commit during sealing or an earlier send before the
+            // Entorhinal change marker reaches the gate. Re-read recorded joins
+            // for every publish, as the ordinary outbox does.
+            let Some((project, old)) = self.db.with_connection(|conn| -> rusqlite::Result<_> {
+                let project = conn.prepare_cached(
+                    "SELECT project_id FROM project_removal_tombstones
+                      WHERE removal_id = ?1 AND global_id = ?2 AND computer = ?3 AND state = 'pending'",
+                )?.query_row(params![body.removal_id, body.global_id, self.box_id], |row| row.get::<_, String>(0)).optional()?;
+                project.map(|project| Ok((project, listed.with_recorded(conn)?))).transpose()
+            }).map_err(|error| error.to_string())? else {
+                continue;
+            };
             if old.contains(&project) {
+                self.abandon_old_removals(&old)?;
                 continue;
             }
             let id = format!("{KIND}/{}/{}", body.removal_id, body.global_id);

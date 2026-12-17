@@ -837,6 +837,20 @@ fn applied_before(tx: &Connection, body: &Body) -> rusqlite::Result<bool> {
     )
 }
 
+/// A different snapshot was written to a live row here. Keep the removal
+/// outcome and any unsent payload, but let later edits return to the reviewed
+/// content. Receiving this computer's own message back does not write its
+/// snapshot or recreate a row.
+fn clear_removal_guard(tx: &Connection, global: &str, box_id: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE project_removal_tombstones SET digest = NULL
+          WHERE global_id = ?1 AND computer = ?2 AND digest IS NOT NULL
+            AND state IN ('pending', 'sent', 'applied', 'abandoned')",
+        params![global, box_id],
+    )?;
+    Ok(())
+}
+
 fn apply_body(
     tx: &Transaction,
     box_id: &str,
@@ -933,14 +947,6 @@ fn apply_body(
             .as_ref()
             .and_then(|found| found.revision)
             .is_none_or(|revision| body.revision >= revision);
-    if winner && active_guard {
-        // A different winning snapshot restores the live row. Clear the
-        // digest that blocks replays, but keep the outcome and any unsent payload.
-        tx.execute(
-            "UPDATE project_removal_tombstones SET digest = NULL WHERE global_id = ?1 AND computer = ?2",
-            params![body.global_id, box_id],
-        )?;
-    }
     if own {
         // This computer's own change is in the stream now. If it doesn't
         // decide its row (fenced, or a later revision is in the stream), its
@@ -994,6 +1000,9 @@ fn apply_body(
         }
         let snapshot = body.snapshot.as_ref().expect("checked when decoded");
         let local = insert(tx, table, body, snapshot, seq)?;
+        if active_guard {
+            clear_removal_guard(tx, &body.global_id, box_id)?;
+        }
         decides(tx, body, seq, subject)?;
         written(tx, &body.global_id, None)?;
         let mut changes = Vec::new();
@@ -1039,21 +1048,32 @@ fn apply_removal(
     let mut changes = Vec::new();
     let mut state = "kept";
     if let Some(local) = local {
-        let current = super::removal::content_digest(tx, table.kind, local)?;
-        if covered && subject_matches && current.as_deref() == Some(&body.digest) {
-            changes = purge_for_removal(tx, table, local, &body.global_id)?;
-            state = "applied";
-        } else if current.is_some() && own_changes(tx, table, local)?.is_empty() {
-            let revision: i64 = tx.query_row(
-                &format!("SELECT revision FROM {} WHERE id = ?1", table.name),
-                [local],
-                |row| row.get(0),
-            )?;
-            let revision = revision
-                .max(found.and_then(|found| found.revision).unwrap_or_default())
-                .saturating_add(1);
-            super::raise_to(tx, table, local, revision)?;
-            super::publish::queue_again(tx, table.kind, local, revision, &super::store_id(tx)?)?;
+        // Even a matching live digest can hide an older frozen write and a
+        // newer edit that reverted it. Let both writes settle normally.
+        if let Some(current) =
+            super::removal::settled_digest(tx, table.kind, local, &body.global_id)?
+        {
+            if covered && subject_matches && current == body.digest {
+                changes = purge_for_removal(tx, table, local, &body.global_id)?;
+                state = "applied";
+            } else {
+                let revision: i64 = tx.query_row(
+                    &format!("SELECT revision FROM {} WHERE id = ?1", table.name),
+                    [local],
+                    |row| row.get(0),
+                )?;
+                let revision = revision
+                    .max(found.and_then(|found| found.revision).unwrap_or_default())
+                    .saturating_add(1);
+                super::raise_to(tx, table, local, revision)?;
+                super::publish::queue_again(
+                    tx,
+                    table.kind,
+                    local,
+                    revision,
+                    &super::store_id(tx)?,
+                )?;
+            }
         }
     }
     tx.execute(
@@ -1146,7 +1166,7 @@ fn arrive(
         )?;
         return reconcile(tx, box_id, table, local);
     }
-    let changes = apply_snapshot(tx, table, local, body, seq, FROM_ANOTHER)?;
+    let changes = apply_arrival_snapshot(tx, box_id, table, local, body, seq)?;
     tx.execute(
         "DELETE FROM replica_outbox
           WHERE kind = ?1 AND local_id = ?2 AND state NOT IN ('sending', 'published')
@@ -1170,6 +1190,19 @@ const FROM_ANOTHER: &str = "superseded by a change from another computer";
 /// Why a history row says its text was replaced: this computer's own
 /// change, which the other computers never apply, was undone.
 const UNDONE: &str = "a change of this computer's that no other computer applies was undone";
+
+fn apply_arrival_snapshot(
+    tx: &Connection,
+    box_id: &str,
+    table: &Table,
+    local: i64,
+    body: &Body,
+    seq: u64,
+) -> rusqlite::Result<Vec<Change>> {
+    let changes = apply_snapshot(tx, table, local, body, seq, FROM_ANOTHER)?;
+    clear_removal_guard(tx, &body.global_id, box_id)?;
+    Ok(changes)
+}
 
 /// Write `body`'s snapshot over row `local`, as an arrival does, with `why`
 /// for the history row of any text it replaces.
@@ -1478,7 +1511,7 @@ fn reconcile(
                 let Ok(body) = serde_json::from_str::<Body>(&text) else {
                     return Ok(Vec::new());
                 };
-                let changes = apply_snapshot(tx, table, local, &body, seq as u64, FROM_ANOTHER)?;
+                let changes = apply_arrival_snapshot(tx, box_id, table, local, &body, seq as u64)?;
                 written(tx, &global, None)?;
                 Ok(changes)
             }

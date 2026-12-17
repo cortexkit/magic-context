@@ -80,6 +80,49 @@ fn project_removal_digest_normalizes_link_order_and_local_metadata_only() {
 }
 
 #[tokio::test]
+async fn project_removal_shared_digest_ignores_retry_metadata_but_keeps_changed_evidence() {
+    let hub = InMemoryHub::new();
+    let a = Computer::new(&hub, 1);
+    let local = memory(&a, PROJECT, "Reviewed original.");
+    a.execute("UPDATE memories SET metadata_json = '{\"dreamerVerifiedCommit\":\"old\",\"dreamerVerifiedAt\":1,\"dreamerVerifiedSpans\":[]}'");
+    a.sync().await;
+    let read = || {
+        a.db.with_connection(|conn| {
+            let global: String = conn
+                .query_row("SELECT global_id FROM memories", [], |row| row.get(0))
+                .unwrap();
+            settled_digest(conn, "memory", local, &global)
+                .unwrap()
+                .unwrap()
+        })
+    };
+    let reviewed = read();
+    a.execute(
+        "UPDATE memories SET metadata_json = json_set(metadata_json,
+                '$.dreamerMappingAttempt', json('{\"revision\":1,\"at\":2}'),
+                '$.dreamerCheckedAt', 2, '$.dreamerCheckedRevision', 1, '$.dreamerNotCode', 1)",
+    );
+    a.sync().await;
+    assert_eq!(read(), reviewed);
+    for (field, value, original) in [
+        ("dreamerVerifiedCommit", "'new'", "'old'"),
+        ("dreamerVerifiedAt", "3", "1"),
+        ("dreamerVerifiedSpans", "json('[1]')", "json('[]')"),
+    ] {
+        a.execute(&format!(
+            "UPDATE memories SET metadata_json = json_set(metadata_json, '$.{field}', {value})"
+        ));
+        a.sync().await;
+        assert_ne!(read(), reviewed, "{field} is review evidence");
+        a.execute(&format!(
+            "UPDATE memories SET metadata_json = json_set(metadata_json, '$.{field}', {original})"
+        ));
+        a.sync().await;
+        assert_eq!(read(), reviewed);
+    }
+}
+
+#[tokio::test]
 async fn project_removal_keeps_rewrites_published_before_or_after_the_tombstone() {
     for publish_before in [true, false] {
         let hub = InMemoryHub::new();
@@ -106,6 +149,79 @@ async fn project_removal_keeps_rewrites_published_before_or_after_the_tombstone(
             1
         );
     }
+}
+
+#[tokio::test]
+async fn project_removal_keeps_matching_copy_with_a_frozen_rewrite_in_flight() {
+    let hub = InMemoryHub::new();
+    let (a, b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+    let local = memory(&a, PROJECT, "Reviewed original.");
+    a.sync().await;
+    b.sync().await;
+
+    b.execute("UPDATE memories SET content = 'Rewrite.'");
+    hub.refuse_next(1);
+    assert!(b.replica.publish().await.is_err());
+    assert_eq!(
+        b.texts(
+            "SELECT json_extract(frozen, '$.content') FROM replica_outbox WHERE state = 'sending'"
+        ),
+        ["Rewrite."]
+    );
+    b.execute("UPDATE memories SET content = 'Reviewed original.'");
+    assert_eq!(contents(&b), ["Reviewed original."]);
+
+    issue(&a, local, &[box_of(1), box_of(2)]);
+    a.sync().await;
+    b.follow_all().await;
+    assert_eq!(
+        b.texts("SELECT state FROM project_removal_tombstones"),
+        ["kept"]
+    );
+    assert_eq!(contents(&b), ["Reviewed original."]);
+    assert_eq!(
+        b.texts("SELECT state FROM replica_outbox ORDER BY id"),
+        ["sending", "pending"]
+    );
+
+    b.sync().await;
+    a.sync().await;
+    assert_eq!(contents(&a), ["Reviewed original."]);
+    assert_eq!(contents(&b), ["Reviewed original."]);
+    assert_eq!(b.value::<i64>("SELECT count(*) FROM replica_outbox"), 0);
+}
+
+#[tokio::test]
+async fn project_removal_winning_own_echo_without_a_row_keeps_the_replay_guard() {
+    let hub = InMemoryHub::new();
+    let b = Computer::new(&hub, 2);
+    let local = memory(&b, PROJECT, "Reviewed original.");
+    b.sync().await;
+    let reviewed =
+        b.db.with_connection(|conn| content_digest(conn, "memory", local).unwrap().unwrap());
+    b.execute("UPDATE memories SET content = 'Rewrite.'");
+    assert_eq!(b.replica.publish().await.unwrap().sent, 1);
+
+    // Reproduce a stored conditional delete from a receiver that purged
+    // the row while a different snapshot was waiting for its own echo.
+    b.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        let global: String = tx.query_row("SELECT global_id FROM memories", [], |row| row.get(0)).unwrap();
+        tx.execute("INSERT INTO project_removal_tombstones (removal_id,computer,global_id,row_kind,digest,subject,state)
+            SELECT ?1,?2,global_id,kind,?3,subject,'applied' FROM replica_ids WHERE global_id = ?4",
+            params![REMOVAL, box_of(2), reviewed, global]).unwrap();
+        tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", []).unwrap();
+        crate::replica::apply::purge_for_removal(&tx, &schema::MEMORIES, local, &global).unwrap();
+        tx.execute("DELETE FROM replica_applying", []).unwrap();
+        tx.commit().unwrap();
+    });
+    b.follow_all().await;
+    assert_eq!(b.value::<i64>("SELECT count(*) FROM replica_outbox"), 0);
+    assert!(contents(&b).is_empty());
+    assert_eq!(
+        b.value::<Option<String>>("SELECT digest FROM project_removal_tombstones"),
+        Some(reviewed)
+    );
 }
 
 #[tokio::test]
@@ -241,4 +357,69 @@ async fn project_removal_abandons_an_old_fleet_batch_without_starving_later_tomb
         "deleted":BATCH,"kept_changed":0,"tombstones_sent":0,"not_sent":BATCH}])
     );
     crate::context_db::check_rollback_context_120(&a.db.path).unwrap();
+}
+
+#[tokio::test]
+async fn project_removal_abandons_a_tombstone_when_an_unnotified_join_lands_mid_batch() {
+    use crate::replica::join_status::JoinStatus;
+    use crate::replica::join_tests::{done, with_reader, JoinReader, HUB, OLD};
+    use crate::replica::seal::{OpenInput, Opened, SealError, Sealed, Sealer};
+    use crate::replica::test_support::{TestSealer, KEY};
+    use std::sync::{Arc, Mutex};
+
+    struct JoinDuringSeal(Arc<crate::context_db::ContextDb>, Arc<TestSealer>);
+
+    #[async_trait::async_trait]
+    impl Sealer for JoinDuringSeal {
+        async fn seal_batch(&self, items: &[SealInput]) -> Result<Vec<Sealed>, SealError> {
+            assert_eq!(items.len(), 2, "both pending tombstones entered the batch");
+            let sealed = self.1.seal_batch(items).await?;
+            crate::legacy_projects::joins::apply(&self.0, &done()).unwrap();
+            Ok(sealed)
+        }
+
+        async fn open_batch(&self, items: &[OpenInput]) -> Result<Vec<Opened>, SealError> {
+            self.1.open_batch(items).await
+        }
+    }
+
+    let hub = InMemoryHub::new();
+    let a = Computer::new(&hub, 1);
+    let (current, old) = (memory(&a, PROJECT, "Current"), memory(&a, OLD, "Moving"));
+    a.sync().await;
+    let roster = [box_of(1), box_of(2)];
+    issue(&a, current, &roster);
+    issue_for(&a, OLD, old, &roster, "dddddddddddddddddddddddddddddddd");
+    let gate = with_reader(
+        &a,
+        Arc::new(JoinReader(Mutex::new((
+            Some(JoinStatus::Inactive),
+            Some(vec![]),
+        )))),
+    );
+    let replica = Replica::new(
+        a.db.clone(),
+        hub.clone(),
+        Arc::new(JoinDuringSeal(a.db.clone(), TestSealer::new(KEY, 1))),
+        box_of(1),
+    );
+
+    let before = hub.messages().len();
+    assert_eq!(
+        replica
+            .publish_removals(&Admission::new(&gate, Some(HUB)))
+            .await
+            .unwrap(),
+        1
+    );
+    let sent = hub.messages();
+    assert_eq!(sent.len() - before, 1);
+    assert_eq!(
+        sent[before].subject,
+        wire::subject("memory", Some("project"), PROJECT).unwrap()
+    );
+    assert_eq!(
+        a.texts("SELECT state FROM project_removal_tombstones ORDER BY removal_id"),
+        ["sent", "abandoned"]
+    );
 }

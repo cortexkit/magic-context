@@ -5,7 +5,8 @@ use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
 use serde_json::Value;
 
 use super::inventory::{
-    local_revision_columns, record_tables, row_revision, stored_revision_columns, REPLICATED,
+    local_revision_columns, local_row_revision, record_tables, row_revision,
+    stored_revision_columns, REPLICATED,
 };
 
 #[derive(PartialEq, Eq)]
@@ -161,7 +162,7 @@ fn delete_local_replica_row(
         stmt.query_row(params![project, id], |row| {
             Ok((
                 row.get::<_, Option<String>>(0)?.is_some(),
-                row_revision(row, columns)?,
+                local_row_revision(table, row, columns)?,
             ))
         })
         .optional()?

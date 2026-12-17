@@ -67,7 +67,7 @@ impl Drop for Hold {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum ProjectChatFailureKind {
-    Held,
+    RetireHoldsChat,
     Frozen,
     ImportActive,
     ImportBusy,
@@ -246,17 +246,53 @@ impl<C: RunnerClient + Router> Module<C> {
                 };
                 if !held {
                     if gate.retired(&session) == Some(Retired::Deleted) {
-                        if let Err(error) = db.with_connection(|conn| {
-                            set_project_chat_progress(conn, &removal, computer, &session, "done")
-                        }) {
-                            failures.push(ProjectChatFailure::store(error));
+                        // Retire also closes the gate when it parks a failing
+                        // delete. Only empty inventories prove the chat is gone.
+                        let sessions = host.store.as_ref().map(|store| store.path.clone());
+                        let project = receipt.project_id.clone();
+                        let issuer = computer.to_owned();
+                        let result = retire::on_writer(&host, move |conn| {
+                            use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+                            let mut check = || -> rusqlite::Result<bool> {
+                                let sessions = sessions
+                                    .as_ref()
+                                    .map(|path| {
+                                        Connection::open_with_flags(
+                                            path,
+                                            OpenFlags::SQLITE_OPEN_READ_ONLY,
+                                        )
+                                    })
+                                    .transpose()?;
+                                let tx =
+                                    conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                                let gone = matches!(
+                                    chat.unchanged(&tx, sessions.as_ref(), &project)?,
+                                    ChatRevision::Gone
+                                );
+                                if gone {
+                                    set_project_chat_progress(
+                                        &tx, &removal, &issuer, &session, "done",
+                                    )?;
+                                }
+                                tx.commit()?;
+                                Ok(gone)
+                            };
+                            check().map_err(|error| error.to_string())
+                        })
+                        .await;
+                        match result {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(error) => {
+                                failures.push(ProjectChatFailure::store(error));
+                                continue;
+                            }
                         }
-                    } else {
-                        failures.push(ProjectChatFailure::new(
-                            Failure::Held,
-                            "a retire or move still holds a reviewed chat",
-                        ));
                     }
+                    failures.push(ProjectChatFailure::new(
+                        Failure::RetireHoldsChat,
+                        "retire_holds_chat: a retire or move still holds a reviewed chat",
+                    ));
                     continue;
                 }
             }
