@@ -845,16 +845,28 @@ fn apply_body(
     body: &Body,
 ) -> rusqlite::Result<Applied> {
     let table = table(&body.kind);
-    if let Some(snapshot) = &body.snapshot {
-        let reviewed_replay = tx.query_row(
+    let active_guard = body.snapshot.is_some()
+        && tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM project_removal_tombstones
-                           WHERE global_id = ?1 AND computer = ?2 AND state IN ('pending', 'sent', 'applied'))",
+                           WHERE global_id = ?1 AND computer = ?2 AND digest IS NOT NULL
+                             AND state IN ('pending', 'sent', 'applied', 'abandoned'))",
             params![body.global_id, box_id],
             |row| row.get::<_, bool>(0),
-        )? && tx.query_row(
+        )?;
+    if active_guard {
+        let snapshot = body
+            .snapshot
+            .as_ref()
+            .expect("only snapshots have a replay guard");
+        let reviewed_replay = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM project_removal_tombstones
-                           WHERE global_id = ?1 AND digest = ?2 AND computer = ?3 AND state IN ('pending', 'sent', 'applied'))",
-            params![body.global_id, super::removal::digest(snapshot.clone()), box_id],
+                           WHERE global_id = ?1 AND digest = ?2 AND computer = ?3
+                             AND state IN ('pending', 'sent', 'applied', 'abandoned'))",
+            params![
+                body.global_id,
+                super::removal::digest(&body.kind, snapshot.clone()),
+                box_id
+            ],
             |row| row.get::<_, bool>(0),
         )?;
         if reviewed_replay {
@@ -921,6 +933,14 @@ fn apply_body(
             .as_ref()
             .and_then(|found| found.revision)
             .is_none_or(|revision| body.revision >= revision);
+    if winner && active_guard {
+        // A different winning snapshot restores the live row. Clear the
+        // digest that blocks replays, but keep the outcome and any unsent payload.
+        tx.execute(
+            "UPDATE project_removal_tombstones SET digest = NULL WHERE global_id = ?1 AND computer = ?2",
+            params![body.global_id, box_id],
+        )?;
+    }
     if own {
         // This computer's own change is in the stream now. If it doesn't
         // decide its row (fenced, or a later revision is in the stream), its

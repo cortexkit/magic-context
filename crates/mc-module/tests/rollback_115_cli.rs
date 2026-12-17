@@ -192,6 +192,10 @@ fn rollback_context_120_cli_checks_without_writing_then_restores_119() {
     drop(mc_module::context_db::ContextDb::create(&path).unwrap());
     let before = std::fs::read(&path).unwrap();
     let rollback = |args: &[&str]| run_command(dir.path(), "rollback-context-120", args);
+    let help = rollback(&["--help"]);
+    assert!(help.status.success(), "{help:?}");
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("A copy kept on a computer the removal didn't cover can come back after rolling back and upgrading again; nothing is deleted by it."), "{help}");
     let db = path.to_str().unwrap();
     let check = rollback(&["--db", db, "--check"]);
     assert!(check.status.success(), "{check:?}");

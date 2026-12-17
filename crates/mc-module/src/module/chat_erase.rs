@@ -65,6 +65,35 @@ impl Drop for Hold {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum ProjectChatFailureKind {
+    Held,
+    Frozen,
+    ImportActive,
+    ImportBusy,
+    ImportUnreadable,
+    Store,
+}
+
+#[derive(Debug)]
+pub(super) struct ProjectChatFailure {
+    pub(super) kind: ProjectChatFailureKind,
+    pub(super) detail: String,
+}
+
+impl ProjectChatFailure {
+    fn new(kind: ProjectChatFailureKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    fn store(error: impl std::fmt::Display) -> Self {
+        Self::new(ProjectChatFailureKind::Store, error.to_string())
+    }
+}
+
 /// Taking the erase hold either holds the chat id with the live evidence
 /// the erase then scans, or finds the chat already gone: a retire that
 /// deleted it holds the id closed, so there is nothing to erase.
@@ -166,21 +195,28 @@ impl Evidence {
 }
 
 impl<C: RunnerClient + Router> Module<C> {
-    pub(crate) async fn erase_reviewed_project_chats(
+    pub(super) async fn erase_reviewed_project_chats(
         &self,
         db: &crate::context_db::ContextDb,
         receipt: &crate::app_read::project_removal::receipt::Receipt,
         computer: &str,
-    ) -> Result<(), String> {
-        use crate::app_read::project_removal::local::{count_added_chats, reviewed_chats};
+    ) -> Result<(), Vec<ProjectChatFailure>> {
+        use crate::app_read::project_removal::local::{
+            count_added_chats, reviewed_chats, ChatRevision,
+        };
+        use ProjectChatFailureKind as Failure;
 
-        let Some(chats) =
-            reviewed_chats(db, receipt, computer).map_err(|error| error.to_string())?
+        let group_error = |error: String| vec![ProjectChatFailure::store(error)];
+        let Some(chats) = reviewed_chats(db, receipt, computer)
+            .map_err(|error| group_error(error.to_string()))?
         else {
             return Ok(());
         };
-        let host = self.retire_host().ok_or("no context store is open")?;
+        let host = self
+            .retire_host()
+            .ok_or_else(|| group_error("no context store is open".into()))?;
         let gate = self.journal().gate().clone();
+        let mut failures = Vec::new();
         let reviewed = chats
             .iter()
             .map(|chat| (chat.harness.clone(), chat.session_id.clone()))
@@ -189,28 +225,55 @@ impl<C: RunnerClient + Router> Module<C> {
             let session = chat.session_id.clone();
             let harness = chat.harness.clone();
             let removal = receipt.removal_id.clone();
-            let progress = db
+            let progress = match db
                 .with_connection(|conn| project_chat_progress(conn, &removal, &session, computer))
-                .map_err(|error| error.to_string())?;
+            {
+                Ok(progress) => progress,
+                Err(error) => {
+                    failures.push(ProjectChatFailure::store(error));
+                    continue;
+                }
+            };
             if matches!(progress.as_deref(), Some("done" | "kept")) {
                 continue;
             }
             let started = progress.as_deref() == Some("started");
             if !started {
                 // Setup checks this gate and queues work under the same lock.
-                let _setups = self.inner.set_up.lock().expect("setup sessions");
-                if !gate.try_hold_erasing(&session) {
-                    return Err("a retire or move still holds the reviewed chat".into());
+                let held = {
+                    let _setups = self.inner.set_up.lock().expect("setup sessions");
+                    gate.try_hold_erasing(&session)
+                };
+                if !held {
+                    if gate.retired(&session) == Some(Retired::Deleted) {
+                        if let Err(error) = db.with_connection(|conn| {
+                            set_project_chat_progress(conn, &removal, computer, &session, "done")
+                        }) {
+                            failures.push(ProjectChatFailure::store(error));
+                        }
+                    } else {
+                        failures.push(ProjectChatFailure::new(
+                            Failure::Held,
+                            "a retire or move still holds a reviewed chat",
+                        ));
+                    }
+                    continue;
                 }
             }
             let result = async {
                 if !started {
-                    if host.frozen(&session) || !matches!(host.imports(), Imports::Read(imports) if imports.iter().all(|one| one.session != session)) {
-                        return Err("a move still holds the reviewed chat".into());
+                    if host.frozen(&session) {
+                        return Err(ProjectChatFailure::new(Failure::Frozen, "a move froze a reviewed chat"));
+                    }
+                    match host.imports() {
+                        Imports::Read(imports) if imports.iter().all(|one| one.session != session) => {}
+                        Imports::Read(_) => return Err(ProjectChatFailure::new(Failure::ImportActive, "an import still owns a reviewed chat")),
+                        Imports::Busy => return Err(ProjectChatFailure::new(Failure::ImportBusy, "the import journal is busy")),
+                        Imports::Unreadable(error) => return Err(ProjectChatFailure::new(Failure::ImportUnreadable, error)),
                     }
                     host.stop(&session).await;
-                    let holders = host.holders(&session)?;
-                    let harnesses = retire::holders::context_harnesses(&host, &session).await?;
+                    let holders = host.holders(&session).map_err(ProjectChatFailure::store)?;
+                    let harnesses = retire::holders::context_harnesses(&host, &session).await.map_err(ProjectChatFailure::store)?;
                     let unique = harnesses.iter().all(|one| *one == chat.harness)
                         && holders.iter().all(|(runner, harness)| {
                             *harness == chat.harness && chat.runner.as_ref().is_none_or(|reviewed| reviewed == runner)
@@ -225,7 +288,6 @@ impl<C: RunnerClient + Router> Module<C> {
                         let mut decide = || -> rusqlite::Result<bool> {
                             let epoch = rows::plan_epoch(conn)?;
                             let sessions = sessions.as_ref().map(|path| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)).transpose()?;
-                            let matched = unique && chat.unchanged(conn, sessions.as_ref(), &project)?;
                             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                             if rows::plan_epoch(&tx)? != epoch || !rows::unfinished_plans(&tx, &selected_session)?.is_empty()
                                 || retire::move_records::MoveRecords::read(&tx)?.unfinished_keys(&selected_session).next().is_some()
@@ -233,42 +295,47 @@ impl<C: RunnerClient + Router> Module<C> {
                             {
                                 return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None));
                             }
-                            // The receipt and kept review authorize this chat, even
-                            // when public chat.erase would not allow its preset.
-                            // A started decision outlives the in-memory erase hold.
-                            tx.execute(
-                                "INSERT INTO project_removal_chats (removal_id, computer, session, state) VALUES (?1, ?2, ?3, ?4)",
-                                rusqlite::params![removal, issuer, selected_session, if matched { "started" } else { "kept" }],
-                            )?;
+                            let state = if unique {
+                                match chat.unchanged(&tx, sessions.as_ref(), &project)? {
+                                    ChatRevision::Gone => "done",
+                                    ChatRevision::Matches => "started",
+                                    ChatRevision::Changed => "kept",
+                                }
+                            } else {
+                                "kept"
+                            };
+                            // Keep the revision check and the durable erase hold
+                            // in the same transaction so no writer can split them.
+                            set_project_chat_progress(&tx, &removal, &issuer, &selected_session, state)?;
                             tx.commit()?;
-                            Ok(matched)
+                            Ok(state == "started")
                         };
                         decide().map_err(|error| error.to_string())
-                    }).await?;
+                    }).await.map_err(ProjectChatFailure::store)?;
                     if !matched {
                         return Ok(());
                     }
                 }
-                let holders = host.holders(&session)?;
+                let holders = host.holders(&session).map_err(ProjectChatFailure::store)?;
                 let erased_session = session.clone();
                 retire::on_writer(&host, move |conn| {
                     retire::delete::erase_project_chat(conn, &erased_session, harness)?;
                     retire::wal::try_reset(conn)?;
                     Ok(())
-                }).await?;
+                }).await.map_err(ProjectChatFailure::store)?;
                 for (runner, harness) in holders {
-                    host.clear_sessions_db(&runner, &harness, &session)?;
+                    host.clear_sessions_db(&runner, &harness, &session).map_err(ProjectChatFailure::store)?;
                     self.inner.app_read.forget_session(
                         &SessionRef::new(runner, harness, session.clone()),
                         crate::app_read::ForgetScope::Runner,
                     );
                 }
-                host.reset_sessions_log()?;
+                host.reset_sessions_log().map_err(ProjectChatFailure::store)?;
                 db.with_connection(|conn| conn.execute(
                     "UPDATE project_removal_chats SET state = 'done' WHERE removal_id = ?1 AND session = ?2 AND computer = ?3 AND state = 'started'",
                     rusqlite::params![removal, session, computer],
-                )).map_err(|error| error.to_string())?;
-                Ok::<_, String>(())
+                )).map_err(ProjectChatFailure::store)?;
+                Ok(())
             }.await;
             if result.is_ok()
                 || db
@@ -279,7 +346,12 @@ impl<C: RunnerClient + Router> Module<C> {
             {
                 gate.release_erasing(&session);
             }
-            result?;
+            if let Err(error) = result {
+                failures.push(error);
+            }
+        }
+        if !failures.is_empty() {
+            return Err(failures);
         }
         let project = receipt.project_id.clone();
         let removal = receipt.removal_id.clone();
@@ -296,7 +368,7 @@ impl<C: RunnerClient + Router> Module<C> {
                 rusqlite::params![removal, computer, added as i64],
             ).map_err(|error| error.to_string())?;
             Ok(())
-        }).await
+        }).await.map_err(group_error)
     }
 
     pub(crate) async fn erase_chat(&self, request: Request) -> Result<Value, Refusal> {
@@ -425,6 +497,20 @@ impl<C: RunnerClient + Router> Module<C> {
         host.reset_sessions_log().map_err(unavailable)?;
         Ok(json!({"erased": true}))
     }
+}
+
+fn set_project_chat_progress(
+    conn: &rusqlite::Connection,
+    removal: &str,
+    computer: &str,
+    session: &str,
+    state: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO project_removal_chats (removal_id, computer, session, state) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![removal, computer, session, state],
+    )?;
+    Ok(())
 }
 
 fn project_chat_progress(

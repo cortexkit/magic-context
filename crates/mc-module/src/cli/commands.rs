@@ -201,7 +201,7 @@ commands! {
             ("--db PATH", "Select the mc.db to downgrade."),
             ("--check", "Verify the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it."),
         ],
-        notes: "Finish or let in-flight removals complete before rolling back. Run it before rollback-context-119 when going back further.",
+        notes: "Finish or let in-flight removals complete before rolling back. Run it before rollback-context-119 when going back further. A copy kept on a computer the removal didn't cover can come back after rolling back and upgrading again; nothing is deleted by it.",
         usage_exit: 1,
         ..Spec::level("rollback-context-120", Command::Root, "Prepare a context store for a build that does not act on project removals.")
     },

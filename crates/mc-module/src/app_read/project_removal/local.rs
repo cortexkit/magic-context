@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::inventory;
 use super::local_delete::{delete_local, LocalOutcome};
-use super::receipt::Receipt;
+use super::receipt::{Owner, Receipt};
 use super::Scope;
 use crate::context_db::ContextDb;
 
@@ -20,6 +20,11 @@ struct AuthorizedGroup {
     id: String,
     scope: Scope,
     roster: Vec<String>,
+}
+
+pub(crate) struct GroupFailure {
+    pub(crate) group: String,
+    pub(crate) error: rusqlite::Error,
 }
 
 pub(crate) fn discard_foreign(db: &ContextDb, computer: &str) -> rusqlite::Result<Vec<String>> {
@@ -76,7 +81,13 @@ pub(crate) struct ReviewedChat {
 
 #[cfg(test)]
 fn apply(db: &ContextDb, receipt: &Receipt, computer: &str, now: i64) -> rusqlite::Result<()> {
-    apply_with_sharing(db, receipt, computer, now, || false)
+    match apply_with_sharing(db, receipt, computer, now, || false)?
+        .into_iter()
+        .next()
+    {
+        Some(failure) => Err(failure.error),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn apply_with_sharing(
@@ -85,8 +96,9 @@ pub(crate) fn apply_with_sharing(
     computer: &str,
     now: i64,
     sharing_on: impl Fn() -> bool,
-) -> rusqlite::Result<()> {
-    let active = authorize(db, receipt, computer, now, sharing_on())?;
+) -> rusqlite::Result<Vec<GroupFailure>> {
+    let mut failures = Vec::new();
+    let active = authorize(db, receipt, computer, now, sharing_on(), &mut failures)?;
     for AuthorizedGroup {
         id: group,
         scope,
@@ -100,7 +112,19 @@ pub(crate) fn apply_with_sharing(
             computer,
             roster: &roster,
         };
-        while (scope == Scope::ThisComputer || sharing_on()) && batch(db, &action)? {}
+        while scope == Scope::ThisComputer || sharing_on() {
+            match batch(db, &action) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    failures.push(GroupFailure {
+                        group: group.clone(),
+                        error,
+                    });
+                    break;
+                }
+            }
+        }
         use crate::app_read::Change;
         match group.as_str() {
             "memories_local" | "memories_shared" => {
@@ -113,7 +137,7 @@ pub(crate) fn apply_with_sharing(
             _ => {}
         }
     }
-    Ok(())
+    Ok(failures)
 }
 
 fn authorize(
@@ -122,68 +146,71 @@ fn authorize(
     computer: &str,
     now: i64,
     sharing_on: bool,
+    failures: &mut Vec<GroupFailure>,
 ) -> rusqlite::Result<Vec<AuthorizedGroup>> {
     db.with_connection(|conn| {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut active = Vec::new();
-        for owner in receipt.owners.iter().filter(|owner| owner.computer == computer && owner.module == crate::MODULE_ID) {
-            let kept = tx.query_row(
-                "SELECT expires_at_ms, groups_json, computer FROM project_removal_reviews
+        for owner in receipt
+            .owners
+            .iter()
+            .filter(|owner| owner.computer == computer && owner.module == crate::MODULE_ID)
+        {
+            let kept = tx
+                .query_row(
+                    "SELECT expires_at_ms, groups_json, computer FROM project_removal_reviews
                  WHERE review_digest = ?1 AND project_id = ?2",
-                params![owner.review_digest, receipt.project_id],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?)),
-            ).optional()?;
+                    params![owner.review_digest, receipt.project_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
             let groups: Result<Vec<ReviewedGroup>, &str> = match kept {
                 None => Err("not_reviewed_here"),
                 Some((expires, ..)) if expires <= now => Err("review_expired"),
                 Some((_, None, _) | (_, _, None)) => Err("review_expired"),
                 Some((_, _, Some(issuer))) if issuer != computer => Err("not_reviewed_here"),
-                Some((_, Some(groups), Some(_))) => serde_json::from_str(&groups).map_err(|_| "review_mismatch"),
+                Some((_, Some(groups), Some(_))) => {
+                    serde_json::from_str(&groups).map_err(|_| "review_mismatch")
+                }
             };
             let groups = groups.and_then(|groups| {
-                owner.selected.iter().all(|selected| groups.iter().any(|g| g.group == *selected && g.scope == owner.scope))
-                    .then_some(groups).ok_or("review_mismatch")
+                owner
+                    .selected
+                    .iter()
+                    .all(|selected| {
+                        groups
+                            .iter()
+                            .any(|g| g.group == *selected && g.scope == owner.scope)
+                    })
+                    .then_some(groups)
+                    .ok_or("review_mismatch")
             });
             for group in &owner.selected {
-                let mut work = None;
-                let state = match &groups {
-                    Err(reason) => *reason,
-                    Ok(_) if owner.scope == Scope::AllComputers && !sharing_on => "pending",
-                    Ok(groups) => {
-                        let reviewed = groups.iter().find(|g| g.group == *group && g.scope == owner.scope).expect("selections checked");
-                        if group == "chats" {
-                            work = Some(serde_json::to_string(&reviewed.chats).expect("reviewed chats serialize"));
-                            tx.execute(
-                                "INSERT INTO project_removal_groups (removal_id, computer, group_id, scope, state, work_json)
-                                 VALUES (?1, ?2, ?3, 'this_computer', 'deleting', ?4) ON CONFLICT DO NOTHING",
-                                params![receipt.removal_id, computer, group, work],
-                            )?;
-                            continue;
-                        }
-                        let mut items: Vec<_> = reviewed.items.iter().collect();
-                        if group == "records" {
-                            items.sort_by_key(|item| inventory::record_order(&item.kind));
-                        }
-                        work = Some(serde_json::to_string(&items).expect("reviewed items serialize"));
-                        "deleting"
-                    }
-                };
-                tx.execute(
-                    "INSERT INTO project_removal_groups (removal_id, computer, group_id, scope, state, work_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (removal_id, computer, group_id, scope) DO UPDATE
-                     SET state = excluded.state, work_json = excluded.work_json
-                     WHERE project_removal_groups.state = 'pending'",
-                    params![receipt.removal_id, computer, group, owner.scope.as_str(), state, work],
-                )?;
-                if group != "chats" && (owner.scope == Scope::ThisComputer || sharing_on) && tx.query_row(
-                    "SELECT state = 'deleting' FROM project_removal_groups
-                     WHERE removal_id = ?1 AND group_id = ?2 AND scope = ?3 AND computer = ?4",
-                    params![receipt.removal_id, group, owner.scope.as_str(), computer],
-                    |row| row.get::<_, bool>(0),
-                )? {
-                    active.push(AuthorizedGroup {
-                        id: group.clone(), scope: owner.scope, roster: owner.shared_with.clone().unwrap_or_default(),
-                    });
+                // A failed group write must not undo the decision for any other group.
+                let save = tx.savepoint()?;
+                let setup = authorize_group(
+                    &save,
+                    &receipt.removal_id,
+                    owner,
+                    group,
+                    &groups,
+                    sharing_on,
+                );
+                match setup.and_then(|group| {
+                    save.commit()?;
+                    Ok(group)
+                }) {
+                    Ok(group) => active.extend(group),
+                    Err(error) => failures.push(GroupFailure {
+                        group: group.clone(),
+                        error,
+                    }),
                 }
             }
         }
@@ -192,15 +219,88 @@ fn authorize(
     })
 }
 
+fn authorize_group(
+    conn: &Connection,
+    removal_id: &str,
+    owner: &Owner,
+    group: &str,
+    groups: &Result<Vec<ReviewedGroup>, &str>,
+    sharing_on: bool,
+) -> rusqlite::Result<Option<AuthorizedGroup>> {
+    let active_scope = owner.scope == Scope::ThisComputer || sharing_on;
+    let mut work = None;
+    let state = match groups {
+        Err(reason) => *reason,
+        Ok(_) if !active_scope => "pending",
+        Ok(groups) => {
+            let reviewed = groups
+                .iter()
+                .find(|g| g.group == group && g.scope == owner.scope)
+                .expect("selections checked");
+            if group == "chats" {
+                let chats =
+                    serde_json::to_string(&reviewed.chats).expect("reviewed chats serialize");
+                conn.execute(
+                    "INSERT INTO project_removal_groups (removal_id, computer, group_id, scope, state, work_json)
+                     VALUES (?1, ?2, ?3, 'this_computer', 'deleting', ?4) ON CONFLICT DO NOTHING",
+                    params![removal_id, owner.computer, group, chats],
+                )?;
+                return Ok(None);
+            }
+            let mut items: Vec<_> = reviewed.items.iter().collect();
+            if group == "records" {
+                items.sort_by_key(|item| inventory::record_order(&item.kind));
+            }
+            work = Some(serde_json::to_string(&items).expect("reviewed items serialize"));
+            "deleting"
+        }
+    };
+    conn.execute(
+        "INSERT INTO project_removal_groups (removal_id, computer, group_id, scope, state, work_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (removal_id, computer, group_id, scope) DO UPDATE
+         SET state = excluded.state, work_json = excluded.work_json
+         WHERE project_removal_groups.state = 'pending'",
+        params![removal_id, owner.computer, group, owner.scope.as_str(), state, work],
+    )?;
+    if group != "chats"
+        && active_scope
+        && conn.query_row(
+            "SELECT state = 'deleting' FROM project_removal_groups
+         WHERE removal_id = ?1 AND group_id = ?2 AND scope = ?3 AND computer = ?4",
+            params![removal_id, group, owner.scope.as_str(), owner.computer],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(Some(AuthorizedGroup {
+            id: group.to_owned(),
+            scope: owner.scope,
+            roster: owner.shared_with.clone().unwrap_or_default(),
+        }));
+    }
+    Ok(None)
+}
+
+pub(crate) enum ChatRevision {
+    Gone,
+    Matches,
+    Changed,
+}
+
 impl ReviewedChat {
     pub(crate) fn unchanged(
         &self,
-        conn: &Connection,
+        tx: &rusqlite::Transaction<'_>,
         sessions: Option<&Connection>,
         project: &str,
-    ) -> rusqlite::Result<bool> {
-        let current =
-            inventory::read_chat(conn, sessions, project, &self.harness, &self.session_id)?;
+    ) -> rusqlite::Result<ChatRevision> {
+        let Some(current) =
+            inventory::read_chat(tx, sessions, project, &self.harness, &self.session_id)?
+        else {
+            return Ok(ChatRevision::Changed);
+        };
+        if current.is_empty() {
+            return Ok(ChatRevision::Gone);
+        }
         let pairs = |items: &[ReviewedItem]| {
             let mut rows: Vec<_> = items
                 .iter()
@@ -226,7 +326,11 @@ impl ReviewedChat {
             })
             .collect();
         current.sort_unstable();
-        Ok(!current.is_empty() && current == pairs(&self.items))
+        Ok(if current == pairs(&self.items) {
+            ChatRevision::Matches
+        } else {
+            ChatRevision::Changed
+        })
     }
 }
 

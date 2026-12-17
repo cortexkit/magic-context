@@ -4,7 +4,9 @@ use rusqlite::types::Value as Sql;
 use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
 use serde_json::Value;
 
-use super::inventory::{local_revision_columns, record_tables, row_revision, REPLICATED};
+use super::inventory::{
+    local_revision_columns, record_tables, row_revision, stored_revision_columns, REPLICATED,
+};
 
 #[derive(PartialEq, Eq)]
 pub(super) enum LocalOutcome {
@@ -33,6 +35,7 @@ pub(super) fn delete_local(
         // The commit's own delete trigger uses this map to erase its full-text
         // entry. Preserve it until that delete, even in an older review.
         ("records", "git_commit_fts_rowid_map") => return Ok(LocalOutcome::Gone),
+        ("records", "dream_locks" | "git_sweep_coordinator") => return Ok(LocalOutcome::Gone),
         ("records", _) => record_tables()
             .into_iter()
             .find_map(|(table, selection, _)| (table == kind).then_some((table, selection)))
@@ -72,9 +75,9 @@ pub(super) fn delete_local(
     let found = {
         let mut stmt =
             tx.prepare_cached(&format!("SELECT r.* FROM {table} AS r WHERE {condition}"))?;
-        let columns = stmt.column_count();
+        let columns = stored_revision_columns(table, &stmt, 0);
         stmt.query_row(params_from_iter(&bindings), |row| {
-            row_revision(row, 0..columns)
+            row_revision(row, columns)
         })
         .optional()?
     };

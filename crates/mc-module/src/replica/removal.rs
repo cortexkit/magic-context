@@ -70,11 +70,32 @@ pub(crate) fn table_for_store(table: &str) -> Option<&'static schema::Table> {
         .find(|candidate| candidate.name == table)
 }
 
+pub(crate) fn bookkeeping(kind: &str, column: &str) -> bool {
+    match kind {
+        // Keeper finalize/proposals and verify stamp verified_at; classify
+        // and turn two stamp classified_at; compress_cues writes the cue,
+        // its hash/time, and its rejection count. None changes the memory.
+        "memory" => {
+            matches!(column, "verified_at" | "classified_at") || column.starts_with("mural_cue")
+        }
+        // refresh_primers::promote records candidate support and when it was
+        // seen; refresh_primers records when it wrote the answer.
+        "primer" => matches!(
+            column,
+            "total_support" | "last_observed_at" | "answer_refreshed_at"
+        ),
+        // review_user_memories stamps observations it has already considered.
+        "observation" => column == "consumed_at",
+        _ => false,
+    }
+}
+
 /// Hash the replicated content, not a local revision number. A receiver can
 /// add local metadata keys to null, which strips back to an empty object.
 /// Those representations have the same shared keys. Link arrays use global
 /// identities; applying them sorts the local ids, so their order can differ.
-pub(super) fn digest(mut snapshot: Map<String, Value>) -> String {
+pub(super) fn digest(kind: &str, mut snapshot: Map<String, Value>) -> String {
+    snapshot.retain(|column, _| !bookkeeping(kind, column));
     if snapshot
         .get("metadata_json")
         .and_then(Value::as_object)
@@ -106,7 +127,7 @@ pub(crate) fn content_digest(
     if pending_links {
         return Ok(None);
     }
-    Ok(snapshot::read_for_removal(conn, kind, id)?.map(digest))
+    Ok(snapshot::read_for_removal(conn, kind, id)?.map(|snapshot| digest(kind, snapshot)))
 }
 
 pub(crate) fn settled_digest(
@@ -202,20 +223,61 @@ pub(crate) fn delete_reviewed(
 }
 
 impl Replica {
+    fn abandon_old_removals(
+        &self,
+        projects: &super::join_outbox::OldProjects,
+    ) -> Result<(), RoundError> {
+        let Some(old) = projects.json() else {
+            return Ok(());
+        };
+        let mut abandoned = 0;
+        loop {
+            let count = self.db.with_connection(|conn| conn.execute(
+                "UPDATE project_removal_tombstones SET state = 'abandoned', payload = NULL WHERE rowid IN (
+                     SELECT rowid FROM project_removal_tombstones
+                     WHERE state = 'pending' AND computer = ?1
+                       AND project_id IN (SELECT value FROM json_each(?2)) LIMIT ?3)",
+                params![self.box_id, old, BATCH as i64],
+            )).map_err(|error| error.to_string())?;
+            abandoned += count;
+            if count < BATCH {
+                break;
+            }
+        }
+        if abandoned > 0 {
+            tracing::warn!(
+                abandoned,
+                "ck-mc: project removal tombstones could not be sent after a fleet join"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) async fn publish_removals(
         &self,
         admission: &Admission<'_>,
     ) -> Result<usize, RoundError> {
+        let has_pending = self.db.with_connection(|conn| conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_removal_tombstones WHERE state = 'pending' AND computer = ?1)",
+            [&self.box_id], |row| row.get::<_, bool>(0),
+        )).map_err(|error| error.to_string())?;
+        if !has_pending {
+            return Ok(0);
+        }
+        admission.boundary().await?;
+        let mut old = admission.old_projects();
+        self.abandon_old_removals(&old)?;
         let pending = self.db.with_connection(|conn| {
             conn.prepare(
-                "SELECT payload, subject, project_id FROM project_removal_tombstones WHERE state = 'pending' AND computer = ?1 ORDER BY removal_id, global_id LIMIT ?2",
-            )?.query_map(params![self.box_id, BATCH as i64], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
+                "SELECT payload, subject, project_id FROM project_removal_tombstones WHERE state = 'pending' AND computer = ?1
+                   AND NOT EXISTS (SELECT 1 FROM json_each(?3) WHERE value = project_id)
+                 ORDER BY removal_id, global_id LIMIT ?2",
+            )?.query_map(params![self.box_id, BATCH as i64, old.json()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()
         }).map_err(|error| error.to_string())?;
         if pending.is_empty() {
             return Ok(0);
         }
-        admission.boundary().await?;
         let mut batch = Vec::new();
         for (payload, subject, project) in pending {
             let body =
@@ -245,7 +307,12 @@ impl Replica {
         let mut sent = 0;
         for ((body, subject, project), sealed) in batch.into_iter().zip(sealed) {
             admission.checkpoint().await?;
-            if admission.old_projects().contains(&project) {
+            let listed = admission.old_projects();
+            if !std::sync::Arc::ptr_eq(&old, &listed) {
+                self.abandon_old_removals(&listed)?;
+                old = listed;
+            }
+            if old.contains(&project) {
                 continue;
             }
             let id = format!("{KIND}/{}/{}", body.removal_id, body.global_id);

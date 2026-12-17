@@ -133,7 +133,7 @@ fn local_project_removal_copied_work_cannot_authorize_another_computer() {
     );
     let mut copied = f.receipt(&["answers_local"]);
     assert_eq!(
-        authorize(&f.db, &copied, COMPUTER, NOW + 1, false)
+        authorize(&f.db, &copied, COMPUTER, NOW + 1, false, &mut Vec::new())
             .unwrap()
             .len(),
         1
@@ -214,5 +214,89 @@ fn local_project_removal_cleans_keeper_rows_only_for_deleted_memories() {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(ids, [2]);
+    });
+}
+
+#[test]
+fn local_project_removal_deletes_a_memory_whose_check_time_moved() {
+    let f = Fixture::new();
+    f.execute(
+        "INSERT INTO memories(id, level, owner_id, category, origin_category, content, normalized_hash,
+                                    created_at, updated_at, first_seen_at, last_seen_at)
+        VALUES (1, 'project', 'pj-removal', 'architecture', 'architecture', 'Reviewed', 'reviewed', 1, 1, 1, 1);",
+    );
+    let receipt = f.receipt(&["memories_local"]);
+    f.execute(
+        "UPDATE memories SET verified_at = 1234, classified_at = 1235, mural_cue = 'cue',
+        mural_cue_hash = 'hash', mural_cue_at = 1236, mural_cue_rejection_count = 1 WHERE id = 1;",
+    );
+    apply(&f.db, &receipt, COMPUTER, NOW + 1).unwrap();
+    f.db.with_connection(|conn| {
+        let progress: (i64, i64) = conn.query_row(
+            "SELECT deleted, kept_changed FROM project_removal_groups WHERE group_id = 'memories_local'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(progress, (1, 0));
+    });
+}
+
+#[test]
+fn local_project_removal_retries_failed_group_without_stopping_other_groups() {
+    let f = Fixture::new();
+    f.execute(
+        "INSERT INTO primers(project_path,question,answer,created_at,updated_at,last_observed_at)
+        VALUES ('pj-removal','What?','Delete this',1,1,1);
+        INSERT INTO notes(type,status,content,project_path,created_at,updated_at)
+        VALUES ('project','active','Reviewed note','pj-removal',1,1);",
+    );
+    let receipt = f.receipt(&["notes", "answers_local"]);
+    f.execute("CREATE TRIGGER stop_delete BEFORE DELETE ON notes BEGIN SELECT RAISE(ABORT, 'temporarily unavailable'); END;");
+    assert!(apply(&f.db, &receipt, COMPUTER, NOW + 1).is_err());
+    assert_eq!(f.progress(), ("done".into(), 1, 0));
+    assert!(f.answers().is_empty());
+    f.execute("DROP TRIGGER stop_delete;");
+    apply(&f.db, &receipt, COMPUTER, NOW + 2).unwrap();
+    assert_eq!(f.progress(), ("done".into(), 1, 0));
+    assert_eq!(
+        f.db.with_connection(|conn| {
+            conn.query_row(
+        "SELECT deleted FROM project_removal_groups WHERE group_id = 'notes' AND state = 'done'",
+        [], |row| row.get::<_, i64>(0),
+    )
+        })
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn local_project_removal_ignores_checks_and_schedule_progress_and_keeps_leases() {
+    let f = Fixture::new();
+    f.execute("INSERT INTO notes(id,type,status,content,surface_condition,project_path,created_at,updated_at) VALUES
+        (1,'smart','active','Reviewed check','file changed','pj-removal',1,1),
+        (2,'smart','active','Reviewed condition','file changed','pj-removal',1,1);
+        INSERT INTO dream_schedules (level,owner_id,task,schedule) VALUES
+        ('project','pj-removal','swe:verify','0 0 * * *'),
+        ('project','pj-removal','swe:curate','0 0 * * *');
+        INSERT INTO dream_locks VALUES ('project','pj-removal','holder','swe:verify',1,2);
+        INSERT INTO git_sweep_coordinator (project_path,lease_holder,lease_expires_at) VALUES ('pj-removal','holder',2);");
+    let receipt = f.receipt(&["notes", "records"]);
+    f.execute(
+        "UPDATE notes SET last_checked_at = 2, check_next_due_at = 3,
+        check_last_liveness_at = 2, check_status = 'compiled', check_failure_count = 1,
+        updated_at = 2 WHERE id = 1;
+        UPDATE notes SET surface_condition = 'file removed', updated_at = 2 WHERE id = 2;
+        UPDATE dream_schedules SET next_due_at = 3, last_run_at = 2, last_status = 'failed',
+        last_error = 'problem', failures = 1, watermark_json = '{}' WHERE task = 'swe:verify';
+        UPDATE dream_schedules SET schedule = '5 0 * * *' WHERE task = 'swe:curate';",
+    );
+    apply(&f.db, &receipt, COMPUTER, NOW + 1).unwrap();
+    f.db.with_connection(|conn| {
+        let rows: (String, String, i64, i64) = conn.query_row(
+            "SELECT (SELECT group_concat(id) FROM notes), (SELECT group_concat(task) FROM dream_schedules),
+                    (SELECT count(*) FROM dream_locks), (SELECT count(*) FROM git_sweep_coordinator)",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(rows, ("2".into(), "swe:curate".into(), 1, 1));
     });
 }

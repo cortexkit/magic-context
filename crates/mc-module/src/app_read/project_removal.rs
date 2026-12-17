@@ -306,7 +306,7 @@ pub(crate) fn status(
             for selection in entry.groups {
                 if entry.computer != computer {
                     if selection.scope == Scope::AllComputers && entry.shared_with.iter().any(|covered| covered == computer) {
-                        let (applied, kept) = tombstone_counts(&tx, removal_id, &selection.group, computer, "applied", "kept")?;
+                        let (applied, kept, _) = tombstone_counts(&tx, removal_id, &selection.group, computer, "applied", "kept")?;
                         rows.push(if applied + kept > 0 {
                             json!({"group": selection.group, "scope": selection.scope, "status": "received",
                                 "deleted": applied, "kept_changed": kept})
@@ -341,8 +341,9 @@ pub(crate) fn status(
                          let mut row = json!({"group": selection.group, "scope": selection.scope,
                              "status": state, "deleted": deleted, "kept_changed": kept_changed});
                          if selection.scope == Scope::AllComputers {
-                             let (sent, pending) = tombstone_counts(&tx, removal_id, &selection.group, computer, "sent", "pending")?;
-                             row["tombstones_sent"] = json!(sent);
+                              let (sent, pending, not_sent) = tombstone_counts(&tx, removal_id, &selection.group, computer, "sent", "pending")?;
+                              row["tombstones_sent"] = json!(sent);
+                              row["not_sent"] = json!(not_sent);
                              if pending > 0 {
                                  row["status"] = json!("pending");
                              }
@@ -372,14 +373,15 @@ fn tombstone_counts(
     computer: &str,
     one: &str,
     two: &str,
-) -> rusqlite::Result<(i64, i64)> {
+) -> rusqlite::Result<(i64, i64, i64)> {
     conn.query_row(
-        "SELECT count(*) FILTER (WHERE state = ?3), count(*) FILTER (WHERE state = ?4)
+        "SELECT count(*) FILTER (WHERE state = ?3), count(*) FILTER (WHERE state = ?4),
+                count(*) FILTER (WHERE state = 'abandoned')
          FROM project_removal_tombstones WHERE removal_id = ?1 AND computer = ?5
          AND ((?2 = 'memories_shared' AND row_kind IN ('memory', 'observation'))
               OR (?2 = 'answers_shared' AND row_kind = 'primer'))",
         params![removal, group, one, two, computer],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )
 }
 

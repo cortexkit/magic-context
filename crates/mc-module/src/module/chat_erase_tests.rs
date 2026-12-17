@@ -1,10 +1,10 @@
 use super::*;
 
+use crate::app_read::project_removal::{self, receipt, Scope};
+use crate::replica::sharing::State;
+
 #[tokio::test]
 async fn project_removal_resumes_started_chat_and_keeps_a_chat_with_new_rows() {
-    use crate::app_read::project_removal::{self, receipt, Scope};
-    use crate::replica::sharing::State;
-
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mc.db");
     let db = ContextDb::create_for_tests(&path).unwrap();
@@ -145,4 +145,215 @@ async fn chat_erase_times_out_without_deleting_under_a_running_worker() {
         module.erase_chat(request).await.unwrap(),
         json!({"erased": true})
     );
+}
+
+const BOX_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn reviewed_chats(db: &ContextDb) -> receipt::Receipt {
+    db.with_connection(|conn| conn.execute_batch(
+        "INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES
+            ('a-first', 'opencode', 'pj-remove', 1), ('b-other', 'opencode', 'pj-remove', 1);
+         INSERT INTO notes(type,status,content,harness,session_id,project_path,created_at,updated_at) VALUES
+            ('session','active','first','opencode','a-first','pj-remove',1,1),
+            ('session','active','other','opencode','b-other','pj-remove',1,1);",
+    )).unwrap();
+    let kept =
+        project_removal::review(db, None, "pj-remove", BOX_ID, State::Disabled, 100).unwrap();
+    let removal = receipt::Receipt {
+        removal_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        project_id: "pj-remove".into(),
+        removed_at_ms: 101,
+        owners: vec![receipt::Owner {
+            computer: BOX_ID.into(),
+            module: crate::MODULE_ID.into(),
+            scope: Scope::ThisComputer,
+            review_digest: kept["review_digest"].as_str().unwrap().into(),
+            selected: vec!["chats".into()],
+            shared_with: None,
+        }],
+    };
+    project_removal::local::apply_with_sharing(db, &removal, BOX_ID, 101, || false).unwrap();
+    removal
+}
+
+fn chat_fixture() -> (
+    tempfile::TempDir,
+    ContextDb,
+    Module<crate::transport::SubcRunnerClient>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mc.db");
+    let db = ContextDb::create_for_tests(&path).unwrap();
+    let module = Module::new(
+        crate::transport::SubcRunnerClient::new(
+            dir.path().join("unused.sock"),
+            Arc::new(crate::child_scopes::ChildScopes::new("test")),
+        ),
+        Settings::default(),
+        Some(ContextDb::open(&path).unwrap()),
+        None,
+    );
+    (dir, db, module)
+}
+
+fn chat_progress(db: &ContextDb) -> (String, i64, i64) {
+    db.with_connection(|conn| {
+        conn.query_row(
+        "SELECT state, deleted, kept_changed FROM project_removal_groups WHERE group_id = 'chats'",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn project_removal_finishes_when_a_reviewed_chat_was_retired_or_is_absent() {
+    for retired in [true, false] {
+        let (_dir, db, module) = chat_fixture();
+        let removal = reviewed_chats(&db);
+        db.with_connection(|conn| {
+            conn.execute_batch(
+                "DELETE FROM notes WHERE session_id = 'a-first';
+             DELETE FROM session_projects WHERE session_id = 'a-first';",
+            )
+        })
+        .unwrap();
+        if retired {
+            module
+                .journal()
+                .gate()
+                .hold_retired("a-first", Retired::Deleted);
+        }
+        for round in 0..2 {
+            let result = module
+                .erase_reviewed_project_chats(&db, &removal, BOX_ID)
+                .await;
+            assert!(result.is_ok(), "round {round}: {result:?}");
+        }
+        assert_eq!(chat_progress(&db), ("done".into(), 2, 0));
+    }
+}
+
+#[tokio::test]
+async fn project_removal_retries_held_chat_without_stopping_other_chats() {
+    let (_dir, db, module) = chat_fixture();
+    let removal = reviewed_chats(&db);
+    let gate = module.journal().gate().clone();
+    assert!(gate.try_hold_erasing("a-first"));
+    assert!(module
+        .erase_reviewed_project_chats(&db, &removal, BOX_ID)
+        .await
+        .is_err());
+    assert_eq!(chat_progress(&db).0, "deleting");
+    db.with_connection(|conn| {
+        let chats: String = conn
+            .query_row("SELECT group_concat(session_id) FROM notes", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(chats, "a-first");
+    });
+    gate.release_erasing("a-first");
+    module
+        .erase_reviewed_project_chats(&db, &removal, BOX_ID)
+        .await
+        .unwrap();
+    assert_eq!(chat_progress(&db), ("done".into(), 2, 0));
+}
+
+#[tokio::test]
+async fn project_removal_retries_held_receipt_without_stopping_next_receipt() {
+    let (_dir, db, module) = chat_fixture();
+    let held = reviewed_chats(&db);
+    let gate = module.journal().gate().clone();
+    assert!(gate.try_hold_erasing("a-first"));
+
+    db.with_connection(|conn| {
+        conn.execute_batch(
+        "INSERT INTO primers(project_path,question,answer,created_at,updated_at,last_observed_at)
+         VALUES ('pj-other','What?','Reviewed answer',1,1,1);",
+    )
+    })
+    .unwrap();
+    let now = crate::memory_writes::now_ms();
+    let review =
+        project_removal::review(&db, None, "pj-other", BOX_ID, State::Disabled, now).unwrap();
+    let mut next = held.clone();
+    next.removal_id = "cccccccccccccccccccccccccccccccc".into();
+    next.project_id = "pj-other".into();
+    next.removed_at_ms = now;
+    next.owners[0].review_digest = review["review_digest"].as_str().unwrap().into();
+    next.owners[0].selected = vec!["answers_local".into()];
+
+    let db = module.inner.db.as_ref().unwrap();
+    let mut failures = super::super::project_removal::RemovalFailures::default();
+    module
+        .apply_project_removal_receipts(db, vec![held.clone(), next], BOX_ID, &mut failures)
+        .await;
+    assert_eq!(chat_progress(db).0, "deleting");
+    assert_eq!(
+        db.with_connection(
+            |conn| conn.query_row("SELECT count(*) FROM primers", [], |row| row
+                .get::<_, i64>(0))
+        )
+        .unwrap(),
+        0
+    );
+
+    gate.release_erasing("a-first");
+    module
+        .apply_project_removal_receipts(db, vec![held], BOX_ID, &mut failures)
+        .await;
+    assert_eq!(chat_progress(db), ("done".into(), 2, 0));
+}
+
+#[tokio::test]
+async fn project_removal_takes_write_lock_before_checking_chat_revision() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let (_dir, db, module) = chat_fixture();
+    let removal = reviewed_chats(&db);
+    let path = db.path.clone();
+    let (observed, attempted) = std::sync::mpsc::channel();
+    let mut observed = Some(observed);
+    let host = module.retire_host().unwrap();
+    retire::on_writer(&host, move |conn| {
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                AuthAction::Read {
+                    table_name: "notes",
+                    column_name: "content",
+                    ..
+                }
+            ) {
+                if let Some(observed) = observed.take() {
+                    let other = rusqlite::Connection::open(&path).unwrap();
+                    other.busy_timeout(Duration::ZERO).unwrap();
+                    let write = other.execute(
+                        "UPDATE notes SET content = 'edited' WHERE session_id = 'a-first'",
+                        [],
+                    );
+                    observed
+                        .send(write.map_err(|error| error.sqlite_error_code()))
+                        .unwrap();
+                }
+            }
+            Authorization::Allow
+        }))
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .unwrap();
+    module
+        .erase_reviewed_project_chats(&db, &removal, BOX_ID)
+        .await
+        .unwrap();
+    assert_eq!(
+        attempted
+            .try_recv()
+            .expect("revision scan reached notes.content"),
+        Err(Some(rusqlite::ErrorCode::DatabaseBusy))
+    );
+    assert_eq!(chat_progress(&db), ("done".into(), 2, 0));
 }

@@ -1,6 +1,51 @@
 //! Module entry points for reviewing and acting on Entorhinal removals.
 
+use super::chat_erase::ProjectChatFailureKind;
 use super::*;
+use crate::app_read::project_removal::{local, receipt};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum RemovalFailure {
+    Sqlite(i32),
+    Store(std::mem::Discriminant<rusqlite::Error>),
+    Chat(ProjectChatFailureKind),
+    Worker,
+    Round,
+}
+
+impl From<&rusqlite::Error> for RemovalFailure {
+    fn from(error: &rusqlite::Error) -> Self {
+        match error {
+            rusqlite::Error::SqliteFailure(code, _) => Self::Sqlite(code.extended_code),
+            other => Self::Store(std::mem::discriminant(other)),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RemovalFailures {
+    seen: HashSet<(String, String, RemovalFailure)>,
+    retry: bool,
+}
+
+impl RemovalFailures {
+    fn record(
+        &mut self,
+        removal_id: &str,
+        group: &str,
+        kind: RemovalFailure,
+        error: impl std::fmt::Display,
+    ) {
+        self.retry = true;
+        if self
+            .seen
+            .insert((removal_id.to_owned(), group.to_owned(), kind))
+        {
+            tracing::warn!(%removal_id, %group, %error, "ck-mc: project removal catch-up did not finish");
+        }
+    }
+}
 
 impl<C: RunnerClient + Router> Module<C> {
     pub(crate) async fn project_removal_read(
@@ -41,8 +86,6 @@ impl<C: RunnerClient + Router> Module<C> {
         &self,
         bus: Arc<crate::bus::Bus>,
     ) -> Option<(MarkerTask, tokio::task::JoinHandle<()>)> {
-        use crate::app_read::project_removal::{local, receipt};
-
         let db = self.inner.db.clone()?;
         let client = self.inner.client.clone();
         let module = self.clone();
@@ -61,6 +104,7 @@ impl<C: RunnerClient + Router> Module<C> {
         wake.notify_one();
         let mut sharing_changes = module.inner.sharing.subscribe();
         let task = tokio::spawn(async move {
+            let mut failures = RemovalFailures::default();
             loop {
                 tokio::select! {
                     _ = wake.notified() => {}
@@ -77,41 +121,69 @@ impl<C: RunnerClient + Router> Module<C> {
                         if matches!(pending, Ok(false)) { continue; }
                     }
                 }
+                failures.retry = false;
                 let round = async {
                     let computer = bus.box_id().await.map_err(|error| error.to_string())?;
                     module.reconcile_project_removal_computer(&computer)?;
-                    for receipt in receipt::read_list(client.as_ref(), None).await? {
-                        let (local_db, local_receipt, computer) =
-                            (db.clone(), receipt.clone(), computer.clone());
-                        let issuer = computer.clone();
-                        let sharing = module.inner.sharing.clone();
-                        tokio::task::spawn_blocking(move || {
-                            local::apply_with_sharing(
-                                &local_db,
-                                &local_receipt,
-                                &computer,
-                                crate::memory_writes::now_ms(),
-                                || sharing.get() == crate::replica::sharing::State::On,
-                            )
-                        })
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .map_err(|error| error.to_string())?;
-                        module
-                            .erase_reviewed_project_chats(&db, &receipt, &issuer)
-                            .await?;
-                    }
+                    let receipts = receipt::read_list(client.as_ref(), None).await?;
+                    module
+                        .apply_project_removal_receipts(&db, receipts, &computer, &mut failures)
+                        .await;
                     Ok::<_, String>(())
                 }
                 .await;
                 if let Err(error) = round {
-                    tracing::warn!(%error, "ck-mc: project removal catch-up did not finish");
+                    failures.record("", "", RemovalFailure::Round, error);
+                }
+                if failures.retry {
                     tokio::time::sleep(entorhinal_changes::RETRY_FIRST).await;
                     wake.notify_one();
                 }
             }
         });
         Some((watch, task))
+    }
+
+    pub(super) async fn apply_project_removal_receipts(
+        &self,
+        db: &Arc<crate::context_db::ContextDb>,
+        receipts: Vec<receipt::Receipt>,
+        computer: &str,
+        failures: &mut RemovalFailures,
+    ) {
+        for receipt in receipts {
+            let (local_db, local_receipt, issuer) =
+                (db.clone(), receipt.clone(), computer.to_owned());
+            let sharing = self.inner.sharing.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                local::apply_with_sharing(
+                    &local_db,
+                    &local_receipt,
+                    &issuer,
+                    crate::memory_writes::now_ms(),
+                    || sharing.get() == crate::replica::sharing::State::On,
+                )
+            })
+            .await;
+            let id = &receipt.removal_id;
+            match outcome {
+                Ok(Ok(groups)) => {
+                    for local::GroupFailure { group, error } in groups {
+                        failures.record(id, &group, (&error).into(), error);
+                    }
+                }
+                Ok(Err(error)) => failures.record(id, "", (&error).into(), error),
+                Err(error) => failures.record(id, "", RemovalFailure::Worker, error),
+            }
+            if let Err(errors) = self
+                .erase_reviewed_project_chats(db, &receipt, computer)
+                .await
+            {
+                for error in errors {
+                    failures.record(id, "chats", RemovalFailure::Chat(error.kind), error.detail);
+                }
+            }
+        }
     }
 
     /// Discard work copied from another computer before releasing its chat holds.

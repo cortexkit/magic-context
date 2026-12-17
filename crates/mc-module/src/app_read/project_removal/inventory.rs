@@ -135,10 +135,9 @@ pub(super) fn local_revision_columns(
         .enumerate()
         .skip(offset)
         .filter_map(|(column, name)| {
-            // Identity and replica bookkeeping are checked separately. Memory
-            // reads advance counters, timestamps and updated_at; primer embeddings
-            // are derived and can be saved without editing the stored answer.
             let derived = match table {
+                // Memory observation/promotion and search retrieval write these
+                // counters and times without changing the remembered text.
                 "memories" => matches!(
                     name,
                     "seen_count"
@@ -147,10 +146,77 @@ pub(super) fn local_revision_columns(
                         | "last_retrieved_at"
                         | "updated_at"
                 ),
-                "primers" => matches!(name, "question_embedding" | "question_embedding_model_id"),
+                // refresh_primers::promote derives the question vector, candidate
+                // ids and provenance, and bumps updated_at when it stores them.
+                "primers" => matches!(
+                    name,
+                    "question_embedding"
+                        | "question_embedding_model_id"
+                        | "source_candidate_ids"
+                        | "source_candidate_provenance"
+                        | "updated_at"
+                ),
                 _ => false,
             };
-            (!derived && !matches!(name, "id" | "global_id" | "revision")).then_some(column)
+            let replicated_bookkeeping = crate::replica::removal::table_for_store(table)
+                .is_some_and(|table| crate::replica::removal::bookkeeping(table.kind, name));
+            // Identity and sharing are checked separately from content.
+            (!derived
+                && !replicated_bookkeeping
+                && !matches!(name, "id" | "global_id" | "revision"))
+            .then_some(column)
+        })
+        .collect()
+}
+
+pub(super) fn stored_revision_columns(
+    table: &str,
+    stmt: &rusqlite::Statement<'_>,
+    offset: usize,
+) -> Vec<usize> {
+    stmt.column_names()
+        .enumerate()
+        .skip(offset)
+        .filter_map(|(column, name)| {
+            let derived = match table {
+                // The plugin's markNoteReady/markNoteChecked write the check and
+                // readiness timestamps; smart-notes/storage writes the compiled
+                // check, its manifest/hash/cron/version, failure counts, backoff,
+                // false-since and liveness state, policy version, and ready_reason.
+                // Keep status: dismissNotes lets the person edit it.
+                "notes" | "smart_notes" => {
+                    matches!(
+                        name,
+                        "updated_at"
+                            | "last_checked_at"
+                            | "ready_at"
+                            | "ready_reason"
+                            | "compiled_check"
+                            | "manifest_json"
+                            | "policy_version"
+                    ) || name.starts_with("check_")
+                }
+                // dreamer::store::settle_slot writes the run state; reflect_events,
+                // maintain_docs and curate also advance watermark_json. Rebuilds
+                // and restart advance next_due_at without changing the schedule.
+                "dream_schedules" => matches!(
+                    name,
+                    "next_due_at"
+                        | "last_run_at"
+                        | "last_status"
+                        | "last_error"
+                        | "failures"
+                        | "watermark_json"
+                ),
+                // refresh_primers::promote fills in missing question vectors.
+                "primer_candidates" => {
+                    matches!(name, "question_embedding" | "question_embedding_model_id")
+                }
+                // upkeep's commit indexer stamps when it wrote the index row.
+                "git_commits" => name == "indexed_at",
+                _ => false,
+            };
+            (!derived).then_some(column)
         })
         .collect()
 }
@@ -164,7 +230,9 @@ fn read_records(conn: &Connection, project: &str, records: &mut Group) -> rusqli
 
 pub(super) fn record_tables() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
     let mut tables = Vec::new();
-    for table in ["dream_task_runs", "dream_schedules", "dream_locks"] {
+    // Leases coordinate current work; neither dream_locks nor the Git sweep
+    // coordinator is project data a removal can offer or delete.
+    for table in ["dream_task_runs", "dream_schedules"] {
         tables.push((
             table,
             "r.level = 'project' AND r.owner_id = ?1",
@@ -191,7 +259,6 @@ pub(super) fn record_tables() -> Vec<(&'static str, &'static str, Option<&'stati
         ("primer_candidates", Some("answer_candidates")),
         ("git_commit_embeddings", None),
         ("git_commits", Some("indexed_commits")),
-        ("git_sweep_coordinator", None),
         ("retrospective_processed_windows", None),
     ] {
         tables.push((table, "r.project_path = ?1", count));
@@ -365,21 +432,22 @@ pub(super) fn read_chat(
     project: &str,
     harness: &str,
     session: &str,
-) -> rusqlite::Result<Vec<Item>> {
-    let matching = context.query_row(
-        "SELECT count(*) = 1 AND count(*) FILTER (WHERE project_path = ?1 AND harness = ?2) = 1
+) -> rusqlite::Result<Option<Vec<Item>>> {
+    let (owners, matches) = context.query_row(
+        "SELECT count(*), count(*) FILTER (WHERE project_path = ?1 AND harness = ?2)
          FROM session_projects WHERE session_id = ?3",
         params![project, harness, session],
-        |row| row.get::<_, bool>(0),
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
     )?;
-    if !matching {
-        return Ok(Vec::new());
+    if owners > 0 && (owners, matches) != (1, 1) {
+        return Ok(None);
     }
     let keys =
         json!({"project": project, "pairs": [[harness, session]], "ids": [session]}).to_string();
     let mut group = Group::new("chats", Scope::ThisComputer, &[]);
     read_chat_rows(context, sessions, &keys, &mut group)?;
-    Ok(group.items)
+    // Missing ownership cannot authorize an erase of leftover rows.
+    Ok((owners > 0 || group.items.is_empty()).then_some(group.items))
 }
 
 fn in_publication() -> String {
@@ -433,14 +501,14 @@ fn scan(
     };
     let mut statement =
         conn.prepare(&format!("SELECT {select} FROM {table} r WHERE {condition}"))?;
-    let columns = statement.column_count();
+    let columns = stored_revision_columns(table, &statement, row_start);
     let mut rows = statement.query([param])?;
     while let Some(row) = rows.next()? {
         group.push(
             Item {
                 kind: table,
                 id: row_id(row, &identity_columns)?,
-                revision: json!(row_revision(row, row_start..columns)?),
+                revision: json!(row_revision(row, columns.iter().copied())?),
                 global_id: None,
             },
             count,
@@ -471,7 +539,7 @@ fn row_id(row: &Row<'_>, columns: &[usize]) -> rusqlite::Result<Value> {
     })
 }
 
-/// Hash every persisted column in schema order. The SQLite type tag and
+/// Hash the selected columns in schema order. The SQLite type tag and
 /// length keep equal-looking values (such as text and blob) distinct.
 pub(super) fn row_revision(
     row: &Row<'_>,

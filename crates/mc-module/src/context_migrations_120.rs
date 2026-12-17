@@ -36,11 +36,11 @@ pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             computer TEXT NOT NULL,
             global_id TEXT NOT NULL,
             row_kind TEXT NOT NULL,
-            digest TEXT NOT NULL,
+            digest TEXT,
             project_id TEXT,
             subject TEXT NOT NULL,
             payload TEXT CHECK (payload IS NULL OR json_valid(payload)),
-            state TEXT NOT NULL CHECK (state IN ('pending', 'sent', 'applied', 'kept')),
+            state TEXT NOT NULL CHECK (state IN ('pending', 'sent', 'applied', 'kept', 'abandoned')),
             PRIMARY KEY (removal_id, computer, global_id)
          );
          CREATE INDEX project_removal_tombstones_global ON project_removal_tombstones(global_id, digest);
@@ -153,7 +153,7 @@ mod tests {
             conn.execute_batch(
                 "UPDATE project_removal_chats SET state = 'done';
              UPDATE project_removal_groups SET state = 'done';
-             UPDATE project_removal_tombstones SET state = 'sent';",
+              UPDATE project_removal_tombstones SET state = 'abandoned', payload = NULL;",
             )
         })
         .unwrap();
