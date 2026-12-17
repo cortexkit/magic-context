@@ -26,6 +26,7 @@ import { isolateStoreDirectories } from "./store-directories";
 import { assertWriteFenceUnchanged, snapshotWriteFence } from "./write-fence";
 import { MockProvider, type MockResponse } from "../mock-provider/server";
 import { OpenCode } from "@opencode/client";
+import { registerOpenCode2Origin } from "./client-transport";
 import { setHarness } from "../../../plugin/src/shared/harness";
 import { prepareSchemaGuard, requireSchemaGuard } from "./schema-guard";
 import {
@@ -663,6 +664,8 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 					void exit.closed.then((facts) => finish(new HostExitedError(facts)));
 				},
 			);
+            const unregisterOrigin = registerOpenCode2Origin(ready.url);
+            void exit.closed.then(unregisterOrigin);
             const readinessClient = OpenCode.make({
                 baseUrl: ready.url,
                 headers: { authorization: `Basic ${btoa(`opencode:${ready.password}`)}` },

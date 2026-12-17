@@ -55,6 +55,7 @@ check e2e-harness-tests bash -c 'cd packages/e2e-tests && bun test \
     src/opencode-runner/offline-boot.test.ts \
     src/opencode-runner/spawn.test.ts \
     src/opencode2-runner/cli-resolution.test.ts \
+    src/opencode2-runner/client-transport.test.ts \
     src/opencode2-runner/open-file-inventory.test.ts \
     src/opencode2-runner/opencode1-prompt-diagnostics.test.ts \
     src/opencode2-runner/plugin-activation.test.ts \

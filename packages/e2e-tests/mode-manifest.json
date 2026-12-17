@@ -3798,6 +3798,15 @@
             "hosts": []
         },
         {
+            "path": "src/opencode2-runner/client-transport.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Checks OpenCode 2 SDK transport with a loopback listener that closes reused sockets, without launching OpenCode.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
             "path": "src/opencode2-runner/open-file-inventory.test.ts",
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },
