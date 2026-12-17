@@ -1145,7 +1145,10 @@ mod pin_tests {
                 continue;
             };
             let required = schema["required"].as_array().cloned().unwrap_or_default();
-            assert!(!required.contains(&json!("offset")), "offset stays optional");
+            assert!(
+                !required.contains(&json!("offset")),
+                "offset stays optional"
+            );
             assert!(schema["properties"]
                 .as_object_mut()
                 .unwrap()
