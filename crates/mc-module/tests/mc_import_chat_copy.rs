@@ -251,7 +251,9 @@ fn refuses_a_misnumbered_summary_before_copying_any_summary_or_project_link() {
     // The list numbers another row at the summary's end, and "d" one place
     // later: the stored numbering no longer matches, unlike a message the
     // list merely leaves out.
-    let list = list(json!([{"mid":"a","entry":1}, {"mid":"b","entry":2}, {"mid":"x","entry":4}, {"mid":"d","entry":5}]));
+    let list = list(
+        json!([{"mid":"a","entry":1}, {"mid":"b","entry":2}, {"mid":"x","entry":4}, {"mid":"d","entry":5}]),
+    );
     with_destination(|db| {
         let result = copy(db, &mut snapshot, &run("opencode2", "opencode2"), &list);
         assert!(

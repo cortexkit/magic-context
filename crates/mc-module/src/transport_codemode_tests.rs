@@ -463,12 +463,28 @@ async fn codemode_catalog_without_params_answers_for_the_compacting_head_chat() 
         f.raw(RUN, TOOL_CATALOG, json!({"preset": "head"})).await,
         compacting
     );
+    // Automations serialises the shared request type, which always writes
+    // `params` (empty when it has none); that is still a request with no params.
+    let shared_default = serde_json::to_value(
+        cortexkit_role_tool_provider::catalog::CatalogRequest::new(Default::default()),
+    )
+    .unwrap();
+    assert_eq!(
+        f.raw(RUN, TOOL_CATALOG, shared_default).await,
+        compacting,
+        "the shared request type's default must answer as the compacting head chat"
+    );
+    assert_eq!(
+        f.raw(RUN, TOOL_CATALOG, Value::Null).await,
+        compacting,
+        "no arguments at all must answer as the compacting head chat"
+    );
 
     // Explicit params, or a preset other than the chat's, are answered as asked.
+    // (An empty `params` object is the shared request type's default, covered above.)
     for arguments in [
         json!({"preset": "head", "params": {"compacting": false}}),
         json!({"params": {"compacting": false}}),
-        json!({"params": {}}),
         json!({"preset": "worker"}),
     ] {
         let program = f.raw(RUN, TOOL_CATALOG, arguments.clone()).await;

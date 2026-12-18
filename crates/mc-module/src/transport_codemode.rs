@@ -146,7 +146,8 @@ impl Handler {
     }
 
     /// Automations asks for a program's catalog on the run's own route with
-    /// `{}`, and possibly again with only `{"preset": <run preset>}`. Without
+    /// the shared request type's defaults (`{"params": {}}`), and possibly again
+    /// with only `{"preset": <run preset>}`. Without
     /// `params` the catalog would describe a non-compacting chat and leave out
     /// tools such as `ctx_expand` that the head chat really has, so the program
     /// would see a tool in its list and then be refused when it calls it. A
@@ -156,10 +157,19 @@ impl Handler {
     /// with. Explicit `params`, a `composition` (which decides compacting
     /// itself) or another named preset are answered as asked.
     fn fill_chat_catalog_request(&self, route: &Route, arguments: &mut Value) {
+        // A request with no arguments at all is the same as `{}`.
+        if arguments.is_null() {
+            *arguments = json!({});
+        }
         let Some(arguments) = arguments.as_object_mut() else {
             return;
         };
-        if arguments.contains_key("params") || arguments.contains_key("composition") {
+        // The shared request type always writes `params`, as `{}` when the
+        // caller has none, so an empty object means "no params" here.
+        let params_given = arguments
+            .get("params")
+            .is_some_and(|params| params.as_object().is_none_or(|params| !params.is_empty()));
+        if params_given || arguments.contains_key("composition") {
             return;
         }
         let (preset, compacting) = self.module.chat_tool_selection(&route.session);
@@ -172,6 +182,13 @@ impl Handler {
             Some(_) => return,
         }
         arguments.insert("params".into(), json!({"compacting": compacting}));
+        tracing::info!(
+            target: "mc_module::transport",
+            session = %route.session.session,
+            preset = preset.as_str(),
+            compacting,
+            "ck-mc: codemode catalog answered for the head chat's own tools"
+        );
     }
 
     async fn resolve_program_chat(&self, stamp: &ScopeStamp) -> Result<Route, Refusal> {
