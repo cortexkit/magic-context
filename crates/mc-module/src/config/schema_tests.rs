@@ -315,6 +315,12 @@ fn shown_when_matches_only_the_supported_conditions() {
             ][..],
         ),
         (
+            "/embedding",
+            "/embedding/provider",
+            json!("synapse"),
+            &["module"][..],
+        ),
+        (
             "/rerank",
             "/rerank_backend/provider",
             json!("remote"),

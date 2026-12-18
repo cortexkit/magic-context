@@ -91,7 +91,10 @@ fn a_fold_with_a_large_memory_budget_stays_inside_the_window() {
             .iter()
             .map(|row| inputs.counter.count(&row.content))
             .sum();
-        assert!(total > 2 * window, "the fixture must hold more than the window: {total}");
+        assert!(
+            total > 2 * history_budget(window) && total > 200_000,
+            "the fixture must hold more than the history budget and a 200k window: {total}"
+        );
         let baseline = fold(&inputs, None);
         let m0 = inputs.counter.count(&baseline.m0);
         assert!(
