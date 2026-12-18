@@ -437,3 +437,83 @@ fn restore_is_project_owned_and_rejects_bad_ids_or_live_rows() {
     refused(&mut conn, &WRITER);
     assert_eq!(get_memory(&conn, id).unwrap().unwrap().status, "archived");
 }
+
+/// Whether the session's `ctx_memory` list, which leaves out expired
+/// memories, shows the memory.
+fn listed(conn: &mut Connection, id: i64) -> bool {
+    run(
+        conn,
+        &WRITER,
+        &json!({"action": "list", "content": "", "category": "", "ids": []}),
+    )
+    .unwrap()
+    .lines()
+    .any(|line| line.starts_with(&format!("{id} | ")))
+}
+
+fn expires_at(conn: &Connection, id: i64) -> Option<i64> {
+    conn.query_row(
+        "SELECT expires_at FROM memories WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// Archive the memory, then give it an expiry that has already passed.
+fn archived_with_past_expiry(
+    conn: &mut Connection,
+    id: i64,
+    archive: impl FnOnce(&mut Connection),
+) {
+    archive(conn);
+    conn.execute("UPDATE memories SET expires_at = 1 WHERE id = ?1", [id])
+        .unwrap();
+    assert!(!listed(conn, id));
+}
+
+/// Undo the history entry that produced the memory's current revision, and
+/// check the memory is archived again with its old expiry and hidden.
+fn assert_undo_brings_back_the_expiry(conn: &mut Connection, id: i64) {
+    let current = target(conn, id);
+    let entry = person::entry(conn, id, current.revision).unwrap().unwrap();
+    assert_eq!(entry.before.as_ref().unwrap()["expiresAt"], json!(1));
+    assert_eq!(entry.after["expiresAt"], Value::Null);
+    person::undo(conn, &owner(), current, &entry).unwrap();
+    let undone = get_memory(conn, id).unwrap().unwrap();
+    assert_eq!(undone.status, "archived");
+    assert_eq!(expires_at(conn, id), Some(1));
+    assert!(!listed(conn, id));
+}
+
+#[test]
+fn a_ctx_memory_restore_clears_a_passed_expiry_and_undo_brings_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = test_store(&dir);
+    let id = memory(&mut conn, "A rule whose expiry passed while archived");
+    archived_with_past_expiry(&mut conn, id, |conn| archive_through_tool(conn, id));
+    restore_through_tool(&mut conn, json!([id])).unwrap();
+    let restored = get_memory(&conn, id).unwrap().unwrap();
+    assert_eq!(restored.status, "active");
+    assert_eq!(expires_at(&conn, id), None);
+    assert!(listed(&mut conn, id));
+    assert_undo_brings_back_the_expiry(&mut conn, id);
+}
+
+#[test]
+fn a_person_restore_clears_a_passed_expiry_and_undo_brings_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = test_store(&dir);
+    let id = memory(&mut conn, "A rule the person restores after expiry");
+    archived_with_past_expiry(&mut conn, id, |conn| {
+        let archived = target(conn, id);
+        person::set_status(conn, &owner(), &[archived], person::Status::Archive).unwrap();
+    });
+    let archived = target(&conn, id);
+    person::set_status(&mut conn, &owner(), &[archived], person::Status::Restore).unwrap();
+    let restored = get_memory(&conn, id).unwrap().unwrap();
+    assert_eq!(restored.status, "active");
+    assert_eq!(expires_at(&conn, id), None);
+    assert!(listed(&mut conn, id));
+    assert_undo_brings_back_the_expiry(&mut conn, id);
+}
