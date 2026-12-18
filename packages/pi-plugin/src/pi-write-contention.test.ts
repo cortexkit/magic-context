@@ -31,6 +31,29 @@ import {
 } from "./test-utils.test";
 import { createPiTranscript } from "./transcript-pi";
 
+async function nodeWitnessStep<T>(
+	step: string,
+	pending: PromiseLike<T>,
+): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const deadline = new Promise<never>((_, reject) => {
+		timer = setTimeout(
+			() =>
+				reject(
+					new Error(
+						`Node admission witness timed out after 5000ms while ${step}`,
+					),
+				),
+			5000,
+		);
+	});
+	try {
+		return await Promise.race([pending, deadline]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 it("Pi write admission preserves the last served array under contention and retries reclaim", () => {
 	const dir = createTestTempDirFromPath(join(tmpdir(), "pi-write-admission-"));
 	const path = join(dir, "context.db");
@@ -157,6 +180,11 @@ it("Node Pi bootstrap retains its timeout and async admission retries a real BUS
 	const path = join(dir, "context.db");
 	const db = createTestDb(path);
 	let child: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined;
+	let locker:
+		| Awaited<ReturnType<typeof startGatedSqliteWriteLocker>>
+		| undefined;
+	let stdoutClosed: Promise<void> | undefined;
+	let drainStdout: (() => Promise<void>) | undefined;
 	try {
 		insertTag(db, "node-wait", "message", "message", 3, 1);
 		queuePendingOp(db, "node-wait", 1, "drop");
@@ -209,6 +237,8 @@ try {
     await pending;
     const changed = applyPendingOperations('node-wait', db, new Map([[1, { setContent: () => true }]]), new Set());
     report({ changed });
+    // Let the parent attach a final stdout read before this process can exit.
+    if ((await commands.next()).value !== 'finish') throw new Error('finish signal missing');
   }
 } finally {
   mock.timers.reset();
@@ -219,14 +249,17 @@ try {
 }
 `,
 		);
-		const built = await Bun.build({
-			entrypoints: [entry],
-			outdir: dir,
-			target: "node",
-			format: "esm",
-			splitting: true,
-			external: ["node:sqlite", "bun:sqlite"],
-		});
+		const built = await nodeWitnessStep(
+			"building the Node witness",
+			Bun.build({
+				entrypoints: [entry],
+				outdir: dir,
+				target: "node",
+				format: "esm",
+				splitting: true,
+				external: ["node:sqlite", "bun:sqlite"],
+			}),
+		);
 		expect(built.success).toBe(true);
 		child = Bun.spawn(["node", join(dir, "entry.js")], {
 			stdin: "pipe",
@@ -252,33 +285,72 @@ try {
 			output = output.slice(newline + 1);
 			return JSON.parse(line);
 		};
-		expect(await receive()).toEqual({ ready: 5000 });
-		const locker = await startGatedSqliteWriteLocker(path);
+		const drain = async () => {
+			for (;;) {
+				const part = await reader.read();
+				if (part.done) return;
+				output += part.value;
+			}
+		};
+		drainStdout = drain;
+		expect(
+			await nodeWitnessStep("waiting for the bootstrap report", receive()),
+		).toEqual({ ready: 5000 });
+		locker = await nodeWitnessStep(
+			"waiting for the SQLite writer lock",
+			startGatedSqliteWriteLocker(path),
+		);
 		const busy = { timeout: 25, errcode: 5 };
 		try {
 			child.stdin.write("start\n");
-			expect(await receive()).toEqual({
+			expect(
+				await nodeWitnessStep("waiting for the first BUSY report", receive()),
+			).toEqual({
 				admitted: 0,
 				attempts: [busy],
 				pendingOps: 1,
 			});
 		} finally {
 			locker.release();
-			expect(await locker.exited).toBe(0);
+			expect(
+				await nodeWitnessStep(
+					"waiting for the SQLite writer exit",
+					locker.exited,
+				),
+			).toBe(0);
 		}
 		child.stdin.write("retry\n");
-		child.stdin.end();
-		expect(await receive()).toEqual({
+		expect(
+			await nodeWitnessStep("waiting for the retry report", receive()),
+		).toEqual({
 			admitted: 1,
 			attempts: [busy, { timeout: 25, errcode: null }],
 			timeout: 5000,
 		});
-		expect(await receive()).toEqual({ changed: true });
-		expect(await child.exited, await stderr).toBe(0);
+		expect(
+			await nodeWitnessStep("waiting for the queued-drop report", receive()),
+		).toEqual({ changed: true });
+		stdoutClosed = drain();
+		child.stdin.write("finish\n");
+		child.stdin.end();
+		await nodeWitnessStep("waiting for Node stdout EOF", stdoutClosed);
+		expect(output).toBe("");
+		const exit = await nodeWitnessStep(
+			"waiting for the Node witness exit",
+			child.exited,
+		);
+		expect(exit, await nodeWitnessStep("reading Node stderr", stderr)).toBe(0);
 		expect(getPendingOps(db, "node-wait")).toHaveLength(0);
 	} finally {
+		locker?.release();
 		child?.kill();
-		await child?.exited;
+		if (child) {
+			await nodeWitnessStep(
+				"cleaning up Node stdout",
+				stdoutClosed ?? drainStdout?.() ?? Promise.resolve(),
+			);
+			await nodeWitnessStep("cleaning up the Node witness", child.exited);
+		}
 		db.close();
 		rmSync(dir, { recursive: true, force: true });
 	}
