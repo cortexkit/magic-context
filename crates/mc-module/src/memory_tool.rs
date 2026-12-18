@@ -11,7 +11,8 @@
 //! the user profile, so the fact is passed to that review as an observation.
 //! Update, archive, merge and get take ids of the project's memories and of
 //! the workspace's; any other memory is not the session's to read or change.
-//! Restore is only for the project's own archived memories.
+//! Restore is only for the project's own archived memories. List pages
+//! through every live memory the session may see at one level.
 
 use rusqlite::Connection;
 use serde_json::Value;
@@ -383,6 +384,7 @@ pub(crate) fn call_with_keeper(
                 "",
             )))
         }
+        "list" => list::list(conn, who, input, reader).map(Reply::read),
         "update" | "archive" | "merge" => mutate(conn, who, action, input, reader),
         "restore" => {
             let requested = keeper_ids(input).unwrap_or_default();
@@ -692,6 +694,13 @@ fn mutate(
         Err(MutationError::Store(error)) => Err(error),
     }
 }
+
+#[path = "memory_tool_list.rs"]
+mod list;
+
+#[cfg(test)]
+#[path = "memory_tool_list_tests.rs"]
+mod list_tests;
 
 #[cfg(test)]
 #[path = "memory_tool_level_tests.rs"]

@@ -326,7 +326,7 @@ function renderVariant(
  */
 const MODULE_ONLY_PARAMETERS: Partial<Record<ToolId, readonly string[]>> = {
 	ctx_expand: ["offset"],
-	ctx_memory: ["action", "content", "category", "ids", "level"],
+	ctx_memory: ["action", "content", "category", "ids", "level", "offset"],
 	// The module requires `content` on every call; the 0.49-line plugins don't, so the descriptions differ on purpose.
 	ctx_note: ["content"],
 };

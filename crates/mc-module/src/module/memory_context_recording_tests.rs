@@ -925,8 +925,8 @@ async fn assert_project_pack_ignored(case: &str) {
             format!("{:x}", Sha256::digest(&output)),
         ),
         (
-            "34075dc6ebb4655057b8e48c4c1046ac62c5856ae04151cfdd61b5e27528a952".to_owned(),
-            "7ca5977b0f3e707b17127e5894e047b8197f946756c5c372155d6505c421b7a3".to_owned(),
+            "3737c4d2e070c303c5dc764fac44cf7b0f5d7d5990a160821263ea5f00ccfdc2".to_owned(),
+            "da7fd815a143b762beaf68691d8a6fc23d2b951c80f3ac06bcd433447c4e2299".to_owned(),
         ),
         "Setup, view, catalog and historian prompt bytes for bundled SWE 1.3.0 when there is no project pack (classic, then codemode)"
     );

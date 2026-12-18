@@ -939,9 +939,15 @@ pub(crate) struct PinRefusal {
 ///   profile; those five tags are still what a coding session writes under.
 /// - `ctx_memory` before the keeper added `restore` to the action enum.
 /// - `ctx_memory` with `restore` but without `accept` and `keep`.
+/// - `ctx_memory` before the read-only `list` action and its optional
+///   `offset`; a call in that shape never names either.
 /// - `ctx_expand` before the optional `offset`; a call without it reads from
 ///   the start of the item, exactly as before.
 const HONOURED_EARLIER: &[(&str, &str)] = &[
+    (
+        "ctx_memory",
+        "5bc58e0a428284bf88fe3db03a3ce56a1d33ce45d2171e1e45eef4bccd2ccfd3",
+    ),
     (
         "ctx_memory",
         "de59b47f087c33bb84d20fe9eec0f5cdd5692089aa43e4bf19b72dcb53292cbc",
@@ -1085,7 +1091,8 @@ mod pin_tests {
 
     /// Each earlier schema must be a narrower form of the current one, or a
     /// call in its shape could mean something else now. Earlier `ctx_memory`
-    /// schemas lacked some keeper actions; two also limit `category` to coding tags,
+    /// schemas lacked some keeper actions, or the `list` action and its
+    /// `offset`; two also limit `category` to coding tags,
     /// and the oldest lacks the optional `level`. The earlier `ctx_expand`
     /// schema lacks the optional `offset`.
     #[test]
@@ -1096,7 +1103,16 @@ mod pin_tests {
             let mut schema = input_schema(tool, surface).unwrap();
             let required = schema["required"].as_array().cloned().unwrap_or_default();
             assert!(!required.contains(&json!("level")), "level stays optional");
-            for removed in [&["accept", "keep"][..], &["restore"][..]] {
+            assert!(
+                !required.contains(&json!("offset")),
+                "offset stays optional"
+            );
+            assert!(schema["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("offset")
+                .is_some());
+            for removed in [&["list"][..], &["accept", "keep"][..], &["restore"][..]] {
                 let actions = schema["properties"]["action"]["enum"]
                     .as_array_mut()
                     .unwrap();

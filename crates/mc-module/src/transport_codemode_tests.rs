@@ -1004,6 +1004,31 @@ async fn refuses_unknown_mode_at_bind() {
     );
 }
 
+/// A list is a read, so a program may page through the chat's memories,
+/// while a write from the same program is still refused.
+#[tokio::test]
+async fn a_program_may_list_memories_but_not_write_them() {
+    let f = Fixture::open(true);
+    f.bind(&head(HEAD, 1, HEAD_CHAT, Some(AGENT))).await;
+    f.bind(&run(1, ParentState::Linked, Some(AGENT))).await;
+    let list = json!({"action": "list", "content": "", "category": "", "ids": []});
+    let reply = f.call(RUN, "ctx_memory", list).await.unwrap();
+    assert_ne!(reply["isError"], true, "{reply}");
+    let text = reply["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("Memories at "), "{reply}");
+    assert!(text.contains(MEMORY), "{reply}");
+
+    let before = f.store_changes();
+    let write = json!({"action":"write","category":"swe:architecture","content":"Program addition.","ids":[]});
+    let error = f.call(RUN, "ctx_memory", write).await.unwrap_err();
+    assert_eq!(error.code, "codemode_read_only");
+    assert_eq!(
+        error.detail,
+        Some(json!({"tool": "ctx_memory", "action": "write"}))
+    );
+    assert_eq!(f.store_changes(), before);
+}
+
 #[tokio::test]
 async fn program_write_actions_require_both_daemon_delegation_facts() {
     let f = Fixture::open(true);

@@ -406,13 +406,16 @@ pub(super) fn select_head(
 }
 
 fn require_program_read(call: &ToolCallRequest) -> Result<(), Refusal> {
-    let (action, read_action) = match call.name.as_str() {
+    let (action, read_actions): (&str, &[&str]) = match call.name.as_str() {
         "ctx_expand" | "ctx_search" => return Ok(()),
-        "ctx_memory" => (crate::memory_tool::action(&call.arguments), Some("get")),
-        "ctx_note" => (crate::notes::action(&call.arguments), Some("read")),
-        _ => ("", None),
+        "ctx_memory" => (
+            crate::memory_tool::action(&call.arguments),
+            &["get", "list"],
+        ),
+        "ctx_note" => (crate::notes::action(&call.arguments), &["read"]),
+        _ => ("", &[]),
     };
-    if Some(action) == read_action {
+    if read_actions.contains(&action) {
         return Ok(());
     }
     Err(Refusal::new(
