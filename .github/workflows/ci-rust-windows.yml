@@ -274,7 +274,7 @@ jobs:
 
   rust-windows-lib-timing:
     name: Rust (Windows x64 lib timing)
-    needs: [rust-windows, rust-windows-lib, rust-windows-lib-probes]
+    needs: [rust-windows, rust-windows-lib, rust-windows-lib-probes, rust-windows-lib-archive]
     # Use a fresh runner after the matrix so the diagnostic cannot consume
     # either normal job's time budget or interfere with its test files.
     if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.diagnostics }}

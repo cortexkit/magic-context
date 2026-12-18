@@ -32,13 +32,10 @@ env:
 
 # Pipeline shape on every push to master/main:
 #
-#   Consumers check out/install immediately, then wait for verified same-attempt artifacts.
-#   preflight publishes complete dists before independent checks
-#        ├─ unit suites and packaging smokes
-#        ├─ Docker install smokes (independent of unit/host results)
-#   ├─ host behavior (OpenCode 1: four whole-file shards; OpenCode 2: three)
-#   Rust clippy and lib archive → lib partitions start immediately.
-#   Rust integration/scenarios/wire/doctests and remaining crates run independently.
+#   Artifact consumers start only after their producers succeed, so they cannot
+#   occupy runners while their producers are still queued.
+#   preflight → unit suites, packaging checks, Docker smokes and host suites that restore dists.
+#   rust-lib-archive → lib partitions; other native Rust checks run independently.
 #   ci-summary always checks every required leg, including cancelled/skipped jobs.
 #
 # Two e2e layers cover different concerns:
@@ -96,8 +93,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      # Consumers verify these same-commit dists, but need not wait for unrelated
-      # checks. CI (required) still rejects any failed preflight check.
+      # Report independent check failures even when dist production also fails.
       - name: Layout, manifest and shard contracts
         if: ${{ !cancelled() }}
         env:
@@ -133,6 +129,7 @@ jobs:
   check-plugin-compat:
     name: Check (CLI, retina and packaging)
     runs-on: ubuntu-latest
+    needs: [preflight]
     steps:
       - uses: actions/checkout@v5
 
@@ -196,6 +193,7 @@ jobs:
   unit-plugin:
     name: Unit (plugin ${{ matrix.mode }} ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
+    needs: [preflight]
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -243,6 +241,7 @@ jobs:
     name: Slow unit (${{ matrix.mode }})
     if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/heads/train/check-')
     runs-on: ubuntu-latest
+    needs: [preflight]
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -260,6 +259,7 @@ jobs:
   unit-pi-plugin:
     name: Unit (pi-plugin ${{ matrix.mode }} ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
+    needs: [preflight]
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -347,6 +347,7 @@ jobs:
   e2e-opencode:
     name: E2E (OpenCode, Docker)
     runs-on: ubuntu-latest
+    needs: [preflight]
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
@@ -365,6 +366,7 @@ jobs:
   e2e-opencode2:
     name: E2E (OpenCode 2.0.22, Docker)
     runs-on: ubuntu-latest
+    needs: [preflight]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -384,6 +386,7 @@ jobs:
   e2e-pi:
     name: E2E (Pi, Docker)
     runs-on: ubuntu-latest
+    needs: [preflight]
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
@@ -405,6 +408,7 @@ jobs:
   e2e-omp:
     name: E2E (Oh My Pi, real Docker)
     runs-on: ubuntu-latest
+    needs: [preflight]
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
@@ -423,6 +427,7 @@ jobs:
   e2e-host-opencode:
     name: E2E (OpenCode, host behavior ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
+    needs: [preflight]
     strategy:
       fail-fast: false
       matrix:
@@ -493,6 +498,7 @@ jobs:
   e2e-host-pi:
     name: E2E (Pi ${{ matrix.version }}, host behavior)
     runs-on: ubuntu-latest
+    needs: [preflight]
     strategy:
       fail-fast: false
       matrix:
@@ -542,6 +548,7 @@ jobs:
   e2e-host-opencode2:
     name: E2E (OpenCode ${{ matrix.version }}, host behavior ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
+    needs: [preflight]
     strategy:
       fail-fast: false
       matrix:
@@ -626,6 +633,7 @@ jobs:
   e2e-host-omp:
     name: E2E (Oh My Pi ${{ matrix.version }}, host behavior)
     runs-on: ubuntu-latest
+    needs: [preflight]
     strategy:
       fail-fast: false
       matrix:
@@ -793,7 +801,7 @@ jobs:
   rust-mc-module-lib:
     name: Rust (mc-module lib ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
-    # The cap includes at most 45 minutes waiting plus the original execution allowance.
+    needs: [rust-lib-archive]
     timeout-minutes: 90
     strategy:
       fail-fast: false

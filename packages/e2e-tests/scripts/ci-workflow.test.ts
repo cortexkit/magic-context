@@ -161,10 +161,9 @@ test("registry SDK graph has no retired git workspace patches", async () => {
     expect(lock).not.toContain("[[patch.unused]]");
 });
 
-test("artifact consumers start setup immediately and gate tests on artifacts", () => {
-    for (const id of ["unit-plugin", "unit-pi-plugin", "check-plugin-compat", "e2e-opencode", "e2e-opencode2", "e2e-pi", "e2e-omp", "e2e-host-opencode", "e2e-host-opencode2", "e2e-host-pi", "e2e-host-omp", "rust-mc-module-lib"]) {
+test("artifact consumers check out the source and verify artifacts before running tests", () => {
+    for (const id of ["unit-plugin", "unit-pi-plugin", "slow-unit", "check-plugin-compat", "e2e-opencode", "e2e-opencode2", "e2e-pi", "e2e-omp", "e2e-host-opencode", "e2e-host-opencode2", "e2e-host-pi", "e2e-host-omp", "rust-mc-module-lib"]) {
         const job = workflow.jobs[id]!;
-        expect(job.needs).toBeUndefined();
         expect(job.steps[0]!.uses).toBe("actions/checkout@v5");
         expect(job.steps.some((step) => step.uses === "./.github/actions/restore-ci-dists" || step.uses === "./.github/actions/wait-ci-artifact")).toBe(true);
         const gate = job.steps.findIndex((step) => step.uses === "./.github/actions/restore-ci-dists" || step.uses === "./.github/actions/wait-ci-artifact");
@@ -210,6 +209,9 @@ test("same-run artifact downloads retry transient failures and guard consumers",
         "ck-mc-release.yml:assemble",
         "ck-mc-release.yml:publish",
     ]);
+    const ckRelease = allWorkflowDocuments.find(({ file }) => file === "ck-mc-release.yml")!.workflow;
+    expect(ckRelease.jobs.assemble!.needs).toContain("build");
+    expect(ckRelease.jobs.publish!.needs).toContain("assemble");
     for (const { workflow: current } of allWorkflowDocuments) {
         expect(Object.values(current.jobs).flatMap((job) => job.steps ?? []).filter((step) => step.uses?.startsWith("actions/download-artifact@"))).toEqual([]);
     }
@@ -404,7 +406,9 @@ test("Windows archive-only consumers have no network tool install steps", () => 
     expect(Object.entries(windows.jobs).flatMap(([id, job]) => job.steps
         .filter((step) => step.uses?.startsWith("taiki-e/install-action@"))
         .map(() => id))).toEqual(["rust-windows-lib-archive"]);
-    const timing = windows.jobs["rust-windows-lib-timing"]!.steps;
+    const timingJob = windows.jobs["rust-windows-lib-timing"]!;
+    expect(timingJob.needs).toContain("rust-windows-lib-archive");
+    const timing = timingJob.steps;
     expect(timing.find((step) => step.name === "Locate x64 default lib archive")?.run)
         .toContain("no archive artifact for this commit: the x64 default producer did not finish");
     expect(timing.findIndex((step) => step.name === "Download lib archive")).toBeLessThan(
