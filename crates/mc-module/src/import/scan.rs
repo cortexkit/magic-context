@@ -145,7 +145,7 @@ impl Listed {
 async fn fetch(
     pages: &dyn ListingPages,
     feed: Feed,
-    mut opencode_path: Option<&mut Option<PathBuf>>,
+    mut opencode_store: Option<&mut Option<OpencodeStore>>,
 ) -> Option<Vec<Listed>> {
     let mut result = Vec::new();
     let mut continuations = HashSet::new();
@@ -166,8 +166,8 @@ async fn fetch(
             if matches!(page.source.state, ThalamusState::Unreadable) {
                 return None;
             }
-            if let (Feed::Opencode2, Some(path)) = (feed, opencode_path.take()) {
-                *path = opencode_location(page.source);
+            if let (Feed::Opencode2, Some(store)) = (feed, opencode_store.take()) {
+                *store = Some(opencode_store_of(page.source));
             }
             (page.sessions, page.next)
         };
@@ -214,9 +214,27 @@ pub(crate) async fn opencode_db(pages: &dyn ListingPages) -> Option<PathBuf> {
 }
 
 fn opencode_location(source: ThalamusSource) -> Option<PathBuf> {
-    matches!(source.state, ThalamusState::Ok)
-        .then_some(source.location)
-        .filter(|path| path.is_absolute())
+    match opencode_store_of(source) {
+        OpencodeStore::At(path) => Some(path),
+        OpencodeStore::Absent | OpencodeStore::Unusable => None,
+    }
+}
+
+/// What the OpenCode 2 listing says about OpenCode's own database. Only an
+/// explicit `none` proves there is no store; an `ok` whose location this
+/// computer can't use (not an absolute path here) proves nothing.
+enum OpencodeStore {
+    Absent,
+    At(PathBuf),
+    Unusable,
+}
+
+fn opencode_store_of(source: ThalamusSource) -> OpencodeStore {
+    match source.state {
+        ThalamusState::None => OpencodeStore::Absent,
+        ThalamusState::Ok if source.location.is_absolute() => OpencodeStore::At(source.location),
+        ThalamusState::Ok | ThalamusState::Unreadable => OpencodeStore::Unusable,
+    }
 }
 
 // Model Runner pages in file-path order, not activity order. Fetch all pages
@@ -288,9 +306,9 @@ pub async fn scan(
         (Some(cursor.thalamus), Some(cursor.model_runner))
     });
     let positions = [Position::decode(thalamus)?, Position::decode(runner)?];
-    let mut opencode_path = None;
+    let mut opencode_store = None;
     let (oc, pi, runner) = tokio::join!(
-        fetch(pages, Feed::Opencode2, Some(&mut opencode_path)),
+        fetch(pages, Feed::Opencode2, Some(&mut opencode_store)),
         fetch(pages, Feed::Pi, None),
         fetch(pages, Feed::OhMyPi, None),
     );
@@ -306,7 +324,7 @@ pub async fn scan(
             positions,
             limit,
             &old_store_path,
-            opencode_path.as_deref(),
+            opencode_store.as_ref(),
             opencode_listing_answered,
             &module,
         )
@@ -320,24 +338,25 @@ fn merge(
     mut positions: [Position; 2],
     limit: usize,
     old_store_path: &Path,
-    opencode_path: Option<&Path>,
+    opencode_store: Option<&OpencodeStore>,
     opencode_listing_answered: bool,
     module: &ContextDb,
 ) -> Result<ScanReply, Refusal> {
     let opencode = if opencode_listing_answered {
-        match opencode_path {
-            Some(path) => {
+        match opencode_store {
+            Some(OpencodeStore::At(path)) => {
                 // Use the WAL and fingerprint checks without scanning unrelated message pages.
                 old_store::read_database(path, 2, read_opencode_sessions, |_| false).ok()
             }
-            None => Some(OpencodeSessions::default()),
+            Some(OpencodeStore::Absent) => Some(OpencodeSessions::default()),
+            Some(OpencodeStore::Unusable) | None => None,
         }
     } else {
         None
     };
     // Selection still falls back to an empty snapshot. The count is numeric
-    // only when the listing completed and either supplied no store path or
-    // the supplied store read cleanly.
+    // only when the listing completed and either said there is no OpenCode
+    // store or named one that read cleanly.
     let opencode_count_proven = opencode.is_some();
     let opencode = opencode.unwrap_or_default();
     let old = old_store::read(old_store_path, module, |conn| {

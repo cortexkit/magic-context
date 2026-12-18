@@ -253,6 +253,46 @@ async fn opencode_media_listing_regenerates_scan_sample() {
 }
 
 #[tokio::test]
+async fn an_opencode_location_this_computer_cannot_use_leaves_the_count_unknown() {
+    let stores = Stores::new();
+    let legacy = stores.legacy(105);
+    legacy
+        .execute(
+            "INSERT INTO tags (session_id, harness, tag_number) VALUES ('unlisted-main', 'opencode', 1)",
+            [],
+        )
+        .unwrap();
+    let listing = Recorded::default();
+    // `ok` with a relative location: the listing answered but named no store
+    // this computer can open, which is not the same as saying there is none.
+    listing.set(
+        Feed::Opencode2,
+        None,
+        json!({"source":{"state":"ok","location":"listing/opencode.db","skipped":0},"sessions":[],"next":null}),
+    );
+    listing.set(
+        Feed::Pi,
+        None,
+        json!({"source":{"state":"none","location":"/listing/pi/sessions","skipped":0},"sessions":[],"next":null}),
+    );
+    listing.set(Feed::OhMyPi, None, json!({"chats":[]}));
+    assert_eq!(
+        stores.page(&listing, None, None).await.opencode1_chats,
+        None
+    );
+
+    listing.set(
+        Feed::Opencode2,
+        None,
+        json!({"source":{"state":"none","location":"listing/opencode.db","skipped":0},"sessions":[],"next":null}),
+    );
+    assert_eq!(
+        stores.page(&listing, None, None).await.opencode1_chats,
+        Some(1)
+    );
+}
+
+#[tokio::test]
 async fn opencode2_listing_outage_regenerates_scan_sample() {
     let stores = Stores::new();
     let legacy = stores.legacy(105);
