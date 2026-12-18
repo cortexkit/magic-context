@@ -1639,6 +1639,44 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         crate::catalog::catalog_answer_bytes(arguments, &config)
     }
 
+    /// The preset and compacting state a tool call on the chat's own route is
+    /// served with, read without starting or waking the chat's worker. A
+    /// Setup in this process names the preset, and a set-up chat compacts.
+    /// Otherwise the saved row decides, as it does when a tool call restores
+    /// the chat before its next Setup: a saved chat compacts with its saved
+    /// preset (`head` when the row names none), and a chat with no row only
+    /// uses tools, under the `head` preset a tools-only session gets.
+    pub(crate) fn chat_tool_selection(
+        &self,
+        session: &SessionRef,
+    ) -> (crate::catalog::Preset, bool) {
+        if let Some(held) = self
+            .inner
+            .set_up
+            .lock()
+            .expect("setup sessions")
+            .get(session)
+        {
+            return (held.preset, true);
+        }
+        match self
+            .inner
+            .store
+            .as_ref()
+            .and_then(|store| store.load(session))
+        {
+            Some(durable) => (
+                durable
+                    .preset
+                    .as_deref()
+                    .and_then(crate::catalog::Preset::parse)
+                    .unwrap_or(crate::catalog::Preset::Head),
+                true,
+            ),
+            None => (crate::catalog::Preset::Head, false),
+        }
+    }
+
     /// A `ctx_*` tool call from a session's model, on the session's tool
     /// route. A session that never had a Setup is one Magic Context only
     /// serves tools to ([`Session::tools_only`]); its first call starts its

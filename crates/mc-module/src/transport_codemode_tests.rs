@@ -393,6 +393,196 @@ async fn codemode_discovery_on_tool_route_serves_the_head_catalog() {
     assert_head_discovery(true).await;
 }
 
+impl Fixture {
+    async fn raw(&self, channel: u16, name: &str, arguments: Value) -> Vec<u8> {
+        let body = serde_json::to_vec(&ToolCallRequest::new(name, arguments)).unwrap();
+        self.handler
+            .dispatch(channel, &body)
+            .await
+            .unwrap_or_else(|error| panic!("{name} on {channel}: {}", error.code))
+    }
+}
+
+/// Each catalog tool's name with whether it is offered to code programs.
+fn catalog_modes(bytes: &[u8]) -> Vec<(String, bool)> {
+    let answer: Value = serde_json::from_slice(bytes).unwrap();
+    answer["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| {
+            let codemode = tool["modes"]
+                .as_array()
+                .is_some_and(|modes| modes.contains(&json!("codemode")));
+            (tool["name"].as_str().unwrap().to_owned(), codemode)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn codemode_catalog_without_params_answers_for_the_compacting_head_chat() {
+    use cortexkit_role_tool_provider::ops::{ROLE_DESCRIBE, TOOL_CATALOG};
+
+    // A saved row and no Setup in this process: the chat compacts, as a tool
+    // call restoring it before its next Setup would find.
+    let f = Fixture::open(true);
+    f.bind(&head(HEAD, 1, HEAD_CHAT, Some(AGENT))).await;
+    f.bind(&run(1, ParentState::Linked, Some(AGENT))).await;
+
+    // Automations reads the run's own route with empty arguments for both ops.
+    assert_eq!(
+        f.raw(RUN, ROLE_DESCRIBE, json!({})).await,
+        f.raw(HEAD, ROLE_DESCRIBE, json!({})).await
+    );
+    let compacting = f
+        .raw(
+            HEAD,
+            TOOL_CATALOG,
+            json!({"preset": "head", "params": {"compacting": true}}),
+        )
+        .await;
+    let program = f.raw(RUN, TOOL_CATALOG, json!({})).await;
+    assert_eq!(
+        String::from_utf8_lossy(&program),
+        String::from_utf8_lossy(&compacting),
+        "an empty codemode catalog request must answer as the compacting head chat"
+    );
+    let modes = catalog_modes(&program);
+    assert!(
+        modes.contains(&("ctx_expand".to_owned(), true)),
+        "{modes:?}"
+    );
+    assert!(
+        modes
+            .iter()
+            .all(|(name, codemode)| name != "ctx_reduce" || !codemode),
+        "ctx_reduce must never be offered to programs: {modes:?}"
+    );
+    // Its fallback form names the run's preset and still carries no params.
+    assert_eq!(
+        f.raw(RUN, TOOL_CATALOG, json!({"preset": "head"})).await,
+        compacting
+    );
+
+    // Explicit params, or a preset other than the chat's, are answered as asked.
+    for arguments in [
+        json!({"preset": "head", "params": {"compacting": false}}),
+        json!({"params": {"compacting": false}}),
+        json!({"params": {}}),
+        json!({"preset": "worker"}),
+    ] {
+        let program = f.raw(RUN, TOOL_CATALOG, arguments.clone()).await;
+        assert_eq!(
+            program,
+            f.raw(HEAD, TOOL_CATALOG, arguments.clone()).await,
+            "{arguments}"
+        );
+        assert_ne!(program, compacting, "{arguments}");
+    }
+
+    // The tool the catalog offered works through the same route.
+    let reply = f.call(RUN, "ctx_expand", json!({"tag": 1})).await.unwrap();
+    assert_ne!(reply["isError"], true, "{reply}");
+    assert!(
+        reply["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(HISTORY),
+        "{reply}"
+    );
+    let error = f
+        .call(RUN, "ctx_reduce", json!({"drop": "1"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "call_mode_unsupported");
+    let error = f
+        .call(
+            RUN,
+            "ctx_note",
+            json!({"action": "write", "content": "Unprivileged note."}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "codemode_read_only");
+}
+
+#[tokio::test]
+async fn codemode_catalog_without_params_answers_for_a_tools_only_head_chat() {
+    use cortexkit_role_tool_provider::ops::TOOL_CATALOG;
+
+    // No Setup and no saved row: the chat only uses Magic Context's tools.
+    let f = Fixture::new();
+    f.bind(&head(HEAD, 1, HEAD_CHAT, Some(AGENT))).await;
+    f.bind(&run(1, ParentState::Linked, Some(AGENT))).await;
+    let tools_only = f
+        .raw(
+            HEAD,
+            TOOL_CATALOG,
+            json!({"preset": "head", "params": {"compacting": false}}),
+        )
+        .await;
+    for arguments in [json!({}), json!({"preset": "head"})] {
+        let program = f.raw(RUN, TOOL_CATALOG, arguments.clone()).await;
+        assert_eq!(program, tools_only, "{arguments}");
+        assert!(
+            catalog_modes(&program)
+                .iter()
+                .all(|(name, _)| name != "ctx_expand"),
+            "{arguments}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn codemode_catalog_without_params_follows_the_chats_setup_preset() {
+    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
+    use cortexkit_role_tool_provider::ops::TOOL_CATALOG;
+
+    // The Setup in this process names the preset, over the saved row's.
+    let f = Fixture::open(true);
+    f.bind(&head(HEAD, 1, HEAD_CHAT, Some(AGENT))).await;
+    f.bind(&run(1, ParentState::Linked, Some(AGENT))).await;
+    f.handler
+        .module
+        .setup(
+            Route {
+                session: SessionRef::new("runner-one", "harness-one", HEAD_CHAT),
+                project: None,
+                workdir: Some("/fixture/head".into()),
+                agent_id: Some(AGENT.into()),
+            },
+            cortexkit_role_compaction::setup::SetupRequest::new(
+                "worker",
+                cortexkit_role_compaction::setup::ModelRef::new("test", "model"),
+                100_000,
+                1000,
+                ProviderRules::new(SignedParts::None, EditCost::Suffix),
+                vec![],
+                1,
+            ),
+        )
+        .unwrap();
+    let worker = f
+        .raw(
+            HEAD,
+            TOOL_CATALOG,
+            json!({"preset": "worker", "params": {"compacting": true}}),
+        )
+        .await;
+    for arguments in [json!({}), json!({"preset": "worker"})] {
+        assert_eq!(
+            f.raw(RUN, TOOL_CATALOG, arguments.clone()).await,
+            worker,
+            "{arguments}"
+        );
+    }
+    // The head preset is no longer the chat's own, so it is answered as asked.
+    assert_eq!(
+        f.raw(RUN, TOOL_CATALOG, json!({"preset": "head"})).await,
+        f.raw(HEAD, TOOL_CATALOG, json!({"preset": "head"})).await
+    );
+}
+
 fn sample(name: &str, request: Value, response: Value) {
     let Some(dir) = std::env::var_os("MC_CODEMODE_SAMPLES_OUT").map(PathBuf::from) else {
         return;

@@ -90,7 +90,7 @@ impl Handler {
             call_mode = "codemode",
             "ck-mc: codemode tool call"
         );
-        let call = call?;
+        let mut call = call?;
         // Discovery ops describe the provider; they are not model tools and
         // don't require a per-tool mode or a declared role on the route.
         let discovery_op = matches!(call.name.as_str(), ROLE_DESCRIBE | TOOL_CATALOG);
@@ -131,6 +131,9 @@ impl Handler {
                 );
             })?;
         if discovery_op {
+            if call.name == TOOL_CATALOG {
+                self.fill_chat_catalog_request(&route, &mut call.arguments);
+            }
             return self.discovery_call(&route, &call, handle).await;
         }
         // The program host (Prefrontal) links runs to the head chat without
@@ -140,6 +143,35 @@ impl Handler {
             require_program_read(&call)?;
         }
         self.session_tool(&route, call, body, arrived).await
+    }
+
+    /// Automations asks for a program's catalog on the run's own route with
+    /// `{}`, and possibly again with only `{"preset": <run preset>}`. Without
+    /// `params` the catalog would describe a non-compacting chat and leave out
+    /// tools such as `ctx_expand` that the head chat really has, so the program
+    /// would see a tool in its list and then be refused when it calls it. A
+    /// request that names no preset, or the chat's own preset, and carries no
+    /// `params` is therefore answered for the head chat's own preset and
+    /// compacting state, the selection its classic tool route serves calls
+    /// with. Explicit `params`, a `composition` (which decides compacting
+    /// itself) or another named preset are answered as asked.
+    fn fill_chat_catalog_request(&self, route: &Route, arguments: &mut Value) {
+        let Some(arguments) = arguments.as_object_mut() else {
+            return;
+        };
+        if arguments.contains_key("params") || arguments.contains_key("composition") {
+            return;
+        }
+        let (preset, compacting) = self.module.chat_tool_selection(&route.session);
+        match arguments.get("preset") {
+            None => {
+                arguments.insert("preset".into(), json!(preset.as_str()));
+            }
+            Some(named)
+                if named.as_str().and_then(crate::catalog::Preset::parse) == Some(preset) => {}
+            Some(_) => return,
+        }
+        arguments.insert("params".into(), json!({"compacting": compacting}));
     }
 
     async fn resolve_program_chat(&self, stamp: &ScopeStamp) -> Result<Route, Refusal> {
