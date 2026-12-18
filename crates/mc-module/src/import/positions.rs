@@ -1,7 +1,11 @@
 //! Map Magic Context 0.49 history onto the imported chat without renumbering
 //! the old context database or the installed runner transcript.
 
-use std::{collections::HashMap, ops::RangeInclusive, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::RangeInclusive,
+    path::Path,
+};
 
 use cortexkit_role_compaction::read::Cursor;
 use rusqlite::{params, Connection};
@@ -42,6 +46,9 @@ pub struct Positions<'a> {
     rows_by_entry: HashMap<u64, usize>,
     logical_ordinals: Vec<Option<i64>>,
     mappings: HashMap<&'static str, Mapping>,
+    /// Magic Context 0.49's own ordinal for each message, read once for the
+    /// session's harnesses before the first OpenCode harness is mapped.
+    history: Option<History>,
 }
 
 #[derive(Debug)]
@@ -49,6 +56,129 @@ enum Mapping {
     Native,
     Plugin(Numbering),
     Omp(Numbering, i64),
+    /// Stored ordinals translate through the message 0.49 recorded at each
+    /// ordinal (`message_history_source`) to that message's list entry.
+    History,
+}
+
+/// The `message_history_source` rows of a session: the ordinal 0.49 gave each
+/// message it numbered. This is the ground truth for what a stored ordinal
+/// names, whatever numbering the runner's list uses.
+#[derive(Debug, Default)]
+struct History {
+    /// Ascending by ordinal: the ordinal, the message id, and the message's
+    /// row in the runner's list when the list carries it.
+    ordinals: Vec<(i64, String, Option<usize>)>,
+    /// One ordinal per message and one message per ordinal, with the list
+    /// entries of the recorded messages rising in ordinal order. Only then
+    /// can an ordinal be translated through the message it names.
+    usable: bool,
+    /// Every listed message 0.49 numbered has its own ordinal as its list
+    /// entry, so the list's numbering already is 0.49's.
+    matches_list: bool,
+}
+
+impl History {
+    fn read(
+        snapshot: &Connection,
+        session: &str,
+        family: &[&str],
+        out: &Positions<'_>,
+    ) -> Result<Self, Refusal> {
+        let exists: bool = snapshot
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'message_history_source')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(snapshot_error)?;
+        let mut rows = Vec::new();
+        if exists {
+            let mut statement = snapshot
+                .prepare(
+                    "SELECT message_ordinal, message_id FROM message_history_source
+                     WHERE session_id = ?1 AND harness = ?2",
+                )
+                .map_err(snapshot_error)?;
+            for harness in family {
+                let found = statement
+                    .query_map(params![session, harness], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(snapshot_error)?;
+                for row in found {
+                    rows.push(row.map_err(snapshot_error)?);
+                }
+            }
+        }
+        // The same message recorded under two harnesses at one ordinal is
+        // one fact, not a conflict.
+        rows.sort();
+        rows.dedup();
+        let mut ids = HashSet::new();
+        let mut usable = !rows.is_empty();
+        let mut matches_list = true;
+        let mut previous: Option<(i64, u64)> = None;
+        let ordinals = rows
+            .into_iter()
+            .map(|(ordinal, mid)| {
+                usable &= previous.is_none_or(|(before, _)| before < ordinal);
+                usable &= ids.insert(mid.clone());
+                let row = out.row_for(&mid);
+                if let Some(entry) = row.and_then(|row| out.rows[row].entry) {
+                    usable &= previous.is_none_or(|(_, before)| before < entry);
+                    matches_list &= entry as i64 == ordinal;
+                    previous = Some((ordinal, entry));
+                } else {
+                    previous = Some((ordinal, previous.map_or(0, |(_, entry)| entry)));
+                }
+                (ordinal, mid, row)
+            })
+            .collect();
+        Ok(Self {
+            ordinals,
+            usable,
+            matches_list,
+        })
+    }
+
+    /// Translating through the recorded messages is needed: the list numbers
+    /// some row 0.49 didn't (an OpenCode 2 `model-switched` row), so identity
+    /// would move later ordinals onto the wrong rows.
+    fn translates(&self) -> bool {
+        self.usable && !self.matches_list
+    }
+
+    /// The message 0.49 recorded at `ordinal`, and its list row if listed.
+    fn at(&self, ordinal: i64) -> Option<(&str, Option<usize>)> {
+        let index = self
+            .ordinals
+            .binary_search_by_key(&ordinal, |(stored, _, _)| *stored)
+            .ok()?;
+        let (_, mid, row) = &self.ordinals[index];
+        Some((mid.as_str(), *row))
+    }
+
+    /// The first and last list entries of the messages recorded at `start`
+    /// through `end`. A message the list leaves out or carries without an
+    /// entry is skipped, so a boundary on one moves inward. An ordinal 0.49
+    /// never gave a message maps to nothing rather than to whichever row the
+    /// list numbers there.
+    fn range(&self, rows: &[HostMessage], start: i64, end: i64) -> Option<(i64, i64)> {
+        let from = self
+            .ordinals
+            .partition_point(|(stored, _, _)| *stored < start);
+        let through = self
+            .ordinals
+            .partition_point(|(stored, _, _)| *stored <= end);
+        let mut entries = self.ordinals[from..through]
+            .iter()
+            .filter_map(|(_, _, row)| row.and_then(|row| rows[row].entry));
+        let first = entries.next()?;
+        let last = entries.last().unwrap_or(first);
+        Some((first as i64, last as i64))
+    }
 }
 
 impl Positions<'_> {
@@ -78,7 +208,24 @@ impl Positions<'_> {
             Mapping::Omp(numbering, offset) => {
                 numbering.range((start - offset).max(1), end - offset)
             }
+            Mapping::History => self.history.as_ref()?.range(self.rows, start, end),
         }
+    }
+
+    /// Translate one stored ordinal. An OpenCode 2 chat without mapped
+    /// history keeps an ordinal the list numbers as it is; a mapped harness
+    /// answers only through its mapping, so a translated ordinal never falls
+    /// back to the raw number.
+    pub fn ordinal(&self, harness: &str, old: i64) -> Option<i64> {
+        self.range(harness, old, old)
+            .map(|range| range.0)
+            .or_else(|| {
+                (harness == "opencode2"
+                    && old > 0
+                    && !self.mappings.contains_key(harness)
+                    && self.rows.iter().any(|row| row.entry == Some(old as u64)))
+                .then_some(old)
+            })
     }
 
     /// Detached summaries have no native entry to cut through.
@@ -128,11 +275,21 @@ impl<'a> Positions<'a> {
             rows_by_entry: HashMap::new(),
             logical_ordinals: Vec::new(),
             mappings: HashMap::new(),
+            history: None,
         }
+    }
+
+    fn history(&self) -> &History {
+        static EMPTY: History = History {
+            ordinals: Vec::new(),
+            usable: false,
+            matches_list: true,
+        };
+        self.history.as_ref().unwrap_or(&EMPTY)
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct StoredSummary {
     id: i64,
     // sequence, first and last plugin ordinal, first and last plugin id
@@ -175,14 +332,22 @@ pub(super) fn plan<'a>(
             positions.summaries_left_out += delete_trailing(&transaction, &summaries)?;
             continue;
         }
-        if summaries.is_empty() && !has_tags(&transaction, &source.session, harness)? {
+        // An OpenCode 2 chat whose only ordinals are notes or the search
+        // watermark still needs its recorded history mapped: where 0.49's
+        // numbering differs from the list's, the raw ordinal names another row.
+        if summaries.is_empty()
+            && !has_tags(&transaction, &source.session, harness)?
+            && !(harness == "opencode2"
+                && list.newest.is_some()
+                && has_history(&transaction, &source.session, harness)?)
+        {
             continue;
         }
         let newest = validate_list(list, &mut positions)?;
         map_history(
             &transaction,
             &mut positions,
-            harness,
+            (harness, harnesses),
             &source.session,
             summaries,
             &newest,
@@ -317,6 +482,28 @@ fn has_tags(snapshot: &Connection, session: &str, harness: &str) -> Result<bool,
         .map_err(snapshot_error)
 }
 
+fn has_history(snapshot: &Connection, session: &str, harness: &str) -> Result<bool, Refusal> {
+    snapshot
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+             WHERE type = 'table' AND name = 'message_history_source')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .and_then(|exists| {
+            if !exists {
+                return Ok(false);
+            }
+            snapshot.query_row(
+                "SELECT EXISTS(SELECT 1 FROM message_history_source
+                 WHERE session_id = ?1 AND harness = ?2)",
+                params![session, harness],
+                |row| row.get(0),
+            )
+        })
+        .map_err(snapshot_error)
+}
+
 fn delete_trailing(snapshot: &Connection, summaries: &[StoredSummary]) -> Result<u64, Refusal> {
     if summaries.is_empty() {
         return Ok(0);
@@ -388,7 +575,7 @@ fn provenance(
 fn map_history(
     snapshot: &Connection,
     out: &mut Positions<'_>,
-    harness: &'static str,
+    (harness, family): (&'static str, &[&str]),
     session: &str,
     mut summaries: Vec<StoredSummary>,
     newest: &Cursor,
@@ -398,6 +585,9 @@ fn map_history(
         "pi" | "omp" => Some(pi_numbering(out, newest)?),
         _ => None,
     };
+    if pi.is_none() && out.history.is_none() {
+        out.history = Some(History::read(snapshot, session, family, out)?);
+    }
     let last_listed = summaries
         .iter()
         .rposition(|summary| out.row_for(&summary.range.4).is_some());
@@ -427,6 +617,8 @@ fn map_history(
     out.summaries_left_out += delete_trailing(snapshot, &summaries[keep..])?;
     summaries.truncate(keep);
 
+    // Rows the OpenCode 2 conversion added to a converted OpenCode 1 chat.
+    let mut added = HashSet::new();
     let mapping = match (pi, offset) {
         (Some(numbering), Some(offset)) => {
             let numbering = align_omp(numbering, &summaries, &provenance, offset, session)?;
@@ -449,6 +641,11 @@ fn map_history(
         ),
         (None, _) if harness == "opencode" => {
             let converted = opencode1::converted_order(opencode_db, session, out.rows)?;
+            added = converted
+                .iter()
+                .filter(|row| row.added)
+                .map(|row| row.mid.clone())
+                .collect();
             Mapping::Plugin(Numbering::opencode(&converted, newest).map_err(numbering_error)?)
         }
         (None, _) => Mapping::Native,
@@ -461,10 +658,69 @@ fn map_history(
             out.alignment_warnings += 1;
         }
     }
-    let mapped = translate_summaries(out, harness, &mapping, summaries, &provenance)?;
+    let converted_plugin = harness == "opencode" && matches!(mapping, Mapping::Plugin(_));
+    let retry = converted_plugin.then(|| summaries.clone());
+    let (mapping, mapped) = match translate_summaries(
+        out,
+        harness,
+        &mapping,
+        summaries,
+        &provenance,
+        &added,
+    ) {
+        // Summaries that fit the list's own numbering keep it, but an
+        // OpenCode 2 chat whose list numbers rows 0.49 didn't translates
+        // its other ordinals through the messages 0.49 recorded.
+        Ok(mapped) if matches!(mapping, Mapping::Native) && out.history().translates() => {
+            (Mapping::History, mapped)
+        }
+        Ok(mapped) => (mapping, mapped),
+        // A converted OpenCode 1 chat whose summaries don't fit the
+        // plugin's numbering may already be in the list's numbering. Its
+        // recorded history decides; without that proof the plugin's
+        // refusal stands.
+        Err(plugin) => {
+            let Some(summaries) = retry else {
+                return Err(plugin);
+            };
+            match translate_summaries(
+                out,
+                harness,
+                &Mapping::History,
+                summaries,
+                &provenance,
+                &added,
+            ) {
+                Ok(mapped) => {
+                    tracing::info!(
+                        plugin_refusal = %refusal_text(&plugin),
+                        summaries = mapped.len(),
+                        "ck-mc: import: OpenCode 1 summaries map through the message history 0.49 recorded, not the plugin numbering"
+                    );
+                    (Mapping::History, mapped)
+                }
+                Err(history) => {
+                    tracing::warn!(
+                        plugin_refusal = %refusal_text(&plugin),
+                        history_refusal = %refusal_text(&history),
+                        history_usable = out.history().usable,
+                        "ck-mc: import: OpenCode 1 summaries fit neither the plugin numbering nor the recorded message history"
+                    );
+                    return Err(plugin);
+                }
+            }
+        }
+    };
     out.summaries.extend(mapped);
     out.mappings.insert(harness, mapping);
     Ok(())
+}
+
+fn refusal_text(refusal: &Refusal) -> String {
+    match refusal {
+        Refusal::ListMismatch { message, detail } => format!("{:?}: {message}", detail.cause),
+        other => format!("{other:?}"),
+    }
 }
 
 fn fallback_in_prefix(warning: &str, summaries: &[StoredSummary]) -> bool {
@@ -613,9 +869,10 @@ fn translate_summaries(
     mapping: &Mapping,
     summaries: Vec<StoredSummary>,
     provenance: &[(i64, String)],
+    added: &HashSet<String>,
 ) -> Result<Vec<SummaryPosition>, Refusal> {
     let (slots, offset): (Vec<_>, _) = match mapping {
-        Mapping::Native => (Vec::new(), 0),
+        Mapping::Native | Mapping::History => (Vec::new(), 0),
         Mapping::Plugin(numbering) => (numbering.plugin_slots().collect(), 0),
         Mapping::Omp(numbering, offset) => (numbering.plugin_slots().collect(), *offset),
     };
@@ -675,54 +932,63 @@ fn translate_summaries(
                 return Ok(mapped);
             }
 
-            let entries = if matches!(mapping, Mapping::Native) {
-                native_span(out, &native_entries, &mapped)?
-            } else {
-                let first = ((start - offset).max(1) - 1) as usize;
-                let end_exclusive = (end - offset) as usize;
-                let covered = slots
-                    .get(first..end_exclusive)
-                    .filter(|slots| !slots.is_empty())
-                    .ok_or_else(unmapped)?;
-                let mut only_unlisted = true;
-                for (relative, slot) in (first..).zip(covered) {
-                    if slot.first.is_some() {
-                        continue;
+            let entries = match mapping {
+                Mapping::Native => native_span(out, &native_entries, &mapped)?,
+                Mapping::History => history_span(out, added, &mapped)?,
+                Mapping::Plugin(_) | Mapping::Omp(_, _) => {
+                    let first = ((start - offset).max(1) - 1) as usize;
+                    let end_exclusive = (end - offset) as usize;
+                    let covered = slots
+                        .get(first..end_exclusive)
+                        .filter(|slots| !slots.is_empty())
+                        .ok_or_else(unmapped)?;
+                    let mut only_unlisted = true;
+                    for (relative, slot) in (first..).zip(covered) {
+                        if slot.first.is_some() {
+                            continue;
+                        }
+                        // The runner's list carries only what the model is sent,
+                        // so a source message with nothing to send (an empty user
+                        // message) has no row. Its plugin number still exists;
+                        // the listed rows around it keep their own positions.
+                        if unlisted(out, slot) {
+                            continue;
+                        }
+                        only_unlisted = false;
+                        let ordinal = offset + relative as i64 + 1;
+                        let exact = matches!(harness, "pi" | "omp")
+                            && slot.mid.is_empty()
+                            && has_exact_provenance(out, provenance, ordinal);
+                        let before_list = matches!(harness, "pi" | "omp")
+                            && slot.mid.is_empty()
+                            && first_listed.is_some_and(|first| relative < first);
+                        if !exact && !before_list {
+                            return Err(gap(sequence));
+                        }
                     }
-                    // The runner's list carries only what the model is sent,
-                    // so a source message with nothing to send (an empty user
-                    // message) has no row. Its plugin number still exists;
-                    // the listed rows around it keep their own positions.
-                    if unlisted(out, slot) {
-                        continue;
+                    // A boundary on an unlisted message matches by its own id
+                    // (`matches_boundary`); the range below then starts or ends
+                    // at the nearest listed row inside the summary.
+                    let first = covered.iter().filter_map(|slot| slot.first).min();
+                    let last = covered.iter().filter_map(|slot| slot.through).max();
+                    if (start > offset
+                        && !matches_boundary(out, &covered[0], &mapped.start_message_id))
+                        || !matches_boundary(
+                            out,
+                            &covered[covered.len() - 1],
+                            &mapped.end_message_id,
+                        )
+                    {
+                        let listed = first.zip(last).map(|(a, b)| (a as i64, b as i64));
+                        log_unanchored(out, &mapped, listed);
+                        return Err(unanchored(sequence));
                     }
-                    only_unlisted = false;
-                    let ordinal = offset + relative as i64 + 1;
-                    let exact = matches!(harness, "pi" | "omp")
-                        && slot.mid.is_empty()
-                        && has_exact_provenance(out, provenance, ordinal);
-                    let before_list = matches!(harness, "pi" | "omp")
-                        && slot.mid.is_empty()
-                        && first_listed.is_some_and(|first| relative < first);
-                    if !exact && !before_list {
-                        return Err(gap(sequence));
+                    match first.zip(last) {
+                        Some((first, last)) => Some((first as i64, last as i64)),
+                        // A summary of Pi rows the branch lost keeps its refusal.
+                        None if !only_unlisted => return Err(unmapped()),
+                        None => None,
                     }
-                }
-                // A boundary on an unlisted message matches by its own id
-                // (`matches_boundary`); the range below then starts or ends
-                // at the nearest listed row inside the summary.
-                if (start > offset && !matches_boundary(out, &covered[0], &mapped.start_message_id))
-                    || !matches_boundary(out, &covered[covered.len() - 1], &mapped.end_message_id)
-                {
-                    return Err(unanchored(sequence));
-                }
-                let first = covered.iter().filter_map(|slot| slot.first).min();
-                let last = covered.iter().filter_map(|slot| slot.through).max();
-                match first.zip(last) {
-                    Some((first, last)) => Some((first as i64, last as i64)),
-                    // A summary of Pi rows the branch lost keeps its refusal.
-                    None if !only_unlisted => return Err(unmapped()),
-                    None => None,
                 }
             };
             let Some(entries) = entries else {
@@ -799,8 +1065,53 @@ fn native_span(
     Ok(listed)
 }
 
+/// The listed entries a summary covers when its stored ordinals are read
+/// through the messages 0.49 recorded at them. Each stored boundary must name
+/// the summary's own boundary message there, with one exception at the end: a
+/// message whose text the OpenCode 2 conversion split into a row of its own
+/// (a `synthetic` row right after it) owns that row, so 0.49 may store the
+/// split row's ordinal as the end while the end id names the message.
+fn history_span(
+    out: &Positions<'_>,
+    added: &HashSet<String>,
+    summary: &SummaryPosition,
+) -> Result<Option<(i64, i64)>, Refusal> {
+    let history = out.history();
+    let (start, end) = (summary.start_message, summary.end_message);
+    let names = |ordinal: i64, stored: &str| {
+        history
+            .at(ordinal)
+            .is_some_and(|(mid, _)| same_message(out, mid, stored))
+    };
+    let owns_split_row = || {
+        let Some(owner) = out.row_for(&summary.end_message_id) else {
+            return false;
+        };
+        history.at(end).is_some_and(|(mid, row)| {
+            row == Some(owner + 1) && added.contains(mid) && names(end - 1, &summary.end_message_id)
+        })
+    };
+    if !history.usable
+        || !names(start, &summary.start_message_id)
+        || !(names(end, &summary.end_message_id) || owns_split_row())
+    {
+        log_unanchored(out, summary, history.range(out.rows, start, end));
+        return Err(unanchored(summary.sequence));
+    }
+    Ok(history.range(out.rows, start, end))
+}
+
+/// Two ids name one message: the same id, or the same list row.
+fn same_message(out: &Positions<'_>, recorded: &str, stored: &str) -> bool {
+    recorded == stored
+        || out
+            .row_for(recorded)
+            .is_some_and(|row| out.row_for(stored) == Some(row))
+}
+
 /// The facts that tell a numbering shift from a missing row: where each
-/// boundary id sits in the list, and which rows hold the stored ordinals.
+/// boundary id sits in the list, which rows hold the stored ordinals, and
+/// which messages 0.49 recorded at them.
 fn log_unanchored(out: &Positions<'_>, summary: &SummaryPosition, listed: Option<(i64, i64)>) {
     let at = |stored: &str| {
         out.row_for(stored).map_or_else(
@@ -818,6 +1129,7 @@ fn log_unanchored(out: &Positions<'_>, summary: &SummaryPosition, listed: Option
             .get(&(ordinal as u64))
             .map_or("none", |&row| out.rows[row].mid.as_str())
     };
+    let recorded = |ordinal: i64| out.history().at(ordinal).map_or("none", |(mid, _)| mid);
     tracing::warn!(
         sequence = summary.sequence,
         start = summary.start_message,
@@ -829,6 +1141,8 @@ fn log_unanchored(out: &Positions<'_>, summary: &SummaryPosition, listed: Option
         entry_at_start = holder(summary.start_message),
         entry_after_start = holder(summary.start_message + 1),
         entry_at_end = holder(summary.end_message),
+        recorded_at_start = recorded(summary.start_message),
+        recorded_at_end = recorded(summary.end_message),
         listed_span = ?listed,
         "ck-mc: import: a summary's boundary ids do not sit at its stored ordinals in the runner's list"
     );
@@ -1053,3 +1367,11 @@ mod tests {
 #[cfg(test)]
 #[path = "positions_gap_tests.rs"]
 mod gap_tests;
+
+#[cfg(test)]
+#[path = "positions_history_tests.rs"]
+mod history_tests;
+
+#[cfg(test)]
+#[path = "positions_corpus_tests.rs"]
+mod corpus_tests;

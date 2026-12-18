@@ -217,19 +217,7 @@ impl Chat<'_, '_> {
     }
 
     fn ordinal(&self, harness: &str, old: i64) -> Option<i64> {
-        self.positions
-            .range(harness, old, old)
-            .map(|range| range.0)
-            .or_else(|| {
-                (harness == "opencode2"
-                    && old > 0
-                    && self
-                        .positions
-                        .rows
-                        .iter()
-                        .any(|row| row.entry == Some(old as u64)))
-                .then_some(old)
-            })
+        self.positions.ordinal(harness, old)
     }
 
     fn row(&self, source_mid: &str) -> Option<&HostMessage> {

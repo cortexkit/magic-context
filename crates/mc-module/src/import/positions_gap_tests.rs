@@ -237,6 +237,7 @@ fn plugin(
         &Mapping::Plugin(numbering),
         summaries,
         &[],
+        &HashSet::new(),
     )?;
     Ok(mapped(&positions))
 }
