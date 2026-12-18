@@ -1696,7 +1696,11 @@
           "default": "synapse",
           "title": "Embedding module",
           "description": "The Local AI Engine module that serves embeddings, on this computer or a paired one.",
-          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "setting": "/embedding/provider",
+            "equals": "synapse"
+          },
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"

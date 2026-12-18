@@ -458,9 +458,9 @@ Default: `"synapse"`. Values: `synapse`, `openai-compatible`, `off`. Set by: you
 
 ### `/embedding/module`
 
-**Embedding module.** The Local AI Engine module that embedding calls: a module id such as `synapse`, or `fed:<fingerprint>:<module id>` for a module another paired computer serves.
+**Embedding module.** The Local AI Engine module that embedding calls: a module id such as `synapse`, or `fed:<fingerprint>:<module id>` for a module another paired computer serves. Shown only with the Local AI Engine provider.
 
-Default: `"synapse"`. Set by: you. Level: Advanced.
+Default: `"synapse"`. Set by: you. Level: Expert.
 
 ### `/embedding/endpoint`
 

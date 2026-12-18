@@ -572,6 +572,7 @@ fn simple_and_expert_settings_are_pinned() {
             "/embedding/document_prefix",
             "/embedding/input_type",
             "/embedding/max_input_tokens",
+            "/embedding/module",
             "/embedding/query_input_type",
             "/embedding/query_instruction",
             "/embedding/truncate",

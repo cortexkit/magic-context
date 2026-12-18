@@ -101,6 +101,19 @@ fn embedding_model_changes_the_local_model_and_must_stay_visible() {
     );
 }
 
+#[test]
+fn embedding_max_input_tokens_changes_the_local_provider_and_must_stay_visible() {
+    let [a, b] = field_pair(
+        &json!({"embedding": {"provider": "synapse"}}),
+        "/embedding/max_input_tokens",
+        json!(512),
+        json!(2048),
+    )
+    .map(|user| embedding_values(&resolve(user, json!({}))));
+    assert_ne!(a["chunk_max_input_tokens"], b["chunk_max_input_tokens"]);
+    assert_hidden_hint_absent("embedding", "max_input_tokens");
+}
+
 fn assert_remote_rerank_option_unused(pointer: &str, a: Value, b: Value) {
     let base = json!({"rerank_backend": {"provider": "synapse"}, "rerank": {"enabled": true}});
     let [a, b] = field_pair(&base, pointer, a, b).map(|user| resolve(user, json!({})).rerank);
@@ -383,7 +396,6 @@ fn assert_unused_module_still_changes_startup_conversion(group: &str, provider: 
     assert!(notices
         .iter()
         .any(|note| note.starts_with(&pointer) && note.contains("not a module id")));
-    assert_hidden_hint_absent(group, "module");
 }
 
 #[test]
@@ -391,9 +403,36 @@ fn embedding_module_changes_startup_conversion_even_when_off() {
     assert_unused_module_still_changes_startup_conversion("embedding", "off");
 }
 
+/// `embedding.module` picks the Local AI Engine module (`Provider::from_tiers_in`
+/// reads it only for `synapse`), so the page shows it only for that provider.
+/// The startup conversion still removes an invalid id under any provider.
+#[test]
+fn embedding_module_only_changes_the_local_provider() {
+    let other = "fed:0123456789abcdef0123456789abcdef:synapse";
+    let [a, b] = field_pair(
+        &json!({"embedding": {"provider": "synapse"}}),
+        "/embedding/module",
+        json!("synapse"),
+        json!(other),
+    )
+    .map(|user| embedding_values(&resolve(user, json!({}))));
+    assert_eq!(a["module"], "synapse");
+    assert_eq!(b["module"], other);
+    for base in [
+        json!({"embedding": {"provider": "off"}}),
+        json!({"embedding": {"provider": "openai-compatible", "endpoint": "https://example.com/v1", "model": "m"}}),
+    ] {
+        let [a, b] = field_pair(&base, "/embedding/module", json!("synapse"), json!(other))
+            .map(|user| format!("{:?}", resolve(user, json!({})).embedding));
+        assert_eq!(a, b, "/embedding/module changes {base}");
+    }
+    assert_remote_mark("embedding", "module", "synapse");
+}
+
 #[test]
 fn rerank_module_changes_startup_conversion_on_the_remote_backend() {
     assert_unused_module_still_changes_startup_conversion("rerank_backend", "remote");
+    assert_hidden_hint_absent("rerank_backend", "module");
 }
 
 struct VaultReads(tokio::sync::mpsc::UnboundedSender<String>);
