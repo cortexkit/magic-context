@@ -2090,6 +2090,7 @@ const TEMPLATE_DATA = [
 "[magic-context] @cortexkit/opencode-magic-context v2 TUI setup",
 "[magic-context] embedding batch returned unexpected data shape",
 "agent_end: returning synchronously (background work continues)",
+"ck-mc: codemode catalog answered for the head chat's own tools",
 "ck-mc: dreamer: docs maintenance ended for a registered folder",
 "ck-mc: dreamer: waiting for tool providers to start or restart",
 "ck-mc: historian: following a first turn sent before a restart",
