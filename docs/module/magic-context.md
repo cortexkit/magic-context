@@ -185,7 +185,7 @@ the relay.
 Send a known `project`. You can also send a `session` that has a history head
 and belongs to the project. Its model sets the tokenizer. Without a session,
 the read estimates tokens and uses the project's newest saved memory context.
-Send an integer `budget_tokens` from 500 to 20,000 to try another limit.
+Send an integer `budget_tokens` of at least 500 to try another limit. The preview uses the number as given; a session still limits memories to its history budget's share of the window.
 Otherwise the read uses the current project setting.
 
 - `project` and `session` identify the scope. `session` is null when you omit it.

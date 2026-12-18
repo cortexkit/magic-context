@@ -772,7 +772,7 @@ async fn fit_refuses_out_of_range_and_noninteger_budgets() {
     let reader = app(&fixture, settings()).await;
     for tokens in [
         json!(499),
-        json!(20_001),
+        json!(4_294_967_296_u64),
         json!(500.2),
         json!("500"),
         Value::Null,

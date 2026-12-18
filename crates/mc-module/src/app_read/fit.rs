@@ -175,7 +175,7 @@ impl Replica {
             .map(|value| {
                 value
                     .as_u64()
-                    .filter(|n| (500..=20_000).contains(n))
+                    .filter(|n| (500..=u64::from(u32::MAX)).contains(n))
                     .ok_or_else(|| invalid("budget_tokens"))
             })
             .transpose()?;
