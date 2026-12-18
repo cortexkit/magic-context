@@ -297,7 +297,7 @@ Default: on. Set by: you, a workspace or a project. Level: Simple.
 
 ### `/memory/auto_promote`
 
-**Automatic memory promotion.** Facts a summary finds become project memories.
+**Save memories from summaries.** After each summary, the summarizer saves the new or changed project memories it found. Off: only agents and the memory keeper change memories.
 
 Default: on. Set by: you, a workspace or a project. Level: Simple.
 
