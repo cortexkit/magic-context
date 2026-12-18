@@ -86,7 +86,7 @@ pub(super) fn check_with_open(
             findings.push(finding(
                 "store.sessions.too_new",
                 Severity::Error,
-                "The session-state store is newer than this version of Magic Context can read.",
+                "The session-state store is newer than this version of Magic Context can read. Run `ck upgrade` to install the newest release.",
                 versions(
                     i64::from(found),
                     "supported_version",
@@ -822,7 +822,7 @@ fn context_version(found: i64) -> Option<Finding> {
         (
             "store.context.too_new",
             Severity::Error,
-            "The context store is newer than this version of Magic Context can read.",
+            "The context store is newer than this version of Magic Context can read. Run `ck upgrade` to install the newest release.",
             "supported_version",
             supported,
         )

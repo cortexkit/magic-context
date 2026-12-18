@@ -812,7 +812,7 @@ An older build still enforces the move journal but ignores the newer outgoing ch
 
 | `ck doctor` says | What it means | What to do |
 | --- | --- | --- |
-| The context store is newer than this version of Magic Context can read. (Also for the session-state store.) | An older build was put back after a newer one upgraded the store. | Install the newer build again, or roll the store back with the newer build's rollback command. |
+| The context store is newer than this version of Magic Context can read. Run `ck upgrade` to install the newest release. (Also for the session-state store.) | An older build was put back after a newer one upgraded the store. | Run `ck upgrade` to install the newest release, or roll the store back with the newer build's rollback command. |
 | The context store must be opened by Magic Context 0.49 before it can be upgraded. | The store comes from a plugin version older than the last 0.49 release. | Start the newest 0.49 plugin once, then start the module. |
 | Magic Context will upgrade the context store the next time it starts. | Nothing is wrong. | Nothing. |
 | Magic Context could not read a store as SQLite. | A store file is damaged or is not a database. | Restore the data folder from a backup. |
