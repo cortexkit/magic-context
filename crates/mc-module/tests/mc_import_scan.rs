@@ -252,6 +252,34 @@ async fn opencode_media_listing_regenerates_scan_sample() {
     );
 }
 
+#[tokio::test]
+async fn opencode2_listing_outage_regenerates_scan_sample() {
+    let stores = Stores::new();
+    let legacy = stores.legacy(105);
+    legacy
+        .execute(
+            "INSERT INTO tags (session_id, harness, tag_number) VALUES ('unlisted-main', 'opencode', 1)",
+            [],
+        )
+        .unwrap();
+    let listing = Recorded::default();
+    listing.set(
+        Feed::Pi,
+        None,
+        json!({"source":{"state":"none","location":"/listing/pi/sessions","skipped":0},"sessions":[],"next":null}),
+    );
+    listing.set(Feed::OhMyPi, None, json!({"chats":[]}));
+
+    let result = stores.page(&listing, None, None).await;
+    assert_eq!(result.opencode1_chats, None);
+    let mut bytes = serde_json::to_vec_pretty(&Reply { result }).unwrap();
+    bytes.push(b'\n');
+    assert_eq!(
+        std::str::from_utf8(&bytes).unwrap(),
+        include_str!("../testdata/mc-import-v1/scan.listing_unavailable.reply.json")
+    );
+}
+
 fn populate_legacy(conn: &Connection) {
     conn.execute_batch(
         "INSERT INTO compartments (session_id, harness, sequence, start_message, end_message, title, content, created_at)
@@ -297,6 +325,27 @@ fn drill_chat(session: &str, title: &str, updated_at_ms: i64, messages: u64) -> 
 }
 
 #[tokio::test]
+async fn unavailable_opencode2_listing_makes_opencode1_chats_unknown() {
+    let stores = Stores::new();
+    let legacy = stores.legacy(95);
+    legacy
+        .execute(
+            "INSERT INTO tags (session_id, harness, tag_number) VALUES ('unlisted-main', 'opencode', 1)",
+            [],
+        )
+        .unwrap();
+    let listing = Recorded::listings();
+    listing.remove(Feed::Opencode2, None);
+
+    let reply = stores.page(&listing, None, None).await;
+    assert_eq!(reply.listings.thalamus, ListingStatus::Unavailable);
+    assert_eq!(reply.opencode1_chats, None);
+    let wire = serde_json::to_value(&reply).unwrap();
+    assert!(wire.as_object().unwrap().contains_key("opencode1_chats"));
+    assert_eq!(wire["opencode1_chats"], Value::Null);
+}
+
+#[tokio::test]
 async fn drill_counts_only_unconverted_main_chats() {
     let stores = Stores::new();
     let legacy = stores.legacy(95);
@@ -329,7 +378,7 @@ async fn drill_counts_only_unconverted_main_chats() {
     );
 
     let all_converted = stores.page(&listing, None, None).await;
-    assert_eq!(all_converted.opencode1_chats, 0);
+    assert_eq!(all_converted.opencode1_chats, Some(0));
     assert_eq!(sessions(&all_converted), ["listed-main"]);
     let main = chat(&all_converted, "listed-main");
     assert_eq!((main.title.as_str(), main.messages), ("Ordinary chat", 3));
@@ -348,7 +397,7 @@ async fn drill_counts_only_unconverted_main_chats() {
     )
     .unwrap();
     let partial = stores.page(&listing, None, None).await;
-    assert_eq!(partial.opencode1_chats, 1);
+    assert_eq!(partial.opencode1_chats, Some(1));
     assert_eq!(sessions(&partial), ["listed-main"]);
 }
 
@@ -405,7 +454,7 @@ async fn drill_marks_chats_that_continued_on_opencode1_as_unsupported() {
     let current = chat(&reply, "current");
     assert!(current.importable);
     assert_eq!(current.history.as_ref().unwrap().highest_tag, 3);
-    assert_eq!(reply.opencode1_chats, 1);
+    assert_eq!(reply.opencode1_chats, Some(1));
 }
 
 #[tokio::test]
@@ -457,11 +506,14 @@ async fn drill_reads_opencode_sessions_without_checking_unrelated_message_pages(
     let listing = drill_listing(&path, Vec::new());
     let reply = stores.page(&listing, None, None).await;
     assert_eq!(reply.store.state, StoreState::Plugin);
-    assert_eq!(reply.opencode1_chats, 0);
+    assert_eq!(reply.opencode1_chats, Some(0));
     assert!(!wal.exists());
 
     std::fs::remove_file(path).unwrap();
-    assert_eq!(stores.page(&listing, None, None).await.opencode1_chats, 1);
+    assert_eq!(
+        stores.page(&listing, None, None).await.opencode1_chats,
+        None
+    );
 }
 
 #[tokio::test]
@@ -490,7 +542,7 @@ async fn drill_unreadable_opencode_store_falls_back_without_proven_subagents_or_
     );
     let reply = stores.page(&listing, None, None).await;
     assert_eq!(reply.store.state, StoreState::Plugin);
-    assert_eq!(reply.opencode1_chats, 1);
+    assert_eq!(reply.opencode1_chats, None);
     assert_eq!(sessions(&reply), ["listed-main"]);
 }
 
@@ -541,12 +593,17 @@ async fn recorded_pages_merge_history_at_both_schemas_without_writes() {
         conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO tags (session_id, harness, tag_number) VALUES ('mixed', 'opencode', 999);").unwrap();
         let before = old_bytes(&stores);
         let listing = Recorded::listings();
+        for after in [None, Some("oc-tail")] {
+            let mut page = listing.remove(Feed::Opencode2, after);
+            page["source"]["state"] = json!("none");
+            listing.set(Feed::Opencode2, after, page);
+        }
         let first = stores.page(&listing, None, Some(2)).await;
         assert_eq!(first.store.state, StoreState::Plugin);
         assert_eq!(first.store.schema, Some(i64::from(schema)));
         assert_eq!(first.listings.thalamus, ListingStatus::Ok);
         assert_eq!(first.listings.model_runner, ListingStatus::Ok);
-        assert_eq!(first.opencode1_chats, 2);
+        assert_eq!(first.opencode1_chats, Some(2));
         assert_eq!(sessions(&first), ["oc-new", "omp-chat"]);
         assert!(chat(&first, "oc-new").history.is_none());
         let omp = chat(&first, "omp-chat");
@@ -574,7 +631,7 @@ async fn recorded_pages_merge_history_at_both_schemas_without_writes() {
 
         let last = stores.page(&listing, second.next, None).await;
         assert_eq!(sessions(&last), ["pi-z", "omp-bad", "oc-early"]);
-        assert_eq!(last.opencode1_chats, 2);
+        assert_eq!(last.opencode1_chats, Some(2));
         assert!(last.next.is_none());
         assert_eq!(chat(&last, "pi-z").subagent, Subagent::Maybe);
         assert!(chat(&last, "pi-z").history.is_none());
@@ -589,6 +646,30 @@ async fn recorded_pages_merge_history_at_both_schemas_without_writes() {
         }
         assert_eq!(before, old_bytes(&stores));
     }
+}
+
+#[tokio::test]
+async fn opencode1_chat_proof_is_recomputed_for_each_page() {
+    let stores = Stores::new();
+    let legacy = stores.legacy(95);
+    populate_legacy(&legacy);
+    let path = stores.old.with_file_name("opencode.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT)")
+        .unwrap();
+    let listing = Recorded::listings();
+    for after in [None, Some("oc-tail")] {
+        let mut page = listing.remove(Feed::Opencode2, after);
+        page["source"]["location"] = json!(path);
+        listing.set(Feed::Opencode2, after, page);
+    }
+
+    let first = stores.page(&listing, None, Some(2)).await;
+    assert_eq!(first.opencode1_chats, Some(2));
+    std::fs::remove_file(path).unwrap();
+    let second = stores.page(&listing, first.next, Some(2)).await;
+    assert_eq!(second.opencode1_chats, None);
 }
 
 #[tokio::test]
@@ -643,7 +724,7 @@ async fn unreadable_old_store_keeps_rows_and_unknown_harness_is_unsupported() {
     let reply = stores.page(&listing, None, None).await;
     assert_eq!(reply.store.state, StoreState::Unreadable);
     assert_eq!(reply.store.schema, None);
-    assert_eq!(reply.opencode1_chats, 0);
+    assert_eq!(reply.opencode1_chats, None);
     assert!(reply.chats.iter().all(|chat| chat.history.is_none()));
     assert_eq!(
         sessions(&reply),
@@ -888,7 +969,7 @@ async fn default_page_on_five_thousand_chats_per_provider() {
         started.elapsed()
     );
     assert_eq!(page.store.state, StoreState::Plugin);
-    assert_eq!(page.opencode1_chats, 0);
+    assert_eq!(page.opencode1_chats, None);
     assert_eq!(page.chats.len(), 200);
     assert_eq!(
         (page.chats[0].updated_ms, page.chats[199].updated_ms),

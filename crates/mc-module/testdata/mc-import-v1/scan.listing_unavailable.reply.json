@@ -1,0 +1,15 @@
+{
+  "result": {
+    "store": {
+      "state": "plugin",
+      "schema": 105
+    },
+    "listings": {
+      "thalamus": "unavailable",
+      "model_runner": "ok"
+    },
+    "opencode1_chats": null,
+    "chats": [],
+    "next": "mci1.eyJ0aGFsYW11cyI6eyJzdGF0ZSI6InN0YXJ0In0sIm1vZGVsX3J1bm5lciI6eyJzdGF0ZSI6ImV4aGF1c3RlZCJ9fQ"
+  }
+}

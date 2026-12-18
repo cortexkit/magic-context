@@ -294,6 +294,7 @@ pub async fn scan(
         fetch(pages, Feed::Pi, None),
         fetch(pages, Feed::OhMyPi, None),
     );
+    let opencode_listing_answered = oc.is_some();
     let thalamus = oc.zip(pi).map(|(mut oc, pi)| {
         oc.extend(pi);
         oc
@@ -306,6 +307,7 @@ pub async fn scan(
             limit,
             &old_store_path,
             opencode_path.as_deref(),
+            opencode_listing_answered,
             &module,
         )
     })
@@ -319,14 +321,25 @@ fn merge(
     limit: usize,
     old_store_path: &Path,
     opencode_path: Option<&Path>,
+    opencode_listing_answered: bool,
     module: &ContextDb,
 ) -> Result<ScanReply, Refusal> {
-    let opencode = opencode_path
-        .and_then(|path| {
-            // Use the WAL and fingerprint checks without scanning unrelated message pages.
-            old_store::read_database(path, 2, read_opencode_sessions, |_| false).ok()
-        })
-        .unwrap_or_default();
+    let opencode = if opencode_listing_answered {
+        match opencode_path {
+            Some(path) => {
+                // Use the WAL and fingerprint checks without scanning unrelated message pages.
+                old_store::read_database(path, 2, read_opencode_sessions, |_| false).ok()
+            }
+            None => Some(OpencodeSessions::default()),
+        }
+    } else {
+        None
+    };
+    // Selection still falls back to an empty snapshot. The count is numeric
+    // only when the listing completed and either supplied no store path or
+    // the supplied store read cleanly.
+    let opencode_count_proven = opencode.is_some();
+    let opencode = opencode.unwrap_or_default();
     let old = old_store::read(old_store_path, module, |conn| {
         let subagents = proven_subagents(conn)?;
         let page = select(&providers, &positions, limit, &subagents, &opencode);
@@ -335,11 +348,12 @@ fn merge(
             .iter()
             .map(|(_, row)| read_history(conn, row))
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok((
-            page,
-            history,
-            opencode1_count(conn, &providers, &subagents, &opencode)?,
-        ))
+        let opencode1_chats = if opencode_count_proven {
+            Some(opencode1_count(conn, &providers, &subagents, &opencode)?)
+        } else {
+            None
+        };
+        Ok((page, history, opencode1_chats))
     })
     .map_err(|old_store::Busy| busy())?;
     let mut store = old.status();
@@ -351,6 +365,9 @@ fn merge(
             value: Err(error), ..
         } if is_busy(&error) => return Err(busy()),
         other => {
+            // With no 0.49 store there is no OpenCode 1 chat to convert,
+            // whatever the OpenCode 2 side answered.
+            let opencode1_chats = matches!(&other, OldStoreRead::None).then_some(0);
             if let OldStoreRead::Plugin {
                 value: Err(error), ..
             } = other
@@ -360,7 +377,7 @@ fn merge(
             }
             let page = select(&providers, &positions, limit, &HashSet::new(), &opencode);
             let history = vec![None; page.rows.len()];
-            (page, history, 0)
+            (page, history, opencode1_chats)
         }
     };
 

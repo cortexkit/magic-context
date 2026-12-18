@@ -234,7 +234,8 @@ pub struct Reply<T> {
 pub struct ScanReply {
     pub store: OldStore,
     pub listings: Listings,
-    pub opencode1_chats: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub opencode1_chats: Option<u64>,
     pub chats: Vec<ScanChat>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub next: Option<ScanCursor>,

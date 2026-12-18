@@ -8,7 +8,7 @@ service route before an op runs; the filename identifies the intended call,
 not a member of its error body. Refusal
 messages are illustrative; callers branch on `code` and its typed `detail`.
 
-`SHA256SUMS` covers the 60 JSON frames. The integration test checks the whole
+`SHA256SUMS` covers the 61 JSON frames. The integration test checks the whole
 sample inventory, every checksum, byte-for-byte serialization with two-space
 indentation and a final LF, and that the `run` view's version and edits match
 its checksum. Import's own request, reply and refusal members decode strictly.
@@ -23,6 +23,13 @@ when delivered. Give each call a timeout of at least 15 s.
 `project.done.already_present` has one count for each table category reported
 by `project.done`. The scan cursor is opaque to clients: pass `next` back as
 `cursor` without editing it.
+
+`scan.listing_unavailable.reply.json` is regenerated through the real scan
+handler with one 0.49 OpenCode main chat and no OpenCode 2 listing reply. Its
+explicit `opencode1_chats: null` means that page could not prove the count.
+The member is always present: it is a number only when the OpenCode 2 listing
+answered and the required store reads succeeded, or when there is no 0.49
+store at all (then it is 0).
 
 ## Harness map
 

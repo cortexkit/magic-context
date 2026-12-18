@@ -264,7 +264,7 @@ impl Backend for Fixture {
         let mut reply =
             parse::<Reply<ScanReply>>(include_bytes!("../testdata/mc-import-v1/scan.reply.json"))
                 .result;
-        reply.opencode1_chats = 1 + self.scans.fetch_add(1, SeqCst);
+        reply.opencode1_chats = Some(1 + self.scans.fetch_add(1, SeqCst));
         Ok(reply)
     }
 

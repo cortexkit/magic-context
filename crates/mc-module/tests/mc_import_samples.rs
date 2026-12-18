@@ -27,6 +27,7 @@ fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
 
 const REPLIES: &[&str] = &[
     "scan.reply.json",
+    "scan.listing_unavailable.reply.json",
     "check.reply.json",
     "project.running.reply.json",
     "project.done.reply.json",
@@ -78,6 +79,8 @@ fn import_samples_round_trip_through_the_wire_types() {
         assert_eq!(serde_json::to_value(request).unwrap()["method"], method);
     }
     round_trip::<Reply<ScanReply>>("scan.reply.json");
+    let unavailable = round_trip::<Reply<ScanReply>>("scan.listing_unavailable.reply.json").result;
+    assert_eq!(unavailable.opencode1_chats, None);
     round_trip::<Reply<CheckReply>>("check.reply.json");
     assert!(matches!(
         round_trip::<Reply<ProjectReply>>("project.running.reply.json").result,
@@ -269,6 +272,13 @@ fn import_scan_checks_limit_and_both_listing_positions() {
 fn import_replies_and_refusals_do_not_ignore_unknown_members() {
     let mut scan: Value = serde_json::from_str(&sample("scan.reply.json")).unwrap();
     scan["result"]["chats"][2]["imported"]["unexpected"] = json!(0);
+    assert!(serde_json::from_value::<Reply<ScanReply>>(scan).is_err());
+
+    let mut scan: Value = serde_json::from_str(&sample("scan.reply.json")).unwrap();
+    scan["result"]
+        .as_object_mut()
+        .unwrap()
+        .remove("opencode1_chats");
     assert!(serde_json::from_value::<Reply<ScanReply>>(scan).is_err());
 
     let mut run: Value = serde_json::from_str(&sample("run.done.reply.json")).unwrap();

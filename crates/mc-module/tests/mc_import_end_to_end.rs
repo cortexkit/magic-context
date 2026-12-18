@@ -307,7 +307,7 @@ impl ListingPages for Listings {
         assert_eq!(after, None, "each fixture feed fits on one provider page");
         let body = match feed {
             Feed::Opencode2 => json!({
-                "source":{"state":"ok","location":"/listing/opencode.db","skipped":0},
+                "source":{"state":"none","location":"/listing/opencode.db","skipped":0},
                 "sessions":[{"session":CHAT,"title":"Archived work","folder":"/work-a",
                     "created_at_ms":1,"updated_at_ms":60,"message_count":self.messages,
                     "subagent":"no","writer_version":"2.4.5","supported":true,
@@ -516,7 +516,7 @@ async fn both_legacy_schemas_drive_all_four_ops_without_writes() {
             let scan: ScanReply = decode(&fixture.call(&scan_request).await);
             assert_eq!(scan.store.state, StoreState::Plugin);
             assert_eq!(scan.store.schema, Some(i64::from(schema)));
-            assert_eq!(scan.opencode1_chats, 1);
+            assert_eq!(scan.opencode1_chats, Some(1));
             assert_eq!(
                 scan.chats
                     .iter()
