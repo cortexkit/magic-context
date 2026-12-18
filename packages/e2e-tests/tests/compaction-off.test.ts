@@ -26,6 +26,7 @@ import {
 import { resolveProjectIdentity } from "../../plugin/src/features/magic-context/memory/project-identity";
 import { computeNormalizedHash } from "../../plugin/src/features/magic-context/memory/normalize-hash";
 import { openTestDb } from "../src/test-db";
+import { observeContextDbWrites } from "../src/context-db-write-barrier";
 import { isTitleRequest, providerSystemText } from "../src/provider-system-text";
 
 let h: ScenarioHarness;
@@ -70,6 +71,9 @@ forEachHost(import.meta.url, "compaction-off mode (issue #266 S3)", (host) => {
     beforeAll(async () => {
         h = await createScenarioHarness(host, {
             magicContextConfig: {
+                // Expose the terminal-index queue used to settle bootstrap writes
+                // before this test seeds the same store.
+                debug_rpc: true,
                 compaction: { enabled: false },
                 // Deliberately armed: compaction-off must make it inert, and the
                 // prompts below must still succeed (no blocking, no cancellation).
@@ -99,15 +103,18 @@ forEachHost(import.meta.url, "compaction-off mode (issue #266 S3)", (host) => {
                 },
             });
 
-            // Bootstrap so the plugin creates context.db.
+            // Bootstrap so the plugin creates context.db. Capture the index
+            // counter first: terminal-step writes can outlive session.wait.
             const bootstrapId = await h.createSession();
+            const bootstrapWritesSettled = await observeContextDbWrites(h);
             await h.sendPrompt(bootstrapId, "bootstrap turn");
             await h.waitFor(() => h.hasContextDb(), {
                 timeoutMs: 10_000,
                 label: "plugin initialized",
             });
 
-            // Seed a memory for the workdir project identity.
+            // Seed only after the bootstrap turn's background index writes finish.
+            await bootstrapWritesSettled();
             const projectIdentity = computeDirIdentity(h.workdir);
             seedMemory(
                 h,
