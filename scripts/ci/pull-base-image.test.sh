@@ -2,7 +2,16 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 fixture=$(mktemp -d "${TMPDIR:-/tmp}/mc-base-image.XXXXXX")
-trap 'rm -rf "$fixture"' EXIT
+finished=0
+# Remove the fixture on every exit, and never let an early exit that skipped
+# the cases read as success.
+trap 'status=$?
+if [ "$status" -eq 0 ] && [ "${finished:-0}" != 1 ]; then
+    printf "%s\n" "$0: exited before successful completion" >&2
+    status=1
+fi
+rm -rf -- "$fixture" || { cleanup_status=$?; [ "$status" -ne 0 ] || status=$cleanup_status; }
+exit "$status"' EXIT
 mkdir -p "$fixture/bin"
 export PATH="$fixture/bin:$PATH" DOCKER_LOG="$fixture/docker.log"
 
@@ -58,3 +67,4 @@ case "${1:-all}" in
   mirror) run_case mirror debian:bookworm-slim mirror.gcr.io/library/debian:bookworm-slim ;;
   *) echo "Unknown test: $1" >&2; exit 2 ;;
 esac
+finished=1
