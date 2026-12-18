@@ -202,6 +202,7 @@ fn data_version(observer: &Connection) -> i64 {
 struct WorkGate {
     started: Semaphore,
     resume: Semaphore,
+    refused: Semaphore,
 }
 
 struct Fixture {
@@ -226,6 +227,7 @@ impl Fixture {
             gate: blocked.then(|| WorkGate {
                 started: Semaphore::new(0),
                 resume: Semaphore::new(0),
+                refused: Semaphore::new(0),
             }),
         })
     }
@@ -234,6 +236,12 @@ impl Fixture {
         if let Some(gate) = &self.gate {
             gate.started.add_permits(1);
             gate.resume.acquire().await.unwrap().forget();
+        }
+    }
+
+    fn signal_refusal(&self) {
+        if let Some(gate) = &self.gate {
+            gate.refused.add_permits(1);
         }
     }
 
@@ -294,6 +302,7 @@ impl Backend for Fixture {
         self.projects.fetch_add(1, SeqCst);
         self.pause().await;
         if params.folders.iter().any(|folder| folder == "/missing") {
+            self.signal_refusal();
             return Err(Refusal::new(
                 "folder_key_unavailable",
                 "Folder missing.",
@@ -313,6 +322,7 @@ impl Backend for Fixture {
         self.runs.fetch_add(1, SeqCst);
         self.pause().await;
         if params.floor == 0 {
+            self.signal_refusal();
             return Err(Refusal::new(
                 "numbers_mismatch",
                 "The floor rose.",
@@ -515,6 +525,83 @@ async fn refused_writes_leave_neither_a_reply_nor_a_digest() {
         assert!(service.handle(Caller::Prefrontal, body).await.is_ok());
     }
     assert_eq!(fixture.reply_count(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_refusal_between_polls_is_delivered_once_without_restarting_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(dir.path(), true);
+    let gate = fixture.gate.as_ref().unwrap();
+    let service = Service::new(fixture.clone());
+    let body = change(RUN, "floor", json!(0));
+
+    let first = service.handle(Caller::Prefrontal, &body).await.unwrap();
+    assert_eq!(
+        parse::<Value>(&first),
+        json!({"result": {"state": "running", "retry_after_ms": 2000}})
+    );
+    assert_eq!(fixture.runs.load(SeqCst), 1);
+
+    gate.resume.add_permits(1);
+    // On the paused current-thread runtime, the worker settles in the same
+    // poll that signals the refusal, before this test can resume.
+    tokio::time::timeout(WAIT, gate.refused.acquire())
+        .await
+        .expect("the first worker refused between calls")
+        .unwrap()
+        .forget();
+
+    let second = service.handle(Caller::Prefrontal, &body).await;
+    assert_eq!(
+        fixture.runs.load(SeqCst),
+        1,
+        "the second call restarted work"
+    );
+    let refusal = second.unwrap_err();
+    assert_eq!(refusal.code, "numbers_mismatch");
+    assert_eq!(refusal.message, "The floor rose.");
+    assert_eq!(refusal.detail, Some(json!({"floor": 33})));
+
+    gate.resume.add_permits(1);
+    let third = service.handle(Caller::Prefrontal, &body).await.unwrap_err();
+    assert_eq!(third.code, "numbers_mismatch");
+    assert_eq!(
+        fixture.runs.load(SeqCst),
+        2,
+        "the third call started fresh work"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn project_refusal_conflicts_until_its_kept_outcome_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(dir.path(), true);
+    let gate = fixture.gate.as_ref().unwrap();
+    let service = Service::new(fixture.clone());
+    let bad = change(PROJECT, "folders", json!(["/missing"]));
+
+    let first = service.handle(Caller::Prefrontal, &bad).await.unwrap();
+    assert_eq!(parse::<Value>(&first)["result"]["state"], "running");
+    gate.resume.add_permits(1);
+    tokio::time::timeout(WAIT, gate.refused.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+
+    tokio::time::advance(Duration::from_secs(599)).await;
+    let conflict = service
+        .handle(Caller::Prefrontal, PROJECT)
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, "request_conflict");
+    assert_eq!(fixture.projects.load(SeqCst), 1);
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    gate.resume.add_permits(1);
+    let retry = service.handle(Caller::Prefrontal, PROJECT).await.unwrap();
+    assert!(parse::<Value>(&retry)["result"].get("done").is_some());
+    assert_eq!(fixture.projects.load(SeqCst), 2);
 }
 
 #[tokio::test(start_paused = true)]

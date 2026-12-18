@@ -14,9 +14,15 @@ indentation and a final LF, and that the `run` view's version and edits match
 its checksum. Import's own request, reply and refusal members decode strictly.
 The nested `View` follows the published compaction contract, including that
 contract's rules for extension members.
-Only `project` and `run` can return `running`. `project.done.already_present`
-has one count for each table category reported by `project.done`. The scan
-cursor is opaque to clients: pass `next` back as `cursor` without editing it.
+Only `project` and `run` can return `running`. Each call answers within 5 s
+with `done`, a refusal, or `running`. On `running`, send the identical request
+again after `retry_after_ms`. A finished outcome that no caller received is
+kept in memory for the next identical call for up to 10 minutes and released
+when delivered. Give each call a timeout of at least 15 s.
+
+`project.done.already_present` has one count for each table category reported
+by `project.done`. The scan cursor is opaque to clients: pass `next` back as
+`cursor` without editing it.
 
 ## Harness map
 

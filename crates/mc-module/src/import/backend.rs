@@ -19,7 +19,7 @@ use super::{
     records::{db_error, internal},
     run::{RunEngine, RunList},
     scan::{self, Feed, ListingPages},
-    service::{Backend, ReplyKey, StoredReply, WriteRequest},
+    service::{Backend, ReplyKey, StoredReply, WriteFailure, WriteRequest},
     view,
     wire::{CheckParams, CheckReply, ProjectDone, ProjectParams, RunParams, ScanParams, ScanReply},
 };
@@ -135,12 +135,35 @@ impl Backend for Production {
     }
 
     async fn run(&self, request: &RunParams, digest: &str) -> Result<Vec<u8>, Refusal> {
+        self.run_with_step(request, digest)
+            .await
+            .map_err(WriteFailure::into_refusal)
+    }
+
+    async fn load_reply_with_step(
+        &self,
+        request: &WriteRequest,
+        key: &ReplyKey,
+    ) -> Result<Option<StoredReply>, WriteFailure> {
+        if let WriteRequest::Run(request) = request {
+            return self.engine()?.load_reply_with_step(request).await;
+        }
+        self.load_reply(request, key)
+            .await
+            .map_err(WriteFailure::at("records"))
+    }
+
+    async fn run_with_step(
+        &self,
+        request: &RunParams,
+        digest: &str,
+    ) -> Result<Vec<u8>, WriteFailure> {
         let engine = self.engine()?;
         let db = engine.module.clone();
         let settings = self.module.settings();
         let route = import_route(request);
         engine
-            .run_guarded(
+            .run_guarded_with_step(
                 Some(self.module.clone()),
                 request.clone(),
                 digest.into(),

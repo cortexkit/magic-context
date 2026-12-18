@@ -7,6 +7,7 @@ use cortexkit_role_compaction::{view::View, wire::Refusal};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use super::records::{db_error, internal, target_exists, Record};
+use super::service::WriteFailure;
 use super::wire::{Destination, RunDone, RunParams, WorkReply};
 use super::{chat_copy, list::ImportList, positions, records, service, snapshot, tags};
 use crate::{
@@ -94,6 +95,15 @@ impl RunEngine {
         self: &Arc<Self>,
         request: &RunParams,
     ) -> Result<Option<service::StoredReply>, Refusal> {
+        self.load_reply_with_step(request)
+            .await
+            .map_err(WriteFailure::into_refusal)
+    }
+
+    pub(super) async fn load_reply_with_step(
+        self: &Arc<Self>,
+        request: &RunParams,
+    ) -> Result<Option<service::StoredReply>, WriteFailure> {
         let engine = self.clone();
         let request = request.clone();
         tokio::task::spawn_blocking(move || {
@@ -101,11 +111,13 @@ impl RunEngine {
                 &engine.module.path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY,
             )
-            .map_err(db_error)?;
+            .map_err(db_error)
+            .map_err(WriteFailure::at("records"))?;
             engine.saved_reply(&db, &request)
         })
         .await
-        .map_err(internal)?
+        .map_err(internal)
+        .map_err(WriteFailure::at("records"))?
     }
 
     pub async fn run<F, Fut, V>(
@@ -138,20 +150,50 @@ impl RunEngine {
         Fut: Future<Output = Result<RunList, Refusal>>,
         V: FnOnce(ViewInputs<'_>) -> Result<FirstView, Refusal> + Send + 'static,
     {
+        self.run_guarded_with_step(module, request, digest, read_list, build_view)
+            .await
+            .map_err(WriteFailure::into_refusal)
+    }
+
+    pub(super) async fn run_guarded_with_step<C, F, Fut, V>(
+        self: &Arc<Self>,
+        module: Option<Module<C>>,
+        request: RunParams,
+        digest: String,
+        read_list: F,
+        build_view: V,
+    ) -> Result<Vec<u8>, WriteFailure>
+    where
+        C: RunnerClient + Router + Send + Sync + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<RunList, Refusal>>,
+        V: FnOnce(ViewInputs<'_>) -> Result<FirstView, Refusal> + Send + 'static,
+    {
         let engine = self.clone();
         let (request, digest, action, hold) = tokio::task::spawn_blocking(move || {
-            let db = ContextDb::open_for_move(&engine.module.path).map_err(internal)?;
+            let db = ContextDb::open_for_move(&engine.module.path)
+                .map_err(internal)
+                .map_err(WriteFailure::at("records"))?;
             let admit = |live: &dyn Fn(&ImportClaim) -> bool| {
                 db.with_connection(|db| engine.admit(db, &request, &digest, live))
             };
             let (action, hold) = match module {
                 Some(module) => module.with_import_workers(admit),
                 None => admit(&|_| false),
-            }?;
-            Ok::<_, Refusal>((request, digest, action, hold))
+            }
+            .map_err(|refusal| {
+                let step = if refusal.code == "chat_retired" {
+                    "retirement"
+                } else {
+                    "admission"
+                };
+                WriteFailure::at(step)(refusal)
+            })?;
+            Ok::<_, WriteFailure>((request, digest, action, hold))
         })
         .await
-        .map_err(internal)??;
+        .map_err(internal)
+        .map_err(WriteFailure::at("admission"))??;
         match action {
             Action::Reply(bytes) => Ok(bytes),
             Action::Finish(record) => {
@@ -170,24 +212,27 @@ impl RunEngine {
                     }
                 })
                 .await
-                .map_err(internal)?
+                .map_err(internal)
+                .and_then(|result| result)
+                .map_err(WriteFailure::at("records"))
             }
             Action::Copy(prior) => {
                 let hold = hold.expect("import copy owns its hold");
                 if super::harness_map::stored_harnesses(&request.source.harness).is_none() {
-                    return Err(Refusal::new(
+                    return Err(WriteFailure::at("list")(Refusal::new(
                         "not_found",
                         "The source harness is not supported for import.",
                         Some(serde_json::json!({"harness": request.source.harness})),
-                    ));
+                    )));
                 }
-                let list = read_list().await?;
+                let list = read_list().await.map_err(WriteFailure::at("list"))?;
                 let engine = self.clone();
                 tokio::task::spawn_blocking(move || {
                     engine.copy(&request, &digest, prior.as_ref(), &list, hold, build_view)
                 })
                 .await
-                .map_err(internal)?
+                .map_err(internal)
+                .map_err(WriteFailure::at("copy"))?
             }
         }
     }
@@ -196,15 +241,21 @@ impl RunEngine {
         &self,
         db: &Connection,
         request: &RunParams,
-    ) -> Result<Option<service::StoredReply>, Refusal> {
-        let recorded = records::retirement(db, request)?;
-        let reply = records::reply(db, request).map_err(db_error)?;
+    ) -> Result<Option<service::StoredReply>, WriteFailure> {
+        let recorded = records::retirement(db, request).map_err(WriteFailure::at("retirement"))?;
+        let reply = records::reply(db, request)
+            .map_err(db_error)
+            .map_err(WriteFailure::at("records"))?;
         // A live retire puts up the gate before it writes its first row.
         // Check it after the store reads, before replying or claiming a hold.
         for id in std::iter::once(request.destination.session.as_str()).chain(recorded.as_deref()) {
             match self.journal.gate().retired(id) {
-                Some(Retired::Deleting | Retired::Deleted) => return Err(records::chat_retired()),
-                Some(Retired::Deciding | Retired::Erasing) => return Err(chat_held()),
+                Some(Retired::Deleting | Retired::Deleted) => {
+                    return Err(WriteFailure::at("retirement")(records::chat_retired()))
+                }
+                Some(Retired::Deciding | Retired::Erasing) => {
+                    return Err(WriteFailure::at("retirement")(chat_held()))
+                }
                 None => {}
             }
         }
@@ -223,7 +274,10 @@ impl RunEngine {
             (source.harness.clone(), source.session.clone()),
             &request.import_id,
             || {
-                if let Some(reply) = self.saved_reply(db, request)? {
+                if let Some(reply) = self
+                    .saved_reply(db, request)
+                    .map_err(WriteFailure::into_refusal)?
+                {
                     return Ok((Action::Reply(matching(reply, digest)?), None));
                 }
                 let record = records::find(db, source).map_err(db_error)?;
@@ -270,15 +324,21 @@ impl RunEngine {
         list: &RunList,
         hold: ImportGuard,
         build_view: impl FnOnce(ViewInputs<'_>) -> Result<FirstView, Refusal>,
-    ) -> Result<Vec<u8>, Refusal> {
-        let context = ContextDb::open_for_move(&self.module.path).map_err(internal)?;
+    ) -> Result<Vec<u8>, WriteFailure> {
+        let context = ContextDb::open_for_move(&self.module.path)
+            .map_err(internal)
+            .map_err(WriteFailure::at("records"))?;
         #[cfg(feature = "context-db-timing")]
         context
             .with_connection(|db| super::timing::attach(db, &context.path))
-            .map_err(db_error)?;
-        let store = Store::open_for_move(&self.session_store).map_err(internal)?;
-        let mut snapshot =
-            snapshot::take(&self.old_store_path, &self.module).map_err(wire_refusal)?;
+            .map_err(db_error)
+            .map_err(WriteFailure::at("records"))?;
+        let store = Store::open_for_move(&self.session_store)
+            .map_err(internal)
+            .map_err(WriteFailure::at("records"))?;
+        let mut snapshot = snapshot::take(&self.old_store_path, &self.module)
+            .map_err(wire_refusal)
+            .map_err(WriteFailure::at("snapshot"))?;
         let snapshot = snapshot.as_mut().map(snapshot::Snapshot::connection);
         let (positions, snapshot) = match snapshot {
             Some(snapshot) => (
@@ -295,22 +355,36 @@ impl RunEngine {
                 None,
             ),
         };
-        let positions = positions.map_err(wire_refusal)?;
+        let positions = positions
+            .map_err(wire_refusal)
+            .map_err(WriteFailure::at("positions"))?;
         let mut tags = tags::build(snapshot, &request.source, &positions, request.floor)
-            .map_err(wire_refusal)?;
-        let queued = chat_copy::queued_drops(snapshot, &request.source, &tags).map_err(db_error)?;
+            .map_err(wire_refusal)
+            .map_err(WriteFailure::at("tags"))?;
+        let queued = chat_copy::queued_drops(snapshot, &request.source, &tags)
+            .map_err(db_error)
+            .map_err(WriteFailure::at("queued_drops"))?;
         tags.leave_unaddressable_drops(&positions, &queued);
-        let legacy_usage = LegacyUsage::read(snapshot, &request.source).map_err(db_error)?;
+        let legacy_usage = LegacyUsage::read(snapshot, &request.source)
+            .map_err(db_error)
+            .map_err(WriteFailure::at("legacy_usage"))?;
         let now = now_ms();
         context.with_connection(|db| {
-            records::retirement(db, request)?;
-            require_vacant(db, &store, &request.destination, prior)?;
+            records::retirement(db, request).map_err(WriteFailure::at("retirement"))?;
+            require_vacant(db, &store, &request.destination, prior)
+                .map_err(WriteFailure::at("vacancy"))?;
             if let Some(record) = prior {
-                chat_copy::clear_partial(db, &record.target).map_err(db_error)?;
+                chat_copy::clear_partial(db, &record.target)
+                    .map_err(db_error)
+                    .map_err(WriteFailure::at("copy"))?;
             }
-            records::begin(db, request).map_err(db_error)?;
+            records::begin(db, request)
+                .map_err(db_error)
+                .map_err(WriteFailure::at("records"))?;
             hold.recorded();
-            chat_copy::copy(db, snapshot, request, &positions, &tags, now).map_err(db_error)
+            chat_copy::copy(db, snapshot, request, &positions, &tags, now)
+                .map_err(db_error)
+                .map_err(WriteFailure::at("copy"))
         })?;
 
         let FirstView {
@@ -323,7 +397,8 @@ impl RunEngine {
             tags: &tags,
             queued: &queued,
             legacy_usage,
-        })?;
+        })
+        .map_err(WriteFailure::at("view"))?;
         let cut = positions.cut().map_or(0, |(entry, _)| entry);
         let bytes = service::encode(WorkReply::Done {
             done: RunDone {
@@ -342,13 +417,15 @@ impl RunEngine {
                 alignment_warnings: positions.alignment_warnings,
             },
         });
-        context.with_connection(|db| {
-            records::finish(db, request, digest, &bytes, durable)?;
-            let record = records::find(db, &request.source)
-                .map_err(db_error)?
-                .ok_or_else(|| internal("The finishing record disappeared."))?;
-            records::complete(db, &store, &record, now_ms())
-        })?;
+        context
+            .with_connection(|db| {
+                records::finish(db, request, digest, &bytes, durable)?;
+                let record = records::find(db, &request.source)
+                    .map_err(db_error)?
+                    .ok_or_else(|| internal("The finishing record disappeared."))?;
+                records::complete(db, &store, &record, now_ms())
+            })
+            .map_err(WriteFailure::at("records"))?;
         hold.done();
         Ok(bytes)
     }
