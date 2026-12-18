@@ -27,7 +27,6 @@ import {
     getAutoSearchHintDecisions,
     getChannel1NudgeState,
     getMaxDroppedTagNumber,
-    getMaxM0MutationId,
     getNoteNudgeAnchors,
     getOrCreateSessionMeta,
     getPendingCompactionMarkerState,
@@ -6987,32 +6986,8 @@ export async function runPostTransformPhase(
     });
 }
 
-export function checkM0MutationDriftAndSignal(args: {
-    db: ContextDatabase;
-    sessionId: string;
-    cachedM0MaxMutationId: number | null;
-    pendingMaterializationSessions: Set<string>;
-    historyRefreshSessions?: Set<string>;
-}): boolean {
-    const currentMaxMutationId = getMaxM0MutationId(args.db, args.sessionId) ?? 0;
-    const cachedMaxMutationId = args.cachedM0MaxMutationId ?? 0;
-    if (currentMaxMutationId !== cachedMaxMutationId) {
-        requestPendingMaterialization(
-            args.pendingMaterializationSessions,
-            args.sessionId,
-            "mutation_drift",
-        );
-        args.historyRefreshSessions?.add(args.sessionId);
-        sessionLog(
-            args.sessionId,
-            `m[0] drift watcher: mutation id changed ${cachedMaxMutationId} → ${currentMaxMutationId}; scheduling next-pass materialization`,
-        );
-        return true;
-    }
-    return false;
-}
-
 import { startCompactionMarkerCandidatePreparation } from "../../features/magic-context/compaction-marker";
+import { checkM0MutationDriftAndSignal } from "./m0-mutation-drift";
 import {
     clearPendingMaterializationOrigin,
     clearReclaimedMaterialization,
@@ -7026,3 +7001,5 @@ import {
     snapshotPendingMaterialization,
 } from "./pending-materialization";
 import { noteServedPassPermission } from "./served-check";
+
+export { checkM0MutationDriftAndSignal };

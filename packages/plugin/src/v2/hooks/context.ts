@@ -10,10 +10,7 @@ import {
     pluginConfigReader,
 } from "../../config/live-run-config";
 import { getProtectedTokensTierOverrides } from "../../config/project-security";
-import {
-    clearRecompStaging,
-    getLastCompartmentEndMessageId,
-} from "../../features/magic-context/compartment-storage";
+import { getLastCompartmentEndMessageId } from "../../features/magic-context/compartment-storage";
 import { summarizeManualDream } from "../../features/magic-context/dreamer/manual-summary";
 import {
     userObservationCollectionEnabled,
@@ -50,7 +47,6 @@ import {
 } from "../../features/magic-context/overflow-detection";
 import {
     type RequestToolsFingerprint,
-    v2RequestToolsFingerprint,
     v2ToolDefinitionsHash,
 } from "../../features/magic-context/request-tool-definitions";
 import { computeHardCacheExpired, createScheduler } from "../../features/magic-context/scheduler";
@@ -82,17 +78,13 @@ import {
     finishTokenCountSidecar,
     withTokenCountSidecar,
 } from "../../features/magic-context/token-count-sidecar";
-import {
-    getCurrentToolSetHash,
-    recordToolDefinitionSet,
-} from "../../features/magic-context/tool-definition-tokens";
+import { getCurrentToolSetHash } from "../../features/magic-context/tool-definition-tokens";
 import { stageOpenCodeV2TransformDecision } from "../../features/magic-context/transform-decision-log";
 import type { SessionMeta } from "../../features/magic-context/types";
 import {
     type HiddenCompletionExecutor,
     HiddenCompletionRefusal,
 } from "../../hooks/magic-context/compartment-runner-types";
-import { resolveCtxReduceAvailabilityFromMessages } from "../../hooks/magic-context/ctx-reduce-availability";
 import { DegradedPassRefusalError } from "../../hooks/magic-context/degraded-pass-refusal";
 import {
     deriveHistorianChunkTokens,
@@ -102,7 +94,6 @@ import {
 import {
     assertExecutableToolInput,
     createDroppedInputGuard,
-    recordToolParameters,
 } from "../../hooks/magic-context/dropped-input-guard";
 import { clearEmbedSessionState } from "../../hooks/magic-context/embed-session-state";
 import { EmergencyFailClosedError } from "../../hooks/magic-context/emergency-fail-closed";
@@ -117,10 +108,6 @@ import {
     estimateFinalWireInputTokens,
     estimateFrozenRequestInputTokens,
 } from "../../hooks/magic-context/final-wire-token-estimate";
-import {
-    type HistoryBoundaryRepair,
-    repairMissingHistoryBoundary,
-} from "../../hooks/magic-context/history-boundary-repair";
 import {
     createChatMessageHook,
     createToolExecuteAfterHook,
@@ -209,12 +196,7 @@ import {
     useV2DraftModelLimits,
 } from "../../shared/models-dev-cache";
 import { detectOpenCode2Conflicts } from "../../shared/opencode2-conflicts";
-import type { PromptSurfaceConfig } from "../../shared/prompt-surface";
-import {
-    ACTIVE_TOOL_IDS,
-    createPromptSurfaceRuntime,
-    type PromptSurfaceRuntime,
-} from "../../shared/prompt-surface-runtime";
+import { createPromptSurfaceRuntime } from "../../shared/prompt-surface-runtime";
 import { pushLiveNotification, pushNotification } from "../../shared/rpc-notifications";
 import { MagicContextRpcServer } from "../../shared/rpc-server";
 import {
@@ -225,13 +207,7 @@ import {
     withSqliteTransformPass,
 } from "../../shared/sqlite";
 import { renderUserFacingFailure, userFacingFailureCode } from "../../shared/user-facing-codes";
-import {
-    CTX_MEMORY_CURATE_TOOL_NAME,
-    DREAMER_ONLY_MEMORY_TOOL_NAMES,
-} from "../../tools/ctx-memory/constants";
-import { CTX_NOTE_DESCRIPTION, withoutSmartNoteText } from "../../tools/ctx-note/constants";
-import { CTX_NOTE_LIGHT_DESCRIPTION } from "../../tools/light-descriptions";
-import { applyJsonSchemaParameterDescriptions } from "../../tools/parameter-descriptions";
+import { CTX_MEMORY_CURATE_TOOL_NAME } from "../../tools/ctx-memory/constants";
 import { rememberHostMedia } from "../fold/host-media";
 import { HostFoldIdle, publishedHistoryCanRide } from "../fold/idle";
 import {
@@ -310,6 +286,13 @@ import { createCodeModeCallTracker } from "./code-mode-calls";
 import { registerV2Commands } from "./commands";
 import { stripCopiedTagNotation } from "./copied-tag-notation";
 import { DeletedSessionTombstones } from "./deleted-session-tombstones";
+import {
+    applyV2PromptSurfaceTools,
+    applyV2SystemPrompt,
+    recordV2ToolDefinitions,
+    removeDreamerOnlyTools,
+    v2DraftRequestToolsFingerprint,
+} from "./draft-surface";
 import { resolveManualDreamTask, runManualDreamNow } from "./dream-manual";
 import { registerV2DreamScheduleTimer } from "./dream-timer";
 import { startDreamTrigger } from "./dream-trigger";
@@ -318,6 +301,7 @@ import { readForkHistoryGap } from "./fork-history-status";
 import { generateReplayAnchor, V2GenerateReplay } from "./generate";
 import { HiddenChildHook, hiddenToolCallRefusal, registerHiddenChildAgents } from "./hidden-child";
 import { hiddenTerminalError } from "./hidden-terminal-error";
+import { checkHistoryBoundary, newBaselineStartAfter } from "./history-boundary";
 import { readOpenCode2RefusalMessage, V2HttpRefusalCounts } from "./http-refusal-count";
 import {
     hasDeclaredImages,
@@ -325,9 +309,9 @@ import {
     type ImageBudgetModel,
     imageBudgetToolTokenDeltas,
     projectImageBudget,
-    untrimmedImageTokenOverhead,
 } from "./image-budget";
 import { type V2LkgCheckpointHead, type V2LkgHostInput, V2LkgSystemReplay } from "./lkg-system";
+import { catalogModels } from "./model-catalog";
 import { modelFacingToolText } from "./model-facing-tool-text";
 import {
     catalogProvidersPayload,
@@ -335,12 +319,20 @@ import {
     warmModelLimitCacheFromCatalog,
 } from "./model-limit-cache";
 import { notifyV2ProviderOverflow, V2OverflowRecovery } from "./overflow-recovery";
-import { adaptPayload, HEAD_IDS, projectRequestSizingMessages } from "./payload";
+import { adaptPayload } from "./payload";
 import { interruptBeforeProvider, V2ContextRefusal } from "./refusal";
+import {
+    estimateCheckpointFraming,
+    estimateCheckpointRequest,
+    latestDraftAssistantID,
+    renderCheckpointForSizing,
+    requestSizingInput,
+} from "./request-sizing";
 import { RestoredRowCache } from "./restore-rows";
 import { V2RevertMessageCleanup } from "./revert-message-state";
 import { createV2RpcLiveSessionState } from "./rpc-live-state";
 import { hasRequiredSessionAPI, OPENCODE2_SESSION_API_NOTICE } from "./session-api-gate";
+import { cacheV2SessionDirectory } from "./session-directory";
 import { runV2SessionProjectBackfill } from "./session-project-backfill";
 import { createV2StorageGate, probeV2StorageAtBoot, startV2StorageRecovery } from "./storage-gate";
 import {
@@ -367,106 +359,19 @@ import type { SessionContext, V2Context, V2Message } from "./types";
 import { persistV2UsageReading } from "./usage-persist";
 import { resolveUsageReading } from "./usage-reading";
 
+export {
+    applyV2PromptSurfaceTools,
+    applyV2SystemPrompt,
+    recordV2ToolDefinitions,
+    removeDreamerOnlyTools,
+} from "./draft-surface";
+export { checkHistoryBoundary } from "./history-boundary";
+export { catalogModels } from "./model-catalog";
+export { cacheV2SessionDirectory } from "./session-directory";
+
 class V2LkgAdmissionReplay extends Error {}
 
 export { bindKeptInstructionCoordinates } from "./checkpoint-request-history";
-
-/** Use the same head replacement as delivery without editing the saved checkpoint. */
-function renderCheckpointForSizing(
-    draft: SessionContext,
-    messages: V2Message[],
-    head: V2LkgCheckpointHead | null | undefined,
-) {
-    const sizingDraft = { ...draft, messages };
-    if (head)
-        applyCheckpointHead(sizingDraft, { ...head, checkpoint: structuredClone(head.checkpoint) });
-    return sizingDraft;
-}
-
-function latestDraftAssistantID(messages: readonly V2Message[]): string | undefined {
-    for (let index = messages.length - 1; index >= 0; index--) {
-        const message = messages[index];
-        if (message?.role === "assistant" && message.id) return message.id;
-    }
-}
-
-function adaptSizingMessages(draft: SessionContext) {
-    return adaptPayload({
-        ...draft,
-        // The adapter excludes the synthetic heads by ID. Count them in the
-        // sizing copy, since OpenCode still sends their content.
-        messages: draft.messages.map((message) =>
-            HEAD_IDS.some((id) => message.id === id) ? { ...message, id: undefined } : message,
-        ),
-    }).messages;
-}
-
-function requestSizingInput(draft: SessionContext, budgetedMessages?: V2Message[]) {
-    let toolDefinitionTokens = 0;
-    for (const tool of Object.values(draft.tools)) {
-        const schema = JSON.stringify(tool.input);
-        if (schema === undefined)
-            throw new Error("Checkpoint request has an unserializable tool schema");
-        toolDefinitionTokens += estimateTokens(tool.description) + estimateTokens(schema);
-    }
-    return {
-        messages: budgetedMessages
-            ? projectRequestSizingMessages(draft, budgetedMessages)
-            : adaptSizingMessages(draft),
-        toolDefinitionTokens,
-        systemPromptTokens: estimateTokens(JSON.stringify(draft.system)),
-        providerID: draft.model.providerID,
-        modelID: draft.model.id,
-        agentName: draft.agent,
-        sessionId: draft.sessionID,
-    };
-}
-
-function estimateCheckpointRequest(
-    draft: SessionContext,
-    budgetedMessages?: V2Message[],
-    sizeUntrimmed = false,
-) {
-    return estimateFinalWireInputTokens(
-        requestSizingInput(draft, budgetedMessages),
-        sizeUntrimmed ? untrimmedImageTokenOverhead(draft.messages) : undefined,
-    );
-}
-
-/**
- * The text a checkpoint adds around the history head when it takes the head's
- * place after the shared transform (applyCheckpointHead): the checkpoint
- * message with its summary emptied, since the head's own text fills it. A pass
- * in overflow or model-shrink recovery adds this to the request it counts
- * before sending. Undefined when it cannot be counted.
- */
-function estimateCheckpointFraming(
-    draft: SessionContext,
-    checkpoint: V2Message,
-    submitted: string,
-): number | undefined {
-    const framing = structuredClone(checkpoint);
-    for (const part of framing.content)
-        if (part.type === "text" && typeof part.text === "string")
-            part.text = part.text.replace(
-                `<summary>\n${submitted}\n</summary>`,
-                "<summary>\n\n</summary>",
-            );
-    try {
-        const estimate = estimateFinalWireInputTokens({
-            messages: adaptPayload({ ...draft, messages: [framing] }).messages,
-            toolDefinitionTokens: 0,
-            systemPromptTokens: 0,
-            providerID: draft.model.providerID,
-            modelID: draft.model.id,
-            agentName: draft.agent,
-            sessionId: draft.sessionID,
-        });
-        return estimate.pressureTokens ?? estimate.tokens;
-    } catch {
-        return undefined;
-    }
-}
 
 // The event stream can trail the terminal store row by a scheduler tick; keep failure surfacing fast.
 const HIDDEN_SESSION_ERROR_GRACE_MS = 50;
@@ -494,102 +399,6 @@ export function isBlockingV2TransformError(error: unknown): boolean {
         error instanceof DegradedPassRefusalError ||
         isFailClosedBlockingError(error)
     );
-}
-
-/**
- * Check the history boundary against the host store before a pass restores or
- * trims against it, and re-anchor it when the store proves it gone. Absence is
- * proven only by the store answering "no such row" for a session it holds rows
- * for; a session the store has no rows for proves nothing. A failed check never
- * blocks the turn: the pass goes on as before, and the request-size guard in
- * the transform still stops an untrimmed request that would not fit.
- */
-export function checkHistoryBoundary(
-    db: Database,
-    reader: Pick<V2StoreReader, "earliestSequence" | "sequenceForId">,
-    sessionID: string,
-): HistoryBoundaryRepair | undefined {
-    try {
-        const storeHasSession = reader.earliestSequence(sessionID) !== undefined;
-        return repairMissingHistoryBoundary({
-            db,
-            sessionId: sessionID,
-            isInHostStore: (messageId) =>
-                storeHasSession ? reader.sequenceForId(sessionID, messageId) !== undefined : null,
-            onRetire: () => () => {
-                clearRecompStaging(db, sessionID);
-                return undefined;
-            },
-        });
-    } catch (error) {
-        sessionLog(sessionID, "history boundary check failed; continuing without repair", error);
-        return undefined;
-    }
-}
-
-function newBaselineStartAfter(
-    db: Database,
-    reader: Pick<V2StoreReader, "earliestSequence" | "sequenceForId">,
-    sessionID: string,
-    cached: { id: string | null; hasBytes: number } | null,
-    compactionOff: boolean,
-): string | null | undefined {
-    if (cached?.id != null) return undefined;
-    // The managed hook resolves the session mode before restoring history. An
-    // unknown mode cannot prove that this pass will render the summary head.
-    const isSubagent = storedSubagentMode(db, sessionID);
-    if (isSubagent === undefined || !rendersCompartmentHistory(isSubagent, compactionOff))
-        return undefined;
-    // A frozen null boundary covers nothing. Give the transform all the rows;
-    // only a refresh that actually renders new history may then trim them.
-    if (cached?.hasBytes)
-        return reader.earliestSequence(sessionID) === undefined ? undefined : null;
-    const newest = db
-        .prepare(
-            "SELECT end_message_id AS id, rebase_status AS status FROM compartments WHERE session_id = ? ORDER BY sequence DESC LIMIT 1",
-        )
-        .get(sessionID) as { id: string | null; status: string } | null;
-    // No summary at all is different from a summary with no usable end ID.
-    // Only the former proves that the new history head will cover no rows.
-    if (!newest && reader.earliestSequence(sessionID) !== undefined) return null;
-    if (
-        newest?.id &&
-        newest.status !== "unresolved" &&
-        reader.sequenceForId(sessionID, newest.id) !== undefined
-    )
-        return newest.id;
-    return undefined;
-}
-
-/**
- * Cache the directory the host bound a session to, looked up once per session.
- *
- * On OpenCode 1 the shared transform asks the SDK client for this and records
- * the session-to-project binding (`session_projects`) only when the host
- * answered. OpenCode 2 gives plugins no SDK client, so without this lookup the
- * transform always fell back to the launch directory, never recorded a binding,
- * and the Dashboard found no project for any OpenCode 2 session. The session's
- * directory is fixed at creation, so one successful answer is kept for the
- * session's lifetime; a failed lookup is retried on the next pass.
- */
-export async function cacheV2SessionDirectory(
-    session: Pick<V2Context["session"], "get">,
-    sessionID: string,
-    directories: Map<string, string>,
-): Promise<void> {
-    if (directories.has(sessionID)) return;
-    try {
-        const directory = (await session.get({ sessionID }))?.location?.directory;
-        if (typeof directory === "string" && directory.length > 0) {
-            directories.set(sessionID, directory);
-        }
-    } catch (error) {
-        sessionLog(
-            sessionID,
-            "v2 session directory lookup failed; using the launch directory:",
-            error,
-        );
-    }
 }
 
 interface V2ContextPass {
@@ -813,211 +622,6 @@ export function reportPreProviderRefusal(sessionID: string, error: unknown): voi
     sessionLog(
         sessionID,
         `v2 refusing this turn before the model call: the context could not be read: ${getErrorMessage(error)}`,
-    );
-}
-
-/** Accept both a raw model array and the 2.0.5 `{ data }` list payload. */
-export function catalogModels(
-    listed: unknown,
-    draftModel?: SessionContext["model"],
-): Array<{
-    id: string;
-    providerID: string;
-    limit: { context: number; input?: number; output?: number };
-}> {
-    const rows = Array.isArray(listed)
-        ? listed
-        : listed && typeof listed === "object" && Array.isArray((listed as { data?: unknown }).data)
-          ? (listed as { data: unknown[] }).data
-          : [];
-    const models = rows.flatMap((row) => {
-        if (!row || typeof row !== "object") return [];
-        const model = row as {
-            id?: unknown;
-            providerID?: unknown;
-            limit?: { context?: unknown; input?: number; output?: number };
-        };
-        if (typeof model.id !== "string" || typeof model.providerID !== "string") return [];
-        const contextLimit = model.limit?.context;
-        if (typeof contextLimit !== "number" || !Number.isFinite(contextLimit)) return [];
-        return [
-            {
-                id: model.id,
-                providerID: model.providerID,
-                limit: { ...model.limit, context: contextLimit },
-            },
-        ];
-    });
-    const draftContextLimit = draftModel?.limit?.context;
-    if (
-        draftModel &&
-        typeof draftContextLimit === "number" &&
-        Number.isFinite(draftContextLimit) &&
-        draftContextLimit > 0
-    ) {
-        const key = `${draftModel.providerID}/${draftModel.id}`;
-        const byKey = new Map(models.map((model) => [`${model.providerID}/${model.id}`, model]));
-        byKey.set(key, {
-            id: draftModel.id,
-            providerID: draftModel.providerID,
-            limit: { ...draftModel.limit, context: draftContextLimit },
-        });
-        return [...byKey.values()];
-    }
-    return models;
-}
-
-export function removeDreamerOnlyTools(
-    draft: SessionContext,
-    ids: readonly (typeof DREAMER_ONLY_MEMORY_TOOL_NAMES)[number][] = DREAMER_ONLY_MEMORY_TOOL_NAMES,
-): void {
-    if (!draft.tools) return;
-    for (const id of ids) delete draft.tools[id];
-}
-
-/** Rewrite Magic Context ctx_* tool descriptions for this draft's model. */
-export function applyV2PromptSurfaceTools(
-    draft: SessionContext,
-    runtime: PromptSurfaceRuntime,
-    config: PromptSurfaceConfig | undefined,
-    smartNotesEnabled = true,
-): void {
-    if (!draft.tools) return;
-    const modelKey = `${draft.model.providerID}/${draft.model.id}`;
-    const registration = runtime.resolveRegistration(config, modelKey);
-    for (const id of ACTIVE_TOOL_IDS) {
-        const tool = draft.tools[id];
-        if (!tool) continue;
-        tool.description =
-            id === "ctx_note" && !smartNotesEnabled
-                ? withoutSmartNoteText(
-                      registration.preset === "light"
-                          ? CTX_NOTE_LIGHT_DESCRIPTION
-                          : CTX_NOTE_DESCRIPTION,
-                  )
-                : registration.descriptionFor(id, tool.description);
-        applyJsonSchemaParameterDescriptions(
-            id,
-            tool.input,
-            registration.preset,
-            smartNotesEnabled,
-        );
-    }
-}
-
-/**
- * Measure the tool definitions visible to this session's context hook.
- *
- * OpenCode 1 measures the same thing through its `tool.definition` hook; OpenCode 2 has no such
- * hook, but the request draft carries the whole tool set, so the draft is the measurement seam.
- * This runs after the per-model descriptions have been applied, so what is counted is what goes on
- * the wire, and it is keyed by the same {provider, model, agent} triple the status and sidebar
- * handlers look the measurement up by.
- *
- * The draft is the request's exact tool set, so it replaces the route's measured set and becomes
- * this session's figure: a tool an earlier request carried, or another session's request carried,
- * does not count toward this request's size.
- *
- * Measuring changes no served byte. The names-only measurement hash remains attribution;
- * the separate request-definition hash is captured by the managed context hook.
- */
-export function recordV2ToolDefinitions(draft: SessionContext): void {
-    if (!draft.tools) return;
-    const tools: Array<{ id: string; description: string; parameters: unknown }> = [];
-    for (const [id, tool] of Object.entries(draft.tools)) {
-        if (!tool) continue;
-        // The execute hook sees only the tool name, so keep the parameter names
-        // for the dropped-input refusal to list.
-        recordToolParameters(id, tool.input);
-        tools.push({
-            id,
-            description: typeof tool.description === "string" ? tool.description : "",
-            parameters: tool.input,
-        });
-    }
-    recordToolDefinitionSet(
-        draft.model.providerID,
-        draft.model.id,
-        draft.agent,
-        tools,
-        draft.sessionID,
-    );
-}
-
-/**
- * Fingerprint the tools this draft sends, for the signed-thinking release on
- * prefix-bound models (request-tools-release.ts). It reads the draft after
- * Magic Context's own description edits, like the measurement above, so only a
- * later plugin hook or a host filter can change the wire without changing it.
- */
-export function v2DraftRequestToolsFingerprint(draft: SessionContext): RequestToolsFingerprint {
-    return v2RequestToolsFingerprint(draft.tools ?? {}, draft.messages);
-}
-
-/**
- * Run the system-prompt handler over one context draft and write its result back.
- *
- * The handler only compares and records the system-prompt hash once the session's
- * ctx_reduce verdict is frozen, because that verdict chooses the guidance text.
- * When nothing has frozen the verdict yet in this process, the handler falls
- * back to reading the first user message from OpenCode 1's `message` table. On
- * OpenCode 2 that read never succeeds (its store has a different schema), so
- * without freezing the verdict here first, the first pass after every restart
- * left the verdict provisional and skipped the hash comparison. A restart that changed the system
- * prompt then sent the new prompt on that first pass (so the provider cache was
- * lost there anyway) and only detected the change on the second pass, whose
- * separate HARD fold rebuilt the cache a second time.
- *
- * Freeze from the host-filtered tool set before either shared handler can fall
- * back to the v1 tables. OC2 has already applied agent and session permissions
- * to draft.tools; its adapted messages carry no v1 tools map. Freezing from
- * roles alone therefore advertised a denied ctx_reduce as callable. Only the
- * first resolved user pass decides: later tool/agent changes cannot change
- * the guidance or tags mid-session. A draft with no user message remains
- * provisional, as before.
- */
-export async function applyV2SystemPrompt(
-    systemPrompt: Pick<ReturnType<typeof createSystemPromptHashHandler>, "handler">,
-    draft: Pick<SessionContext, "sessionID" | "model" | "messages" | "system" | "tools">,
-): Promise<void> {
-    resolveCtxReduceAvailabilityFromMessages(
-        draft.sessionID,
-        draft.messages.map((message) => ({
-            info: {
-                role: message.role,
-                tools: { ctx_reduce: Object.hasOwn(draft.tools, "ctx_reduce") },
-            },
-        })),
-    );
-    const system = { system: draft.system.map((part) => String(part.text ?? "")) };
-    bindSystemDateOutput(system.system, () => {
-        draft.system.splice(
-            0,
-            draft.system.length,
-            ...system.system.map((text, index) => ({
-                ...draft.system[index],
-                type: "text",
-                text,
-            })),
-        );
-    });
-    await systemPrompt.handler(
-        {
-            sessionID: draft.sessionID,
-            dateRefreshRequest: draft,
-            model: { providerID: draft.model.providerID, modelID: draft.model.id },
-        },
-        system,
-    );
-    const originals = [...draft.system];
-    draft.system.splice(
-        0,
-        draft.system.length,
-        ...system.system.map((text, index) => ({
-            ...originals[index],
-            type: "text",
-            text,
-        })),
     );
 }
 
@@ -5385,7 +4989,6 @@ import {
     requestPendingMaterialization,
 } from "../../hooks/magic-context/pending-materialization";
 import {
-    bindSystemDateOutput,
     bindSystemDateRequestIdentity,
     registerSystemDateRefresh,
 } from "../../hooks/magic-context/system-date-refresh";
