@@ -956,8 +956,7 @@ fn resolve_layers(
         // No upper bound: the head limits the memory and profile total to
         // the history budget's share of the window
         // (`summary::head::bounded_memory_budgets`).
-        if let Some(budget) =
-            whole_in_range(tier, "/memory/injection_budget_tokens", 500, u64::MAX)
+        if let Some(budget) = whole_in_range(tier, "/memory/injection_budget_tokens", 500, u64::MAX)
         {
             settings.memory_budget_tokens = budget;
         }
@@ -990,7 +989,8 @@ fn resolve_layers(
     // The plugin drops an out-of-range value, so the other tier or the
     // default applies.
     for tier in tiers() {
-        if let Some(days) = whole_in_range(tier, "/memory/git_commit_indexing/since_days", 7, 3650) {
+        if let Some(days) = whole_in_range(tier, "/memory/git_commit_indexing/since_days", 7, 3650)
+        {
             settings.git_since_days = days;
         }
         if let Some(commits) =
@@ -1301,10 +1301,12 @@ fn execute_threshold(
     // A percentage is a whole number, as the schema declares; a fractional
     // one is dropped like an out-of-range one.
     let valid_percentage = |value: &Value| {
-        integer(value).map(|percentage| percentage as f64).filter(|percentage| {
-            (MIN_EXECUTE_THRESHOLD_PERCENTAGE..=MAX_EXECUTE_THRESHOLD_PERCENTAGE)
-                .contains(percentage)
-        })
+        integer(value)
+            .map(|percentage| percentage as f64)
+            .filter(|percentage| {
+                (MIN_EXECUTE_THRESHOLD_PERCENTAGE..=MAX_EXECUTE_THRESHOLD_PERCENTAGE)
+                    .contains(percentage)
+            })
     };
     let valid_map = |value: Option<&Value>,
                      valid: &dyn Fn(&Value) -> Option<f64>|

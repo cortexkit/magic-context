@@ -728,7 +728,10 @@ fn fractional_whole_number_settings_are_dropped() {
         OPUS,
         100_000,
     );
-    assert_eq!(alone.memory_budget_tokens, Settings::default().memory_budget_tokens);
+    assert_eq!(
+        alone.memory_budget_tokens,
+        Settings::default().memory_budget_tokens
+    );
     // An integral spelling of a whole number still counts.
     let integral = resolve_for_test(
         json!({"memory": {"injection_budget_tokens": 6000.0}}),
@@ -1305,7 +1308,9 @@ fn a_config_with_compaction_enabled_loads_logs_it_retired_once_and_keeps_ctx_red
     for (tick, value) in [(1, "false"), (2, "true"), (3, "false")] {
         rewrite_config(
             &user,
-            &format!(r#"{{"execute_threshold_percentage": 80, "compaction": {{"enabled": {value}}}}}"#),
+            &format!(
+                r#"{{"execute_threshold_percentage": 80, "compaction": {{"enabled": {value}}}}}"#
+            ),
             tick,
         );
         let settings = loader.read_with_warning(&user, &mut |line| lines.push(line));

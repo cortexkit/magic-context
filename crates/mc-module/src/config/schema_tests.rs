@@ -1000,7 +1000,10 @@ fn tool_descriptions_take_exactly_the_catalogs_tools() {
         .iter()
         .map(|tool| tool.name.as_str())
         .collect();
-    assert_eq!(fields.keys().map(String::as_str).collect::<BTreeSet<_>>(), catalog);
+    assert_eq!(
+        fields.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+        catalog
+    );
     for (tool, field) in fields {
         assert_eq!(field["type"], "string", "{tool}");
         assert_eq!(field["title"], format!("{tool} description"), "{tool}");
@@ -1241,13 +1244,21 @@ fn keeper_apply_choices_map_to_thresholds() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|branch| (branch["const"].as_str().unwrap(), branch["title"].as_str().unwrap()))
+        .map(|branch| {
+            (
+                branch["const"].as_str().unwrap(),
+                branch["title"].as_str().unwrap(),
+            )
+        })
         .collect();
     assert_eq!(
         labels,
         [
             ("propose", "Propose every change"),
-            ("when_sure", "Apply when very sure (90 or above), propose the rest"),
+            (
+                "when_sure",
+                "Apply when very sure (90 or above), propose the rest"
+            ),
         ]
     );
     // The older number is no longer offered.
@@ -1289,7 +1300,8 @@ fn keeper_apply_wins_over_the_older_number() {
         ("when_sure", 101, 90),
         ("when_sure", 75, 90),
     ] {
-        let user = json!({"dreamer":{"tasks":{"keeper":{"apply":choice, "apply_min_confidence":old}}}});
+        let user =
+            json!({"dreamer":{"tasks":{"keeper":{"apply":choice, "apply_min_confidence":old}}}});
         assert_eq!(keeper_threshold(user.clone()), expected, "{choice} {old}");
         let (converted, _) = super::convert_tests::convert(&user);
         assert_eq!(
@@ -1301,7 +1313,9 @@ fn keeper_apply_wins_over_the_older_number() {
     // An `apply` that is neither choice is ignored with a warning, and the
     // older number still applies.
     let (threshold, logs) = crate::test_log::logged(|| {
-        keeper_threshold(json!({"dreamer":{"tasks":{"keeper":{"apply":"always", "apply_min_confidence":101}}}}))
+        keeper_threshold(
+            json!({"dreamer":{"tasks":{"keeper":{"apply":"always", "apply_min_confidence":101}}}}),
+        )
     });
     assert_eq!(threshold, 101);
     assert!(logs.lines().any(|line| {
@@ -1463,7 +1477,10 @@ fn whole_number_settings_refuse_fractions() {
     );
     assert_eq!(budget.memory_budget_tokens, 4_000);
     // The two real fractions stay numbers.
-    for path in ["/history_budget_percentage", "/memory/auto_search/score_threshold"] {
+    for path in [
+        "/history_budget_percentage",
+        "/memory/auto_search/score_threshold",
+    ] {
         let node = schema_value()
             .pointer(&path.replace('/', "/properties/"))
             .unwrap();
@@ -1488,15 +1505,23 @@ fn summary_language_offers_every_code_the_summarizer_names() {
     assert_eq!(consts.first(), Some(&""));
     assert_eq!(branches[0]["title"], "English");
     assert_eq!(consts.last(), Some(&"en"));
-    let turkish = branches.iter().find(|branch| branch["const"] == "tr").unwrap();
+    let turkish = branches
+        .iter()
+        .find(|branch| branch["const"] == "tr")
+        .unwrap();
     assert_eq!(turkish["title"], "Turkish (Türkçe)");
-    // The two tables the code reads agree, and the picker holds exactly them.
+    // The picker's codes are exactly the catalog's language_names, and the
+    // summarizer's resolve_language_name names each of them.
     let catalog: BTreeSet<&str> = crate::catalog::definition()
         .language_names
         .keys()
         .map(String::as_str)
         .collect();
-    let offered: BTreeSet<&str> = consts.iter().copied().filter(|code| !code.is_empty()).collect();
+    let offered: BTreeSet<&str> = consts
+        .iter()
+        .copied()
+        .filter(|code| !code.is_empty())
+        .collect();
     assert_eq!(offered, catalog);
     assert_eq!(offered.len() + 1, consts.len(), "a code is listed twice");
     for code in &offered {
@@ -1505,7 +1530,12 @@ fn summary_language_offers_every_code_the_summarizer_names() {
             "{code}"
         );
         review(json!({"language": code})).unwrap_or_else(|refusal| panic!("{code}: {refusal}"));
-        assert!(super::convert::convert_0_49(&json!({"language": code})).0.is_empty(), "{code}");
+        assert!(
+            super::convert::convert_0_49(&json!({"language": code}))
+                .0
+                .is_empty(),
+            "{code}"
+        );
     }
     review(json!({"language": ""})).unwrap();
     for refused in ["TR", " tr", "en-US", "klingon"] {

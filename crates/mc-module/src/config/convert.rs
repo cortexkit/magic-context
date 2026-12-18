@@ -557,13 +557,14 @@ impl Converter {
     /// 90, `when_sure`; 91 to 100, `propose`. When the task also sets
     /// `apply`, that wins and the number is removed.
     fn keeper_apply_min_confidence(&mut self, at: &str, value: &Value, has_apply: bool) {
-        let Some(confidence) = super::integer(value).filter(|confidence| *confidence <= 101)
-        else {
+        let Some(confidence) = super::integer(value).filter(|confidence| *confidence <= 101) else {
             return self.drop_value(at, "not a whole number from 0 to 101");
         };
         if has_apply {
             self.edits.push(Edit::remove(at));
-            self.notes.push(format!("{at}: replaced by apply, which this task already sets; removed"));
+            self.notes.push(format!(
+                "{at}: replaced by apply, which this task already sets; removed"
+            ));
             return;
         }
         let (choice, why) = match confidence {
@@ -660,7 +661,8 @@ fn language(value: &Value) -> Verdict {
         return Drop("not text".into());
     };
     let code = written.trim().to_ascii_lowercase();
-    let known = code.is_empty() || crate::content_language::resolve_language_name(Some(&code)).is_some();
+    let known =
+        code.is_empty() || crate::content_language::resolve_language_name(Some(&code)).is_some();
     match (known, code == written) {
         (true, true) => Keep,
         (true, false) => Replace(json!(code), None),
