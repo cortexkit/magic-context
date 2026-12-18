@@ -1205,7 +1205,11 @@ async fn a_program_write_needs_a_linked_chat() {
     let f = Fixture::open(true);
     f.bind(&head(HEAD, 1, HEAD_CHAT, Some(AGENT))).await;
     for (state, reason, says) in [
-        (Some(ParentState::Pending), "parent_pending", "not connected to it yet"),
+        (
+            Some(ParentState::Pending),
+            "parent_pending",
+            "not connected to it yet",
+        ),
         (Some(ParentState::Ended), "parent_ended", "has ended"),
         (None, "parent_unlinked", "not started from a chat"),
     ] {
@@ -1215,7 +1219,10 @@ async fn a_program_write_needs_a_linked_chat() {
         let before = f.store_changes();
         for (tool, arguments) in [
             ("ctx_memory", json!({"action": "archive", "ids": [1]})),
-            ("ctx_note", json!({"action": "write", "content": "Late note."})),
+            (
+                "ctx_note",
+                json!({"action": "write", "content": "Late note."}),
+            ),
         ] {
             let error = f.call(RUN, tool, arguments).await.unwrap_err();
             assert_eq!(error.code, "codemode_chat_unavailable", "{tool} {reason}");
@@ -1257,7 +1264,10 @@ async fn a_program_cannot_use_tools_its_worker_chat_lacks() {
             "ctx_memory",
             json!({"action": "write", "category": "swe:architecture", "content": "Worker addition."}),
         ),
-        ("ctx_note", json!({"action": "write", "content": "Worker note."})),
+        (
+            "ctx_note",
+            json!({"action": "write", "content": "Worker note."}),
+        ),
     ] {
         let direct = f.call(HEAD, tool, arguments.clone()).await.unwrap_err();
         let program = f.call(RUN, tool, arguments).await.unwrap_err();

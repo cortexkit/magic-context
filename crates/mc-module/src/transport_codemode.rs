@@ -410,10 +410,7 @@ pub(super) fn select_head(
 /// a read.
 fn changes_memories_or_notes(call: &ToolCallRequest) -> bool {
     match call.name.as_str() {
-        "ctx_memory" => !matches!(
-            crate::memory_tool::action(&call.arguments),
-            "get" | "list"
-        ),
+        "ctx_memory" => !matches!(crate::memory_tool::action(&call.arguments), "get" | "list"),
         "ctx_note" => crate::notes::action(&call.arguments) != "read",
         _ => false,
     }
