@@ -694,7 +694,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let source = Arc::new(crate::memory_profile::EntorhinalPacks::new(Arc::clone(
             &self.inner.client,
         )));
-        crate::memory_profile::consumer::answer(&self.inner.packs, source, method, params).await
+        crate::memory_profile::consumer::answer_with_active(
+            &self.inner.packs,
+            source,
+            method,
+            params,
+            crate::memory_profile::activation::active_packages(self.inner.client.as_ref()),
+        )
+        .await
     }
 
     /// Observe the app reader closing its store connections after its last sender drops.

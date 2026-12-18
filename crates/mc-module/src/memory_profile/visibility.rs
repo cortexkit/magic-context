@@ -4,8 +4,13 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use rusqlite::{functions::FunctionFlags, types::FromSqlError, Connection};
+use serde_json::Value;
 
 use super::{bundled, list, load, resolve, text, MemoryContext, Package, Profile, Refusal};
+
+pub(super) fn category_restricted(entry: &Value) -> bool {
+    entry["visibility"] == "own-profile" || entry["sensitive"] == true
+}
 
 #[derive(Clone)]
 struct Namespace {
@@ -64,7 +69,7 @@ impl Checked {
                 if id.split_once(':').map(|(ns, _)| ns) != Some(namespace.as_str()) {
                     continue;
                 }
-                let restricted = entry["visibility"] == "own-profile" || entry["sensitive"] == true;
+                let restricted = category_restricted(entry);
                 use std::collections::btree_map::Entry;
                 match categories.entry(id.to_owned()) {
                     Entry::Occupied(mut entry) => {

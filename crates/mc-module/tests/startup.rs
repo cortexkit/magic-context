@@ -215,6 +215,9 @@ async fn manifest_probe_matches_the_registration_hello() {
             }
         );
         let claims = expected["capabilities"]["provides"].as_array().unwrap();
+        assert!(claims
+            .iter()
+            .any(|claim| claim == "ck-catalog-consumer-check-replaces/v1"));
         let moves_on = if mc_module::agent_data::ENV_HONOURED {
             enabled == "1"
         } else {

@@ -5,7 +5,7 @@
 //! - `catalog_consumer.check {plan_id, packages[], agent_id?}`: each package
 //!   is checked by the same rules a pack is loaded by (every byte, the schema
 //!   and role, its parent, the limits). The answer is `{ok: true,
-//!   card_section}`, or `{ok: false, refusals: [{package, reason}]}` so a
+//!   card_section, package_asks?}`, or `{ok: false, refusals: [{package, reason}]}` so a
 //!   pack the module would not use is refused before anything is pinned to
 //!   it. A package that is one of the compiled packs is accepted without a
 //!   read.
@@ -19,13 +19,15 @@
 //! and members this build does not know are ignored, as Entorhinal asks of
 //! its consumers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use cortexkit_role_compaction::wire::Refusal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::time::Instant;
 
 use super::fetch::{Failure, Held, Loader, PackId, PackRef, PackSource};
 use super::{list, text};
@@ -33,6 +35,7 @@ use super::{list, text};
 /// The capability whose declaration makes Entorhinal send this module
 /// every memory-pack install.
 pub(crate) const CAPABILITY: &str = "ck-catalog-consumer-memory-profile/v1";
+pub(crate) const REPLACES_CAPABILITY: &str = "ck-catalog-consumer-check-replaces/v1";
 /// The internal service Entorhinal calls the two operations on.
 pub(crate) const SERVICE_ID: &str = "catalog-consumer";
 pub(crate) const CHECK: &str = "catalog_consumer.check";
@@ -52,15 +55,22 @@ pub(crate) const MAX_PACKAGES: usize = 32;
 /// this module does not read are left out and ignored.
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct Package {
+    #[serde(flatten)]
+    pub(super) pin: Pin,
+    pub root: bool,
+}
+
+/// The fields that must agree with the active generation before reviewing an update.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub(super) struct Pin {
     pub name: String,
     pub version: String,
     pub kind: String,
     pub manifest_sha256: String,
     pub archive_sha256: String,
-    pub root: bool,
 }
 
-impl Package {
+impl Pin {
     fn pack(&self) -> PackRef {
         PackRef {
             id: PackId {
@@ -73,12 +83,20 @@ impl Package {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct CheckPackage {
+    #[serde(flatten)]
+    package: Package,
+    replaces: Option<Pin>,
+    status: Option<String>,
+}
+
 /// `catalog_consumer.check`'s params.
 #[derive(Debug, Deserialize)]
 pub(crate) struct CheckParams {
     #[allow(dead_code)] // Accepted; the answer does not depend on it.
     pub plan_id: String,
-    pub packages: Vec<Package>,
+    packages: Vec<CheckPackage>,
     /// The agent the plan installs for, when it is one. Accepted, not used.
     #[allow(dead_code)]
     #[serde(default)]
@@ -97,14 +115,16 @@ pub(crate) struct PrefetchParams {
     pub agent_id: Option<String>,
 }
 
-/// Answer `method` with `params`, reading pack bytes from `source`.
-pub(crate) async fn answer(
+/// Answer `method` with `params`, reading pack bytes from `source`. The active
+/// generation is read only when a check has a replacement to verify.
+pub(crate) async fn answer_with_active(
     loader: &Arc<Loader>,
     source: Arc<dyn PackSource>,
     method: &str,
     params: Value,
+    active: impl Future<Output = Option<Vec<Package>>>,
 ) -> Result<Value, Refusal> {
-    let invalid = |_| {
+    let invalid = || {
         Refusal::new(
             "invalid_params",
             format!("The {method} params do not decode."),
@@ -116,15 +136,24 @@ pub(crate) async fn answer(
     let _trim = Trim(loader.as_ref());
     match method {
         CHECK => {
-            let params: CheckParams = serde_json::from_value(params).map_err(invalid)?;
-            admit(&params.packages)?;
-            Ok(check(loader, source, &params.packages).await)
+            let params: CheckParams = serde_json::from_value(params).map_err(|_| invalid())?;
+            let packages: Vec<_> = params.packages.iter().map(|p| p.package.clone()).collect();
+            admit(&packages)?;
+            if params.packages.iter().any(|entry| {
+                entry
+                    .replaces
+                    .as_ref()
+                    .is_some_and(|pin| !pin.pack().valid())
+            }) {
+                return Err(invalid());
+            }
+            Ok(check(loader, source, &packages, &params.packages, active).await)
         }
         PREFETCH => {
             let params: PrefetchParams = match serde_json::from_value(params) {
                 Ok(params) => params,
-                Err(error) => {
-                    let refusal = invalid(error);
+                Err(_) => {
+                    let refusal = invalid();
                     tracing::info!(ready = false, reason = %refusal.message, "ck-mc: memory pack: prefetch params refused");
                     return Err(refusal);
                 }
@@ -133,6 +162,16 @@ pub(crate) async fn answer(
         }
         other => Err(Refusal::unknown_method(other)),
     }
+}
+
+#[cfg(test)]
+pub(super) async fn answer(
+    loader: &Arc<Loader>,
+    source: Arc<dyn PackSource>,
+    method: &str,
+    params: Value,
+) -> Result<Value, Refusal> {
+    answer_with_active(loader, source, method, params, std::future::ready(None)).await
 }
 
 /// Trims the loader's held packs when dropped: the packs a request held
@@ -161,7 +200,10 @@ fn admit(packages: &[Package]) -> Result<(), Refusal> {
             packages.len()
         )));
     }
-    if let Some(at) = packages.iter().position(|package| !package.pack().valid()) {
+    if let Some(at) = packages
+        .iter()
+        .position(|package| !package.pin.pack().valid())
+    {
         return Err(refuse(format!(
             "Package {} of the request has a name, version or hash of another shape than a pin's.",
             at + 1
@@ -175,17 +217,18 @@ async fn load_all(
     loader: &Arc<Loader>,
     source: Arc<dyn PackSource>,
     packages: &[Package],
+    deadline: Instant,
 ) -> Vec<(Package, Result<Arc<Held>, Failure>)> {
-    let deadline = tokio::time::Instant::now() + LOAD_BOUND;
-    let closure: Vec<PackRef> = packages.iter().map(Package::pack).collect();
+    let closure: Vec<PackRef> = packages.iter().map(|package| package.pin.pack()).collect();
     let mut outcomes = Vec::with_capacity(packages.len());
     for (package, pack) in packages.iter().zip(&closure) {
-        let outcome = if package.kind != KIND {
+        let pin = &package.pin;
+        let outcome = if pin.kind != KIND {
             Err(Failure {
                 code: "kind_invalid".to_owned(),
                 reason: format!(
                     "{} {} is not a memory pack: its kind is not {KIND}",
-                    package.name, package.version
+                    pin.name, pin.version
                 ),
                 retried: false,
                 remembered: false,
@@ -195,8 +238,8 @@ async fn load_all(
                 Err(failure) if failure.code == "loading" => Err(Failure {
                     reason: format!(
                         "{} {} could not be read on this computer within {} seconds",
-                        package.name,
-                        package.version,
+                        pin.name,
+                        pin.version,
                         LOAD_BOUND.as_secs()
                     ),
                     ..failure
@@ -211,7 +254,7 @@ async fn load_all(
                         code: "profile_chain_invalid".to_owned(),
                         reason: format!(
                             "{} {} is abstract: it can only be a pack other memory packs extend",
-                            package.name, package.version
+                            pin.name, pin.version
                         ),
                         retried: false,
                         remembered: false,
@@ -225,8 +268,19 @@ async fn load_all(
     outcomes
 }
 
-async fn check(loader: &Arc<Loader>, source: Arc<dyn PackSource>, packages: &[Package]) -> Value {
-    let outcomes = load_all(loader, source, packages).await;
+async fn check(
+    loader: &Arc<Loader>,
+    source: Arc<dyn PackSource>,
+    packages: &[Package],
+    entries: &[CheckPackage],
+    active: impl Future<Output = Option<Vec<Package>>>,
+) -> Value {
+    let deadline = Instant::now() + LOAD_BOUND;
+    let replaced = match replacements(loader, &source, entries, active, deadline).await {
+        Ok(replaced) => replaced,
+        Err(refusal) => return json!({"ok": false, "refusals": [refusal]}),
+    };
+    let outcomes = load_all(loader, source, packages, deadline).await;
     let refusals = refusals(&outcomes);
     if !refusals.is_empty() {
         return json!({"ok": false, "refusals": refusals});
@@ -240,8 +294,143 @@ async fn check(loader: &Arc<Loader>, source: Arc<dyn PackSource>, packages: &[Pa
         .filter(|(package, _)| package.root)
         .filter_map(|(_, outcome)| outcome.as_ref().ok().map(|held| &**held))
         .collect();
-    let described = if roots.is_empty() { held } else { roots };
-    json!({"ok": true, "card_section": card_section(&described)})
+    let described = if roots.is_empty() { &held } else { &roots };
+    let mut reply = json!({"card_section": card_section(described), "ok": true});
+    let asks: Vec<_> = entries
+        .iter()
+        .zip(replaced.iter().zip(held))
+        .filter(|(entry, _)| entry.status.as_deref() != Some("present"))
+        .map(|(entry, (old, new))| {
+            let pin = &entry.package.pin;
+            json!({"asks": old.as_ref().is_none_or(|old| asks_more(old, new)),
+                "package": pin.name, "version": pin.version})
+        })
+        .collect();
+    if !asks.is_empty() {
+        reply["package_asks"] = json!(asks);
+    }
+    reply
+}
+
+async fn replacements(
+    loader: &Arc<Loader>,
+    source: &Arc<dyn PackSource>,
+    entries: &[CheckPackage],
+    active: impl Future<Output = Option<Vec<Package>>>,
+    deadline: Instant,
+) -> Result<Vec<Option<Arc<Held>>>, PackRefusal> {
+    let Some(first) = entries.iter().find(|entry| entry.replaces.is_some()) else {
+        return Ok(vec![None; entries.len()]);
+    };
+    let refuse = |entry: &CheckPackage, reason: &str| PackRefusal {
+        package: entry.package.pin.name.clone(),
+        reason: reason.into(),
+    };
+    let active = tokio::time::timeout_at(deadline, active)
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            refuse(
+                first,
+                "replaced_package_unavailable: could not read the active memory-pack pins",
+            )
+        })?;
+    let closure: Vec<_> = active
+        .iter()
+        .filter(|p| p.pin.kind == KIND)
+        .map(|p| p.pin.pack())
+        .collect();
+    let mut replaced = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(pin) = &entry.replaces else {
+            replaced.push(None);
+            continue;
+        };
+        let mut current = active
+            .iter()
+            .filter(|p| p.pin.name == entry.package.pin.name);
+        if pin.kind != KIND
+            || entry.package.pin.kind != KIND
+            || current.next().is_none_or(|p| p.pin != *pin)
+            || current.next().is_some()
+        {
+            return Err(refuse(entry, "replaces_mismatch: the active memory pack does not match replaces by name, version, kind and both digests"));
+        }
+        let held = loader
+            .get(source.clone(), &pin.pack(), &closure, deadline)
+            .await
+            .map_err(|_| {
+                refuse(
+                    entry,
+                    "replaced_package_unavailable: could not load the replaced memory pack",
+                )
+            })?;
+        replaced.push(Some(held));
+    }
+    Ok(replaced)
+}
+
+fn asks_more(old: &Held, new: &Held) -> bool {
+    // Both layers matter: declarations can affect which memories are shared,
+    // and inherited entries or overrides can change what the profile uses.
+    let (Some(old_profile), Some(new_profile)) = (&old.profile, &new.profile) else {
+        return true;
+    };
+    body_asks_more(&old.package().env["body"], &new.package().env["body"])
+        || body_asks_more(&old_profile.body, &new_profile.body)
+}
+
+fn body_asks_more(old: &Value, new: &Value) -> bool {
+    if [
+        "extends",
+        "role",
+        "serves",
+        "default_for",
+        "retention",
+        "archive",
+    ]
+    .iter()
+    .any(|&field| old[field] != new[field])
+    {
+        return true;
+    }
+    let old_categories = category_restrictions(old);
+    let new_categories = category_restrictions(new);
+    if old_categories
+        .iter()
+        .any(|(id, restriction)| new_categories.get(id) != Some(restriction))
+        || new_categories
+            .iter()
+            .any(|(id, restricted)| *restricted && !old_categories.contains_key(id))
+    {
+        return true;
+    }
+    task_ids(old, false) != task_ids(new, false) || task_ids(old, true) != task_ids(new, true)
+}
+
+fn category_restrictions(body: &Value) -> BTreeMap<&str, bool> {
+    list(body, "categories")
+        .iter()
+        .map(|entry| {
+            (
+                text(entry, "id"),
+                super::visibility::category_restricted(entry),
+            )
+        })
+        .collect()
+}
+
+fn task_ids(body: &Value, enabled_only: bool) -> BTreeSet<&str> {
+    list(body, "tasks")
+        .iter()
+        .filter(|task| !enabled_only || task_enabled(task))
+        .map(|task| text(task, "id"))
+        .collect()
+}
+
+fn task_enabled(task: &Value) -> bool {
+    task["enabled"].as_bool().unwrap_or(true)
 }
 
 /// `{ready: true}` once every pack is held. A pack that could not be
@@ -262,7 +451,7 @@ async fn prefetch(
     let packages: Vec<_> = params
         .packages
         .iter()
-        .map(|p| (&p.name, &p.version))
+        .map(|p| (&p.pin.name, &p.pin.version))
         .collect();
     let ready = held.is_ok();
     let refusals = match &held {
@@ -290,7 +479,7 @@ pub(super) async fn hold_all(
     packages: &[Package],
 ) -> Result<Vec<Arc<Held>>, HoldError> {
     admit(packages).map_err(HoldError::Request)?;
-    let outcomes = load_all(loader, source, packages).await;
+    let outcomes = load_all(loader, source, packages, Instant::now() + LOAD_BOUND).await;
     let refusals = refusals(&outcomes);
     if !refusals.is_empty() {
         return Err(HoldError::Packs(refusals));
@@ -313,7 +502,7 @@ fn refusals(outcomes: &[(Package, Result<Arc<Held>, Failure>)]) -> Vec<PackRefus
         .iter()
         .filter_map(|(package, outcome)| {
             outcome.as_ref().err().map(|failure| PackRefusal {
-                package: package.name.clone(),
+                package: package.pin.name.clone(),
                 reason: failure.reason.clone(),
             })
         })
@@ -336,7 +525,7 @@ fn effective(held: &Held) -> (Vec<&Value>, Vec<&Value>) {
         list(body, "categories").iter().collect(),
         list(body, "tasks")
             .iter()
-            .filter(|task| task["enabled"].as_bool().unwrap_or(true))
+            .filter(|task| task_enabled(task))
             .collect(),
     )
 }
@@ -463,6 +652,9 @@ fn counted(count: usize, (one, many): (&str, &str)) -> String {
     }
 }
 
+#[cfg(test)]
+#[path = "consumer_asks_tests.rs"]
+mod asks_tests;
 #[cfg(test)]
 #[path = "consumer_tests.rs"]
 mod tests;

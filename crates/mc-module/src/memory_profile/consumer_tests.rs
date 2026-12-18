@@ -153,6 +153,21 @@ async fn the_recorded_shapes_are_answered() {
                 .await
                 .unwrap();
             let accepted = &recorded["accepted_reply"];
+            let mut answer = answer;
+            if method == CHECK {
+                let asks = answer
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("package_asks")
+                    .unwrap();
+                assert_eq!(
+                    asks,
+                    json!([
+                        {"package": swe.id.name, "version": swe.id.version, "asks": true},
+                        {"package": base.id.name, "version": base.id.version, "asks": true},
+                    ])
+                );
+            }
             assert_eq!(keys(&answer), keys(accepted), "{file}");
             if method == PREFETCH {
                 assert_eq!(&answer, accepted);
@@ -386,8 +401,21 @@ async fn a_base_sent_along_is_checked_as_a_dependency_in_the_recorded_shapes() {
         let params = with_identities(&params, &[&child.pack, &base.pack]);
         let fake = Fake::serving(&[&child, &base]);
         let loader: Arc<Loader> = Arc::default();
-        let answer = super::answer(&loader, fake, method, params).await.unwrap();
+        let mut answer = super::answer(&loader, fake, method, params).await.unwrap();
         let accepted = &recorded["accepted_reply"];
+        if method == CHECK {
+            assert_eq!(
+                answer
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("package_asks")
+                    .unwrap(),
+                json!([
+                    {"package": child.id().name, "version": child.id().version, "asks": true},
+                    {"package": base.id().name, "version": base.id().version, "asks": true},
+                ])
+            );
+        }
         assert_eq!(keys(&answer), keys(accepted), "{file}");
         if method == PREFETCH {
             assert_eq!(&answer, accepted);

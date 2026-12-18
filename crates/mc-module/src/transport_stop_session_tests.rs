@@ -708,6 +708,7 @@ async fn stop_session_manifest_and_role_describe_declare_the_provider_capability
             peer::OPERATOR_APP_CAPABILITY,
             "memory-pack/v1",
             crate::memory_profile::consumer::CAPABILITY,
+            "ck-catalog-consumer-check-replaces/v1",
             cp::COMPACTION_PROVIDES,
             cp::COMPACTION_OMITTED_PARTS_PROVIDES,
             cp::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES,

@@ -1,0 +1,73 @@
+[
+  {
+    "active_packages": [
+      {
+        "archive_sha256": "3f154d20a75db7a890d5e6d368c1b59e350ff906fae7534d880c6e4db621903a",
+        "kind": "memory-profile",
+        "manifest_sha256": "619b27639559fa39245c67b80fac25aea6c62b1b4e255f5ccc5166759586e910",
+        "name": "@example/memory-project-pack",
+        "root": true,
+        "version": "1.0.0"
+      }
+    ],
+    "case": "update-no-asks",
+    "outcome": "response",
+    "reply_bytes": "{\"result\":{\"card_section\":\"This project memory pack has 6 memory categories and 1 background maintenance task. It builds on @cortexkit/memory-base, which brings 5 of the categories and 1 of the tasks.\",\"ok\":true,\"package_asks\":[{\"asks\":false,\"package\":\"@example/memory-project-pack\",\"version\":\"1.1.0\"}]}}",
+    "request_bytes": "{\"method\":\"catalog_consumer.check\",\"params\":{\"connect_ref\":\"0123456789abcdef0123456789abcdef\",\"packages\":[{\"archive_sha256\":\"2f98aaa8fdad2d1973bc7780c9031061710b5a314dfebc017ebfd38a0a91211b\",\"capabilities\":[],\"has_scripts\":false,\"kind\":\"memory-profile\",\"manifest_sha256\":\"6b643427b2ae892232616b55ebc300d023828cdb6f224d653bdd544ee0bcb05d\",\"name\":\"@example/memory-project-pack\",\"publisher_fingerprint\":\"e59aba440dbdcfead40e3951057f266b2319ba945125a5d551c369b8daa2423d\",\"range\":\"=1.1.0\",\"replaces\":{\"archive_sha256\":\"3f154d20a75db7a890d5e6d368c1b59e350ff906fae7534d880c6e4db621903a\",\"kind\":\"memory-profile\",\"manifest_sha256\":\"619b27639559fa39245c67b80fac25aea6c62b1b4e255f5ccc5166759586e910\",\"name\":\"@example/memory-project-pack\",\"version\":\"1.0.0\"},\"role\":\"project\",\"root\":true,\"root_certified\":false,\"trust\":\"first_contact\",\"version\":\"1.1.0\"}],\"plan_id\":\"install-review-v2:1d356b70fab0181b659e9f5130db9925f9b1f7a08968d638a0d1b57647f4a29a\",\"review\":\"compact/v2\"}}"
+  },
+  {
+    "active_packages": [
+      {
+        "archive_sha256": "3f154d20a75db7a890d5e6d368c1b59e350ff906fae7534d880c6e4db621903a",
+        "kind": "memory-profile",
+        "manifest_sha256": "619b27639559fa39245c67b80fac25aea6c62b1b4e255f5ccc5166759586e910",
+        "name": "@example/memory-project-pack",
+        "root": true,
+        "version": "1.0.0"
+      }
+    ],
+    "case": "update-added-task",
+    "outcome": "response",
+    "reply_bytes": "{\"result\":{\"card_section\":\"This project memory pack has 6 memory categories and 2 background maintenance tasks. It builds on @cortexkit/memory-base, which brings 5 of the categories and 1 of the tasks.\",\"ok\":true,\"package_asks\":[{\"asks\":true,\"package\":\"@example/memory-project-pack\",\"version\":\"1.1.0\"}]}}",
+    "request_bytes": "{\"method\":\"catalog_consumer.check\",\"params\":{\"connect_ref\":\"0123456789abcdef0123456789abcdef\",\"packages\":[{\"archive_sha256\":\"d7c3faa4e4017e15114de20294709c60fbd3a38921e82020084653fdd6fdbb73\",\"capabilities\":[],\"has_scripts\":false,\"kind\":\"memory-profile\",\"manifest_sha256\":\"b3db7d738068cda54b590ac949c79955d5e6127895a51881e25c952092007901\",\"name\":\"@example/memory-project-pack\",\"publisher_fingerprint\":\"e59aba440dbdcfead40e3951057f266b2319ba945125a5d551c369b8daa2423d\",\"range\":\"=1.1.0\",\"replaces\":{\"archive_sha256\":\"3f154d20a75db7a890d5e6d368c1b59e350ff906fae7534d880c6e4db621903a\",\"kind\":\"memory-profile\",\"manifest_sha256\":\"619b27639559fa39245c67b80fac25aea6c62b1b4e255f5ccc5166759586e910\",\"name\":\"@example/memory-project-pack\",\"version\":\"1.0.0\"},\"role\":\"project\",\"root\":true,\"root_certified\":false,\"trust\":\"first_contact\",\"version\":\"1.1.0\"}],\"plan_id\":\"install-review-v2:1d356b70fab0181b659e9f5130db9925f9b1f7a08968d638a0d1b57647f4a29a\",\"review\":\"compact/v2\"}}"
+  },
+  {
+    "active_packages": [],
+    "case": "first-install",
+    "outcome": "response",
+    "reply_bytes": "{\"result\":{\"card_section\":\"This project memory pack has 6 memory categories and 1 background maintenance task. It builds on @cortexkit/memory-base, which brings 5 of the categories and 1 of the tasks.\",\"ok\":true,\"package_asks\":[{\"asks\":true,\"package\":\"@example/memory-project-pack\",\"version\":\"1.1.0\"}]}}",
+    "request_bytes": "{\"method\":\"catalog_consumer.check\",\"params\":{\"connect_ref\":\"0123456789abcdef0123456789abcdef\",\"packages\":[{\"archive_sha256\":\"2f98aaa8fdad2d1973bc7780c9031061710b5a314dfebc017ebfd38a0a91211b\",\"capabilities\":[],\"has_scripts\":false,\"kind\":\"memory-profile\",\"manifest_sha256\":\"6b643427b2ae892232616b55ebc300d023828cdb6f224d653bdd544ee0bcb05d\",\"name\":\"@example/memory-project-pack\",\"publisher_fingerprint\":\"e59aba440dbdcfead40e3951057f266b2319ba945125a5d551c369b8daa2423d\",\"range\":\"=1.1.0\",\"role\":\"project\",\"root\":true,\"root_certified\":false,\"trust\":\"first_contact\",\"version\":\"1.1.0\"}],\"plan_id\":\"install-review-v2:1d356b70fab0181b659e9f5130db9925f9b1f7a08968d638a0d1b57647f4a29a\",\"review\":\"compact/v2\"}}"
+  },
+  {
+    "active_packages": [
+      {
+        "archive_sha256": "2f98aaa8fdad2d1973bc7780c9031061710b5a314dfebc017ebfd38a0a91211b",
+        "kind": "memory-profile",
+        "manifest_sha256": "6b643427b2ae892232616b55ebc300d023828cdb6f224d653bdd544ee0bcb05d",
+        "name": "@example/memory-project-pack",
+        "root": true,
+        "version": "1.1.0"
+      }
+    ],
+    "case": "replaces-mismatch",
+    "outcome": "response",
+    "reply_bytes": "{\"result\":{\"ok\":false,\"refusals\":[{\"package\":\"@example/memory-project-pack\",\"reason\":\"replaces_mismatch: the active memory pack does not match replaces by name, version, kind and both digests\"}]}}",
+    "request_bytes": "{\"method\":\"catalog_consumer.check\",\"params\":{\"connect_ref\":\"0123456789abcdef0123456789abcdef\",\"packages\":[{\"archive_sha256\":\"2f98aaa8fdad2d1973bc7780c9031061710b5a314dfebc017ebfd38a0a91211b\",\"capabilities\":[],\"has_scripts\":false,\"kind\":\"memory-profile\",\"manifest_sha256\":\"6b643427b2ae892232616b55ebc300d023828cdb6f224d653bdd544ee0bcb05d\",\"name\":\"@example/memory-project-pack\",\"publisher_fingerprint\":\"e59aba440dbdcfead40e3951057f266b2319ba945125a5d551c369b8daa2423d\",\"range\":\"=1.1.0\",\"replaces\":{\"archive_sha256\":\"3f154d20a75db7a890d5e6d368c1b59e350ff906fae7534d880c6e4db621903a\",\"kind\":\"memory-profile\",\"manifest_sha256\":\"619b27639559fa39245c67b80fac25aea6c62b1b4e255f5ccc5166759586e910\",\"name\":\"@example/memory-project-pack\",\"version\":\"1.0.0\"},\"role\":\"project\",\"root\":true,\"root_certified\":false,\"trust\":\"first_contact\",\"version\":\"1.1.0\"}],\"plan_id\":\"install-review-v2:1d356b70fab0181b659e9f5130db9925f9b1f7a08968d638a0d1b57647f4a29a\",\"review\":\"compact/v2\"}}"
+  },
+  {
+    "active_packages": [
+      {
+        "archive_sha256": "3f154d20a75db7a890d5e6d368c1b59e350ff906fae7534d880c6e4db621903a",
+        "kind": "memory-profile",
+        "manifest_sha256": "619b27639559fa39245c67b80fac25aea6c62b1b4e255f5ccc5166759586e910",
+        "name": "@example/memory-project-pack",
+        "root": true,
+        "version": "1.0.0"
+      }
+    ],
+    "case": "replaced-package-unavailable",
+    "outcome": "response",
+    "reply_bytes": "{\"result\":{\"ok\":false,\"refusals\":[{\"package\":\"@example/memory-project-pack\",\"reason\":\"replaced_package_unavailable: could not load the replaced memory pack\"}]}}",
+    "request_bytes": "{\"method\":\"catalog_consumer.check\",\"params\":{\"connect_ref\":\"0123456789abcdef0123456789abcdef\",\"packages\":[{\"archive_sha256\":\"2f98aaa8fdad2d1973bc7780c9031061710b5a314dfebc017ebfd38a0a91211b\",\"capabilities\":[],\"has_scripts\":false,\"kind\":\"memory-profile\",\"manifest_sha256\":\"6b643427b2ae892232616b55ebc300d023828cdb6f224d653bdd544ee0bcb05d\",\"name\":\"@example/memory-project-pack\",\"publisher_fingerprint\":\"e59aba440dbdcfead40e3951057f266b2319ba945125a5d551c369b8daa2423d\",\"range\":\"=1.1.0\",\"replaces\":{\"archive_sha256\":\"3f154d20a75db7a890d5e6d368c1b59e350ff906fae7534d880c6e4db621903a\",\"kind\":\"memory-profile\",\"manifest_sha256\":\"619b27639559fa39245c67b80fac25aea6c62b1b4e255f5ccc5166759586e910\",\"name\":\"@example/memory-project-pack\",\"version\":\"1.0.0\"},\"role\":\"project\",\"root\":true,\"root_certified\":false,\"trust\":\"first_contact\",\"version\":\"1.1.0\"}],\"plan_id\":\"install-review-v2:1d356b70fab0181b659e9f5130db9925f9b1f7a08968d638a0d1b57647f4a29a\",\"review\":\"compact/v2\"}}"
+  }
+]

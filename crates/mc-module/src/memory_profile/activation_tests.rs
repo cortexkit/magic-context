@@ -102,7 +102,7 @@ struct Script(Arc<ScriptState>);
 #[derive(Default)]
 struct ScriptState {
     exchanges: Mutex<VecDeque<Exchange>>,
-    pack: Mutex<Option<Built>>,
+    packs: Mutex<BTreeMap<String, Built>>,
     member_reads: AtomicUsize,
     completed: AtomicUsize,
     progress: Notify,
@@ -116,7 +116,11 @@ impl Script {
     }
 
     fn serve(&self, pack: Built) {
-        *self.0.pack.lock().unwrap() = Some(pack);
+        self.0
+            .packs
+            .lock()
+            .unwrap()
+            .insert(pack.pack.archive_sha256.clone(), pack);
     }
 
     async fn wait_for_calls(&self, n: usize) {
@@ -138,11 +142,10 @@ impl Script {
 
     fn member(&self, params: &Value) -> Reply {
         self.0.member_reads.fetch_add(1, Ordering::SeqCst);
-        let pack = self.0.pack.lock().unwrap();
-        let Some(pack) = pack.as_ref() else {
+        let packs = self.0.packs.lock().unwrap();
+        let Some(pack) = packs.get(params["archive_sha256"].as_str().unwrap()) else {
             return refusal("manifest_not_served", None);
         };
-        assert_eq!(params["archive_sha256"], pack.pack.archive_sha256);
         let file = &pack.files[params["path"].as_str().unwrap()];
         assert!(params.get("offset").is_none());
         result(
@@ -214,6 +217,44 @@ async fn poll(script: &Script, state: &mut State, loader: &Arc<Loader>) -> bool 
             &Arc::new(EntorhinalPacks::new(Arc::new(script.clone()))),
         )
         .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn catalog_check_rereads_active_generation_even_if_the_replacement_is_held() {
+    let old = legal(|_| {});
+    let new = legal(|env| env["version"] = json!("1.1.0"));
+    let script = Script::new([
+        active(json!([pack_entry(&old)])),
+        Exchange(
+            READ_BYTES.into(),
+            result(json!({
+                "active": generation("active", json!([pack_entry(&new)])),
+                "ready": [generation("ready", json!([pack_entry(&old)]))],
+                "locked": [pack_entry(&old)],
+            })),
+        ),
+    ]);
+    script.serve(old.clone());
+    script.serve(new.clone());
+    let module = Module::new(script.clone(), Settings::default(), None, None);
+    let mut entry = pack_entry(&new);
+    entry["replaces"] = pack_entry(&old);
+    let params = json!({"plan_id": "test", "packages": [entry]});
+    let accepted = module
+        .catalog_consumer(consumer::CHECK, params.clone())
+        .await
+        .unwrap();
+    assert_eq!(accepted["package_asks"][0]["asks"], false, "{accepted}");
+    let refused = module
+        .catalog_consumer(consumer::CHECK, params)
+        .await
+        .unwrap();
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(refused["refusals"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("replaces_mismatch: "));
+    script.finished();
 }
 
 #[tokio::test]

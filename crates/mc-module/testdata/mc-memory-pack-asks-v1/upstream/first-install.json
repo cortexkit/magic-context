@@ -1,0 +1,3 @@
+[
+  {"request_bytes":"{\"method\":\"catalog_consumer.check\",\"params\":{\"connect_ref\":\"0123456789abcdef0123456789abcdef\",\"packages\":[{\"archive_sha256\":\"c7c6af34674a0ffbe34143d53403ea066e05778da9593a8ec6ff1e7ccb03f662\",\"capabilities\":[],\"has_scripts\":false,\"kind\":\"plugin\",\"manifest_sha256\":\"2bab94e38e6cb54c6d33f0d7265f7af151b3bb1815613fd7d218014a39e322d9\",\"name\":\"@cortexkit/plugin-base-skills\",\"publisher_fingerprint\":\"137af88167ddd3e764d8e0772c4c6fe5a9f0ce5ecc0eb891e2cc05b13b9d1b1b\",\"range\":\"=1.0.0\",\"root\":true,\"root_certified\":true,\"trust\":\"trusted\",\"version\":\"1.0.0\"}],\"plan_id\":\"install-review-v2:372cfd0aff7dabd95914dbfcdfd0b631f1493e788b51b74d2c97e5db39cab348\",\"review\":\"compact/v2\"}}"}
+]

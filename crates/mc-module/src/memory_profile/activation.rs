@@ -179,6 +179,17 @@ async fn read(client: &impl RunnerClient) -> Result<Snapshot, CallError> {
     Ok(snapshot)
 }
 
+/// A fresh read of what this computer is using, not what is selected or ready.
+pub(crate) async fn active_packages(client: &impl RunnerClient) -> Option<Vec<Package>> {
+    let snapshot = read(client).await.ok()?;
+    Some(
+        snapshot
+            .active
+            .map(|generation| generation.closure)
+            .unwrap_or_default(),
+    )
+}
+
 #[derive(Default)]
 struct Progress {
     done: bool,
@@ -230,7 +241,7 @@ impl State {
             let packages: Vec<_> = generation
                 .closure
                 .into_iter()
-                .filter(|p| p.kind == KIND)
+                .filter(|p| p.pin.kind == KIND)
                 .collect();
             if !empty && packages.is_empty() {
                 continue;
