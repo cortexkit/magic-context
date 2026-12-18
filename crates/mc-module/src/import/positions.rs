@@ -176,7 +176,7 @@ impl History {
             .iter()
             .filter_map(|(_, _, row)| row.and_then(|row| rows[row].entry));
         let first = entries.next()?;
-        let last = entries.last().unwrap_or(first);
+        let last = entries.next_back().unwrap_or(first);
         Some((first as i64, last as i64))
     }
 }
@@ -332,9 +332,10 @@ pub(super) fn plan<'a>(
             positions.summaries_left_out += delete_trailing(&transaction, &summaries)?;
             continue;
         }
-        // An OpenCode 2 chat whose only ordinals are notes or the search
-        // watermark still needs its recorded history mapped: where 0.49's
-        // numbering differs from the list's, the raw ordinal names another row.
+        // An OpenCode 2 chat with no summaries or tags can still hold bare
+        // ordinals (a session note's anchor, the search indexer's progress).
+        // Where 0.49's recorded numbering differs from the list's, the raw
+        // ordinal names another row, so its recorded history is mapped too.
         if summaries.is_empty()
             && !has_tags(&transaction, &source.session, harness)?
             && !(harness == "opencode2"

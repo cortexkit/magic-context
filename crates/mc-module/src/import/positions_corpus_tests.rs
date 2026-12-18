@@ -11,7 +11,8 @@ use serde_json::json;
 
 const SESSION: &str = "ses_331acff95fferWZOYF1pG0cjOn";
 
-/// OpenCode 2 rows the runner lists without an entry (THALAMUS's mapper).
+/// OpenCode 2 rows the runner lists without an entry (the runner's OpenCode 2
+/// message mapper gives them none).
 const NO_ENTRY: [&str; 3] = ["compaction", "idle", "agent-switched"];
 
 #[test]
