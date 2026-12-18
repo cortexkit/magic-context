@@ -540,13 +540,19 @@ describe("dream-timer startup is fail-open at the index.ts call site (static)", 
 describe("dream-timer message-history maintenance (static)", () => {
     const source = readFileSync(join(import.meta.dir, "dream-timer.ts"), "utf8");
 
-    test("runs durable explicit-deletion cleanup retries from the global tick", () => {
+    test("runs durable explicit-deletion cleanup retries and Pi served-array sweep from the global tick", () => {
         const tick = source.slice(
             source.indexOf("function runTick("),
             source.indexOf("function startupJitterMs("),
         );
         expect(tick).toContain("runMessageHistoryMaintenance(db)");
         expect(tick).toContain("retryPendingSessionCleanups(db)");
+        const maintenance = source.slice(
+            source.indexOf("async function runMessageHistoryMaintenance("),
+            source.indexOf("async function runMessageHistoryMaintenance(") + 400,
+        );
+        expect(maintenance).toContain("sweepTokenCountSidecars()");
+        expect(maintenance).toContain("sweepPiServedArrayFiles(db)");
     });
 });
 

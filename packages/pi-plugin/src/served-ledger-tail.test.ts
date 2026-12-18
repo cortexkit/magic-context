@@ -226,36 +226,45 @@ test("torn delayed digest cannot authorize replay of an older request", async ()
 	});
 });
 
-for (const kind of ["identity", "digest"] as const) {
-	test(`middle ${kind} corruption is a named recoverable refusal even with a committed envelope`, async () => {
-		await fixture(({ db, sessionId }) => {
-			ledger.capturePiServedArray(sessionId, [], { servedTagNumbers: [3] });
-			ledger.flushPiServedArrayLedger();
-			ledger.clearPiServedArraySession(sessionId);
-			publishPiServedNumbers(db, sessionId, [3, 9]);
-			const file =
-				kind === "identity"
-					? ledger.getPiServedTagNumbersPath(sessionId)
-					: ledger.getPiServedArrayLedgerPath(sessionId);
-			const row = readFileSync(file);
-			writeFileSync(
-				file,
-				Buffer.concat([row, Buffer.from("\0invalid\n"), row]),
-			);
-			const read = () =>
-				kind === "identity"
-					? ledger.getPiServedTagNumbers(sessionId, undefined, db)
-					: ledger.getPiLastServedDigest(sessionId);
-			expect(read).toThrow(PiServedEnvelopeUnavailable);
-			expect(read).toThrow("Corrupt Pi served ledger JSON record");
-			try {
-				read();
-			} catch (error) {
-				expect((error as Error).cause).toBeInstanceOf(SyntaxError);
-			}
-		});
+test("middle identity corruption is a named recoverable refusal even with a committed envelope", async () => {
+	await fixture(({ db, sessionId }) => {
+		ledger.capturePiServedArray(sessionId, [], { servedTagNumbers: [3] });
+		ledger.flushPiServedArrayLedger();
+		ledger.clearPiServedArraySession(sessionId);
+		publishPiServedNumbers(db, sessionId, [3, 9]);
+		const file = ledger.getPiServedTagNumbersPath(sessionId);
+		const row = readFileSync(file);
+		writeFileSync(file, Buffer.concat([row, Buffer.from("\0invalid\n"), row]));
+		const read = () => ledger.getPiServedTagNumbers(sessionId, undefined, db);
+		expect(read).toThrow(PiServedEnvelopeUnavailable);
+		expect(read).toThrow("Corrupt Pi served ledger JSON record");
+		try {
+			read();
+		} catch (error) {
+			expect((error as Error).cause).toBeInstanceOf(SyntaxError);
+		}
 	});
-}
+});
+
+test("tail digest corruption is a named recoverable refusal even with a committed envelope", async () => {
+	await fixture(({ db, sessionId }) => {
+		ledger.capturePiServedArray(sessionId, [], { servedTagNumbers: [3] });
+		ledger.flushPiServedArrayLedger();
+		ledger.clearPiServedArraySession(sessionId);
+		publishPiServedNumbers(db, sessionId, [3, 9]);
+		const file = ledger.getPiServedArrayLedgerPath(sessionId);
+		const row = readFileSync(file);
+		writeFileSync(file, Buffer.concat([row, Buffer.from("\0invalid\n")]));
+		const read = () => ledger.getPiLastServedDigest(sessionId);
+		expect(read).toThrow(PiServedEnvelopeUnavailable);
+		expect(read).toThrow("Corrupt Pi served ledger JSON record");
+		try {
+			read();
+		} catch (error) {
+			expect((error as Error).cause).toBeInstanceOf(SyntaxError);
+		}
+	});
+});
 
 test("persistent fallback failure names its cause without busy or resend advice", async () => {
 	await fixture(async ({ turn, notices, failWith, refusals }) => {

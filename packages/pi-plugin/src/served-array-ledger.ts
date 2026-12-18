@@ -9,11 +9,20 @@ import {
 	statSync,
 } from "node:fs";
 import * as path from "node:path";
+import {
+	getPiServedArrayBodiesFilePath,
+	getPiServedArrayDigestsFilePath,
+	getPiServedTagNumbersFilePath,
+	PI_SERVED_ARRAY_DIGESTS_DIR,
+	registerPiServedSessionRemovalHook,
+	withPiServedDigestMutex,
+} from "@magic-context/core/features/magic-context/pi-served-array-files";
 import { BoundedSessionMap } from "@magic-context/core/shared/bounded-session-map";
 import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path";
 import { log } from "@magic-context/core/shared/logger";
 import {
 	ensureStorageDirectorySync,
+	writeStorageFileAtomicSync,
 	writeStorageFileSync,
 } from "@magic-context/core/shared/storage-permissions";
 import { PiContextSupersededError } from "./pi-context-budget";
@@ -26,9 +35,9 @@ import {
 export const PI_SERVED_ARRAY_TAIL_MESSAGES = 40;
 export const PI_SERVED_ARRAY_BODY_CAPTURE_ENV =
 	"MAGIC_CONTEXT_PI_SERVED_BODY_CAPTURE";
-const LEDGER_DIRECTORY = "pi-served-array-digests";
-const BODY_DIRECTORY = "pi-served-array-bodies";
-const IDENTITY_DIRECTORY = "pi-served-tag-numbers";
+export const PI_SERVED_DIGEST_MAX_BYTES = 1024 * 1024;
+export const PI_SERVED_DIGEST_RETAIN_RECORDS = 256;
+const TAIL_READ_CHUNK_BYTES = 16 * 1024;
 const FLUSH_DELAY_MS = 25;
 const zeroTailWarnings = new BoundedSessionMap<Set<string>>(1000);
 
@@ -309,6 +318,136 @@ export function getPiServedTagNumbers(
 	return numbers;
 }
 
+function readLastLedgerLineFromTail(
+	filePath: string,
+	sessionId: string,
+): { lastLine: string | undefined; torn: boolean } {
+	let fd: number;
+	try {
+		fd = openSync(filePath, "r");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT")
+			return { lastLine: undefined, torn: false };
+		throw new PiServedEnvelopeUnavailable(
+			`Pi served ledger unreadable: ${filePath}`,
+			{ cause: error },
+		);
+	}
+	try {
+		const totalSize = fstatSync(fd).size;
+		if (totalSize === 0) return { lastLine: undefined, torn: false };
+
+		// Walk backward from EOF in bounded chunks:
+		// 1) Skip a zero-only suffix only if it sits on a record boundary (EOF or '\n').
+		// 2) Confirm the effective tail ends with '\n'; otherwise it is a torn tail.
+		// 3) Read backward from that final '\n' to find the last non-whitespace line.
+		let end = totalSize;
+		let zeroCount = 0;
+		const probe = Buffer.alloc(Math.min(totalSize, TAIL_READ_CHUNK_BYTES));
+		while (end > 0) {
+			const start = Math.max(0, end - probe.length);
+			const len = end - start;
+			const count = readSync(fd, probe, 0, len, start);
+			if (count !== len) {
+				throw new PiServedEnvelopeUnavailable(
+					`Pi served ledger changed during read: ${filePath}`,
+				);
+			}
+			let idx = count - 1;
+			while (idx >= 0 && probe[idx] === 0) {
+				idx--;
+				zeroCount++;
+			}
+			if (idx >= 0) {
+				end = start + idx + 1;
+				break;
+			}
+			end = start;
+		}
+
+		// Determine if the stripped zero suffix was on a valid record boundary.
+		let effectiveEnd = totalSize;
+		if (zeroCount > 0) {
+			let boundaryByte: number | undefined;
+			if (end > 0) {
+				const one = Buffer.alloc(1);
+				if (readSync(fd, one, 0, 1, end - 1) === 1) boundaryByte = one[0];
+			}
+			if (end === 0 || boundaryByte === 10) {
+				noteZeroTail(sessionId, filePath, totalSize, zeroCount);
+				effectiveEnd = end;
+			}
+		}
+
+		if (effectiveEnd === 0) return { lastLine: undefined, torn: false };
+
+		const lastByte = Buffer.alloc(1);
+		if (readSync(fd, lastByte, 0, 1, effectiveEnd - 1) !== 1) {
+			throw new PiServedEnvelopeUnavailable(
+				`Pi served ledger changed during read: ${filePath}`,
+			);
+		}
+		if (lastByte[0] !== 10) {
+			// Digests flush after dispatch. A partially written trailing row cannot
+			// authorize replay of an older complete digest.
+			return { lastLine: undefined, torn: true };
+		}
+
+		// Walk backward from effectiveEnd - 1 to locate the last non-blank complete line.
+		let cursor = effectiveEnd - 1; // points at the trailing '\n'
+		let trailingChunks: Buffer[] = [];
+		while (cursor > 0) {
+			const start = Math.max(0, cursor - probe.length);
+			const len = cursor - start;
+			const chunk = Buffer.allocUnsafe(len);
+			const count = readSync(fd, chunk, 0, len, start);
+			if (count !== len) {
+				throw new PiServedEnvelopeUnavailable(
+					`Pi served ledger changed during read: ${filePath}`,
+				);
+			}
+			// Scan backward through newline-delimited segments inside this chunk.
+			let segEnd = len;
+			while (segEnd > 0) {
+				const nl = chunk.lastIndexOf(10, segEnd - 1);
+				if (nl >= 0) {
+					const segment = chunk.subarray(nl + 1, segEnd);
+					const fullLine =
+						trailingChunks.length > 0
+							? Buffer.concat([segment, ...trailingChunks]).toString("utf8")
+							: segment.toString("utf8");
+					trailingChunks = [];
+					if (fullLine.trim()) {
+						return { lastLine: fullLine, torn: false };
+					}
+					segEnd = nl;
+				} else {
+					trailingChunks.unshift(chunk.subarray(0, segEnd));
+					break;
+				}
+			}
+			cursor = start;
+		}
+		if (trailingChunks.length > 0) {
+			const fullLine = Buffer.concat(trailingChunks).toString("utf8");
+			if (fullLine.trim()) return { lastLine: fullLine, torn: false };
+		}
+		return { lastLine: undefined, torn: false };
+	} catch (error) {
+		if (error instanceof PiServedEnvelopeUnavailable) throw error;
+		throw new PiServedEnvelopeUnavailable(
+			`Pi served ledger unreadable: ${filePath}`,
+			{ cause: error },
+		);
+	} finally {
+		try {
+			closeSync(fd);
+		} catch {
+			// Do not mask an earlier read error.
+		}
+	}
+}
+
 export function getPiLastServedDigest(
 	sessionId: string,
 	storageDir = getMagicContextStorageDir(),
@@ -316,33 +455,29 @@ export function getPiLastServedDigest(
 	const previous = previousBySession.get(sessionId);
 	if (previous) return previous.digest;
 	const filePath = getPiServedArrayLedgerPath(sessionId, storageDir);
-	const { lines, torn } = readLedgerLines(filePath, sessionId);
-	let digest: string | undefined;
-	for (const line of lines) {
-		if (!line.trim()) continue;
-		const last = parseLedgerRow(line, filePath);
-		if (
-			last.version !== 1 ||
-			last.session_id !== sessionId ||
-			typeof last.sha256 !== "string" ||
-			!/^[a-f0-9]{64}$/.test(last.sha256) ||
-			!Number.isSafeInteger(last.sequence) ||
-			Number(last.sequence) < 1 ||
-			!Number.isSafeInteger(last.message_count) ||
-			Number(last.message_count) < 0
-		)
-			throw new PiServedEnvelopeUnavailable(
-				`Invalid Pi served digest record: ${filePath}`,
-			);
-		digest = last.sha256;
-	}
+	const { lastLine, torn } = readLastLedgerLineFromTail(filePath, sessionId);
 	// Digests flush after dispatch. An older complete digest cannot prove the
 	// bytes of a possibly served, partially written newer request.
 	if (torn)
 		throw new PiServedEnvelopeUnavailable(
 			"Torn Pi served digest tail; exact-byte replay evidence unavailable",
 		);
-	return digest;
+	if (lastLine === undefined) return undefined;
+	const last = parseLedgerRow(lastLine, filePath);
+	if (
+		last.version !== 1 ||
+		last.session_id !== sessionId ||
+		typeof last.sha256 !== "string" ||
+		!/^[a-f0-9]{64}$/.test(last.sha256) ||
+		!Number.isSafeInteger(last.sequence) ||
+		Number(last.sequence) < 1 ||
+		!Number.isSafeInteger(last.message_count) ||
+		Number(last.message_count) < 0
+	)
+		throw new PiServedEnvelopeUnavailable(
+			`Invalid Pi served digest record: ${filePath}`,
+		);
+	return last.sha256;
 }
 
 /** Keep returned bytes as identity evidence even when a changed input shape prevents replay. */
@@ -375,42 +510,25 @@ function sha256(value: string): string {
 	return createHash("sha256").update(value).digest("hex");
 }
 
-function safeSessionFileStem(sessionId: string): string {
-	const readable = sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 96);
-	return `${readable || "session"}-${sha256(sessionId).slice(0, 12)}`;
-}
-
 export function getPiServedArrayLedgerPath(
 	sessionId: string,
 	storageDir = getMagicContextStorageDir(),
 ): string {
-	return path.join(
-		storageDir,
-		LEDGER_DIRECTORY,
-		`${safeSessionFileStem(sessionId)}.jsonl`,
-	);
+	return getPiServedArrayDigestsFilePath(sessionId, storageDir);
 }
 
 export function getPiServedArrayBodyPath(
 	sessionId: string,
 	storageDir = getMagicContextStorageDir(),
 ): string {
-	return path.join(
-		storageDir,
-		BODY_DIRECTORY,
-		`${safeSessionFileStem(sessionId)}.jsonl`,
-	);
+	return getPiServedArrayBodiesFilePath(sessionId, storageDir);
 }
 
 export function getPiServedTagNumbersPath(
 	sessionId: string,
 	storageDir = getMagicContextStorageDir(),
 ): string {
-	return path.join(
-		storageDir,
-		IDENTITY_DIRECTORY,
-		`${safeSessionFileStem(sessionId)}.jsonl`,
-	);
+	return getPiServedTagNumbersFilePath(sessionId, storageDir);
 }
 
 function fullBodyCaptureEnabled(): boolean {
@@ -471,14 +589,51 @@ function recordWriteFailure(error: unknown): void {
 	}
 }
 
+function isDigestLedgerPath(filePath: string): boolean {
+	return path.basename(path.dirname(filePath)) === PI_SERVED_ARRAY_DIGESTS_DIR;
+}
+
+function compactDigestLedgerIfOversized(filePath: string): void {
+	if (!isDigestLedgerPath(filePath)) return;
+	let size: number;
+	try {
+		size = statSync(filePath).size;
+	} catch {
+		return;
+	}
+	if (size <= PI_SERVED_DIGEST_MAX_BYTES) return;
+	const bytes = readFileSync(filePath);
+	const boundary = bytes.lastIndexOf(10) + 1;
+	if (boundary !== bytes.length) return;
+	const records = bytes
+		.subarray(0, boundary)
+		.toString("utf8")
+		.split("\n")
+		.filter((line) => line.trim().length > 0);
+	// If the file already has <= 256 records (e.g. abnormally wide rows), skip
+	// rewriting on every subsequent append; only compact when trimming drops rows.
+	if (records.length <= PI_SERVED_DIGEST_RETAIN_RECORDS) return;
+	const retained = records.slice(-PI_SERVED_DIGEST_RETAIN_RECORDS);
+	const content = retained.length > 0 ? `${retained.join("\n")}\n` : "";
+	writeStorageFileAtomicSync(filePath, content);
+}
+
 function appendPendingLines(filePath: string, lines: string[]): void {
 	try {
 		ensureStorageDirectorySync(path.dirname(filePath));
-		repairZeroTail(filePath);
-		writeStorageFileSync(filePath, lines.join(""), {
-			encoding: "utf8",
-			flag: "a",
-		});
+		const write = () => {
+			repairZeroTail(filePath);
+			writeStorageFileSync(filePath, lines.join(""), {
+				encoding: "utf8",
+				flag: "a",
+			});
+			compactDigestLedgerIfOversized(filePath);
+		};
+		if (isDigestLedgerPath(filePath)) {
+			withPiServedDigestMutex(filePath, write);
+		} else {
+			write();
+		}
 	} catch (error) {
 		recordWriteFailure(error);
 	}
@@ -679,6 +834,15 @@ export const __test = {
 		zeroTailWarnings.clear();
 	},
 };
+
+registerPiServedSessionRemovalHook((sessionId, storageDir, options) => {
+	clearPiServedArraySession(sessionId);
+	pendingLinesByPath.delete(getPiServedArrayLedgerPath(sessionId, storageDir));
+	pendingLinesByPath.delete(getPiServedArrayBodyPath(sessionId, storageDir));
+	if (options.removeTagNumbers) {
+		pendingLinesByPath.delete(getPiServedTagNumbersPath(sessionId, storageDir));
+	}
+});
 
 process.once("beforeExit", flushPiServedArrayLedger);
 
