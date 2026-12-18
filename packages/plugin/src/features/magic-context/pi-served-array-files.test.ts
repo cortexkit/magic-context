@@ -283,6 +283,122 @@ describe("Pi served-array file retention (#1148)", () => {
         });
     });
 
+    test("re-checks lkg_slots per session right before unlink when another SQLite connection commits a slot mid-sweep", async () => {
+        await withStorageFixture(async ({ db, storageDir }) => {
+            const now = Date.parse("2026-12-18T12:00:00Z");
+            const expiredTime = new Date(now - PI_SERVED_ARRAY_RETENTION_MS - 60_000);
+            const early = createAllThreePiServedFiles("aaa-early-stale", storageDir);
+            const late = createAllThreePiServedFiles("zzz-late-slot", storageDir);
+            // Also test a session ID containing characters sanitized in the filename so
+            // resolveLedgerSessionId exercises its JSONL header read path.
+            const sanitizedId = "pi/session:with spaces";
+            const sanitized = createAllThreePiServedFiles(sanitizedId, storageDir);
+            writeFileSync(
+                sanitized.digest,
+                `${JSON.stringify({ version: 1, session_id: sanitizedId })}\n`,
+                { mode: 0o600 },
+            );
+            writeFileSync(
+                sanitized.body,
+                `${JSON.stringify({ version: 1, session_id: sanitizedId })}\n`,
+                { mode: 0o600 },
+            );
+
+            for (const f of [early, late, sanitized]) {
+                utimesSync(f.digest, expiredTime, expiredTime);
+                utimesSync(f.body, expiredTime, expiredTime);
+            }
+
+            const peerDb = new Database(join(storageDir, "context.db"));
+            let yields = 0;
+            let fullTableReads = 0;
+            let pointSlotChecks = 0;
+            const originalPrepare = db.prepare.bind(db);
+            const prepareSpy = spyOn(db, "prepare").mockImplementation(((sql: string) => {
+                const trimmed = sql.trim();
+                if (trimmed === "SELECT session_id FROM lkg_slots") fullTableReads++;
+                if (trimmed === "SELECT 1 FROM lkg_slots WHERE session_id = ?") pointSlotChecks++;
+                return originalPrepare(sql);
+            }) as typeof db.prepare);
+
+            try {
+                const result = await sweepPiServedArrayFiles(db, now, storageDir, {
+                    batchSize: 1,
+                    yieldFn: async () => {
+                        yields++;
+                        if (yields === 1) {
+                            // Another process commits lkg_slots rows after the initial sweep snapshot.
+                            insertLkgSlot(peerDb, "zzz-late-slot", now);
+                            insertLkgSlot(peerDb, sanitizedId, now);
+                        }
+                        await Promise.resolve();
+                    },
+                });
+                expect(result).toEqual({ removedDigests: 1, removedBodies: 1 });
+                expect(fullTableReads).toBe(1);
+                expect(pointSlotChecks).toBe(1);
+                expect(existsSync(early.digest)).toBe(false);
+                expect(existsSync(early.body)).toBe(false);
+                expect(existsSync(late.digest)).toBe(true);
+                expect(existsSync(late.body)).toBe(true);
+                expect(existsSync(sanitized.digest)).toBe(true);
+                expect(existsSync(sanitized.body)).toBe(true);
+            } finally {
+                prepareSpy.mockRestore();
+                peerDb.close();
+            }
+        });
+    });
+
+    test("capped sweep carries cursor across ticks past kept fresh digests to reach stale bodies", async () => {
+        await withStorageFixture(async ({ db, storageDir }) => {
+            const now = Date.parse("2026-12-18T12:00:00Z");
+            const expiredTime = new Date(now - PI_SERVED_ARRAY_RETENTION_MS - 60_000);
+            const freshTime = new Date(now - 60_000);
+
+            // Fresh digest without an lkg_slots row stays in place across ticks;
+            // stale body comes after digests and must still be reached with cap = 1.
+            const freshDigestOnly = createAllThreePiServedFiles("aaa-fresh-keeper", storageDir);
+            utimesSync(freshDigestOnly.digest, freshTime, freshTime);
+            utimesSync(freshDigestOnly.body, freshTime, freshTime);
+
+            const staleTarget = createAllThreePiServedFiles("zzz-stale-target", storageDir);
+            utimesSync(staleTarget.digest, freshTime, freshTime);
+            utimesSync(staleTarget.body, expiredTime, expiredTime);
+
+            // Candidates in sorted order:
+            //   digests: aaa-fresh-keeper, zzz-stale-target
+            //   bodies:  aaa-fresh-keeper, zzz-stale-target
+            // With maxFilesPerTick = 1, ticks 1-3 inspect kept fresh files, tick 4 removes stale body.
+            const t1 = await sweepPiServedArrayFiles(db, now, storageDir, {
+                maxFilesPerTick: 1,
+                yieldFn: () => Promise.resolve(),
+            });
+            const t2 = await sweepPiServedArrayFiles(db, now, storageDir, {
+                maxFilesPerTick: 1,
+                yieldFn: () => Promise.resolve(),
+            });
+            const t3 = await sweepPiServedArrayFiles(db, now, storageDir, {
+                maxFilesPerTick: 1,
+                yieldFn: () => Promise.resolve(),
+            });
+            const t4 = await sweepPiServedArrayFiles(db, now, storageDir, {
+                maxFilesPerTick: 1,
+                yieldFn: () => Promise.resolve(),
+            });
+
+            expect(t1).toEqual({ removedDigests: 0, removedBodies: 0 });
+            expect(t2).toEqual({ removedDigests: 0, removedBodies: 0 });
+            expect(t3).toEqual({ removedDigests: 0, removedBodies: 0 });
+            expect(t4).toEqual({ removedDigests: 0, removedBodies: 1 });
+
+            expect(existsSync(freshDigestOnly.digest)).toBe(true);
+            expect(existsSync(freshDigestOnly.body)).toBe(true);
+            expect(existsSync(staleTarget.digest)).toBe(true);
+            expect(existsSync(staleTarget.body)).toBe(false);
+        });
+    });
+
     test("body sweep skips unlinking when a fresh append lands between initial stale check and final unlink", async () => {
         await withStorageFixture(async ({ db, storageDir }) => {
             const now = Date.parse("2026-12-18T12:00:00Z");
@@ -313,6 +429,39 @@ describe("Pi served-array file retention (#1148)", () => {
                 expect(result.removedBodies).toBe(0);
                 expect(existsSync(files.body)).toBe(true);
                 expect(readFileSync(files.body, "utf8")).toContain('"fresh":true');
+            } finally {
+                racing.mockRestore();
+            }
+        });
+    });
+
+    test("body sweep rename-aside restores the file if an append lands on the inode between pre-rename stat and post-rename check", async () => {
+        await withStorageFixture(async ({ db, storageDir }) => {
+            const now = Date.parse("2026-12-18T12:00:00Z");
+            const expiredTime = new Date(now - PI_SERVED_ARRAY_RETENTION_MS - 60_000);
+            const files = createAllThreePiServedFiles("ses-body-rename-race", storageDir);
+            utimesSync(files.body, expiredTime, expiredTime);
+            utimesSync(files.digest, new Date(now), new Date(now));
+
+            const originalRename = fs.renameSync;
+            const racing = spyOn(fs, "renameSync").mockImplementation(((
+                oldPath: fs.PathLike,
+                newPath: fs.PathLike,
+            ) => {
+                originalRename(oldPath, newPath);
+                if (String(oldPath) === files.body) {
+                    // Simulate a writer that already opened the old inode finishing its append.
+                    appendFileSync(String(newPath), '{"version":1,"inFlight":true}\n');
+                }
+            }) as typeof fs.renameSync);
+
+            try {
+                const result = await sweepPiServedArrayFiles(db, now, storageDir, {
+                    yieldFn: () => Promise.resolve(),
+                });
+                expect(result.removedBodies).toBe(0);
+                expect(existsSync(files.body)).toBe(true);
+                expect(readFileSync(files.body, "utf8")).toContain('"inFlight":true');
             } finally {
                 racing.mockRestore();
             }

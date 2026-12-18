@@ -1,5 +1,15 @@
-import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, rmdirSync, unlinkSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import {
+    closeSync,
+    linkSync,
+    lstatSync,
+    openSync,
+    readdirSync,
+    readSync,
+    renameSync,
+    rmdirSync,
+    unlinkSync,
+} from "node:fs";
 import * as path from "node:path";
 import { drainBackgroundBatches } from "../../shared/background-batch-drain";
 import { getMagicContextStorageDir } from "../../shared/data-path";
@@ -16,7 +26,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const SWEEP_BATCH_SIZE = 32;
 /** Cap files inspected per maintenance tick so large backlogs finish across ticks without stalling Pi. */
 export const PI_SERVED_SWEEP_MAX_FILES_PER_TICK = 256;
-const SESSION_STEM_FILE = /^[A-Za-z0-9._-]+-[a-f0-9]{12}\.jsonl$/;
+const SESSION_ID_HEADER_BYTES = 4096;
+const SESSION_STEM_FILE = /^([A-Za-z0-9._-]+)-([a-f0-9]{12})\.jsonl$/;
 const ATOMIC_TEMP_FILE = /^[A-Za-z0-9._-]+-[a-f0-9]{12}\.jsonl\.[1-9]\d*\.[a-f0-9]{12}\.tmp$/;
 
 export function piServedSessionFileStem(sessionId: string): string {
@@ -110,15 +121,19 @@ interface StaleFileSnapshot {
 }
 
 /**
- * Unlink a stale file only after verifying right before `unlinkSync` that its
+ * Unlink a stale file only after verifying right before removal that its
  * `mtimeMs`, `size`, `ino`, and age have not changed since the earlier check.
- * Prevents deleting a file that received a fresh append between the initial stat
- * and the unlink.
+ * When `renameAside` is true (used for unmutexed body files, whose writer opens
+ * by path on each append), the stale file is renamed to a unique sibling temp
+ * path first and re-checked before unlinking so a fresh append opening the
+ * original path after rename is never lost and an append to the open inode
+ * before rename is restored rather than deleted.
  */
 function removeUnchangedStaleFile(
     filePath: string,
     expected: StaleFileSnapshot,
     now: number,
+    renameAside: boolean,
 ): boolean {
     try {
         const current = lstatSync(filePath);
@@ -131,8 +146,35 @@ function removeUnchangedStaleFile(
         ) {
             return false;
         }
-        unlinkSync(filePath);
-        return true;
+        if (!renameAside) {
+            unlinkSync(filePath);
+            return true;
+        }
+        const stagedPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+        renameSync(filePath, stagedPath);
+        try {
+            const staged = lstatSync(stagedPath);
+            if (
+                !staged.isFile() ||
+                staged.isSymbolicLink() ||
+                now - staged.mtimeMs <= PI_SERVED_ARRAY_RETENTION_MS ||
+                staged.mtimeMs !== expected.mtimeMs ||
+                staged.size !== expected.size ||
+                staged.ino !== expected.ino
+            ) {
+                try {
+                    linkSync(stagedPath, filePath);
+                    unlinkSync(stagedPath);
+                } catch {
+                    // A new file was already created at `filePath`; leave `stagedPath` intact.
+                }
+                return false;
+            }
+            unlinkSync(stagedPath);
+            return true;
+        } catch {
+            return false;
+        }
     } catch {
         return false;
     }
@@ -219,10 +261,61 @@ function loadActiveLkgSessionStems(db: Database): Set<string> | null {
     }
 }
 
-let lastSweep: { directory: string; at: number } | undefined;
+/**
+ * Resolve the exact `session_id` for a ledger filename so we can run a single-row
+ * `SELECT 1 FROM lkg_slots WHERE session_id = ?` lookup before deleting.
+ * Fast path verifies the readable filename prefix against its SHA-256 suffix
+ * without reading the file; slow path reads the leading header bytes for long
+ * or sanitized session IDs.
+ */
+function resolveLedgerSessionId(entry: string, filePath: string): string | null {
+    const match = SESSION_STEM_FILE.exec(entry);
+    if (!match) return null;
+    const readable = match[1];
+    if (readable && `${piServedSessionFileStem(readable)}.jsonl` === entry) {
+        return readable;
+    }
+    let fd: number | undefined;
+    try {
+        fd = openSync(filePath, "r");
+        const buf = Buffer.allocUnsafe(SESSION_ID_HEADER_BYTES);
+        const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+        if (bytesRead <= 0) return null;
+        const head = buf.subarray(0, bytesRead).toString("utf8");
+        const idMatch = /"session_id"\s*:\s*("(?:\\.|[^"\\])*")/.exec(head);
+        if (!idMatch?.[1]) return null;
+        const parsed = JSON.parse(idMatch[1]) as unknown;
+        if (typeof parsed === "string" && `${piServedSessionFileStem(parsed)}.jsonl` === entry) {
+            return parsed;
+        }
+        return null;
+    } catch {
+        return null;
+    } finally {
+        if (fd !== undefined) {
+            try {
+                closeSync(fd);
+            } catch {
+                // Ignore close error on read-only probe.
+            }
+        }
+    }
+}
+
+interface SweepCursor {
+    readonly dirIndex: 0 | 1;
+    readonly afterEntry: string;
+}
+
+interface SweepState {
+    lastCompletedAt?: number;
+    cursor?: SweepCursor;
+}
+
+const sweepStateByDir = new Map<string, SweepState>();
 
 export function resetPiServedArraySweepThrottleForTests(): void {
-    lastSweep = undefined;
+    sweepStateByDir.clear();
 }
 
 export interface SweepPiServedArrayOptions {
@@ -232,6 +325,11 @@ export interface SweepPiServedArrayOptions {
     readonly yieldFn?: () => Promise<void>;
 }
 
+const SWEEP_DIRS = [
+    { subDir: PI_SERVED_ARRAY_DIGESTS_DIR, kind: "digest" as const, dirIndex: 0 as const },
+    { subDir: PI_SERVED_ARRAY_BODIES_DIR, kind: "body" as const, dirIndex: 1 as const },
+] as const;
+
 /**
  * Sweep stale `pi-served-array-digests` and `pi-served-array-bodies` files older than
  * the LKG retention window (7 days) whose session has no `lkg_slots` row.
@@ -239,9 +337,11 @@ export interface SweepPiServedArrayOptions {
  * its session exists, only on permanent session deletion.
  *
  * Loads active `lkg_slots` session stems once per sweep, bounds the number of candidate
- * files processed per maintenance tick (continuing on subsequent ticks until caught up),
- * yields between bounded batches, and re-checks mtime/size/inode right before unlink so
- * a concurrent fresh append is never deleted.
+ * files processed per maintenance tick and carries a keyset cursor across ticks so kept
+ * files never starve later stale files, yields between bounded batches, re-checks
+ * `SELECT 1 FROM lkg_slots WHERE session_id = ?` right before unlink, and verifies
+ * mtime/size/inode (with rename-aside for unmutexed body files) so a concurrent fresh
+ * append is never deleted.
  */
 export async function sweepPiServedArrayFiles(
     db: Database,
@@ -249,45 +349,71 @@ export async function sweepPiServedArrayFiles(
     storageDir = getMagicContextStorageDir(),
     options: SweepPiServedArrayOptions = {},
 ): Promise<{ removedDigests: number; removedBodies: number }> {
-    if (lastSweep?.directory === storageDir && now - lastSweep.at < DAY_MS) {
+    const state = sweepStateByDir.get(storageDir);
+    if (
+        state?.lastCompletedAt !== undefined &&
+        !state.cursor &&
+        now - state.lastCompletedAt < DAY_MS
+    ) {
         return { removedDigests: 0, removedBodies: 0 };
     }
     const activeFiles = loadActiveLkgSessionStems(db);
     if (!activeFiles) return { removedDigests: 0, removedBodies: 0 };
 
+    const checkSlotStmt = db.prepare("SELECT 1 FROM lkg_slots WHERE session_id = ?");
+    const hasLiveSlotNow = (entry: string, filePath: string): boolean => {
+        if (activeFiles.has(entry)) return true;
+        const sessionId = resolveLedgerSessionId(entry, filePath);
+        if (sessionId !== null) {
+            try {
+                return checkSlotStmt.get(sessionId) != null;
+            } catch {
+                // Fail closed if SQLite is busy/unavailable.
+                return true;
+            }
+        }
+        // Fallback only for unreadable/corrupt files with sanitized/long session IDs.
+        const refreshed = loadActiveLkgSessionStems(db);
+        return !refreshed || refreshed.has(entry);
+    };
+
     interface SweepCandidate {
+        readonly dirIndex: 0 | 1;
         readonly kind: "digest" | "body";
         readonly entry: string;
         readonly filePath: string;
         readonly isLedgerFile: boolean;
     }
 
+    const resumeCursor = state?.cursor;
     const candidates: SweepCandidate[] = [];
-    const collectDir = (subDir: string, kind: "digest" | "body"): void => {
-        if (!isRealStorageSubdirectory(storageDir, subDir)) return;
+    for (const { subDir, kind, dirIndex } of SWEEP_DIRS) {
+        if (resumeCursor && dirIndex < resumeCursor.dirIndex) continue;
+        if (!isRealStorageSubdirectory(storageDir, subDir)) continue;
         const dirPath = path.join(storageDir, subDir);
         let entries: string[];
         try {
-            entries = readdirSync(dirPath);
+            entries = readdirSync(dirPath).sort();
         } catch {
-            return;
+            continue;
         }
+        const afterEntry =
+            resumeCursor && dirIndex === resumeCursor.dirIndex ? resumeCursor.afterEntry : "";
         for (const entry of entries) {
+            if (afterEntry && entry <= afterEntry) continue;
             const isLedgerFile = SESSION_STEM_FILE.test(entry);
             const isTempFile = !isLedgerFile && ATOMIC_TEMP_FILE.test(entry);
             if (!isLedgerFile && !isTempFile) continue;
             if (isLedgerFile && activeFiles.has(entry)) continue;
             candidates.push({
+                dirIndex,
                 kind,
                 entry,
                 filePath: path.join(dirPath, entry),
                 isLedgerFile,
             });
         }
-    };
-
-    collectDir(PI_SERVED_ARRAY_DIGESTS_DIR, "digest");
-    collectDir(PI_SERVED_ARRAY_BODIES_DIR, "body");
+    }
 
     const maxFilesPerTick = Math.max(
         1,
@@ -317,8 +443,13 @@ export async function sweepPiServedArrayFiles(
                         ino: initial.ino,
                     };
                     const unlinkIfUnchanged = (): boolean => {
-                        if (isLedgerFile && activeFiles.has(entry)) return false;
-                        return removeUnchangedStaleFile(filePath, expected, now);
+                        if (isLedgerFile && hasLiveSlotNow(entry, filePath)) return false;
+                        return removeUnchangedStaleFile(
+                            filePath,
+                            expected,
+                            now,
+                            kind === "body" && isLedgerFile,
+                        );
                     };
                     const deleted =
                         kind === "digest" && isLedgerFile
@@ -337,10 +468,19 @@ export async function sweepPiServedArrayFiles(
         { budgetMs: options.budgetMs ?? 2000, yieldFn: options.yieldFn },
     );
 
-    // Only arm the 24-hour throttle once the full candidate list has been walked;
-    // when capped by `maxFilesPerTick` or time budget, the next maintenance tick continues.
     if (cursor >= candidates.length) {
-        lastSweep = { directory: storageDir, at: now };
+        sweepStateByDir.set(storageDir, { lastCompletedAt: now, cursor: undefined });
+    } else if (cursor > 0) {
+        const lastProcessed = candidates[cursor - 1];
+        if (lastProcessed) {
+            sweepStateByDir.set(storageDir, {
+                lastCompletedAt: state?.lastCompletedAt,
+                cursor: {
+                    dirIndex: lastProcessed.dirIndex,
+                    afterEntry: lastProcessed.entry,
+                },
+            });
+        }
     }
 
     return { removedDigests, removedBodies };
