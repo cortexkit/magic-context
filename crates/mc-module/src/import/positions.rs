@@ -793,9 +793,45 @@ fn native_span(
     if !anchored(start, listed.map(|span| span.0), &summary.start_message_id)
         || !anchored(end, listed.map(|span| span.1), &summary.end_message_id)
     {
+        log_unanchored(out, summary, listed);
         return Err(unanchored(summary.sequence));
     }
     Ok(listed)
+}
+
+/// The facts that tell a numbering shift from a missing row: where each
+/// boundary id sits in the list, and which rows hold the stored ordinals.
+fn log_unanchored(out: &Positions<'_>, summary: &SummaryPosition, listed: Option<(i64, i64)>) {
+    let at = |stored: &str| {
+        out.row_for(stored).map_or_else(
+            || "no row".to_owned(),
+            |row| {
+                format!(
+                    "row {row} entry {:?} merged_into {:?}",
+                    out.rows[row].entry, out.rows[row].merged_into
+                )
+            },
+        )
+    };
+    let holder = |ordinal: i64| {
+        out.rows_by_entry
+            .get(&(ordinal as u64))
+            .map_or("none", |&row| out.rows[row].mid.as_str())
+    };
+    tracing::warn!(
+        sequence = summary.sequence,
+        start = summary.start_message,
+        end = summary.end_message,
+        start_id = %summary.start_message_id,
+        start_listed = %at(&summary.start_message_id),
+        end_id = %summary.end_message_id,
+        end_listed = %at(&summary.end_message_id),
+        entry_at_start = holder(summary.start_message),
+        entry_after_start = holder(summary.start_message + 1),
+        entry_at_end = holder(summary.end_message),
+        listed_span = ?listed,
+        "ck-mc: import: a summary's boundary ids do not sit at its stored ordinals in the runner's list"
+    );
 }
 
 fn matches_boundary(out: &Positions<'_>, slot: &PluginSlot<'_>, stored: &str) -> bool {
