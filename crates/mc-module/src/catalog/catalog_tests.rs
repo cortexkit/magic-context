@@ -211,10 +211,12 @@ pub(super) fn example_catalog_config() -> CatalogConfig {
         Some("light") => Surface::Light,
         other => panic!("not a surface: {other:?}"),
     };
+    // Context management can't be switched off; the shared example keeps
+    // the member at its only value.
+    assert_eq!(config["compaction_enabled"], true);
     CatalogConfig {
         smart_notes_enabled: true,
         user_commands: true,
-        compaction_enabled: config["compaction_enabled"].as_bool().unwrap(),
         memory_enabled: config["memory_enabled"].as_bool().unwrap(),
         dreamer_runnable: config["dreamer_runnable"].as_bool().unwrap(),
         caveman_text_compression: config["caveman_text_compression"].as_bool().unwrap(),

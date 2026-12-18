@@ -165,10 +165,12 @@ impl Converter {
                 }
                 "language" => self.leaf(&at, value, language),
                 "keep_subagents" => self.leaf(&at, value, boolean),
-                "compaction" => self.object(&at, value, &mut |this, key, at, value| match key {
-                    "enabled" => this.leaf(at, value, boolean),
-                    _ => this.unknown(at),
-                }),
+                "compaction" => {
+                    self.edits.push(Edit::remove(&at));
+                    self.notes.push(format!(
+                        "{at}: retired (Magic Context always manages the context window); removed"
+                    ));
+                }
                 "clock_note" => self.leaf(&at, value, clock_note),
                 "prompt_surface" => self.prompt_surface(&at, value),
                 "embedding" => self.embedding(&at, value),

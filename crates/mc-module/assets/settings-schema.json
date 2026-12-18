@@ -1531,30 +1531,6 @@
         "user"
       ]
     },
-    "compaction": {
-      "type": "object",
-      "unevaluatedProperties": false,
-      "properties": {
-        "enabled": {
-          "type": "boolean",
-          "default": true,
-          "title": "Enable context management",
-          "description": "Whether Magic Context manages the context window, or only keeps memories, notes and search.",
-          "x-ck-level": "advanced",
-          "x-ck-apply": "live",
-          "x-ck-layers": [
-            "user"
-          ]
-        }
-      },
-      "title": "Context management",
-      "description": "Context management.",
-      "x-ck-level": "advanced",
-      "x-ck-apply": "live",
-      "x-ck-layers": [
-        "user"
-      ]
-    },
     "clock_note": {
       "type": "string",
       "default": "30m",

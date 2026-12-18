@@ -321,7 +321,6 @@ pub struct CatalogConfig {
     /// `user_command.invoke`, so the catalog never offers a command that
     /// fails.
     pub user_commands: bool,
-    pub compaction_enabled: bool,
     pub memory_enabled: bool,
     pub dreamer_runnable: bool,
     pub caveman_text_compression: bool,
@@ -345,7 +344,10 @@ impl CatalogConfig {
             .map(|(key, surface)| (key.clone(), json!(surface.as_str())))
             .collect();
         let mut resolved = json!({
-            "compaction_enabled": self.compaction_enabled,
+            // Context management can no longer be switched off, so this is
+            // always true. The member stays so the preflight digest keeps
+            // the bytes it had for the default configuration.
+            "compaction_enabled": true,
             "memory_enabled": self.memory_enabled,
             "dreamer_runnable": self.dreamer_runnable,
             "caveman_text_compression": self.caveman_text_compression,
@@ -830,8 +832,7 @@ pub(crate) fn served_tools(
         .iter()
         .filter(|tool| {
             let name = tool.name.as_str();
-            !(name == "ctx_reduce" && !config.compaction_enabled)
-                && preset.serves(name, compacting)
+            preset.serves(name, compacting)
                 && !(name == "ctx_memory" && !config.memory_enabled)
                 && !config
                     .disabled_tools

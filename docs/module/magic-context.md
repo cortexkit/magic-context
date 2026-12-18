@@ -90,7 +90,6 @@ When routing ends a run in a wait and no model really failed (an account limit, 
 - *Undo a night's maintenance:* open the dreamer's runs for the project and undo the run. A memory that was changed again since the run is left as it is.
 - *Choose which projects are maintained:* set [`/dreamer/projects`](#/dreamer/projects). A project outside the list shows no dreamer tasks.
 - *Search by meaning:* by default this uses the Local AI Engine's marked embedding lane when one is available. If that lane or its fingerprint changes, Magic Context keeps the old vectors but searches only the current lane's vectors as background upkeep fills them in. To use a hosted embedding service instead, set [`/embedding/provider`](#/embedding/provider), the endpoint and a Credential Vault entry for its key.
-- *Let the host manage context itself:* turn [`/compaction/enabled`](#/compaction/enabled) off. Memories, notes and search stay.
 - *Summaries in your language:* set [`/language`](#/language).
 
 **Coming from the Magic Context plugin (0.49).** The module uses the same store and upgrades it in place the first time it starts. After that upgrade the 0.49 plugin can no longer open the store; it says so on every turn instead of running without context management.
@@ -406,16 +405,6 @@ Default: empty. Set by: you. Level: Simple.
 **Keep summary sessions.** Keep a summary's child sessions for inspection instead of deleting them once their hold ends.
 
 Default: off. Set by: you. Level: Expert.
-
-### `/compaction`
-
-**Context management.**
-
-### `/compaction/enabled`
-
-**Enable context management.** Magic Context manages the context window. Off, it keeps only memories, notes, search and expand, and leaves the context window to the host.
-
-Default: on. Set by: you. Level: Advanced.
 
 ### `/clock_note`
 

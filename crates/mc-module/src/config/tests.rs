@@ -184,11 +184,10 @@ fn project_cannot_set_user_only_catalog_fields() {
     let root = temp_config("catalog");
     fs::create_dir_all(root.join(".cortexkit")).unwrap();
     fs::write(root.join("user.jsonc"), r#"{"language":"fr","prompt_surface":{"tool_descriptions":{"ctx_search":"trusted description"},"guidance_override_text":"trusted guidance"}}"#).unwrap();
-    fs::write(root.join(".cortexkit/magic-context.jsonc"), r#"{"language":"de","compaction":{"enabled":false},"prompt_surface":{"default":"light","tool_descriptions":{"ctx_search":"unsafe description"},"guidance_override_path":"project.md","guidance_override_text":"unsafe guidance"}}"#).unwrap();
+    fs::write(root.join(".cortexkit/magic-context.jsonc"), r#"{"language":"de","prompt_surface":{"default":"light","tool_descriptions":{"ctx_search":"unsafe description"},"guidance_override_path":"project.md","guidance_override_text":"unsafe guidance"}}"#).unwrap();
     let loader = Loader::with_user_path(root.join("user.jsonc"));
     let catalog = loader.catalog_config(Some(&root));
     assert_eq!(catalog.language.as_deref(), Some("fr"));
-    assert!(catalog.compaction_enabled);
     assert_eq!(catalog.surface_default, crate::catalog::Surface::Light);
     assert_eq!(
         catalog.guidance_override.as_deref(),
@@ -1287,5 +1286,46 @@ fn a_config_with_temporal_awareness_loads_and_logs_the_key_obsolete_once() {
         ),
         "{lines:?}"
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_config_with_compaction_enabled_loads_logs_it_retired_once_and_keeps_ctx_reduce() {
+    let root = temp_config("compaction-retired");
+    let user = root.join("user.jsonc");
+    let loader = Loader::with_user_path(user.clone());
+    let mut lines = Vec::new();
+    for (tick, value) in [(1, "false"), (2, "true"), (3, "false")] {
+        rewrite_config(
+            &user,
+            &format!(r#"{{"execute_threshold_percentage": 80, "compaction": {{"enabled": {value}}}}}"#),
+            tick,
+        );
+        let settings = loader.read_with_warning(&user, &mut |line| lines.push(line));
+        assert_eq!(settings.unwrap()["execute_threshold_percentage"], 80);
+        assert_eq!(
+            loader
+                .resolve(None, OPUS, 100_000)
+                .execute_threshold_percentage,
+            80.0
+        );
+    }
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].ends_with(
+            "compaction.enabled is retired and ignored: Magic Context always manages the context window"
+        ),
+        "{lines:?}"
+    );
+    // The catalog no longer reads the key: `ctx_reduce` follows the preset.
+    let off = super::catalog_config(Some(&json!({"compaction": {"enabled": false}})), &[], &user);
+    assert_eq!(off, super::catalog_config(None, &[], &user));
+    let served = crate::catalog::served_tools(
+        crate::catalog::Preset::Head,
+        true,
+        &serde_json::Map::new(),
+        &off,
+    );
+    assert!(served.iter().any(|tool| tool.name == "ctx_reduce"));
     fs::remove_dir_all(root).unwrap();
 }

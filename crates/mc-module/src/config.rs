@@ -803,8 +803,8 @@ struct Tiers {
     overlays: [Option<Value>; 2], // workspace, then project
 }
 
-/// What a file's settings call for in the log: an obsolete key that is
-/// ignored, a `clock_note` that can't be used, and a `rerank.module` or
+/// What a file's settings call for in the log: an obsolete or retired key
+/// that is ignored, a `clock_note` that can't be used, and a `rerank.module` or
 /// `embedding.module` that names no module ck-mc may call. `user` is whether
 /// this is the user's file, the only one those settings are read from.
 fn setting_notes(value: &Value, user: bool) -> Vec<String> {
@@ -812,6 +812,12 @@ fn setting_notes(value: &Value, user: bool) -> Vec<String> {
     if value.get("temporal_awareness").is_some() {
         notes.push(
             "temporal_awareness is obsolete and ignored: ck-mc no longer adds time markers to messages; clock_note sets how often an agent is told the time"
+                .to_owned(),
+        );
+    }
+    if value.pointer("/compaction/enabled").is_some() {
+        notes.push(
+            "compaction.enabled is retired and ignored: Magic Context always manages the context window"
                 .to_owned(),
         );
     }
@@ -1140,10 +1146,6 @@ fn catalog_metadata(user: Option<&Value>, overlays: &[&Value]) -> crate::catalog
         smart_notes_enabled: false,
         user_commands: false,
         dreamer_runnable: false,
-        compaction_enabled: user
-            .and_then(|user| user.pointer("/compaction/enabled"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
         memory_enabled: last_bool("/memory/enabled", true),
         caveman_text_compression: last_bool("/caveman_text_compression/enabled", false),
         language: user

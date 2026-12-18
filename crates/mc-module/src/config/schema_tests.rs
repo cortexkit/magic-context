@@ -869,7 +869,6 @@ fn reader_keys() -> BTreeSet<String> {
         "/prompt_surface/tool_descriptions/*",
         "/prompt_surface/guidance_override_path",
         "/prompt_surface/guidance_override_text",
-        "/compaction/enabled",
         // embedding.rs: `module`, read on its own.
         "/embedding/module",
         // search/rerank.rs `Reranker::from_tiers_in`.

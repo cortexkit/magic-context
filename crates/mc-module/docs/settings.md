@@ -2,10 +2,6 @@
 
 The Settings page shows one sentence per setting. This file holds the longer explanation, under a heading named by the setting's key path.
 
-## `/compaction/enabled`
-
-**Enable context management.** Magic Context manages the context window. Off, it keeps only memories, notes, search and expand, and leaves the context window to the host.
-
 ## `/dreamer/branches`
 
 **Other live branches.** Each project's live branches besides its default branch, by project id. Background maintenance never rewrites or archives a memory of a project with more than one live branch, since the memory may describe another line.
