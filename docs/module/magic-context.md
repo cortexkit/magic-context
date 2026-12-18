@@ -664,11 +664,13 @@ Choose `{"kind":"all"}` to follow maintenance, or `{"kind":"listed","projects":[
 
 Set by: you. Level: Expert.
 
-### `/dreamer/tasks/keeper/apply_min_confidence`
+### `/dreamer/tasks/keeper/apply`
 
-**Memory keeper apply threshold.** The confidence a row-changing keeper verdict needs to apply itself, 0 to 101. Below it the verdict becomes a proposal; 101 proposes every row-changing verdict.
+**Memory keeper applies changes.** Whether the keeper applies the memory changes it is very sure of on its own, or proposes every change for review.
 
-Default: `90`. Set by: you. Level: Advanced.
+Choices: "Propose every change" (`propose`): nothing is applied on its own. "Apply when very sure (90 or above), propose the rest" (`when_sure`). A file that still sets the older `apply_min_confidence` number, and not `apply`, keeps that number's meaning; when both are set, `apply` wins.
+
+Default: `when_sure`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/keeper/schedule`
 

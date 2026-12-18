@@ -886,6 +886,7 @@ fn reader_keys() -> BTreeSet<String> {
         "/dreamer/branches",
         "/dreamer/branches/*",
         "/dreamer/tasks/keeper/projects",
+        "/dreamer/tasks/keeper/apply",
         "/dreamer/tasks/keeper/apply_min_confidence",
     ]
     .into_iter()
@@ -916,6 +917,8 @@ fn renamed(key: &str) -> &str {
         "/rerank/endpoint" => "/rerank_backend/endpoint",
         "/rerank/model" => "/rerank_backend/model",
         "/rerank/api_key" => "/rerank_backend/api_key",
+        // Read when `apply` is unset, so older files keep their meaning.
+        "/dreamer/tasks/keeper/apply_min_confidence" => "/dreamer/tasks/keeper/apply",
         other => other,
     }
 }
@@ -1182,22 +1185,96 @@ fn absent_and_empty_keeper_projects_stay_distinct_through_managed_settings() {
     }
 }
 
+/// The keeper threshold a user file gives.
+fn keeper_threshold(user: Value) -> u64 {
+    let tier = super::UserTier::from_file(user, std::path::Path::new("user.jsonc"));
+    super::dreamer_settings(Some(tier.value()))
+        .unwrap()
+        .apply_min_confidence
+}
+
 #[test]
-fn apply_min_confidence_values_reach_the_keeper() {
-    for (value, expected) in [
-        (json!(0), 0),
-        (json!(90), 90),
-        (json!(95), 95),
-        (json!(100), 100),
-        (json!(101), 101),
+fn keeper_apply_choices_map_to_thresholds() {
+    for (choice, expected) in [("propose", 101), ("when_sure", 90)] {
+        let user = json!({"dreamer":{"tasks":{"keeper":{"apply":choice}}}});
+        assert!(super::convert::convert_0_49(&user).0.is_empty(), "{choice}");
+        review(user.clone()).unwrap_or_else(|refusal| panic!("{choice}: {refusal}"));
+        assert_eq!(keeper_threshold(user), expected, "{choice}");
+    }
+    let apply = &schema_value()["properties"]["dreamer"]["properties"]["tasks"]["properties"]
+        ["keeper"]["properties"]["apply"];
+    assert_eq!(apply["default"], "when_sure");
+    let labels: Vec<_> = apply["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|branch| (branch["const"].as_str().unwrap(), branch["title"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            ("propose", "Propose every change"),
+            ("when_sure", "Apply when very sure (90 or above), propose the rest"),
+        ]
+    );
+    // The older number is no longer offered.
+    assert!(schema_value()
+        .pointer("/properties/dreamer/properties/tasks/properties/keeper/properties/apply_min_confidence")
+        .is_none());
+    assert!(review(json!({"dreamer":{"tasks":{"keeper":{"apply":"always"}}}})).is_err());
+}
+
+#[test]
+fn older_apply_min_confidence_values_keep_their_meaning() {
+    for (value, expected, converted) in [
+        (json!(0), 0, "when_sure"),
+        (json!(75), 75, "when_sure"),
+        (json!(90), 90, "when_sure"),
+        (json!(95), 95, "propose"),
+        (json!(100), 100, "propose"),
+        (json!(101), 101, "propose"),
     ] {
         let user = json!({"dreamer":{"tasks":{"keeper":{"apply_min_confidence":value}}}});
-        assert!(super::convert::convert_0_49(&user).0.is_empty());
-        review(user.clone()).unwrap_or_else(|refusal| panic!("{value}: {refusal}"));
-        let tier = super::UserTier::from_file(user, std::path::Path::new("user.jsonc"));
-        let settings = super::dreamer_settings(Some(tier.value())).unwrap();
-        assert_eq!(settings.apply_min_confidence, expected, "{value}");
+        assert_eq!(keeper_threshold(user.clone()), expected, "{value}");
+        // The schema no longer declares the number; the converter turns it
+        // into the choice that never applies more than the number did.
+        assert!(review(user.clone()).is_err(), "{value}");
+        let (converted_file, _) = super::convert_tests::convert(&user);
+        assert_eq!(
+            converted_file,
+            json!({"dreamer":{"tasks":{"keeper":{"apply":converted}}}}),
+            "{value}"
+        );
+        review(converted_file).unwrap_or_else(|refusal| panic!("{value}: {refusal}"));
     }
+}
+
+#[test]
+fn keeper_apply_wins_over_the_older_number() {
+    for (choice, old, expected) in [
+        ("propose", 0, 101),
+        ("when_sure", 101, 90),
+        ("when_sure", 75, 90),
+    ] {
+        let user = json!({"dreamer":{"tasks":{"keeper":{"apply":choice, "apply_min_confidence":old}}}});
+        assert_eq!(keeper_threshold(user.clone()), expected, "{choice} {old}");
+        let (converted, _) = super::convert_tests::convert(&user);
+        assert_eq!(
+            converted,
+            json!({"dreamer":{"tasks":{"keeper":{"apply":choice}}}}),
+            "{choice} {old}"
+        );
+    }
+    // An `apply` that is neither choice is ignored with a warning, and the
+    // older number still applies.
+    let (threshold, logs) = crate::test_log::logged(|| {
+        keeper_threshold(json!({"dreamer":{"tasks":{"keeper":{"apply":"always", "apply_min_confidence":101}}}}))
+    });
+    assert_eq!(threshold, 101);
+    assert!(logs.lines().any(|line| {
+        line.trim_start().starts_with("WARN ")
+            && line.contains("ck-mc: dreamer.tasks.keeper.apply is neither \"propose\" nor \"when_sure\"; it is ignored")
+    }), "{logs}");
 }
 
 #[test]

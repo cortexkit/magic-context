@@ -436,17 +436,33 @@ fn keeper_projects(dreamer: Option<&Value>) -> Option<Vec<String>> {
     Some(listed.unwrap_or_default())
 }
 
+/// The keeper threshold no verdict reaches (confidence runs 0 to 100), so
+/// every row-changing verdict becomes a proposal.
+const KEEPER_PROPOSE_EVERY_CHANGE: u64 = 101;
+
 /// The confidence a row-changing keeper verdict needs to apply itself.
-/// Absent means the default; a value outside 0 to 101 is refused with a
-/// warning and the default applies.
+/// `apply` decides when it is set: `propose` (101, nothing applies itself)
+/// or `when_sure` (90). Otherwise the older `apply_min_confidence` number
+/// keeps its meaning: absent means the default; a value outside 0 to 101 is
+/// refused with a warning and the default applies. An `apply` value that is
+/// neither choice is refused with a warning and read as unset.
 fn keeper_apply_min_confidence(dreamer: Option<&Value>) -> u64 {
     let default = crate::dreamer::engine::DEFAULT_KEEPER_APPLY_MIN_CONFIDENCE;
+    if let Some(apply) = dreamer.and_then(|dreamer| dreamer.pointer("/tasks/keeper/apply")) {
+        match apply.as_str() {
+            Some("propose") => return KEEPER_PROPOSE_EVERY_CHANGE,
+            Some("when_sure") => return default,
+            _ => tracing::warn!(
+                "ck-mc: dreamer.tasks.keeper.apply is neither \"propose\" nor \"when_sure\"; it is ignored"
+            ),
+        }
+    }
     let Some(value) =
         dreamer.and_then(|dreamer| dreamer.pointer("/tasks/keeper/apply_min_confidence"))
     else {
         return default;
     };
-    match integer(value).filter(|confidence| *confidence <= 101) {
+    match integer(value).filter(|confidence| *confidence <= KEEPER_PROPOSE_EVERY_CHANGE) {
         Some(confidence) => confidence,
         None => {
             tracing::warn!(

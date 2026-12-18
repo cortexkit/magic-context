@@ -551,6 +551,39 @@ impl Converter {
         }
     }
 
+    /// The keeper's older `apply_min_confidence` number becomes `apply`.
+    /// 101 proposes everything and 90 is the `when_sure` default. Another
+    /// number takes the choice that never applies more than it did: up to
+    /// 90, `when_sure`; 91 to 100, `propose`. When the task also sets
+    /// `apply`, that wins and the number is removed.
+    fn keeper_apply_min_confidence(&mut self, at: &str, value: &Value, has_apply: bool) {
+        let Some(confidence) = super::integer(value).filter(|confidence| *confidence <= 101)
+        else {
+            return self.drop_value(at, "not a whole number from 0 to 101");
+        };
+        if has_apply {
+            self.edits.push(Edit::remove(at));
+            self.notes.push(format!("{at}: replaced by apply, which this task already sets; removed"));
+            return;
+        }
+        let (choice, why) = match confidence {
+            101 => ("propose", None),
+            90 => ("when_sure", None),
+            91..=100 => (
+                "propose",
+                Some(format!("{confidence} becomes \"propose\": the keeper now proposes the changes it applied at {confidence} or above")),
+            ),
+            _ => (
+                "when_sure",
+                Some(format!("{confidence} becomes \"when_sure\": the keeper now applies only changes it is at least 90 percent sure of and proposes the rest")),
+            ),
+        };
+        self.renamed(at, "apply", false, json!(choice));
+        if let Some(why) = why {
+            self.notes.push(format!("{at}: {why}"));
+        }
+    }
+
     fn tasks(&mut self, at: &str, value: &Value) {
         self.object(at, value, &mut |this, kind, at, task| {
             if !TASK_KINDS.contains(&kind) {
@@ -570,8 +603,12 @@ impl Converter {
                 "projects" if kind == "keeper" => {
                     this.leaf(at, value, |value| projects(value, "keeper"))
                 }
+                "apply" if kind == "keeper" => this.leaf(at, value, |v| match v.as_str() {
+                    Some("propose" | "when_sure") => Keep,
+                    _ => Drop("neither \"propose\" nor \"when_sure\"".into()),
+                }),
                 "apply_min_confidence" if kind == "keeper" => {
-                    this.leaf(at, value, |v| integer(v, 0, Some(101)))
+                    this.keeper_apply_min_confidence(at, value, task.get("apply").is_some());
                 }
                 _ => this.unknown(at),
             });
