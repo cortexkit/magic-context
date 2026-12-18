@@ -192,6 +192,22 @@ pub(super) fn plan<'a>(
     if positions.rows_by_id.is_empty() {
         validate_unmapped(list)?;
     }
+    // The copy writes detached summaries before every mapped one. Each
+    // harness keeps them in its own prefix, but nothing orders one harness's
+    // history against another's, so they can't be mixed.
+    for detached in positions
+        .summaries
+        .iter()
+        .filter(|s| s.covered_rows.is_none())
+    {
+        if positions
+            .summaries
+            .iter()
+            .any(|s| s.covered_rows.is_some() && s.harness != detached.harness)
+        {
+            return Err(gap(detached.sequence));
+        }
+    }
     positions
         .summaries
         .sort_by_key(|summary| summary.start_message);
@@ -604,7 +620,19 @@ fn translate_summaries(
         Mapping::Omp(numbering, offset) => (numbering.plugin_slots().collect(), *offset),
     };
     let first_listed = slots.iter().position(|slot| slot.first.is_some());
+    // Native list entries rise in host order (`validate_list`), so this is
+    // sorted and a summary's listed rows can be found by binary search.
+    let native_entries: Vec<i64> = match mapping {
+        Mapping::Native => out
+            .rows
+            .iter()
+            .filter_map(|row| row.entry)
+            .map(|e| e as i64)
+            .collect(),
+        _ => Vec::new(),
+    };
     let mut previous_end = 0;
+    let mut mapped_before = false;
     summaries
         .into_iter()
         .map(|summary| {
@@ -643,32 +671,12 @@ fn translate_summaries(
                         ),
                     ));
                 }
-                // This summary has text but no native messages (see
-                // move_renumber::detached_summary for the stored encoding).
-                mapped.start_message = 0;
-                mapped.end_message = 0;
-                mapped.start_message_id.clear();
-                mapped.end_message_id.clear();
+                detach(&mut mapped);
                 return Ok(mapped);
             }
 
             let entries = if matches!(mapping, Mapping::Native) {
-                let rows = out.native_rows(start, end).ok_or_else(|| gap(sequence))?;
-                let numbered = out.rows[rows]
-                    .iter()
-                    .filter(|row| row.entry.is_some())
-                    .count();
-                if numbered as i64 != end - start + 1 {
-                    return Err(gap(sequence));
-                }
-                let start_row = out.rows_by_entry[&(start as u64)];
-                let end_row = out.rows_by_entry[&(end as u64)];
-                if out.row_for(&mapped.start_message_id) != Some(start_row)
-                    || out.row_for(&mapped.end_message_id) != Some(end_row)
-                {
-                    return Err(unanchored(sequence));
-                }
-                (start, end)
+                native_span(out, &native_entries, &mapped)?
             } else {
                 let first = ((start - offset).max(1) - 1) as usize;
                 let end_exclusive = (end - offset) as usize;
@@ -676,10 +684,19 @@ fn translate_summaries(
                     .get(first..end_exclusive)
                     .filter(|slots| !slots.is_empty())
                     .ok_or_else(unmapped)?;
+                let mut only_unlisted = true;
                 for (relative, slot) in (first..).zip(covered) {
                     if slot.first.is_some() {
                         continue;
                     }
+                    // The runner's list carries only what the model is sent,
+                    // so a source message with nothing to send (an empty user
+                    // message) has no row. Its plugin number still exists;
+                    // the listed rows around it keep their own positions.
+                    if unlisted(out, slot) {
+                        continue;
+                    }
+                    only_unlisted = false;
                     let ordinal = offset + relative as i64 + 1;
                     let exact = matches!(harness, "pi" | "omp")
                         && slot.mid.is_empty()
@@ -691,22 +708,33 @@ fn translate_summaries(
                         return Err(gap(sequence));
                     }
                 }
+                // A boundary on an unlisted message matches by its own id
+                // (`matches_boundary`); the range below then starts or ends
+                // at the nearest listed row inside the summary.
                 if (start > offset && !matches_boundary(out, &covered[0], &mapped.start_message_id))
                     || !matches_boundary(out, &covered[covered.len() - 1], &mapped.end_message_id)
                 {
                     return Err(unanchored(sequence));
                 }
-                let first = covered
-                    .iter()
-                    .filter_map(|slot| slot.first)
-                    .min()
-                    .ok_or_else(unmapped)?;
-                let last = covered
-                    .iter()
-                    .filter_map(|slot| slot.through)
-                    .max()
-                    .ok_or_else(unmapped)?;
-                (first as i64, last as i64)
+                let first = covered.iter().filter_map(|slot| slot.first).min();
+                let last = covered.iter().filter_map(|slot| slot.through).max();
+                match first.zip(last) {
+                    Some((first, last)) => Some((first as i64, last as i64)),
+                    // A summary of Pi rows the branch lost keeps its refusal.
+                    None if !only_unlisted => return Err(unmapped()),
+                    None => None,
+                }
+            };
+            let Some(entries) = entries else {
+                // Every message the summary covers is one the list leaves
+                // out. Keep its text as a detached summary. The copy orders
+                // detached summaries before every mapped one, so this is only
+                // faithful while no mapped summary came before it.
+                if mapped_before {
+                    return Err(gap(sequence));
+                }
+                detach(&mut mapped);
+                return Ok(mapped);
             };
             let rows = out.native_rows(entries.0, entries.1).ok_or_else(unmapped)?;
             (mapped.start_message, mapped.end_message) = entries;
@@ -715,9 +743,59 @@ fn translate_summaries(
                 .clone_from(&out.rows[*rows.start()].mid);
             mapped.end_message_id.clone_from(&out.rows[*rows.end()].mid);
             mapped.covered_rows = Some(rows);
+            mapped_before = true;
             Ok(mapped)
         })
         .collect()
+}
+
+/// This summary has text but no native messages (see
+/// move_renumber::detached_summary for the stored encoding).
+fn detach(mapped: &mut SummaryPosition) {
+    mapped.start_message = 0;
+    mapped.end_message = 0;
+    mapped.start_message_id.clear();
+    mapped.end_message_id.clear();
+}
+
+/// A plugin-numbered message the list has no row for at all. A listed row
+/// without an entry (a marker) is not one: its position is known and wrong.
+fn unlisted(out: &Positions<'_>, slot: &PluginSlot<'_>) -> bool {
+    !slot.mid.is_empty() && out.row_for(slot.mid).is_none()
+}
+
+/// The listed entries a native summary covers, or none when the list carries
+/// none of its messages. The runner's list leaves out messages with nothing
+/// to send (an empty user message), so an ordinal can have no listed row
+/// while the rows around it keep their stored ordinals. A boundary on such an
+/// ordinal moves to the nearest listed row inside the range. A boundary id
+/// the list does carry must sit at exactly the stored ordinal: anywhere else
+/// means the numbering differs.
+fn native_span(
+    out: &Positions<'_>,
+    entries: &[i64],
+    summary: &SummaryPosition,
+) -> Result<Option<(i64, i64)>, Refusal> {
+    let (start, end) = (summary.start_message, summary.end_message);
+    let from = entries.partition_point(|&entry| entry < start);
+    let through = entries.partition_point(|&entry| entry <= end);
+    let listed = entries[from..through]
+        .first()
+        .copied()
+        .zip(entries[from..through].last().copied());
+    let anchored = |ordinal: i64, nearest: Option<i64>, stored: &str| {
+        if nearest == Some(ordinal) {
+            out.row_for(stored) == Some(out.rows_by_entry[&(ordinal as u64)])
+        } else {
+            out.row_for(stored).is_none()
+        }
+    };
+    if !anchored(start, listed.map(|span| span.0), &summary.start_message_id)
+        || !anchored(end, listed.map(|span| span.1), &summary.end_message_id)
+    {
+        return Err(unanchored(summary.sequence));
+    }
+    Ok(listed)
 }
 
 fn matches_boundary(out: &Positions<'_>, slot: &PluginSlot<'_>, stored: &str) -> bool {
@@ -935,3 +1013,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "positions_gap_tests.rs"]
+mod gap_tests;
