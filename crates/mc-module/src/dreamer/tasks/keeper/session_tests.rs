@@ -303,8 +303,8 @@ async fn wire_fixture(two: bool) {
     assert!(text(5).contains("outside the shown set"));
     assert!(text(6).contains("not in the keeper mirror"));
     assert_eq!(
-        serde_json::from_str::<Value>(text(7)).unwrap()["remaining"],
-        0
+        text(7),
+        "Saved 1 verdict: 1.\nNo memories still need a verdict."
     );
     assert_eq!(text(8), "main content");
     let expected = if two {

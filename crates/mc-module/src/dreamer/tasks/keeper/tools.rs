@@ -637,10 +637,11 @@ impl Attempt {
             params![self.key.run,self.key.index],|r| r.get::<_,i64>(0),
         ).map_err(display))?;
         drop(self.admit()?);
+        let reply = submit_reply(&accepted, &replaced, saved_facts, &errors, remaining);
         if accepted.is_empty() && replaced.is_empty() && saved_facts == 0 {
-            return Err(json!({"refused":errors,"remaining":remaining}).to_string());
+            return Err(reply);
         }
-        Ok(json!({"saved":accepted,"replaced":replaced,"facts_saved":saved_facts,"refused":errors,"remaining":remaining}).to_string())
+        Ok(reply)
     }
 
     fn save_verdict(
@@ -725,5 +726,108 @@ impl Attempt {
         let fact = facts::Fact::parse(item)?;
         fact.check(Some(chrono::Local::now().date_naive()))?;
         self.write_while_current(|tx| super::carried::save(tx, &self.key, &self.pack_digest, fact))
+    }
+}
+
+fn submit_reply(
+    saved: &[i64],
+    replaced: &[i64],
+    facts: usize,
+    refused: &[Value],
+    remaining: i64,
+) -> String {
+    fn verdicts(label: &str, ids: &[i64]) -> String {
+        let plural = if ids.len() == 1 { "" } else { "s" };
+        let mut line = format!("{label} {} verdict{plural}", ids.len());
+        if ids.len() <= 10 {
+            line.push_str(": ");
+            line.push_str(
+                &ids.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        line.push('.');
+        line
+    }
+
+    let mut lines = Vec::new();
+    if saved.is_empty() && replaced.is_empty() && facts == 0 {
+        lines.push("Nothing was saved.".to_owned());
+    }
+    if !saved.is_empty() {
+        lines.push(verdicts("Saved", saved));
+    }
+    if !replaced.is_empty() {
+        lines.push(verdicts("Replaced", replaced));
+    }
+    if facts != 0 {
+        let plural = if facts == 1 { "" } else { "s" };
+        lines.push(format!("Saved {facts} fact{plural}."));
+    }
+    if !refused.is_empty() {
+        lines.push(format!("Refused {}:", refused.len()));
+        for refusal in refused {
+            let subject = if let Some(id) = refusal.get("id") {
+                format!("memory {id}")
+            } else {
+                format!("fact {}", refusal["fact"])
+            };
+            let error = refusal["error"]
+                .as_str()
+                .expect("refusal error is a string");
+            lines.push(format!("- {subject}: {error}"));
+        }
+    }
+    if remaining == 0 {
+        lines.push("No memories still need a verdict.".to_owned());
+    } else {
+        let noun = if remaining == 1 { "memory" } else { "memories" };
+        lines.push(format!(
+            "{remaining} {noun} still need{} a verdict.",
+            if remaining == 1 { "s" } else { "" }
+        ));
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod submit_reply_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_submission_reports_each_result() {
+        let refused = [
+            json!({"id":4512,"error":"not in the shown set"}),
+            json!({"fact":"Old name","error":"ref must not be blank"}),
+        ];
+        assert_eq!(
+            submit_reply(&[12, 14], &[9], 1, &refused, 37),
+            "Saved 2 verdicts: 12, 14.\nReplaced 1 verdict: 9.\nSaved 1 fact.\nRefused 2:\n- memory 4512: not in the shown set\n- fact \"Old name\": ref must not be blank\n37 memories still need a verdict."
+        );
+    }
+
+    #[test]
+    fn all_refused_reports_errors_and_remaining() {
+        let refused = [json!({"id":null,"error":"missing id"})];
+        assert_eq!(
+            submit_reply(&[], &[], 0, &refused, 1),
+            "Nothing was saved.\nRefused 1:\n- memory null: missing id\n1 memory still needs a verdict."
+        );
+    }
+
+    #[test]
+    fn lists_up_to_ten_ids_and_always_reports_zero_remaining() {
+        let ten: Vec<i64> = (1..=10).collect();
+        let eleven: Vec<i64> = (11..=21).collect();
+        assert_eq!(
+            submit_reply(&ten, &eleven, 0, &[], 0),
+            "Saved 10 verdicts: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10.\nReplaced 11 verdicts.\nNo memories still need a verdict."
+        );
+        assert_eq!(
+            submit_reply(&eleven, &ten, 0, &[], 0),
+            "Saved 11 verdicts.\nReplaced 10 verdicts: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10.\nNo memories still need a verdict."
+        );
     }
 }
