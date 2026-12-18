@@ -5,6 +5,7 @@ import { deleteChunkEmbedBackoffForSession } from "./compartment-chunk-embedding
 import { deleteUnmappedMessageFtsRows } from "./message-fts-rowid-map";
 import { piIdentityFoldGuardKey } from "./pi-identity-fold-guards";
 import { deletePiRichTextRowsSettledAt } from "./pi-rich-text-settled-at";
+import { removePiServedArrayFiles } from "./pi-served-array-files";
 import { deleteSessionActivity } from "./session-activity";
 import {
     tagIdentityRevisionKey,
@@ -248,6 +249,11 @@ export function deleteSessionScopedRows(
         for (const sessionId of deletableSessionIds) {
             clearLkgRecoveryFence(sessionId);
             removeTokenCountSidecar(sessionId, harness);
+            if (harness === undefined || harness === "pi" || harness === "omp") {
+                removePiServedArrayFiles(sessionId, {
+                    removeTagNumbers: !options.preserveTagRevisionTombstones,
+                });
+            }
         }
     }
     return deletableSessionIds.length;

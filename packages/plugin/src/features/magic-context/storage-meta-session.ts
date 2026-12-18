@@ -13,6 +13,7 @@ import {
     withSqliteBackgroundWriter,
 } from "../../shared/sqlite";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
+import { removePiServedArrayFiles } from "./pi-served-array-files";
 import {
     resolveIsSubagentFromOpenCode2Db,
     resolveIsSubagentFromOpenCodeDb,
@@ -433,6 +434,7 @@ export function clearSession(
     if (eligibleSessions > 0) {
         clearLkgRecoveryFence(sessionId);
         removeTokenCountSidecar(sessionId);
+        removePiServedArrayFiles(sessionId, { removeTagNumbers: permanentlyDeleted });
     }
     if (clearedMarker) logPiCompactionMarkerClear(sessionId, clearedMarker, "session-reset");
     clearUnpublishedAutoSearchNoHints(sessionId);
