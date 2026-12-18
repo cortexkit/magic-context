@@ -46,14 +46,27 @@ pub const MOVE_RESERVATION: &str = "agent-data:";
 /// `busy {refs}`: one entry per ref, in request order. Every ref is
 /// resolved first, so a ref this machine does not hold refuses the whole
 /// request before anything is asked of a session.
+///
+/// A session an earlier cut moved away from here is `idle`: nothing of it
+/// runs here while the gate refuses it, and a move that brings it back asks
+/// this machine before importing it.
 pub(crate) async fn busy<H: Host>(host: &H, refs: &Refs) -> Result<Vec<u8>, ErrorBody> {
     let mut sessions = Vec::with_capacity(refs.len());
     for r in refs.iter() {
-        sessions.push(super::resolve::session(host, r).await?);
+        let session = super::resolve::lookup(host, r).await?;
+        let moved_away = matches!(
+            host.journal().gate().check(&session),
+            Err(gated) if gated.code == super::SESSION_MOVED && !gated.retired
+        );
+        sessions.push((session, moved_away));
     }
     let mut entries = Vec::with_capacity(sessions.len());
-    for session in &sessions {
-        entries.push(cause(host, session).await);
+    for (session, moved_away) in &sessions {
+        entries.push(if *moved_away {
+            BusyEntry::new(BusyState::Idle)
+        } else {
+            cause(host, session).await
+        });
     }
     Ok(canonical(&BusyReply::new(entries)))
 }

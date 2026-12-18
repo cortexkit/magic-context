@@ -1195,7 +1195,9 @@ async fn busy_reports_each_cause_with_its_code_in_request_order() {
 /// A ref resolves only through Entorhinal, and only to a session of the
 /// runner that owns its kind. Anything else is a ref this machine does not
 /// hold, refused `unknown_ref` naming the first such ref, before any
-/// session is asked anything; a lookup that fails is `unavailable`.
+/// session is asked anything; a lookup that fails is `unavailable`. A
+/// session an earlier cut moved away from here is held, and `idle`: a move
+/// that brings it back asks before importing it.
 #[tokio::test]
 async fn busy_refuses_a_ref_this_machine_does_not_hold_naming_it() {
     let journal = Journal::in_memory();
@@ -1236,7 +1238,6 @@ async fn busy_refuses_a_ref_this_machine_does_not_hold_naming_it() {
         ("pi-session", "missing"),
         ("pi-session", "no-runner"),
         ("pi-session", "wrong-runner"),
-        ("pi-session", "held"),
     ] {
         let probes = host.probes.load(Ordering::SeqCst);
         let refused = call(
@@ -1270,6 +1271,21 @@ async fn busy_refuses_a_ref_this_machine_does_not_hold_naming_it() {
     assert_eq!(
         reply,
         json!({"refs": [{"state": "idle"}, {"state": "idle"}]})
+    );
+    let probes = host.probes.load(Ordering::SeqCst);
+    let reply = call(
+        &service,
+        &host,
+        contract::ops::BUSY,
+        json!({"refs": [{"ref_kind": "pi-session", "ref": "held"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply, json!({"refs": [{"state": "idle"}]}));
+    assert_eq!(
+        host.probes.load(Ordering::SeqCst),
+        probes,
+        "a moved-away session has no worker to ask"
     );
     host.entorhinal_answers.store(false, Ordering::SeqCst);
     let refused = call(&service, &host, contract::ops::BUSY, busy_request(&["ok"]))
