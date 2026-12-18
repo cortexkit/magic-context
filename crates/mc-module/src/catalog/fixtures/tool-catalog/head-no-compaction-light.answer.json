@@ -1,6 +1,6 @@
 {
-  "generation": "17122bc31ec434aee3b1785331c6e88ea81eb6970ae8c713758d3d2e1ed4d589",
-  "catalog_digest": "17122bc31ec434aee3b1785331c6e88ea81eb6970ae8c713758d3d2e1ed4d589",
+  "generation": "90ead48ec9ccc563c3b1610695ebbf90ca982180f8386ad2fb7c6b6ad8342642",
+  "catalog_digest": "90ead48ec9ccc563c3b1610695ebbf90ca982180f8386ad2fb7c6b6ad8342642",
   "composition_digest": "4f419cf9a5a1a35380ef9ce2dbf1452e9e1f8f137218053ac076174a389df77e",
   "capability_guides": {
     "magic-context:notes/v1": {
@@ -90,7 +90,7 @@
     },
     {
       "name": "ctx_memory",
-      "schema_digest": "5bc58e0a428284bf88fe3db03a3ce56a1d33ce45d2171e1e45eef4bccd2ccfd3",
+      "schema_digest": "c1f6d6e614ad645787c4add45d5bca00edd62bfaff5b8ebdca06b34c715435b3",
       "semantics": 1,
       "result_ops": [
         "prepend",
@@ -111,11 +111,12 @@
               "archive",
               "merge",
               "get",
+              "list",
               "restore",
               "accept",
               "keep"
             ],
-            "description": "write | update | archive | merge | get | restore | accept (apply a keeper proposal) | keep (decline or confirm)"
+            "description": "write | update | archive | merge | get | list (memories you can see, 100 per page; offset for the next page) | restore | accept (apply a keeper proposal) | keep (decline or confirm)"
           },
           "content": {
             "type": "string",
@@ -123,14 +124,14 @@
           },
           "category": {
             "type": "string",
-            "description": "Kind for write; current category for update/merge; empty string otherwise."
+            "description": "Kind for write; current category for update/merge; empty string otherwise. For list: a category, or \"\" for all."
           },
           "ids": {
             "type": "array",
             "items": {
               "type": "number"
             },
-            "description": "One id for update, 1+ for archive, 2+ for merge, 1–20 for get. Restore: id and optional archived revision. Accept/decline: memory id then proposal number. Keep without an open proposal: one memory id. Write: empty list."
+            "description": "One id for update, 1+ for archive, 2+ for merge, 1–20 for get. Restore: id and optional archived revision. Accept/decline: memory id then proposal number. Keep without an open proposal: one memory id. Write: empty list. List: empty list."
           },
           "reason": {
             "type": "string",
@@ -144,6 +145,11 @@
               "global"
             ],
             "description": "project (default), workspace, or global (passed to the user-profile review, not saved directly)."
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "List only: the start row; the reply names the next offset."
           }
         },
         "required": [
@@ -209,7 +215,7 @@
   "system_text": {
     "text": "## Magic Context\n\n`ctx_search` searches this project's archive — what earlier sessions said and decided, commits and notes; ask it before asking the user anything that may already be recorded, phrased as a question with the exact names in it. `ctx_memory` pins facts that stay true for the months this work lasts, for you and every agent on the project: what must not have to be found again, especially what cost you turns. They are not shown to you automatically; recall them with `ctx_search`. `ctx_note` is the tray for work you intend to return to, with its findings attached; findings without an intention are not a note; \"take a note\" from the user always goes there.",
     "item_digest": "7ab356879bd31a5af7b0899ff5c41c2d85ea663f35ec05f032a94db23e934726",
-    "preflight_digest": "0369d26491c419e8ea6b9c1020f4728941c9e2aed47474ca87f419d9924304e9",
+    "preflight_digest": "0e3f787f295dcb8fc091b90221c8941c49d6bab420d0c0b9e169d7ff90d2fbf9",
     "tool_names": [
       "ctx_memory",
       "ctx_note",
