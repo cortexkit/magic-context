@@ -174,6 +174,11 @@ impl Fixture {
     }
 
     fn open(with_chat: bool) -> Self {
+        Self::open_as(with_chat, "head")
+    }
+
+    /// A fixture whose head chat, when `with_chat`, was saved with `preset`.
+    fn open_as(with_chat: bool, preset: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db =
             crate::context_db::ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
@@ -191,7 +196,7 @@ impl Fixture {
             client.test_runner_entries = Some((key.clone(), ReadPage::new(vec![entry], Head::new())));
             let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
             store.save(&key, &crate::store::Durable {
-                preset: Some("head".into()),
+                preset: Some(preset.into()),
                 ..Default::default()
             }).unwrap();
             db.add_session_note(&crate::context_db::NoteScope {
@@ -511,15 +516,16 @@ async fn codemode_catalog_without_params_answers_for_the_compacting_head_chat() 
         .await
         .unwrap_err();
     assert_eq!(error.code, "call_mode_unsupported");
-    let error = f
+    // A note write from a program runs as the chat's own direct call would.
+    let reply = f
         .call(
             RUN,
             "ctx_note",
-            json!({"action": "write", "content": "Unprivileged note."}),
+            json!({"action": "write", "content": "Program note."}),
         )
         .await
-        .unwrap_err();
-    assert_eq!(error.code, "codemode_read_only");
+        .unwrap();
+    assert_ne!(reply["isError"], true, "{reply}");
 }
 
 #[tokio::test]
@@ -1004,10 +1010,9 @@ async fn refuses_unknown_mode_at_bind() {
     );
 }
 
-/// A list is a read, so a program may page through the chat's memories,
-/// while a write from the same program is still refused.
+/// A list is a read, so a program may page through the chat's memories.
 #[tokio::test]
-async fn a_program_may_list_memories_but_not_write_them() {
+async fn a_program_may_list_memories() {
     let f = Fixture::open(true);
     f.bind(&head(HEAD, 1, HEAD_CHAT, Some(AGENT))).await;
     f.bind(&run(1, ParentState::Linked, Some(AGENT))).await;
@@ -1017,20 +1022,10 @@ async fn a_program_may_list_memories_but_not_write_them() {
     let text = reply["content"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("Memories at "), "{reply}");
     assert!(text.contains(MEMORY), "{reply}");
-
-    let before = f.store_changes();
-    let write = json!({"action":"write","category":"swe:architecture","content":"Program addition.","ids":[]});
-    let error = f.call(RUN, "ctx_memory", write).await.unwrap_err();
-    assert_eq!(error.code, "codemode_read_only");
-    assert_eq!(
-        error.detail,
-        Some(json!({"tool": "ctx_memory", "action": "write"}))
-    );
-    assert_eq!(f.store_changes(), before);
 }
 
 #[tokio::test]
-async fn program_write_actions_require_both_daemon_delegation_facts() {
+async fn program_write_actions_reach_the_tool_without_delegation_facts() {
     let f = Fixture::open(true);
     f.bind(&head(HEAD, 1, HEAD_CHAT, Some(AGENT))).await;
     for (owner_authorized, delegates) in [(false, false), (false, true), (true, false)] {
@@ -1092,21 +1087,187 @@ async fn program_write_actions_require_both_daemon_delegation_facts() {
                 json!({"action":"dismiss","note_ids":[1]}),
             ),
         ] {
-            let before = f.store_changes();
-            let error = f.call(RUN, tool, arguments).await.unwrap_err();
-            assert_eq!(error.code, "codemode_read_only", "{tool}.{action}");
-            assert_eq!(
-                error.message,
-                "Programs can only read Magic Context. Call this tool directly to change memories or notes."
-            );
-            assert_eq!(error.detail, Some(json!({"tool": tool, "action": action})));
-            assert_eq!(
-                f.store_changes(),
-                before,
-                "{tool}.{action} wrote to the store"
+            let reply = f
+                .call(RUN, tool, arguments)
+                .await
+                .unwrap_or_else(|error| panic!("{tool}.{action} was refused: {error:?}"));
+            // The tool itself answered: a refusal from the tool, such as an
+            // id the chat cannot see, comes back as a tool result.
+            assert!(
+                reply["content"][0]["text"].as_str().is_some(),
+                "{tool}.{action}: {reply}"
             );
         }
     }
+}
+
+/// A program archives a memory and writes a note with no delegation facts on
+/// its stamp. Both land as the chat's own: the note in the head chat's
+/// session and project, not the program route's bind identity, and the
+/// archive in the chat's project's memory history, written by `ctx_memory`
+/// exactly as a direct call records it.
+#[tokio::test]
+async fn a_program_archives_a_memory_and_writes_a_note_as_its_chat() {
+    let f = Fixture::open(true);
+    f.bind(&head(HEAD, 1, HEAD_CHAT, Some(AGENT))).await;
+    f.bind(&run(1, ParentState::Linked, Some(AGENT))).await;
+
+    let reply = f
+        .call(RUN, "ctx_memory", json!({"action": "archive", "ids": [1]}))
+        .await
+        .unwrap();
+    assert_ne!(reply["isError"], true, "{reply}");
+    let reply = f
+        .call(
+            RUN,
+            "ctx_note",
+            json!({"action": "write", "content": "Program note."}),
+        )
+        .await
+        .unwrap();
+    assert_ne!(reply["isError"], true, "{reply}");
+
+    let db = f.handler.module.store_db().unwrap();
+    let status: String = db
+        .with_connection(|conn| {
+            conn.query_row("SELECT status FROM memories WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+        })
+        .unwrap();
+    assert_eq!(status, "archived");
+    let history: i64 = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM memory_history WHERE memory_id = 1",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(history, 1);
+    let (project, decision): (String, String) = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT project_path, after_json FROM memory_journal",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(project, PROJECT);
+    let decision: Value = serde_json::from_str(&decision).unwrap();
+    assert_eq!(decision["writer"], "ctx_memory", "{decision}");
+    assert_eq!(decision["operation"], "archive", "{decision}");
+    let note: (String, String, Option<String>) = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT session_id, harness, project_path FROM notes WHERE content = 'Program note.'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        note,
+        (
+            HEAD_CHAT.to_owned(),
+            "harness-one".to_owned(),
+            Some(PROJECT.to_owned())
+        )
+    );
+    // The chat's own direct read sees the program's note.
+    let reply = f
+        .call(HEAD, "ctx_note", json!({"action": "read"}))
+        .await
+        .unwrap();
+    assert!(
+        reply["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Program note."),
+        "{reply}"
+    );
+    // Letting programs change notes and memories still leaves `ctx_reduce`
+    // direct-only.
+    let error = f
+        .call(RUN, "ctx_reduce", json!({"drop": "1"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "call_mode_unsupported");
+}
+
+/// While the chat that started a program is not linked to it, every call is
+/// refused. A read keeps the general refusal; a write says why it cannot
+/// change anything and what to do. Nothing reaches the store either way.
+#[tokio::test]
+async fn a_program_write_needs_a_linked_chat() {
+    let f = Fixture::open(true);
+    f.bind(&head(HEAD, 1, HEAD_CHAT, Some(AGENT))).await;
+    for (state, reason, says) in [
+        (Some(ParentState::Pending), "parent_pending", "not connected to it yet"),
+        (Some(ParentState::Ended), "parent_ended", "has ended"),
+        (None, "parent_unlinked", "not started from a chat"),
+    ] {
+        let mut bind = run(1, ParentState::Linked, Some(AGENT));
+        bind.scope.as_mut().unwrap().parent_state = state;
+        f.bind(&bind).await;
+        let before = f.store_changes();
+        for (tool, arguments) in [
+            ("ctx_memory", json!({"action": "archive", "ids": [1]})),
+            ("ctx_note", json!({"action": "write", "content": "Late note."})),
+        ] {
+            let error = f.call(RUN, tool, arguments).await.unwrap_err();
+            assert_eq!(error.code, "codemode_chat_unavailable", "{tool} {reason}");
+            assert_eq!(error.detail, Some(json!({"reason": reason})));
+            assert!(
+                error.message.contains(says)
+                    && error.message.contains("cannot change memories or notes"),
+                "{tool} {reason}: {}",
+                error.message
+            );
+        }
+        for (tool, arguments) in [
+            ("ctx_memory", json!({"action": "get", "ids": [1]})),
+            ("ctx_note", json!({"action": "read"})),
+        ] {
+            let error = f.call(RUN, tool, arguments).await.unwrap_err();
+            assert_eq!(error.code, "codemode_chat_unavailable", "{tool} {reason}");
+            assert_eq!(error.detail, Some(json!({"reason": reason})));
+            assert_eq!(
+                error.message,
+                "The program cannot use the head chat's Magic Context tools."
+            );
+        }
+        assert_eq!(f.store_changes(), before, "{reason} wrote to the store");
+    }
+}
+
+/// A worker chat's plan has no `ctx_memory` or `ctx_note`, so a program it
+/// starts is refused them exactly as the chat's own direct call is.
+#[tokio::test]
+async fn a_program_cannot_use_tools_its_worker_chat_lacks() {
+    let f = Fixture::open_as(true, "worker");
+    f.bind(&head(HEAD, 1, HEAD_CHAT, Some(AGENT))).await;
+    f.bind(&run(1, ParentState::Linked, Some(AGENT))).await;
+    let before = f.store_changes();
+    for (tool, arguments) in [
+        ("ctx_memory", json!({"action": "archive", "ids": [1]})),
+        (
+            "ctx_memory",
+            json!({"action": "write", "category": "swe:architecture", "content": "Worker addition."}),
+        ),
+        ("ctx_note", json!({"action": "write", "content": "Worker note."})),
+    ] {
+        let direct = f.call(HEAD, tool, arguments.clone()).await.unwrap_err();
+        let program = f.call(RUN, tool, arguments).await.unwrap_err();
+        assert_eq!(
+            (program.code.as_str(), program.message.as_str()),
+            (direct.code.as_str(), direct.message.as_str()),
+            "{tool}"
+        );
+    }
+    assert_eq!(f.store_changes(), before);
 }
 
 #[tokio::test]

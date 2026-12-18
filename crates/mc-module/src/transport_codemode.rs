@@ -129,19 +129,19 @@ impl Handler {
                     head_routes = ?ambiguous_routes,
                     "ck-mc: codemode call has no usable head chat"
                 );
-            })?;
+            })
+            .map_err(|refusal| explain_refused_write(refusal, &call))?;
         if discovery_op {
             if call.name == TOOL_CATALOG {
                 self.fill_chat_catalog_request(&route, &mut call.arguments);
             }
             return self.discovery_call(&route, &call, handle).await;
         }
-        // The program host (Prefrontal) links runs to the head chat without
-        // granting agent authority. A link lets programs read the head agent's
-        // memories and notes; changing them requires both delegation facts.
-        if !(stamp.owner_authorized && stamp.attributes.delegates) {
-            require_program_read(&call)?;
-        }
+        // A program call runs as a direct call from the chat that started the
+        // program: the same route, so the same session, project and agent, and
+        // the same checks (the chat's preset and plan, memory levels,
+        // ownership and visibility). It can read and change exactly what that
+        // chat's own direct call could, and nothing more.
         self.session_tool(&route, call, body, arrived).await
     }
 
@@ -405,24 +405,46 @@ pub(super) fn select_head(
     heads.into_iter().max_by_key(|row| row.registered_at_ms)
 }
 
-fn require_program_read(call: &ToolCallRequest) -> Result<(), Refusal> {
-    let (action, read_actions): (&str, &[&str]) = match call.name.as_str() {
-        "ctx_expand" | "ctx_search" => return Ok(()),
-        "ctx_memory" => (
+/// Whether a call can change memories or notes. Anything other than a known
+/// read action counts as a change, so an unknown action is never treated as
+/// a read.
+fn changes_memories_or_notes(call: &ToolCallRequest) -> bool {
+    match call.name.as_str() {
+        "ctx_memory" => !matches!(
             crate::memory_tool::action(&call.arguments),
-            &["get", "list"],
+            "get" | "list"
         ),
-        "ctx_note" => (crate::notes::action(&call.arguments), &["read"]),
-        _ => ("", &[]),
-    };
-    if read_actions.contains(&action) {
-        return Ok(());
+        "ctx_note" => crate::notes::action(&call.arguments) != "read",
+        _ => false,
     }
-    Err(Refusal::new(
-        "codemode_read_only",
-        "Programs can only read Magic Context. Call this tool directly to change memories or notes.",
-        Some(json!({"tool": call.name, "action": action})),
-    ))
+}
+
+/// A program is refused every call while the chat that started it is not
+/// linked to it. A read keeps the general refusal; a write is told why it
+/// cannot change anything and what to do instead. The code and the detail
+/// stay the same, so callers that branch on them see no difference.
+fn explain_refused_write(refusal: Refusal, call: &ToolCallRequest) -> Refusal {
+    let reason = refusal
+        .detail
+        .as_ref()
+        .and_then(|detail| detail.get("reason"))
+        .and_then(Value::as_str);
+    let message = match reason {
+        Some("parent_ended") => {
+            "The chat that started this program has ended, so the program cannot change memories or notes. Make the change from a chat that is still running."
+        }
+        Some("parent_pending") => {
+            "The chat that started this program is not connected to it yet, so the program cannot change memories or notes. Try again in a moment, or call the tool directly from the chat."
+        }
+        Some("parent_unlinked") => {
+            "This program was not started from a chat, so it cannot change memories or notes. Call the tool directly from a chat."
+        }
+        _ => return refusal,
+    };
+    if !changes_memories_or_notes(call) {
+        return refusal;
+    }
+    Refusal::new(&refusal.code, message, refusal.detail)
 }
 
 fn codemode_chat_unavailable(reason: &'static str) -> Refusal {
