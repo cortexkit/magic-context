@@ -1602,19 +1602,74 @@
           "type": "object",
           "unevaluatedProperties": false,
           "additionalProperties": false,
-          "patternProperties": {
-            "^(ctx_reduce|ctx_expand|ctx_note|ctx_memory|ctx_search|ctx_keep)$": {
+          "properties": {
+            "ctx_reduce": {
               "type": "string",
               "default": "",
-              "title": "Tool description override",
-              "description": "The tool's description; empty keeps the built-in one.",
+              "title": "ctx_reduce description",
+              "description": "Replaces the tool's built-in description; empty keeps the built-in one.",
+              "x-ck-level": "expert",
+              "x-ck-apply": "live",
+              "x-ck-layers": [
+                "user"
+              ]
+            },
+            "ctx_expand": {
+              "type": "string",
+              "default": "",
+              "title": "ctx_expand description",
+              "description": "Replaces the tool's built-in description; empty keeps the built-in one.",
+              "x-ck-level": "expert",
+              "x-ck-apply": "live",
+              "x-ck-layers": [
+                "user"
+              ]
+            },
+            "ctx_note": {
+              "type": "string",
+              "default": "",
+              "title": "ctx_note description",
+              "description": "Replaces the tool's built-in description; empty keeps the built-in one.",
+              "x-ck-level": "expert",
+              "x-ck-apply": "live",
+              "x-ck-layers": [
+                "user"
+              ]
+            },
+            "ctx_memory": {
+              "type": "string",
+              "default": "",
+              "title": "ctx_memory description",
+              "description": "Replaces the tool's built-in description; empty keeps the built-in one.",
+              "x-ck-level": "expert",
+              "x-ck-apply": "live",
+              "x-ck-layers": [
+                "user"
+              ]
+            },
+            "ctx_search": {
+              "type": "string",
+              "default": "",
+              "title": "ctx_search description",
+              "description": "Replaces the tool's built-in description; empty keeps the built-in one.",
+              "x-ck-level": "expert",
+              "x-ck-apply": "live",
+              "x-ck-layers": [
+                "user"
+              ]
+            },
+            "ctx_keep": {
+              "type": "string",
+              "default": "",
+              "title": "ctx_keep description",
+              "description": "Replaces the tool's built-in description; empty keeps the built-in one.",
+              "x-ck-level": "expert",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user"
               ]
             }
           },
-          "default": {},
           "title": "Tool description overrides",
           "description": "Replacement descriptions for Magic Context's tools, by tool name.",
           "x-ck-level": "expert",

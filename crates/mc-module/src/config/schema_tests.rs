@@ -586,7 +586,12 @@ fn simple_and_expert_settings_are_pinned() {
             "/prompt_surface/guidance_override_path",
             "/prompt_surface/guidance_override_text",
             "/prompt_surface/models",
-            "/prompt_surface/tool_descriptions",
+            "/prompt_surface/tool_descriptions/ctx_expand",
+            "/prompt_surface/tool_descriptions/ctx_keep",
+            "/prompt_surface/tool_descriptions/ctx_memory",
+            "/prompt_surface/tool_descriptions/ctx_note",
+            "/prompt_surface/tool_descriptions/ctx_reduce",
+            "/prompt_surface/tool_descriptions/ctx_search",
             "/protected_tokens",
             "/protected_tools",
             "/rerank/timeout_ms",
@@ -866,8 +871,12 @@ fn reader_keys() -> BTreeSet<String> {
         "/prompt_surface/default",
         "/prompt_surface/models",
         "/prompt_surface/models/*",
-        "/prompt_surface/tool_descriptions",
-        "/prompt_surface/tool_descriptions/*",
+        "/prompt_surface/tool_descriptions/ctx_expand",
+        "/prompt_surface/tool_descriptions/ctx_keep",
+        "/prompt_surface/tool_descriptions/ctx_memory",
+        "/prompt_surface/tool_descriptions/ctx_note",
+        "/prompt_surface/tool_descriptions/ctx_reduce",
+        "/prompt_surface/tool_descriptions/ctx_search",
         "/prompt_surface/guidance_override_path",
         "/prompt_surface/guidance_override_text",
         // embedding.rs: `module`, read on its own.
@@ -974,17 +983,34 @@ fn the_dreamer_tasks_are_the_tasks_ck_mc_runs_with_their_default_schedules() {
 
 #[test]
 fn tool_descriptions_take_exactly_the_catalogs_tools() {
-    let pattern = schema_value()
-        .pointer("/properties/prompt_surface/properties/tool_descriptions/patternProperties")
-        .and_then(Value::as_object)
-        .and_then(|patterns| patterns.keys().next())
+    let node = schema_value()
+        .pointer("/properties/prompt_surface/properties/tool_descriptions")
         .unwrap();
-    let pattern = regex::Regex::new(pattern).unwrap();
-    for tool in &crate::catalog::definition().tools {
-        assert!(pattern.is_match(&tool.name), "{}", tool.name);
+    assert!(node.get("patternProperties").is_none());
+    assert_eq!(node["additionalProperties"], false);
+    let fields = node["properties"].as_object().unwrap();
+    let catalog: BTreeSet<&str> = crate::catalog::definition()
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert_eq!(fields.keys().map(String::as_str).collect::<BTreeSet<_>>(), catalog);
+    for (tool, field) in fields {
+        assert_eq!(field["type"], "string", "{tool}");
+        assert_eq!(field["title"], format!("{tool} description"), "{tool}");
+        assert_eq!(
+            field["description"],
+            "Replaces the tool's built-in description; empty keeps the built-in one.",
+            "{tool}"
+        );
     }
-    for other in ["todowrite", "ctx_reduce_x", "", "CTX_REDUCE"] {
-        assert!(!pattern.is_match(other), "{other}");
+    review(json!({"prompt_surface": {"tool_descriptions": {"ctx_search": "Search everything."}}}))
+        .unwrap();
+    for other in ["todowrite", "ctx_reduce_x", "CTX_REDUCE"] {
+        assert!(
+            review(json!({"prompt_surface": {"tool_descriptions": {(other): "x"}}})).is_err(),
+            "{other}"
+        );
     }
 }
 

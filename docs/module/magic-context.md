@@ -432,7 +432,41 @@ Default: none. Set by: you, a workspace or a project. Level: Expert.
 
 **Tool description overrides.** Replacement descriptions for Magic Context's tools, by tool name.
 
-Default: none. Set by: you. Level: Expert.
+### `/prompt_surface/tool_descriptions/ctx_reduce`
+
+**ctx_reduce description.** Replaces the tool's built-in description; empty keeps the built-in one.
+
+Default: empty. Set by: you. Level: Expert.
+
+### `/prompt_surface/tool_descriptions/ctx_expand`
+
+**ctx_expand description.** Replaces the tool's built-in description; empty keeps the built-in one.
+
+Default: empty. Set by: you. Level: Expert.
+
+### `/prompt_surface/tool_descriptions/ctx_note`
+
+**ctx_note description.** Replaces the tool's built-in description; empty keeps the built-in one.
+
+Default: empty. Set by: you. Level: Expert.
+
+### `/prompt_surface/tool_descriptions/ctx_memory`
+
+**ctx_memory description.** Replaces the tool's built-in description; empty keeps the built-in one.
+
+Default: empty. Set by: you. Level: Expert.
+
+### `/prompt_surface/tool_descriptions/ctx_search`
+
+**ctx_search description.** Replaces the tool's built-in description; empty keeps the built-in one.
+
+Default: empty. Set by: you. Level: Expert.
+
+### `/prompt_surface/tool_descriptions/ctx_keep`
+
+**ctx_keep description.** Replaces the tool's built-in description; empty keeps the built-in one.
+
+Default: empty. Set by: you. Level: Expert.
 
 ### `/prompt_surface/guidance_override_path`
 
