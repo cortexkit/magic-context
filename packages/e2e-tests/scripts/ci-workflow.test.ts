@@ -96,10 +96,9 @@ test("native producers start without waiting for unrelated preflight checks", ()
     }
 });
 
-test("artifact consumers start setup immediately and gate tests on artifacts", () => {
+test("artifact consumers check out the source and verify artifacts before running tests", () => {
     for (const id of ["unit-plugin", "unit-pi-plugin", "check-plugin-compat", "e2e-opencode", "e2e-opencode2", "e2e-pi", "e2e-omp", "e2e-host-opencode", "e2e-host-opencode2", "e2e-host-pi", "e2e-host-omp", "rust-mc-module-integration", "rust-workspace-crates", "rust-mc-module-lib", "e2e-rust-hermetic"]) {
         const job = workflow.jobs[id]!;
-        expect(job.needs).toBeUndefined();
         expect(job.steps[0]!.uses).toBe("actions/checkout@v5");
         expect(job.steps.some((step) => step.uses === "./.github/actions/restore-ci-dists" || step.uses === "./.github/actions/wait-ci-artifact")).toBe(true);
         const gate = job.steps.findIndex((step) => step.uses === "./.github/actions/restore-ci-dists" || step.uses === "./.github/actions/wait-ci-artifact");
@@ -145,6 +144,9 @@ test("same-run artifact downloads retry transient failures and guard consumers",
         "ck-mc-release.yml:publish",
         "release.yml:e2e-rust-hermetic",
     ]);
+    const ckRelease = allWorkflowDocuments.find(({ file }) => file === "ck-mc-release.yml")!.workflow;
+    expect(ckRelease.jobs.assemble!.needs).toContain("build");
+    expect(ckRelease.jobs.publish!.needs).toContain("assemble");
     for (const { workflow: current } of allWorkflowDocuments) {
         expect(Object.values(current.jobs).flatMap((job) => job.steps ?? []).filter((step) => step.uses?.startsWith("actions/download-artifact@"))).toEqual([]);
     }
@@ -161,6 +163,7 @@ test("same-run artifact downloads retry transient failures and guard consumers",
     }
 
     const releaseJob = releaseWorkflow.jobs["e2e-rust-hermetic"]!;
+    expect(releaseJob.needs).toContain("e2e-rust-hermetic-build");
     const releaseDownloadIndex = releaseJob.steps.findIndex((step) => step.run?.includes("scripts/download-ci-artifact.py"));
     const releaseDownload = releaseJob.steps[releaseDownloadIndex]!;
     const releaseGuardIndex = releaseJob.steps.findIndex((step) => step.run?.includes("artifact not downloaded"));

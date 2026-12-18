@@ -14,8 +14,11 @@ type Step = {
     env?: Record<string, string>;
     "continue-on-error"?: boolean;
 };
-type Workflow = { jobs: Record<string, { name?: string; steps?: Step[] }> };
+type Workflow = { jobs: Record<string, { name?: string; needs?: string | string[]; steps?: Step[] }> };
 type Action = { inputs: Record<string, { default?: string }>; runs: { steps: Step[] } };
+
+const waitAction = "./.github/actions/wait-ci-artifact";
+const restoreDistsAction = "./.github/actions/restore-ci-dists";
 
 async function yaml<T>(path: string): Promise<T> {
     return Bun.YAML.parse(await Bun.file(new URL(`../.github/${path}`, import.meta.url)).text()) as T;
@@ -25,7 +28,6 @@ test("each CI artifact producer names the upload step that its waiter looks for"
     const ci = await yaml<Workflow>("workflows/ci.yml");
     const restore = await yaml<Action>("actions/restore-ci-dists/action.yml");
     const waiter = await yaml<Action>("actions/wait-ci-artifact/action.yml");
-    const waitAction = "./.github/actions/wait-ci-artifact";
     const consumers = [...restore.runs.steps, ...Object.values(ci.jobs).flatMap((job) => job.steps ?? [])].filter(
         (step) => step.uses === waitAction,
     );
@@ -39,6 +41,41 @@ test("each CI artifact producer names the upload step that its waiter looks for"
         );
     }
     expect(waiter.runs.steps[0]?.run).toContain('--upload-step "$WAIT_UPLOAD_STEP"');
+});
+
+test("same-run artifact waits declare their producers in needs", async () => {
+    const restore = await yaml<Action>("actions/restore-ci-dists/action.yml");
+    const restoreWaits = restore.runs.steps.filter((step) => step.uses === waitAction);
+    expect(restoreWaits.length).toBeGreaterThan(0);
+
+    const errors: string[] = [];
+    for (const workflow of readdirSync(new URL("../.github/workflows/", import.meta.url))) {
+        if (!/\.ya?ml$/.test(workflow)) continue;
+        const { jobs } = await yaml<Workflow>(`workflows/${workflow}`);
+        for (const [id, job] of Object.entries(jobs)) {
+            const needs = typeof job.needs === "string" ? [job.needs] : job.needs ?? [];
+            const waits = (job.steps ?? []).flatMap((step) => {
+                if (step.uses === restoreDistsAction) return restoreWaits;
+                return step.uses === waitAction ? [step] : [];
+            });
+            for (const wait of waits) {
+                const { artifact, producer } = wait.with ?? {};
+                const uploadName = `${artifact}-\${{ github.run_attempt }}`;
+                const matching = Object.entries(jobs).filter(([, candidate]) =>
+                    candidate.name === producer && candidate.steps?.some((step) =>
+                        step.uses?.startsWith("actions/upload-artifact@") && step.with?.name === uploadName,
+                    ),
+                );
+                const producerId = matching[0]?.[0];
+                if (matching.length !== 1 || !producerId) {
+                    errors.push(`${workflow}:${id}: expected one producer named ${producer} for ${artifact}`);
+                } else if (!needs.includes(producerId)) {
+                    errors.push(`${workflow}:${id}: missing needs: ${producerId}`);
+                }
+            }
+        }
+    }
+    expect(errors).toEqual([]);
 });
 
 test("every workflow uses the one exact Bun version for all setup attempts", async () => {
