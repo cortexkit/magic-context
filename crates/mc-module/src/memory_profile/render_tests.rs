@@ -486,6 +486,21 @@ fn the_keeper_pack_leaves_every_other_shipped_prompt_unchanged() {
             .any(|kind| doc.starts_with(&format!("dreamer/swe:{kind}/")));
         if retired {
             assert!(!current_docs.contains_key(doc), "{doc}");
+        } else if doc == "historian/system" {
+            // SWE 1.3.1 adds the attempts rule after the U: line rule; nothing else moves.
+            let previous = rendered(&previous, doc);
+            let anchor = format!("{}\n\n", super::tests::U_LINE_RULE);
+            assert_eq!(previous.matches(&anchor).count(), 1, "{doc}");
+            assert!(!previous.contains(super::tests::ATTEMPTS_RULE), "{doc}");
+            assert_eq!(
+                rendered(&current, doc),
+                previous.replacen(
+                    &anchor,
+                    &format!("{anchor}{}\n\n", super::tests::ATTEMPTS_RULE),
+                    1
+                ),
+                "{doc}"
+            );
         } else {
             assert_eq!(rendered(&current, doc), rendered(&previous, doc), "{doc}");
         }

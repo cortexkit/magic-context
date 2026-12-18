@@ -1,7 +1,7 @@
 {
   "schema": "ck-package/v1",
   "name": "@cortexkit/memory-swe",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "kind": "memory-profile",
   "summary": "Software-engineering memory profile: project rules, architecture, external constraints, config values and naming, plus the dreamer tasks that verify and curate them against the repository.",
   "license": "MIT",
@@ -235,8 +235,8 @@
     },
     {
       "path": "prompts/historian/system/tiers-voice-and-cross-tier.md",
-      "sha256": "34fcbfda9affc59eda7fcd9b3267750bd1d5e3cd23f76b1fa0c996a19a741b60",
-      "bytes": 2281
+      "sha256": "a4463aeaa637931531746e69dcb99a33a8a4bcca7bbbcb205a4ec3157dbae329",
+      "bytes": 2757
     },
     {
       "path": "prompts/historian/system/user-observations-swe.md",

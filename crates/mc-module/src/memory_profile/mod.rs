@@ -66,18 +66,24 @@ pub(crate) fn bundled_swe() -> Result<Profile> {
 
 /// The published SWE chain before the keeper replaced mapping and verification.
 /// Tests of those tasks use its original declarations and checksummed prompts.
+/// A file a later SWE release changed is read from its published 1.2.1 copy
+/// in the test data; every other file is still the bundled folder's.
 #[cfg(test)]
 pub(crate) fn legacy_swe_packages() -> &'static [Package] {
     static PACKAGES: std::sync::OnceLock<[Package; 2]> = std::sync::OnceLock::new();
     PACKAGES.get_or_init(|| {
         let ck = include_bytes!("../../testdata/memory_profile/memory-swe-1.2.1.ck.json");
         let env: Value = serde_json::from_slice(ck).unwrap();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/memory-swe");
+        let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = crate_root.join("profiles/memory-swe");
+        let published = crate_root.join("testdata/memory_profile/memory-swe-1.2.1");
         let files = list(&env, "files")
             .iter()
             .map(|file| {
                 let path = text(file, "path");
-                (path.into(), std::fs::read(root.join(path)).unwrap())
+                let kept = published.join(path);
+                let source = if kept.is_file() { kept } else { root.join(path) };
+                (path.into(), std::fs::read(source).unwrap())
             })
             .collect();
         [

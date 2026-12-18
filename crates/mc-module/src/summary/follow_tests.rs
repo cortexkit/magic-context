@@ -1839,11 +1839,11 @@ async fn ordinary_coding_sends_keep_their_prompt_and_request_bytes() {
     let expected = [
         (
             "d04506845c328388ebe40afb1c5d4ee31a68202b09c70be0e342450769bc3793",
-            "61226696716dba7981bbd49c7c83cfc71400d6ea14fed6823e2d3b3581e3c6d8",
+            "dc3dd525c8ed91fd7cd788f5eede6023ed2a787e10cfdcffa10e962b936d7b47",
         ),
         (
             "1467cea63e2197a4c674d9c2bcc7e629f6d64847a258f42f76d722e0d575a969",
-            "e841ab547cd83f0dfb0c1f15b6900f97626bcceb6682185875a72251b733f048",
+            "baf519a64e1fd5a3baebf646ea4d944857724a245b239f177b78a167a5fa04cd",
         ),
     ];
     for (index, ((_, request), (expected_prompt, expected_body))) in

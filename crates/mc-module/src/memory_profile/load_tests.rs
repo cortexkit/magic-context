@@ -26,7 +26,7 @@ fn coding_pack_replaces_mapping_and_verification_with_keeper() {
     use serde_json::json;
 
     let profile = crate::memory_profile::bundled_swe().unwrap();
-    assert_eq!(profile.version, "1.3.0");
+    assert_eq!(profile.version, "1.3.1");
     let tasks = list(&profile.body, "tasks");
     for removed in ["map-memories", "verify", "verify-broad"] {
         assert!(tasks.iter().all(|task| task["kind"] != removed));

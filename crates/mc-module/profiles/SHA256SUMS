@@ -1,4 +1,4 @@
-c784c03b93c9bb5d2f77fbe5867e3e325e4affb507c14a78e9508d26ab9fc7b8  memory-base/ck.json
+73664eea4721db0cfdd5be7165450392e401456ce7541d68be04766f9d2bbd20  memory-base/ck.json
 22f3263b8c2139c1d065d40db0c3c69735af213e53689852ea0eeb94525fd60d  memory-base/prompts/categories/boundaries.historian.md
 646e8f9be50808f423c2173b4794e9cd863ba86b78cd9a960caea8729d1d93d7  memory-base/prompts/categories/communication.historian.md
 5fe7a3957182a53a7840d10e23876c499f3c658cf8f8a034e35769ec6e661cc7  memory-base/prompts/categories/identity.historian.md
@@ -25,7 +25,7 @@ d1a09057bfc28c6cc5068f3f197c6b71c6cf0262f0087f02e8f91ef08c1cada0  memory-base/pr
 00af1b1ed0cbbc67a83f0f614fe9aa076940780e636dc9b2b76e8efc531f43a4  memory-base/prompts/historian/system/p4-shapes.md
 ff14c11d95a2fdcb79ed7e6e9fd5238e29dec68a9fc3f8ab92e8bb46a12b9448  memory-base/prompts/historian/system/persona.md
 d80da1234fa3440ad80f1cc01f55c49531b66d400c3ae6ecc4ba944609785c3c  memory-base/prompts/historian/system/tiers-p1-to-p4.md
-356731eddba0743b1b8d74466712aa7f1be3926f35ed3bec87e99fdcb055a641  memory-base/prompts/historian/system/tiers-voice-and-cross-tier.md
+fc6dd5046c40c78546966c81133114e830a43eef88ccfd71dd990220244dceb5  memory-base/prompts/historian/system/tiers-voice-and-cross-tier.md
 8aee729ff94574e83111ed2a2c13ffd925bf8f129ec50fbc7e820008f3b493cf  memory-base/prompts/historian/system/time-and-certainty.md
 8218a5b9fcef4a2b29fa1edd3f9a7862966ec27582d86ed741d923907bb006c7  memory-base/prompts/historian/system/u-lines.md
 fb9f586eb6a7d7113a63492f0f563b1b46c410e47f561c4fd527ca2e35f232fe  memory-base/prompts/historian/system/user-observations-end.md
@@ -37,7 +37,7 @@ fbe192b295f4f7f9737a8fdb78e8ed67053af90464c751059163fa13591fba4a  memory-base/pr
 2a866998ff2a8de9f7931acb0e86c6ca52b6a5c6eb57e4ef809cc858ed4e0325  memory-base/prompts/main-agent/system.memory-guidance.full.md
 52e0d65a14f81d56630a4eb80152057f257be7bf185f8a18cff4ab2edc9cb9ad  memory-base/prompts/main-agent/system.memory-guidance.light.md
 406e409997d2a58ce2a097bf25beb173b5f9d6b8b2592177c434b7df4f0df0e1  memory-base/prompts/main-agent/system.memory-mural-guidance.md
-a62ff1376d923e079c0092a641fd5a7484c4a6a76a2044ea409cbe060db2652c  memory-swe/ck.json
+9a6b9f7ccc6663a761af355f549933e8b33be6e8e53958cff506a07316f41c24  memory-swe/ck.json
 5e406f2b9546021f7dd0a35e45de5e738e38bbd19d961145f69ab329c2cdc710  memory-swe/prompts/categories/architecture.historian.md
 d8424e1a2378fea992df33453df3c49adebb0023a405b514907b7e417fbfadaf  memory-swe/prompts/categories/config-values.historian.md
 b332fa9e2885b3e9b5194ba940ea00d667912d8780b1141eb1bb27631fd896a1  memory-swe/prompts/categories/constraints.historian.md
@@ -87,7 +87,7 @@ b2aed7d8363908c0ac6af2fc64061ccbe90af2cda09fe27b2731a38407cf0f9a  memory-swe/pro
 41959b45253c6cee9d6aea1839033eb9cfcb4b98b9ba6c18988ce4ce02c0213c  memory-swe/prompts/historian/system/persona.md
 e56ba8093ea8915ed5da1a4e8ad65458a7348a998e6c1589311d2e7d4f49e37e  memory-swe/prompts/historian/system/primer-candidates.md
 1aac41dba4b42196d6bb45696a9d9bff87f644f7b20d963c75f230afb514a8c3  memory-swe/prompts/historian/system/tiers-p1-to-p4.md
-34fcbfda9affc59eda7fcd9b3267750bd1d5e3cd23f76b1fa0c996a19a741b60  memory-swe/prompts/historian/system/tiers-voice-and-cross-tier.md
+a4463aeaa637931531746e69dcb99a33a8a4bcca7bbbcb205a4ec3157dbae329  memory-swe/prompts/historian/system/tiers-voice-and-cross-tier.md
 578813d5bef79651763b97ca2fa73084b7b9e613bf0b41e70db2f08dbee20e72  memory-swe/prompts/historian/system/user-observations-swe.md
 d2c5e2bd0ca533f012a1abe735ee99c0ca11e12305298f05c5681c7a3e088d52  memory-swe/prompts/historian/system/what-you-produce.md
 b40a5aedce6f8a8affd939f263c912dfbf016d9b1b055d309db59aeb21d78a38  memory-swe/prompts/historian/system/world-experience-split.md

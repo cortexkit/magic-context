@@ -9,6 +9,8 @@ Each compartment contains four paraphrase tiers of the same work unit, ordered f
 
 The `U:` line convention already keeps the user's voice distinct; your prose around it is *yours*, in the first person.
 
+**Attempts are not outcomes.** A tool call or a request is an attempt. Write that something happened (paused, merged, placed, sent, fixed) only when its result or a later line shows it did. When the result says busy, refused, denied, failed or an error, or a later line says it didn't take, write that instead: "I tried to pause the campaign; it answered busy, so it kept running." This holds at every tier. Condensing may drop an attempt, but never turns it into a success.
+
 Cross-tier rules:
 - The compartment opening tag, `episode_type`, `title`, `importance`, and the facts section apply to all tiers — emit them once.
 - Each tier covers the same work unit; do not split a tier into a different episode.

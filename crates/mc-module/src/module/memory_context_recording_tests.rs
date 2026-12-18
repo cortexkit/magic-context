@@ -892,8 +892,8 @@ async fn assert_project_pack_ignored(case: &str) {
     assert_eq!(row, old_row, "stored context for {case}");
     assert_eq!(
         format!("{:x}", Sha256::digest(row.as_bytes())),
-        "e77d361be0d29390a802e0c501f908bc6b4f753e005bb92b3e1258a52a92597d",
-        "stored context bytes for bundled SWE 1.3.0 when there is no project pack"
+        "38f474d8aeabf757dd733fbbf3de576d0597d9aa26bcbcfb8514ed598cd5e7f9",
+        "stored context bytes for bundled SWE 1.3.1 when there is no project pack"
     );
     assert_eq!(output, old_output, "Setup and prompt bytes for {case}");
     let mut classic_output: serde_json::Value = serde_json::from_slice(&output).unwrap();
@@ -925,10 +925,10 @@ async fn assert_project_pack_ignored(case: &str) {
             format!("{:x}", Sha256::digest(&output)),
         ),
         (
-            "3737c4d2e070c303c5dc764fac44cf7b0f5d7d5990a160821263ea5f00ccfdc2".to_owned(),
-            "da7fd815a143b762beaf68691d8a6fc23d2b951c80f3ac06bcd433447c4e2299".to_owned(),
+            "5b84df4861a77382fe1ddc89d6b39f268a590ba954bab96874dcfa300b75c3b9".to_owned(),
+            "d1093e1d9180c07018706ca2815f2ac9624a1eb0c2af72d610dd9f32d65b83a1".to_owned(),
         ),
-        "Setup, view, catalog and historian prompt bytes for bundled SWE 1.3.0 when there is no project pack (classic, then codemode)"
+        "Setup, view, catalog and historian prompt bytes for bundled SWE 1.3.1 when there is no project pack (classic, then codemode)"
     );
 
     if let Some(dir) = std::env::var_os("MC_ROUND2_STORE_ROWS") {
