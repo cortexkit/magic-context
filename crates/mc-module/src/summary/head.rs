@@ -60,9 +60,38 @@ pub struct Inputs<'a> {
     /// The same budget in the counter's units; exact vocabularies need no conversion.
     pub history_local_budget_tokens: u64,
     /// The two budgets a person sets, joined into the one every level fills
-    /// ([`head_memories::budget`]).
+    /// ([`head_memories::budget`]). [`Inputs::memory_budgets`] limits their
+    /// total by the history budget.
     pub memory_budget_tokens: u64,
     pub profile_budget_tokens: u64,
+}
+
+impl Inputs<'_> {
+    /// The memory and profile budgets the head chooses memories with:
+    /// [`bounded_memory_budgets`] of what the person set.
+    pub fn memory_budgets(&self) -> (u64, u64) {
+        bounded_memory_budgets(
+            self.memory_budget_tokens,
+            self.profile_budget_tokens,
+            self.history_budget_tokens,
+        )
+    }
+}
+
+/// The memory and user-profile budgets with their total limited to the
+/// history budget: the share of the window, up to the execute threshold,
+/// that the history block is sized from. Without the limit a large memory
+/// budget could make the history head bigger than the model's window. A cut
+/// comes out of the memory budget first, then the profile's. A history
+/// budget of zero means the window is not known, and the budgets stay as
+/// set.
+pub fn bounded_memory_budgets(memory: u64, profile: u64, history: u64) -> (u64, u64) {
+    if history == 0 {
+        return (memory, profile);
+    }
+    let total = memory.saturating_add(profile).min(history);
+    let profile = profile.min(total);
+    (total - profile, profile)
 }
 
 /// What the head shows for one memory.
@@ -616,11 +645,12 @@ impl Chosen {
 /// The rendering function's choice for a fold of `inputs`, among every row,
 /// at the time the fold renders.
 pub fn chosen_at_fold(inputs: &Inputs) -> Chosen {
+    let (memory, profile) = inputs.memory_budgets();
     let selection = head_memories::choose(
         inputs.rows,
         inputs.classes,
         inputs.counter,
-        &head_memories::budget(inputs.memory_budget_tokens, inputs.profile_budget_tokens),
+        &head_memories::budget(memory, profile),
         inputs.now_ms,
     );
     Chosen {
@@ -651,6 +681,14 @@ const CORRECTION_ALLOWANCE_RATIO: f64 = 0.25;
 /// of the token pool the three levels' memories are chosen from.
 pub(crate) fn updates_allowance_tokens(pool_tokens: u64) -> u64 {
     (pool_tokens as f64 * CORRECTION_ALLOWANCE_RATIO) as u64
+}
+
+/// [`updates_allowance_tokens`] of the pool the fold chooses memories from,
+/// after [`Inputs::memory_budgets`] limits it, so `m[0]` and `m[1]` use the
+/// same budget.
+fn updates_allowance(inputs: &Inputs) -> u64 {
+    let (memory, profile) = inputs.memory_budgets();
+    updates_allowance_tokens(memory + profile)
 }
 /// Below this many `m[0]` tokens the `m[1]`/`m[0]` ratio is not a useful bound.
 const M0_DRIFT_RATIO_FLOOR_TOKENS: u64 = 500;
@@ -1050,8 +1088,7 @@ pub(crate) fn delta_with_visibility(
         )) + line_tokens(&lines_of(Form::Full, &next.committed));
         let mut used_markers = line_tokens(&lines_of(Form::Marker, &next.committed));
         let mut full_count = lines_of(Form::Full, &next.committed).len();
-        let allowance =
-            updates_allowance_tokens(inputs.memory_budget_tokens + inputs.profile_budget_tokens);
+        let allowance = updates_allowance(inputs);
         let marker_reserve = MARKER_RESERVE_TOKENS.min(allowance / 2);
         let mut cap = inputs.history_budget_tokens as f64 * M1_ABSOLUTE_CAP_RATIO;
         let m0_tokens = tokens(&baseline.m0);
@@ -1188,6 +1225,10 @@ pub fn head_ops(m0: &str, m1: &str, mural: Option<InsertedImage>) -> Vec<EditOp>
 pub fn is_head(op: &EditOp) -> bool {
     matches!(op, EditOp::Insert { message, .. } if message.id == M0_ID || message.id == M1_ID)
 }
+
+#[cfg(test)]
+#[path = "head_memory_bound_tests.rs"]
+mod memory_bound_tests;
 
 #[cfg(test)]
 mod tests {

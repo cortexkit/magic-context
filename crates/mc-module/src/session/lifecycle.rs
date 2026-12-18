@@ -53,6 +53,7 @@ impl Session {
             read_wait: Default::default(),
             window_over_budget: false,
             warned_no_prompt: false,
+            logged_memory_budget_bound: false,
             notes: Default::default(),
             surface_tokens: (None, None),
             threshold: (

@@ -302,7 +302,7 @@ Default: on. Set by: you, a workspace or a project. Level: Simple.
 
 ### `/memory/injection_budget_tokens`
 
-**Memory injection budget.** Tokens for memories in the history head, 500 to 20,000. A fixed 4,000 for the user profile is added, and project memories, workspace memories and the user profile share the total.
+**Memory injection budget.** Tokens for memories in the history head, at least 500. A fixed 4,000 for the user profile is added, and project memories, workspace memories and the user profile share the total. The total never exceeds the history budget's share of the window.
 
 Default: `4000`. Set by: you, a workspace or a project. Level: Advanced.
 

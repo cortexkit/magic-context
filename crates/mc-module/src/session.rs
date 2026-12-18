@@ -89,6 +89,9 @@ pub struct Session {
     /// Whether this session already logged that its runner's conditions
     /// leave out the prompt size while its steps report usage.
     warned_no_prompt: bool,
+    /// Whether this session already logged that the history budget's share
+    /// of the window cuts the memory budget it is set to.
+    logged_memory_budget_bound: bool,
     /// The execute threshold the newest pass ran under, and which setting
     /// decided it, for the apps' session metadata.
     pub(crate) threshold: (f64, &'static str),

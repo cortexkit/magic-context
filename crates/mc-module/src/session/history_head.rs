@@ -197,6 +197,7 @@ impl Session {
         #[cfg(test)]
         let now = TEST_FOLD_CLOCK.get().unwrap_or(now);
         let shape = self.head_shape(settings);
+        self.log_memory_budget_bound(settings, shape.history_budget_tokens);
         // With memory off, the history head shows no memories and no user
         // profile, as the standalone plugin's does. The user profile is the
         // person's, read whatever the session's project.
@@ -934,6 +935,30 @@ impl Session {
                     .as_ref()
                     .is_none_or(|shape| shape.requires_fold(&now))
         })
+    }
+
+    /// Log once per session, at INFO, when the history budget's share of the
+    /// window cuts the memory and profile budgets the person set
+    /// ([`head::bounded_memory_budgets`]).
+    fn log_memory_budget_bound(&mut self, settings: &Settings, history_budget_tokens: u64) {
+        if self.logged_memory_budget_bound || !settings.memory_enabled {
+            return;
+        }
+        let configured = settings.memory_budget_tokens + settings.profile_budget_tokens;
+        let (memory, profile) = head::bounded_memory_budgets(
+            settings.memory_budget_tokens,
+            settings.profile_budget_tokens,
+            history_budget_tokens,
+        );
+        if memory + profile < configured {
+            self.logged_memory_budget_bound = true;
+            tracing::info!(
+                session = %self.key.session,
+                configured_tokens = configured,
+                effective_tokens = memory + profile,
+                "ck-mc: session: the memory budget is limited to the history budget's share of the window"
+            );
+        }
     }
 }
 

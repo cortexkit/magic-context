@@ -649,11 +649,11 @@ fn a_project_only_raises_the_percentage_threshold() {
 
 #[test]
 fn out_of_range_values_are_dropped_not_clamped() {
-    // The plugin's loader drops these leaves and keeps the default
-    // (`project-config-trust-boundary.test.ts`: an injection budget of
-    // 20,001 reads as 4,000).
+    // The plugin's loader drops these leaves and keeps the default. The
+    // injection budget has no maximum any more (the head limits it to the
+    // history budget's share of the window), so only its minimum drops it.
     let settings = resolve_for_test(
-        json!({"history_budget_percentage": 0.9, "memory": {"injection_budget_tokens": 20_001,
+        json!({"history_budget_percentage": 0.9, "memory": {"injection_budget_tokens": 499,
             "auto_search": {"score_threshold": 0.99, "min_prompt_chars": 1}}}),
         json!({}),
         OPUS,
@@ -682,6 +682,13 @@ fn out_of_range_values_are_dropped_not_clamped() {
     );
     assert_eq!(set.history_budget_percentage, 0.3);
     assert_eq!(set.memory_budget_tokens, 8_000);
+    let large = resolve_for_test(
+        json!({"memory": {"injection_budget_tokens": 200_000}}),
+        json!({}),
+        OPUS,
+        1_000,
+    );
+    assert_eq!(large.memory_budget_tokens, 200_000);
 }
 
 #[test]

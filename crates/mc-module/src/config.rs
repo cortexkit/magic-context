@@ -953,7 +953,12 @@ fn resolve_layers(
         {
             settings.auto_promote = promote;
         }
-        if let Some(budget) = whole_in_range(tier, "/memory/injection_budget_tokens", 500, 20_000) {
+        // No upper bound: the head limits the memory and profile total to
+        // the history budget's share of the window
+        // (`summary::head::bounded_memory_budgets`).
+        if let Some(budget) =
+            whole_in_range(tier, "/memory/injection_budget_tokens", 500, u64::MAX)
+        {
             settings.memory_budget_tokens = budget;
         }
         // A project may turn the mural on or off, as in the plugin: it only
