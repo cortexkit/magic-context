@@ -1517,8 +1517,7 @@ async function setupContext(
      */
     const budgetedDraft = (draft: SessionContext, kept?: KeptImageBudgetRow) => {
         const key = fitModelKey(draft);
-        const model =
-            imageBudgetModels.get(key) ?? (kept?.key === key ? kept.model : undefined);
+        const model = imageBudgetModels.get(key) ?? (kept?.key === key ? kept.model : undefined);
         const runtimeProvider = model?.runtimeProvider;
         if (
             !model &&
