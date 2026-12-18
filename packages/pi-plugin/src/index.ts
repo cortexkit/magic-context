@@ -60,7 +60,6 @@ import {
 } from "@magic-context/core/features/magic-context/memory/project-identity";
 import { detectOverflow } from "@magic-context/core/features/magic-context/overflow-detection";
 import { resolveSessionCacheTtl } from "@magic-context/core/features/magic-context/session-cache-ttl";
-import { runSessionProjectBackfill } from "@magic-context/core/features/magic-context/session-project-backfill";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import {
 	getOrCreateSessionMeta,
@@ -201,10 +200,9 @@ import {
 	unregisterPiDreamerProject,
 	validatePiDreamerModels,
 } from "./dreamer";
-import { loadDefaultPiSessionApi } from "./dreamer/pi-session-api";
 import {
-	backfillPiSessionActivity,
 	observePiMessageActivity,
+	runPiStartupSessionBackfills,
 } from "./dreamer/session-activity-pi";
 import { registerPiDroppedInputGuard } from "./dropped-input-guard-pi";
 import {
@@ -1340,58 +1338,9 @@ async function startPiMagicContextRuntime(
 		scheduleAfterBootQuiet(() => {
 			void (async () => {
 				try {
-					let sessions:
-						| Array<{ sessionId: string; directory: string }>
-						| undefined;
-					await runSessionProjectBackfill(
-						database,
-						async (afterSessionId, limit) => {
-							if (!sessions) {
-								const api = await loadDefaultPiSessionApi();
-								const sessionsById = new Map<
-									string,
-									{ sessionId: string; directory: string }
-								>();
-								for (const session of (await api.listSessions()) as Array<{
-									id?: unknown;
-									cwd?: unknown;
-								}>) {
-									const sessionId =
-										typeof session?.id === "string" ? session.id : "";
-									const directory =
-										typeof session?.cwd === "string" ? session.cwd : "";
-									if (
-										sessionId &&
-										(!sessionsById.has(sessionId) || directory)
-									) {
-										sessionsById.set(sessionId, { sessionId, directory });
-									}
-								}
-								sessions = [...sessionsById.values()];
-							}
-							const offset =
-								afterSessionId === null
-									? 0
-									: sessions.findIndex(
-											(session) => session.sessionId === afterSessionId,
-										) + 1;
-							return sessions.slice(offset, offset + limit);
-						},
-						{ allowHomeProject },
-					);
-					const api = await loadDefaultPiSessionApi();
-					const paths = new Map<string, string>();
-					for (const session of (await api.listSessions()) as Array<{
-						id?: unknown;
-						path?: unknown;
-					}>) {
-						if (
-							typeof session.id === "string" &&
-							typeof session.path === "string"
-						)
-							paths.set(session.id, session.path);
-					}
-					await backfillPiSessionActivity(database, PI_HARNESS_KIND, paths);
+					await runPiStartupSessionBackfills(database, PI_HARNESS_KIND, {
+						allowHomeProject,
+					});
 				} catch (err) {
 					warn(`[session-projects] background runner failed: ${err}`);
 				}
