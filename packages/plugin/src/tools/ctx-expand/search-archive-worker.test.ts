@@ -11,7 +11,11 @@ import {
     getMessageFtsCoverageScansOnThisThreadForTest,
     withMessageFtsSessionFilter,
 } from "../../features/magic-context/message-fts-session-filter";
-import { closeReadOnlySessionDb } from "../../hooks/magic-context/read-session-db";
+import { prewarmRawSessionOrdinalsForDb } from "../../hooks/magic-context/raw-ordinal-warmup";
+import {
+    closeReadOnlySessionDb,
+    withReadOnlySessionDb,
+} from "../../hooks/magic-context/read-session-db";
 import {
     getExactOrdinalScansOnThisThreadForTest,
     readRawSessionMessageIdOrdinalsForRangeFromDb,
@@ -32,6 +36,15 @@ afterEach(() => {
     else process.env.OPENCODE_DB = previousOpenCodeDb;
 });
 
+async function warmFixtureOrdinals(): Promise<void> {
+    // Warm the tool's read-only handle, not the fixture writer. The archive assertions
+    // should not depend on the worker finishing within the tool's interactive wait budget.
+    const outcome = await withReadOnlySessionDb((db) =>
+        prewarmRawSessionOrdinalsForDb(db, SESSION),
+    );
+    expect(outcome).toBe("warm");
+}
+
 function addArchive(db: Database, duplicate = false): void {
     const insert = db.prepare(`INSERT INTO message_history_fts
         (session_id,message_ordinal,message_id,role,content) VALUES (?,?,?,?,?)`);
@@ -50,6 +63,7 @@ it("worker archive is byte-identical for mapped and legacy rows in every ctx_exp
     const db = contextStore(join(f.dir, "context.db"));
     process.env.OPENCODE_DB = join(f.dir, "opencode.db");
     try {
+        await warmFixtureOrdinals();
         for (const duplicate of [false, true]) {
             db.exec(
                 "DELETE FROM message_history_fts; DELETE FROM message_fts_rowid_map; DELETE FROM message_fts_rowid_map_backfill_state",
@@ -121,6 +135,7 @@ it("ctx_expand performs zero exact full-scan, archive, or coverage reads on the 
         resetExactOrdinalScansOnThisThreadForTest();
         const archiveReads = getArchiveReadsOnThisThreadForTest();
         const coverageScans = getMessageFtsCoverageScansOnThisThreadForTest();
+        await warmFixtureOrdinals();
         const expand = createCtxExpandTools({ db }).ctx_expand;
         for (const args of [
             { message: 2 },
