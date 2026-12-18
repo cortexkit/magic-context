@@ -84,7 +84,7 @@ async fn project_removal_resumes_started_chat_and_keeps_a_chat_with_new_rows() {
     });
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn chat_erase_times_out_without_deleting_under_a_running_worker() {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
@@ -120,31 +120,50 @@ async fn chat_erase_times_out_without_deleting_under_a_running_worker() {
         harness: key.harness.clone(),
         session: key.session.clone(),
     };
-    let (answer, sent) = tokio::join!(module.erase_chat(request.clone()), worker.recv());
-    assert!(matches!(sent, Some(Job::Discard { .. })));
-    assert_eq!(answer.unwrap_err().code, "chat_live");
-
     let gate = module.journal().gate();
-    assert_eq!(
-        gate.retired(&key.session),
-        Some(crate::agent_data::gate::Retired::Erasing)
-    );
-    assert_eq!(
-        module.erase_chat(request.clone()).await.unwrap_err().code,
-        "chat_live"
-    );
-    let mut changes = gate.subscribe_changes();
-    drop(worker);
-    tokio::time::timeout(Duration::from_secs(2), changes.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    // The timed-out attempt only drained the worker. The retry still has the
-    // marker as evidence and erases the stored chat, rather than finding it absent.
-    assert_eq!(
-        module.erase_chat(request).await.unwrap(),
-        json!({"erased": true})
-    );
+    let has_marker = || {
+        module.inner.db.as_ref().unwrap().with_connection(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_meta WHERE harness=?1 AND session_id=?2)",
+                rusqlite::params![key.harness, key.session],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        })
+    };
+
+    // The SQLite writer runs outside Tokio. Only spend the erase deadline
+    // after the fake worker receives Discard, not while waiting for disk I/O.
+    crate::embedding::circuit_tests::without_auto_advance("chat erase", async {
+        let (answer, ()) = tokio::join!(module.erase_chat(request.clone()), async {
+            assert!(matches!(worker.recv().await, Some(Job::Discard { .. })));
+            tokio::time::advance(WAIT + Duration::from_millis(1)).await;
+        });
+        assert_eq!(answer.unwrap_err().code, "chat_live");
+        assert_eq!(gate.retired(&key.session), Some(Retired::Erasing));
+        assert_eq!(
+            module.erase_chat(request.clone()).await.unwrap_err().code,
+            "chat_live"
+        );
+
+        let mut changes = gate.subscribe_changes();
+        drop(worker);
+        while gate.retired(&key.session).is_some() {
+            changes.recv().await.unwrap();
+        }
+        assert!(!module.inner.workers.lock().unwrap().contains_key(&key));
+        assert!(
+            has_marker(),
+            "the timed-out erase must leave the chat stored"
+        );
+
+        assert_eq!(
+            module.erase_chat(request).await.unwrap(),
+            json!({"erased": true})
+        );
+        assert!(!has_marker(), "the retry must delete the stored chat");
+    })
+    .await;
 }
 
 const BOX_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
