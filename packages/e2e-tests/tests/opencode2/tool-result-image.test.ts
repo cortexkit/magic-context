@@ -114,7 +114,7 @@ async function readImageSession(options: OpenCode2SpawnOptions, imageData = PNG_
 		client = connect();
 		await waitForPluginActive(client, host.cwd);
 	};
-	return { host: () => host, mock, session, turn, restart, readIssued: () => issued };
+	return { host: () => host, mock, session, turn, restart, png, readIssued: () => issued };
 }
 
 /** The host's own rendering of the read result, with no plugin loaded. */
@@ -124,14 +124,14 @@ async function hostOwnReadResult() {
 		const bodies = await run.turn("READ-IMAGE please look at pixel.png");
 		const result = bodies.map(readResult).find(Boolean);
 		expect(result).toBeDefined();
-		return result!;
+		return { result: result!, png: run.png };
 	} finally {
 		await run.host().stop();
 	}
 }
 
 test("a tool-result image reaches the provider as the host's own image block, and a priced pass's prefix survives the defer after it", async () => {
-	const hostResult = await hostOwnReadResult();
+	const { result: hostResult, png: controlPng } = await hostOwnReadResult();
 	// Precondition: without Magic Context the host sends the read as text plus an image block.
 	expect(Array.isArray(hostResult.output)).toBe(true);
 	const hostImage = (hostResult.output as Array<{ type?: string }>).find(
@@ -163,6 +163,12 @@ test("a tool-result image reaches the provider as the host's own image block, an
 
 		const withResult = [...readBodies, priced, deferred].filter((body) => readResult(body));
 		expect(withResult.length).toBeGreaterThanOrEqual(3);
+		const hostText = (hostResult.output as Array<{ type?: string; text?: string }>).find(
+			(entry) => entry.type === "input_text",
+		)!.text!;
+		// The same read can name a different absolute path because each host has its own fixture.
+		const expectedText = hostText.replace(controlPng, () => run.png);
+		const tagPrefix = /^§\d+§ /;
 		for (const body of withResult) {
 			const output = readResult(body)!.output;
 			// Never the result serialized into a string: that is base64 as model-visible text.
@@ -173,12 +179,9 @@ test("a tool-result image reaches the provider as the host's own image block, an
 			expect(entries.map((entry) => entry.type)).toEqual(
 				(hostResult.output as Array<{ type?: string }>).map((entry) => entry.type),
 			);
-			const hostText = (hostResult.output as Array<{ type?: string; text?: string }>).find(
-				(entry) => entry.type === "input_text",
-			)!.text!;
-			expect(entries.find((entry) => entry.type === "input_text")?.text).toMatch(
-				new RegExp(`^§\\d+§ ${hostText}$`),
-			);
+			const taggedText = entries.find((entry) => entry.type === "input_text")?.text;
+			expect(taggedText).toMatch(tagPrefix);
+			expect(taggedText!.replace(tagPrefix, "")).toBe(expectedText);
 		}
 		// The defer appends to the priced pass: the priced pass's bytes are an exact prefix.
 		expect(sha(deferred.input!.slice(0, priced.input!.length))).toBe(sha(priced.input));
