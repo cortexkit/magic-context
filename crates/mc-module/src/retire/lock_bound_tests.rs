@@ -114,7 +114,11 @@ fn a_table_without_rowids_starts_at_one_row_and_its_longest_transaction_is_named
         base.transactions
     );
     assert!(!removed.longest_phase.is_empty());
-    assert!(removed.longest_rows >= 1);
+    // Which transaction is longest is real time, so on a loaded machine it can
+    // be a step that found no rows. Its rows never exceed the largest batch
+    // (37); the_longest_transaction_is_recorded_with_its_step_rows_and_batch
+    // checks the record itself with fixed durations.
+    assert!(removed.longest_rows <= 37, "{}", removed.longest_rows);
 }
 
 /// The longest transaction is recorded with its step, its rows and whether
