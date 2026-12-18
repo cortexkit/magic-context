@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, rmdirSync, unlinkSync } from "node:fs";
 import * as path from "node:path";
+import { drainBackgroundBatches } from "../../shared/background-batch-drain";
 import { getMagicContextStorageDir } from "../../shared/data-path";
 import type { Database } from "../../shared/sqlite";
 import { withStorageFileMutex } from "../../shared/storage-file-mutex";
@@ -12,6 +13,7 @@ export const PI_SERVED_TAG_NUMBERS_DIR = "pi-served-tag-numbers";
 /** Match `pruneStaleLkgSlots` (7 days). */
 export const PI_SERVED_ARRAY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const SWEEP_BATCH_SIZE = 32;
 const SESSION_STEM_FILE = /^[A-Za-z0-9._-]+-[a-f0-9]{12}\.jsonl$/;
 const ATOMIC_TEMP_FILE = /^[A-Za-z0-9._-]+-[a-f0-9]{12}\.jsonl\.[1-9]\d*\.[a-f0-9]{12}\.tmp$/;
 
@@ -180,10 +182,38 @@ function loadActiveLkgSessionStems(db: Database): Set<string> | null {
     }
 }
 
+interface ActiveLkgWatermark {
+    readonly rowCount: number;
+    readonly maxCapturedAt: number;
+}
+
+function readActiveLkgWatermark(db: Database): ActiveLkgWatermark | null {
+    try {
+        const row = db
+            .prepare(
+                "SELECT COUNT(*) AS row_count, COALESCE(MAX(captured_at), 0) AS max_captured_at FROM lkg_slots",
+            )
+            .get() as { row_count?: number; max_captured_at?: number } | undefined;
+        if (!row) return null;
+        return {
+            rowCount: Number(row.row_count ?? 0),
+            maxCapturedAt: Number(row.max_captured_at ?? 0),
+        };
+    } catch {
+        return null;
+    }
+}
+
 let lastSweep: { directory: string; at: number } | undefined;
 
 export function resetPiServedArraySweepThrottleForTests(): void {
     lastSweep = undefined;
+}
+
+export interface SweepPiServedArrayOptions {
+    readonly batchSize?: number;
+    readonly budgetMs?: number;
+    readonly yieldFn?: () => Promise<void>;
 }
 
 /**
@@ -191,65 +221,123 @@ export function resetPiServedArraySweepThrottleForTests(): void {
  * the LKG retention window (7 days) whose session has no `lkg_slots` row.
  * `pi-served-tag-numbers` is intentionally excluded: it is never removed by age while
  * its session exists, only on permanent session deletion.
+ *
+ * Runs in bounded batches that yield between batches so large backlogs never stall Pi,
+ * and reloads `lkg_slots` only when its aggregate watermark changes between batches or
+ * before deleting a candidate file.
  */
-export function sweepPiServedArrayFiles(
+export async function sweepPiServedArrayFiles(
     db: Database,
     now = Date.now(),
     storageDir = getMagicContextStorageDir(),
-): { removedDigests: number; removedBodies: number } {
+    options: SweepPiServedArrayOptions = {},
+): Promise<{ removedDigests: number; removedBodies: number }> {
     if (lastSweep?.directory === storageDir && now - lastSweep.at < DAY_MS) {
         return { removedDigests: 0, removedBodies: 0 };
     }
-    const activeFiles = loadActiveLkgSessionStems(db);
-    if (!activeFiles) return { removedDigests: 0, removedBodies: 0 };
-    lastSweep = { directory: storageDir, at: now };
+    let watermark = readActiveLkgWatermark(db);
+    let activeFiles = watermark ? loadActiveLkgSessionStems(db) : null;
+    if (!watermark || !activeFiles) return { removedDigests: 0, removedBodies: 0 };
 
-    const sweepDir = (subDir: string, useDigestMutex: boolean): number => {
-        if (!isRealStorageSubdirectory(storageDir, subDir)) return 0;
+    const refreshActiveFilesIfChanged = (): Set<string> | null => {
+        const current = readActiveLkgWatermark(db);
+        if (!current) return null;
+        if (
+            watermark &&
+            current.rowCount === watermark.rowCount &&
+            current.maxCapturedAt === watermark.maxCapturedAt &&
+            activeFiles
+        ) {
+            return activeFiles;
+        }
+        const reloaded = loadActiveLkgSessionStems(db);
+        if (!reloaded) return null;
+        watermark = current;
+        activeFiles = reloaded;
+        return reloaded;
+    };
+
+    interface SweepCandidate {
+        readonly kind: "digest" | "body";
+        readonly entry: string;
+        readonly filePath: string;
+        readonly isLedgerFile: boolean;
+    }
+
+    const candidates: SweepCandidate[] = [];
+    const collectDir = (subDir: string, kind: "digest" | "body"): void => {
+        if (!isRealStorageSubdirectory(storageDir, subDir)) return;
         const dirPath = path.join(storageDir, subDir);
-        let removed = 0;
         let entries: string[];
         try {
             entries = readdirSync(dirPath);
         } catch {
-            return 0;
+            return;
         }
         for (const entry of entries) {
             const isLedgerFile = SESSION_STEM_FILE.test(entry);
             const isTempFile = !isLedgerFile && ATOMIC_TEMP_FILE.test(entry);
             if (!isLedgerFile && !isTempFile) continue;
-            if (isLedgerFile && activeFiles.has(entry)) continue;
-            const filePath = path.join(dirPath, entry);
-            const removeIfStillStale = (): boolean => {
-                const stat = lstatSync(filePath);
-                if (!stat.isFile() || stat.isSymbolicLink()) return false;
-                if (now - stat.mtimeMs <= PI_SERVED_ARRAY_RETENTION_MS) return false;
-                if (isLedgerFile) {
-                    // Re-check lkg_slots right before unlink so a session that committed
-                    // a slot after the initial scan is never stripped.
-                    const refreshed = loadActiveLkgSessionStems(db);
-                    if (!refreshed || refreshed.has(entry)) return false;
-                }
-                return removeRegularFile(filePath);
-            };
-            try {
-                const stat = lstatSync(filePath);
-                if (!stat.isFile() || stat.isSymbolicLink()) continue;
-                if (now - stat.mtimeMs <= PI_SERVED_ARRAY_RETENTION_MS) continue;
-                const deleted =
-                    useDigestMutex && isLedgerFile
-                        ? withPiServedDigestMutex(filePath, removeIfStillStale)
-                        : removeIfStillStale();
-                if (deleted) removed++;
-            } catch {
-                // Another process may have replaced or removed the file, or mutex contended.
-            }
+            if (isLedgerFile && activeFiles?.has(entry)) continue;
+            candidates.push({
+                kind,
+                entry,
+                filePath: path.join(dirPath, entry),
+                isLedgerFile,
+            });
         }
-        return removed;
     };
 
-    return {
-        removedDigests: sweepDir(PI_SERVED_ARRAY_DIGESTS_DIR, true),
-        removedBodies: sweepDir(PI_SERVED_ARRAY_BODIES_DIR, false),
-    };
+    collectDir(PI_SERVED_ARRAY_DIGESTS_DIR, "digest");
+    collectDir(PI_SERVED_ARRAY_BODIES_DIR, "body");
+
+    const batchSize = Math.max(1, options.batchSize ?? SWEEP_BATCH_SIZE);
+    let cursor = 0;
+    let removedDigests = 0;
+    let removedBodies = 0;
+
+    await drainBackgroundBatches(
+        () => {
+            if (cursor >= candidates.length) return false;
+            const end = Math.min(candidates.length, cursor + batchSize);
+            for (; cursor < end; cursor++) {
+                const candidate = candidates[cursor];
+                if (!candidate) continue;
+                const { kind, entry, filePath, isLedgerFile } = candidate;
+                const removeIfStillStale = (): boolean => {
+                    const stat = lstatSync(filePath);
+                    if (!stat.isFile() || stat.isSymbolicLink()) return false;
+                    if (now - stat.mtimeMs <= PI_SERVED_ARRAY_RETENTION_MS) return false;
+                    if (isLedgerFile) {
+                        const currentActive = refreshActiveFilesIfChanged();
+                        if (!currentActive || currentActive.has(entry)) return false;
+                    }
+                    return removeRegularFile(filePath);
+                };
+                try {
+                    const stat = lstatSync(filePath);
+                    if (!stat.isFile() || stat.isSymbolicLink()) continue;
+                    if (now - stat.mtimeMs <= PI_SERVED_ARRAY_RETENTION_MS) continue;
+                    const deleted =
+                        kind === "digest" && isLedgerFile
+                            ? withPiServedDigestMutex(filePath, removeIfStillStale)
+                            : removeIfStillStale();
+                    if (deleted) {
+                        if (kind === "digest") removedDigests++;
+                        else removedBodies++;
+                    }
+                } catch {
+                    // Another process may have replaced or removed the file, or mutex contended.
+                }
+            }
+            return cursor < candidates.length;
+        },
+        { budgetMs: options.budgetMs ?? 2000, yieldFn: options.yieldFn },
+    );
+
+    if (cursor >= candidates.length) {
+        lastSweep = { directory: storageDir, at: now };
+    }
+
+    return { removedDigests, removedBodies };
 }

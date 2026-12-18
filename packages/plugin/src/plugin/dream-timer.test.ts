@@ -552,7 +552,7 @@ describe("dream-timer message-history maintenance (static)", () => {
             source.indexOf("async function runMessageHistoryMaintenance(") + 400,
         );
         expect(maintenance).toContain("sweepTokenCountSidecars()");
-        expect(maintenance).toContain("sweepPiServedArrayFiles(db)");
+        expect(maintenance).toContain("await sweepPiServedArrayFiles(db)");
     });
 });
 

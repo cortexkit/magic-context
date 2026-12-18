@@ -453,7 +453,7 @@ function persistTickOutcome(db: Database, failure: DreamerTickFailure | null): v
 
 async function runMessageHistoryMaintenance(db: Database): Promise<void> {
     sweepTokenCountSidecars();
-    sweepPiServedArrayFiles(db);
+    await sweepPiServedArrayFiles(db);
     const prunedIdentities = await pruneMissingProjectIdentities();
     if (prunedIdentities > 0)
         log(`[magic-context] pruned ${prunedIdentities} missing project identities`);

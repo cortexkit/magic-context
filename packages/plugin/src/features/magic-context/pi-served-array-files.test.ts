@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getMagicContextStorageDir } from "../../shared/data-path";
@@ -157,7 +157,7 @@ describe("Pi served-array file retention (#1148)", () => {
     });
 
     test("maintenance sweep removes stale digests/bodies without an lkg_slots row, keeps active-slot files of any age, and never removes tag-numbers by age", async () => {
-        await withStorageFixture(({ db, storageDir }) => {
+        await withStorageFixture(async ({ db, storageDir }) => {
             const now = Date.parse("2026-12-18T12:00:00Z");
             const expiredTime = new Date(now - PI_SERVED_ARRAY_RETENTION_MS - 60_000);
             const veryOldTime = new Date(now - 90 * 24 * 60 * 60 * 1000);
@@ -187,7 +187,9 @@ describe("Pi served-array file retention (#1148)", () => {
             writeFileSync(unrelated, "keep me", { mode: 0o600 });
             utimesSync(unrelated, veryOldTime, veryOldTime);
 
-            const result = sweepPiServedArrayFiles(db, now, storageDir);
+            const result = await sweepPiServedArrayFiles(db, now, storageDir, {
+                yieldFn: () => Promise.resolve(),
+            });
             expect(result).toEqual({ removedDigests: 1, removedBodies: 1 });
 
             expect(existsSync(orphan.digest)).toBe(false);
@@ -206,10 +208,62 @@ describe("Pi served-array file retention (#1148)", () => {
         });
     });
 
+    test("maintenance sweep yields between bounded batches and avoids repeated full lkg_slots scans unless slots change", async () => {
+        await withStorageFixture(async ({ db, storageDir }) => {
+            const now = Date.parse("2026-12-18T12:00:00Z");
+            const expiredTime = new Date(now - PI_SERVED_ARRAY_RETENTION_MS - 60_000);
+            const lateResumedId = "ses-batch-late-slot";
+            const created: Array<{ id: string; digest: string; body: string }> = [];
+
+            for (let i = 0; i < 5; i++) {
+                const id = i === 4 ? lateResumedId : `ses-batch-${i}`;
+                const files = createAllThreePiServedFiles(id, storageDir);
+                utimesSync(files.digest, expiredTime, expiredTime);
+                utimesSync(files.body, expiredTime, expiredTime);
+                created.push({ id, digest: files.digest, body: files.body });
+            }
+
+            let fullTableReads = 0;
+            const originalPrepare = db.prepare.bind(db);
+            const prepareSpy = spyOn(db, "prepare").mockImplementation(((sql: string) => {
+                if (sql.trim() === "SELECT session_id FROM lkg_slots") {
+                    fullTableReads++;
+                }
+                return originalPrepare(sql);
+            }) as typeof db.prepare);
+
+            let yields = 0;
+            try {
+                const result = await sweepPiServedArrayFiles(db, now, storageDir, {
+                    batchSize: 2,
+                    yieldFn: async () => {
+                        yields++;
+                        // Simulate a session committing an lkg_slots row between batches.
+                        if (yields === 1) {
+                            insertLkgSlot(db, lateResumedId, now);
+                        }
+                        await Promise.resolve();
+                    },
+                });
+                // 5 sessions * 2 dirs = 10 candidates -> 4 batches (2 each) + final batch -> multiple yields.
+                expect(yields).toBeGreaterThanOrEqual(4);
+                // Initial scan (1) + single reload when watermark changed after batch 1 (1) = 2 full reads,
+                // NOT one per file (which would be 11).
+                expect(fullTableReads).toBe(2);
+                // The 4 other sessions were swept; lateResumedId kept any file not yet reached before its slot landed.
+                expect(result.removedDigests + result.removedBodies).toBeLessThan(10);
+                // At minimum the body (collected after digests) for lateResumedId must still exist.
+                expect(existsSync(created[4].body)).toBe(true);
+            } finally {
+                prepareSpy.mockRestore();
+            }
+        });
+    });
+
     test.skipIf(process.platform === "win32")(
         "file operations stay inside the storage directory and refuse symlinked subdirectories",
         async () => {
-            await withStorageFixture(({ db, storageDir }) => {
+            await withStorageFixture(async ({ db, storageDir }) => {
                 const outside = createTestTempDir("pi-served-outside-");
                 try {
                     const targetFile = join(
@@ -222,7 +276,9 @@ describe("Pi served-array file retention (#1148)", () => {
 
                     symlinkSync(outside.dir, join(storageDir, "pi-served-array-digests"));
                     removePiServedArrayFiles("ses-link", storageDir);
-                    sweepPiServedArrayFiles(db, Date.now(), storageDir);
+                    await sweepPiServedArrayFiles(db, Date.now(), storageDir, {
+                        yieldFn: () => Promise.resolve(),
+                    });
 
                     expect(existsSync(targetFile)).toBe(true);
                 } finally {
