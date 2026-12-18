@@ -80,6 +80,23 @@ if mode in ('dirty-local', 'dirty-global'):
         (partial / 'half-written').touch()
     else:
         assert not partial.exists(), 'install tree was not cleaned before retry'
+# A tarball URL is the publish-propagation 404. A package or version
+# document, or a tarball on some other host, is a real miss.
+tarball_urls = {
+    'tarball-404': 'https://registry.npmjs.org/ws/-/ws-8.23.4.tgz',
+    'tarball-404-scoped': 'https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.2.3.tgz',
+    'tarball-404-encoded': 'https://registry.npmjs.org/@earendil-works%2fpi-coding-agent/-/pi-coding-agent-1.2.3.tgz',
+}
+missing_urls = {
+    'missing-package-404': 'https://registry.npmjs.org/not-a-real-package',
+    'missing-version-404': 'https://registry.npmjs.org/ws/8.23.4',
+    'foreign-tarball-404': 'https://example.com/ws/-/ws-8.23.4.tgz',
+}
+if (mode in tarball_urls and count < 3) or mode in missing_urls:
+    url = tarball_urls.get(mode) or missing_urls[mode]
+    print('npm error code E404', file=sys.stderr)
+    print(f'npm error 404 Not Found - GET {url}', file=sys.stderr)
+    sys.exit(42)
 if mode.startswith('permanent-'):
     code = mode.removeprefix('permanent-')
     if code != 'unknown':
@@ -132,10 +149,12 @@ class NpmInstallRetryTests(unittest.TestCase):
                 self.fail(f"helper did not exit within {RUN_TIMEOUT}s:\n{stdout}{stderr}")
         return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
-    def assert_attempts(self, result, installs, checks=0):
+    def assert_attempts(self, result, installs, checks=0, pauses=None):
         self.assertEqual((self.root / "installs").read_text(), str(installs), result.stderr)
         self.assertEqual((self.root / "checks").read_text(), str(checks), result.stderr)
-        self.assertEqual((self.root / "pauses").read_text().splitlines(), ["2", "4"][:installs - 1])
+        if pauses is None:
+            pauses = ["2", "4"][:installs - 1]
+        self.assertEqual((self.root / "pauses").read_text().splitlines(), pauses)
 
     def assert_retry_reason(self, result, attempt, reason):
         prefix = re.escape(f"stub step: attempt {attempt}/3 failed ({reason})")
@@ -213,6 +232,32 @@ class NpmInstallRetryTests(unittest.TestCase):
                 self.assertIn("npm resolver: cannot install that package", result.stderr)
                 reason = "npm exited 42" if code == "unknown" else code
                 self.assert_final_reason(result, 1, reason)
+
+    def test_tarball_404_retries_with_the_long_backoff(self):
+        # sleep on PATH is the stub, so the recorded pause is the backoff the
+        # helper asked for, not a real 60s or 120s wait.
+        for mode in ("tarball-404", "tarball-404-scoped", "tarball-404-encoded"):
+            with self.subTest(mode=mode):
+                result = self.run_stub(mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_attempts(result, 3, pauses=["60", "120"])
+                self.assert_retry_reason(result, 1, "E404")
+                self.assert_retry_reason(result, 2, "E404")
+
+    def test_missing_package_404_fails_at_once(self):
+        for mode in ("missing-package-404", "missing-version-404", "foreign-tarball-404"):
+            with self.subTest(mode=mode):
+                result = self.run_stub(mode)
+                self.assertEqual(result.returncode, 42, result.stderr)
+                self.assert_attempts(result, 1, pauses=[])
+                self.assertNotIn("retrying", result.stderr)
+                self.assert_final_reason(result, 1, "E404")
+
+    def test_network_errors_keep_the_short_backoff(self):
+        result = self.run_stub("reset")
+        self.assertEqual(result.returncode, 19, result.stderr)
+        self.assert_attempts(result, 3, pauses=["2", "4"])
+        self.assert_final_reason(result, 3, "ECONNRESET")
 
     def test_a_failing_check_is_an_install_failure(self):
         result = self.run_stub("bad-check", check=True)
