@@ -363,6 +363,37 @@ for (const content of ["not a served record\n\0\0\0", "{torn json\n"]) {
 	});
 }
 
+test("tail digest read refuses when a peer appends a partial newer record after the initial fstat", async () => {
+	await fixture(({ sessionId }) => {
+		ledger.capturePiServedArray(sessionId, [userMessage("first")], {
+			servedTagNumbers: [3],
+		});
+		ledger.flushPiServedArrayLedger();
+		ledger.clearPiServedArraySession(sessionId);
+		const file = ledger.getPiServedArrayLedgerPath(sessionId);
+		const stat = fs.fstatSync;
+		let reached = 0;
+		const racing = spyOn(fs, "fstatSync").mockImplementation((...args) => {
+			const result = stat(...args);
+			// After the first fstatSync snapshot, another process starts appending a
+			// partial (torn, no trailing newline) newer digest record.
+			if (++reached === 1) {
+				appendFileSync(file, '{"version":1,"session_id":"partial');
+			}
+			return result;
+		});
+		try {
+			expect(() => ledger.getPiLastServedDigest(sessionId)).toThrow(
+				"Torn Pi served digest tail; exact-byte replay evidence unavailable",
+			);
+			// Initial fstat + post-read check (detects growth) + re-read fstat + final check.
+			expect(reached).toBe(4);
+		} finally {
+			racing.mockRestore();
+		}
+	});
+});
+
 test("append repair refuses a detected peer size change without removing the peer's bytes", async () => {
 	await fixture(({ sessionId }) => {
 		ledger.capturePiServedArray(sessionId, [], { servedTagNumbers: [3] });

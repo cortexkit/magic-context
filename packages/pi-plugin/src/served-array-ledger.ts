@@ -318,6 +318,112 @@ export function getPiServedTagNumbers(
 	return numbers;
 }
 
+function readTailOnce(
+	fd: number,
+	totalSize: number,
+	filePath: string,
+	sessionId: string,
+): { lastLine: string | undefined; torn: boolean } {
+	if (totalSize === 0) return { lastLine: undefined, torn: false };
+
+	// Walk backward from EOF in bounded chunks:
+	// 1) Skip a zero-only suffix only if it sits on a record boundary (EOF or '\n').
+	// 2) Confirm the effective tail ends with '\n'; otherwise it is a torn tail.
+	// 3) Read backward from that final '\n' to find the last non-whitespace line.
+	let end = totalSize;
+	let zeroCount = 0;
+	const probe = Buffer.alloc(Math.min(totalSize, TAIL_READ_CHUNK_BYTES));
+	while (end > 0) {
+		const start = Math.max(0, end - probe.length);
+		const len = end - start;
+		const count = readSync(fd, probe, 0, len, start);
+		if (count !== len) {
+			throw new PiServedEnvelopeUnavailable(
+				`Pi served ledger changed during read: ${filePath}`,
+			);
+		}
+		let idx = count - 1;
+		while (idx >= 0 && probe[idx] === 0) {
+			idx--;
+			zeroCount++;
+		}
+		if (idx >= 0) {
+			end = start + idx + 1;
+			break;
+		}
+		end = start;
+	}
+
+	// Determine if the stripped zero suffix was on a valid record boundary.
+	let effectiveEnd = totalSize;
+	if (zeroCount > 0) {
+		let boundaryByte: number | undefined;
+		if (end > 0) {
+			const one = Buffer.alloc(1);
+			if (readSync(fd, one, 0, 1, end - 1) === 1) boundaryByte = one[0];
+		}
+		if (end === 0 || boundaryByte === 10) {
+			noteZeroTail(sessionId, filePath, totalSize, zeroCount);
+			effectiveEnd = end;
+		}
+	}
+
+	if (effectiveEnd === 0) return { lastLine: undefined, torn: false };
+
+	const lastByte = Buffer.alloc(1);
+	if (readSync(fd, lastByte, 0, 1, effectiveEnd - 1) !== 1) {
+		throw new PiServedEnvelopeUnavailable(
+			`Pi served ledger changed during read: ${filePath}`,
+		);
+	}
+	if (lastByte[0] !== 10) {
+		// Digests flush after dispatch. A partially written trailing row cannot
+		// authorize replay of an older complete digest.
+		return { lastLine: undefined, torn: true };
+	}
+
+	// Walk backward from effectiveEnd - 1 to locate the last non-blank complete line.
+	let cursor = effectiveEnd - 1; // points at the trailing '\n'
+	let trailingChunks: Buffer[] = [];
+	while (cursor > 0) {
+		const start = Math.max(0, cursor - probe.length);
+		const len = cursor - start;
+		const chunk = Buffer.allocUnsafe(len);
+		const count = readSync(fd, chunk, 0, len, start);
+		if (count !== len) {
+			throw new PiServedEnvelopeUnavailable(
+				`Pi served ledger changed during read: ${filePath}`,
+			);
+		}
+		// Scan backward through newline-delimited segments inside this chunk.
+		let segEnd = len;
+		while (segEnd > 0) {
+			const nl = chunk.lastIndexOf(10, segEnd - 1);
+			if (nl >= 0) {
+				const segment = chunk.subarray(nl + 1, segEnd);
+				const fullLine =
+					trailingChunks.length > 0
+						? Buffer.concat([segment, ...trailingChunks]).toString("utf8")
+						: segment.toString("utf8");
+				trailingChunks = [];
+				if (fullLine.trim()) {
+					return { lastLine: fullLine, torn: false };
+				}
+				segEnd = nl;
+			} else {
+				trailingChunks.unshift(chunk.subarray(0, segEnd));
+				break;
+			}
+		}
+		cursor = start;
+	}
+	if (trailingChunks.length > 0) {
+		const fullLine = Buffer.concat(trailingChunks).toString("utf8");
+		if (fullLine.trim()) return { lastLine: fullLine, torn: false };
+	}
+	return { lastLine: undefined, torn: false };
+}
+
 function readLastLedgerLineFromTail(
 	filePath: string,
 	sessionId: string,
@@ -334,105 +440,17 @@ function readLastLedgerLineFromTail(
 		);
 	}
 	try {
-		const totalSize = fstatSync(fd).size;
-		if (totalSize === 0) return { lastLine: undefined, torn: false };
-
-		// Walk backward from EOF in bounded chunks:
-		// 1) Skip a zero-only suffix only if it sits on a record boundary (EOF or '\n').
-		// 2) Confirm the effective tail ends with '\n'; otherwise it is a torn tail.
-		// 3) Read backward from that final '\n' to find the last non-whitespace line.
-		let end = totalSize;
-		let zeroCount = 0;
-		const probe = Buffer.alloc(Math.min(totalSize, TAIL_READ_CHUNK_BYTES));
-		while (end > 0) {
-			const start = Math.max(0, end - probe.length);
-			const len = end - start;
-			const count = readSync(fd, probe, 0, len, start);
-			if (count !== len) {
-				throw new PiServedEnvelopeUnavailable(
-					`Pi served ledger changed during read: ${filePath}`,
-				);
-			}
-			let idx = count - 1;
-			while (idx >= 0 && probe[idx] === 0) {
-				idx--;
-				zeroCount++;
-			}
-			if (idx >= 0) {
-				end = start + idx + 1;
-				break;
-			}
-			end = start;
+		// Re-check file size after reading the tail so a peer append starting right
+		// after the initial fstat cannot hide a newer (or torn) record behind an
+		// older digest. Re-read once on growth, and refuse if it keeps changing.
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const totalSize = fstatSync(fd).size;
+			const result = readTailOnce(fd, totalSize, filePath, sessionId);
+			if (fstatSync(fd).size === totalSize) return result;
 		}
-
-		// Determine if the stripped zero suffix was on a valid record boundary.
-		let effectiveEnd = totalSize;
-		if (zeroCount > 0) {
-			let boundaryByte: number | undefined;
-			if (end > 0) {
-				const one = Buffer.alloc(1);
-				if (readSync(fd, one, 0, 1, end - 1) === 1) boundaryByte = one[0];
-			}
-			if (end === 0 || boundaryByte === 10) {
-				noteZeroTail(sessionId, filePath, totalSize, zeroCount);
-				effectiveEnd = end;
-			}
-		}
-
-		if (effectiveEnd === 0) return { lastLine: undefined, torn: false };
-
-		const lastByte = Buffer.alloc(1);
-		if (readSync(fd, lastByte, 0, 1, effectiveEnd - 1) !== 1) {
-			throw new PiServedEnvelopeUnavailable(
-				`Pi served ledger changed during read: ${filePath}`,
-			);
-		}
-		if (lastByte[0] !== 10) {
-			// Digests flush after dispatch. A partially written trailing row cannot
-			// authorize replay of an older complete digest.
-			return { lastLine: undefined, torn: true };
-		}
-
-		// Walk backward from effectiveEnd - 1 to locate the last non-blank complete line.
-		let cursor = effectiveEnd - 1; // points at the trailing '\n'
-		let trailingChunks: Buffer[] = [];
-		while (cursor > 0) {
-			const start = Math.max(0, cursor - probe.length);
-			const len = cursor - start;
-			const chunk = Buffer.allocUnsafe(len);
-			const count = readSync(fd, chunk, 0, len, start);
-			if (count !== len) {
-				throw new PiServedEnvelopeUnavailable(
-					`Pi served ledger changed during read: ${filePath}`,
-				);
-			}
-			// Scan backward through newline-delimited segments inside this chunk.
-			let segEnd = len;
-			while (segEnd > 0) {
-				const nl = chunk.lastIndexOf(10, segEnd - 1);
-				if (nl >= 0) {
-					const segment = chunk.subarray(nl + 1, segEnd);
-					const fullLine =
-						trailingChunks.length > 0
-							? Buffer.concat([segment, ...trailingChunks]).toString("utf8")
-							: segment.toString("utf8");
-					trailingChunks = [];
-					if (fullLine.trim()) {
-						return { lastLine: fullLine, torn: false };
-					}
-					segEnd = nl;
-				} else {
-					trailingChunks.unshift(chunk.subarray(0, segEnd));
-					break;
-				}
-			}
-			cursor = start;
-		}
-		if (trailingChunks.length > 0) {
-			const fullLine = Buffer.concat(trailingChunks).toString("utf8");
-			if (fullLine.trim()) return { lastLine: fullLine, torn: false };
-		}
-		return { lastLine: undefined, torn: false };
+		throw new PiServedEnvelopeUnavailable(
+			`Pi served ledger changed during read: ${filePath}`,
+		);
 	} catch (error) {
 		if (error instanceof PiServedEnvelopeUnavailable) throw error;
 		throw new PiServedEnvelopeUnavailable(

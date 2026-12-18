@@ -14,6 +14,8 @@ export const PI_SERVED_TAG_NUMBERS_DIR = "pi-served-tag-numbers";
 export const PI_SERVED_ARRAY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SWEEP_BATCH_SIZE = 32;
+/** Cap files inspected per maintenance tick so large backlogs finish across ticks without stalling Pi. */
+export const PI_SERVED_SWEEP_MAX_FILES_PER_TICK = 256;
 const SESSION_STEM_FILE = /^[A-Za-z0-9._-]+-[a-f0-9]{12}\.jsonl$/;
 const ATOMIC_TEMP_FILE = /^[A-Za-z0-9._-]+-[a-f0-9]{12}\.jsonl\.[1-9]\d*\.[a-f0-9]{12}\.tmp$/;
 
@@ -94,6 +96,41 @@ function removeRegularFile(filePath: string): boolean {
     try {
         const stat = lstatSync(filePath);
         if (!stat.isFile() || stat.isSymbolicLink()) return false;
+        unlinkSync(filePath);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+interface StaleFileSnapshot {
+    readonly mtimeMs: number;
+    readonly size: number;
+    readonly ino: number;
+}
+
+/**
+ * Unlink a stale file only after verifying right before `unlinkSync` that its
+ * `mtimeMs`, `size`, `ino`, and age have not changed since the earlier check.
+ * Prevents deleting a file that received a fresh append between the initial stat
+ * and the unlink.
+ */
+function removeUnchangedStaleFile(
+    filePath: string,
+    expected: StaleFileSnapshot,
+    now: number,
+): boolean {
+    try {
+        const current = lstatSync(filePath);
+        if (!current.isFile() || current.isSymbolicLink()) return false;
+        if (now - current.mtimeMs <= PI_SERVED_ARRAY_RETENTION_MS) return false;
+        if (
+            current.mtimeMs !== expected.mtimeMs ||
+            current.size !== expected.size ||
+            current.ino !== expected.ino
+        ) {
+            return false;
+        }
         unlinkSync(filePath);
         return true;
     } catch {
@@ -182,28 +219,6 @@ function loadActiveLkgSessionStems(db: Database): Set<string> | null {
     }
 }
 
-interface ActiveLkgWatermark {
-    readonly rowCount: number;
-    readonly maxCapturedAt: number;
-}
-
-function readActiveLkgWatermark(db: Database): ActiveLkgWatermark | null {
-    try {
-        const row = db
-            .prepare(
-                "SELECT COUNT(*) AS row_count, COALESCE(MAX(captured_at), 0) AS max_captured_at FROM lkg_slots",
-            )
-            .get() as { row_count?: number; max_captured_at?: number } | undefined;
-        if (!row) return null;
-        return {
-            rowCount: Number(row.row_count ?? 0),
-            maxCapturedAt: Number(row.max_captured_at ?? 0),
-        };
-    } catch {
-        return null;
-    }
-}
-
 let lastSweep: { directory: string; at: number } | undefined;
 
 export function resetPiServedArraySweepThrottleForTests(): void {
@@ -212,6 +227,7 @@ export function resetPiServedArraySweepThrottleForTests(): void {
 
 export interface SweepPiServedArrayOptions {
     readonly batchSize?: number;
+    readonly maxFilesPerTick?: number;
     readonly budgetMs?: number;
     readonly yieldFn?: () => Promise<void>;
 }
@@ -222,9 +238,10 @@ export interface SweepPiServedArrayOptions {
  * `pi-served-tag-numbers` is intentionally excluded: it is never removed by age while
  * its session exists, only on permanent session deletion.
  *
- * Runs in bounded batches that yield between batches so large backlogs never stall Pi,
- * and reloads `lkg_slots` only when its aggregate watermark changes between batches or
- * before deleting a candidate file.
+ * Loads active `lkg_slots` session stems once per sweep, bounds the number of candidate
+ * files processed per maintenance tick (continuing on subsequent ticks until caught up),
+ * yields between bounded batches, and re-checks mtime/size/inode right before unlink so
+ * a concurrent fresh append is never deleted.
  */
 export async function sweepPiServedArrayFiles(
     db: Database,
@@ -235,27 +252,8 @@ export async function sweepPiServedArrayFiles(
     if (lastSweep?.directory === storageDir && now - lastSweep.at < DAY_MS) {
         return { removedDigests: 0, removedBodies: 0 };
     }
-    let watermark = readActiveLkgWatermark(db);
-    let activeFiles = watermark ? loadActiveLkgSessionStems(db) : null;
-    if (!watermark || !activeFiles) return { removedDigests: 0, removedBodies: 0 };
-
-    const refreshActiveFilesIfChanged = (): Set<string> | null => {
-        const current = readActiveLkgWatermark(db);
-        if (!current) return null;
-        if (
-            watermark &&
-            current.rowCount === watermark.rowCount &&
-            current.maxCapturedAt === watermark.maxCapturedAt &&
-            activeFiles
-        ) {
-            return activeFiles;
-        }
-        const reloaded = loadActiveLkgSessionStems(db);
-        if (!reloaded) return null;
-        watermark = current;
-        activeFiles = reloaded;
-        return reloaded;
-    };
+    const activeFiles = loadActiveLkgSessionStems(db);
+    if (!activeFiles) return { removedDigests: 0, removedBodies: 0 };
 
     interface SweepCandidate {
         readonly kind: "digest" | "body";
@@ -278,7 +276,7 @@ export async function sweepPiServedArrayFiles(
             const isLedgerFile = SESSION_STEM_FILE.test(entry);
             const isTempFile = !isLedgerFile && ATOMIC_TEMP_FILE.test(entry);
             if (!isLedgerFile && !isTempFile) continue;
-            if (isLedgerFile && activeFiles?.has(entry)) continue;
+            if (isLedgerFile && activeFiles.has(entry)) continue;
             candidates.push({
                 kind,
                 entry,
@@ -291,6 +289,11 @@ export async function sweepPiServedArrayFiles(
     collectDir(PI_SERVED_ARRAY_DIGESTS_DIR, "digest");
     collectDir(PI_SERVED_ARRAY_BODIES_DIR, "body");
 
+    const maxFilesPerTick = Math.max(
+        1,
+        options.maxFilesPerTick ?? PI_SERVED_SWEEP_MAX_FILES_PER_TICK,
+    );
+    const limit = Math.min(candidates.length, maxFilesPerTick);
     const batchSize = Math.max(1, options.batchSize ?? SWEEP_BATCH_SIZE);
     let cursor = 0;
     let removedDigests = 0;
@@ -298,30 +301,29 @@ export async function sweepPiServedArrayFiles(
 
     await drainBackgroundBatches(
         () => {
-            if (cursor >= candidates.length) return false;
-            const end = Math.min(candidates.length, cursor + batchSize);
+            if (cursor >= limit) return false;
+            const end = Math.min(limit, cursor + batchSize);
             for (; cursor < end; cursor++) {
                 const candidate = candidates[cursor];
                 if (!candidate) continue;
                 const { kind, entry, filePath, isLedgerFile } = candidate;
-                const removeIfStillStale = (): boolean => {
-                    const stat = lstatSync(filePath);
-                    if (!stat.isFile() || stat.isSymbolicLink()) return false;
-                    if (now - stat.mtimeMs <= PI_SERVED_ARRAY_RETENTION_MS) return false;
-                    if (isLedgerFile) {
-                        const currentActive = refreshActiveFilesIfChanged();
-                        if (!currentActive || currentActive.has(entry)) return false;
-                    }
-                    return removeRegularFile(filePath);
-                };
                 try {
-                    const stat = lstatSync(filePath);
-                    if (!stat.isFile() || stat.isSymbolicLink()) continue;
-                    if (now - stat.mtimeMs <= PI_SERVED_ARRAY_RETENTION_MS) continue;
+                    const initial = lstatSync(filePath);
+                    if (!initial.isFile() || initial.isSymbolicLink()) continue;
+                    if (now - initial.mtimeMs <= PI_SERVED_ARRAY_RETENTION_MS) continue;
+                    const expected: StaleFileSnapshot = {
+                        mtimeMs: initial.mtimeMs,
+                        size: initial.size,
+                        ino: initial.ino,
+                    };
+                    const unlinkIfUnchanged = (): boolean => {
+                        if (isLedgerFile && activeFiles.has(entry)) return false;
+                        return removeUnchangedStaleFile(filePath, expected, now);
+                    };
                     const deleted =
                         kind === "digest" && isLedgerFile
-                            ? withPiServedDigestMutex(filePath, removeIfStillStale)
-                            : removeIfStillStale();
+                            ? withPiServedDigestMutex(filePath, unlinkIfUnchanged)
+                            : unlinkIfUnchanged();
                     if (deleted) {
                         if (kind === "digest") removedDigests++;
                         else removedBodies++;
@@ -330,11 +332,13 @@ export async function sweepPiServedArrayFiles(
                     // Another process may have replaced or removed the file, or mutex contended.
                 }
             }
-            return cursor < candidates.length;
+            return cursor < limit;
         },
         { budgetMs: options.budgetMs ?? 2000, yieldFn: options.yieldFn },
     );
 
+    // Only arm the 24-hour throttle once the full candidate list has been walked;
+    // when capped by `maxFilesPerTick` or time budget, the next maintenance tick continues.
     if (cursor >= candidates.length) {
         lastSweep = { directory: storageDir, at: now };
     }

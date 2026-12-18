@@ -1,5 +1,14 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import * as fs from "node:fs";
+import {
+    appendFileSync,
+    existsSync,
+    mkdirSync,
+    readFileSync,
+    symlinkSync,
+    utimesSync,
+    writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { getMagicContextStorageDir } from "../../shared/data-path";
 import { Database } from "../../shared/sqlite";
@@ -208,15 +217,14 @@ describe("Pi served-array file retention (#1148)", () => {
         });
     });
 
-    test("maintenance sweep yields between bounded batches and avoids repeated full lkg_slots scans unless slots change", async () => {
+    test("maintenance sweep loads lkg_slots once per sweep, bounds files per tick, and continues on the next tick", async () => {
         await withStorageFixture(async ({ db, storageDir }) => {
             const now = Date.parse("2026-12-18T12:00:00Z");
             const expiredTime = new Date(now - PI_SERVED_ARRAY_RETENTION_MS - 60_000);
-            const lateResumedId = "ses-batch-late-slot";
             const created: Array<{ id: string; digest: string; body: string }> = [];
 
-            for (let i = 0; i < 5; i++) {
-                const id = i === 4 ? lateResumedId : `ses-batch-${i}`;
+            for (let i = 0; i < 4; i++) {
+                const id = `ses-bounded-${i}`;
                 const files = createAllThreePiServedFiles(id, storageDir);
                 utimesSync(files.digest, expiredTime, expiredTime);
                 utimesSync(files.body, expiredTime, expiredTime);
@@ -234,28 +242,79 @@ describe("Pi served-array file retention (#1148)", () => {
 
             let yields = 0;
             try {
-                const result = await sweepPiServedArrayFiles(db, now, storageDir, {
+                // 4 sessions * 2 dirs = 8 candidates; cap at 5 per tick with batchSize 2.
+                const firstTick = await sweepPiServedArrayFiles(db, now, storageDir, {
+                    maxFilesPerTick: 5,
                     batchSize: 2,
                     yieldFn: async () => {
                         yields++;
-                        // Simulate a session committing an lkg_slots row between batches.
-                        if (yields === 1) {
-                            insertLkgSlot(db, lateResumedId, now);
-                        }
                         await Promise.resolve();
                     },
                 });
-                // 5 sessions * 2 dirs = 10 candidates -> 4 batches (2 each) + final batch -> multiple yields.
-                expect(yields).toBeGreaterThanOrEqual(4);
-                // Initial scan (1) + single reload when watermark changed after batch 1 (1) = 2 full reads,
-                // NOT one per file (which would be 11).
+                expect(firstTick.removedDigests + firstTick.removedBodies).toBe(5);
+                expect(fullTableReads).toBe(1);
+                expect(yields).toBeGreaterThanOrEqual(2);
+
+                // Because tick 1 was capped before finishing, tick 2 at the same timestamp
+                // is NOT throttled and finishes the remaining 3 files with 1 more lkg_slots read.
+                const secondTick = await sweepPiServedArrayFiles(db, now, storageDir, {
+                    maxFilesPerTick: 5,
+                    batchSize: 2,
+                    yieldFn: () => Promise.resolve(),
+                });
+                expect(secondTick.removedDigests + secondTick.removedBodies).toBe(3);
                 expect(fullTableReads).toBe(2);
-                // The 4 other sessions were swept; lateResumedId kept any file not yet reached before its slot landed.
-                expect(result.removedDigests + result.removedBodies).toBeLessThan(10);
-                // At minimum the body (collected after digests) for lateResumedId must still exist.
-                expect(existsSync(created[4].body)).toBe(true);
+
+                for (const item of created) {
+                    expect(existsSync(item.digest)).toBe(false);
+                    expect(existsSync(item.body)).toBe(false);
+                }
+
+                // Now that the sweep completed, a third tick within 24h is throttled (0 reads).
+                const thirdTick = await sweepPiServedArrayFiles(db, now + 1000, storageDir, {
+                    maxFilesPerTick: 5,
+                    yieldFn: () => Promise.resolve(),
+                });
+                expect(thirdTick).toEqual({ removedDigests: 0, removedBodies: 0 });
+                expect(fullTableReads).toBe(2);
             } finally {
                 prepareSpy.mockRestore();
+            }
+        });
+    });
+
+    test("body sweep skips unlinking when a fresh append lands between initial stale check and final unlink", async () => {
+        await withStorageFixture(async ({ db, storageDir }) => {
+            const now = Date.parse("2026-12-18T12:00:00Z");
+            const expiredTime = new Date(now - PI_SERVED_ARRAY_RETENTION_MS - 60_000);
+            const files = createAllThreePiServedFiles("ses-body-race", storageDir);
+            utimesSync(files.body, expiredTime, expiredTime);
+            // Keep digest fresh so only the body file reaches the unlink path.
+            utimesSync(files.digest, new Date(now), new Date(now));
+
+            const originalLstat = fs.lstatSync;
+            let bodyLstats = 0;
+            const racing = spyOn(fs, "lstatSync").mockImplementation(((
+                ...args: Parameters<typeof fs.lstatSync>
+            ) => {
+                if (String(args[0]) === files.body && ++bodyLstats === 2) {
+                    // Simulate a peer appending a fresh record right before the final lstat/unlink.
+                    appendFileSync(files.body, '{"version":1,"fresh":true}\n');
+                    utimesSync(files.body, new Date(now), new Date(now));
+                }
+                return originalLstat(...args);
+            }) as typeof fs.lstatSync);
+
+            try {
+                const result = await sweepPiServedArrayFiles(db, now, storageDir, {
+                    yieldFn: () => Promise.resolve(),
+                });
+                expect(bodyLstats).toBe(2);
+                expect(result.removedBodies).toBe(0);
+                expect(existsSync(files.body)).toBe(true);
+                expect(readFileSync(files.body, "utf8")).toContain('"fresh":true');
+            } finally {
+                racing.mockRestore();
             }
         });
     });
