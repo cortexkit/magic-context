@@ -82,7 +82,11 @@ pub(crate) fn legacy_swe_packages() -> &'static [Package] {
             .map(|file| {
                 let path = text(file, "path");
                 let kept = published.join(path);
-                let source = if kept.is_file() { kept } else { root.join(path) };
+                let source = if kept.is_file() {
+                    kept
+                } else {
+                    root.join(path)
+                };
                 (path.into(), std::fs::read(source).unwrap())
             })
             .collect();

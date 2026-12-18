@@ -186,7 +186,10 @@ fn historian_system_has_one_attempts_rule_after_the_u_line_rule() {
     // The base is abstract; a project profile that inherits its voice section renders it.
     let inherited = SummaryPrompts::from_profile(&legal()).unwrap();
     let swe = SummaryPrompts::bundled();
-    for (pack, system) in [("memory-base", &inherited.system), ("memory-swe", &swe.system)] {
+    for (pack, system) in [
+        ("memory-base", &inherited.system),
+        ("memory-swe", &swe.system),
+    ] {
         assert_eq!(system.matches(ATTEMPTS_RULE).count(), 1, "{pack}");
         assert_eq!(system.matches(U_LINE_RULE).count(), 1, "{pack}");
         assert!(
