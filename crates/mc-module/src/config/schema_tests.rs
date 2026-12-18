@@ -1310,3 +1310,54 @@ fn ranges_are_the_ranges_the_readers_accept() {
     }
     assert!(checked >= 13, "{checked}");
 }
+
+/// Counts and percents are whole numbers: the schema refuses a fractional
+/// value, the converter removes it, and the reader ignores it.
+#[test]
+fn whole_number_settings_refuse_fractions() {
+    for (path, whole, fraction) in [
+        ("/execute_threshold_percentage/default", 70.0, 70.5),
+        ("/memory/injection_budget_tokens", 4000.0, 4000.5),
+        ("/memory/auto_search/min_prompt_chars", 20.0, 20.5),
+        ("/memory/git_commit_indexing/since_days", 365.0, 365.5),
+        ("/memory/git_commit_indexing/max_commits", 2000.0, 2000.5),
+    ] {
+        let at = |value: f64| {
+            let mut file = "{}".to_owned();
+            let keys = super::edit::keys(path).unwrap();
+            let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+            subc_jsonc::set_member(&mut file, &keys, &json!(value)).unwrap();
+            serde_json::from_str::<Value>(&file).unwrap()
+        };
+        // A per-model map's entries are its single pattern's schema.
+        let node = match path.strip_suffix("/default") {
+            Some(map) => schema_value()
+                .pointer(&map.replace('/', "/properties/"))
+                .and_then(|map| map["patternProperties"].as_object())
+                .and_then(|patterns| patterns.values().next()),
+            None => schema_value().pointer(&path.replace('/', "/properties/")),
+        }
+        .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(node["type"], "integer", "{path}");
+        review(at(whole)).unwrap_or_else(|refusal| panic!("{path} = {whole}: {refusal}"));
+        assert!(review(at(fraction)).is_err(), "{path} = {fraction}");
+        assert!(
+            !super::convert::convert_0_49(&at(fraction)).0.is_empty(),
+            "{path} = {fraction}: the converter keeps it"
+        );
+    }
+    let budget = super::resolve_for_test(
+        json!({"memory": {"injection_budget_tokens": 4000.5}}),
+        json!({}),
+        "anthropic/claude-opus-5-5",
+        200_000,
+    );
+    assert_eq!(budget.memory_budget_tokens, 4_000);
+    // The two real fractions stay numbers.
+    for path in ["/history_budget_percentage", "/memory/auto_search/score_threshold"] {
+        let node = schema_value()
+            .pointer(&path.replace('/', "/properties/"))
+            .unwrap();
+        assert_eq!(node["type"], "number", "{path}");
+    }
+}

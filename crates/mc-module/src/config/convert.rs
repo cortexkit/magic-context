@@ -138,7 +138,7 @@ impl Converter {
         for (key, value) in root {
             let at = child("", key);
             match key.as_str() {
-                "execute_threshold_percentage" => self.per_model_number(&at, value, 20.0, 90.0),
+                "execute_threshold_percentage" => self.per_model_percentage(&at, value, 20, 90),
                 "execute_threshold_tokens" => self.token_thresholds(&at, value),
                 "keep_reasoning_tokens" => self.reasoning(&at, value),
                 "protected_tokens" => self.leaf(&at, value, protected_tokens),
@@ -260,11 +260,12 @@ impl Converter {
         }
     }
 
-    /// `execute_threshold_percentage`: a number becomes the map's `default`.
-    fn per_model_number(&mut self, at: &str, value: &Value, min: f64, max: f64) {
+    /// `execute_threshold_percentage`: a whole number becomes the map's
+    /// `default`.
+    fn per_model_percentage(&mut self, at: &str, value: &Value, min: u64, max: u64) {
         match value {
-            Value::Object(map) => self.model_map(at, map, &|v| number(v, min, max)),
-            _ => self.leaf(at, value, |v| match number(v, min, max) {
+            Value::Object(map) => self.model_map(at, map, &|v| integer(v, min, Some(max))),
+            _ => self.leaf(at, value, |v| match integer(v, min, Some(max)) {
                 Keep => Replace(json!({"default": v}), None),
                 other => other,
             }),
@@ -314,18 +315,18 @@ impl Converter {
     fn memory(&mut self, at: &str, value: &Value) {
         self.object(at, value, &mut |this, key, at, value| match key {
             "enabled" | "auto_promote" => this.leaf(at, value, boolean),
-            "injection_budget_tokens" => this.leaf(at, value, |v| number(v, 500.0, 20_000.0)),
+            "injection_budget_tokens" => this.leaf(at, value, |v| integer(v, 500, Some(20_000))),
             "auto_search" => this.object(at, value, &mut |this, key, at, value| match key {
                 "enabled" => this.leaf(at, value, boolean),
                 "score_threshold" => this.leaf(at, value, |v| number(v, 0.3, 0.95)),
-                "min_prompt_chars" => this.leaf(at, value, |v| number(v, 5.0, 500.0)),
+                "min_prompt_chars" => this.leaf(at, value, |v| integer(v, 5, Some(500))),
                 _ => this.unknown(at),
             }),
             "git_commit_indexing" => {
                 this.object(at, value, &mut |this, key, at, value| match key {
                     "enabled" => this.leaf(at, value, boolean),
-                    "since_days" => this.leaf(at, value, |v| number(v, 7.0, 3650.0)),
-                    "max_commits" => this.leaf(at, value, |v| number(v, 100.0, 20_000.0)),
+                    "since_days" => this.leaf(at, value, |v| integer(v, 7, Some(3650))),
+                    "max_commits" => this.leaf(at, value, |v| integer(v, 100, Some(20_000))),
                     _ => this.unknown(at),
                 })
             }

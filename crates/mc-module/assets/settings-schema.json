@@ -16,7 +16,7 @@
       "additionalProperties": false,
       "patternProperties": {
         "^(default|[^\\s/]+(/\\S+)?)$": {
-          "type": "number",
+          "type": "integer",
           "default": 65,
           "minimum": 20,
           "maximum": 90,
@@ -274,7 +274,7 @@
           ]
         },
         "injection_budget_tokens": {
-          "type": "number",
+          "type": "integer",
           "default": 4000,
           "minimum": 500,
           "maximum": 20000,
@@ -325,7 +325,7 @@
               ]
             },
             "min_prompt_chars": {
-              "type": "number",
+              "type": "integer",
               "default": 20,
               "minimum": 5,
               "maximum": 500,
@@ -372,7 +372,7 @@
               ]
             },
             "since_days": {
-              "type": "number",
+              "type": "integer",
               "default": 365,
               "minimum": 7,
               "maximum": 3650,
@@ -391,7 +391,7 @@
               ]
             },
             "max_commits": {
-              "type": "number",
+              "type": "integer",
               "default": 2000,
               "minimum": 100,
               "maximum": 20000,

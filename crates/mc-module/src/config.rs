@@ -931,8 +931,8 @@ fn resolve_layers(
         {
             settings.auto_promote = promote;
         }
-        if let Some(budget) = in_range(tier, "/memory/injection_budget_tokens", 500.0, 20_000.0) {
-            settings.memory_budget_tokens = budget as u64;
+        if let Some(budget) = whole_in_range(tier, "/memory/injection_budget_tokens", 500, 20_000) {
+            settings.memory_budget_tokens = budget;
         }
         // A project may turn the mural on or off, as in the plugin: it only
         // changes how the project's own memories are shown.
@@ -949,7 +949,7 @@ fn resolve_layers(
         if let Some(threshold) = in_range(tier, "/memory/auto_search/score_threshold", 0.3, 0.95) {
             auto.score_threshold = threshold;
         }
-        if let Some(chars) = in_range(tier, "/memory/auto_search/min_prompt_chars", 5.0, 500.0) {
+        if let Some(chars) = whole_in_range(tier, "/memory/auto_search/min_prompt_chars", 5, 500) {
             auto.min_prompt_chars = chars as usize;
         }
     }
@@ -963,16 +963,13 @@ fn resolve_layers(
     // The plugin drops an out-of-range value, so the other tier or the
     // default applies.
     for tier in tiers() {
-        if let Some(days) = in_range(tier, "/memory/git_commit_indexing/since_days", 7.0, 3650.0) {
-            settings.git_since_days = days as u64;
+        if let Some(days) = whole_in_range(tier, "/memory/git_commit_indexing/since_days", 7, 3650) {
+            settings.git_since_days = days;
         }
-        if let Some(commits) = in_range(
-            tier,
-            "/memory/git_commit_indexing/max_commits",
-            100.0,
-            20000.0,
-        ) {
-            settings.git_max_commits = commits as u64;
+        if let Some(commits) =
+            whole_in_range(tier, "/memory/git_commit_indexing/max_commits", 100, 20_000)
+        {
+            settings.git_max_commits = commits;
         }
     }
     let embedding =
@@ -1278,8 +1275,10 @@ fn execute_threshold(
             .as_f64()
             .filter(|tokens| (MIN_THRESHOLD_TOKENS..=MAX_THRESHOLD_TOKENS).contains(tokens))
     };
+    // A percentage is a whole number, as the schema declares; a fractional
+    // one is dropped like an out-of-range one.
     let valid_percentage = |value: &Value| {
-        value.as_f64().filter(|percentage| {
+        integer(value).map(|percentage| percentage as f64).filter(|percentage| {
             (MIN_EXECUTE_THRESHOLD_PERCENTAGE..=MAX_EXECUTE_THRESHOLD_PERCENTAGE)
                 .contains(percentage)
         })
@@ -1496,6 +1495,16 @@ fn in_range(value: &Value, pointer: &str, min: f64, max: f64) -> Option<f64> {
     value
         .pointer(pointer)
         .and_then(Value::as_f64)
+        .filter(|number| (min..=max).contains(number))
+}
+
+/// The whole number at `pointer` when it is within the schema's range. A
+/// fractional value is dropped like an out-of-range one, so the tier below
+/// or the default applies.
+fn whole_in_range(value: &Value, pointer: &str, min: u64, max: u64) -> Option<u64> {
+    value
+        .pointer(pointer)
+        .and_then(integer)
         .filter(|number| (min..=max).contains(number))
 }
 

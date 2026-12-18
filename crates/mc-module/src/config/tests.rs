@@ -686,6 +686,54 @@ fn out_of_range_values_are_dropped_not_clamped() {
 }
 
 #[test]
+fn fractional_whole_number_settings_are_dropped() {
+    // Counts and percents are whole numbers in the schema; the reader drops
+    // a fractional one like an out-of-range one, so the tier below applies.
+    let user = json!({
+        "execute_threshold_percentage": {"default": 70},
+        "memory": {
+            "injection_budget_tokens": 5_000,
+            "auto_search": {"min_prompt_chars": 30},
+            "git_commit_indexing": {"since_days": 90, "max_commits": 500}
+        }
+    });
+    let settings = resolve_for_test(
+        user.clone(),
+        json!({
+            "execute_threshold_percentage": {"default": 75.5},
+            "memory": {
+                "injection_budget_tokens": 4000.5,
+                "auto_search": {"min_prompt_chars": 40.5},
+                "git_commit_indexing": {"since_days": 100.5, "max_commits": 600.5}
+            }
+        }),
+        OPUS,
+        100_000,
+    );
+    assert_eq!(settings.execute_threshold_percentage, 70.0);
+    assert_eq!(settings.memory_budget_tokens, 5_000);
+    assert_eq!(settings.auto_search.min_prompt_chars, 30);
+    assert_eq!(settings.git_since_days, 90);
+    assert_eq!(settings.git_max_commits, 500);
+    // Alone, a fractional budget leaves the default.
+    let alone = resolve_for_test(
+        json!({"memory": {"injection_budget_tokens": 4000.5}}),
+        json!({}),
+        OPUS,
+        100_000,
+    );
+    assert_eq!(alone.memory_budget_tokens, Settings::default().memory_budget_tokens);
+    // An integral spelling of a whole number still counts.
+    let integral = resolve_for_test(
+        json!({"memory": {"injection_budget_tokens": 6000.0}}),
+        json!({}),
+        OPUS,
+        100_000,
+    );
+    assert_eq!(integral.memory_budget_tokens, 6_000);
+}
+
+#[test]
 fn a_token_threshold_wins_and_a_project_cannot_add_one() {
     let user = resolve_for_test(
         json!({"execute_threshold_percentage": 80, "execute_threshold_tokens": {"claude-opus-5-5": 70_000}}),
