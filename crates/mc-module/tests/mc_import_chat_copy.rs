@@ -244,19 +244,37 @@ fn never_copies_a_trailing_summary_or_its_event() {
 }
 
 #[test]
-fn refuses_a_gap_before_copying_any_summary_or_project_link() {
+fn refuses_a_misnumbered_summary_before_copying_any_summary_or_project_link() {
     let mut snapshot = legacy();
     oc_summary(&snapshot, 2, (1, "a"), (1, "a"));
     oc_summary(&snapshot, 7, (2, "b"), (4, "d"));
-    let list = list(json!([{"mid":"a","entry":1}, {"mid":"b","entry":2}, {"mid":"d","entry":4}]));
+    // The list numbers another row at the summary's end, and "d" one place
+    // later: the stored numbering no longer matches, unlike a message the
+    // list merely leaves out.
+    let list = list(json!([{"mid":"a","entry":1}, {"mid":"b","entry":2}, {"mid":"x","entry":4}, {"mid":"d","entry":5}]));
     with_destination(|db| {
         let result = copy(db, &mut snapshot, &run("opencode2", "opencode2"), &list);
         assert!(
-            matches!(result, Err(Refusal::ListMismatch { ref detail, .. }) if detail.cause == ListMismatchCause::InteriorGap),
+            matches!(result, Err(Refusal::ListMismatch { ref detail, .. }) if detail.cause == ListMismatchCause::OrdinalUnanchored),
             "{result:?}"
         );
         assert_eq!(number(db, "SELECT count(*) FROM compartments"), 0);
         assert_eq!(number(db, "SELECT count(*) FROM session_projects"), 0);
+    });
+}
+
+#[test]
+fn copies_a_summary_over_a_message_the_list_leaves_out() {
+    let mut snapshot = legacy();
+    oc_summary(&snapshot, 2, (1, "a"), (1, "a"));
+    oc_summary(&snapshot, 7, (2, "b"), (4, "d"));
+    // "c" (ordinal 3) is a message the runner's list doesn't carry, such as an
+    // empty user message; both summaries still copy.
+    let list = list(json!([{"mid":"a","entry":1}, {"mid":"b","entry":2}, {"mid":"d","entry":4}]));
+    with_destination(|db| {
+        let result = copy(db, &mut snapshot, &run("opencode2", "opencode2"), &list);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(number(db, "SELECT count(*) FROM compartments"), 2);
     });
 }
 

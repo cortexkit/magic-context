@@ -433,16 +433,16 @@ fn opencode1_requires_the_v1_table_and_a_convertible_order() {
         positions(&mut db, "opencode2", &added_first, Some(&database)),
         ListMismatchCause::AddedRowFirst,
     );
+    // A message the runner's list leaves out (an empty one, for example) is
+    // not a numbering fault: the summary keeps the rows the list does carry.
     let omitted = list(vec![row("m1", Some(1)), row("m3", Some(2))]);
     db.execute(
         "UPDATE compartments SET end_message = 3, end_message_id = 'm3'",
         [],
     )
     .unwrap();
-    assert_cause(
-        positions(&mut db, "opencode2", &omitted, Some(&database)),
-        ListMismatchCause::InteriorGap,
-    );
+    let mapped = positions(&mut db, "opencode2", &omitted, Some(&database)).unwrap();
+    assert_eq!(bounds(&mapped), [(1, 2, "opencode")]);
 }
 
 #[test]
