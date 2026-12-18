@@ -603,7 +603,6 @@ fn catalog_answer_with_tools(
             ),
         ]);
         content.insert("user_commands".into(), json!(declared.user_commands));
-        content.insert("capabilities".into(), json!({"late_results":true}));
     }
     if let Some(item) = &request.system_text {
         let text_compacting = item

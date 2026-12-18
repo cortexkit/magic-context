@@ -1205,7 +1205,6 @@ export function answer(
 					"Summarize older history while keeping the newest N messages with optional keep-N",
 			},
 		];
-		content.capabilities = { late_results: true };
 	}
 	if (request.system_text) {
 		const text = guidanceText(request, config);

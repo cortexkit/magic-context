@@ -281,6 +281,20 @@ impl ToolProviderSubject for Subject {
 async fn check(preset: &'static str, compacting: bool) {
     let dir = tempfile::tempdir().unwrap();
     let subject = Subject { preset, compacting };
+    let catalog_dir = tempfile::tempdir().unwrap();
+    let instance = subject.spawn(catalog_dir.path()).await.unwrap();
+    let route = subject
+        .route(&instance, &subject.plain_stamp())
+        .await
+        .unwrap();
+    let exchange = route
+        .request(json!({"name": "tool.catalog", "arguments": subject.catalog_arguments()}))
+        .await
+        .unwrap();
+    let [ObservedFrame::Response(catalog)] = exchange.frames.as_slice() else {
+        panic!("catalog refused");
+    };
+    assert_ne!(catalog["capabilities"]["late_results"], true);
     let report = run_suite(&subject, dir.path()).await.unwrap();
     println!("{preset} compacting={compacting}:\n{}", report.render());
     assert!(
@@ -347,6 +361,12 @@ async fn check(preset: &'static str, compacting: bool) {
                 "{}: {}",
                 case.name,
                 report.render()
+            );
+        } else if case.name.starts_with("late_results_") {
+            assert!(
+                matches!(outcome, Some(CaseOutcome::Skipped { missing }) if missing.contains(&Capability::LateResults)),
+                "{}: {outcome:?}",
+                case.name
             );
         } else if case.name == "session_notices_describe"
             || case.name == "system_text_default_served"

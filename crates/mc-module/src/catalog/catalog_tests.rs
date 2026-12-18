@@ -24,6 +24,32 @@ use sha2::Digest;
 use super::{self as tool_catalog, CatalogConfig, CatalogError, Surface, TextFlags};
 
 #[test]
+fn late_results_catalog_claim_requires_both_described_ops() {
+    let describe: Value =
+        serde_json::from_slice(&tool_catalog::role_describe_bytes().unwrap()).unwrap();
+    let ops = describe["majors"][0]["ops"].as_array().unwrap();
+    for preset in ["head", "worker", "reader"] {
+        for compacting in [false, true] {
+            for request in [
+                json!({"preset": preset, "params": {"compacting": compacting}}),
+                role_request(preset, compacting, "full"),
+            ] {
+                let answer =
+                    tool_catalog::catalog_answer(&request, &example_catalog_config()).unwrap();
+                if answer["capabilities"]["late_results"] == true {
+                    for op in ["late_results", "late_results.ack"] {
+                        assert!(
+                            ops.contains(&json!(op)),
+                            "{preset} compacting={compacting} declares late_results without {op}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn surface_workers_and_readers_offer_keep_with_string_tags_and_note() {
     for preset in ["worker", "reader"] {
         let answer = tool_catalog::catalog_answer(

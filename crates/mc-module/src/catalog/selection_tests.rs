@@ -206,10 +206,12 @@ fn tools_and_direct_keep_provider_order_and_the_original_entries() {
     assert_eq!(direct["tools"], json!([note, search]));
     assert_ne!(direct["catalog_digest"], selected["catalog_digest"]);
     assert_eq!(direct, answer(&request));
-    for field in ["presets", "user_commands", "capabilities"] {
+    for field in ["presets", "user_commands"] {
         assert!(legacy.get(field).is_some(), "{field}");
         assert_eq!(direct[field], legacy[field], "{field}");
     }
+    assert!(legacy.get("capabilities").is_none());
+    assert_eq!(direct.get("capabilities"), legacy.get("capabilities"));
     request["params"]["tools"] = json!(["ctx_note", "ctx_search"]);
     assert_eq!(answer(&request), direct);
     request["digest_only"] = json!(true);
