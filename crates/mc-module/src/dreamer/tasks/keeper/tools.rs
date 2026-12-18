@@ -729,6 +729,8 @@ impl Attempt {
     }
 }
 
+/// What the model reads back from `submit`: plain lines it acts on to finish
+/// its batch (what was saved, each refusal with its reason, what remains).
 fn submit_reply(
     saved: &[i64],
     replaced: &[i64],
@@ -774,9 +776,7 @@ fn submit_reply(
             } else {
                 format!("fact {}", refusal["fact"])
             };
-            let error = refusal["error"]
-                .as_str()
-                .expect("refusal error is a string");
+            let error = refusal["error"].as_str().unwrap_or_default();
             lines.push(format!("- {subject}: {error}"));
         }
     }
