@@ -136,6 +136,73 @@ describe("redaction gaps: unambiguous secret key names and header/URL credential
     });
 });
 
+describe("redactSecretText — diagnostic metric shapes stay visible (issue 1129)", () => {
+    test("keeps a number with a duration or size unit", () => {
+        expect(
+            redactSecretText(
+                "transform stages: prepare=1.2ms tokenAccounting=0.4ms runPipeline=24.2ms",
+            ),
+        ).toBe("transform stages: prepare=1.2ms tokenAccounting=0.4ms runPipeline=24.2ms");
+        expect(redactSecretText("tokenWait=12s tokenBytes=3kb tokenShare=50%")).toBe(
+            "tokenWait=12s tokenBytes=3kb tokenShare=50%",
+        );
+        expect(redactSecretText('"tokenAccounting": "0.4ms"')).toBe('"tokenAccounting": "0.4ms"');
+    });
+
+    test("leaves a key={...} object intact", () => {
+        const line =
+            'dreamer-reviewer response_chars=766 tokens={"input":2221,"output":1882,"max_tokens":null,"finish_reason":"stop"}';
+        expect(redactSecretText(line)).toBe(line);
+    });
+
+    test("does not swallow trailing delimiters into the value", () => {
+        expect(redactSecretText("historianChunkTokens=41555; boundaryDiagnostics={}")).toBe(
+            "historianChunkTokens=41555; boundaryDiagnostics={}",
+        );
+        expect(redactSecretText("historian prompt fit: (trim; requestedChunkTokens=12000)")).toBe(
+            "historian prompt fit: (trim; requestedChunkTokens=12000)",
+        );
+        expect(redactSecretText("[tokens=3] a_token=4, b_token=5")).toBe(
+            "[tokens=3] a_token=4, b_token=5",
+        );
+    });
+
+    test("keeps fixed missing-value placeholders", () => {
+        expect(
+            redactSecretText(
+                "raw_fallback_over_context_limit proxy_bytes=100 proxy_tokens=unavailable limit=1000",
+            ),
+        ).toBe(
+            "raw_fallback_over_context_limit proxy_bytes=100 proxy_tokens=unavailable limit=1000",
+        );
+        expect(redactSecretText("token=unknown auth=none")).toBe("token=unknown auth=none");
+    });
+
+    test("still redacts secrets, keeping the delimiter outside the placeholder", () => {
+        expect(redactSecretText("token=abc123secretvalue")).toBe("token=<REDACTED:token>");
+        expect(redactSecretText("tokens=abc123secretvalue")).toBe("tokens=<REDACTED:tokens>");
+        expect(redactSecretText("password=hunter2; next=1")).toBe(
+            "password=<REDACTED:password>; next=1",
+        );
+        expect(redactSecretText("(auth_token=tok_live_9f8e7d6c5b)")).toBe(
+            "(auth_token=<REDACTED:auth_token>)",
+        );
+        // A digit-led secret is not a unit-suffixed number.
+        expect(redactSecretText("token=12345abcdef")).toBe("token=<REDACTED:token>");
+        // A placeholder word inside a longer value is not a placeholder.
+        expect(redactSecretText("secret=unavailable-x9f8")).toBe("secret=<REDACTED:secret>");
+        // Secret fields inside an object are redacted by the quoted-pair rule.
+        expect(redactSecretText('creds={"api_key":"tok_live_9f8e7d6c5b","n":1}')).toBe(
+            'creds={"api_key":"<REDACTED:api_key>","n":1}',
+        );
+        // A brace-led value that is not a JSON object is still one secret.
+        expect(redactSecretText("password={hunter2}")).toBe("password=<REDACTED:password>");
+        expect(redactSecretText("api_key={tok_live_9f8e7d6c5b};")).toBe(
+            "api_key=<REDACTED:api_key>;",
+        );
+    });
+});
+
 describe("public diagnostic credential shapes", () => {
     test("redacts unquoted colon credentials without removing scalar diagnostics", () => {
         expect(redactSecretText("password: colonSecret700 token: anotherSecret700")).toBe(

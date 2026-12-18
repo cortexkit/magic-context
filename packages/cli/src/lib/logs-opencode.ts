@@ -48,6 +48,7 @@ export interface BundledIssueReport {
  *   - `historian alert suppressed`    — alert suppressed due to cooldown
  *   - `EMERGENCY: aborting session`   — 95% abort path
  *   - `historian: prompt attempt N failed:` — per-retry transient errors
+ *   - `free-tier refusal:`            — a free model refused historian or dreamer work
  */
 const HISTORIAN_LOG_PATTERNS = [
     /historian failure:/,
@@ -57,6 +58,7 @@ const HISTORIAN_LOG_PATTERNS = [
     /historian alert suppressed/,
     /EMERGENCY: aborting session/,
     /historian: prompt attempt \d+ failed:/,
+    /free-tier refusal:/,
 ];
 
 function isHistorianLogLine(line: string): boolean {

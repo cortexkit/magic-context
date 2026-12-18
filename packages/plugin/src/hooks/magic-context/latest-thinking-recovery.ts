@@ -19,6 +19,7 @@ import { getReasoningRemovalState } from "../../features/magic-context/storage-r
 import { sessionLog } from "../../shared/logger";
 import { isRecord } from "../../shared/record-type-guard";
 import { contextRefusalError } from "./emergency-fail-closed";
+import { openCode2ThinkingPayload } from "./final-wire-token-estimate";
 import {
     isSentAssistantMessage,
     latestAssistantTurnStart,
@@ -279,8 +280,8 @@ function replayableOriginal(part: unknown): boolean {
         part.data ??
         metadata.redactedData;
     return (
-        typeof signature === "string" &&
-        signature.length > 0 &&
+        ((typeof signature === "string" && signature.length > 0) ||
+            openCode2ThinkingPayload(part) !== undefined) &&
         part.text !== "[cleared]" &&
         part.thinking !== "[cleared]"
     );

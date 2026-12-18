@@ -158,9 +158,14 @@ export interface V2Context {
                 sessionID: string;
                 /** The agent the calling session runs. */
                 agent?: string;
+                /**
+                 * The tool call's id. A tool a Code Mode script calls carries the
+                 * outer `execute` call's id.
+                 */
+                id?: string;
                 input: unknown;
                 status?: string;
-                result?: { content?: unknown };
+                result?: { content?: unknown; output?: unknown };
             }) => void | Promise<void>,
         ): Promise<unknown>;
     };

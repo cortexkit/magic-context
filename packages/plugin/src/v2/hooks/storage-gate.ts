@@ -14,6 +14,7 @@ import {
 import { describeStorageUnavailability } from "../../features/magic-context/storage-unavailable-reason";
 import { getErrorMessage } from "../../shared/error-message";
 import { startBootDeadline } from "../../shared/off-thread-migration-clock";
+import { inRootAsyncContext, isTransientSqliteError } from "../../shared/sqlite";
 
 /**
  * The shortest time between two storage open attempts while the context database
@@ -29,6 +30,8 @@ export interface V2StorageGate {
     current(): ContextDatabase | undefined;
     /** Why the last attempt left no durable database, or null when none has failed. */
     reason(): FailClosedReason | null;
+    /** A probe is pending or the last refusal is expected to clear on its own. */
+    retrySoon(): boolean;
     /** Start or join a bounded open attempt, respecting the retry interval. */
     probe(): Promise<ContextDatabase | undefined>;
     /**
@@ -70,12 +73,14 @@ export function createV2StorageGate(options: V2StorageGateOptions = {}): V2Stora
     const interval = options.reopenIntervalMs ?? V2_STORAGE_REOPEN_INTERVAL_MS;
     let db: ContextDatabase | undefined;
     let failure: FailClosedReason | null = null;
+    let transientSqliteFailure = false;
     let failureKey: string | null = null;
     let lastAttemptAt: number | undefined;
     let pending: Promise<ContextDatabase | undefined> | undefined;
 
     const attempt = async (): Promise<ContextDatabase | undefined> => {
         let next: FailClosedReason;
+        transientSqliteFailure = false;
         try {
             const opened = await open();
             if (opened && isDatabasePersisted(opened)) {
@@ -90,6 +95,9 @@ export function createV2StorageGate(options: V2StorageGateOptions = {}): V2Stora
                 getDatabasePersistenceError(opened) ?? "context storage is not durable",
             );
         } catch (error) {
+            transientSqliteFailure =
+                isTransientSqliteError(error) ||
+                (error instanceof Error && isTransientSqliteError(error.cause));
             next = describeStorageUnavailability(getErrorMessage(error));
         }
         const key = JSON.stringify(next);
@@ -121,6 +129,8 @@ export function createV2StorageGate(options: V2StorageGateOptions = {}): V2Stora
     return {
         current: () => db,
         reason: () => failure,
+        retrySoon: () =>
+            failure === null || failure.kind === "migration_guard" || transientSqliteFailure,
         probe,
         require: () => {
             if (db) return db;
@@ -149,4 +159,49 @@ export async function probeV2StorageAtBoot(
     } finally {
         deadline.cancel();
     }
+}
+
+const STORAGE_RECOVERY_BACKOFF_MS = [30_000, 60_000, 120_000] as const;
+const STORAGE_RECOVERY_PERIOD_MS = 5 * 60_000;
+
+/** Retry opening the store after plugin setup returns, even if nobody sends a message. */
+export function startV2StorageRecovery(
+    storage: V2StorageGate,
+    signal: AbortSignal,
+    onReady: (db: ContextDatabase) => void,
+): () => void {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    const backoff = [...STORAGE_RECOVERY_BACKOFF_MS];
+    const stop = () => {
+        stopped = true;
+        if (timer !== undefined) clearTimeout(timer);
+        timer = undefined;
+        signal.removeEventListener("abort", stop);
+    };
+    const schedule = () => {
+        if (stopped || signal.aborted) return;
+        const delay =
+            (storage.retrySoon() ? backoff.shift() : undefined) ?? STORAGE_RECOVERY_PERIOD_MS;
+        timer = inRootAsyncContext(() =>
+            setTimeout(() => {
+                timer = undefined;
+                // A user turn and the timer share the same in-flight storage open.
+                void storage.probe().then((db) => {
+                    if (stopped || signal.aborted) return;
+                    if (!db) schedule();
+                    else {
+                        stop();
+                        onReady(db);
+                    }
+                });
+            }, delay),
+        );
+        timer.unref?.();
+    };
+    if (!signal.aborted) {
+        signal.addEventListener("abort", stop, { once: true });
+        schedule();
+    }
+    return stop;
 }

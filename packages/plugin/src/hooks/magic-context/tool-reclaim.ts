@@ -13,7 +13,7 @@ import {
     stripReclaimMcText,
 } from "../../shared/reclaim-distance";
 import { estimatePartImageTokens } from "./final-wire-token-estimate";
-import { estimateTokens } from "./read-session-formatting";
+import { estimateMemoizedSessionTokens } from "./read-session-formatting";
 import type { MessageLike, TagTarget } from "./tag-messages";
 
 export function buildSyntheticToolReclaimOps(input: {
@@ -87,7 +87,8 @@ export function toolReclaimDistanceEntries(
             entries.push({
                 tokens: message.info.syntheticHead
                     ? 0
-                    : estimateTokens(stripReclaimMcText(part.text ?? "")) + part.imageTokens,
+                    : estimateMemoizedSessionTokens(stripReclaimMcText(part.text ?? "")) +
+                      part.imageTokens,
                 userTurn: userTurn && authored,
                 toolOutputTag: outputTags.get(message.parts[index]),
             });

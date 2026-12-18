@@ -641,6 +641,11 @@ export function createToolExecuteAfterHook(args: {
             sessionID?: string;
             args?: unknown;
             agent?: string;
+            /**
+             * Set by the OpenCode 2 adapter for a call a Code Mode script made:
+             * its result goes back to the script, not the model.
+             */
+            nested?: boolean;
         };
         if (!typedInput.sessionID || !typedInput.tool) {
             return;
@@ -681,11 +686,13 @@ export function createToolExecuteAfterHook(args: {
                     error,
                 );
             }
-        } else {
+        } else if (typedInput.nested !== true) {
             // Channel 1: append an in-turn ctx_reduce nudge when the rendered-tail
             // hygiene ratio and minimum-mass guards warrant it. Auto-sticky via
             // OpenCode's DB (the mutated output.output persists + replays). Fully
             // guarded so an injection failure can never block the tool result.
+            // A result a script receives is neither measured nor reminded, so
+            // the reminder waits for the next result the model sees.
             try {
                 maybeInjectChannel1Nudge(args, typedInput.sessionID, typedInput.tool, output);
             } catch (error) {

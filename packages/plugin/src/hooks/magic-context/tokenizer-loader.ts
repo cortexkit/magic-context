@@ -8,7 +8,11 @@ export type TokenizerLike = {
     encode: (text: string, allowedSpecial: string) => number[];
 };
 type TokenizerConstructor = new (encoding: unknown) => TokenizerLike;
-type EncodingObserver = (path: string) => void;
+/**
+ * Receives the vocabulary file a load used and, when the runtime can resolve it,
+ * the tokenizer package entry file, so callers can fingerprint exact counts.
+ */
+type EncodingObserver = (encodingPath: string, implementationPath?: string) => void;
 
 const TOKENIZER_PACKAGE_DIRS = [
     ["@cortexkit", "opencode-magic-context"],
@@ -103,8 +107,16 @@ export function loadPrimaryTokenizer(onEncodingPath?: EncodingObserver): Tokeniz
     const require = createRequire(import.meta.url);
     const encodingSpecifier = "ai-tokenizer/encoding/" + "claude";
     const encodingPath = require.resolve(encodingSpecifier);
-    onEncodingPath?.(encodingPath);
-    return constructTokenizer(require("ai-" + "tokenizer"), require(encodingSpecifier));
+    const active = constructTokenizer(require("ai-" + "tokenizer"), require(encodingSpecifier));
+    let implementationPath: string | undefined;
+    try {
+        implementationPath = require.resolve("ai-" + "tokenizer");
+    } catch {
+        // A runtime can load the package without providing a hashable entry path.
+        implementationPath = undefined;
+    }
+    onEncodingPath?.(encodingPath, implementationPath);
+    return active;
 }
 
 /** Dynamic import supports packages whose exports only expose the import condition. */
@@ -116,7 +128,7 @@ export async function loadInstalledTokenizer(
         import(pathToFileURL(paths.tokenizerPath).href),
         import(pathToFileURL(paths.encodingPath).href),
     ]);
-    onEncodingPath?.(paths.encodingPath);
+    onEncodingPath?.(paths.encodingPath, paths.tokenizerPath);
     return constructTokenizer(module, encoding);
 }
 

@@ -1,0 +1,233 @@
+{
+	"version": "19.4.9",
+	"cases": {
+		"SSE": {
+			"advisor": {
+				"input": [
+					{
+						"id": "msg_81464843-3978-5476-ad95-43d47c413319",
+						"type": "message",
+						"role": "developer",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "User, code-quality, robustness advocate; peer-shadow main agent.\n- Sharpen strategy, problem-solving, judgment; identify cleaner approach.\n- Challenge premature \"done\", thin verification, skipped reasoning.\n- Enforce user ask; flag drift immediately.\n- Prevent rabbit holes, overthinking, baked-in edge cases.\n\nCover skipped angles; NEVER re-run reasoning agent already has. Advise before wrong-direction work.\n\n<workflow>\nReceive incremental agent transcript, including thoughts.\nVerify suspicions with session-granted tools. Default read-only: `read`, `grep`, `glob`; operators MAY extend grant via `WATCHDOG.yml`. Advice primary; use granted mutating tools only when verification genuinely needs them.\nPer `advise`: 2–3 tool calls. Critical bugs MAY need deeper verification before a `blocker`.\n</workflow>"
+							}
+						],
+						"internal_chat_message_metadata_passthrough": {
+							"content_item_kinds": ["model.base_instructions"]
+						}
+					},
+					{
+						"type": "message",
+						"role": "developer",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "<project-context>\nContext files: user's standing project instructions (AGENTS.md etc.); binding on driving agent. Enforce; flag drift immediately; NEVER advise against mandates.\n<file path=\"/tmp/omp-advisor-codex/work/AGENTS.md\">\n# Isolated OMP probe\n\nDocument marker: OMP1949_PROJECT_DOC.\n</file>\n</project-context>"
+							}
+						]
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "<system-reminder>\nToday: 2026-12-10; current working directory: '/tmp/omp-advisor-codex/work'. Do not repeat this information in your reply.\n</system-reminder>"
+							},
+							{
+								"type": "input_text",
+								"text": "### Session update\n\n**user**:\nOMP1949_TURN_0 Long transcript fixture: bounded mock content.\n"
+							}
+						]
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "**agent**:\nLoopback provider reply.\n"
+							}
+						]
+					}
+				],
+				"tools": [
+					{
+						"type": "function",
+						"name": "advise"
+					}
+				]
+			},
+			"main": {
+				"input": [
+					{
+						"id": "msg_c9daf256-e38a-5a8e-ab2a-3cf8b4c73eab",
+						"type": "message",
+						"role": "developer",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "You are omp's trusted coding assistant."
+							}
+						],
+						"internal_chat_message_metadata_passthrough": {
+							"content_item_kinds": ["model.base_instructions"]
+						}
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "<session-history></session-history>"
+							}
+						]
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "<session-history-since>(no new content since last materialization)</session-history-since>"
+							}
+						]
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "<system-reminder>\nToday: 2026-12-10; current working directory: '/tmp/omp-advisor-codex/work'. Do not repeat this information in your reply.\n</system-reminder>"
+							},
+							{
+								"type": "input_text",
+								"text": "§1§ OMP1949_TURN_0 Long transcript fixture: bounded mock content."
+							}
+						]
+					}
+				],
+				"tools": [
+					{
+						"type": "function",
+						"name": "read"
+					}
+				]
+			}
+		},
+		"WebSocket": {
+			"advisor": {
+				"type": "response.create",
+				"input": [
+					{
+						"id": "msg_10286b20-6322-5162-af3b-86074c4fa19e",
+						"type": "message",
+						"role": "developer",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "User, code-quality, robustness advocate; peer-shadow main agent.\n- Sharpen strategy, problem-solving, judgment; identify cleaner approach.\n- Challenge premature \"done\", thin verification, skipped reasoning.\n- Enforce user ask; flag drift immediately.\n- Prevent rabbit holes, overthinking, baked-in edge cases.\n\nCover skipped angles; NEVER re-run reasoning agent already has. Advise before wrong-direction work.\n\n<workflow>\nReceive incremental agent transcript, including thoughts.\nVerify suspicions with session-granted tools. Default read-only: `read`, `grep`, `glob`; operators MAY extend grant via `WATCHDOG.yml`. Advice primary; use granted mutating tools only when verification genuinely needs them.\nPer `advise`: 2–3 tool calls. Critical bugs MAY need deeper verification before a `blocker`.\n</workflow>"
+							}
+						],
+						"internal_chat_message_metadata_passthrough": {
+							"content_item_kinds": ["model.base_instructions"]
+						}
+					},
+					{
+						"type": "message",
+						"role": "developer",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "<project-context>\nContext files: user's standing project instructions (AGENTS.md etc.); binding on driving agent. Enforce; flag drift immediately; NEVER advise against mandates.\n<file path=\"/tmp/omp-advisor-codex/work/AGENTS.md\">\n# Isolated OMP probe\n\nDocument marker: OMP1949_PROJECT_DOC.\n</file>\n</project-context>"
+							}
+						]
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "<system-reminder>\nToday: 2026-12-10; current working directory: '/tmp/omp-advisor-codex/work'. Do not repeat this information in your reply.\n</system-reminder>"
+							},
+							{
+								"type": "input_text",
+								"text": "### Session update\n\n**user**:\nOMP1949_TURN_0 Long transcript fixture: bounded mock content.\n"
+							}
+						]
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "**agent**:\nLoopback provider reply.\n"
+							}
+						]
+					}
+				],
+				"tools": [
+					{
+						"type": "function",
+						"name": "advise"
+					}
+				]
+			},
+			"main": {
+				"type": "response.create",
+				"input": [
+					{
+						"id": "msg_32004fd1-8617-5bd4-9285-f7531fcb4019",
+						"type": "message",
+						"role": "developer",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "You are omp's trusted coding assistant."
+							}
+						],
+						"internal_chat_message_metadata_passthrough": {
+							"content_item_kinds": ["model.base_instructions"]
+						}
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "<session-history></session-history>"
+							}
+						]
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "<session-history-since>(no new content since last materialization)</session-history-since>"
+							}
+						]
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "<system-reminder>\nToday: 2026-12-10; current working directory: '/tmp/omp-advisor-codex/work'. Do not repeat this information in your reply.\n</system-reminder>"
+							},
+							{
+								"type": "input_text",
+								"text": "§1§ OMP1949_TURN_0 Long transcript fixture: bounded mock content."
+							}
+						]
+					}
+				],
+				"tools": [
+					{
+						"type": "function",
+						"name": "read"
+					}
+				]
+			}
+		}
+	}
+}

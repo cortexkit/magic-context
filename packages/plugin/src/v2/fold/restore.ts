@@ -1,7 +1,8 @@
+import { extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isStoredStorageNotice } from "../hooks/storage-notice";
 import type { V2Message } from "../hooks/types";
-import type { StoreRow } from "../store-reader";
+import type { MediaBlob, StoreRow, V2StoreReader } from "../store-reader";
 import { hostMediaAsset } from "./host-media";
 
 type Part = Record<string, unknown>;
@@ -10,7 +11,7 @@ interface Attachment {
     /**
      * Base64 payload. Absent on a row OpenCode 2.3+ wrote with `experimental.media_blob`:
      * such a row keeps only `uri: "media:<sha256>"` and the bytes live in the host's blob
-     * table, which the host reads back before it renders its own history.
+     * store, which the host reads back before it renders its own history.
      */
     data?: unknown;
     uri?: string;
@@ -33,13 +34,13 @@ export interface RestoreMedia {
     unavailable(detail: { rowID: string; name?: string; mediaType: string; reason: string }): void;
     /**
      * The payload behind a blob-backed attachment (`uri: "media:<hash>"`), read from the
-     * host's own store (`V2StoreReader.mediaBlob`): base64, null when the host has no blob
-     * for the hash, undefined when the store has no blob table. Without it a blob-backed
+     * host's own store (`V2StoreReader.mediaBlob`): base64 and the saved path if on disk,
+     * null when the host has no blob for the hash, undefined when it has no blob table. Without it a blob-backed
      * attachment becomes the note. A read that throws is not caught here: the store could
      * not be read, which is not the same as the host having no such attachment, so the
      * error fails the restore like any other failed read of the host's store.
      */
-    blob?(hash: string): string | null | undefined;
+    blob?(hash: string, sessionID: string): MediaBlob | null | undefined;
 }
 
 /** The host's own assets, with no report when one cannot be built. */
@@ -47,10 +48,14 @@ export const HOST_RESTORE_MEDIA: RestoreMedia = { asset: hostMediaAsset, unavail
 
 /** The host's own assets, with blob-backed payloads read through `reader`. */
 export function readerRestoreMedia(
-    reader: { mediaBlob(hash: string): string | null | undefined },
+    reader: Pick<V2StoreReader, "mediaBlob">,
     unavailable: RestoreMedia["unavailable"] = () => {},
 ): RestoreMedia {
-    return { asset: hostMediaAsset, unavailable, blob: (hash) => reader.mediaBlob(hash) };
+    return {
+        asset: hostMediaAsset,
+        unavailable,
+        blob: (hash, sessionID) => reader.mediaBlob(hash, sessionID),
+    };
 }
 
 /** Depends only on the stored row, so a replay of the same row produces the same bytes. */
@@ -74,20 +79,21 @@ const BLOB_HASH = /^[0-9a-f]{64}$/;
  * malformed hash). Errors from the read itself propagate; see `RestoreMedia.blob`.
  */
 type BlobRead =
-    | { kind: "found"; data: string }
+    | { kind: "found"; data: string; savedPath?: string }
     | { kind: "missing" }
     | { kind: "unavailable"; reason: string };
 
-function readBlob(uri: string, media: RestoreMedia): BlobRead {
+function readBlob(uri: string, sessionID: string, media: RestoreMedia): BlobRead {
     const hash = uri.slice("media:".length);
     if (!BLOB_HASH.test(hash))
         return { kind: "unavailable", reason: "malformed media blob reference" };
     if (!media.blob)
         return { kind: "unavailable", reason: "payload is stored in the host's media blob table" };
-    const data = media.blob(hash);
+    const data = media.blob(hash, sessionID);
     if (data === undefined)
         return { kind: "unavailable", reason: "the host's store has no media blob table" };
-    return data === null ? { kind: "missing" } : { kind: "found", data };
+    if (data === null) return { kind: "missing" };
+    return typeof data === "string" ? { kind: "found", data } : { kind: "found", ...data };
 }
 
 /**
@@ -105,15 +111,19 @@ function readBlob(uri: string, media: RestoreMedia): BlobRead {
  */
 function withPayload(
     file: Attachment,
+    sessionID: string,
     media: RestoreMedia,
-): { kind: "payload"; file: Payload } | { kind: "unavailable"; reason: string } {
+):
+    | { kind: "payload"; file: Payload; savedPath?: string }
+    | { kind: "unavailable"; reason: string } {
     if (typeof file.data === "string") return { kind: "payload", file: file as Payload };
     if (!file.uri?.startsWith("media:"))
         return { kind: "unavailable", reason: "attachment has no payload" };
-    const read = readBlob(file.uri, media);
+    const read = readBlob(file.uri, sessionID, media);
     if (read.kind === "unavailable") return read;
     const { uri: _uri, ...inline } = file;
-    if (read.kind === "found") return { kind: "payload", file: { ...inline, data: read.data } };
+    if (read.kind === "found")
+        return { kind: "payload", file: { ...inline, data: read.data }, savedPath: read.savedPath };
     return {
         kind: "payload",
         file: {
@@ -140,31 +150,56 @@ const isBlobFile = (entry: unknown): entry is Part & { uri: string } =>
  * image whose base64 payload was the reference itself. Content of any other shape is
  * passed through as it always was.
  */
-function toolContentWithPayloads(content: Part[], rowID: string, media: RestoreMedia): Part[] {
+function toolContentWithPayloads(content: Part[], row: StoreRow, media: RestoreMedia): Part[] {
     if (!Array.isArray(content) || !content.some(isBlobFile)) return content;
     return content.map((entry): Part => {
         if (!isBlobFile(entry)) return entry;
         const mime = String(entry.mime);
         const name = typeof entry.name === "string" ? entry.name : undefined;
-        const read = readBlob(entry.uri, media);
+        const read = readBlob(entry.uri, row.session_id, media);
         if (read.kind === "missing")
             return { type: "text", text: hostMissingMediaText(mime, name) };
         if (read.kind === "found") return { ...entry, uri: `data:${mime};base64,${read.data}` };
-        media.unavailable({ rowID, name, mediaType: mime, reason: read.reason });
+        media.unavailable({ rowID: row.id, name, mediaType: mime, reason: read.reason });
         return { type: "text", text: unavailableAttachmentNote(name, mime) };
     });
 }
 const imageMimes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
-function attachmentParts(files: Attachment[], rowID: string, media: RestoreMedia): Part[] {
+const mediaExtensions: Record<string, string> = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "application/pdf": ".pdf",
+};
+
+/** Match the saved-file label OpenCode 2.6 puts before a pasted image or PDF. */
+function savedMediaLabel(file: Attachment, savedPath: string): string {
+    const nameExtension = extname(file.name ?? "");
+    const extension = /^\.[A-Za-z0-9]{1,8}$/.test(nameExtension)
+        ? nameExtension
+        : mediaExtensions[file.mime];
+    const label = [
+        "The attached file",
+        file.name ? `"${file.name}"` : undefined,
+        file.mention?.text ? `(${file.mention.text})` : undefined,
+    ]
+        .filter((part) => part !== undefined)
+        .join(" ");
+    const copy = extension ? `copy it to a path ending in ${extension}` : "copy it";
+    return `${label} is also saved, read-only, at "${savedPath}" (${file.mime}). To edit or move it, ${copy} and make the copy writable.`;
+}
+
+function attachmentParts(files: Attachment[], row: StoreRow, media: RestoreMedia): Part[] {
     const seen = new Map<string, Set<string>>();
     return files.flatMap((stored): Part[] => {
-        const result = withPayload(stored, media);
+        const result = withPayload(stored, row.session_id, media);
         if (result.kind === "unavailable") {
             // Without its bytes the attachment cannot be rendered at all: handing the host
             // an asset with no payload fails every later request of the session while the
             // host prepares it. The note keeps the rest of the row usable.
             media.unavailable({
-                rowID,
+                rowID: row.id,
                 name: stored.name,
                 mediaType: stored.mime,
                 reason: result.reason,
@@ -221,10 +256,20 @@ function attachmentParts(files: Attachment[], rowID: string, media: RestoreMedia
         if (!imageMimes.has(file.mime) && file.mime !== "application/pdf") return [];
         const metadata =
             file.description === undefined ? undefined : { description: file.description };
-        const located = location ? [{ type: "text", text: `Attached file: ${location}` }] : [];
+        const label = location
+            ? `Attached file: ${location}`
+            : result.savedPath && file.source.type === "inline"
+              ? savedMediaLabel(file, result.savedPath)
+              : undefined;
+        const located = label ? [{ type: "text", text: label }] : [];
         const asset = media.asset(file.data, file.mime);
         if (typeof asset === "string") {
-            media.unavailable({ rowID, name: file.name, mediaType: file.mime, reason: asset });
+            media.unavailable({
+                rowID: row.id,
+                name: file.name,
+                mediaType: file.mime,
+                reason: asset,
+            });
             return [
                 ...located,
                 { type: "text", text: unavailableAttachmentNote(file.name, file.mime) },
@@ -258,7 +303,7 @@ export function restoreRow(
                 skill.text === undefined ? [] : [{ type: "text", text: skill.text }],
             ),
             ...(data.text ? [{ type: "text", text: data.text }] : []),
-            ...attachmentParts((data.files ?? []) as Attachment[], row.id, media),
+            ...attachmentParts((data.files ?? []) as Attachment[], row, media),
         ];
         return content.length
             ? [
@@ -377,7 +422,7 @@ export function restoreRow(
             providerMetadata: toolReuse ? metadata(native) : undefined,
         });
         if (!completed) continue;
-        const toolContent = toolContentWithPayloads((state.content ?? []) as Part[], row.id, media);
+        const toolContent = toolContentWithPayloads((state.content ?? []) as Part[], row, media);
         const single = toolContent.length === 1 ? toolContent[0] : undefined;
         const result: Part = {
             type: "tool-result",

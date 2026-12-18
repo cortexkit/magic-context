@@ -4,7 +4,12 @@ import { getReasoningTokenEstimatesByMessage } from "../../features/magic-contex
 import { createTagger } from "../../features/magic-context/tagger";
 import { Database } from "../../shared/sqlite";
 import { estimateTokens } from "./read-session-formatting";
-import { opencodeReasoningBudgetCutoff, resolveKeepReasoningTokens } from "./reasoning-budget";
+import {
+    opencodeReasoningBudgetCutoff,
+    reasoningStepCost,
+    reasoningTextAndOpaque,
+    resolveKeepReasoningTokens,
+} from "./reasoning-budget";
 import { removeReasoningParts, selectReasoningRemovals } from "./reasoning-removal";
 import {
     findMergedReasoningStripDecisions,
@@ -28,6 +33,50 @@ function assistant(id: string, text: string, reported = 100): MessageLike {
 }
 
 describe("reasoning token budget adversarial review", () => {
+    for (const key of ["metadata", "providerMetadata"]) {
+        it(`charges an empty OpenAI Responses reasoning part with encrypted content in ${key}`, () => {
+            const part = {
+                type: "reasoning",
+                text: "",
+                [key]: { openai: { itemId: "rs_1", reasoningEncryptedContent: "dummy" } },
+            };
+            const { text, opaque } = reasoningTextAndOpaque([part]);
+            expect(text).toBe("");
+            expect({ opaque, cost: reasoningStepCost(undefined, 0, opaque) }).toEqual({
+                opaque: true,
+                cost: 1000,
+            });
+        });
+    }
+
+    it("counts only provider payloads on empty OpenCode 2 reasoning parts", () => {
+        const reasoning = (providerMetadata: unknown) =>
+            reasoningTextAndOpaque([{ type: "reasoning", text: "", providerMetadata }]);
+        for (const metadata of [
+            { xai: { reasoningEncryptedContent: "opaque" } },
+            { anthropic: { signature: "signed" } },
+            { "google-vertex-anthropic": { redactedData: "opaque" } },
+            { google: { thoughtSignature: "signed" } },
+            { openrouter: { reasoningDetails: [{ type: "reasoning.encrypted", data: "opaque" }] } },
+            { copilot: { reasoningOpaque: "opaque" } },
+        ]) {
+            expect(reasoning(metadata)).toMatchObject({ opaque: true, text: "" });
+        }
+        for (const metadata of [
+            {},
+            { openai: { itemId: "rs_1", reasoningEncryptedContent: null } },
+            { openai: { reasoningEncryptedContent: "" } },
+            { openrouter: { reasoningDetails: [] } },
+        ]) {
+            expect(reasoning(metadata)).toMatchObject({ opaque: false, text: "" });
+        }
+        expect(
+            reasoningTextAndOpaque([
+                { type: "tool-call", providerMetadata: { google: { thoughtSignature: "signed" } } },
+            ]),
+        ).toMatchObject({ hasReasoning: false, opaque: false });
+    });
+
     it("review: stored tool estimates charge each assistant's own reasoning exactly once", () => {
         const db = new Database(":memory:");
         initializeDatabase(db);

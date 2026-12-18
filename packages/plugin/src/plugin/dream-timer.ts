@@ -59,6 +59,7 @@ import {
     runSqliteOptimize,
 } from "../features/magic-context/storage";
 import { retryPendingSessionCleanups } from "../features/magic-context/storage-meta-session";
+import { sweepTokenCountSidecars } from "../features/magic-context/token-count-sidecar";
 import type { HiddenCompletionExecutor } from "../hooks/magic-context/compartment-runner-types";
 import { drainStaleLkgSlots } from "../hooks/magic-context/lkg-persist";
 import type { RawMessageProvider } from "../hooks/magic-context/read-session-chunk";
@@ -440,6 +441,7 @@ function persistTickOutcome(db: Database, failure: DreamerTickFailure | null): v
 }
 
 async function runMessageHistoryMaintenance(db: Database): Promise<void> {
+    sweepTokenCountSidecars();
     const prunedIdentities = await pruneMissingProjectIdentities();
     if (prunedIdentities > 0)
         log(`[magic-context] pruned ${prunedIdentities} missing project identities`);

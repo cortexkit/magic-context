@@ -1409,6 +1409,21 @@
             ]
         },
         {
+            "path": "tests/opencode2/image-budget-catalog-update.test.ts",
+            "tier": "ts-only",
+            "invocation": {
+                "ts": true,
+                "rust": false
+            },
+            "rationale": "On OpenCode 2.4.6+ a model.updated event can land after Magic Context read the host's image-input catalog and before its final fit. A fixture plugin forces that order on the real host (it waits for the pass's catalog-read log line, then rebuilds the host's model list), and the five-image turn must still be sized after the host's image budget and reach the provider instead of being refused with MC-H06. PID lsof verifies private stores.",
+            "contract_refs": [
+                "OC2-S1"
+            ],
+            "hosts": [
+                "opencode2"
+            ]
+        },
+        {
             "path": "tests/opencode2/restored-image-system-first-draft.test.ts",
             "tier": "ts-only",
             "invocation": {
@@ -2994,6 +3009,15 @@
             "invocation": { "ts": false, "rust": false },
             "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
             "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/opencode2-runner/client-transport.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Checks OpenCode 2 SDK transport with a loopback listener that closes reused sockets, without launching OpenCode.",
             "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
             "hosts": []
         },

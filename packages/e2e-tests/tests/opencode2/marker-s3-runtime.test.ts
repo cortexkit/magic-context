@@ -1,5 +1,5 @@
 import { openTestDb } from "../../src/test-db";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from "node:fs";
 import { expect } from "bun:test";
 import { hostTest } from "../../src/host-test";
 import { tmpdir } from "node:os";
@@ -88,16 +88,24 @@ function historian(body: unknown) {
     const split = Math.min(start + 1, end);
     return { text: `<compartment start="${start}" end="${split}" title="Published control"><p1>The source history remains accessible after publication.</p1></compartment>${split < end ? `<compartment start="${split + 1}" end="${end}" title="Protected continuation"><p1>The later source turns continue the same task.</p1></compartment>` : ""}`, usage };
 }
+/** How many Magic Context instances started in the host, from both logs the instrumented plugin can write. */
+function magicContextSetups(host: { env: NodeJS.ProcessEnv; pluginLog(): string }) {
+    let markerLog = "";
+    try { markerLog = readFileSync(join(host.env.XDG_STATE_HOME!, "marker.log"), "utf8"); } catch {}
+    return `${host.pluginLog()}\n${markerLog}`.split("\n").filter(line => line.includes("@cortexkit/opencode-magic-context v2 setup")).length;
+}
 async function until(predicate: () => boolean, failure = "historian publication did not complete") { const end = Date.now()+15000; while (!predicate()) { if (Date.now()>end) throw new Error(failure); await Bun.sleep(25); } }
 
 hostTest("I10 real-host counters: v2 fold plus historian publication plus ten turns invoke no v1 marker members; v1 control invokes all four", async () => {
     const fixture = await instrument();
-    const host = await spawnOpencode2({ modelContextLimit: 16_000, modelOutputLimit: 1024 });
+    // Boot the host with the instrumented plugin as its only Magic Context, and
+    // its config in place before boot. Swapping it into opencode.json after boot
+    // made the host load a second Magic Context mid-run while the first one was
+    // still finishing a turn on the same context.db. The second instance opens
+    // storage without waiting on a lock, so an overlapping write left it with
+    // "storage unavailable: database is locked" and every later turn refused.
+    const host = await spawnOpencode2({ modelContextLimit: 16_000, modelOutputLimit: 1024, includeMagicContext: false, probePlugin: fixture.root, preserveMagicContextDefaults: true, magicContextConfig: { auto_update: false, protected_tokens: 4000, memory: { enabled: false }, dreamer: { disable: true }, historian: { two_pass: false } } });
     try {
-        const path = join(host.cwd, "opencode.json");
-        const config = JSON.parse(readFileSync(path, "utf8")); config.plugins = [fixture.root]; writeFileSync(path, JSON.stringify(config));
-        const directory = join(host.env.XDG_CONFIG_HOME!, "cortexkit"); mkdirSync(directory, { recursive: true });
-        writeFileSync(join(directory, "magic-context.jsonc"), JSON.stringify({ auto_update: false, protected_tokens: 4000, memory: { enabled: false }, dreamer: { disable: true }, historian: { two_pass: false } }));
         const client = OpenCode.make({ baseUrl: host.url, headers: { authorization: `Basic ${btoa(`opencode:${host.password}`)}` } });
         const session = await client.session.create({ location: { directory: host.cwd }, model: { providerID: "openai", id: "mock-model" } });
         await waitForPluginActive(client, host.cwd);
@@ -120,6 +128,9 @@ hostTest("I10 real-host counters: v2 fold plus historian publication plus ten tu
         console.info("I10_V2", JSON.stringify(Object.fromEntries(names.map(name => [name, fixture.calls(session.id).filter(call => call.name === name).length]))));
         expect(db.prepare("SELECT compaction_marker_state, pending_compaction_marker_state FROM session_meta WHERE session_id = ? AND (coalesce(compaction_marker_state, '') != '' OR pending_compaction_marker_state IS NOT NULL)").all(session.id)).toEqual([]);
         db.close();
+        // Exactly one Magic Context started in this host; a second one would share
+        // context.db with the first and could lose its storage open to a lock.
+        expect(magicContextSetups(host)).toBe(1);
     } catch(error) { console.error(host.stderr().slice(-6000)); console.error(host.pluginLog().slice(-10000)); throw error; }
     finally { await host.stop(); }
     const v1 = await TestHarness.create({ modelContextLimit: 16000, magicContextConfig: { execute_threshold_percentage: 65, protected_tokens: 4000, memory: { enabled: false } }, openCodeConfigExtra: { plugin: [fixture.root] } });

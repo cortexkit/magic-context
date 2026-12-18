@@ -131,6 +131,22 @@ export function reasoningBudgetCutoff(
     return 0;
 }
 
+/** Native reasoning fields from the host, not arbitrary metadata such as an item ID. */
+export function hasOpaqueReasoningProviderMetadata(metadata: unknown): boolean {
+    if (!isRecord(metadata)) return false;
+    const nonempty = (value: unknown) => typeof value === "string" && value.length > 0;
+    return Object.values(metadata).some(
+        (record) =>
+            isRecord(record) &&
+            (nonempty(record.reasoningEncryptedContent) ||
+                nonempty(record.signature) ||
+                nonempty(record.redactedData) ||
+                nonempty(record.thoughtSignature) ||
+                nonempty(record.reasoningOpaque) ||
+                (Array.isArray(record.reasoningDetails) && record.reasoningDetails.length > 0)),
+    );
+}
+
 /** Visible thinking only: signatures and encrypted transport are never tokenized. */
 export function reasoningTextAndOpaque(parts: readonly unknown[]): {
     text: string;
@@ -182,7 +198,8 @@ export function reasoningTextAndOpaque(parts: readonly unknown[]): {
                 (visible === "" &&
                     (part.metadata !== undefined ||
                         part.signature !== undefined ||
-                        part.thinkingSignature !== undefined));
+                        part.thinkingSignature !== undefined ||
+                        hasOpaqueReasoningProviderMetadata(part.providerMetadata)));
         } else if (part.type === "text" && typeof part.text === "string") {
             for (const match of part.text.matchAll(
                 /<(?:thinking|think)>([\s\S]*?)<\/(?:thinking|think)>/gi,

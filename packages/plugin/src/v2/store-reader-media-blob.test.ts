@@ -1,15 +1,15 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Media } from "@opencode/ai/media";
 import { Message } from "@opencode/ai/schema/messages";
 import { Database, isTransientSqliteError } from "../shared/sqlite";
 import { cleanupTestTempDir, createTestTempDirFromPath } from "../shared/test-temp-dir";
 import { rememberHostMedia, resetHostMediaForTests } from "./fold/host-media";
 import { readerRestoreMedia, restoreRow } from "./fold/restore";
-import { V2StoreReader } from "./store-reader";
+import { gaStorePaths, V2StoreReader } from "./store-reader";
 
 // OpenCode 2.3+ with `experimental.media_blob: true` stores an attachment's bytes once in
 // its `blob` table and keeps only `uri: "media:<sha256>"` in the message row (issue
@@ -145,6 +145,47 @@ test("a blob-backed attachment and tool-result image restore exactly as the same
     expect(reports).toEqual([]);
 });
 
+test("disk blobs use the selected host root and require a matching session reference and digest", () => {
+    const database = store({ blobBacked: true, blobTable: true, blobRow: false });
+    const dataHome = join(dirname(database), "host-data");
+    const paths = gaStorePaths(dataHome, "latest", { OPENCODE_DB: database });
+    expect(paths.database).toBe(database);
+    expect(paths.blobs).toBe(join(dataHome, "opencode", "blobs"));
+    mkdirSync(paths.blobs, { recursive: true });
+    const file = join(paths.blobs, HASH);
+    writeFileSync(file, PNG);
+    const db = new Database(database);
+    db.exec(`CREATE TABLE blob_v2 (id TEXT PRIMARY KEY, session_id TEXT, hash TEXT);
+        CREATE TABLE blob_ref_v2 (session_id TEXT, message_id TEXT, blob_id TEXT, seq INTEGER)`);
+    db.prepare("INSERT INTO blob_v2 VALUES ('b', 's', ?)").run(HASH);
+    const reader = new V2StoreReader(paths.database, undefined, paths.blobs);
+    try {
+        expect(reader.mediaBlob(HASH, "s")).toBeNull();
+        db.exec("INSERT INTO blob_ref_v2 VALUES ('s', 'm-user', 'b', 1)");
+        expect(reader.mediaBlob(HASH, "wrong-session")).toBeNull();
+        expect(reader.mediaBlob(HASH, "s")).toEqual({
+            data: PNG.toString("base64"),
+            savedPath: file,
+        });
+        writeFileSync(file, "corrupt bytes");
+        expect(() => reader.mediaBlob(HASH, "s")).toThrow("failed SHA-256 verification");
+        expect(() => reader.mediaBlob("../not-a-hash", "s")).toThrow("Invalid media blob hash");
+        rmSync(file);
+        expect(reader.mediaBlob(HASH, "s")).toBeNull();
+        db.prepare("INSERT INTO blob VALUES (?, 'image/png', ?, 1, 1, ?, 1000)").run(
+            HASH,
+            PNG.byteLength,
+            new Uint8Array(PNG),
+        );
+        expect(reader.mediaBlob(HASH, "s")).toBe(PNG.toString("base64"));
+        mkdirSync(file);
+        expect(() => reader.mediaBlob(HASH, "s")).toThrow("EISDIR");
+    } finally {
+        reader.close();
+        db.close();
+    }
+});
+
 test("a hash with no blob row restores as the host's own stand-in, not the restore's note", () => {
     const reports: unknown[] = [];
     const [user, assistant, tool] = restoreAll(
@@ -177,14 +218,30 @@ test("a store without a blob table answers undefined, checked once per connectio
     const path = store({ blobBacked: false, blobTable: false, blobRow: false });
     const reader = new V2StoreReader(path);
     try {
-        expect(reader.mediaBlob(HASH)).toBeUndefined();
+        expect(reader.mediaBlob(HASH, "s")).toBeUndefined();
         // Created after the first check, through another connection: the reader does not
         // look again for this connection.
         const writer = new Database(path);
         writer.exec(`CREATE TABLE blob (hash TEXT PRIMARY KEY, mime TEXT NOT NULL, bytes INTEGER NOT NULL,
             width INTEGER, height INTEGER, data BLOB NOT NULL, time_created INTEGER NOT NULL)`);
         writer.close();
-        expect(reader.mediaBlob(HASH)).toBeUndefined();
+        expect(reader.mediaBlob(HASH, "s")).toBeUndefined();
+    } finally {
+        reader.close();
+    }
+});
+
+test("the 2.5 artifact table alone does not enable disk-backed session blobs", () => {
+    const path = store({ blobBacked: true, blobTable: true, blobRow: true });
+    const writer = new Database(path);
+    try {
+        writer.exec("CREATE TABLE blob_v2 (id TEXT PRIMARY KEY, hash TEXT)");
+    } finally {
+        writer.close();
+    }
+    const reader = new V2StoreReader(path);
+    try {
+        expect(reader.mediaBlob(HASH, "s")).toBe(PNG.toString("base64"));
     } finally {
         reader.close();
     }
@@ -240,12 +297,12 @@ test("every read answers from this store as it is now, never from another read",
     const noTable = new V2StoreReader(blobStore("no-table", undefined, false));
     const damaged = new V2StoreReader(blobStore("damaged", new Uint8Array(Buffer.from("other"))));
     try {
-        expect(healthy.mediaBlob(HASH)).toBe(PNG.toString("base64"));
-        expect(without.mediaBlob(HASH)).toBeNull();
-        expect(noTable.mediaBlob(HASH)).toBeUndefined();
+        expect(healthy.mediaBlob(HASH, "s")).toBe(PNG.toString("base64"));
+        expect(without.mediaBlob(HASH, "s")).toBeNull();
+        expect(noTable.mediaBlob(HASH, "s")).toBeUndefined();
         // Bytes stored under a hash they do not have answer only for their own store.
-        expect(damaged.mediaBlob(HASH)).toBe(Buffer.from("other").toString("base64"));
-        expect(healthy.mediaBlob(HASH)).toBe(PNG.toString("base64"));
+        expect(damaged.mediaBlob(HASH, "s")).toBe(Buffer.from("other").toString("base64"));
+        expect(healthy.mediaBlob(HASH, "s")).toBe(PNG.toString("base64"));
     } finally {
         for (const reader of [healthy, without, noTable, damaged]) reader.close();
     }
@@ -256,11 +313,11 @@ test("a blob deleted after it was read reads as missing and restores as the host
     const path = store({ blobBacked: true, blobTable: true, blobRow: true });
     const reader = new V2StoreReader(path);
     try {
-        expect(reader.mediaBlob(HASH)).toBe(PNG.toString("base64"));
+        expect(reader.mediaBlob(HASH, "s")).toBe(PNG.toString("base64"));
         const writer = new Database(path);
         writer.prepare("DELETE FROM blob WHERE hash = ?").run(HASH);
         writer.close();
-        expect(reader.mediaBlob(HASH)).toBeNull();
+        expect(reader.mediaBlob(HASH, "s")).toBeNull();
         const [user] = reader
             .range("s", -1, 1)
             .flatMap((row) => restoreRow(row, model, readerRestoreMedia(reader)));
@@ -386,7 +443,7 @@ test.each([
     const reader = new V2StoreReader(blobStore("empty", new Uint8Array(0), true, emptyHash));
     let blob: ReturnType<typeof restoreRow>;
     try {
-        expect(reader.mediaBlob(emptyHash)).toBe("");
+        expect(reader.mediaBlob(emptyHash, "s")).toBe("");
         blob = restoreRow(
             row({ uri: `media:${emptyHash}` }),
             model,

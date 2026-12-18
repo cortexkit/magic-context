@@ -20,13 +20,14 @@ export async function requireSchemaGuard(
 	);
 }
 
-export function schemaGeneration(version: string, externalVersion?: string): "2.0" | "2.1" | "2.2" | "2.3" | "2.4" | "2.5" {
+export function schemaGeneration(version: string, externalVersion?: string): "2.0" | "2.1" | "2.2" | "2.3" | "2.4" | "2.5" | "2.6" {
 	if (/^opencode v2\.0\.\d+$/.test(version)) return "2.0";
 	if (version === "opencode v2.1.0") return "2.1";
 	if (/^opencode v2\.2\.\d+$/.test(version) && version === `opencode v${externalVersion}`) return "2.2";
 	if (/^opencode v2\.3\.\d+$/.test(version) && version === `opencode v${externalVersion}`) return "2.3";
 	if (/^opencode v2\.4\.\d+$/.test(version) && version === `opencode v${externalVersion}`) return "2.4";
 	if (/^opencode v2\.5\.\d+$/.test(version) && version === `opencode v${externalVersion}`) return "2.5";
+	if (/^opencode v2\.6\.\d+$/.test(version) && version === `opencode v${externalVersion}`) return "2.6";
 	throw new Error(`No e2e LLM schema bundle for ${version}`);
 }
 
@@ -62,7 +63,7 @@ export async function prepareSchemaGuard(
 						setup(build) {
 							build.onResolve({ filter: /^@opencode\/ai\// }, ({ path }) => ({
 								path: Bun.resolveSync(
-									(generation === "2.2" || generation === "2.3" || generation === "2.4" || generation === "2.5") && externalRoot
+									generation !== "2.0" && generation !== "2.1" && externalRoot
 										? join(externalRoot, "node_modules/@opencode/ai/dist", `${path.slice("@opencode/ai/".length)}.js`)
 										: path.replace("@opencode/ai", module),
 									import.meta.dir,

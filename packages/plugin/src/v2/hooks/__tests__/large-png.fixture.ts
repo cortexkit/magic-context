@@ -10,8 +10,7 @@ function chunk(type: string, data: Buffer): Buffer {
 }
 
 /** An uncompressed 2048×2048 RGB PNG: just over 16 MiB in OpenCode's base64 units. */
-export function largePngBase64(firstPixel = 0): string {
-    const size = 2048;
+export function largePngBase64(firstPixel = 0, size = 2048): string {
     const header = Buffer.alloc(13);
     header.writeUInt32BE(size, 0);
     header.writeUInt32BE(size, 4);

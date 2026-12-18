@@ -148,6 +148,117 @@ describe("OpenCode model catalog parsing", () => {
             "Could not verify configured hidden-agent models and variants: this OpenCode host did not provide a readable model catalog. Start the background service with opencode service start, then check opencode api model.list --param directory=/tmp/project.",
         ]);
     });
+    it("re-reads a transiently empty v2 model list and checks the models with no warning", () => {
+        const empty = JSON.stringify({ location: { directory: "/tmp/project" }, data: [] });
+        const full = JSON.stringify({
+            location: { directory: "/tmp/project" },
+            data: [{ id: "model", providerID: "provider", variants: [{ id: "high" }] }],
+        });
+        const warnings: string[] = [];
+        const calls: string[][] = [];
+        const sleeps: number[] = [];
+        checkConfiguredVariantCatalog(
+            { historian: { opencode: { model: "provider/model", variant: "high" } } },
+            "v2",
+            (message) => warnings.push(message),
+            (command) => {
+                calls.push(command);
+                return { stdout: calls.length === 1 ? empty : full, status: 0 };
+            },
+            "/tmp/project",
+            (ms) => {
+                sleeps.push(ms);
+            },
+        );
+        expect(calls).toEqual([
+            ["api", "model.list", "--param", "directory=/tmp/project"],
+            ["api", "model.list", "--param", "directory=/tmp/project"],
+        ]);
+        expect(sleeps).toEqual([1000]);
+        expect(warnings).toEqual([]);
+    });
+    it("warns without the service hint when the v2 model list stays empty", () => {
+        const empty = JSON.stringify({ location: { directory: "/tmp/project" }, data: [] });
+        const warnings: string[] = [];
+        const calls: string[][] = [];
+        const sleeps: number[] = [];
+        checkConfiguredVariantCatalog(
+            { dreamer: { opencode: { model: "provider/model", variant: "high" } } },
+            "v2",
+            (message) => warnings.push(message),
+            (command) => {
+                calls.push(command);
+                return { stdout: empty, status: 0 };
+            },
+            "/tmp/project",
+            (ms) => {
+                sleeps.push(ms);
+            },
+        );
+        expect(calls.length).toBe(3);
+        expect(warnings).toEqual([
+            "Could not verify configured hidden-agent models and variants: OpenCode returned an empty model list; it may still be loading its catalog. Run doctor again in a minute.",
+        ]);
+        expect(warnings[0]).not.toContain("opencode service start");
+    });
+    it("keeps v2 catalog re-reads within about three seconds", () => {
+        const empty = JSON.stringify({ location: { directory: "/tmp/project" }, data: [] });
+        const sleeps: number[] = [];
+        checkConfiguredVariantCatalog(
+            { dreamer: { opencode: { model: "provider/model" } } },
+            "v2",
+            () => {},
+            () => ({ stdout: empty, status: 0 }),
+            "/tmp/project",
+            (ms) => {
+                sleeps.push(ms);
+            },
+        );
+        expect(sleeps.length).toBeLessThanOrEqual(2);
+        expect(sleeps.reduce((total, ms) => total + ms, 0)).toBeLessThanOrEqual(3000);
+    });
+    it("keeps the unreadable-catalog warning for an unparseable v2 reply", () => {
+        const warnings: string[] = [];
+        const calls: string[][] = [];
+        checkConfiguredVariantCatalog(
+            { dreamer: { opencode: { model: "provider/model", variant: "high" } } },
+            "v2",
+            (message) => warnings.push(message),
+            (command) => {
+                calls.push(command);
+                return { stdout: "not json at all", status: 0 };
+            },
+            "/tmp/project",
+            () => {
+                throw new Error("must not pause for a reply that cannot be parsed");
+            },
+        );
+        expect(calls.length).toBe(1);
+        expect(warnings).toEqual([
+            "Could not verify configured hidden-agent models and variants: this OpenCode host did not provide a readable model catalog. Start the background service with opencode service start, then check opencode api model.list --param directory=/tmp/project.",
+        ]);
+    });
+    it("does not re-read an empty v1 catalog", () => {
+        const warnings: string[] = [];
+        const calls: string[][] = [];
+        checkConfiguredVariantCatalog(
+            { historian: { opencode: { model: "provider/model" } } },
+            "v1",
+            (message) => warnings.push(message),
+            (command) => {
+                calls.push(command);
+                return { stdout: "", status: 0 };
+            },
+            "/tmp/project",
+            () => {
+                throw new Error("must not pause for a host without a loading catalog");
+            },
+        );
+        expect(calls).toEqual([["models", "--verbose"]]);
+        expect(warnings).toEqual([
+            "Could not verify configured hidden-agent models and variants: this OpenCode host did not provide a readable model catalog. Check opencode models --verbose.",
+        ]);
+    });
     it("warns when a historian, dreamer or fallback model is not in the v2 host catalog", () => {
         // Captured from OpenCode 2.0.12 in an isolated root with a dummy API key;
         // only the anthropic provider is configured there.

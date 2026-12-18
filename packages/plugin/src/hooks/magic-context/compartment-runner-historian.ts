@@ -42,6 +42,7 @@ import {
 import { teardownChildSession } from "../../shared/child-session-teardown";
 import { getMagicContextHistorianSessionDir } from "../../shared/data-path";
 import { describeError, getErrorMessage } from "../../shared/error-message";
+import { noteFreeTierRefusal } from "../../shared/free-tier-notice";
 import { hiddenModelCooldowns, selectHiddenModelStart } from "../../shared/hidden-model-cooldown";
 import { hiddenTerminalFailureLogFields } from "../../shared/hidden-provider-failure";
 import { rememberV1HiddenRun } from "../../shared/hidden-zen-read";
@@ -1489,6 +1490,13 @@ async function runHistorianPrompt(args: {
         hiddenModelCooldowns.record(
             handle?.attemptedModel ?? toModelEntry(modelOverride)?.model,
             modelError,
+        );
+        // The prompt helper reports a refusal it saw with a model label; this covers
+        // a run with no explicit model, where only the opened handle names it.
+        noteFreeTierRefusal(
+            handle?.attemptedModel ?? toModelEntry(modelOverride)?.model,
+            modelError,
+            "historian",
         );
         // A failed response read does not make an accepted prompt safe to send again.
         // Keep its child and key until recovery observes a reply or confirms expiry.

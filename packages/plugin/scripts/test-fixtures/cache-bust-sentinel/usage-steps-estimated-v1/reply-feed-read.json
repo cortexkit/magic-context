@@ -1,0 +1,71 @@
+{
+  "result": {
+    "next": null,
+    "rows": [
+      {
+        "cursor": "c1",
+        "finish": "cancelled",
+        "finished_at_ms": 4000000000010,
+        "harness": "pi",
+        "input": 84,
+        "model": "model_a",
+        "occurred_at_ms": 4000000000000,
+        "output": 12,
+        "prompt": 84,
+        "prompt_dropped": false,
+        "provider": "provider_a",
+        "reasoning": 0,
+        "run_id": "run_b",
+        "session": "synthetic-stopped-usage",
+        "source": "runner",
+        "started_at_ms": 4000000000000,
+        "step_ref": "reported",
+        "verdict": "unknown"
+      },
+      {
+        "cursor": "c2",
+        "estimated": [
+          "output"
+        ],
+        "finish": "cancelled",
+        "finished_at_ms": 4000000000110,
+        "harness": "pi",
+        "input": 84,
+        "model": "model_a",
+        "occurred_at_ms": 4000000000100,
+        "output": 12,
+        "prompt": 84,
+        "prompt_dropped": false,
+        "provider": "provider_a",
+        "run_id": "run_b",
+        "session": "synthetic-stopped-usage",
+        "source": "runner",
+        "started_at_ms": 4000000000100,
+        "step_ref": "estimated",
+        "verdict": "unknown"
+      },
+      {
+        "cursor": "c3",
+        "estimated": [
+          "input"
+        ],
+        "finish": "interrupted",
+        "finished_at_ms": 4000000000210,
+        "harness": "pi",
+        "input": 64,
+        "model": "model_a",
+        "occurred_at_ms": 4000000000200,
+        "prompt": 64,
+        "prompt_dropped": false,
+        "provider": "provider_a",
+        "run_id": "run_c",
+        "session": "synthetic-stopped-usage",
+        "source": "runner",
+        "started_at_ms": 4000000000200,
+        "step_ref": "crashed",
+        "verdict": "unknown"
+      }
+    ],
+    "through": "c3"
+  }
+}

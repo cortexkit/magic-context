@@ -1818,7 +1818,7 @@ function delayDeferredShadowScope(deferred: DeferredShadowScope, retryAt?: numbe
         if (remaining > 0) {
             // A backward clock step must not start rapid timer wake-ups.
             const wait = Math.min(SHADOW_DEFERRED_RETRY_INTERVAL_MS, Math.max(1_000, remaining));
-            deferred.timer = setTimeout(wake, wait);
+            deferred.timer = inRootAsyncContext(() => setTimeout(wake, wait));
             deferred.timer.unref?.();
             return;
         }
@@ -1830,7 +1830,7 @@ function delayDeferredShadowScope(deferred: DeferredShadowScope, retryAt?: numbe
         }
         startShadowWorker();
     };
-    deferred.timer = setTimeout(wake, delay);
+    deferred.timer = inRootAsyncContext(() => setTimeout(wake, delay));
     deferred.timer.unref?.();
 }
 

@@ -217,7 +217,7 @@ function measuredContent(
 	const measured = memoizedContent(kind, content);
 	if (measured.tokens === undefined) {
 		contentMemoTokenizations += 1;
-		measured.tokens = estimateTokens(content);
+		measured.tokens = estimateTokens(content, "session");
 	}
 	return { contentHash: measured.hash, tokens: measured.tokens };
 }

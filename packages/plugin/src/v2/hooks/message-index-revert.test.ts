@@ -53,7 +53,14 @@ import { HEAD_IDS } from "./payload";
 
 type Event = {
     type: string;
-    data: { sessionID: string; to?: string; revert?: { messageID: unknown } };
+    data: {
+        sessionID: string;
+        to?: string;
+        assistantMessageID?: string;
+        finish?: string;
+        rawFinish?: string;
+        revert?: { messageID: unknown };
+    };
 };
 
 function eventBus() {
@@ -235,6 +242,65 @@ test("OpenCode 2 revert clears the indexed suffix before indexing an appended me
         ).toEqual([]);
     } finally {
         await drained();
+        await fixture.cleanup();
+        __resetMessageIndexAsyncForTests();
+        setBootQuietPeriodForTests(null);
+    }
+});
+
+test("OpenCode 2 terminal step indexes text finalized after an earlier reconciliation", async () => {
+    __resetMessageIndexAsyncForTests();
+    setBootQuietPeriodForTests(null);
+    const events = eventBus();
+    const fixture = await oc2ContextFixture(1142, {
+        area: "issue-1142",
+        temporal: false,
+        instructions: false,
+        eventStream: events.stream,
+    });
+    setBootQuietPeriodForTests(null);
+    const search = (query: string) =>
+        searchMessageHistory(fixture.db, {
+            sessionId: fixture.session,
+            query,
+            probes: [query],
+            limit: 5,
+            collectDiagnostics: false,
+            dateRange: null,
+        }).results;
+    try {
+        const assistant = fixture.rows.find((row) => row.type === "assistant")!;
+        const ordinal = fixture.rows.indexOf(assistant) + 1;
+        const sequence = assistant.seq;
+        fixture.edit(assistant.id, "");
+        await fixture.pass();
+        await drained();
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(fixture.rows.length);
+        expect(search("birchledger")).toEqual([]);
+
+        // OpenCode writes final text into the empty part before emitting
+        // session.text.ended, without changing the assistant id or sequence.
+        // The first terminal step follows that write.
+        fixture.edit(assistant.id, "birchledger final streamed text");
+        expect(assistant.seq).toBe(sequence);
+        await events.emit({
+            type: "session.step.ended",
+            data: {
+                sessionID: fixture.session,
+                assistantMessageID: assistant.id,
+                finish: "stop",
+                rawFinish: "stop",
+            },
+        });
+        fixture.user("mapleledger appended as the reconciliation control", 1000);
+        await fixture.pass();
+        await drained();
+
+        expect(search("birchledger").map((hit) => [hit.messageId, hit.messageOrdinal])).toEqual([
+            [assistant.id, ordinal],
+        ]);
+        expect(search("mapleledger")).toHaveLength(1);
+    } finally {
         await fixture.cleanup();
         __resetMessageIndexAsyncForTests();
         setBootQuietPeriodForTests(null);

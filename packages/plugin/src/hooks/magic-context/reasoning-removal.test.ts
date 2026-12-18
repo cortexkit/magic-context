@@ -1137,6 +1137,26 @@ function routeStep(
     } as unknown as MessageLike;
 }
 
+function nativeOpenRouterStep(format: string | undefined) {
+    const message = routeStep("deepseek");
+    Object.assign(message.parts[1]!, {
+        text: "",
+        providerMetadata: {
+            openrouter: {
+                reasoningDetails: [
+                    {
+                        type: "reasoning.encrypted",
+                        id: "call-x",
+                        data: "signed",
+                        ...(format === undefined ? {} : { format }),
+                    },
+                ],
+            },
+        },
+    });
+    return message;
+}
+
 describe("the removal lane never changes bytes without taking reasoning off the wire", () => {
     const routes = [
         ["openai", "openai"],
@@ -1196,9 +1216,40 @@ describe("the removal lane never changes bytes without taking reasoning off the 
         );
         expect(JSON.stringify(message)).toBe(before);
     });
+
+    for (const format of ["google-gemini-v1", undefined]) {
+        it(`OpenCode 2 OpenRouter excludes ${format ?? "format-less"} native reasoning from new removals`, () => {
+            const signed = nativeOpenRouterStep(format);
+            const plain = routeStep("deepseek");
+            plain.info.id = "plain";
+            const newest = routeStep("deepseek");
+            newest.info.id = "newest";
+            const messages = [signed, plain, newest];
+            expect(
+                selectReasoningRemovals({
+                    messages,
+                    messageTagNumbers: new Map(
+                        messages.map((message, index) => [message, index + 1]),
+                    ),
+                    cutoff: 2,
+                    alreadyRemoved: new Set(),
+                    prefixBound: false,
+                }),
+            ).toEqual(["plain"]);
+        });
+    }
 });
 
 describe("replay and route guards", () => {
+    for (const format of ["google-gemini-v1", undefined]) {
+        it(`replays a removal persisted before the upgrade for OpenCode 2 OpenRouter ${format ?? "format-less"} reasoning`, () => {
+            const message = nativeOpenRouterStep(format);
+            const expected = message.parts.filter((_, index) => index !== 1);
+            expect(removeReasoningParts([message], new Set(["assistant-x"]), "openrouter")).toBe(1);
+            expect(message.parts).toEqual(expected);
+        });
+    }
+
     it("frozen replay remains absorbing when removed assistants become newest", () => {
         const { messages } = toolLoop(3);
         const newest = messages[messages.length - 1];

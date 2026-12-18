@@ -318,6 +318,34 @@ function getResetCounterStatement(db: Database): PreparedStatement {
  */
 const MAX_TAG_ALLOC_RETRIES = 5;
 
+export type TagAssignmentEdit =
+    | { key: string; tag: number | undefined }
+    | { key?: never; tag?: never };
+
+/** Record edits in insertion order while a synchronous tagging pass owns the map. */
+export class TagAssignmentMap extends Map<string, number> {
+    readonly listeners = new Set<(edit: TagAssignmentEdit) => void>();
+
+    override set(key: string, tag: number): this {
+        if (this.listeners.size && this.get(key) !== tag) {
+            for (const listener of this.listeners) listener({ key, tag });
+        }
+        return super.set(key, tag);
+    }
+
+    override delete(key: string): boolean {
+        if (!super.delete(key)) return false;
+        for (const listener of this.listeners) listener({ key, tag: undefined });
+        return true;
+    }
+
+    override clear(): void {
+        if (!this.size) return;
+        super.clear();
+        for (const listener of this.listeners) listener({});
+    }
+}
+
 class MagicContextTaggerHeapHolder {
     readonly counters = new Map<string, number>();
     readonly assignments = new Map<string, Map<string, number>>();
@@ -344,7 +372,7 @@ export function createTagger(): Tagger {
     function getSessionAssignments(sessionId: string): Map<string, number> {
         let map = heapHolder.assignments.get(sessionId);
         if (!map) {
-            map = new Map();
+            map = new TagAssignmentMap();
             heapHolder.assignments.set(sessionId, map);
         }
         return map;

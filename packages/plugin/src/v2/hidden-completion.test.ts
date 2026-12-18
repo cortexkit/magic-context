@@ -31,6 +31,11 @@ import {
     observeProducerModelsForTest,
 } from "../hooks/magic-context/producer-window-test-support";
 import { createOpenCodeRescoreCarrier } from "../hooks/magic-context/rescore-driver";
+import {
+    _resetFreeTierNoticesForTesting,
+    type FreeTierNotice,
+    registerFreeTierNoticeSink,
+} from "../shared/free-tier-notice";
 import { HiddenModelCooldowns, hiddenModelCooldowns } from "../shared/hidden-model-cooldown";
 import { hiddenTerminalFailureLogFields } from "../shared/hidden-provider-failure";
 import { isTransientHiddenHistorianFailure } from "../shared/historian-transient-error";
@@ -1915,6 +1920,7 @@ describe("OpenCode 2 hidden child completion", () => {
         id: string,
         failures: number,
         terminalEvent = true,
+        fallbackModel?: string,
     ) {
         let attempts = 0;
         const state = await setup("host-generation-1", {
@@ -1952,6 +1958,7 @@ describe("OpenCode 2 hidden child completion", () => {
                 sequenceOffset: 0,
                 dumpLabelBase: "v2-historian-retry",
                 model: "mock/cheap",
+                ...(fallbackModel ? { fallbackModels: [fallbackModel] } : {}),
             });
             return { result, attempts, models: state.requests.map(({ model }) => model.id) };
         } finally {
@@ -1989,6 +1996,83 @@ describe("OpenCode 2 hidden child completion", () => {
         // A retry can send another prompt in the same child session after an idle-only failure.
         expect(observed.models).toEqual(["cheap", "cheap", "cheap"]);
         expect(observed.result.ok).toBe(true);
+    }, 20_000);
+
+    const freeTierQuotaError = {
+        type: "provider.free-limit",
+        status: 429,
+        message:
+            "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.",
+        response: {
+            body: JSON.stringify({ type: "error", error: { type: "FreeUsageLimitError" } }),
+        },
+    };
+
+    test("OC2 historian does not retry a typed free-tier quota error", async () => {
+        const observed = await historianRequestsBeforeSettling(freeTierQuotaError, "clean-id", 1);
+        expect(observed.models).toEqual(["cheap"]);
+        expect(observed.result.ok).toBe(false);
+    });
+
+    test("OC2 historian uses the configured fallback after a typed free-tier quota error", async () => {
+        const observed = await historianRequestsBeforeSettling(
+            freeTierQuotaError,
+            "clean-id",
+            1,
+            true,
+            "mock/fallback",
+        );
+        expect(observed.models).toEqual(["cheap", "fallback"]);
+        expect(observed.result.ok).toBe(true);
+    });
+
+    test("OC2 historian shows the free-tier notice once and keeps the configured fallback", async () => {
+        _resetFreeTierNoticesForTesting();
+        const notices: FreeTierNotice[] = [];
+        registerFreeTierNoticeSink("oc2-test", (notice) => {
+            notices.push(notice);
+            return true;
+        });
+        try {
+            for (let run = 0; run < 2; run++) {
+                const observed = await historianRequestsBeforeSettling(
+                    freeTierQuotaError,
+                    "clean-id",
+                    1,
+                    true,
+                    "mock/fallback",
+                );
+                expect(observed.models).toEqual(["cheap", "fallback"]);
+                expect(observed.result.ok).toBe(true);
+            }
+            expect(notices).toHaveLength(1);
+            expect(notices[0]?.message).toStartWith(
+                "mock/cheap refuses Magic Context's background work on its free tier.",
+            );
+        } finally {
+            _resetFreeTierNoticesForTesting();
+        }
+    });
+
+    test("OC2 historian shows no free-tier notice for an ordinary 429", async () => {
+        _resetFreeTierNoticesForTesting();
+        const notices: FreeTierNotice[] = [];
+        registerFreeTierNoticeSink("oc2-test", (notice) => {
+            notices.push(notice);
+            return true;
+        });
+        try {
+            const observed = await historianRequestsBeforeSettling(
+                { type: "provider.error", status: 429, message: "Rate limit exceeded." },
+                "clean-message-id",
+                1,
+                false,
+            );
+            expect(observed.models).toEqual(["cheap", "cheap"]);
+            expect(notices).toEqual([]);
+        } finally {
+            _resetFreeTierNoticesForTesting();
+        }
     }, 20_000);
 
     test("OC2 historian does not retry an explicit context refusal with transient-looking prose", async () => {

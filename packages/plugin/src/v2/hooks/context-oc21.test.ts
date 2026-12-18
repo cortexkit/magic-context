@@ -80,6 +80,7 @@ async function fixture(checkpoint: StoreRow<"compaction">) {
         require: () => db,
         probe: async () => db,
         reason: () => null,
+        retrySoon: () => false,
     });
     const path = spyOn(readerModule, "gaDatabasePath").mockReturnValue(join(dir, "opencode.db"));
     const restore = spyOn(NativeFoldReplay.prototype, "restore");

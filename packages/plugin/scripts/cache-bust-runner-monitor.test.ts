@@ -1,11 +1,16 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTestTempDirFromPath } from "../src/shared/test-temp-dir";
 import { classifyRunnerStep } from "./cache-bust-runner-classification";
 import { analyzeRunnerFeed, printRunnerFeedAnalysis } from "./cache-bust-runner-analyzer";
-import type { RunnerFeedRow, RunnerMeterSource } from "./cache-bust-runner-feed";
+import {
+    decodeRunnerFeedPage,
+    type RunnerFeedRow,
+    type RunnerMeterSource,
+} from "./cache-bust-runner-feed";
 import { parseRunnerDecision } from "./cache-bust-runner-log";
 import {
     emptyRunnerState,
@@ -93,6 +98,77 @@ function scan(rows: RunnerFeedRow[], heads = facts(), now = NOW) {
     };
     return { state, alerts, args, run: () => scanRunnerFeed(args) };
 }
+
+test("pinned estimates feed decodes without judging or alerting on any stopped row", async () => {
+    const dir = join(import.meta.dir, "test-fixtures/cache-bust-sentinel/usage-steps-estimated-v1");
+    const bytes = (name: string) => readFileSync(join(dir, name));
+    const sha256 = (name: string) => createHash("sha256").update(bytes(name)).digest("hex");
+    expect(sha256("SHA256SUMS")).toBe(
+        "9b2882a02954b752efef9bf26cf560e170362a3bcc02b95b086bba32b9fc2784",
+    );
+    for (const entry of bytes("SHA256SUMS").toString("utf8").trim().split("\n")) {
+        const [hash, name] = entry.split("  ");
+        expect(sha256(name!), name).toBe(hash!);
+    }
+    const page = decodeRunnerFeedPage(JSON.parse(bytes("reply-feed-read.json").toString("utf8")));
+    expect(JSON.parse(bytes("notice-feed-subscribe.json").toString("utf8"))).toEqual({
+        through: page.through,
+    });
+    expect(page.rows.map(({ step_ref, finish, estimated }) => [step_ref, finish, estimated])).toEqual([
+        ["reported", "cancelled", undefined],
+        ["estimated", "cancelled", ["output"]],
+        ["crashed", "interrupted", ["input"]],
+    ]);
+    const crash = page.rows[2]!;
+    for (const counter of ["cache_read", "cache_write", "output"])
+        expect(crash).not.toHaveProperty(counter);
+    const heads: RunnerHeads = new Map([[crash.session, { harness: "pi", decisions: [] }]]);
+    const s = scan(page.rows, heads, crash.occurred_at_ms + 1000);
+    await s.run();
+    expect(await s.run()).toMatchObject({ judged: 0, skipped: 3 });
+    expect(s.alerts).toEqual([]);
+    expect(Object.values(s.state.heads)[0]).not.toHaveProperty("last");
+
+    const analyzed = await analyzeRunnerFeed(source(page.rows), heads, crash.session);
+    expect(analyzed.map(({ classification }) => classification)).toEqual([
+        undefined, undefined, undefined,
+    ]);
+    const output: string[] = [];
+    printRunnerFeedAnalysis(analyzed, (line) => output.push(line));
+    expect(output[1]).toContain("stopped: cancelled");
+    expect(output[2]).toContain('estimated counters: ["output"]');
+    expect(output[3]).toContain('estimated counters: ["input"]');
+});
+
+test("estimated or stopped rows cannot wake or replace the last measured cache baseline", async () => {
+    const baseline = row("head", NOW - 3000, 0, 100_000);
+    const candidate = row("head", NOW - 2000, 0, 150_000);
+    const next = row("head", NOW - 1000, 100_000, 0);
+    const measured = scan([baseline, { ...candidate, finish: "stop", estimated: [] }]);
+    await measured.run();
+    await measured.run();
+    expect(measured.alerts).toMatchObject([{ id: `runner-step:opencode:${candidate.step_ref}` }]);
+
+    for (const mark of [
+        { estimated: ["future_counter"] },
+        { finish: "cancelled" },
+        { finish: "interrupted" },
+        { finish: "failed" },
+    ]) {
+        const rows = [baseline, { ...candidate, ...mark }, next];
+        const s = scan(rows);
+        await s.run();
+        s.state.heads = parseRunnerMonitorState(JSON.parse(JSON.stringify(s.state))).heads;
+        await s.run();
+        expect(s.alerts).toEqual([]);
+        const [observation] = Object.values(s.state.heads)[0]!.summary;
+        expect(observation).toMatchObject({ step: next.step_ref, healthy: true, previousTotal: 100_000 });
+
+        const analyzed = await analyzeRunnerFeed(source(rows), facts(), "head");
+        expect(analyzed[1]!.classification).toBeUndefined();
+        expect(analyzed[2]!.classification).toMatchObject({ healthy: true, previousTotal: 100_000 });
+    }
+});
 
 function doubleRebuildFixture(gap = 3379) {
     const first = Date.parse("2026-11-11T17:29:24.444Z");

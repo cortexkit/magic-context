@@ -53,6 +53,8 @@ export interface PiDreamerOptions {
 	/** Resolved runnable DreamerConfig from loadPiConfig(). When disable=true, the caller does not register. */
 	config: DreamerConfig;
 	modelRegistry?: { find(provider: string, modelId: string): unknown };
+	/** The host's explicit history directory; null means the native nested tree. */
+	sessionDir?: string | null;
 	sampleDreamRun?: () => {
 		dreamerConfig?: DreamerConfig;
 		mural?: { enabled: boolean };
@@ -116,6 +118,11 @@ interface SessionPromptArgs extends SessionMessagesArgs {
 }
 
 type SessionDeleteArgs = SessionMessagesArgs;
+type SessionAbortArgs = SessionMessagesArgs;
+
+interface SessionUpdateArgs extends SessionMessagesArgs {
+	body?: { time?: { archived?: unknown } };
+}
 
 interface ProjectRegistration {
 	/** Unique per timer build. Optional only for registrations retained across reload from older code. */
@@ -203,6 +210,8 @@ interface PiDreamerSession {
 	directory: string;
 	title?: string;
 	messages: unknown[];
+	/** The prompt currently running in this session, so `session.abort` can stop it. */
+	activeRun?: { controller: AbortController; settled: Promise<void> };
 }
 
 const PI_DREAMER_PROJECTS = Symbol.for(
@@ -315,6 +324,9 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 	let cleanup: (() => void) | undefined;
 	let cancelled = false;
 	const modelRegistry = opts.modelRegistry;
+	// This owner can switch sessions without replacing the project timer.
+	const scheduledSessionDir = () =>
+		owners.get(opts.registrationOwner)?.sessionDir;
 	void startDreamScheduleTimerFn({
 		directory: opts.projectDir,
 		projectIdentity: opts.projectIdentity,
@@ -339,11 +351,15 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 			new PiRetrospectiveRawProvider({
 				projectCwd: opts.projectDir,
 				contextDb: opts.db,
+				sessionDir: scheduledSessionDir(),
 			}),
 		// SCHEDULED refresh-primers likewise needs the Pi JSONL factory so its
 		// open-book seed renders raw U:/TC: lines; without it the scheduled task
 		// silently ran closed-book (the manual /ctx-dream path already wires this).
-		primerRawProviderFactory: createPiPrimerRawProviderFactory(),
+		primerRawProviderFactory: (sessionId) =>
+			createPiPrimerRawProviderFactory({ sessionDir: scheduledSessionDir() })(
+				sessionId,
+			),
 	}).then((timerCleanup) => {
 		if (cancelled) {
 			// A stale registration must release its timer resource even when a newer
@@ -422,8 +438,11 @@ export function registerPiDreamerProject(opts: PiDreamerOptions): void {
 				retrospectiveRawProvider: new PiRetrospectiveRawProvider({
 					projectCwd: manualOpts.projectDir,
 					contextDb: manualOpts.db,
+					sessionDir: manualOpts.sessionDir,
 				}),
-				primerRawProviderFactory: createPiPrimerRawProviderFactory(),
+				primerRawProviderFactory: createPiPrimerRawProviderFactory({
+					sessionDir: manualOpts.sessionDir,
+				}),
 				userMemoryCollectionEnabled: userMemoryCollectionEnabled(dreamerConfig),
 				ensureProjectRegistered: ensureProjectRegisteredFromPiDirectory,
 				language: manualOpts.language,
@@ -666,12 +685,23 @@ function createPiDreamerClient(
 				tokenBudget: args.tokenBudget ?? taskConfig?.tokenBudget,
 			});
 			inFlightDreams.set(runPromise, opts.registrationOwner);
+			// Settles after this prompt has stored the run's result, so a caller that
+			// aborts and then reads `messages` sees any partial decisions.
+			let markSettled = () => {};
+			const activeRun = {
+				controller,
+				settled: new Promise<void>((resolve) => {
+					markSettled = resolve;
+				}),
+			};
+			dreamSession.activeRun = activeRun;
 			try {
 				const result = await runPromise;
 				const budget = result.meta?.tokenBudget as
 					| DreamTokenBudgetState
 					| undefined;
-				if (budget) {
+				// A late result from an archived or deleted session must not recreate its state.
+				if (budget && sessionsById.get(sessionId) === dreamSession) {
 					const prior = childBudgetStates.get(sessionId);
 					childBudgetStates.set(sessionId, {
 						...budget,
@@ -788,7 +818,31 @@ function createPiDreamerClient(
 				controllers.delete(controller);
 				if (controllers.size === 0)
 					dreamAbortControllers.delete(opts.registrationOwner);
+				if (dreamSession.activeRun === activeRun)
+					dreamSession.activeRun = undefined;
+				markSettled();
 			}
+		},
+		// The shared timeout/abort path calls this to stop the child run, not just
+		// the caller's wait on it. Waiting for the run to settle also lets a
+		// map-memories or verify run store its partial decisions before the
+		// caller reads them back with `messages`.
+		abort: async (args: SessionAbortArgs) => {
+			const activeRun = sessionsById.get(args.path.id)?.activeRun;
+			if (!activeRun) return {};
+			activeRun.controller.abort();
+			await activeRun.settled;
+			return {};
+		},
+		// Shared teardown archives a child whose prompt did not settle and leaves
+		// it to OpenCode's age-gated sweep. Pi keeps sessions in memory and has no
+		// such sweep, so archiving evicts the session here, after the caller's
+		// failure path has already read its messages. Eviction does not wait for
+		// the run to settle: a run that never settles must not pin the session.
+		update: async (args: SessionUpdateArgs) => {
+			if (typeof args.body?.time?.archived !== "number") return {};
+			evictSession(args.path.id);
+			return {};
 		},
 		messages: async (args: SessionMessagesArgs) => {
 			assertRegistrationOwnerActive();
@@ -796,11 +850,14 @@ function createPiDreamerClient(
 			return { data: dreamSession?.messages ?? [] };
 		},
 		delete: async (args: SessionDeleteArgs) => {
-			sessionsById.delete(args.path.id);
-			childBudgetStates.delete(args.path.id);
+			evictSession(args.path.id);
 			return {};
 		},
 	};
+	function evictSession(sessionId: string): void {
+		sessionsById.delete(sessionId);
+		childBudgetStates.delete(sessionId);
+	}
 
 	return {
 		// Pi runs background tasks in --no-session subprocesses, so they never
@@ -999,6 +1056,7 @@ export const __test = {
 	accountingTaskFromTitle,
 	syntheticToolParts,
 	registeredProjectCount: () => registeredProjects.size,
+	hasSession: (sessionId: string) => sessionsById.has(sessionId),
 	clearRegistrationGeneration: (projectIdentity: string) => {
 		const registration = registeredProjects.get(projectIdentity);
 		if (registration) delete registration.generation;

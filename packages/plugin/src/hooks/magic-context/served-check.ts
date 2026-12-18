@@ -45,6 +45,7 @@ import { createHash } from "node:crypto";
 import { isPrefixBoundThinkingModel } from "../../features/magic-context/overflow-detection";
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { sessionLog } from "../../shared/logger";
+import { openCode2ThinkingPayload } from "./final-wire-token-estimate";
 import { contentSnapshotValue } from "./lkg-slot";
 
 export type ServedHost = "opencode" | "opencode2" | "pi";
@@ -395,7 +396,7 @@ function isKeptThinkingPart(part: Record<string, unknown>): boolean {
     if (metadata && typeof metadata === "object")
         for (const record of Object.values(metadata))
             if (record && typeof record === "object" && "redactedData" in record) return true;
-    return false;
+    return openCode2ThinkingPayload(part) !== undefined;
 }
 
 /**

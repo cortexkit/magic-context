@@ -115,7 +115,7 @@ function leadingInstructions(
 // OMP uses different envelopes for Messages, chat-completions and Responses.
 // Keep their instruction locations and tool encodings separate: accepting a
 // hybrid envelope would let unrelated fields establish an advisor exemption.
-function providerRequest(payload: unknown) {
+function providerRequest(payload: unknown, { inlineInputBlocks = false } = {}) {
 	const body = record(payload);
 	if (!body || !Array.isArray(body.tools)) return undefined;
 	if (Array.isArray(body.input)) {
@@ -125,15 +125,14 @@ function providerRequest(payload: unknown) {
 			(body.instructions !== undefined && typeof body.instructions !== "string")
 		)
 			return undefined;
-		// Responses puts the advisor prompt in instructions or leading input
-		// system/developer messages. Codex may also prepend extra developer
-		// prompts to input, but instructions still owns the advisor identity.
+		// Codex can move instructions into leading input messages. When the
+		// top-level field is present, it still takes precedence.
 		const leading = leadingInstructions(
 			body.input,
 			typeof body.instructions === "string"
 				? ["developer"]
 				: ["system", "developer"],
-			typeof body.instructions === "string",
+			typeof body.instructions === "string" || inlineInputBlocks,
 		);
 		if (!leading) return undefined;
 		return {
@@ -220,7 +219,7 @@ export function isOmpStockAdvisorPrompt(text: string | undefined): boolean {
  * a user can type it as the first prompt of an ordinary session.
  */
 export function isOmpAdvisorRequest(payload: unknown): boolean {
-	const request = providerRequest(payload);
+	const request = providerRequest(payload, { inlineInputBlocks: true });
 	if (!request?.tools.includes("advise")) return false;
 	if (!request.system.some(isOmpStockAdvisorPrompt)) return false;
 	const first = record(request.messages[0]);
@@ -237,6 +236,189 @@ export function isOmpAdvisorRequest(payload: unknown): boolean {
 		text?.startsWith(SESSION_UPDATE) === true ||
 		text?.startsWith(COMPACTION_SUMMARY) === true
 	);
+}
+
+// pi-coding-agent src/prompts/system/step-summary.md, unchanged in OMP
+// 19.4.11, 19.5.0, 19.5.1 and 19.6.0. Match the entire instruction, not a
+// prefix: main conversations can also change their system instructions.
+const STEP_SUMMARY_PROMPT = `You caption one step of a coding agent's work for a person skimming the transcript. You are not the agent: do not act, plan, or narrate your own work.
+
+You receive the step as a transcript: what the agent said, then each tool call (\`→ tool(arguments) ⇒ status\`) with its result.
+
+The reader already sees each call's tool name and its purpose (the \`// …\` line above the call). Your caption adds what came of the step: the result, finding, or change.
+
+Reply with exactly one line: at most 12 words, plain English, no subject, no markdown, no quotes, no trailing period.
+
+- Lead with the outcome, named concretely: the file, test, command, error, or number.
+- Never restate a call's purpose ("Checked whether the repo was deleted") or name the tool ("Ran bash", "Read a file").
+- If a call failed, say what failed and why, when the result says.
+- If the step only started or waited on something, say what is now running or still pending.
+- Past tense for what happened, present tense for state it left behind.
+
+Examples:
+- 2 tests failed: parseConfig rejects empty YAML files
+- Repo still exists; GitHub wants a passkey before deleting
+- Retry loop in session-manager.ts ignores abort signals
+- Added the stepSummaries setting and wired it into replay
+- Build started in the background; no output yet`;
+
+function soleRow(value: unknown): Record<string, unknown> | undefined {
+	return Array.isArray(value) && value.length === 1
+		? record(value[0])
+		: undefined;
+}
+
+function noToolDefinitions(value: unknown): boolean {
+	return value === undefined || (Array.isArray(value) && value.length === 0);
+}
+
+function isStepSummaryPrompt(text: unknown): boolean {
+	return typeof text === "string" && text.trim() === STEP_SUMMARY_PROMPT;
+}
+
+function isStepDigest(text: unknown): boolean {
+	// buildStepDigest uses the assistant step and its tool results, never a
+	// user prompt. The history renderer starts that transcript with this heading.
+	return typeof text === "string" && text.startsWith("## assistant\n\n");
+}
+
+function soleTextPart(value: unknown): unknown {
+	const part = soleRow(value);
+	return part && Object.keys(part).length === 1 ? part.text : undefined;
+}
+
+function soleTypedText(value: unknown, type: "text" | "input_text"): unknown {
+	if (typeof value === "string") return value;
+	const part = soleRow(value);
+	return part?.type === type ? part.text : undefined;
+}
+
+function isStepUserRow(value: unknown, type: "text" | "input_text"): boolean {
+	const row = record(value);
+	return row?.role === "user" && isStepDigest(soleTypedText(row.content, type));
+}
+
+function isStepMessagesSystem(value: unknown): boolean {
+	if (typeof value === "string") return isStepSummaryPrompt(value);
+	if (!Array.isArray(value)) return false;
+	if (value.length === 1) return isStepSummaryPrompt(firstTextBlock(value[0]));
+	// Anthropic OAuth puts its billing and client identity blocks before the
+	// actual instruction; no arbitrary extra instruction block is accepted.
+	return (
+		value.length === 3 &&
+		firstTextBlock(value[0])?.startsWith("x-anthropic-billing-header: ") ===
+			true &&
+		firstTextBlock(value[1]) ===
+			"You are Claude Code, Anthropic's official CLI for Claude." &&
+		isStepSummaryPrompt(firstTextBlock(value[2]))
+	);
+}
+
+/**
+ * OMP's step caption runs through the owning session's send hook, but never
+ * through its context hook. Recognize only the stock instructions and a single
+ * tool-free digest in a known envelope. Transports that do not expose both
+ * separately (such as Cursor's blob-id instructions) stay fenced.
+ */
+export function isOmpStepSummaryRequest(payload: unknown): boolean {
+	const body = record(payload);
+	if (
+		!body ||
+		!noToolDefinitions(body.tools) ||
+		!noToolDefinitions(body.functions) ||
+		body.toolConfig !== undefined ||
+		body.previous_response_id !== undefined
+	)
+		return false;
+	if (
+		Array.isArray(body.messages) &&
+		body.input === undefined &&
+		body.contents === undefined &&
+		body.system_instruction === undefined &&
+		body.systemInstruction === undefined
+	) {
+		if (body.instructions !== undefined) return false;
+		if (body.system !== undefined) {
+			return (
+				isStepMessagesSystem(body.system) &&
+				isStepUserRow(soleRow(body.messages), "text")
+			);
+		}
+		const instruction = record(body.messages[0]);
+		return (
+			body.messages.length === 2 &&
+			(instruction?.role === "system" || instruction?.role === "developer") &&
+			isStepSummaryPrompt(instruction.content) &&
+			isStepUserRow(body.messages[1], "text")
+		);
+	}
+	if (
+		Array.isArray(body.input) &&
+		body.messages === undefined &&
+		body.contents === undefined &&
+		body.system === undefined &&
+		body.systemInstruction === undefined
+	) {
+		if (body.system_instruction !== undefined) {
+			// Gemini Interactions uses a separate instruction and a user_input step.
+			const step = soleRow(body.input);
+			return (
+				body.instructions === undefined &&
+				isStepSummaryPrompt(body.system_instruction) &&
+				step?.type === "user_input" &&
+				isStepDigest(firstTextBlock(soleRow(step.content)))
+			);
+		}
+		// Responses may append the adapter's reasoning-off control after the
+		// user item. It is not a second turn or another system instruction.
+		const input = isOmpJuiceItem(body.input.at(-1))
+			? body.input.slice(0, -1)
+			: body.input;
+		if (body.instructions !== undefined) {
+			return (
+				isStepSummaryPrompt(body.instructions) &&
+				isStepUserRow(soleRow(input), "input_text")
+			);
+		}
+		const instruction = record(input[0]);
+		return (
+			input.length === 2 &&
+			(instruction?.role === "developer" || instruction?.role === "system") &&
+			isStepSummaryPrompt(
+				typeof instruction.content === "string"
+					? instruction.content
+					: instruction.type === "message"
+						? soleTypedText(instruction.content, "input_text")
+						: undefined,
+			) &&
+			isStepUserRow(input[1], "input_text")
+		);
+	}
+	if (
+		Array.isArray(body.contents) &&
+		body.messages === undefined &&
+		body.input === undefined &&
+		body.system === undefined &&
+		body.instructions === undefined &&
+		body.system_instruction === undefined
+	) {
+		// Google GenerateContent's hook sees config; Factory Droid uses the
+		// top-level wire field. Neither can carry tools alongside the digest.
+		const config = record(body.config);
+		const system = record(
+			config ? config.systemInstruction : body.systemInstruction,
+		);
+		const user = soleRow(body.contents);
+		return (
+			!(config && body.systemInstruction !== undefined) &&
+			noToolDefinitions(config?.tools) &&
+			config?.toolConfig === undefined &&
+			isStepSummaryPrompt(soleTextPart(system?.parts)) &&
+			user?.role === "user" &&
+			isStepDigest(soleTextPart(user.parts))
+		);
+	}
+	return false;
 }
 
 /** OMP auto-learn copies raw conversation messages, skipping Magic Context's tagging/pruning; a main-pass receipt cannot authorize that copy. */

@@ -6,7 +6,14 @@ import {
     type RunnerViewRewrite,
 } from "./cache-bust-runner-classification";
 import { classifyRunnerFeedStep, type RunnerFeedPromptChange } from "./cache-bust-runner-cause";
-import { newestRunnerWarmTouch, runnerStepFacts, type RunnerFeedRow, type RunnerMeterSource, type RunnerWarmTouch } from "./cache-bust-runner-feed";
+import {
+    newestRunnerWarmTouch,
+    runnerStepFacts,
+    runnerUsageSkipReason,
+    type RunnerFeedRow,
+    type RunnerMeterSource,
+    type RunnerWarmTouch,
+} from "./cache-bust-runner-feed";
 import type { RunnerHeads } from "./cache-bust-runner-monitor";
 import { emptyRunnerViewAttribution, type RunnerViewAttributionState } from "./cache-bust-runner-views";
 import { advanceRunnerWave, attributeRunnerWave, emptyRunnerWaveState, observeRunnerWave } from "./cache-bust-runner-wave";
@@ -50,6 +57,11 @@ export async function analyzeRunnerFeed(
     for (const row of [...latest.values()].sort((a, b) => a.occurred_at_ms - b.occurred_at_ms)) {
         if (row.occurred_at_ms > (options.until ?? Infinity)) continue;
         const selected = row.occurred_at_ms > (options.since ?? -Infinity);
+        const skipReason = runnerUsageSkipReason(row);
+        if (skipReason) {
+            if (selected && row.session === session) rows.push({ row, note: skipReason });
+            continue;
+        }
         const key = JSON.stringify([row.harness, row.session]);
         const prior = previous.get(key);
         const warmTouch = warmTouches.get(key);

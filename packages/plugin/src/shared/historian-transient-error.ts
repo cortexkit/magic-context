@@ -2,6 +2,7 @@ import {
     detectOverflow,
     plainTextLeadingStatus,
 } from "../features/magic-context/overflow-detection";
+import { OPENCODE2_FREE_LIMIT_KIND } from "./free-tier-notice";
 import { hiddenProviderFailure, hiddenTerminalFailure } from "./hidden-provider-failure";
 import { isHostTimeoutError } from "./model-suggestion-retry";
 
@@ -35,6 +36,8 @@ export function isTransientHiddenHistorianFailure(error: unknown): boolean {
     if (isHostTimeoutError(error)) return false;
     const failure = hiddenTerminalFailure(error) ?? hiddenProviderFailure(error);
     const { status, kinds, texts } = failure;
+    // OpenCode 2 reports Zen quota exhaustion separately from ordinary rate limits.
+    if (kinds.includes(OPENCODE2_FREE_LIMIT_KIND)) return false;
     const labels = kinds.join(" ");
     // A provider can report a context refusal under a generic status or mention a
     // retry-like code in its prose. Neither changes the rejected prompt's size.

@@ -41,6 +41,7 @@ import {
 import {
     forgetDeletedSessionIndex,
     scheduleClearAndReindex,
+    scheduleIncrementalIndex,
 } from "../../features/magic-context/message-index-async";
 import { createMessageIndexReconciler } from "../../features/magic-context/message-index-reconcile-client";
 import {
@@ -68,12 +69,19 @@ import {
     openDatabase,
     openDatabaseAsync,
 } from "../../features/magic-context/storage-db";
-import { loadPersistedUsage } from "../../features/magic-context/storage-meta-persisted";
+import {
+    loadPersistedUsage,
+    recordOverflowDetected,
+} from "../../features/magic-context/storage-meta-persisted";
 import { clearSession, readSessionMeta } from "../../features/magic-context/storage-meta-session";
 import { clearCachedM0 } from "../../features/magic-context/storage-meta-shared";
 import { sessionRenderCacheValueSql } from "../../features/magic-context/storage-session-cache";
 import { rebaseSessionCoordinatesAsync } from "../../features/magic-context/store-generation-rebase";
 import { createTagger } from "../../features/magic-context/tagger";
+import {
+    finishTokenCountSidecar,
+    withTokenCountSidecar,
+} from "../../features/magic-context/token-count-sidecar";
 import {
     getCurrentToolSetHash,
     recordToolDefinitionSet,
@@ -100,8 +108,10 @@ import { clearEmbedSessionState } from "../../hooks/magic-context/embed-session-
 import { EmergencyFailClosedError } from "../../hooks/magic-context/emergency-fail-closed";
 import {
     resolveContextLimit,
+    resolveContextWindowGeometry,
     resolveExecuteThresholdDetail,
     resolveModelKey,
+    resolveTrustedContextLimit,
 } from "../../hooks/magic-context/event-resolvers";
 import {
     estimateFinalWireInputTokens,
@@ -163,6 +173,7 @@ import {
 } from "../../hooks/magic-context/storage-busy-refusal";
 import { retirePendingSystemPromptDelivery } from "../../hooks/magic-context/system-prompt-delivery";
 import { createSystemPromptHashHandler } from "../../hooks/magic-context/system-prompt-hash";
+import type { MessageLike } from "../../hooks/magic-context/tag-messages";
 import {
     createTransform,
     rendersCompartmentHistory,
@@ -276,6 +287,7 @@ import { V2MessageTimesCache } from "../message-times";
 import { SHUTDOWN_WAIT_MS, shutdownTurn } from "../shutdown-budget";
 import {
     gaDatabasePath,
+    gaStorePaths,
     RAW_MESSAGE_TYPES,
     type V2StoreReader,
     V2StoreReaderPool,
@@ -294,6 +306,7 @@ import {
     restoreNativeCheckpointInput,
     servableCarrier,
 } from "./checkpoint-request-history";
+import { createCodeModeCallTracker } from "./code-mode-calls";
 import { registerV2Commands } from "./commands";
 import { stripCopiedTagNotation } from "./copied-tag-notation";
 import { DeletedSessionTombstones } from "./deleted-session-tombstones";
@@ -306,22 +319,30 @@ import { generateReplayAnchor, V2GenerateReplay } from "./generate";
 import { HiddenChildHook, hiddenToolCallRefusal, registerHiddenChildAgents } from "./hidden-child";
 import { hiddenTerminalError } from "./hidden-terminal-error";
 import { readOpenCode2RefusalMessage, V2HttpRefusalCounts } from "./http-refusal-count";
-import { budgetImageSizingMessages, hasPostHookImageBudget } from "./image-budget";
+import {
+    hasDeclaredImages,
+    hasPostHookImageBudget,
+    type ImageBudgetModel,
+    imageBudgetToolTokenDeltas,
+    projectImageBudget,
+    untrimmedImageTokenOverhead,
+} from "./image-budget";
 import { type V2LkgCheckpointHead, type V2LkgHostInput, V2LkgSystemReplay } from "./lkg-system";
+import { modelFacingToolText } from "./model-facing-tool-text";
 import {
     catalogProvidersPayload,
     modelLimitCacheWarm,
     warmModelLimitCacheFromCatalog,
 } from "./model-limit-cache";
 import { notifyV2ProviderOverflow, V2OverflowRecovery } from "./overflow-recovery";
-import { adaptPayload, HEAD_IDS } from "./payload";
+import { adaptPayload, HEAD_IDS, projectRequestSizingMessages } from "./payload";
 import { interruptBeforeProvider, V2ContextRefusal } from "./refusal";
 import { RestoredRowCache } from "./restore-rows";
 import { V2RevertMessageCleanup } from "./revert-message-state";
 import { createV2RpcLiveSessionState } from "./rpc-live-state";
 import { hasRequiredSessionAPI, OPENCODE2_SESSION_API_NOTICE } from "./session-api-gate";
 import { runV2SessionProjectBackfill } from "./session-project-backfill";
-import { createV2StorageGate, probeV2StorageAtBoot } from "./storage-gate";
+import { createV2StorageGate, probeV2StorageAtBoot, startV2StorageRecovery } from "./storage-gate";
 import {
     dropStorageNotices,
     formatStorageRecoveryNotice,
@@ -350,6 +371,18 @@ class V2LkgAdmissionReplay extends Error {}
 
 export { bindKeptInstructionCoordinates } from "./checkpoint-request-history";
 
+/** Use the same head replacement as delivery without editing the saved checkpoint. */
+function renderCheckpointForSizing(
+    draft: SessionContext,
+    messages: V2Message[],
+    head: V2LkgCheckpointHead | null | undefined,
+) {
+    const sizingDraft = { ...draft, messages };
+    if (head)
+        applyCheckpointHead(sizingDraft, { ...head, checkpoint: structuredClone(head.checkpoint) });
+    return sizingDraft;
+}
+
 function latestDraftAssistantID(messages: readonly V2Message[]): string | undefined {
     for (let index = messages.length - 1; index >= 0; index--) {
         const message = messages[index];
@@ -357,18 +390,18 @@ function latestDraftAssistantID(messages: readonly V2Message[]): string | undefi
     }
 }
 
-function adaptSizingMessages(draft: SessionContext, messages = draft.messages) {
+function adaptSizingMessages(draft: SessionContext) {
     return adaptPayload({
         ...draft,
         // The adapter excludes the synthetic heads by ID. Count them in the
         // sizing copy, since OpenCode still sends their content.
-        messages: messages.map((message) =>
+        messages: draft.messages.map((message) =>
             HEAD_IDS.some((id) => message.id === id) ? { ...message, id: undefined } : message,
         ),
     }).messages;
 }
 
-function checkpointRequestSizingInput(draft: SessionContext, applyImageBudget = false) {
+function requestSizingInput(draft: SessionContext, budgetedMessages?: V2Message[]) {
     let toolDefinitionTokens = 0;
     for (const tool of Object.values(draft.tools)) {
         const schema = JSON.stringify(tool.input);
@@ -377,10 +410,9 @@ function checkpointRequestSizingInput(draft: SessionContext, applyImageBudget = 
         toolDefinitionTokens += estimateTokens(tool.description) + estimateTokens(schema);
     }
     return {
-        messages: adaptSizingMessages(
-            draft,
-            applyImageBudget ? budgetImageSizingMessages(draft.messages) : draft.messages,
-        ),
+        messages: budgetedMessages
+            ? projectRequestSizingMessages(draft, budgetedMessages)
+            : adaptSizingMessages(draft),
         toolDefinitionTokens,
         systemPromptTokens: estimateTokens(JSON.stringify(draft.system)),
         providerID: draft.model.providerID,
@@ -390,8 +422,15 @@ function checkpointRequestSizingInput(draft: SessionContext, applyImageBudget = 
     };
 }
 
-function estimateCheckpointRequest(draft: SessionContext, applyImageBudget = false) {
-    return estimateFinalWireInputTokens(checkpointRequestSizingInput(draft, applyImageBudget));
+function estimateCheckpointRequest(
+    draft: SessionContext,
+    budgetedMessages?: V2Message[],
+    sizeUntrimmed = false,
+) {
+    return estimateFinalWireInputTokens(
+        requestSizingInput(draft, budgetedMessages),
+        sizeUntrimmed ? untrimmedImageTokenOverhead(draft.messages) : undefined,
+    );
 }
 
 /**
@@ -586,6 +625,18 @@ interface RecoveredInstructions {
 
 const contextPass = new AsyncLocalStorage<V2ContextPass>();
 
+/** What the host's model catalog says about one model's image input. */
+interface ImageBudgetCatalogRow {
+    imageInput: boolean;
+    runtimeProvider: string | undefined;
+}
+
+/** The catalog row one managed pass held for its model when it started. */
+interface KeptImageBudgetRow {
+    key: string;
+    model: ImageBudgetCatalogRow;
+}
+
 function noteCheckpointWithoutTail(
     sessionID: string,
     cut: ReturnType<V2StoreReader["latestCompaction"]>,
@@ -610,7 +661,9 @@ function withV2ContextPass<T>(
     run: (pass: V2ContextPass) => Promise<T>,
 ): Promise<T> {
     const pass = { sessionID, refused: false };
-    return withSqliteTransformPass(() => contextPass.run(pass, () => run(pass)));
+    return withTokenCountSidecar(sessionID, () =>
+        withSqliteTransformPass(() => contextPass.run(pass, () => run(pass))),
+    );
 }
 
 /**
@@ -742,29 +795,6 @@ export function createV2ThresholdDeps(
         executeThresholdPercentage: config.execute_threshold_percentage,
         executeThresholdTokens: config.execute_threshold_tokens,
     };
-}
-
-function toolResultText(result: { content?: unknown } | undefined): string {
-    const content = result?.content ?? (result as { output?: unknown } | undefined)?.output;
-    if (typeof content === "string") return content;
-    if (content && typeof content === "object" && !Array.isArray(content)) {
-        const record = content as { text?: unknown; value?: unknown };
-        if (typeof record.text === "string") return record.text;
-        if (typeof record.value === "string") return record.value;
-        return "";
-    }
-    if (!Array.isArray(content)) return "";
-    return content
-        .map((part) => {
-            if (typeof part === "string") return part;
-            if (!part || typeof part !== "object") return "";
-            const record = part as { type?: unknown; text?: unknown; value?: unknown };
-            if (typeof record.text === "string") return record.text;
-            if (typeof record.value === "string") return record.value;
-            return "";
-        })
-        .filter(Boolean)
-        .join("\n");
 }
 
 /**
@@ -1224,6 +1254,119 @@ async function setupContext(
 ) {
     const directory = context.location.directory;
     const applyImageBudget = hasPostHookImageBudget(context.app?.version);
+    const imageBudgetModels = new Map<string, ImageBudgetCatalogRow>();
+    const checkedFitModels = new BoundedSessionMap<true>(1000);
+    const loggedUnknownImageCapabilities = new BoundedSessionMap<true>(1000);
+    const loggedUnknownImageProviders = new BoundedSessionMap<true>(1000);
+    const loggedUnknownFitLimits = new BoundedSessionMap<true>(1000);
+    const fitModelKey = (draft: SessionContext) => `${draft.model.providerID}/${draft.model.id}`;
+    let fitCatalogGeneration = 0;
+    const rememberImageBudgetModels = (
+        catalog: ReturnType<typeof catalogProvidersPayload>,
+        generation: number,
+    ) => {
+        if (!applyImageBudget || generation !== fitCatalogGeneration) return;
+        imageBudgetModels.clear();
+        for (const { id: providerID, models } of catalog) {
+            for (const [id, model] of Object.entries(models)) {
+                const capabilities = model.capabilities as { input?: unknown } | undefined;
+                if (Array.isArray(capabilities?.input)) {
+                    // model.list returns the host's available Model.Info rows. Both the
+                    // native resolver and the AI SDK adapter use canonical ?? providerID.
+                    // Require routing metadata before treating the catalog alias as the
+                    // host's explicit default; the request's model ref alone cannot prove it.
+                    const hasRoute =
+                        typeof model.modelID === "string" &&
+                        model.modelID &&
+                        typeof model.package === "string" &&
+                        model.package;
+                    const canonical = model.canonical;
+                    const runtimeProvider = !hasRoute
+                        ? undefined
+                        : canonical === undefined
+                          ? providerID
+                          : typeof canonical === "string" && canonical
+                            ? canonical
+                            : undefined;
+                    imageBudgetModels.set(`${providerID}/${id}`, {
+                        runtimeProvider,
+                        imageInput: capabilities.input.some(
+                            (item) => typeof item === "string" && item.startsWith("image"),
+                        ),
+                    });
+                }
+            }
+        }
+    };
+    let fitCatalogInFlight: { generation: number; read: Promise<void> } | undefined;
+    // Generate can be the first request after a reload; it does not run recordUsage.
+    const prepareFitCatalog = async (draft: SessionContext, forceRefresh = false) => {
+        const key = fitModelKey(draft);
+        const generation = fitCatalogGeneration;
+        if (fitCatalogInFlight?.generation === generation) return fitCatalogInFlight.read;
+        if (!forceRefresh && checkedFitModels.get(key)) return;
+        checkedFitModels.set(key, true);
+        const read = (async () => {
+            const catalog = catalogProvidersPayload(await Promise.resolve(context.model.list()));
+            if (generation !== fitCatalogGeneration) return;
+            rememberImageBudgetModels(catalog, generation);
+            await refreshModelLimitsFromApi(
+                {
+                    config: { providers: async () => ({ data: { providers: catalog } }) },
+                },
+                { mode: "merge", retries: 0 },
+            );
+        })().catch(() => {
+            // The guard logs missing information only when it needs it.
+        });
+        fitCatalogInFlight = { generation, read };
+        try {
+            await read;
+        } finally {
+            if (fitCatalogInFlight?.read === read) fitCatalogInFlight = undefined;
+        }
+    };
+    /**
+     * `kept` is the row one managed pass held when it started. A `model.updated`
+     * or `provider.updated` event empties the live map at any point, so a pass
+     * whose catalog read finished before the event would otherwise size its
+     * final fit without the host's image budget and refuse a request the host
+     * shrinks below the window. Only the pass that read the row may hand it in;
+     * the post-pass admission check passes nothing and re-reads the catalog.
+     */
+    const budgetedDraft = (draft: SessionContext, kept?: KeptImageBudgetRow) => {
+        const key = fitModelKey(draft);
+        const model = imageBudgetModels.get(key) ?? (kept?.key === key ? kept.model : undefined);
+        const runtimeProvider = model?.runtimeProvider;
+        if (
+            !model &&
+            !loggedUnknownImageCapabilities.get(key) &&
+            hasDeclaredImages(draft.messages)
+        ) {
+            loggedUnknownImageCapabilities.set(key, true);
+            sessionLog(
+                draft.sessionID,
+                `v2 image budget: catalog input capabilities unavailable for ${key}; not inferring eviction`,
+            );
+        }
+        if (
+            model &&
+            !runtimeProvider &&
+            !loggedUnknownImageProviders.get(key) &&
+            hasDeclaredImages(draft.messages)
+        ) {
+            loggedUnknownImageProviders.set(key, true);
+            sessionLog(
+                draft.sessionID,
+                `v2 image budget: runtime provider unavailable for ${key}; not inferring eviction`,
+            );
+        }
+        const sizingModel: ImageBudgetModel | undefined =
+            model && runtimeProvider
+                ? { imageInput: model.imageInput, runtimeProvider }
+                : undefined;
+        return projectImageBudget(draft.messages, sizingModel, context.app?.version);
+    };
     const liveConfigReader = pluginConfigReader(directory, config);
     const embeddings = createV2EmbeddingScope(
         resolveProjectIdentityForSession(directory, config.allow_home_project),
@@ -1538,8 +1681,13 @@ async function setupContext(
     };
     cleanup.synthetic = () => clearSyntheticCandidates(context);
     const messageTimesCache = new V2MessageTimesCache();
-    const openStoreReader = () =>
-        readerPool.open(gaDatabasePath(getDataDir(), process.env.OPENCODE_CHANNEL ?? "latest"));
+    const openStoreReader = () => {
+        const { database, blobs } = gaStorePaths(
+            getDataDir(),
+            process.env.OPENCODE_CHANNEL ?? "latest",
+        );
+        return readerPool.open(database, blobs);
+    };
     const revertMessageCleanup = new V2RevertMessageCleanup(openStoreReader);
     const dropRequestStorageNotices = (draft: SessionContext) =>
         dropStorageNotices(
@@ -1717,29 +1865,36 @@ async function setupContext(
         });
     };
     if (db && isDatabasePersisted(db)) startMaintenance();
+    let stopStorageRecovery: (() => void) | undefined;
     let hiddenWorkRecovery: Promise<boolean> | undefined;
     /**
-     * Wire the historian's executor and the dreamer on the first successful open
-     * after a refused start, once per process. Both are internal to this plugin,
-     * so unlike tools they can start mid-session. Returns whether they are wired.
+     * Wire background work once for this location after a refused start. The
+     * retry timer and a context pass can join the same recovery. Unlike tools,
+     * these services can start without changing the registered tool list.
      */
-    const recoverHiddenWork = (database: NonNullable<typeof db>): Promise<boolean> =>
-        !launchProjectIdentity
-            ? Promise.resolve(false)
-            : (hiddenWorkRecovery ??= (async () => {
-                  try {
-                      startMaintenance();
-                      hiddenCompletionExecutor ??= await createHiddenExecutor(database);
-                      dreamTrigger ??= startDreamer(hiddenCompletionExecutor);
-                      return true;
-                  } catch (error) {
-                      log(
-                          "[magic-context] v2 historian and dreamer could not start after recovery:",
-                          error,
-                      );
-                      return false;
-                  }
-              })());
+    const recoverHiddenWork = (database: NonNullable<typeof db>): Promise<boolean> => {
+        stopStorageRecovery?.();
+        if (shutdownSignal.aborted || !launchProjectIdentity) return Promise.resolve(false);
+        return (hiddenWorkRecovery ??= (async () => {
+            try {
+                const executor = hiddenCompletionExecutor ?? (await createHiddenExecutor(database));
+                if (shutdownSignal.aborted) {
+                    await executor.dispose();
+                    return false;
+                }
+                hiddenCompletionExecutor = executor;
+                dreamTrigger ??= startDreamer(executor);
+                startMaintenance();
+                return true;
+            } catch (error) {
+                log(
+                    "[magic-context] v2 historian and dreamer could not start after recovery:",
+                    error,
+                );
+                return false;
+            }
+        })());
+    };
     const sampleHistorian = () => {
         const fresh = historianRunConfig(config, liveConfigReader.poll().effective);
         const models = resolveHistorianModel(fresh, "opencode");
@@ -1817,27 +1972,36 @@ async function setupContext(
     let passDuties: ReturnType<typeof createChatMessageHook> | undefined;
     let toolDuties: ReturnType<typeof createToolExecuteAfterHook> | undefined;
     const droppedInputGuard = createDroppedInputGuard();
-    await context.tool.hook("execute.before", (draft) =>
+    const codeModeCalls = createCodeModeCallTracker();
+    await context.tool.hook("execute.before", (draft) => {
         assertExecutableToolInput(droppedInputGuard, {
             sessionID: draft.sessionID,
             toolName: draft.tool,
             input: draft.input,
-        }),
-    );
+        });
+        codeModeCalls.started(draft.tool, draft.id);
+    });
     await context.tool.hook("execute.after", async (draft) => {
+        // Decided before anything else so the outer call's own completion
+        // always forgets its id, whatever its status.
+        const nested = codeModeCalls.finished(draft.tool, draft.id);
         if (!db) return;
         if (draft.status && draft.status !== "completed") return;
         try {
             toolDuties ??= createToolExecuteAfterHook({ db, channel1StateBySession: channel1 });
-            const text = toolResultText(draft.result);
+            // Only text the model will receive, and that this hook can extend, is
+            // handed to the duties. Anything else reaches them as an empty
+            // output, which the reminder skips before counting, so a reminder
+            // is never recorded as fired without being delivered.
+            const view = modelFacingToolText(draft.result);
+            const text = view?.text ?? "";
             const output = { output: text };
-            await toolDuties({ ...draft, args: draft.input }, output);
-            if (draft.result && output.output !== text) {
-                const content = draft.result.content;
-                if (typeof content === "string") draft.result.content = output.output;
-                else if (Array.isArray(content) && output.output.startsWith(text))
-                    content.push({ type: "text", text: output.output.slice(text.length) });
-            }
+            await toolDuties({ ...draft, args: draft.input, nested }, output);
+            // A result a Code Mode script receives stays exactly as the tool
+            // returned it. If a duty rewrote an array result's text instead of
+            // extending it (only the read cap for Magic Context's background
+            // memory-mapping agent does), the result is left as it was.
+            if (!nested && view && output.output !== text) view.deliver(output.output);
             const baseline = channel1.get(draft.sessionID);
             await deliverPendingChannel2(context, db, draft.sessionID, baseline);
         } catch (error) {
@@ -1926,7 +2090,7 @@ async function setupContext(
      * failure is logged and the session goes on without inherited state.
      */
     const inheritForkState = (database: NonNullable<typeof db>, sessionID: string): void => {
-        if (forkSeedSettled.has(sessionID)) return;
+        if (deletedSessions.has(sessionID) || forkSeedSettled.has(sessionID)) return;
         if (sessionHasMagicContextState(database, sessionID)) {
             forkSeedSettled.add(sessionID);
             return;
@@ -2022,6 +2186,7 @@ async function setupContext(
                     });
                 const draftModelKey = `${draft.model.providerID}/${draft.model.id}`;
                 if (!queriedModels.has(draftModelKey)) {
+                    const catalogGeneration = fitCatalogGeneration;
                     let catalog: unknown;
                     let catalogFailed = false;
                     try {
@@ -2042,11 +2207,10 @@ async function setupContext(
                         catalogFailed = true;
                     }
                     if (!catalogFailed) {
+                        const listed = catalogProvidersPayload(catalog);
+                        rememberImageBudgetModels(listed, catalogGeneration);
                         const providers = new Map(
-                            catalogProvidersPayload(catalog).map((provider) => [
-                                provider.id,
-                                provider,
-                            ]),
+                            listed.map((provider) => [provider.id, provider]),
                         );
                         const listedModels = providers.get(draft.model.providerID)?.models;
                         const draftOnlyModelKey =
@@ -2380,6 +2544,9 @@ async function setupContext(
                         // re-reads the live limit.
                         if (event.type === "provider.updated" || event.type === "model.updated") {
                             queriedModels.clear();
+                            fitCatalogGeneration++;
+                            checkedFitModels.clear();
+                            imageBudgetModels.clear();
                             continue;
                         }
                         if (!event.data?.sessionID) continue;
@@ -2491,8 +2658,18 @@ async function setupContext(
                             event.type === "session.step.failed"
                         ) {
                             const messageID = event.data.assistantMessageID;
-                            if (typeof messageID === "string")
+                            if (typeof messageID === "string") {
                                 messageTimesCache.deleteMessage(sessionID, messageID);
+                                // Text parts are persisted before the terminal step, without
+                                // changing the row's sequence. Refresh only that assistant row.
+                                if (db && event.type !== "session.step.started")
+                                    scheduleIncrementalIndex(
+                                        db,
+                                        sessionID,
+                                        messageID,
+                                        pagedRead.findById,
+                                    );
+                            }
                         }
                         // A failed step carries the provider error itself; a
                         // binding 400 or a refusal of the latest turn's thinking
@@ -2509,7 +2686,8 @@ async function setupContext(
                         if (event.type === "session.execution.failed") {
                             hostFoldIdle?.active(sessionID);
                             const error = hiddenTerminalError(event);
-                            if (error !== undefined) hiddenSessionErrors.set(sessionID, error);
+                            if (error !== undefined && hiddenChildHook.owns(sessionID))
+                                hiddenSessionErrors.set(sessionID, error);
                             if (error !== undefined && db && !compactionOff) {
                                 if (!armLatestThinkingFromEvent(sessionID, error))
                                     armBindingRecoveryFromEvent(sessionID, error, event.type);
@@ -2526,6 +2704,7 @@ async function setupContext(
                             clearLkgMeasuredRequest(sessionID);
                             dropServedRecord(sessionID, "session_deleted");
                             deletedSessions.add(sessionID);
+                            forkSeedSettled.delete(sessionID);
                             servedLegacyCarriers.delete(sessionID);
                             // A failed store clear (a busy writer lock, say) must not skip
                             // the in-memory cleanup below: the pending-cleanup marker
@@ -2594,7 +2773,8 @@ async function setupContext(
                             if (giveUpSignal.aborted) break;
                             // Use the TTL already frozen by the served request, not
                             // a live config edit made while its cache is still warm.
-                            if (!compactionOff) {
+                            // Usage may finish draining after disposal cancels idle folds.
+                            if (!compactionOff && !isDisposed()) {
                                 if (db) {
                                     const meta = getOrCreateSessionMeta(db, sessionID);
                                     // A successful execution confirms the preceding
@@ -3459,6 +3639,16 @@ async function setupContext(
         variants.set(draft.sessionID, draft.model.variant);
         if (!modelLimitCacheWarm())
             void withoutSqliteTransformPass(() => warmModelLimitCacheFromCatalog(context));
+        if (applyImageBudget && !compactionOff && !imageBudgetModels.get(fitModelKey(draft)))
+            await withoutSqliteTransformPass(() => prepareFitCatalog(draft));
+        // Keep this pass's row in a local, never in shared state: two passes of one
+        // session can overlap (an interrupt followed by a new request), and neither
+        // may size its request with the other's catalog read.
+        const keptImageBudget: KeptImageBudgetRow | undefined = (() => {
+            const key = fitModelKey(draft);
+            const model = imageBudgetModels.get(key);
+            return model ? { key, model } : undefined;
+        })();
         agents.set(draft.sessionID, draft.agent);
         // Per-model descriptions are applied to this request's draft only.
         // `context.tool.transform` must never be called from here: the host keeps
@@ -3475,56 +3665,76 @@ async function setupContext(
             isSmartNoteSurfaceAvailable(config),
         );
         const admissionDb = db ?? storage.current();
-        const replayFits: NonNullable<
-            Parameters<typeof tryMessagesTransformLkgReplay>[0]["replayFits"]
-        > = (messages) => {
-            // Every recovery path fits this draft's tools and the system paired
-            // with the saved messages, never the previous turn's tool counts.
-            // The pairing is looked up by the system the host sent: by the time
-            // a pass fails inside the transform, draft.system already carries
-            // Magic Context's own guidance and never equals the saved input.
-            const system: SessionContext["system"] = [];
-            const input = hostInput();
-            if (
-                !admissionDb ||
-                !draft.tools ||
-                !input ||
-                !lkgSystems.restore(draft.sessionID, getSlot(draft.sessionID), input, system)
-            )
-                return false;
-            const limit = lkgReplayLimit({
-                db: admissionDb,
-                sessionId: draft.sessionID,
-                model: {
-                    providerID: draft.model.providerID,
-                    modelID: draft.model.id,
-                },
-                modelKey: `${draft.model.providerID}/${draft.model.id}`,
-            });
-            if (limit === undefined) return false;
-            let toolDefinitionTokens = 0;
-            for (const tool of Object.values(draft.tools)) {
-                if (!tool || typeof tool.description !== "string" || !tool.input) return false;
-                const schema = JSON.stringify(tool.input);
-                if (!schema) return false;
-                toolDefinitionTokens += estimateTokens(tool.description) + estimateTokens(schema);
-            }
-            return (
-                measureLkgReplay({
-                    messages,
-                    limit,
-                    estimate: () =>
-                        estimateFinalWireInputTokens({
-                            messages,
-                            toolDefinitionTokens,
-                            systemPromptTokens: estimateTokens(JSON.stringify(system)),
-                            providerID: draft.model.providerID,
-                            modelID: draft.model.id,
-                            agentName: draft.agent,
-                        }),
-                }).fit === "under"
-            );
-        };
+        const replayFits =
+            (
+                mapped: ReturnType<typeof adaptPayload>,
+            ): NonNullable<Parameters<typeof tryMessagesTransformLkgReplay>[0]["replayFits"]> =>
+            (messages) => {
+                // Fit the replay with the current tools and its paired system.
+                // Look up that system using the host input captured at entry:
+                // draft.system may already include Magic Context's guidance.
+                const system: SessionContext["system"] = [];
+                const input = hostInput();
+                if (!admissionDb || !draft.tools || !input) return false;
+                const restored = lkgSystems.restore(
+                    draft.sessionID,
+                    getSlot(draft.sessionID),
+                    input,
+                    system,
+                );
+                if (!restored) return false;
+                const limit = lkgReplayLimit({
+                    db: admissionDb,
+                    sessionId: draft.sessionID,
+                    model: {
+                        providerID: draft.model.providerID,
+                        modelID: draft.model.id,
+                    },
+                    modelKey: `${draft.model.providerID}/${draft.model.id}`,
+                });
+                if (limit === undefined) return false;
+                if (applyImageBudget) {
+                    const sizingDraft = renderCheckpointForSizing(
+                        { ...draft, system },
+                        mapped.render(false, messages),
+                        restored.head,
+                    );
+                    const sizing = requestSizingInput(
+                        sizingDraft,
+                        budgetedDraft(sizingDraft, keptImageBudget).messages,
+                    );
+                    return (
+                        measureLkgReplay({
+                            messages: sizing.messages,
+                            limit,
+                            estimate: () => estimateFinalWireInputTokens(sizing),
+                        }).fit === "under"
+                    );
+                }
+                let toolDefinitionTokens = 0;
+                for (const tool of Object.values(draft.tools)) {
+                    if (!tool || typeof tool.description !== "string" || !tool.input) return false;
+                    const schema = JSON.stringify(tool.input);
+                    if (!schema) return false;
+                    toolDefinitionTokens +=
+                        estimateTokens(tool.description) + estimateTokens(schema);
+                }
+                return (
+                    measureLkgReplay({
+                        messages,
+                        limit,
+                        estimate: () =>
+                            estimateFinalWireInputTokens({
+                                messages,
+                                toolDefinitionTokens,
+                                systemPromptTokens: estimateTokens(JSON.stringify(system)),
+                                providerID: draft.model.providerID,
+                                modelID: draft.model.id,
+                                agentName: draft.agent,
+                            }),
+                    }).fit === "under"
+                );
+            };
         /**
          * The transform input this pass would build from the host's messages,
          * built without writing anything, for a replay that runs before the
@@ -3685,7 +3895,8 @@ async function setupContext(
                                 sessionId: draft.sessionID,
                                 error,
                                 agent: draft.agent,
-                                replayFits,
+                                replayFits: replayFits(mapped),
+                                replayFitIncludesHostChanges: applyImageBudget,
                                 onLkgReplay: restoreLkgSystem,
                             })
                         ) {
@@ -4147,15 +4358,93 @@ async function setupContext(
                 anchorTimesOnly,
                 instructionRows,
             );
+            const checkpointCovered = () => {
+                if (upgradeCheckpointSequence === undefined) return true;
+                const boundary = db
+                    ?.prepare(
+                        "SELECT cached_m0_last_baseline_end_message_id AS id FROM session_meta WHERE session_id=?",
+                    )
+                    .get(draft.sessionID) as { id: string | null } | undefined;
+                const source = openStoreReader();
+                try {
+                    const last = source
+                        .rowStampsThrough(draft.sessionID, upgradeCheckpointSequence - 1)
+                        .filter((row) =>
+                            (RAW_MESSAGE_TYPES as readonly string[]).includes(row.type),
+                        )
+                        .at(-1)?.seq;
+                    const end = boundary?.id
+                        ? source.sequenceForId(draft.sessionID, boundary.id)
+                        : undefined;
+                    return last === undefined || (end !== undefined && end >= last);
+                } finally {
+                    source.close();
+                }
+            };
+            const draftForHostSizing = (
+                messages: V2Message[],
+                checkpointRebuildPermitted: boolean,
+            ) => {
+                let head: V2LkgCheckpointHead | undefined;
+                if (checkpoint && submitted !== undefined) {
+                    const rendered = structuredClone(checkpoint);
+                    if (rendered.id && checkpointRebuildPermitted && checkpointCovered())
+                        stripCheckpointRecentContext(rendered, submitted);
+                    head = { checkpoint: rendered, submitted, head: recordedHead };
+                }
+                return renderCheckpointForSizing(draft, messages, head);
+            };
             const transformInput = applyImageBudget
                 ? {
                       ...mapped,
-                      messagesForFinalFit: () => {
-                          const rendered = mapped.render(false);
-                          const budgeted = budgetImageSizingMessages(rendered);
-                          return budgeted === rendered
-                              ? undefined
-                              : adaptSizingMessages(draft, budgeted);
+                      projectEmergencyWire: (
+                          messagesForSizing: () => readonly MessageLike[],
+                          checkpointRebuildPermitted: boolean,
+                          imageBudgetRecovery: boolean,
+                      ) => {
+                          const sources = new Map<V2Message["content"][number], unknown>();
+                          try {
+                              const sizingDraft = draftForHostSizing(
+                                  mapped.render(false, messagesForSizing(), sources),
+                                  checkpointRebuildPermitted,
+                              );
+                              const sizing = budgetedDraft(sizingDraft, keptImageBudget);
+                              if (!imageBudgetRecovery && !sizing.evictedImages) return undefined;
+                              const estimate = estimateCheckpointRequest(
+                                  sizingDraft,
+                                  sizing.messages,
+                              );
+                              return {
+                                  inputTokens:
+                                      estimate.pressureTokens ??
+                                      estimate.rawTokens ??
+                                      estimate.tokens,
+                                  toolTokenDeltas: imageBudgetToolTokenDeltas(
+                                      sizingDraft,
+                                      sizing.messages,
+                                      sources,
+                                  ),
+                              };
+                          } catch (error) {
+                              sessionLog(
+                                  draft.sessionID,
+                                  "v2 image budget: could not size emergency reclaim:",
+                                  error,
+                              );
+                              return undefined;
+                          }
+                      },
+                      inputForFinalFit: (checkpointRebuildPermitted: boolean) => {
+                          const sizingDraft = draftForHostSizing(
+                              mapped.render(false),
+                              checkpointRebuildPermitted,
+                          );
+                          const sizing = budgetedDraft(sizingDraft, keptImageBudget);
+                          // Keep the shared estimator unless we can model a fixed image-budget
+                          // eviction or have a checkpoint carrier to include in the count.
+                          if ((!checkpoint || submitted === undefined) && !sizing.evictedImages)
+                              return undefined;
+                          return requestSizingInput(sizingDraft, sizing.messages);
                       },
                   }
                 : mapped;
@@ -4196,7 +4485,8 @@ async function setupContext(
                 // This hook changes the request after the wrapper (the
                 // checkpoint head) and records what it returns itself.
                 recordServed: false,
-                replayFits,
+                replayFits: replayFits(mapped),
+                replayFitIncludesHostChanges: applyImageBudget,
                 onLkgReplay: restoreLkgSystem,
             })(
                 {},
@@ -4272,31 +4562,7 @@ async function setupContext(
             checkpointPassPermissions.delete(draft.sessionID);
             checkpointInputEstimates.delete(draft.sessionID);
             if (checkpoint?.id && checkpointPermission && replayHead === undefined) {
-                let covered = upgradeCheckpointSequence === undefined;
-                if (upgradeCheckpointSequence !== undefined) {
-                    const boundary = db
-                        .prepare(
-                            "SELECT cached_m0_last_baseline_end_message_id AS id FROM session_meta WHERE session_id=?",
-                        )
-                        .get(draft.sessionID) as { id: string | null } | undefined;
-                    const source = openStoreReader();
-                    try {
-                        const through = upgradeCheckpointSequence - 1;
-                        const last = source
-                            .rowStampsThrough(draft.sessionID, through)
-                            .filter((row) =>
-                                (RAW_MESSAGE_TYPES as readonly string[]).includes(row.type),
-                            )
-                            .at(-1)?.seq;
-                        const end = boundary?.id
-                            ? source.sequenceForId(draft.sessionID, boundary.id)
-                            : undefined;
-                        covered = last === undefined || (end !== undefined && end >= last);
-                    } finally {
-                        source.close();
-                    }
-                }
-                if (covered) {
+                if (checkpointCovered()) {
                     const checkpointID = checkpoint.id;
                     const stripped = await folds.stripRecentContext(draft.sessionID, checkpointID);
                     if (stripped?.rendered) {
@@ -4413,7 +4679,8 @@ async function setupContext(
                         await createMessagesTransformHandler({
                             ...wrapperStorageGuard,
                             recordServed: false,
-                            replayFits,
+                            replayFits: replayFits(mapped),
+                            replayFitIncludesHostChanges: applyImageBudget,
                             onLkgReplay: restoreLkgSystem,
                             magicContext: {
                                 "experimental.chat.messages.transform": async () => {
@@ -4531,7 +4798,15 @@ async function setupContext(
             sessionLog(draft.sessionID, "served check skipped:", error);
         }
     };
-    const refuseOversizedCheckpoint = async (draft: SessionContext) => {
+    const refuseOversizedRequest = async (
+        draft: SessionContext,
+        {
+            managedContext = false,
+            generate = false,
+            generateReplay = false,
+            fitGenerationAtStart = fitCatalogGeneration,
+        } = {},
+    ) => {
         const hasCheckpoint = draft.messages.some((message) =>
             message.content.some(
                 (part) =>
@@ -4540,37 +4815,151 @@ async function setupContext(
                     part.text.startsWith("<conversation-checkpoint>"),
             ),
         );
-        const limit = draft.model.limit?.input ?? draft.model.limit?.context;
-        // Removing a checkpoint's duplicated transcript does not ensure the request
-        // fits: a generate hook can append a large user question after replay.
-        // Size every request that contains a checkpoint, whether or not it also
-        // carries the duplicated transcript block.
-        if (!hasCheckpoint || !limit) return;
+        const checkBudget = applyImageBudget && (managedContext || generate);
+        if (!hasCheckpoint && !checkBudget) return;
+        const checkReplay = applyImageBudget && generateReplay;
+        const key = fitModelKey(draft);
+        const imagesInvalidated = () =>
+            checkBudget &&
+            managedContext &&
+            fitGenerationAtStart !== fitCatalogGeneration &&
+            hasDeclaredImages(draft.messages);
+        const refreshInvalidatedImages = async () => {
+            // A second update may arrive while model.list is pending. Retry once;
+            // if it happens again, size the untrimmed draft instead of waiting for another refresh.
+            for (let attempt = 0; attempt < 2; attempt++) {
+                const generation = fitCatalogGeneration;
+                await withoutSqliteTransformPass(() => prepareFitCatalog(draft, true));
+                if (fitCatalogGeneration === generation) break;
+            }
+        };
+        if (imagesInvalidated()) await refreshInvalidatedImages();
+        else if (
+            checkBudget &&
+            generate &&
+            !imageBudgetModels.get(key) &&
+            hasDeclaredImages(draft.messages)
+        )
+            await prepareFitCatalog(draft);
+        let sizing = applyImageBudget ? budgetedDraft(draft) : undefined;
+        const useUntrimmedSizing = () =>
+            imagesInvalidated() && !imageBudgetModels.get(key)?.runtimeProvider;
+        let sizeUntrimmed = useUntrimmedSizing();
+        // Check a draft with no projected eviction only for a checkpoint, a side question
+        // appended to a saved request, or missing model metadata that leaves eviction unknown.
+        const shouldSize = () =>
+            hasCheckpoint || checkReplay || sizing?.evictedImages || sizeUntrimmed;
+        if (!shouldSize()) return;
+        const resolveLimit = () => {
+            const { providerID, id } = draft.model;
+            const context = { db: storage.current() ?? undefined, sessionID: draft.sessionID };
+            return (
+                resolveContextWindowGeometry(providerID, id, context)?.usableHard ??
+                resolveTrustedContextLimit(providerID, id, context)
+            );
+        };
+        // The pre-budget hosts retain the checkpoint guard's original limit
+        // source, including its decision to serve a draft with no input limit.
+        let limit = applyImageBudget
+            ? resolveLimit()
+            : (draft.model.limit?.input ?? draft.model.limit?.context);
+        if (!applyImageBudget && !limit) return;
+        if (applyImageBudget && limit === undefined) {
+            const generation = fitCatalogGeneration;
+            await prepareFitCatalog(draft);
+            if (imagesInvalidated() && generation !== fitCatalogGeneration) {
+                await refreshInvalidatedImages();
+                sizing = budgetedDraft(draft);
+                sizeUntrimmed = useUntrimmedSizing();
+                if (!shouldSize()) return;
+            }
+            limit = resolveLimit();
+        }
+        if (limit === undefined) {
+            if (!loggedUnknownFitLimits.get(key)) {
+                loggedUnknownFitLimits.set(key, true);
+                sessionLog(
+                    draft.sessionID,
+                    `v2 final fit: input window unavailable for ${key}; sending without a final size decision`,
+                );
+            }
+            return;
+        }
+        const kind = hasCheckpoint
+            ? "checkpoint"
+            : generateReplay
+              ? "generate-replay"
+              : "image-budget";
         let estimate: ReturnType<typeof estimateCheckpointRequest>;
         try {
-            estimate = estimateCheckpointRequest(draft, applyImageBudget);
+            estimate = estimateCheckpointRequest(draft, sizing?.messages, sizeUntrimmed);
         } catch (cause) {
             await refuseBeforeProvider(
                 context.session,
                 draft.sessionID,
-                "checkpoint-fit-estimate",
+                `${kind}-fit-estimate`,
                 cause,
             );
-            throw new V2ContextRefusal("Magic Context could not size the host checkpoint.", {
-                cause,
-            });
+            throw new V2ContextRefusal(
+                hasCheckpoint
+                    ? "Magic Context could not size the host checkpoint."
+                    : "Magic Context could not size the outgoing request.",
+                {
+                    cause,
+                },
+            );
         }
-        const measured = estimate.refusalGrade ? estimate.refusalTokens : undefined;
+        const measured =
+            estimate.refusalGrade && Number.isFinite(estimate.refusalTokens)
+                ? estimate.refusalTokens
+                : undefined;
         // Without measured counts for this provider and model, the widened
-        // estimate alone does not show overflow. Still stop a checkpoint whose
+        // estimate alone does not show overflow. Still stop a request whose
         // unscaled count is clearly over the window.
+        const tokens = measured ?? estimate.rawTokens ?? 0;
         const oversized =
-            measured !== undefined && Number.isFinite(measured)
-                ? measured > limit
-                : isClearlyOverWindow(estimate.rawTokens ?? 0, limit);
+            measured !== undefined ? tokens > limit : isClearlyOverWindow(tokens, limit);
         if (!oversized) return;
-        await refuseBeforeProvider(context.session, draft.sessionID, "checkpoint-over-window");
-        throw new V2ContextRefusal("Magic Context refused an oversized host checkpoint.");
+        if (!applyImageBudget) {
+            await refuseBeforeProvider(context.session, draft.sessionID, "checkpoint-over-window");
+            throw new V2ContextRefusal("Magic Context refused an oversized host checkpoint.");
+        }
+        const detail = `estimated input ${tokens} tokens exceeds the usable input limit of ${limit} tokens`;
+        if (kind === "image-budget" && db) {
+            // The local refusal has no provider limit to learn. Arm the existing
+            // recovery path with the rejected input, not a new provider sample.
+            try {
+                recordOverflowDetected(
+                    db,
+                    draft.sessionID,
+                    undefined,
+                    fitModelKey(draft),
+                    "image_budget_over_window",
+                    undefined,
+                    tokens,
+                );
+            } catch (error) {
+                sessionLog(
+                    draft.sessionID,
+                    "v2 image budget: overflow recovery write failed:",
+                    error,
+                );
+            }
+        }
+        pushNotification(
+            "toast",
+            {
+                message: `Magic Context did not send the request: about ${tokens.toLocaleString()} input tokens exceed the usable input limit of ${limit.toLocaleString()} tokens. Try removing attachments or shortening the prompt.`,
+                variant: "error",
+            },
+            draft.sessionID,
+        );
+        await refuseBeforeProvider(context.session, draft.sessionID, `${kind}-over-window`, detail);
+        throw new V2ContextRefusal(
+            hasCheckpoint
+                ? "Magic Context refused an oversized host checkpoint."
+                : "Magic Context refused a request over the model's context window.",
+        );
     };
     const withContextHold = (
         draft: SessionContext,
@@ -4612,6 +5001,7 @@ async function setupContext(
             const anchor =
                 compactionOff || hiddenChild ? undefined : generateReplayAnchor(draft.messages);
             beginServedRequest(draft.sessionID);
+            const fitGenerationAtStart = fitCatalogGeneration;
             let returned = false;
             let outcome: Awaited<ReturnType<typeof runManagedContext>>;
             try {
@@ -4641,14 +5031,18 @@ async function setupContext(
                     returned = true;
                     return;
                 }
-                if (!compactionOff) await refuseOversizedCheckpoint(draft);
+                if (!compactionOff)
+                    await refuseOversizedRequest(draft, {
+                        managedContext: outcome === "managed" && !hiddenChild,
+                        fitGenerationAtStart,
+                    });
                 if (
                     !deletedSessions.has(draft.sessionID) &&
                     admissionRebuildPasses.has(draft.sessionID)
                 ) {
                     await nativeFoldReplay?.commitLegacyUpgrade(draft.sessionID, true);
                     await nativeFoldReplay?.commitEditedAdmission(draft.sessionID);
-                    if (db && hostFoldIdle) {
+                    if (db && hostFoldIdle && !isDisposed()) {
                         const meta = getOrCreateSessionMeta(db, draft.sessionID);
                         // Timers do not survive reloads. Recover an expired window
                         // only after the shared transform has actually rebuilt the
@@ -4701,6 +5095,9 @@ async function setupContext(
                 checkpointPassPermissions.delete(draft.sessionID);
                 foldedInstructionIDs.delete(draft.sessionID);
                 finishServedRequest(draft, returned);
+                finishTokenCountSidecar(
+                    returned && !pass.refused && !deletedSessions.has(draft.sessionID),
+                );
             }
             if (pass.servedInstructionIDs && !deletedSessions.has(draft.sessionID)) {
                 const served = pass.servedInstructionIDs;
@@ -4748,7 +5145,12 @@ async function setupContext(
             ) {
                 const saved = { ...draft };
                 refusalPass.freeze(`${saved.model.providerID}/${saved.model.id}`, () =>
-                    estimateFrozenRequestInputTokens(checkpointRequestSizingInput(saved)),
+                    estimateFrozenRequestInputTokens(
+                        requestSizingInput(
+                            saved,
+                            applyImageBudget ? budgetedDraft(saved).messages : undefined,
+                        ),
+                    ),
                 );
             }
         }),
@@ -4757,7 +5159,7 @@ async function setupContext(
         const managed = !compactionOff && !deletedSessions.has(draft.sessionID);
         // The replay anchor describes the host's original history. Strip after
         // matching it so notices appended to the tail cannot reach the provider.
-        if (managed) generateReplay.apply(draft);
+        const replayed = managed && generateReplay.apply(draft);
         try {
             await dropRequestStorageNotices(draft);
         } catch (error) {
@@ -4767,7 +5169,8 @@ async function setupContext(
                 error,
             );
         }
-        if (managed) await refuseOversizedCheckpoint(draft);
+        if (managed)
+            await refuseOversizedRequest(draft, { generate: true, generateReplay: replayed });
     });
     // Warm eagerly for cold sidebar/status reads; a failed startup warm releases
     // its latch and the context hook above retries after the host catalog settles.
@@ -4969,6 +5372,12 @@ async function setupContext(
                 .catch((error) => log("[magic-context] v2 RPC server failed to start", error));
         }, 0),
     );
+    if (!storageOpenedAtBoot) {
+        stopStorageRecovery = startV2StorageRecovery(storage, shutdownSignal, (database) => {
+            db = database;
+            void recoverHiddenWork(database);
+        });
+    }
 }
 
 import {

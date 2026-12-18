@@ -10,7 +10,7 @@ import {
     resolveDecisionCalibration,
 } from "./decision-calibration";
 import {
-    createTokenCountMemo,
+    estimateMemoizedSessionTokens,
     estimateTokens,
     hasTokenizerForFit,
     tokenCountUsesByteBound,
@@ -20,6 +20,7 @@ import { UNKNOWN_FIT_RATIO } from "./tokenizer-calibration";
 import {
     hasCountableParts,
     type MessageTokenEstimate,
+    openCode2ThinkingPayload,
     serializedWireText,
     visitWireContent,
     wireContentBytes,
@@ -66,12 +67,10 @@ export function describeFinalWireTail(messages: readonly MessageLike[]): string 
         .join(", ")}]`;
 }
 
-const wireTextTokens = createTokenCountMemo(100_000, 128 * 1024 * 1024);
-
 function serializedTokens(value: unknown, bounded = false): number {
     const serialized = serializedWireText(value);
     if (bounded && tokenCountUsesByteBound(serialized)) return Buffer.byteLength(serialized);
-    return serialized ? wireTextTokens(serialized) : 0;
+    return serialized ? estimateMemoizedSessionTokens(serialized) : 0;
 }
 
 /** Count the token-bearing fields in the message representation sent to OpenCode. */
@@ -349,13 +348,18 @@ export function opaqueThinkingFallbackSteps(messages: readonly MessageLike[]): n
                     signature?: string;
                     metadata?: { anthropic?: { signature?: string; redactedData?: string } };
                 };
+                const nativeThinking =
+                    p.type === "reasoning" ? openCode2ThinkingPayload(part) : undefined;
                 return (
                     !p.ignored &&
                     (p.type === "redacted_thinking" ||
                         (p.type === "reasoning" &&
                             (p.redacted ||
                                 p.metadata?.anthropic?.redactedData ||
-                                (!p.text && p.metadata?.anthropic?.signature))) ||
+                                nativeThinking === "redacted" ||
+                                (!p.text &&
+                                    (p.metadata?.anthropic?.signature ||
+                                        nativeThinking === "signature")))) ||
                         (p.type === "thinking" && (p.redacted || (!p.thinking && p.signature))))
                 );
             })
@@ -485,6 +489,7 @@ export function estimateFrozenRequestInputTokens(
 
 export function estimateFinalWireInputTokens(
     input: FinalWireTokenEstimateInput,
+    messageTokenOverhead?: MessageTokenEstimate,
 ): FinalWireTokenEstimate {
     const messageTokens = input.messages.reduce<MessageTokenEstimate>(
         (total, message) => {
@@ -493,7 +498,10 @@ export function estimateFinalWireInputTokens(
             total.toolCall += next.toolCall;
             return total;
         },
-        { conversation: 0, toolCall: 0 },
+        {
+            conversation: messageTokenOverhead?.conversation ?? 0,
+            toolCall: messageTokenOverhead?.toolCall ?? 0,
+        },
     );
     const measuredToolDefinitions =
         input.toolDefinitionTokens ??

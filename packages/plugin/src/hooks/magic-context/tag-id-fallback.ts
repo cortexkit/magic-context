@@ -1,6 +1,10 @@
 import type { ContextDatabase } from "../../features/magic-context/storage";
 import { updateTagMessageId } from "../../features/magic-context/storage";
-import type { Tagger } from "../../features/magic-context/tagger";
+import {
+    type TagAssignmentEdit,
+    TagAssignmentMap,
+    type Tagger,
+} from "../../features/magic-context/tagger";
 
 type TaggableContentType = "message" | "file";
 
@@ -10,7 +14,10 @@ interface ScopedAssignment {
     partIndex: number;
 }
 
-type ScopedAssignments = Record<TaggableContentType, ScopedAssignment[]>;
+interface AssignmentGroup {
+    entries: Map<string, ScopedAssignment>;
+    sorted?: ScopedAssignment[];
+}
 
 interface ParsedContentId {
     messageId: string;
@@ -19,6 +26,7 @@ interface ParsedContentId {
 }
 
 export interface ExistingTagResolver {
+    close(): void;
     resolve: (
         messageId: string,
         type: TaggableContentType,
@@ -39,26 +47,59 @@ function parseScopedContentId(contentId: string): ParsedContentId | null {
     };
 }
 
-function createScopedAssignments(
-    assignments: ReadonlyMap<string, number>,
-): Map<string, ScopedAssignments> {
-    const scoped = new Map<string, ScopedAssignments>();
+class ScopedAssignments {
+    private readonly groups = new Map<
+        string,
+        Partial<Record<TaggableContentType, AssignmentGroup>>
+    >();
 
-    for (const [contentId, tagNumber] of assignments) {
+    constructor(assignments: ReadonlyMap<string, number>) {
+        for (const [key, tag] of assignments) this.apply({ key, tag });
+    }
+
+    apply(edit: TagAssignmentEdit): void {
+        const contentId = edit.key;
+        if (contentId === undefined) {
+            this.groups.clear();
+            return;
+        }
         const parsed = parseScopedContentId(contentId);
-        if (!parsed) continue;
-
-        const entry = scoped.get(parsed.messageId) ?? { message: [], file: [] };
-        entry[parsed.type].push({ tagNumber, contentId, partIndex: parsed.partIndex });
-        scoped.set(parsed.messageId, entry);
+        if (!parsed) return;
+        let owner = this.groups.get(parsed.messageId);
+        if (!owner) {
+            if (edit.tag === undefined) return;
+            owner = {};
+            this.groups.set(parsed.messageId, owner);
+        }
+        let group = owner[parsed.type];
+        if (!group) {
+            if (edit.tag === undefined) return;
+            group = { entries: new Map() };
+            owner[parsed.type] = group;
+        }
+        if (edit.tag === undefined) group.entries.delete(contentId);
+        else
+            group.entries.set(contentId, {
+                tagNumber: edit.tag,
+                contentId,
+                partIndex: parsed.partIndex,
+            });
+        group.sorted = undefined;
     }
 
-    for (const entry of scoped.values()) {
-        entry.message.sort((left, right) => left.partIndex - right.partIndex);
-        entry.file.sort((left, right) => left.partIndex - right.partIndex);
+    at(
+        messageId: string,
+        type: TaggableContentType,
+        ordinal: number,
+    ): ScopedAssignment | undefined {
+        const group = this.groups.get(messageId)?.[type];
+        if (!group || ordinal >= group.entries.size) return undefined;
+        // A stable sort keeps map insertion order for legacy IDs such as p01 and p1.
+        group.sorted ??= [...group.entries.values()].sort(
+            (left, right) => left.partIndex - right.partIndex,
+        );
+        return group.sorted[ordinal];
     }
-
-    return scoped;
 }
 
 export function createExistingTagResolver(
@@ -68,7 +109,9 @@ export function createExistingTagResolver(
 ): ExistingTagResolver {
     const assignments = tagger.getAssignments(sessionId);
     let cachedAssignmentSize = -1;
-    let cachedScopedAssignments: Map<string, ScopedAssignments> | null = null;
+    let cachedScopedAssignments: ScopedAssignments | undefined;
+    const edits: TagAssignmentEdit[] = [];
+    const record = (edit: TagAssignmentEdit) => edits.push(edit);
     const usedTagNumbers = new Set<number>();
     // Content ids of parts this pass has already resolved. Each one is the live
     // identity of a part whose tag is already decided (an exact hit, a fallback
@@ -76,9 +119,20 @@ export function createExistingTagResolver(
     // binding must never be offered as the fallback for a later part.
     const claimedContentIds = new Set<string>();
 
-    function getScopedAssignments(): Map<string, ScopedAssignments> {
-        if (!cachedScopedAssignments || cachedAssignmentSize !== assignments.size) {
-            cachedScopedAssignments = createScopedAssignments(assignments);
+    function getScopedAssignments(): ScopedAssignments {
+        if (!cachedScopedAssignments) {
+            cachedScopedAssignments = new ScopedAssignments(assignments);
+            if (assignments instanceof TagAssignmentMap) assignments.listeners.add(record);
+            cachedAssignmentSize = assignments.size;
+        } else if (cachedAssignmentSize !== assignments.size) {
+            // Same-size rebinds update exact lookup without shifting ordinal
+            // candidates. Refresh those candidates when the assignment count changes.
+            if (assignments instanceof TagAssignmentMap) {
+                for (const edit of edits) cachedScopedAssignments.apply(edit);
+                edits.length = 0;
+            } else {
+                cachedScopedAssignments = new ScopedAssignments(assignments);
+            }
             cachedAssignmentSize = assignments.size;
         }
 
@@ -86,6 +140,9 @@ export function createExistingTagResolver(
     }
 
     return {
+        close() {
+            if (assignments instanceof TagAssignmentMap) assignments.listeners.delete(record);
+        },
         resolve(messageId, type, currentContentId, ordinal, options) {
             const accept = options?.accept ?? (() => true);
             claimedContentIds.add(currentContentId);
@@ -95,12 +152,9 @@ export function createExistingTagResolver(
                 return exactTagId;
             }
 
-            const fallback = getScopedAssignments().get(messageId)?.[type][ordinal];
-            // The scoped view is rebuilt whenever the assignment count changes, so a
-            // rebuild in the middle of a pass also lists tags the caller allocated
-            // earlier in this same pass, which usedTagNumbers never saw. Skipping
-            // candidates bound to a part already claimed this pass keeps a tag that
-            // is already on another part from being handed out twice.
+            const fallback = getScopedAssignments().at(messageId, type, ordinal);
+            // The scoped view can include newly allocated tags that were not yet
+            // added to usedTagNumbers. A claimed part already owns its tag.
             if (
                 !fallback ||
                 usedTagNumbers.has(fallback.tagNumber) ||

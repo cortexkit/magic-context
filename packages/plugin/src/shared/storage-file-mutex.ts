@@ -99,8 +99,12 @@ export function withStorageFileMutex<T>(directory: string, work: () => T, timeou
     const peers = (): [string, Ticket | null][] => {
         const found: [string, Ticket | null][] = [];
         for (const other of readdirSync(directory)) {
-            if (other === name || !/^\d+-[\da-f-]+\.lock$/.test(other)) continue;
-            const pid = Number(other.split("-")[0]);
+            const match = /^((\d+)-[\da-f-]+\.lock)(?:\.\2\.[\da-f]{12}\.tmp)?$/.exec(other);
+            if (!match) continue;
+            const [, ticketName, owner] = match;
+            if (!ticketName || ticketName === name) continue;
+            const temporary = other !== ticketName;
+            const pid = Number(owner);
             const otherPath = join(directory, other);
             let value: Ticket | null = null;
             try {
@@ -110,7 +114,7 @@ export function withStorageFileMutex<T>(directory: string, work: () => T, timeou
                     Number.isSafeInteger(parsed.number) &&
                     parsed.number >= 0 &&
                     (parsed.birth === null || typeof parsed.birth === "string") &&
-                    parsed.checksum === ticketChecksum(other, parsed)
+                    parsed.checksum === ticketChecksum(ticketName, parsed)
                 )
                     value = parsed;
             } catch (error) {
@@ -122,10 +126,18 @@ export function withStorageFileMutex<T>(directory: string, work: () => T, timeou
                 alive === "dead" ||
                 (actualBirth !== null && value?.birth && actualBirth !== value.birth)
             ) {
-                rmSync(otherPath, { force: true });
+                try {
+                    rmSync(otherPath, { force: true });
+                } catch (error) {
+                    if (!temporary) throw error;
+                    log(
+                        `[magic-context] storage mutex could not remove a dead writer's temporary ticket ${otherPath}: ${String(error)}`,
+                    );
+                }
                 continue;
             }
-            found.push([other, value]);
+            // Until it is renamed to the lock filename, a temp file is not a contender.
+            if (!temporary) found.push([other, value]);
         }
         return found;
     };

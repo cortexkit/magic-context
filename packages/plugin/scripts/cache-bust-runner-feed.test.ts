@@ -30,6 +30,21 @@ test("decodes authoritative pages, open harness ids and tolerant members", () =>
     expect(() => decodeRunnerFeedPage(fixture("read/reply-page.json"))).toThrow();
 });
 
+test("keeps open estimate names and ignores malformed optional estimates", () => {
+    const row = runnerFeedRow.parse(fixture("tolerant/row-unknown-member.json"));
+    const estimates = ["input", "cache_read", "future_counter"];
+    const malformed = ["input", ["input", 7], null, { input: true }];
+    const { rows } = decodeRunnerFeedPage({
+        result: {
+            rows: [estimates, ...malformed].map((estimated) => ({ ...row, estimated })),
+            through: row.cursor,
+        },
+    });
+    expect(rows[0]?.estimated).toEqual(estimates);
+    expect(rows.slice(1)).toEqual(malformed.map(() => row));
+    expect(runnerFeedRow.parse({ ...row, estimated: ["input", 7] })).toEqual(row);
+});
+
 test("source uses managed call identity, opaque cursors, and preserves refusal codes", async () => {
     const calls: unknown[][] = [];
     const source = new AstrocyteRunnerMeterSource(async () => ({

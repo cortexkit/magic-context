@@ -38,7 +38,10 @@ export type { PersistedTrailingBlankDecision } from "./storage-replay-document";
 import type { ContextUsage } from "./types";
 
 const emergencyRecoveryArmedSessions = new Set<string>();
-const emergencyRecoveryArmedAtBySession = new Map<string, number>();
+const emergencyRecoveryArmBySession = new Map<
+    string,
+    { at: number; imageBudgetRefusal?: { modelKey: string | null; inputTokens: number } }
+>();
 const providerOverflowReconfirmedSessions = new Set<string>();
 const providerOverflowKnownLimitSessions = new Set<string>();
 
@@ -58,12 +61,22 @@ export function isProviderOverflowFailClosedProven(sessionId: string): boolean {
 }
 
 export function getEmergencyRecoveryArmedAt(sessionId: string): number | null {
-    return emergencyRecoveryArmedAtBySession.get(sessionId) ?? null;
+    return emergencyRecoveryArmBySession.get(sessionId)?.at ?? null;
+}
+
+export function getImageBudgetRefusedInput(
+    sessionId: string,
+    modelKey?: string,
+): number | undefined {
+    const refusal = emergencyRecoveryArmBySession.get(sessionId)?.imageBudgetRefusal;
+    return refusal?.modelKey === normalizeDetectedLimitModelKey(modelKey)
+        ? refusal?.inputTokens
+        : undefined;
 }
 
 export function resetEmergencyRecoveryRegistryForTest(): void {
     emergencyRecoveryArmedSessions.clear();
-    emergencyRecoveryArmedAtBySession.clear();
+    emergencyRecoveryArmBySession.clear();
     providerOverflowReconfirmedSessions.clear();
     providerOverflowKnownLimitSessions.clear();
 }
@@ -2175,7 +2188,8 @@ export function clearHistorianFailureState(db: Database, sessionId: string): voi
 export type EmergencyRecoveryOrigin =
     | "provider_overflow"
     | "proactive_model_shrink"
-    | "history_boundary_over_window";
+    | "history_boundary_over_window"
+    | "image_budget_over_window";
 
 export interface PersistedOverflowState {
     /** Provider-reported context limit from the overflow error; 0 means none detected. */
@@ -2199,7 +2213,8 @@ function normalizeDetectedLimitModelKey(modelKey: string | null | undefined): st
 function normalizeEmergencyRecoveryOrigin(value: unknown): EmergencyRecoveryOrigin | null {
     return value === "provider_overflow" ||
         value === "proactive_model_shrink" ||
-        value === "history_boundary_over_window"
+        value === "history_boundary_over_window" ||
+        value === "image_budget_over_window"
         ? value
         : null;
 }
@@ -2339,7 +2354,18 @@ export function recordOverflowDetected(
 ): void {
     // Arm before the durable write so an unreadable or failed write remains fail-closed.
     emergencyRecoveryArmedSessions.add(sessionId);
-    emergencyRecoveryArmedAtBySession.set(sessionId, Date.now());
+    emergencyRecoveryArmBySession.set(sessionId, {
+        at: Date.now(),
+        // A rejected local count is not a provider usage sample. Keep it only
+        // with the latch, so clearing recovery restores the previous reading.
+        imageBudgetRefusal:
+            origin === "image_budget_over_window" && reportedInputTokens !== undefined
+                ? {
+                      modelKey: normalizeDetectedLimitModelKey(modelKey),
+                      inputTokens: reportedInputTokens,
+                  }
+                : undefined,
+    });
     if (origin === "provider_overflow" && typeof reportedLimit === "number" && reportedLimit > 0) {
         providerOverflowKnownLimitSessions.add(sessionId);
     }
@@ -2436,7 +2462,7 @@ export function clearEmergencyRecovery(db: Database, sessionId: string): void {
     }).immediate();
     // Clear only after the durable clear succeeds.
     emergencyRecoveryArmedSessions.delete(sessionId);
-    emergencyRecoveryArmedAtBySession.delete(sessionId);
+    emergencyRecoveryArmBySession.delete(sessionId);
     providerOverflowReconfirmedSessions.delete(sessionId);
     providerOverflowKnownLimitSessions.delete(sessionId);
 }

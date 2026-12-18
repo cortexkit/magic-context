@@ -75,6 +75,9 @@ test("a hidden row edited in place expires cold fold provenance and rebuilds onc
 
 const changedCatalog = "The Code Mode tool catalog has changed.";
 const replacementCatalog = `${changedCatalog} This catalog supersedes the previous Code Mode tool catalog.`;
+const packedChangedCatalog = "Code Mode catalog updated.";
+const packedNamespaceUpdate = "Added or updated namespaces (replaces any earlier entry):";
+const packedNamespaceRemoval = "Namespaces no longer available (do not call):";
 const hostUsesCatalogDeltas = (version: string) => Number(/^opencode v2\.(\d+)\./.exec(version)?.[1]) >= 3;
 
 test("a rebuild retires superseding instruction catalogs without dropping deltas or changing defer replay", async () => {
@@ -140,8 +143,11 @@ test("a rebuild retires superseding instruction catalogs without dropping deltas
         // OpenCode 2.3+ sends a shorter catalog delta when it can, even if the
         // catalog is partial. A delta does not supersede the full earlier catalog.
         const deltas = hostUsesCatalogDeltas(spawnSync(CLI, ["--version"], { encoding: "utf8", env: fixture.env }).stdout);
+        const deltaPrefix = Bun.semver.satisfies(host.version, ">=2.6.0")
+            ? `${packedChangedCatalog}\n\n${packedNamespaceUpdate}`
+            : `${changedCatalog}\n\nNew tools are available:`;
         for (const row of catalogs) {
-            expect(JSON.parse(row.data).text).toStartWith(deltas ? `${changedCatalog}\n\nNew tools are available:` : replacementCatalog);
+            expect(JSON.parse(row.data).text).toStartWith(deltas ? deltaPrefix : replacementCatalog);
         }
         const incoming = JSON.parse(readFileSync(observed, "utf8")) as Array<{ id?: string; content: unknown }>;
         const incomingCatalogs = incoming.filter(message => wire(message.content).includes("CATALOG_"));
@@ -300,13 +306,17 @@ test(`MCP catalog replay keeps the newest restatement or the ordered deltas acro
         const wire = (value: unknown) => JSON.stringify(value, (key, item) => key === "cache_control" ? undefined : item);
         const hostVersion = spawnSync(CLI, ["--version"], { encoding: "utf8", env: fixture.env }).stdout.trim();
         const deltas = hostUsesCatalogDeltas(hostVersion);
+        const packedCatalog = Bun.semver.satisfies(host.version, ">=2.6.0");
+        const deltaHeader = packedCatalog ? packedChangedCatalog : changedCatalog;
+        const removalHeading = packedCatalog ? packedNamespaceRemoval : "The following tool namespaces are no longer available";
+        const additionHeading = packedCatalog ? packedNamespaceUpdate : "New tools are available:";
         const catalogShowsNamespaceCounts = Bun.semver.satisfies(host.version, ">=2.4.5");
         const served: Record<string, number> = {};
         const updates: Record<string, string[]> = {};
         const record = (key: string, request: { body: { input?: unknown } }) => {
             const input = request.body.input as Array<{ role?: string; content?: string }>;
             if (deltas) updates[key] = input
-                .filter(({ role, content }) => role === "developer" && typeof content === "string" && content.startsWith(changedCatalog))
+                .filter(({ role, content }) => role === "developer" && typeof content === "string" && content.startsWith(deltaHeader))
                 .map(({ content }) => content!);
             served[key] = deltas ? updates[key]!.length : wire(input).split(replacementCatalog).length - 1;
         };
@@ -384,7 +394,7 @@ test(`MCP catalog replay keeps the newest restatement or the ordered deltas acro
         for (const [index, row] of rows.entries()) {
             expect(row.metadata?.instructionSources).toEqual(["core/codemode", "core/mcp-guidance"]);
             expect(row.text).toStartWith(deltas
-                ? `${changedCatalog}\n\n${index % 2 === 0 ? "The following tool namespaces are no longer available" : "New tools are available:"}`
+                ? `${deltaHeader}\n\n${index % 2 === 0 ? removalHeading : additionHeading}`
                 : `${replacementCatalog}\n\n# Code Mode\n`);
             expect(row.text.slice(row.text.lastIndexOf("\n\n") + 2)).toStartWith(index % 2 === 0
                 ? "Instructions for the following MCP servers are no longer available: toggle."
@@ -417,15 +427,21 @@ test(`MCP catalog replay keeps the newest restatement or the ordered deltas acro
             if (deltas) expect(updates[key]).toEqual([]);
             else expect(served[key]).toBe(0);
             const body = wire(request.body);
-            for (const notice of [changedCatalog, replacementCatalog,
+            for (const notice of [deltaHeader, replacementCatalog,
                 "Instructions for the following MCP servers are no longer available",
                 "New MCP server instructions are available in addition to those previously listed",
-                "New tools are available:", "The following tool namespaces are no longer available"])
+                additionHeading, removalHeading])
                 expect(body).not.toContain(notice);
             expect(body).toContain("# Code Mode");
             expect(body).toContain("STABLE_SERVER_GUIDANCE");
             // Starting in OpenCode 2.4.5, the catalog lists each fixture server and its tool count instead of expanding its tools inline.
-            if (catalogShowsNamespaceCounts) {
+            const developer = (request.body.input as Array<{ role?: string; content?: string }>)
+                .filter(({ role }) => role === "developer").map(({ content }) => content).join("\n");
+            const packedToggleListed = /^- toggle(?:$| \/\/ | \(more: search\))/m.test(developer);
+            if (packedCatalog) {
+                expect(developer).toMatch(/^- stable(?:$| \/\/ | \(more: search\))/m);
+                expect(packedToggleListed).toBe(endConnected);
+            } else if (catalogShowsNamespaceCounts) {
                 expect(body).toContain("- stable (60 tools, none shown)");
                 expect(body.includes("- toggle (1 tool, none shown)")).toBe(endConnected);
             } else {
@@ -434,7 +450,8 @@ test(`MCP catalog replay keeps the newest restatement or the ordered deltas acro
             // The catalog lists the toggle server's tool: with its description
             // on hosts that show it, as a namespace entry where the catalog is
             // partial ("- toggle (1 tool, none shown)" on 2.4.3).
-            const toggleTool = body.includes("Probe the toggling fixture server") || body.includes("- toggle (");
+            const toggleTool = packedCatalog ? packedToggleListed
+                : body.includes("Probe the toggling fixture server") || body.includes("- toggle (");
             if (endConnected) {
                 expect(body).toContain("TOGGLE_SERVER_GUIDANCE");
                 expect(toggleTool).toBe(true);

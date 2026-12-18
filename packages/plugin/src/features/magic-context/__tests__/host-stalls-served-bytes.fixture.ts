@@ -196,6 +196,7 @@ if (mode === "compare") {
             probe: async () => db,
             require: () => db,
             reason: () => null,
+            retrySoon: () => false,
         });
         const store = new Database(process.env.OPENCODE_DB);
         store.exec(

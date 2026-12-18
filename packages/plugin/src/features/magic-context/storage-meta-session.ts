@@ -19,6 +19,7 @@ import {
     resolveIsSubagentFromOpenCode2Db,
     resolveIsSubagentFromOpenCodeDb,
 } from "./resolve-subagent-fallback";
+import type { SessionCalibrationSnapshot } from "./session-decision-calibration";
 import {
     getPendingPiCompactionMarkerState,
     logPiCompactionMarkerClear,
@@ -43,6 +44,7 @@ import {
     writeSessionRenderCache,
 } from "./storage-session-cache";
 import { deleteSessionScopedRows } from "./storage-session-tables";
+import { removeTokenCountSidecar } from "./token-count-sidecar";
 import type { SessionMeta } from "./types";
 
 const SESSION_META_FALLBACK_SELECTS: Partial<
@@ -88,9 +90,12 @@ const SESSION_META_FALLBACK_SELECTS: Partial<
 // before any getOrCreateSessionMeta call — so the projection never changes
 // after init and is safe to cache per Database (same pattern as the prepared-
 // statement WeakMaps in compartment-storage.ts).
-const sessionMetaSelectColumnsCache = new WeakMap<Database, string>();
+const sessionMetaSelectColumnsCache = new WeakMap<
+    Database,
+    { metadata: string; withCalibration: string }
+>();
 
-function getSessionMetaSelectColumns(db: Database): string {
+function getSessionMetaSelectColumns(db: Database) {
     const cached = sessionMetaSelectColumnsCache.get(db);
     if (cached !== undefined) return cached;
     const existingColumns = new Set(
@@ -112,28 +117,53 @@ function getSessionMetaSelectColumns(db: Database): string {
         getTableColumnNames(db, "compartments").has("end_block_index")
     )
         columns.push(`${CACHED_TRIM_PARTIAL_SQL} AS cached_trim_partial`);
-    const projection = columns.join(", ");
+    const metadata = columns.join(", ");
+    const calibration = existingColumns.has("deferred_execute_state")
+        ? "deferred_execute_state"
+        : "NULL AS deferred_execute_state";
+    const projection = { metadata, withCalibration: `${metadata}, ${calibration}` };
     sessionMetaSelectColumnsCache.set(db, projection);
     return projection;
 }
 
+type CaptureCalibration = (snapshot: SessionCalibrationSnapshot) => void;
+
 // The projection is fixed per connection, and since migration 103 it reads each cached
 // payload through a subquery; compiling that statement again on every read cost more
-// than running it.
-const sessionMetaSelectStatements = new WeakMap<Database, Statement>();
+// than running it. Writer admission also selects the frozen calibration, so each
+// connection keeps one statement per projection.
+const sessionMetaSelectStatements = new WeakMap<
+    Database,
+    { metadata?: Statement; withCalibration?: Statement }
+>();
 
-function findSessionMeta(db: Database, sessionId: string): SessionMeta | undefined {
-    let statement = sessionMetaSelectStatements.get(db);
+function findSessionMeta(
+    db: Database,
+    sessionId: string,
+    captureCalibration?: CaptureCalibration,
+): SessionMeta | undefined {
+    const variant = captureCalibration ? "withCalibration" : "metadata";
+    let statements = sessionMetaSelectStatements.get(db);
+    if (!statements) {
+        statements = {};
+        sessionMetaSelectStatements.set(db, statements);
+    }
+    let statement = statements[variant];
     if (!statement) {
         statement = prepareCachedStatement(
             db,
-            `SELECT ${getSessionMetaSelectColumns(db)} FROM session_meta WHERE session_id = ?`,
+            `SELECT ${getSessionMetaSelectColumns(db)[variant]} FROM session_meta WHERE session_id = ?`,
         );
-        sessionMetaSelectStatements.set(db, statement);
+        statements[variant] = statement;
     }
     const result = statement.get(sessionId);
 
-    return isSessionMetaRow(result) ? toSessionMeta(result) : undefined;
+    const row = isSessionMetaRow(result) ? result : undefined;
+    captureCalibration?.({
+        model_key: row?.cached_m0_model_key || row?.last_observed_model_key || null,
+        deferred_execute_state: row?.deferred_execute_state ?? null,
+    });
+    return row ? toSessionMeta(row) : undefined;
 }
 
 /**
@@ -155,9 +185,10 @@ const PARENT_READ_COOLDOWN_MS = 30_000;
 export function getOrCreateSessionMeta(
     db: Database,
     sessionId: string,
+    captureCalibration?: CaptureCalibration,
     harness: HarnessId = getHarness(),
 ): SessionMeta {
-    const existing = findSessionMeta(db, sessionId);
+    const existing = findSessionMeta(db, sessionId, captureCalibration);
     if (existing) {
         if (harness !== "opencode2") return existing;
         const row = db
@@ -453,7 +484,10 @@ export function clearSession(
                 .immediate(),
         ),
     );
-    if (eligibleSessions > 0) clearLkgRecoveryFence(sessionId);
+    if (eligibleSessions > 0) {
+        clearLkgRecoveryFence(sessionId);
+        removeTokenCountSidecar(sessionId);
+    }
     if (clearedMarker) logPiCompactionMarkerClear(sessionId, clearedMarker, "session-reset");
     clearUnpublishedAutoSearchNoHints(sessionId);
     logSlowWriteTransaction("clear-session", transactionStartedAt);

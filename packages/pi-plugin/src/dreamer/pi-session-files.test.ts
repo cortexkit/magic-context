@@ -10,6 +10,7 @@ import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import { join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
+import { DreamerConfigSchema } from "@magic-context/core/config/schema/magic-context";
 import { readRetrospectiveScanWindow } from "@magic-context/core/features/magic-context/dreamer/retrospective-raw-provider";
 import { runMigrations } from "@magic-context/core/features/magic-context/migrations";
 import {
@@ -18,6 +19,7 @@ import {
 } from "@magic-context/core/features/magic-context/session-activity";
 import { runSessionProjectBackfill } from "@magic-context/core/features/magic-context/session-project-backfill";
 import { initializeDatabase } from "@magic-context/core/features/magic-context/storage-db";
+import { updateSessionMeta } from "@magic-context/core/features/magic-context/storage-meta-session";
 import {
 	_resetHarnessForTesting,
 	setHarness,
@@ -25,6 +27,7 @@ import {
 import * as logger from "@magic-context/core/shared/logger";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
+import { __test, registerPiDreamerProject, runPiDreamForProject } from ".";
 import {
 	clearCachedModule,
 	defaultLoaders,
@@ -65,6 +68,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	__test.reset();
 	homedirSpy.mockRestore();
 	clearCachedModule();
 	defaultLoaders.splice(0, defaultLoaders.length, ...originalLoaders);
@@ -82,12 +86,26 @@ function writeSession(
 	sessionId = id,
 	start = createdAt,
 ) {
-	const timestamp = new Date(start).toISOString();
-	const dir = join(
-		agentDir,
-		"sessions",
-		`--${cwd.replace(/^\//, "").replaceAll("/", "-")}--`,
+	return writeSessionInDirectory(
+		join(
+			agentDir,
+			"sessions",
+			`--${cwd.replace(/^\//, "").replaceAll("/", "-")}--`,
+		),
+		cwd,
+		sessionId,
+		start,
 	);
+}
+
+function writeSessionInDirectory(
+	dir: string,
+	cwd = project,
+	sessionId = id,
+	start = createdAt,
+	feedback = "please correct that",
+) {
+	const timestamp = new Date(start).toISOString();
 	mkdirSync(dir, { recursive: true });
 	const path = join(
 		dir,
@@ -99,7 +117,7 @@ function writeSession(
 			[
 				["user", "first request"],
 				["assistant", "reply"],
-				["user", "please correct that"],
+				["user", feedback],
 			] as const
 		).map(([role, text], index) => ({
 			type: "message",
@@ -189,6 +207,188 @@ test("Pi primer history reads a nested session without the SDK", async () => {
 	expect(provider?.readMessagePage?.(0, 1, 1)[0]?.parts).toEqual([
 		{ type: "text", text: "first request" },
 	]);
+});
+
+test("Pi uses native nested history when its SDK is available and there is no override", async () => {
+	const agentDir = join(home, "native-agent");
+	const { path } = writeSession(agentDir);
+	defaultLoaders.unshift({
+		name: "fixture SDK",
+		load: async () => ({ getAgentDir: () => agentDir }),
+	});
+	const provider = new PiRetrospectiveRawProvider({ projectCwd: project });
+	expect(await provider.listProjectSessions("project")).toMatchObject([
+		{ path },
+	]);
+});
+
+test.each([
+	true,
+	false,
+])("Pi scans only the explicit flat root with SDK available: %s", async (withSdk) => {
+	const agentDir = join(home, "agent");
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	if (withSdk) {
+		defaultLoaders.unshift({
+			name: "fixture SDK",
+			load: async () => ({ getAgentDir: () => agentDir }),
+		});
+	}
+	const custom = join(home, "flat");
+	process.env.PI_CODING_AGENT_SESSION_DIR = custom;
+	writeSession(agentDir);
+	const { path } = writeSessionInDirectory(
+		custom,
+		project,
+		id,
+		createdAt,
+		"custom feedback",
+	);
+	writeSessionInDirectory(custom, join(home, "foreign"), "foreign-id");
+	const provider = new PiRetrospectiveRawProvider({ projectCwd: project });
+	expect(await provider.listProjectSessions("project")).toMatchObject([
+		{ path },
+	]);
+	expect(
+		(await provider.readUserMessagesSince(id, createdAt, 10)).messages.at(-1),
+	).toMatchObject({
+		text: "custom feedback",
+		followsAssistantReply: true,
+	});
+});
+
+test("Pi ignores nested history when the explicit directory is missing and reports it once", async () => {
+	writeSession(join(home, ".pi", "agent"));
+	process.env.PI_CODING_AGENT_SESSION_DIR = join(home, "missing");
+	const log = spyOn(logger, "log");
+	try {
+		const provider = new PiRetrospectiveRawProvider({ projectCwd: project });
+		const first = await provider.listProjectSessions("project");
+		const second = await provider.listProjectSessions("project");
+		const primer = await createPiPrimerRawProviderFactory()(id);
+		expect([first, second, primer]).toEqual([[], [], null]);
+		const diagnostics = log.mock.calls.filter(([message]) =>
+			message.includes("explicit Pi session directory"),
+		);
+		expect(diagnostics).toHaveLength(1);
+		expect(JSON.stringify(diagnostics)).not.toContain(home);
+	} finally {
+		log.mockRestore();
+	}
+});
+
+test("Pi primer lookup reads a custom-only session and not the native copy of a colliding ID", async () => {
+	const custom = join(home, "flat");
+	process.env.PI_CODING_AGENT_SESSION_DIR = custom;
+	writeSession(join(home, ".pi", "agent"));
+	for (const sessionId of [id, "custom-only"]) {
+		writeSessionInDirectory(
+			custom,
+			project,
+			sessionId,
+			createdAt,
+			"custom primer source",
+		);
+	}
+	for (const sessionId of ["custom-only", id]) {
+		const provider = await createPiPrimerRawProviderFactory()(sessionId);
+		expect(provider?.readMessagePage?.(0, 3, 3).at(-1)?.parts).toEqual([
+			{ type: "text", text: "custom primer source" },
+		]);
+	}
+});
+
+test("Pi retrospective excludes registered helpers even with recent activity", async () => {
+	const custom = join(home, "flat");
+	const { path } = writeSessionInDirectory(custom);
+	writeSessionInDirectory(custom, project, "helper-id");
+	const db = createDatabase();
+	try {
+		updateSessionMeta(db, "helper-id", { isSubagent: true });
+		advanceSessionActivity(db, "helper-id", createdAt + 3);
+		advanceSessionActivity(db, id, createdAt + 3);
+		const provider = new PiRetrospectiveRawProvider({
+			projectCwd: project,
+			contextDb: db,
+			sessionDir: custom,
+		});
+		expect(await provider.listProjectSessions("project")).toMatchObject([
+			{ path },
+		]);
+	} finally {
+		db.close();
+	}
+});
+
+test("Pi scheduled and manual dreamers both read the host's custom root instead of the environment root", async () => {
+	const start = Date.now() - 1000;
+	const custom = join(home, "host-flat");
+	const { path } = writeSessionInDirectory(
+		custom,
+		project,
+		id,
+		start,
+		"feedback from host directory",
+	);
+	process.env.PI_CODING_AGENT_SESSION_DIR = join(home, "env-flat");
+	writeSessionInDirectory(
+		process.env.PI_CODING_AGENT_SESSION_DIR,
+		project,
+		id,
+		start,
+		"feedback from environment directory",
+	);
+	const db = createDatabase();
+	const owner = {};
+	const projectIdentity = "git:pi-explicit-history";
+	const prompts: string[] = [];
+	let registration:
+		| Parameters<
+				Parameters<typeof __test.setStartDreamScheduleTimerFactory>[0]
+		  >[0]
+		| undefined;
+	__test.setStartDreamScheduleTimerFactory(async (opts) => {
+		registration = opts;
+		return () => {};
+	});
+	__test.setPiSubagentRunnerFactory(
+		() =>
+			({
+				run: async ({ userMessage }: { userMessage: string }) => {
+					prompts.push(userMessage);
+					return { ok: true, assistantText: "n", cost: 0, durationMs: 1 };
+				},
+			}) as never,
+	);
+	try {
+		advanceSessionActivity(db, id, start + 3);
+		registerPiDreamerProject({
+			db,
+			projectDir: project,
+			projectIdentity,
+			registrationOwner: owner,
+			config: DreamerConfigSchema.parse({ pi: { model: "test/model" } }),
+			harness: "pi",
+			embeddingConfig: { provider: "off" },
+			memoryEnabled: true,
+			gitCommitIndexing: { enabled: false, since_days: 30, max_commits: 1 },
+			sessionDir: custom,
+		});
+		const scheduled = await registration
+			?.retrospectiveRawProvider?.()
+			?.listProjectSessions(projectIdentity);
+		const primer = await registration?.primerRawProviderFactory?.(id);
+		await runPiDreamForProject(projectIdentity, "retrospective", owner);
+		expect(scheduled).toMatchObject([{ path }]);
+		expect(primer?.readMessagePage?.(0, 3, 3).at(-1)?.parts).toEqual([
+			{ type: "text", text: "feedback from host directory" },
+		]);
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]).toContain("feedback from host directory");
+		expect(prompts[0]).not.toContain("feedback from environment directory");
+	} finally {
+		db.close();
+	}
 });
 
 test("Pi project backfill finishes and seeds message activity without the SDK", async () => {

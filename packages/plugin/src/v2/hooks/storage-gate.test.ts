@@ -30,6 +30,7 @@ import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import {
     createV2StorageGate,
     probeV2StorageAtBoot,
+    startV2StorageRecovery,
     V2_STORAGE_REOPEN_INTERVAL_MS,
 } from "./storage-gate";
 
@@ -138,6 +139,83 @@ describe("createV2StorageGate", () => {
         expect(gate.current()).toBe(database);
         expect(gate.reason()).toBeNull();
         expect(recovered).toBe(1);
+    });
+});
+
+describe("idle V2 storage recovery", () => {
+    const drainProbe = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+    test.each([
+        [
+            "SQLite writer contention",
+            new Error("open refused", { cause: { code: "SQLITE_BUSY" } }),
+            [30_000, 60_000, 120_000, 300_000, 300_000],
+        ],
+        ["unclassified storage failure", new Error("file is not a database"), [300_000, 300_000]],
+    ] as const)("paces retry after %s", async (_label, error, delays) => {
+        let opens = 0;
+        const storage = createV2StorageGate({
+            open: () => {
+                opens++;
+                throw error;
+            },
+        });
+        const shutdown = new AbortController();
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        try {
+            await storage.probe();
+            startV2StorageRecovery(storage, shutdown.signal, () => {
+                throw new Error("unexpected open");
+            });
+            for (const [index, delay] of delays.entries()) {
+                jest.advanceTimersByTime(delay - 1);
+                expect(opens).toBe(index + 1);
+                jest.advanceTimersByTime(1);
+                await drainProbe();
+                expect(opens).toBe(index + 2);
+            }
+            shutdown.abort();
+            jest.advanceTimersByTime(600_000);
+            expect(opens).toBe(delays.length + 1);
+        } finally {
+            shutdown.abort();
+            jest.useRealTimers();
+        }
+    });
+
+    test("shutdown ignores a late in-flight open without arming another retry", async () => {
+        const database = openDatabase()!;
+        const opened = Promise.withResolvers<ContextDatabase | null>();
+        const shutdown = new AbortController();
+        let opens = 0;
+        let recovered = 0;
+        const storage = createV2StorageGate({
+            open: () => {
+                if (++opens === 1)
+                    throw Object.assign(new Error("writer busy"), { code: "SQLITE_BUSY" });
+                return opened.promise;
+            },
+        });
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        try {
+            await storage.probe();
+            startV2StorageRecovery(storage, shutdown.signal, () => {
+                recovered++;
+            });
+            jest.advanceTimersByTime(30_000);
+            await drainProbe();
+            expect(opens).toBe(2);
+            shutdown.abort();
+            opened.resolve(database);
+            await drainProbe();
+            jest.advanceTimersByTime(600_000);
+            expect(opens).toBe(2);
+            expect(recovered).toBe(0);
+        } finally {
+            shutdown.abort();
+            opened.resolve(null);
+            jest.useRealTimers();
+        }
     });
 });
 

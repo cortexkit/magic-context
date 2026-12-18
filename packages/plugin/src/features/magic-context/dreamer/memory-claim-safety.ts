@@ -10,6 +10,10 @@ const WORKFLOW_IMPERATIVE =
     /(?:^|[.!?]\s+|\n\s*)(?:[-*]\s+|\d+[.)]\s+)?(?:please\s+)?(?:run|use|check|ask|avoid|prefer|ensure|keep|follow|brief|report|inspect|search|open|read|review|validate|confirm|delegate|stop|start|remember)\b/i;
 const DECISION_AUTHORITY =
     /\b(?:the\s+)?(?:user|operator|maintainer|owner)\s+(?:decides|chooses|approves|has\s+(?:the\s+)?final\s+say)\b/i;
+// Chinese has no whitespace boundary after a modal. Require a clause start instead:
+// a modal after a technical subject (e.g. 参数必须为整数) is not a workflow rule.
+const CHINESE_DIRECTIVE =
+    /(?:^|[。！？；，\n]|(?<!错误|錯誤|错误消息|錯誤訊息|错误信息|錯誤信息|报错|報錯|错误提示|錯誤提示)[：:])\s*(?:[-*•]|\d+[.)、])?\s*[请請]?(?:必[须須]|[务務]必|不得|禁止|[严嚴]禁|切勿|不要|(?:用[户戶]|使用者)明[确確]要求)[^\S\r\n]*[^\s。！？；：，]/u;
 
 /**
  * Recognize only explicit workflow language in PROJECT_RULES. The gate protects
@@ -27,6 +31,7 @@ export function isDirectiveShapedProjectRule(category: string, content: string):
         ACTOR_POLICY.test(text) ||
         BEHAVIORAL_WHEN_CLAUSE.test(text) ||
         WORKFLOW_IMPERATIVE.test(text) ||
-        DECISION_AUTHORITY.test(text)
+        DECISION_AUTHORITY.test(text) ||
+        CHINESE_DIRECTIVE.test(text)
     );
 }

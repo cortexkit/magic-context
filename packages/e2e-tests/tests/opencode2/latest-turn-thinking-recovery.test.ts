@@ -11,8 +11,8 @@ import { openTestDb } from "../../src/test-db";
  * recovery bound to the provider's latest turn, the tool loop. OpenCode 2.0.22
  * has no same-turn resubmission; its resume path is a new user-role message.
  * The provider still checks the tool loop before that message, so the resumed
- * request goes out with the loop's thinking removed, and the next turn's
- * acceptance unbinds the recovery.
+ * request first restores the loop's original thinking. If the provider rejects
+ * that too, the next resume removes it. An accepted newer turn unbinds recovery.
  */
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -26,12 +26,15 @@ import {
 	inspectOpenFiles,
 	isolation,
 	spawnOpencode2,
+	waitForOpenCode2Observation,
 	waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
 import { cleanupE2ETempDir } from "../../src/temp-dir";
 import { writeSessionMetaField } from "../../src/session-meta-fields";
 
 const MARKER = "ISSUE-630-OC2-RECOVERY";
+const CONTINUE = "Continue.";
+const CONTINUE_AFTER_REJECTION = "Continue after the second rejection.";
 const bytes = (value: unknown) =>
 	JSON.stringify(value, (key, item) => (key === "cache_control" ? undefined : item));
 const thinking = (n: number) => ({
@@ -48,8 +51,12 @@ const thinkingBlocks = (messages: unknown[]) =>
 		})
 		.filter((block) => (block as { type?: string }).type === "thinking");
 
-test("OC2 arms thinking recovery for the rejected turn from its event stream and its resume removes that turn's thinking", async () => {
+test.each([
+	["restores the original thinking on resume", false],
+	["removes thinking after the restored request is rejected", true],
+] as const)("OC2 arms thinking recovery from its event stream and %s", async (_scenario, rejectRestore) => {
 	const isolated = isolation();
+	isolated.env.OPENCODE_DISABLE_MODELS_FETCH = "1";
 	const mock = new MockProvider();
 	const provider = await mock.start({
 		thinkingScope: (body) =>
@@ -117,10 +124,25 @@ test("OC2 arms thinking recovery for the rejected turn from its event stream and
 
 		let step = 0;
 		let seeded: string[] = [];
+		const originals = [thinking(1), thinking(2), thinking(3)];
+		let rejectedRestore = false;
 		mock.addMatcher((body) => {
-			if (!bytes(body.messages).includes(MARKER)) return null;
+			const messages = bytes(body.messages);
+			if (!messages.includes(MARKER)) return null;
 			if (!(body.tools as Array<{ name?: string }> | undefined)?.some((tool) => tool.name === "shell"))
 				return null;
+			// The oracle has already accepted the original bytes. Simulate a provider
+			// that rejects the restored request anyway, without emitting a new turn.
+			if (rejectRestore && !rejectedRestore && messages.includes(CONTINUE)) {
+				rejectedRestore = true;
+				return {
+					error: {
+						status: 400,
+						type: "invalid_request_error",
+						message: "messages.1.content.0: thinking or redacted_thinking blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response.",
+					},
+				};
+			}
 			step++;
 			const usage = { input_tokens: 100, output_tokens: 10 };
 			if (step === 3) {
@@ -150,7 +172,7 @@ test("OC2 arms thinking recovery for the rejected turn from its event stream and
 			if (step <= 4)
 				return {
 					content: [
-						thinking(step),
+						originals[step - 1] ?? thinking(step),
 						{
 							type: "tool_use",
 							id: `call-${step}`,
@@ -165,6 +187,7 @@ test("OC2 arms thinking recovery for the rejected turn from its event stream and
 		});
 		const loop = () =>
 			mock.requests().filter((request) => bytes(request.body.messages).includes(MARKER));
+		const violations = () => loop().map((request) => request.thinkingViolation !== undefined);
 		const settle = () =>
 			client.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(60_000) });
 		const prompt = `${MARKER} run the loop`;
@@ -175,7 +198,7 @@ test("OC2 arms thinking recovery for the rejected turn from its event stream and
 		// the provider rejects it; the host does not retry a 400 on its own.
 		expect(seeded).toHaveLength(2);
 		expect(step).toBe(3);
-		expect(loop().map((request) => request.thinkingViolation !== undefined)).toEqual([
+		expect(violations()).toEqual([
 			false,
 			false,
 			false,
@@ -210,10 +233,12 @@ test("OC2 arms thinking recovery for the rejected turn from its event stream and
 		};
 		// The host's event stream reaches the plugin on its own task, so the arm
 		// can land just after the session reads idle: wait for it, briefly.
-		const armedBy = Date.now() + 10_000;
-		while (typeof state() === "string" && Date.now() < armedBy) await Bun.sleep(50);
-		console.log(JSON.stringify({ armed: state(), userID }));
-		expect(state()).toMatchObject({ stage: "armed", rejections: 1 });
+		const armed = await waitForOpenCode2Observation(host, "recovery to arm", () => {
+			const current = state();
+			return typeof current === "string" ? undefined : current;
+		}, 10_000);
+		console.log(JSON.stringify({ armed, userID }));
+		expect(armed).toMatchObject({ stage: "armed", rejections: 1 });
 
 		// OpenCode 2.0.22 has no same-turn resubmission: re-sending the rejected
 		// turn's own user message is deduplicated by the inbox and reaches no
@@ -225,30 +250,56 @@ test("OC2 arms thinking recovery for the rejected turn from its event stream and
 
 		// The host's resume path is a new user-role message. The provider still
 		// checks the tool loop before it, so the recovery stays bound to that turn.
-		// The turn's thinking cannot be restored here, so the resumed request goes
-		// out with the turn's thinking removed, which the provider accepts.
-		await client.session.synthetic({ sessionID: session.id, text: "Continue.", resume: true });
-		await settle();
+		const resume = async (text: string) => {
+			await client.session.synthetic({ sessionID: session.id, text, resume: true });
+			await settle();
+		};
+		await resume(CONTINUE);
 		const resumed = loop()[4]!.body.messages as unknown[];
-		const last = loop()[5]?.body.messages as unknown[] | undefined;
+		expect(bytes(resumed)).toContain(CONTINUE);
+		expect(bytes(thinkingBlocks(resumed))).toBe(bytes(originals));
+		expect(host.pluginLog()).toContain("restore applied to the bound turn");
+
+		if (rejectRestore) {
+			expect(rejectedRestore).toBe(true);
+			expect(step).toBe(3);
+			expect(violations()).toEqual([false, false, false, true, false]);
+			const escalated = await waitForOpenCode2Observation(host, "recovery to escalate", () => {
+				const current = state();
+				return typeof current !== "string" && current.rejections === 2 ? current : undefined;
+			}, 10_000);
+			expect(escalated).toMatchObject({ stage: "remove", first: armed.first, last: armed.last });
+			expect(host.pluginLog()).toContain("restoring -> remove");
+
+			await resume(CONTINUE_AFTER_REJECTION);
+			const retried = loop()[5]!.body.messages as unknown[];
+			expect(bytes(retried)).toContain(CONTINUE_AFTER_REJECTION);
+			expect(bytes(thinkingBlocks(retried))).toBe(bytes([]));
+			expect(host.pluginLog()).toContain("removed thinking from the bound turn");
+		} else {
+			expect(host.pluginLog()).not.toContain("removed thinking from the bound turn");
+		}
+		const last = loop().at(-1)!.body.messages as unknown[];
 		console.log(
 			JSON.stringify({
 				step,
 				afterResume: state(),
 				resumed: thinkingBlocks(resumed),
-				last: last ? thinkingBlocks(last) : null,
-				violations: loop().map((request) => request.thinkingViolation !== undefined),
+				last: thinkingBlocks(last),
+				violations: violations(),
+				rejectedRestore,
 			}),
 		);
 		expect(step).toBe(5);
-		expect(loop().filter((request) => request.thinkingViolation)).toHaveLength(1);
-		expect(bytes(resumed)).toContain("Continue.");
-		expect(bytes(thinkingBlocks(resumed))).toBe(bytes([]));
-		expect(host.pluginLog()).toContain("removed thinking from the bound turn");
+		expect(violations()).toEqual(rejectRestore
+		? [false, false, false, true, false, false, false]
+		: [false, false, false, true, false, false]);
 		// The new turn's own signed thinking then replays unchanged, and its
-		// acceptance unbinds the recovery.
-		expect(bytes(thinkingBlocks(last!))).toBe(bytes([thinking(4)]));
+		// acceptance unbinds the recovery. Without the second rejection, the old
+		// turn's seeded omissions apply again once that turn is no longer protected.
+		expect(bytes(thinkingBlocks(last))).toBe(bytes(rejectRestore ? [thinking(4)] : [thinking(3), thinking(4)]));
 		expect(target(session.id) ?? "").toBe("");
+		expect(host.pluginLog()).toContain("unbound because a newer turn was accepted");
 		expect(host.pluginLog()).not.toContain("ANTHROPIC_LATEST_TURN_EDIT_UNSAFE");
 		const after = inspectOpenFiles(host.pid!, host.root, host.env).filter((path) =>
 			/\.(?:db|sqlite)(?:-(?:wal|shm))?$/.test(path),
@@ -257,7 +308,7 @@ test("OC2 arms thinking recovery for the rejected turn from its event stream and
 		console.log(
 			JSON.stringify({
 				requests: loop().length,
-				violations: loop().map((request) => request.thinkingViolation !== undefined),
+				violations: violations(),
 				armedFor: userID,
 				openDatabases: after,
 			}),

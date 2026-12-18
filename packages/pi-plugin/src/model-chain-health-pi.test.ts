@@ -22,6 +22,7 @@ import magicContextPiExtension, {
 } from "./index";
 import {
 	findEmptyPiModelChains,
+	findPiHostModel,
 	formatEmptyPiModelChain,
 	suggestRegisteredPiModel,
 } from "./model-chain-health";
@@ -47,9 +48,32 @@ function registry(models = REGISTERED) {
 }
 
 const HISTORIAN_CHAIN = {
-	model: "google/antigravity-gemini-3.8-flash",
+	model: "googl/antigravity-gemini-3.8-flash",
 	fallback_models: ["ollama-cloud/deepseek-v4-flash:0731"],
 };
+
+describe("findPiHostModel", () => {
+	it.each([
+		"pi",
+		"omp",
+	] as const)("looks up the mapped model before the literal model on %s", (harness) => {
+		const native = REGISTERED[0];
+		const literal = { ...native, provider: "google" };
+		const ref = `google/${native.id}`;
+		expect(findPiHostModel(ref, registry([literal, native]), harness)).toBe(
+			native,
+		);
+		expect(findPiHostModel(ref, registry([native]), harness)).toBe(native);
+		expect(findPiHostModel(ref, registry([literal]), harness)).toBe(literal);
+		expect(
+			findPiHostModel(
+				ref,
+				registry([{ ...native, provider: "elsewhere" }]),
+				harness,
+			),
+		).toBeUndefined();
+	});
+});
 
 describe("suggestRegisteredPiModel", () => {
 	it("finds the same model id under another provider", () => {
@@ -96,7 +120,7 @@ describe("findEmptyPiModelChains", () => {
 		});
 		expect(empty.map((chain) => chain.owner)).toEqual(["historian", "curate"]);
 		expect(formatEmptyPiModelChain(empty[0])).toBe(
-			"historian: google/antigravity-gemini-3.8-flash (did you mean google-antigravity/antigravity-gemini-3.8-flash?), ollama-cloud/deepseek-v4-flash:0731 (did you mean ollama-cloud/deepseek-v4.1-flash?)",
+			"historian: googl/antigravity-gemini-3.8-flash (did you mean google-antigravity/antigravity-gemini-3.8-flash?), ollama-cloud/deepseek-v4-flash:0731 (did you mean ollama-cloud/deepseek-v4.1-flash?)",
 		);
 	});
 
@@ -294,9 +318,9 @@ describe("Pi extension reports an empty historian chain at session start", () =>
 			const text = runtime.entries.map((entry) => entry.data.text).join("\n");
 			expect(text).toContain("WARNING: Pi model chain empty (no model found):");
 			expect(text).toContain(
-				"historian: google/antigravity-gemini-3.8-flash (did you mean google-antigravity/antigravity-gemini-3.8-flash?)",
+				"historian: googl/antigravity-gemini-3.8-flash (did you mean google-antigravity/antigravity-gemini-3.8-flash?)",
 			);
-			expect(text).toContain("curate: google/antigravity-gemini-3.8-flash");
+			expect(text).toContain("curate: googl/antigravity-gemini-3.8-flash");
 			expect(text).not.toContain("verify:");
 			expect(text).not.toContain("map-memories:");
 			expect(text).toContain(
@@ -374,7 +398,7 @@ describe("Pi extension reports an empty historian chain at session start", () =>
 		const notice = String(notify.mock.calls[0]?.[0]);
 		expect(notice).toContain("historian");
 		expect(notice).toContain(
-			"google/antigravity-gemini-3.8-flash (did you mean google-antigravity/antigravity-gemini-3.8-flash?)",
+			"googl/antigravity-gemini-3.8-flash (did you mean google-antigravity/antigravity-gemini-3.8-flash?)",
 		);
 		expect(notice).toContain(
 			"ollama-cloud/deepseek-v4-flash:0731 (did you mean ollama-cloud/deepseek-v4.1-flash?)",
@@ -385,7 +409,7 @@ describe("Pi extension reports an empty historian chain at session start", () =>
 		expect(historianLines).toHaveLength(1);
 		expect(historianLines[0]).toContain("DISABLED");
 		expect(historianLines[0]).not.toContain(
-			"(model=google/antigravity-gemini-3.8-flash",
+			"(model=googl/antigravity-gemini-3.8-flash",
 		);
 
 		// A config reload that keeps one registered fallback: the trigger line
@@ -395,7 +419,7 @@ describe("Pi extension reports an empty historian chain at session start", () =>
 			JSON.stringify({
 				historian: {
 					pi: {
-						model: "google/antigravity-gemini-3.8-flash",
+						model: "googl/antigravity-gemini-3.8-flash",
 						fallback_models: [
 							"google-antigravity/antigravity-gemini-3.8-flash",
 						],
@@ -418,14 +442,14 @@ describe("Pi extension reports an empty historian chain at session start", () =>
 		writeFileSync(
 			join(root, "config", "cortexkit", "magic-context.jsonc"),
 			JSON.stringify({
-				historian: { pi: { model: "openai/gpt-6.1-sol" } },
+				historian: { pi: { model: "openai-typo/gpt-6.1-sol" } },
 				dreamer: { disable: true },
 			}),
 		);
 		await runtime.agentTurn(ctx);
 		expect(notify).toHaveBeenCalledTimes(2);
 		expect(String(notify.mock.calls[1]?.[0])).toContain(
-			"openai/gpt-6.1-sol (did you mean openai-codex/gpt-6.1-sol?)",
+			"openai-typo/gpt-6.1-sol (did you mean openai-codex/gpt-6.1-sol?)",
 		);
 	}, 20_000);
 

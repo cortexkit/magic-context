@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { existsSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -238,6 +239,54 @@ function expectMutexRefusalAtDeadline(directory: string, budgetMs = 200) {
         wait.mockRestore();
     }
 }
+
+function choosingTicket(directory: string, pid: number) {
+    const name = `${pid}-00000000-0000-0000-0000-000000000000.lock`;
+    const path = join(directory, name);
+    const ticket = { choosing: true, number: 0, birth: null };
+    const checksum = createHash("sha256")
+        .update(JSON.stringify([name, ticket.choosing, ticket.number, ticket.birth]))
+        .digest("hex");
+    const encoded = JSON.stringify({ ...ticket, checksum });
+    writeFileSync(path, encoded, { mode: 0o600 });
+    return { path, encoded };
+}
+
+test.skipIf(process.platform === "win32")(
+    "mutex removes an exited writer's temporary ticket without removing live files",
+    () => {
+        const { dir: root, cleanup } = createTestTempDir("mc-mutex-dead-temp-");
+        const directory = join(root, "locks");
+        fs.mkdirSync(directory, { mode: 0o700 });
+        const deadPid = process.pid + 1;
+        const ticket = choosingTicket(directory, deadPid);
+        const deadTemp = `${ticket.path}.${deadPid}.001122aabbcc.tmp`;
+        const liveTemp = join(
+            directory,
+            `${process.pid}-00000000-0000-0000-0000-000000000000.lock.${process.pid}.001122aabbcc.tmp`,
+        );
+        writeFileSync(deadTemp, ticket.encoded, { mode: 0o600 });
+        writeFileSync(liveTemp, "unpublished", { mode: 0o600 });
+        __setRpcIdentityTestHooks({
+            processKill: (pid) => {
+                if (pid === deadPid)
+                    throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+            },
+        });
+        try {
+            expect(withStorageFileMutex(directory, () => "acquired")).toBe("acquired");
+            expect(existsSync(ticket.path)).toBe(false);
+            expect(existsSync(deadTemp)).toBe(false);
+            expect(readFileSync(liveTemp, "utf8")).toBe("unpublished");
+            rmSync(liveTemp);
+            withStorageFileMutex(directory, () => undefined);
+            expect(existsSync(directory)).toBe(false);
+        } finally {
+            __resetRpcIdentityTestHooks();
+            cleanup();
+        }
+    },
+);
 
 test.skipIf(process.platform === "win32")(
     "independent mutex: paused live holder is not taken over, dead holder is reclaimed",

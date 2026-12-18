@@ -55,6 +55,7 @@ import {
     compactionOffFrozenThinkingIds,
     compactionOffThinkingFrozenId,
     demoteTrailingBlankKeepDecisions,
+    type EmergencyRecoveryOrigin,
     getDeferredClearedCompactionMarkerState,
     getEmergencyInputSample,
     getMergedReasoningStrippedIds,
@@ -152,6 +153,7 @@ import {
 } from "./edit-admission";
 import {
     type EmergencyServedSnapshot,
+    type EmergencyWireProjection,
     snapshotEmergencyServedMass,
     tagsSinceReading,
 } from "./emergency-drop";
@@ -2044,6 +2046,7 @@ interface RunPostTransformPhaseArgs {
      */
     emergencyCeilingTokens?: number;
     refusedInputTokens?: number;
+    projectEmergencyWire?: (canEditWholePrefix: boolean) => EmergencyWireProjection | undefined;
     pendingCompartmentInjection: PreparedCompartmentInjection | null;
     /** Save host-order IDs before tag replay or tool pruning can remove the message that marks the prefix-trimming boundary. */
     prefixTrimSourceOrder?: PrefixTrimSourceOrder;
@@ -2242,11 +2245,7 @@ export interface EmergencyFailClosedDecision {
 export function evaluateEmergencyFailClosed(input: {
     usagePercentage: number;
     emergencyRecoveryArmed: boolean;
-    emergencyRecoveryOrigin:
-        | "provider_overflow"
-        | "proactive_model_shrink"
-        | "history_boundary_over_window"
-        | null;
+    emergencyRecoveryOrigin: EmergencyRecoveryOrigin | null;
     foldMaterializedThisPass: boolean;
     finalWireEstimate?: {
         tokens: number;
@@ -4215,11 +4214,15 @@ export async function runPostTransformPhase(
         forceBandConfirmed &&
         args.emergencyCeilingTokens !== undefined &&
         args.emergencyCeilingTokens > 0;
-    // Tags the previous reading never measured (the newest step's output and
-    // text): they must not lower the planner's fixed floor.
-    const tagsNewerThanReading = emergencyPlannerMayRun
-        ? tagsSinceReading(args.messages, newTargets)
+    // The host can count this request after its image budget. All live tags
+    // are in that reading, unlike the provider's previous request.
+    const projectedWire = emergencyPlannerMayRun
+        ? args.projectEmergencyWire?.(canEditWholePrefix)
         : undefined;
+    const tagsNewerThanReading =
+        emergencyPlannerMayRun && !projectedWire
+            ? tagsSinceReading(args.messages, newTargets)
+            : undefined;
     let servedBeforeRemovals: EmergencyServedSnapshot | undefined;
     if (emergencyPlannerMayRun && shouldApplyPendingOps && pendingOps.length > 0) {
         const queued = new Set(pendingOps.map((op) => op.tagId));
@@ -4242,6 +4245,7 @@ export async function runPostTransformPhase(
                 compactionOff,
                 compactionOffFrozenThinking,
             ),
+            projectedWire?.toolTokenDeltas,
         );
     }
     // Pending-op read, temporal decisions, the background permission observer
@@ -4410,13 +4414,16 @@ export async function runPostTransformPhase(
                             args.emergencyCeilingTokens !== undefined &&
                             args.emergencyCeilingTokens > 0
                                 ? {
-                                      currentTotalInputTokens: args.contextUsage.inputTokens,
+                                      currentTotalInputTokens:
+                                          projectedWire?.inputTokens ??
+                                          args.contextUsage.inputTokens,
                                       ceilingTokens: args.emergencyCeilingTokens,
                                       usagePercentage: args.contextUsage.percentage,
                                       passAlreadyPriced: rewriteAlreadyPriced,
                                       servedBeforePass: servedBeforeRemovals,
                                       sinceReading: tagsNewerThanReading,
-                                      ...(args.refusedInputTokens === undefined
+                                      toolTokenDeltas: projectedWire?.toolTokenDeltas,
+                                      ...(projectedWire || args.refusedInputTokens === undefined
                                           ? {}
                                           : { refusedInputTokens: args.refusedInputTokens }),
                                   }

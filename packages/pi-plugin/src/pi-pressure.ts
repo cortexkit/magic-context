@@ -28,7 +28,9 @@
  * OpenCode's `resolveContextLimit()` path.
  */
 
+import type { SessionMeta } from "@magic-context/core/features/magic-context/types";
 import { sessionLog } from "@magic-context/core/shared/logger";
+import type { Database } from "@magic-context/core/shared/sqlite";
 import {
 	hasTrustedAbsoluteWall,
 	MIN_PLAUSIBLE_CONTEXT_LIMIT,
@@ -376,6 +378,8 @@ export interface ResolveGuardedPiPressureSnapshotArgs
 	 * it is set aside together with the live figure.
 	 */
 	persistedFromLive?: boolean;
+	/** The stored numerator came from a live projection, not a provider reply. */
+	persistedIsProjection?: boolean;
 }
 
 /**
@@ -390,6 +394,7 @@ export function resolveGuardedPiPressureSnapshot(
 ): {
 	snapshot: PiPressureSnapshot;
 	setAsideEstimate: number | undefined;
+	includesRecentMessages: boolean;
 } {
 	const live =
 		typeof args.liveInputTokens === "number" &&
@@ -406,34 +411,111 @@ export function resolveGuardedPiPressureSnapshot(
 		persistedPercentage: rejectedPersisted ? 0 : args.persistedPercentage,
 		liveInputTokens: rejectedLive ? undefined : args.liveInputTokens,
 	};
-	const snapshot = resolvePiPressureSnapshot(
-		setAside
-			? {
-					...sanitized,
-					liveInputTokens: undefined,
-					...(args.persistedFromLive
-						? { persistedInputTokens: 0, persistedPercentage: 0 }
-						: {}),
-				}
-			: sanitized,
-	);
+	const accepted = setAside
+		? {
+				...sanitized,
+				liveInputTokens: undefined,
+				...(args.persistedFromLive
+					? { persistedInputTokens: 0, persistedPercentage: 0 }
+					: {}),
+			}
+		: sanitized;
+	const snapshot = resolvePiPressureSnapshot(accepted);
+	// The persisted reading wins a tie. Oh My Pi can persist the projection
+	// itself at tool message_end, so the two equal counts are not provider proof.
+	const includesRecentMessages =
+		snapshot.inputTokens > 0 &&
+		(snapshot.inputTokens === accepted.persistedInputTokens
+			? args.persistedFromLive === true || args.persistedIsProjection === true
+			: snapshot.inputTokens === accepted.liveInputTokens);
+	const setAsideEstimate = setAside ? live : undefined;
 	if (args.fallbackInputTokens !== undefined) {
+		const withFallback = resolvePiPressureSnapshot({
+			...args,
+			persistedInputTokens: snapshot.inputTokens,
+			persistedPercentage: snapshot.percentage,
+			liveInputTokens: args.fallbackInputTokens,
+		});
 		return {
-			snapshot: resolvePiPressureSnapshot({
-				...args,
-				persistedInputTokens: snapshot.inputTokens,
-				persistedPercentage: snapshot.percentage,
-				liveInputTokens: args.fallbackInputTokens,
-			}),
-			setAsideEstimate: setAside ? live : undefined,
+			snapshot: withFallback,
+			setAsideEstimate,
+			includesRecentMessages:
+				includesRecentMessages ||
+				withFallback.inputTokens > snapshot.inputTokens,
 		};
 	}
-	return { snapshot, setAsideEstimate: setAside ? live : undefined };
+	return { snapshot, setAsideEstimate, includesRecentMessages };
 }
 
 // Per session, whether Pi's live usage figure was a raw-branch estimate the
 // last time the transform or message_end classified it.
 const lastLiveUsageClassification = new Map<string, boolean>();
+type PiStoredReading = Pick<
+	SessionMeta,
+	| "lastInputTokens"
+	| "lastResponseTime"
+	| "lastContextPercentage"
+	| "lastUsageContextLimit"
+>;
+const lastPersistedProjection = new Map<
+	string,
+	{ db: Database; reading: PiStoredReading }
+>();
+
+/** Call inside the projection writer's transaction, before another connection can replace the row. */
+export function readPiStoredPressure(
+	db: Database,
+	sessionId: string,
+): PiStoredReading | undefined {
+	return (
+		db
+			.prepare<
+				[string],
+				PiStoredReading
+			>(`SELECT last_input_tokens AS lastInputTokens,
+		last_response_time AS lastResponseTime, last_context_percentage AS lastContextPercentage,
+		last_usage_context_limit AS lastUsageContextLimit FROM session_meta WHERE session_id = ?`)
+			.get(sessionId) ?? undefined
+	);
+}
+
+export function recordPiPersistedProjection(
+	db: Database,
+	sessionId: string,
+	reading: PiStoredReading | undefined,
+): void {
+	if (
+		reading &&
+		[
+			reading.lastInputTokens,
+			reading.lastResponseTime,
+			reading.lastContextPercentage,
+			reading.lastUsageContextLimit,
+		].every((value) => Number.isFinite(value) && value > 0)
+	) {
+		lastPersistedProjection.set(sessionId, { db, reading });
+	} else if (lastPersistedProjection.get(sessionId)?.db === db) {
+		lastPersistedProjection.delete(sessionId);
+	}
+}
+
+export function isPiPersistedProjection(
+	db: Database,
+	sessionId: string,
+	reading: PiStoredReading,
+): boolean {
+	const marked = lastPersistedProjection.get(sessionId);
+	if (marked?.db !== db) return false;
+	// An equal count can still be a new reading if its metadata changed.
+	// A write that leaves all four fields equal is indistinguishable here.
+	const previous = marked.reading;
+	return (
+		previous.lastInputTokens === reading.lastInputTokens &&
+		previous.lastResponseTime === reading.lastResponseTime &&
+		previous.lastContextPercentage === reading.lastContextPercentage &&
+		previous.lastUsageContextLimit === reading.lastUsageContextLimit
+	);
+}
 
 /**
  * Record how the transform or message_end classified Pi's live usage figure
@@ -448,6 +530,7 @@ export function recordPiLiveUsageClassification(
 
 export function clearPiLiveUsageClassification(sessionId: string): void {
 	lastLiveUsageClassification.delete(sessionId);
+	lastPersistedProjection.delete(sessionId);
 	rejectedUsageLogged.delete(sessionId);
 	rejectedProviderUsage.delete(sessionId);
 }
@@ -506,8 +589,9 @@ export function resolvePiPressureSnapshotWithEstimateGuard(
 		sessionId: string;
 		source: string;
 	},
-): PiPressureSnapshot {
-	const { snapshot, setAsideEstimate } = resolveGuardedPiPressureSnapshot(args);
+): PiPressureSnapshot & { includesRecentMessages: boolean } {
+	const { snapshot, setAsideEstimate, includesRecentMessages } =
+		resolveGuardedPiPressureSnapshot(args);
 	const bound = args.providerInputLimit ?? MAX_UNKNOWN_PI_INPUT_TOKENS;
 	const rejected = Math.max(
 		args.persistedInputTokens,
@@ -524,7 +608,7 @@ export function resolvePiPressureSnapshotWithEstimateGuard(
 	} else if (snapshot.inputTokens > 0) {
 		notePiUsageReadingUsed(args.sessionId);
 	}
-	return snapshot;
+	return { ...snapshot, includesRecentMessages };
 }
 
 export function formatPiPressureForLog(snapshot: PiPressureSnapshot): string {

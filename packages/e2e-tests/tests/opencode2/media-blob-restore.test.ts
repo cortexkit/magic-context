@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { gaDatabasePath, V2StoreReader } from "../../../plugin/src/v2/store-reader";
@@ -13,7 +14,7 @@ import {
 import { openTestDb } from "../../src/test-db";
 
 // With `experimental.media_blob: true` (OpenCode 2.3 onward) the host stores an attached
-// image once in its `blob` table, and the message row keeps only `uri: "media:<sha256>"`
+// image once in its blob store (on disk from 2.6), and the row keeps only `uri: "media:<sha256>"`
 // with no `data`. Before rendering its own history the host reads each blob back by hash
 // and turns the attachment into the inline form again; a hash with no blob becomes a
 // text/plain attachment saying `[media unavailable: ...]`. A tool result's image file is
@@ -41,6 +42,7 @@ type StoredFile = { mime?: string; uri?: string; data?: string; source?: unknown
 
 const version = expectedOpenCode2Version();
 const hasMediaBlob = !version.startsWith("2.0.") && !version.startsWith("2.1.");
+const hasDiskBlobs = Bun.semver.satisfies(version, ">=2.6.0");
 
 // Magic Context prefixes text parts with a `§N§` tag; the attachment itself is compared.
 const untagged = (value: string) => value.replace(/§\d+§ /g, "");
@@ -70,16 +72,16 @@ const toolImage = (body: Body) => {
 // Scenarios:
 // - attachment, tool-result: the image itself.
 // - missing-blob: the blob row is gone before the fold; the host renders its own
-//   "[media unavailable: ...]" text, and so must the restore.
+//   "[media unavailable: ...]" text. On 2.6, Magic Context keeps the original label in that text slot.
 // - deleted-after-read: the blob is deleted after the first restore. A restored row keeps
 //   its rendering while its replay record is retained: later passes serve the rendering
 //   of the first restore, so a pass that changes nothing sends the same bytes as the one
 //   before it (the host itself never deletes a blob a live row refers to). A record that
 //   is rebuilt (after a restart, or after eviction from the replay's memory budget) reads
-//   the store as it is then and sends the host's own stand-in, byte for byte; this test
-//   rebuilds it by restarting.
+//   the store as it is then; this test rebuilds it by restarting. The missing media
+//   is no longer sent, and a 2.6 saved-file label from an earlier request stays frozen.
 // - empty-image, empty-text-file, empty-directory: an empty payload (inline `data: ""`
-//   on 2.0 and 2.1, a zero-byte blob on 2.3+) is a real attachment the host renders (an
+//   for inline files, or a zero-byte blob for references) is a real attachment the host renders (an
 //   empty image as `data:image/png;base64,` before 2.4.6 or the host's invalid-image
 //   notice since 2.4.6, a folder as its "Attached directory" line). Restore must
 //   reproduce the host's rendering, not substitute a Magic Context note.
@@ -110,7 +112,7 @@ const MISSING_PIXEL =
 for (const scenario of scenarios) {
 	const name =
 		scenario === "deleted-after-read"
-			? "a restored row keeps its rendering while its replay record is retained, and a rebuild after its blob was deleted sends the host's stand-in"
+			? `a restored row keeps its rendering while its replay record is retained, and a rebuild after its blob was deleted ${hasDiskBlobs ? "keeps only the original label" : "sends the host's stand-in"}`
 			: `a blob-backed ${scenario} restored after a host fold reaches the provider as the host renders it`;
 	test(`${name} (OpenCode ${version})`, async () => {
 		const fixture = isolation();
@@ -190,6 +192,7 @@ for (const scenario of scenarios) {
 			};
 			const element = scenario === "tool-result" ? toolImage : attachmentElements;
 
+			let firstImage: Body | undefined;
 			if (scenario === "tool-result") {
 				await turn("IMAGE-TURN read pixel.png");
 				expect(issued).toBe(true);
@@ -204,13 +207,16 @@ for (const scenario of scenarios) {
 					{ uri: `file://${directory}`, name: "empty-dir" },
 				]);
 			} else {
-				await turn("IMAGE-TURN what is in this image?", [
+				firstImage = (await turn("IMAGE-TURN what is in this image?", [
 					{ uri: `data:image/png;base64,${PNG_BASE64}`, name: "pixel.png" },
-				]);
+				])).at(-1);
 			}
 
-			// The stored rows: on hosts with media_blob they carry a reference and no payload.
+			const emptyInlineType = scenario === "empty-text-file" || scenario === "empty-directory";
+			const storedAsBlob = hasMediaBlob && !(hasDiskBlobs && emptyInlineType);
+			// OpenCode 2.6 keeps text and directories inline even with media_blob enabled.
 			const databasePath = gaDatabasePath(host.env.XDG_DATA_HOME!, "latest", host.env);
+			const blobs = join(host.env.XDG_DATA_HOME!, "opencode", "blobs");
 			const reader = new V2StoreReader(databasePath);
 			let reference: string | undefined;
 			let rowID: string | undefined;
@@ -235,15 +241,28 @@ for (const scenario of scenarios) {
 						data: stored?.data === undefined ? undefined : `<${stored.data.length} chars>`,
 					};
 					reference = stored?.uri;
-					const empty = scenario === "empty-text-file" || scenario === "empty-directory";
-					if (!hasMediaBlob) expect(stored?.data).toBe(empty ? "" : PNG_BASE64);
+					if (!storedAsBlob) expect(stored?.data).toBe(emptyInlineType ? "" : PNG_BASE64);
 				}
 			} finally {
 				reader.close();
 			}
-			if (hasMediaBlob) expect(reference).toMatch(/^media:[0-9a-f]{64}$/);
+			if (storedAsBlob) expect(reference).toMatch(/^media:[0-9a-f]{64}$/);
 			else expect(reference === undefined || reference.startsWith("data:")).toBe(true);
+			const originalLabel = hasDiskBlobs && firstImage ? {
+				type: "input_text",
+				text: `The attached file "pixel.png" is also saved, read-only, at "${join(blobs, reference!.slice(6))}" (image/png). To edit or move it, copy it to a path ending in .png and make the copy writable.`,
+			} : undefined;
+			if (originalLabel) {
+				expect(attachmentElements(firstImage!)).toBe(JSON.stringify([
+					originalLabel,
+					{ type: "input_image", image_url: `data:image/png;base64,${PNG_BASE64}`, detail: "auto" },
+				]));
+			}
 			const deleteBlob = () => {
+				if (hasDiskBlobs) {
+					unlinkSync(join(blobs, reference!.slice(6)));
+					return;
+				}
 				const db = openTestDb(databasePath);
 				try {
 					db.prepare("DELETE FROM blob_ref WHERE hash = ?").run(reference!.slice(6));
@@ -266,14 +285,27 @@ for (const scenario of scenarios) {
 			};
 
 			// The blob is gone, as after the host's own cleanup: the host renders its stand-in.
-			if (scenario === "missing-blob") deleteBlob();
+			if (scenario === "missing-blob") {
+				// A running 2.6 host can still have the deleted payload in its memory cache.
+				if (hasDiskBlobs) await restart(deleteBlob);
+				else deleteBlob();
+			}
 			if (scenario === "empty-image") {
 				// An image with no bytes: a zero-byte blob, or `data: ""` where rows are inline.
 				// The host is stopped while its store is edited, then reads the row afresh.
 				await restart(() => {
 					const db = openTestDb(databasePath);
 					try {
-						if (hasMediaBlob)
+						if (hasDiskBlobs) {
+							// A real empty payload has its own hash; overwriting the PNG's bytes
+							// would simulate a corrupt blob, not a valid zero-byte attachment.
+							const hash = createHash("sha256").digest("hex");
+							writeFileSync(join(blobs, hash), "", { mode: 0o444 });
+							db.prepare("UPDATE blob_v2 SET hash = ?, bytes = 0 WHERE session_id = ? AND hash = ?")
+								.run(hash, session.id, reference!.slice(6));
+							db.prepare("UPDATE session_message SET data = json_set(data, '$.files[0].uri', ?) WHERE id = ?")
+								.run(`media:${hash}`, rowID!);
+						} else if (hasMediaBlob)
 							db.prepare("UPDATE blob SET data = ?, bytes = 0 WHERE hash = ?").run(
 								new Uint8Array(0),
 								reference!.slice(6),
@@ -289,13 +321,20 @@ for (const scenario of scenarios) {
 			}
 
 			mock.setDefault({ text: "pressure answer", usage: { input_tokens: 15_000, output_tokens: 10 } });
-			// The host's own rendering of the row, before any checkpoint exists.
+			// The rendering from live history, before any checkpoint exists.
 			const hostRendered = element((await turn("PRESSURE-TURN")).at(-1)!);
 			evidence.hostRendered = hostRendered;
-			if (scenario === "empty-image" && Bun.semver.satisfies(version, ">=2.4.6")) {
+			// The previously served text slot keeps its original bytes for the prompt cache, even
+			// when a blob is edited outside OpenCode. The media itself follows the store:
+			// an absent image disappears; an empty payload produces the validation notice.
+			const missing = originalLabel ? JSON.stringify([originalLabel]) : MISSING_PIXEL;
+			if (scenario === "missing-blob") {
+				expect(hostRendered).toBe(missing);
+			} else if (scenario === "empty-image" && Bun.semver.satisfies(version, ">=2.4.6")) {
 				// OpenCode 2.4.6 validates empty image payloads before sending a provider request.
 				expect(hostRendered).toBe(
 					JSON.stringify([
+						...(originalLabel ? [originalLabel] : []),
 						{
 							type: "input_text",
 							text: 'ERROR: Cannot read "pixel.png" (the image data is empty or not valid base64). Inform the user.',
@@ -305,7 +344,6 @@ for (const scenario of scenarios) {
 			} else {
 				expect(hostRendered).toContain(
 					{
-						"missing-blob": "media unavailable",
 						"empty-image": '"image_url":"data:image/png;base64,"',
 						"empty-text-file": "Attached file: notes.txt",
 						"empty-directory": "Attached directory: ",
@@ -315,8 +353,8 @@ for (const scenario of scenarios) {
 			mock.setDefault({ text: "ok", usage: { input_tokens: 100, output_tokens: 20 } });
 			const after = [await turn("AFTER-FOLD-1")];
 			// The first restore above read the blob. Deleted now, it is still served in this
-			// process (the replay record is retained), and the host's stand-in once the
-			// record is rebuilt after a restart.
+			// process (the replay record is retained), but not once the record is rebuilt
+			// after a restart.
 			if (scenario === "deleted-after-read") deleteBlob();
 			after.push(await turn("AFTER-FOLD-2"));
 
@@ -326,7 +364,7 @@ for (const scenario of scenarios) {
 			const expected = [
 				hostRendered,
 				hostRendered,
-				scenario === "deleted-after-read" ? MISSING_PIXEL : hostRendered,
+				scenario === "deleted-after-read" ? missing : hostRendered,
 			];
 
 			// Precondition: the host checkpointed after the image row, so the image reaches

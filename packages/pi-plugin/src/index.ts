@@ -66,7 +66,6 @@ import {
 } from "@magic-context/core/features/magic-context/memory/session-identity-decision";
 import { detectOverflow } from "@magic-context/core/features/magic-context/overflow-detection";
 import { resolveSessionCacheTtl } from "@magic-context/core/features/magic-context/session-cache-ttl";
-import { runSessionProjectBackfill } from "@magic-context/core/features/magic-context/session-project-backfill";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import {
 	getOrCreateSessionMeta,
@@ -193,7 +192,9 @@ import {
 } from "./context-handler";
 import { piCtxReduceCallable } from "./ctx-reduce-callable-pi";
 import {
+	appendReminderToPiToolResult,
 	clearPiChannel1State,
+	isNestedPiToolResult,
 	markPiChannel1Reduced,
 	maybeChannel1ReminderForToolResult,
 	maybeDeliverChannel2Pi,
@@ -206,10 +207,9 @@ import {
 	unregisterPiDreamerProject,
 	validatePiDreamerModels,
 } from "./dreamer";
-import { loadDefaultPiSessionApi } from "./dreamer/pi-session-api";
 import {
-	backfillPiSessionActivity,
 	observePiMessageActivity,
+	runPiStartupSessionBackfills,
 } from "./dreamer/session-activity-pi";
 import { registerPiDroppedInputGuard } from "./dropped-input-guard-pi";
 import {
@@ -217,6 +217,7 @@ import {
 	shutdownPiProjectEmbeddings,
 } from "./embedding-bootstrap";
 import { registerPiFailClosedSurface } from "./fail-closed-pi";
+import { bindFreeTierNotice } from "./free-tier-notice";
 import { loadPiHostOverflowCheck } from "./host-overflow-check-pi";
 import { schedulePiAssistantIndexOnMessageEnd } from "./message-end-index-pi";
 import {
@@ -254,7 +255,9 @@ import {
 	piMessageAnchorsLiveUsage,
 	piPressureEvidenceLimit,
 	piUsageInputTokens,
+	readPiStoredPressure,
 	recordPiLiveUsageClassification,
+	recordPiPersistedProjection,
 	recordPiProviderUsageValidity,
 } from "./pi-pressure";
 import {
@@ -311,6 +314,8 @@ const PREFIX = `[magic-context][${PI_HARNESS_KIND}]`;
 let databaseExitHookRegistered = false;
 const activePiRuntimes = new Set<object>();
 const PI_BOOT_DEADLINE_MS = 15_000;
+// Match the shutdown-drain bound so an unresponsive host cannot hang startup.
+const TOOL_ACTIVATION_TIMEOUT_MS = 5_000;
 
 // ---------------------------------------------------------------------------
 // In-process child guard (issue #247)
@@ -986,7 +991,20 @@ export async function persistPiPressureFromMessageEnd(args: {
 		}
 	}
 
-	updateSessionMeta(args.db, args.sessionId, updates);
+	if (!pressure && (updates.lastInputTokens ?? 0) > 0) {
+		const snapshot = args.db
+			.transaction(() => {
+				updateSessionMeta(args.db, args.sessionId, updates);
+				return readPiStoredPressure(args.db, args.sessionId);
+			})
+			.immediate();
+		// Publish only after commit: a failed write leaves the old label intact.
+		recordPiPersistedProjection(args.db, args.sessionId, snapshot);
+	} else {
+		updateSessionMeta(args.db, args.sessionId, updates);
+		if (updates.lastInputTokens !== undefined)
+			recordPiPersistedProjection(args.db, args.sessionId, undefined);
+	}
 	if (
 		floorModelKey !== undefined &&
 		typeof updates.observedSafeInputTokens === "number" &&
@@ -1350,58 +1368,9 @@ async function startPiMagicContextRuntime(
 		scheduleAfterBootQuiet(() => {
 			void (async () => {
 				try {
-					let sessions:
-						| Array<{ sessionId: string; directory: string }>
-						| undefined;
-					await runSessionProjectBackfill(
-						database,
-						async (afterSessionId, limit) => {
-							if (!sessions) {
-								const api = await loadDefaultPiSessionApi();
-								const sessionsById = new Map<
-									string,
-									{ sessionId: string; directory: string }
-								>();
-								for (const session of (await api.listSessions()) as Array<{
-									id?: unknown;
-									cwd?: unknown;
-								}>) {
-									const sessionId =
-										typeof session?.id === "string" ? session.id : "";
-									const directory =
-										typeof session?.cwd === "string" ? session.cwd : "";
-									if (
-										sessionId &&
-										(!sessionsById.has(sessionId) || directory)
-									) {
-										sessionsById.set(sessionId, { sessionId, directory });
-									}
-								}
-								sessions = [...sessionsById.values()];
-							}
-							const offset =
-								afterSessionId === null
-									? 0
-									: sessions.findIndex(
-											(session) => session.sessionId === afterSessionId,
-										) + 1;
-							return sessions.slice(offset, offset + limit);
-						},
-						{ allowHomeProject },
-					);
-					const api = await loadDefaultPiSessionApi();
-					const paths = new Map<string, string>();
-					for (const session of (await api.listSessions()) as Array<{
-						id?: unknown;
-						path?: unknown;
-					}>) {
-						if (
-							typeof session.id === "string" &&
-							typeof session.path === "string"
-						)
-							paths.set(session.id, session.path);
-					}
-					await backfillPiSessionActivity(database, PI_HARNESS_KIND, paths);
+					await runPiStartupSessionBackfills(database, PI_HARNESS_KIND, {
+						allowHomeProject,
+					});
 				} catch (err) {
 					warn(`[session-projects] background runner failed: ${err}`);
 				}
@@ -1905,7 +1874,10 @@ async function startPiMagicContextRuntime(
 
 	function syncDreamerProjectRegistration(
 		current: ResolvedPiProjectDeps,
-		modelRegistry?: { find(provider: string, modelId: string): unknown },
+		ctx: {
+			modelRegistry?: { find(provider: string, modelId: string): unknown };
+			sessionManager?: unknown;
+		},
 	): void {
 		if (sessionShuttingDown) return;
 		// No identity means this directory is not a project (for example the home
@@ -1924,13 +1896,24 @@ async function startPiMagicContextRuntime(
 			});
 			return;
 		}
+		// Pi exposes the concrete manager at runtime. getSessionDir() alone also
+		// returns the current project's native folder, not the nested history root.
+		const manager = ctx.sessionManager as
+			| { getCustomSessionDir?: () => string | undefined }
+			| undefined;
+		const sessionDir =
+			PI_HARNESS_KIND === "pi" &&
+			typeof manager?.getCustomSessionDir === "function"
+				? (manager.getCustomSessionDir() ?? null)
+				: undefined;
 		registerPiDreamerProject({
 			db,
 			projectDir: current.projectDir,
 			projectIdentity: current.projectIdentity,
 			registrationOwner: dreamerRegistrationOwner,
 			config: timerConfig,
-			modelRegistry,
+			modelRegistry: ctx.modelRegistry,
+			sessionDir,
 			sampleDreamRun: () => {
 				const fresh = liveReaderFor(current.projectDir, current.config).poll()
 					.effective;
@@ -2045,6 +2028,7 @@ async function startPiMagicContextRuntime(
 	pi.on("session_start", async (event, ctx) => {
 		const cloneSession = beginPiCloneSessionStart(event, ctx);
 		bindStaleBuildNotice(ctx, import.meta.url);
+		bindFreeTierNotice(ctx);
 		// Pi emits session_start for new, resumed, and reloaded sessions. Re-read
 		// this cwd's config before setting the active tools so a memory.enabled
 		// change takes effect at the next session without restarting Pi.
@@ -2062,8 +2046,26 @@ async function startPiMagicContextRuntime(
 		activeModelRegistry = ctx.modelRegistry;
 		activeModelChainContext = ctx;
 		reportPiModelChains(ctx, current);
-		if (ctx.hasUI) syncDreamerProjectRegistration(current, ctx.modelRegistry);
-		syncCtxMemoryToolEnabled(pi, current.config.memory.enabled);
+		if (ctx.hasUI) syncDreamerProjectRegistration(current, ctx);
+		const activation = syncCtxMemoryToolEnabled(
+			pi,
+			current.config.memory.enabled,
+		);
+		// A pending tool rebuild can leave the first request with the old roster.
+		if (activation && typeof activation.then === "function") {
+			try {
+				const activated = await withTimeout(
+					Promise.resolve(activation).then(() => true),
+					TOOL_ACTIVATION_TIMEOUT_MS,
+				);
+				if (!activated)
+					warn(
+						`session_start: tool activation timed out after ${TOOL_ACTIVATION_TIMEOUT_MS}ms`,
+					);
+			} catch (error) {
+				warn("session_start: tool activation failed:", error);
+			}
+		}
 
 		const failuresToShow = claimConfigParseFailuresOnce(
 			"pi",
@@ -2440,10 +2442,7 @@ async function startPiMagicContextRuntime(
 		onProjectSeen: (identity) => seenDreamerProjectIdentities.add(identity),
 		ensureRegistered: (ctx) => {
 			if ((ctx as typeof ctx & { hasUI?: boolean }).hasUI)
-				syncDreamerProjectRegistration(
-					resolveCurrentProjectDeps(ctx),
-					ctx.modelRegistry,
-				);
+				syncDreamerProjectRegistration(resolveCurrentProjectDeps(ctx), ctx);
 		},
 		registrationOwner: dreamerRegistrationOwner,
 	});
@@ -2565,10 +2564,7 @@ async function startPiMagicContextRuntime(
 				activeModelRegistry = ctx.modelRegistry;
 				activeModelChainContext = ctx;
 				if (ctx.hasUI)
-					syncDreamerProjectRegistration(
-						effectiveProjectDeps,
-						ctx.modelRegistry,
-					);
+					syncDreamerProjectRegistration(effectiveProjectDeps, ctx);
 			} catch (err) {
 				warn("before_agent_start: dreamer registration sync threw:", err);
 			}
@@ -2880,15 +2876,31 @@ async function startPiMagicContextRuntime(
 				clearPiChannel1State(sessionId);
 				return;
 			}
-			const block = maybeChannel1ReminderForToolResult({
-				db,
-				sessionId,
-				toolName: event.toolName,
-				content: event.content,
-			});
+			// A result a script's call produced goes back to the script, not the
+			// model: it is left untouched and is not measured, so the reminder
+			// waits for the next result the model sees. A ctx_reduce a script ran
+			// still counts as the agent reducing.
+			const nested = isNestedPiToolResult(
+				event as { toolCallId?: unknown; parentToolCallId?: unknown },
+				PI_HARNESS_KIND,
+			);
+			if (nested && event.toolName === "ctx_reduce") {
+				markPiChannel1Reduced(sessionId, db);
+			}
+			const block = nested
+				? null
+				: maybeChannel1ReminderForToolResult({
+						db,
+						sessionId,
+						toolName: event.toolName,
+						content: event.content,
+					});
 			if (db) maybeDeliverChannel2Pi(pi, db, sessionId);
 			if (!block) return;
-			return { content: [...event.content, block] };
+			return appendReminderToPiToolResult(
+				event as typeof event & { structuredContent?: unknown },
+				block,
+			) as { content: typeof event.content; details?: unknown };
 		} catch (err) {
 			log(
 				`tool_result hook failed (continuing): ${err instanceof Error ? err.message : String(err)}`,

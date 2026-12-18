@@ -1,4 +1,4 @@
-import { expect, it, mock, spyOn } from "bun:test";
+import { expect, it, jest, mock, spyOn } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -33,6 +33,8 @@ import { assistantMessage, fakeContext, userMessage } from "./test-utils.test";
 
 const skipped = "session_start: cache TTL seed skipped (storage busy)";
 
+type ToolActivation = (apply: () => void) => void | Promise<void>;
+
 async function withSession(
 	sessionId: string,
 	test: (fixture: {
@@ -45,9 +47,11 @@ async function withSession(
 		messages: ReturnType<typeof userMessage>[];
 		notify: ReturnType<typeof mock>;
 		readHeader: () => { parentSession: string | null | undefined };
+		readToolRoster: () => string;
 	}) => Promise<void>,
 	agent?: { kind: "main" | "sub" },
 	parentSession?: string | null,
+	activateTools?: ToolActivation,
 ) {
 	const root = createTestTempDir("pi-start-cache-ttl-").dir;
 	const originalConfigHome = process.env.XDG_CONFIG_HOME;
@@ -57,13 +61,20 @@ async function withSession(
 		string,
 		Array<(event: unknown, ctx: unknown) => unknown>
 	>();
+	let activeTools: string[] = [];
+	const readToolRoster = () => activeTools.join(", ");
 	const pi = {
 		events: { on: () => () => {} },
 		on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) =>
 			handlers.set(event, [...(handlers.get(event) ?? []), handler]),
-		registerTool: () => {},
-		getActiveTools: () => [],
-		setActiveTools: () => {},
+		registerTool: ({ name }: { name: string }) => {
+			if (activateTools) activeTools.push(name);
+		},
+		getActiveTools: () => activeTools,
+		setActiveTools: (names: string[]) =>
+			activateTools?.(() => {
+				activeTools = names;
+			}),
 		registerFlag: () => {},
 		registerCommand: () => {},
 		registerEntryRenderer: () => {},
@@ -129,11 +140,15 @@ async function withSession(
 		mkdirSync(join(root, "config", "cortexkit"), { recursive: true });
 		writeFileSync(
 			join(root, "config", "cortexkit", "magic-context.jsonc"),
-			JSON.stringify({ cache_ttl: "1h", dreamer: { disable: true } }),
+			JSON.stringify({
+				cache_ttl: "1h",
+				dreamer: { disable: true },
+				...(activateTools && { memory: { enabled: false } }),
+			}),
 		);
 		await magicContextPiExtension(pi);
 		try {
-			await test({ db, emit, messages, notify, readHeader });
+			await test({ db, emit, messages, notify, readHeader, readToolRoster });
 		} finally {
 			await emit("session_shutdown");
 		}
@@ -144,6 +159,139 @@ async function withSession(
 		cleanupTestTempDir(root);
 	}
 }
+
+function withToolActivation(
+	sessionId: string,
+	activateTools: ToolActivation,
+	test: Parameters<typeof withSession>[1],
+) {
+	return withSession(sessionId, test, undefined, undefined, activateTools);
+}
+
+it("waits for async tool activation before the first request reads the tool roster", async () => {
+	const activation = Promise.withResolvers<void>();
+	const applyAfterRelease = mock((apply: () => void) =>
+		activation.promise.then(apply),
+	);
+	await withToolActivation(
+		"pi-start-async-tools",
+		applyAfterRelease,
+		async ({ emit, readToolRoster }) => {
+			expect(readToolRoster()).toContain("ctx_memory");
+			let firstRequestRoster: string | undefined;
+			const firstRequest = emit("session_start", { reason: "startup" }).then(
+				() => {
+					firstRequestRoster = readToolRoster();
+				},
+			);
+			try {
+				await afterQueuedImmediates();
+				expect(applyAfterRelease).toHaveBeenCalledTimes(1);
+				expect(firstRequestRoster).toBeUndefined();
+			} finally {
+				activation.resolve();
+				await firstRequest;
+			}
+			expect(firstRequestRoster).toContain("ctx_search");
+			expect(firstRequestRoster).not.toContain("ctx_memory");
+		},
+	);
+});
+
+it("keeps synchronous Pi tool activation ahead of the next startup step without yielding", async () => {
+	const order: string[] = [];
+	await withToolActivation(
+		"pi-start-sync-tools",
+		(apply) => {
+			apply();
+			order.push("activation");
+			queueMicrotask(() => order.push("microtask"));
+		},
+		async ({ emit, readToolRoster }) => {
+			const inherit = cloneInheritance.handlePiCloneSessionStart;
+			const startup = spyOn(
+				cloneInheritance,
+				"handlePiCloneSessionStart",
+			).mockImplementation((...args) => {
+				order.push("clone startup");
+				return inherit(...args);
+			});
+			try {
+				await emit("session_start", { reason: "startup" });
+				expect(order).toEqual(["activation", "clone startup", "microtask"]);
+				expect(readToolRoster()).not.toContain("ctx_memory");
+			} finally {
+				startup.mockRestore();
+			}
+		},
+	);
+});
+
+it("continues session_start and warns once if tool activation rejects", async () => {
+	const failure = new Error("host rejected tool activation");
+	await withToolActivation(
+		"pi-start-rejected-tools",
+		() => Promise.reject(failure),
+		async ({ db, emit }) => {
+			const log = spyOn(logger, "log");
+			try {
+				await emit("session_start", { reason: "startup" });
+				expect(
+					getOrCreateSessionMeta(db, "pi-start-rejected-tools").cacheTtl,
+				).toBe("1h");
+				expect(
+					log.mock.calls.filter(([line]) =>
+						line.includes("WARN session_start: tool activation"),
+					),
+				).toEqual([
+					[expect.stringContaining("tool activation failed"), failure],
+				]);
+			} finally {
+				log.mockRestore();
+			}
+		},
+	);
+});
+
+it("continues session_start and warns once when tool activation never settles", async () => {
+	await withToolActivation(
+		"pi-start-stalled-tools",
+		() => new Promise(() => {}),
+		async ({ emit, readToolRoster }) => {
+			const log = spyOn(logger, "log");
+			jest.useFakeTimers({ doNotFake: ["setImmediate", "performance"] });
+			let firstRequestRoster: string | undefined;
+			const firstRequest = emit("session_start", { reason: "startup" }).then(
+				() => {
+					firstRequestRoster = readToolRoster();
+				},
+			);
+			try {
+				await afterQueuedImmediates();
+				jest.advanceTimersByTime(4_999);
+				await afterQueuedImmediates();
+				expect(firstRequestRoster).toBeUndefined();
+				jest.advanceTimersByTime(1);
+				await afterQueuedImmediates();
+				expect(firstRequestRoster).toContain("ctx_memory");
+				await firstRequest;
+				expect(
+					log.mock.calls.filter(([line]) =>
+						line.includes("WARN session_start: tool activation"),
+					),
+				).toEqual([
+					[
+						expect.stringContaining("tool activation timed out after 5000ms"),
+						undefined,
+					],
+				]);
+			} finally {
+				jest.useRealTimers();
+				log.mockRestore();
+			}
+		},
+	);
+});
 
 it("skips a busy Pi startup TTL seed, still prewarms, and saves the TTL on the next context pass", async () => {
 	const sessionId = "pi-start-busy-cache-ttl";

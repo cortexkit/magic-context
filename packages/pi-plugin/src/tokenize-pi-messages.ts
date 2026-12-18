@@ -152,7 +152,7 @@ export function tokenizePiMessages(
 				msg.role === "custom"
 			) {
 				if (typeof content === "string") {
-					conversation += estimateTokens(content);
+					conversation += estimateTokens(content, "session");
 					continue;
 				}
 				if (!Array.isArray(content)) continue;
@@ -163,13 +163,13 @@ export function tokenizePiMessages(
 					switch (p.type) {
 						case "text":
 							if (typeof p.text === "string")
-								conversation += estimateTokens(p.text);
+								conversation += estimateTokens(p.text, "session");
 
 							break;
 						case "thinking":
 						case "redacted_thinking":
 							if (!p.redacted && typeof p.thinking === "string")
-								conversation += estimateTokens(p.thinking);
+								conversation += estimateTokens(p.thinking, "session");
 							if (
 								!opaqueCounted &&
 								(p.redacted ||
@@ -197,13 +197,13 @@ export function tokenizePiMessages(
 							// Mirrors OpenCode's `tool_use` case where input is
 							// the args payload.
 							if (typeof p.name === "string")
-								toolCall += estimateTokens(p.name);
+								toolCall += estimateTokens(p.name, "session");
 							if (p.arguments !== undefined) {
 								const s =
 									typeof p.arguments === "string"
 										? p.arguments
 										: safeJsonStringify(p.arguments);
-								if (s) toolCall += estimateTokens(s);
+								if (s) toolCall += estimateTokens(s, "session");
 							}
 							break;
 					}
@@ -216,7 +216,7 @@ export function tokenizePiMessages(
 			// result ~4KB on a typical `read`), so it dominates the bucket.
 			if (msg.role === "toolResult") {
 				if (typeof content === "string") {
-					toolCall += estimateTokens(content);
+					toolCall += estimateTokens(content, "session");
 					continue;
 				}
 				if (!Array.isArray(content)) continue;
@@ -224,7 +224,7 @@ export function tokenizePiMessages(
 					if (!part || typeof part !== "object") continue;
 					const p = part as MaybePart;
 					if (p.type === "text" && typeof p.text === "string") {
-						toolCall += estimateTokens(p.text);
+						toolCall += estimateTokens(p.text, "session");
 					} else if (p.type === "image") {
 						toolCall += PI_IMAGE_TOKENS;
 					}

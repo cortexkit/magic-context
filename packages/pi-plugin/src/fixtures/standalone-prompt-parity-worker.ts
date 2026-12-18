@@ -292,7 +292,8 @@ export async function runStandaloneParityWorker(input: WorkerInput) {
 			await register();
 			const db = openDatabase();
 			if (!db) throw new Error("Standalone parity database failed to open");
-			for (const id of ids) getOrCreateSessionMeta(db, id, input.host);
+			for (const id of ids)
+				getOrCreateSessionMeta(db, id, undefined, input.host);
 			const snapshot = (
 				kind: string,
 				returned: unknown[],

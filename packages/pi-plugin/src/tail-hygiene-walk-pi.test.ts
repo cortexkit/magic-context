@@ -1746,7 +1746,7 @@ describe("Pi tail-hygiene content memo across long histories", () => {
 			tokenizer.mockClear();
 			__test.resetContentMemoCounters();
 			const after = walk(messages);
-			expect(tokenizer.mock.calls).toEqual([[edited]]);
+			expect(tokenizer.mock.calls).toEqual([[edited, "session"]]);
 			expect(__test.contentMemoStats()).toMatchObject({ hits: 299, misses: 1 });
 			expect(after.contentSignature).not.toBe(before.contentSignature);
 			expect(after.parts[3]?.contentHash).not.toBe(

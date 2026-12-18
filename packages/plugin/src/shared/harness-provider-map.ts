@@ -26,8 +26,8 @@
  * harnesses also expose plain `openai` and `google` providers for direct API
  * keys, while the canonical prefix does not record whether a subscription or
  * API-key backend should win. The runtime starts with the preferred
- * subscription form and subagent-runner may retry once with the untranslated
- * canonical form when that form reports missing credentials.
+ * subscription form; if the host cannot find it, look up the original and
+ * canonical forms before giving up.
  *
  * Only the provider prefix before the first slash is translated. Model IDs,
  * including nested IDs containing more slashes, are preserved byte-for-byte.
@@ -127,4 +127,11 @@ export function ompModelRefToCanonical(ref: string): string {
 /** Canonical shared-config model reference -> OMP-native selector. */
 export function resolveModelRefForOmp(ref: string): string {
     return remapProviderPrefix(ompModelRefToCanonical(ref), CANONICAL_TO_OMP_PROVIDER);
+}
+
+/** Host lookup starts with the existing translation, not aliases from other hosts. */
+export function piHostModelRefLookupOrder(ref: string, harness: "pi" | "omp"): string[] {
+    const mapped = harness === "omp" ? resolveModelRefForOmp(ref) : resolveModelRefForPi(ref);
+    const canonical = harness === "omp" ? ompModelRefToCanonical(ref) : piModelRefToCanonical(ref);
+    return [...new Set([mapped, ref, canonical])];
 }

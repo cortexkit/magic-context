@@ -1,4 +1,4 @@
-import type { Database } from "../../shared/sqlite";
+import { type Database, inRootAsyncContext } from "../../shared/sqlite";
 import { deleteTagIdentityRevisions } from "./storage-tag-identity-revision";
 
 // context.db already has this key/value table. A session's project binding can
@@ -66,18 +66,20 @@ export function observeSessionActivity(db: Database, sessionId: string, time = D
     }
     current.latest = Math.max(current.latest, time);
     if (!current.timer) {
-        current.timer = setTimeout(
-            () => {
-                current.timer = undefined;
-                try {
-                    advanceSessionActivity(db, sessionId, current.latest);
-                    current.lastWrite = Date.now();
-                } catch {
-                    // A closed connection cannot be flushed; the next host event retries.
-                    sessions.delete(sessionId);
-                }
-            },
-            Math.max(1, INTERVAL_MS - (time - current.lastWrite)),
+        current.timer = inRootAsyncContext(() =>
+            setTimeout(
+                () => {
+                    current.timer = undefined;
+                    try {
+                        advanceSessionActivity(db, sessionId, current.latest);
+                        current.lastWrite = Date.now();
+                    } catch {
+                        // A closed connection cannot be flushed; the next host event retries.
+                        sessions.delete(sessionId);
+                    }
+                },
+                Math.max(1, INTERVAL_MS - (time - current.lastWrite)),
+            ),
         );
         current.timer.unref?.();
     }

@@ -1596,12 +1596,12 @@ describe("Pi doctor", () => {
                 embedding: { provider: "local" },
                 historian: {
                     pi: {
-                        model: "google/antigravity-gemini-3.8-flash",
+                        model: "googl/antigravity-gemini-3.8-flash",
                         fallback_models: ["ollama-cloud/deepseek-v4-flash:0731"],
                     },
                 },
                 dreamer: {
-                    pi: { model: "google/antigravity-gemini-3.8-flash" },
+                    pi: { model: "googl/antigravity-gemini-3.8-flash" },
                     tasks: { curate: { schedule: "0 4 * * 0" }, verify: { schedule: "" } },
                 },
             }),
@@ -1621,7 +1621,7 @@ describe("Pi doctor", () => {
         expect(code).toBe(1);
         const output = prompts.messages.join("\n");
         expect(output).toContain(
-            "FAIL Pi historian has no model Pi lists, so it will not run: historian: google/antigravity-gemini-3.8-flash (did you mean google-antigravity/antigravity-gemini-3.8-flash?), ollama-cloud/deepseek-v4-flash:0731 (did you mean ollama-cloud/deepseek-v4.1-flash?)",
+            "FAIL Pi historian has no model Pi lists, so it will not run: historian: googl/antigravity-gemini-3.8-flash (did you mean google-antigravity/antigravity-gemini-3.8-flash?), ollama-cloud/deepseek-v4-flash:0731 (did you mean ollama-cloud/deepseek-v4.1-flash?)",
         );
         expect(output).toContain("WARN Pi dreamer task curate has no model Pi lists");
         // An unscheduled task cannot run, so its chain is not reported.

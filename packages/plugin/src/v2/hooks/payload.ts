@@ -308,6 +308,37 @@ function contentValueAttachments(value: Part[]): Part[] {
         }));
 }
 
+/** Project rendered messages for sizing without applying input-only edits such as tag stripping. */
+export function projectRequestSizingMessages(
+    draft: SessionContext,
+    messages: V2Message[],
+): MessageLike[] {
+    return messages.map((message) => ({
+        info: { id: message.id, role: message.role, sessionID: draft.sessionID },
+        parts: message.content.map((part) => {
+            if (part.type !== "tool-result" || !isRecord(part.result)) return part;
+            const result = part.result;
+            const items =
+                result.type === "content" && Array.isArray(result.value)
+                    ? (result.value as Part[])
+                    : undefined;
+            const output = isToolError(part)
+                ? toolErrorText(result)
+                : items
+                  ? contentValueText(items)
+                  : (result.value ?? "");
+            return {
+                type: "tool",
+                state: {
+                    input: "",
+                    output,
+                    ...(items ? { attachments: contentValueAttachments(items) } : {}),
+                },
+            };
+        }),
+    }));
+}
+
 /**
  * Rebuild a file-bearing tool result after the pipeline changed its text (a tag prefix, for
  * example). The host's file entries are kept by reference and in their original positions, so
@@ -585,17 +616,21 @@ export function adaptPayload(
         // Sizing needs the same ordering as commit, including tool results that
         // are separated from their calls again here, but must not publish the
         // rendered messages or change the original synthetic heads.
-        render(publish: boolean): V2Message[] {
+        render(
+            publish: boolean,
+            sourceMessages: readonly MessageLike[] = messages,
+            toolResultSources?: Map<Part, unknown>,
+        ): V2Message[] {
             let head = 0;
             const rendered: V2Message[] = [];
             // Only Anthropic gets the general empty-text guard. Images whose
             // saved replacement is empty must be omitted on every provider so
             // switching providers cannot change an already served image marker.
             const emptyTextGuard = modelAcceptsEmptyContent(draft.model.providerID);
-            const imageOmissions = getEmptyImageParts(messages);
+            const imageOmissions = getEmptyImageParts(sourceMessages);
             let omitted = 0;
             let emptyTextParts = 0;
-            for (const message of messages) {
+            for (const message of sourceMessages) {
                 const original =
                     originals.get(message) ??
                     (typeof message.info.id === "string"
@@ -758,6 +793,7 @@ export function adaptPayload(
                                             value: state.output,
                                         },
                         };
+                        toolResultSources?.set(result, part);
                         if (bridge.inlineResult || bridge.resultMessage === original)
                             content.push(result);
                         else following.push({ ...bridge.resultMessage, content: [result] });

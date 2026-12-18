@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
     calibrationForModelKey,
     type DecisionCalibration,
@@ -17,6 +18,7 @@ export interface FrozenSessionDecisionCalibration {
     toolsRatio: number;
     proseRatio: number;
     source: DecisionCalibration["source"];
+    modelIdFallbackAccepted?: true;
 }
 
 interface CalibrationStateNamespace {
@@ -24,9 +26,12 @@ interface CalibrationStateNamespace {
     hygieneUnitsVersion?: number;
 }
 
-interface SessionCalibrationRow {
-    model_key?: string;
-    deferred_execute_state?: string | null;
+export interface SessionCalibrationSnapshot {
+    model_key: string | null;
+    deferred_execute_state: string | null;
+}
+
+interface SessionCalibrationRow extends SessionCalibrationSnapshot {
     last_nudge_undropped?: number | null;
     last_nudge_level?: string | null;
 }
@@ -34,8 +39,51 @@ interface SessionCalibrationRow {
 export interface SessionDecisionCalibrationPass {
     bustPermitted: boolean;
     modelKey?: string | null;
+    adoptOnModelSwitch?: boolean;
     bustReason?: string;
     onAdopt?: (message: string) => void;
+    /** Pi admission already read the session row under its writer lock. */
+    admissionSnapshot?: SessionCalibrationSnapshot;
+}
+
+interface RequestOnlyCalibrationScope {
+    sessionId: string;
+    modelKey: string | null;
+    open: boolean;
+}
+
+// A request that is not the session's next one (an Oh My Pi side turn) is
+// sized for its own model but must leave the session's frozen calibration as
+// it is: the session's next request would otherwise find another model's
+// ratios and write its own back. The scope follows the request's async work,
+// so a concurrent pass of the same session outside it is unaffected.
+const requestOnlyCalibrationScope = new AsyncLocalStorage<RequestOnlyCalibrationScope>();
+
+function canonicalRequestModelKey(modelKey: string | null | undefined): string | null {
+    return modelKey ? piModelRefToCanonical(modelKey).toLowerCase() : null;
+}
+
+/**
+ * Run one request that is not the session's next one. Every calibration read
+ * for `sessionId` inside `run` returns the ratios `modelKey` would adopt, and
+ * nothing is written or logged; the scope closes when `run` settles, so work
+ * it scheduled for later reads the stored calibration again.
+ */
+export async function runWithRequestOnlyCalibration<T>(
+    sessionId: string,
+    modelKey: string | null | undefined,
+    run: () => Promise<T>,
+): Promise<T> {
+    const scope: RequestOnlyCalibrationScope = {
+        sessionId,
+        modelKey: canonicalRequestModelKey(modelKey),
+        open: true,
+    };
+    try {
+        return await requestOnlyCalibrationScope.run(scope, run);
+    } finally {
+        scope.open = false;
+    }
 }
 
 function finitePositive(value: unknown): value is number {
@@ -45,6 +93,10 @@ function finitePositive(value: unknown): value is number {
 function parseFrozenCalibration(value: unknown): FrozenSessionDecisionCalibration | null {
     if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
     const candidate = value as Partial<FrozenSessionDecisionCalibration>;
+    const { source } = candidate;
+    // Older releases stored model-name matches but ignored them when loading frozen calibration.
+    // Leave those entries unread until the normal adoption pass writes a new one.
+    const markedModelId = source === "model-id" && candidate.modelIdFallbackAccepted === true;
     if (
         typeof candidate.revision !== "string" ||
         candidate.revision.length === 0 ||
@@ -53,7 +105,7 @@ function parseFrozenCalibration(value: unknown): FrozenSessionDecisionCalibratio
         !finitePositive(candidate.systemRatio) ||
         !finitePositive(candidate.toolsRatio) ||
         !finitePositive(candidate.proseRatio) ||
-        (candidate.source !== "seed" && candidate.source !== "family-fallback")
+        (source !== "seed" && source !== "family-fallback" && !markedModelId)
     ) {
         return null;
     }
@@ -64,7 +116,8 @@ function parseFrozenCalibration(value: unknown): FrozenSessionDecisionCalibratio
         systemRatio: candidate.systemRatio,
         toolsRatio: candidate.toolsRatio,
         proseRatio: candidate.proseRatio,
-        source: candidate.source,
+        source,
+        ...(markedModelId ? { modelIdFallbackAccepted: true } : {}),
     };
 }
 
@@ -132,6 +185,7 @@ function freezeCalibration(calibration: DecisionCalibration): FrozenSessionDecis
         toolsRatio: calibration.toolsRatio,
         proseRatio: calibration.proseRatio,
         source: calibration.source,
+        ...(calibration.source === "model-id" ? { modelIdFallbackAccepted: true } : {}),
     };
 }
 
@@ -211,31 +265,49 @@ function persistNamespace(
 
 /**
  * Read the calibration frozen with the active session generation. A new table is
- * adopted only when the caller already has permission to replace cached decisions.
+ * adopted only when the caller already has permission to replace cached decisions
+ * or the request goes to a different model. A switch updates accounting, not
+ * permission to edit the request.
  */
 export function sessionDecisionCalibration(
     db: Database,
     sessionId: string,
     pass?: SessionDecisionCalibrationPass,
 ): DecisionCalibration {
-    const row = readSessionRow(db, sessionId);
+    const row = pass?.admissionSnapshot ?? readSessionRow(db, sessionId);
     const root = parseStateRoot(row?.deferred_execute_state);
     const namespace = parseNamespace(root);
-    if (!pass?.bustPermitted) {
-        return namespace.active
-            ? thawCalibration(namespace.active)
-            : resolveDecisionCalibration(undefined, undefined);
+    const active = namespace.active ? thawCalibration(namespace.active) : undefined;
+    const requestOnly = requestOnlyCalibrationScope.getStore();
+    if (requestOnly?.open && requestOnly.sessionId === sessionId) {
+        // The same answer a model-switch adoption would give, kept in memory.
+        // Without a frozen table there is nothing to switch from, as below.
+        if (!active) return resolveDecisionCalibration(undefined, undefined);
+        if (requestOnly.modelKey === null || requestOnly.modelKey === active.modelKey) {
+            return active;
+        }
+        return thawCalibration(freezeCalibration(calibrationForModelKey(requestOnly.modelKey)));
+    }
+    const requestKey = canonicalRequestModelKey(pass?.modelKey);
+    const modelSwitched =
+        pass?.adoptOnModelSwitch === true &&
+        requestKey !== null &&
+        active !== undefined &&
+        active.modelKey !== requestKey;
+    if (!pass || (!pass.bustPermitted && !modelSwitched)) {
+        return active ?? resolveDecisionCalibration(undefined, undefined);
     }
 
-    const key = piModelRefToCanonical(pass.modelKey ?? row?.model_key ?? "");
-    const candidate = freezeCalibration(calibrationForModelKey(key));
+    const key = requestKey ?? piModelRefToCanonical(row?.model_key ?? "");
+    const calibration = calibrationForModelKey(key);
+    const candidate = freezeCalibration(calibration);
     if (!namespace.active || !sameCalibration(namespace.active, candidate)) {
         const previousRevision = namespace.active?.revision ?? "unfrozen";
         persistNamespace(db, sessionId, row?.deferred_execute_state, root, {
             ...namespace,
             active: candidate,
         });
-        if (namespace.active) {
+        if (namespace.active || calibration.seeded) {
             pass.onAdopt?.(
                 `calibration revision ${previousRevision} → ${candidate.revision} adopted (bust=${pass.bustReason ?? "unknown"})`,
             );

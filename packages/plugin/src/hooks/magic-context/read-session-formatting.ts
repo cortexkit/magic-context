@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, resolve, sep } from "node:path";
+import { countWithTokenSidecar } from "../../features/magic-context/token-count-sidecar";
 import { COMMIT_VERB_PATTERN, createCommitHashExtractPattern } from "../../shared/commit-detection";
 import { OMO_INTERNAL_INITIATOR_MARKER } from "../../shared/internal-initiator-marker";
 import { log } from "../../shared/logger";
@@ -113,19 +115,24 @@ export function extractToolCallSummaries(parts: unknown[]): string[] {
         const input = state.input as Record<string, unknown> | null;
         const metadata = state.metadata as Record<string, unknown> | null;
 
-        // Prefer the call's own description. A shell call does not always have
-        // one (Pi's bash tool takes none), so extractKeyArg falls back to its command.
+        // Descriptions can be host-injected and must not hide the call's key
+        // argument (e.g. a shell command). A shell call also does not always
+        // have one (Pi's bash tool takes none), so extractKeyArg falls back to its command.
         const description =
             (input && typeof input.description === "string" && input.description) ||
             (metadata && typeof metadata.description === "string" && metadata.description);
+        const toolName = p.tool as string;
+        const keyArg = extractKeyArg(toolName, input);
         if (description) {
-            summaries.push(`TC: ${description}`);
+            summaries.push(
+                keyArg && keyArg !== description
+                    ? `TC: ${description} — ${keyArg}`
+                    : `TC: ${description}`,
+            );
             continue;
         }
 
         // Fall back to tool_name(key_arg) for common tools
-        const toolName = p.tool as string;
-        const keyArg = extractKeyArg(toolName, input);
         summaries.push(keyArg ? `TC: ${toolName}(${keyArg})` : `TC: ${toolName}`);
     }
     return summaries;
@@ -173,10 +180,14 @@ let tokenizerSyncAttempted = false;
 let tokenizerLoadPromise: Promise<boolean> | undefined;
 let tokenizerWarningSent = false;
 let tokenizerEncodingPath: string | undefined;
+let tokenizerImplementationPath: string | undefined;
+let tokenizerExactIdentity: string | null | undefined;
 let tokenizerSerializedTableBytes: number | null | undefined;
 
-function recordTokenizerEncodingPath(path: string): void {
+function recordTokenizerEncodingPath(path: string, implementationPath?: string): void {
     tokenizerEncodingPath = path;
+    tokenizerImplementationPath = implementationPath;
+    tokenizerExactIdentity = undefined;
     tokenizerSerializedTableBytes = undefined;
 }
 
@@ -346,7 +357,44 @@ export function tokenCountUsesByteBound(text: string): boolean {
     return text.length > 1024 * 1024 || /[\p{L}\p{N}]{16385}/u.test(text);
 }
 
-export function estimateTokens(text: string): number {
+/** Hash the installed implementation and vocabulary, not their installation paths. */
+function exactTokenizerIdentity(): string | undefined {
+    if (tokenizerExactIdentity !== undefined) return tokenizerExactIdentity ?? undefined;
+    tokenizerExactIdentity = null;
+    if (!tokenizerImplementationPath || !tokenizerEncodingPath) return;
+    try {
+        // Change the epoch if the local encoder's token semantics ever change.
+        const digest = createHash("sha256").update("magic-context-exact-claude-v1\0");
+        const pending = [tokenizerImplementationPath, tokenizerEncodingPath];
+        const root = `${dirname(realpathSync(tokenizerImplementationPath))}${sep}`;
+        const visited = new Set<string>();
+        let bytes = 0;
+        while (pending.length) {
+            const entry = pending.pop();
+            if (!entry) continue;
+            const path = realpathSync(entry);
+            if (visited.has(path)) continue;
+            if (!path.startsWith(root) || visited.size >= 32) return;
+            visited.add(path);
+            bytes += statSync(path).size;
+            if (bytes > 16 * 1024 * 1024) return;
+            const source = readFileSync(path, "utf8");
+            digest.update(`${source.length}:`).update(source);
+            for (const match of source.matchAll(
+                /(?:require\(|\bfrom\s+|\bimport\()\s*["'](\.\.?\/[^"']+)["']/g,
+            )) {
+                if (match[1]) pending.push(resolve(dirname(path), match[1]));
+            }
+        }
+        tokenizerExactIdentity = digest.digest("hex");
+        return tokenizerExactIdentity;
+    } catch {
+        // Unknown package layouts cannot provide a reusable identity.
+        return undefined;
+    }
+}
+
+export function estimateTokens(text: string, scope?: "session"): number {
     if (!text) return 0;
     const activeTokenizer = getTokenizer();
     if (!activeTokenizer) return estimateTokensHeuristically(text);
@@ -355,7 +403,11 @@ export function estimateTokens(text: string): number {
         // `<EOT>` in tool output) are counted as text instead of throwing. The
         // count is the library's, but long unbroken runs are merged without its
         // quadratic loop (see token-count-exact.ts).
-        return countTokensExactly(activeTokenizer, text);
+        return scope === "session"
+            ? countWithTokenSidecar(text, exactTokenizerIdentity, () =>
+                  countTokensExactly(activeTokenizer, text),
+              )
+            : countTokensExactly(activeTokenizer, text);
     } catch (error) {
         // Estimation must not fail a prompt. Latch the deterministic fallback for
         // the rest of this process so identical text does not alternate between
@@ -371,6 +423,7 @@ export function estimateTokens(text: string): number {
 export function createTokenCountMemo(
     maxEntries: number,
     maxBytes: number,
+    scope?: "session",
 ): (text: string) => number {
     const counts = new Map<
         string,
@@ -380,7 +433,7 @@ export function createTokenCountMemo(
     return (text) => {
         const cached = counts.get(text);
         if (cached && cached.tokenizer === getTokenizer()) return cached.tokens;
-        const tokens = estimateTokens(text);
+        const tokens = estimateTokens(text, scope);
         if (cached) {
             bytes -= text.length * 2;
             counts.delete(text);
@@ -398,6 +451,13 @@ export function createTokenCountMemo(
         return tokens;
     };
 }
+
+/** Wire and reclaim walkers can reuse an identical projected string. */
+export const estimateMemoizedSessionTokens = createTokenCountMemo(
+    100_000,
+    128 * 1024 * 1024,
+    "session",
+);
 
 const promptTokenCounts = new Map<
     string,

@@ -7,6 +7,7 @@ import { getTagsBySession } from "../../features/magic-context/storage-tags";
 import { createTagger } from "../../features/magic-context/tagger";
 import type { Database as DatabaseType } from "../../shared/sqlite";
 import { Database } from "../../shared/sqlite";
+import { createExistingTagResolver, type ExistingTagResolver } from "./tag-id-fallback";
 import { type MessageLike, tagMessages } from "./transform-operations";
 
 type TestPart = { type: "text"; text: string } | { type: "metadata"; value?: string };
@@ -154,4 +155,132 @@ describe("OpenCode tag id fallback adoption", () => {
             owners.set(tagNumber, contentId);
         }
     });
+});
+
+/** Reference: rebuild the stable ordinal view whenever the assignment count changes. */
+function rebuildingResolver(assignments: Map<string, number>): ExistingTagResolver {
+    let size = -1;
+    let scoped = new Map<string, Array<{ id: string; tag: number; index: number }>>();
+    const claimed = new Set<string>();
+    const used = new Set<number>();
+    return {
+        close() {},
+        resolve(owner, kind, id, ordinal, options) {
+            const accept = options?.accept ?? (() => true);
+            claimed.add(id);
+            const exact = assignments.get(id);
+            if (exact !== undefined && accept(exact)) {
+                used.add(exact);
+                return exact;
+            }
+            if (size !== assignments.size) {
+                size = assignments.size;
+                scoped = new Map();
+                for (const [key, tag] of assignments) {
+                    const match = /^(.*):(p|file)(\d+)$/.exec(key);
+                    if (!match) continue;
+                    const group = `${match[1]}:${match[2]}`;
+                    const entries = scoped.get(group) ?? [];
+                    entries.push({ id: key, tag, index: Number.parseInt(match[3], 10) });
+                    scoped.set(group, entries);
+                }
+                for (const entries of scoped.values()) entries.sort((a, b) => a.index - b.index);
+            }
+            const entry = scoped.get(`${owner}:${kind === "message" ? "p" : "file"}`)?.[ordinal];
+            if (!entry || used.has(entry.tag) || claimed.has(entry.id) || !accept(entry.tag))
+                return undefined;
+            assignments.delete(entry.id);
+            assignments.set(id, entry.tag);
+            used.add(entry.tag);
+            return entry.tag;
+        },
+    };
+}
+
+it("keeps the rebuilding resolver's answers over generated legacy and growing histories", () => {
+    const db = openTestDb();
+    try {
+        let rng = 0x1124;
+        function pick(limit: number): number {
+            rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+            return (rng >>> 12) % limit;
+        }
+        let fallbacks = 0;
+        let misses = 0;
+        for (let history = 0; history < 80; history++) {
+            const session = `generated-${history}`;
+            const tagger = createTagger();
+            const oldMap = new Map<string, number>();
+            const resolver = createExistingTagResolver(session, tagger, db);
+            const reference = rebuildingResolver(oldMap);
+            let count = 0;
+            const bind = (id: string) => {
+                tagger.bindTag(session, id, ++count);
+                oldMap.set(id, count);
+            };
+            try {
+                for (let row = 0; row < 20; row++) {
+                    const owner = `origin:${row}`;
+                    bind(owner); // Unscoped legacy rows do not occupy a part ordinal.
+                    for (const suffix of ["p02", "p2", "p5", "p8", "file1", "file6"])
+                        if (pick(4) !== 0) bind(`${owner}:${suffix}`);
+                }
+                for (let step = 0; step < 100; step++) {
+                    const owner = `origin:${pick(28)}`;
+                    const kind = pick(4) === 0 ? "file" : "message";
+                    const id = `${owner}:${kind === "file" ? "file" : "p"}${pick(10)}`;
+                    if (pick(8) === 0) {
+                        tagger.unbindTag(session, id);
+                        oldMap.delete(id);
+                        bind(id);
+                    }
+                    const ordinal = pick(5);
+                    const rejected = pick(count + 2);
+                    const options = { accept: (tag: number) => tag !== rejected };
+                    const wasExact = oldMap.get(id);
+                    const expected = reference.resolve(owner, kind, id, ordinal, options);
+                    expect(resolver.resolve(owner, kind, id, ordinal, options)).toBe(expected);
+                    if (expected !== undefined && expected !== wasExact) fallbacks++;
+                    if (expected === undefined) {
+                        misses++;
+                        if (!oldMap.has(id) && pick(2) === 0) bind(id);
+                    }
+                }
+                expect([...tagger.getAssignments(session)]).toEqual([...oldMap]);
+            } finally {
+                resolver.close();
+            }
+        }
+        expect(fallbacks).toBeGreaterThan(100);
+        expect(misses).toBeGreaterThan(1_000);
+    } finally {
+        db.close();
+    }
+});
+
+it("does not enumerate all assignments again when a new message gets a tag", () => {
+    const db = openTestDb();
+    const session = "growing-index";
+    const tagger = createTagger();
+    const assignments = tagger.getAssignments(session);
+    let enumerations = 0;
+    Object.defineProperty(assignments, Symbol.iterator, {
+        value: () => {
+            enumerations++;
+            return Map.prototype.entries.call(assignments);
+        },
+    });
+    const resolver = createExistingTagResolver(session, tagger, db);
+    try {
+        for (let i = 0; i < 1_000; i++) {
+            const owner = `new-${i}`;
+            const id = `${owner}:p0`;
+            expect(resolver.resolve(owner, "message", id, 0)).toBeUndefined();
+            tagger.bindTag(session, id, i + 1);
+        }
+        expect(enumerations).toBe(1);
+    } finally {
+        resolver.close();
+        db.close();
+    }
 });

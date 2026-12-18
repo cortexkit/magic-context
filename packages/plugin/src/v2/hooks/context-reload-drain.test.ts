@@ -1,10 +1,11 @@
 import { expect, jest, spyOn, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
+import { type ContextDatabase, getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import * as rebase from "../../features/magic-context/store-generation-rebase";
 import * as tokenizer from "../../hooks/magic-context/read-session-formatting";
 import * as systemPrompt from "../../hooks/magic-context/system-prompt-hash";
+import * as dreamTimer from "../../plugin/dream-timer";
 import * as logger from "../../shared/logger";
 import * as modelCache from "../../shared/models-dev-cache";
 import * as notifications from "../../shared/rpc-notifications";
@@ -391,6 +392,85 @@ function pauseStorageProbe(barrier: Gate, probeAlreadyReady = false) {
 }
 
 test.each([
+    "timer",
+    "context pass",
+] as const)("storage recovery registers maintenance once when the %s starts the shared open", async (first) => {
+    const f = await oc2ContextFixture(1089, { area, mockStorageBoot: false });
+    await f.disposeHook();
+    const opened = Promise.withResolvers<ContextDatabase | null>();
+    const reopenStarted = Promise.withResolvers<void>();
+    const bothProbed = Promise.withResolvers<void>();
+    const registered = Promise.withResolvers<void>();
+    let probes = 0;
+    let opens = 0;
+    let now = 0;
+    const original = storageGate.createV2StorageGate;
+    const gateSpy = spyOn(storageGate, "createV2StorageGate").mockImplementationOnce((options) => {
+        const storage = original({
+            ...options,
+            now: () => now,
+            open: () => {
+                if (++opens === 1)
+                    throw Object.assign(new Error("writer busy"), { code: "SQLITE_BUSY" });
+                reopenStarted.resolve();
+                return opened.promise;
+            },
+        });
+        return {
+            ...storage,
+            probe: () => {
+                const result = storage.probe();
+                if (++probes === 3) bothProbed.resolve();
+                return result;
+            },
+        };
+    });
+    const stopped = jest.fn();
+    const registration = spyOn(dreamTimer, "startDreamScheduleTimer").mockImplementation(
+        async () => {
+            registered.resolve();
+            return stopped;
+        },
+    );
+    jest.useFakeTimers({ doNotFake: ["Date", "setImmediate"] });
+    let pass: ReturnType<Oc2ContextFixture["pass"]> | undefined;
+    try {
+        await f.restart();
+        now = 30_000;
+        if (first === "context pass") {
+            pass = f.pass();
+            await atGate(reopenStarted.promise, pass);
+            jest.advanceTimersByTime(30_000);
+        } else {
+            jest.advanceTimersByTime(30_000);
+            await reopenStarted.promise;
+            pass = f.pass();
+        }
+        await atGate(bothProbed.promise, pass);
+        expect(opens).toBe(2);
+        expect(registration).not.toHaveBeenCalled();
+        opened.resolve(f.db);
+        await pass;
+        await registered.promise;
+        expect(registration).toHaveBeenCalledTimes(1);
+        expect(registration.mock.calls[0]?.[0].directory).toBe(dirname(process.env.OPENCODE_DB!));
+        const stopping = f.disposeHook();
+        jest.advanceTimersByTime(600_000);
+        await stopping;
+        expect(opens).toBe(2);
+        expect(registration).toHaveBeenCalledTimes(1);
+        expect(stopped).toHaveBeenCalledTimes(1);
+    } finally {
+        opened.resolve(null);
+        await pass?.catch(() => {});
+        jest.useRealTimers();
+        gateSpy.mockRestore();
+        registration.mockRestore();
+        await f.cleanup();
+    }
+});
+
+test.each([
     "model list",
     "model list rejects",
     "limit refresh",
@@ -453,6 +533,86 @@ test.each([
         jest.useRealTimers();
         refresh.mockRestore();
         await f.cleanup();
+    }
+});
+
+test("v2 usage finishing during disposal does not rearm the idle fold timer", async () => {
+    const catalog = gate();
+    const firstReply = Promise.withResolvers<string>();
+    const firstHandled = Promise.withResolvers<void>();
+    const secondReply = Promise.withResolvers<void>();
+    const usageAborted = Promise.withResolvers<void>();
+    let pauseCatalog = false;
+    let f: Oc2ContextFixture | undefined;
+    let disposal: Promise<void> | undefined;
+    const schedule = spyOn(globalThis, "setTimeout");
+    const cancel = spyOn(globalThis, "clearTimeout");
+    const pendingIdleFolds = () =>
+        schedule.mock.results.filter(({ value }, i) => {
+            const delay = schedule.mock.calls[i]?.[1] ?? 0;
+            // The replies just completed, so their 30-minute timers are still near full length.
+            return (
+                delay > 29 * 60_000 &&
+                delay <= 30 * 60_000 + 1 &&
+                !cancel.mock.calls.some(([timer]) => timer === value)
+            );
+        });
+    try {
+        f = await oc2ContextFixture(1089, {
+            area,
+            cacheTtl: "30m",
+            async listModels() {
+                if (pauseCatalog) await catalog.pause();
+                return [{ id: "gpt-4.1", providerID: "openai", limit: { context: 1_000_000 } }];
+            },
+            async *eventStream(options) {
+                if (!("types" in options) || options.types !== USAGE_EVENT_TYPES) return;
+                options.signal.addEventListener("abort", () => usageAborted.resolve(), {
+                    once: true,
+                });
+                const sessionID = await firstReply.promise;
+                if (!sessionID || options.signal.aborted) return;
+                const succeeded = { type: "session.execution.succeeded", data: { sessionID } };
+                yield succeeded;
+                firstHandled.resolve();
+                await secondReply.promise;
+                if (options.signal.aborted) return;
+                yield { type: "model.updated" };
+                yield succeeded;
+            },
+        });
+        await f.pass();
+        f.respond(1, 120_000);
+        firstReply.resolve(f.session);
+        await firstHandled.promise;
+        expect(pendingIdleFolds()).toHaveLength(1);
+
+        f.respond(1, 130_000);
+        pauseCatalog = true;
+        secondReply.resolve();
+        await catalog.entered;
+        jest.useFakeTimers({ doNotFake: ["Date", "setImmediate"] });
+        disposal = f.disposeHook();
+        await atGate(usageAborted.promise, disposal);
+        expect(pendingIdleFolds()).toHaveLength(0);
+
+        catalog.release();
+        await disposal;
+        expect(getOrCreateSessionMeta(f.db, f.session).lastInputTokens).toBe(130_000);
+        expect(pendingIdleFolds()).toHaveLength(0);
+    } finally {
+        firstReply.resolve("");
+        secondReply.resolve();
+        catalog.release();
+        jest.useRealTimers();
+        try {
+            await disposal;
+            await f?.cleanup();
+        } finally {
+            for (const { value } of pendingIdleFolds()) clearTimeout(value);
+            cancel.mockRestore();
+            schedule.mockRestore();
+        }
     }
 });
 

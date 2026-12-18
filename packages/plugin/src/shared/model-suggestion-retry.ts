@@ -13,12 +13,14 @@ import {
     extractLatestAssistantFailure,
     extractLatestAssistantText,
 } from "./assistant-message-extractor";
+import { backgroundWorkForContext, noteFreeTierRefusal } from "./free-tier-notice";
 import { hiddenModelCooldowns, selectHiddenModelStart } from "./hidden-model-cooldown";
 import { hiddenTerminalFailure, hiddenTerminalFailureLogFields } from "./hidden-provider-failure";
 import { log } from "./logger";
 import type { ModelInput } from "./model-resolution";
 import { sanitizeDiagnosticText } from "./redaction";
 import { modelBodyField, parseProviderModel, toModelEntry } from "./resolve-fallbacks";
+import { inRootAsyncContext } from "./sqlite";
 
 type Client = ReturnType<typeof createOpencodeClient> | undefined;
 
@@ -482,7 +484,9 @@ export async function abortChildRun(client: Client, sessionId: string): Promise<
         // running server-side regardless of whether we wait for its response.
         await Promise.race([
             client.session.abort({ path: { id: sessionId } }),
-            new Promise<void>((resolve) => setTimeout(resolve, ABORT_CALL_TIMEOUT_MS)),
+            new Promise<void>((resolve) =>
+                inRootAsyncContext(() => setTimeout(resolve, ABORT_CALL_TIMEOUT_MS)),
+            ),
         ]);
     } catch (error) {
         log(`[model-retry] child session abort failed for ${sessionId}: ${String(error)}`);
@@ -650,8 +654,10 @@ async function attemptOnce(
     } catch (error) {
         // Non-retryable failures and callers with model suggestions disabled
         // must surface the original error without accepting a provider suggestion.
-        if (!signal?.aborted && !isPromptTimeoutError(error))
+        if (!signal?.aborted && !isPromptTimeoutError(error)) {
             hiddenModelCooldowns.record(label, error);
+            noteFreeTierRefusal(label, error, backgroundWorkForContext(callContext));
+        }
         if (isNonRetryable(error, signal) || !allowModelSuggestions) throw error;
 
         const suggestion = parseModelSuggestion(error);
@@ -901,8 +907,10 @@ async function attemptAndValidate<TOutput, TValidated>(
     try {
         output = await raceWithSignal(options.fetchOutput(args, attempt), options.signal);
     } catch (error) {
-        if (!signal?.aborted && !isPromptTimeoutError(error))
+        if (!signal?.aborted && !isPromptTimeoutError(error)) {
             hiddenModelCooldowns.record(attempt.label, error);
+            noteFreeTierRefusal(attempt.label, error, backgroundWorkForContext(callContext));
+        }
         throw {
             error,
             failureClass: classifyPromptFailure(error, "output", signal),
@@ -933,6 +941,11 @@ async function attemptAndValidate<TOutput, TValidated>(
                     hostError: assistantFailure.error,
                 });
                 hiddenModelCooldowns.record(attempt.label, assistantFailure.error);
+                noteFreeTierRefusal(
+                    attempt.label,
+                    assistantFailure.error,
+                    backgroundWorkForContext(callContext),
+                );
                 throw error;
             }
         }

@@ -7,7 +7,13 @@ import captures from "./fixtures/omp-advisor-18.10.4.json";
 import captures18190 from "./fixtures/omp-advisor-18.19.0.json";
 import captures18203 from "./fixtures/omp-advisor-18.20.3.json";
 import captures18220 from "./fixtures/omp-advisor-18.22.0.json";
-import { isOmpAdvisorRequest } from "./omp-request-kind";
+import captures1944 from "./fixtures/omp-advisor-19.4.4-codex.json";
+import captures1949 from "./fixtures/omp-advisor-19.4.9-codex.json";
+import {
+	isOmpAdvisorRequest,
+	isOmpUnmanagedCaptureRequest,
+	OMP_AUTOLEARN_CAPTURE_PROMPT,
+} from "./omp-request-kind";
 import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
 import { fakeContext } from "./test-utils.test";
 
@@ -358,6 +364,47 @@ function accepted(body: Body, next: Body) {
 	expect(h.stops).toBe(1);
 	expect(h.refusals[0]).toContain("no context pass ran for this operation");
 }
+
+// The advisor's first Codex request and its paired managed main request,
+// captured at OMP's before_provider_request hook with a loopback provider.
+// The fixtures keep the row and block shapes, excerpt long text, and omit
+// unrelated options and tools. omp-advisor-prompt-host.test.ts builds a
+// chat-completions body, so it does not cover either Codex transport.
+for (const capture of [captures1944, captures1949]) {
+	for (const [transport, { advisor, main }] of Object.entries(capture.cases)) {
+		const label = `OMP ${capture.version} Codex ${transport}`;
+		test(`recognises captured ${label} advisor`, () => {
+			accepted(advisor, main);
+		});
+
+		test(`keeps captured ${label} main request behind the fence`, () => {
+			refused(main);
+		});
+	}
+}
+
+test("Codex advisor with inline instructions still needs the stock prompt and advise", () => {
+	const { advisor, main } = captures1949.cases.WebSocket;
+	refused({ ...advisor, tools: main.tools });
+	refused({ ...advisor, input: [main.input[0], ...advisor.input.slice(1)] });
+});
+
+test("Codex inline instruction blocks do not change unmanaged auto-learn recognition", () => {
+	const { main } = captures1949.cases.WebSocket;
+	expect(
+		isOmpUnmanagedCaptureRequest({
+			...main,
+			input: [
+				main.input[0],
+				{
+					role: "user",
+					content: [{ type: "input_text", text: OMP_AUTOLEARN_CAPTURE_PROMPT }],
+				},
+			],
+			tools: [{ type: "function", name: "manage_skill" }],
+		}),
+	).toBe(false);
+});
 
 for (const capture of hostCaptures) {
 	for (const [name, body] of Object.entries(capture.advisors)) {

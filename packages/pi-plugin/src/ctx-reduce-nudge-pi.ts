@@ -117,9 +117,75 @@ function toolResultText(content: readonly unknown[]): string {
 }
 
 /**
+ * Tool-call id prefixes Oh My Pi gives the calls a script makes (eval JS and
+ * Python cells, the browser and computer tools). Source: `callSessionTool` in
+ * Oh My Pi's `eval/js/tool-bridge.ts`, which names registry calls
+ * `js-<tool>-<uuid>` and prelude calls `prelude-<name>-<uuid>`. Oh My Pi's
+ * `tool_result` event carries no parent id, so the prefix is the only signal.
+ * If a later Oh My Pi renames them, nested results are treated as model-facing
+ * again (the reminder lands in the script's data), which never silences a
+ * reminder. `nested-tool-result-pi.test.ts` checks every pinned version.
+ */
+export const OMP_NESTED_TOOL_CALL_ID_PREFIXES = ["js-", "prelude-"] as const;
+
+/**
+ * Whether a `tool_result` belongs to a call another tool made (for example a
+ * Codemode script on Pi, or an eval cell on Oh My Pi) rather than one the model
+ * issued. Such a result goes back to the script, never to the model, so a
+ * reminder appended to it would be used up without reaching the model and
+ * would change what the script receives. Pi marks these calls with
+ * `parentToolCallId`; Oh My Pi only with the id prefixes above.
+ */
+export function isNestedPiToolResult(
+	event: { toolCallId?: unknown; parentToolCallId?: unknown },
+	harness: "pi" | "omp",
+): boolean {
+	if (
+		typeof event.parentToolCallId === "string" &&
+		event.parentToolCallId.length > 0
+	)
+		return true;
+	if (harness !== "omp" || typeof event.toolCallId !== "string") return false;
+	const id = event.toolCallId;
+	return OMP_NESTED_TOOL_CALL_ID_PREFIXES.some((prefix) =>
+		id.startsWith(prefix),
+	);
+}
+
+/**
+ * The `tool_result` handler's change for an appended reminder. Pi 1.8 and newer
+ * drop `structuredContent` when a handler replaces `content` without returning
+ * it too, so every field the result had is returned unchanged alongside the
+ * new content. Oh My Pi ignores `structuredContent` and keeps `details` either
+ * way.
+ */
+export function appendReminderToPiToolResult<C>(
+	event: {
+		content: readonly C[];
+		details?: unknown;
+		structuredContent?: unknown;
+	},
+	block: PiTextContent,
+): {
+	content: Array<C | PiTextContent>;
+	details?: unknown;
+	structuredContent?: unknown;
+} {
+	const change: {
+		content: Array<C | PiTextContent>;
+		details?: unknown;
+		structuredContent?: unknown;
+	} = { content: [...event.content, block] };
+	if (event.details !== undefined) change.details = event.details;
+	if (event.structuredContent !== undefined)
+		change.structuredContent = event.structuredContent;
+	return change;
+}
+
+/**
  * Channel 1 decision for a just-finished tool result. Returns the reminder
- * TextContent block to append (so the caller's `tool_result` handler can return
- * `{ content: [...event.content, block] }`), or null when no nudge should fire.
+ * TextContent block to append (the caller's `tool_result` handler returns it
+ * through `appendReminderToPiToolResult`), or null when no nudge should fire.
  * `toolName` of `ctx_reduce` short-circuits to suppression (the agent is
  * actively managing context) — mirrors OpenCode's `tool.execute.after` branch.
  */

@@ -38,6 +38,7 @@ test("context disposal unregisters only projects without another live context", 
         require: () => db,
         probe: async () => db,
         reason: () => null,
+        retrySoon: () => false,
     });
     const disposedModels: string[] = [];
     _setTestProviderFactoryForProject((embedding) => ({

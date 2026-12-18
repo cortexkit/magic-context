@@ -337,6 +337,14 @@ describe("extractHistorianFailureLines", () => {
             legacy,
         ]);
     });
+
+    it("includes free-tier refusals of background work", () => {
+        const refusal =
+            "[2026-09-05T10:41:06.130Z] [magic-context][global] free-tier refusal: opencode/deepseek-v4.1-flash-free refused Magic Context's dreamer work on its free tier; the run moved on to the next model in its chain, or stopped if none was left";
+        const rateLimit =
+            "[2026-09-05T10:41:07.130Z] [magic-context][global] [dreamer:verify] primary (paid/model) failed: Rate limit exceeded; trying 1 fallback(s)";
+        expect(extractHistorianFailureLines([refusal, rateLimit].join("\n"))).toEqual([refusal]);
+    });
 });
 
 describe("bundleIssueReport secret redaction", () => {

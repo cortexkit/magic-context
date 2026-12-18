@@ -58,7 +58,7 @@ let cachedResolution: CachedResolution | null = null;
 let lastReadFailure: OpenCodeDbReadFailure | null = null;
 const claimedDiagnostics = new Set<string>();
 
-function openCodeDataDir(env: NodeJS.ProcessEnv = process.env, dataHome?: string): string {
+export function openCodeDataDir(env: NodeJS.ProcessEnv = process.env, dataHome?: string): string {
     return join(dataHome ?? env.XDG_DATA_HOME ?? join(homedir(), ".local", "share"), "opencode");
 }
 

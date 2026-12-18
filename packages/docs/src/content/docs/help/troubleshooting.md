@@ -129,6 +129,27 @@ After each Magic Context release, update both hosts before using either one, so 
 
 ---
 
+## Free models refuse background work (OpenCode Zen)
+
+**Symptom:** Magic Context tells you that a model such as `opencode/deepseek-v4.1-flash-free` refuses its background work on the free tier, or summaries and nightly tasks run on a fallback model you didn't expect to pay for.
+
+**Why it happens:** OpenCode Zen's free models accept ordinary OpenCode chats but refuse Magic Context's background runs (historian summaries, `/ctx-recomp` and dreamer tasks) with a free usage limit error. Pi and Oh My Pi get a different refusal for the same models: Zen's free tier only serves requests made from within OpenCode. Magic Context then moves on to the next model in that chain, or stops the run if none is left.
+
+**Fix:** In `magic-context.jsonc`, choose a model outside Zen's free tier for summaries and nightly tasks, and leave the free model out of their `fallback_models`:
+
+```jsonc
+{
+  "historian": { "opencode": { "model": "provider/model" } },
+  "dreamer": { "opencode": { "model": "provider/model" } }
+}
+```
+
+On Pi the keys are `historian.pi.model` and `dreamer.pi.model`; on Oh My Pi, `historian.omp.model` and `dreamer.omp.model`. A task override under `dreamer.<harness>.tasks.<task>.model` replaces the dreamer model for that task.
+
+The notice appears once per model until the host restarts: as a toast on OpenCode 1, as a dialog in the OpenCode 2 terminal, and as a warning on Pi and Oh My Pi. OpenCode 2 Desktop and headless servers have no place to show it, so there it is only in the plugin log, and `doctor --issue` includes that log line.
+
+---
+
 ## `/compact` doesn't shrink the next request in OpenCode 2
 
 Starting with OpenCode 2.3.1, OpenCode can prepare a compaction after a high-usage reply. If `/compact` uses that prepared answer, Magic Context keeps your history, but the next request doesn't get smaller.
@@ -160,6 +181,26 @@ This sets `compaction.background` to `false` in your OpenCode config. You don't 
 5. **Check the relevant budget.** `history_budget_percentage` controls retained compartment history, while `protected_tokens` controls recent token mass protected from normal reclaim. Use the [generated configuration reference](/reference/configuration/#context-management) for exact defaults and ranges.
 
 The [worked percentage example](/concepts/context-reduction/#where-a-pass-lands) explains why crossing a threshold does not imply a target landing size.
+
+---
+
+## A gateway refuses large requests below the model's window
+
+**Symptom:** a gateway or proxy refuses a request that fits the model's window, with an error such as "This request adds about 355,000 new tokens to the session at once (limit 350,000 per request)" or "This session was inactive for more than 4 hours and is too large to resume". Such gateways limit how many new, uncached tokens one request may carry. That limit is separate from the model's context window.
+
+**What Magic Context does:** it recognizes this refusal, reduces the request and retries. From then on it treats the reported limit as that model's input limit for the session.
+
+**Avoid the first refusal:** set an absolute threshold for that model below the gateway's limit, so Magic Context summarizes and reduces the session before a request can reach it:
+
+```jsonc
+{
+  "execute_threshold_tokens": {
+    "my-gateway/my-model": 300000
+  }
+}
+```
+
+The key is the model as `provider/model`. Leave a margin under the gateway's limit, because a resumed or rebuilt prompt counts in full. A lower threshold also means earlier summaries in every session on that model. See [`execute_threshold_tokens`](/reference/configuration/#context-management) for the range and how it combines with `execute_threshold_percentage`.
 
 ---
 

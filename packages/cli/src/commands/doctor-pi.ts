@@ -46,8 +46,8 @@ import { classifyProcessKind, readProcessCommand } from "@magic-context/core/sha
 import { loadPiConfig } from "@magic-context/pi-core/config";
 import {
     findEmptyPiModelChains,
+    findPiHostModel,
     formatEmptyPiModelChain,
-    isPiModelRegistered,
     runnablePiModelChains,
 } from "@magic-context/pi-core/model-chain-health";
 import { parse as parseCommentJson, stringify as stringifyJsonc } from "comment-json";
@@ -598,10 +598,9 @@ function findPiMagicContextCacheDirs(
 
 /**
  * Check the historian and scheduled dreamer model chains against the models
- * Pi lists. Magic Context drops every configured model Pi does not register,
- * and a chain left empty never runs (the historian then stops summarising
- * sessions without any other sign), so each dropped model is named with the
- * closest model Pi does list.
+ * Pi lists, using the same provider order as the runtime. In an empty chain,
+ * report the configured references and their closest listed matches. In a
+ * runnable chain, report the actual provider and model selected by lookup.
  */
 function checkPiModelChains(
     results: CheckResult[],
@@ -641,9 +640,11 @@ function checkPiModelChains(
     }
     const historian = chains.find((chain) => chain.owner === "historian");
     if (historian && !empty.some((chain) => chain.owner === "historian")) {
-        const usable = historian.chain
-            .map((entry) => (typeof entry === "string" ? entry : entry.model))
-            .filter((model) => isPiModelRegistered(model, registry, "pi"));
+        const usable = historian.chain.flatMap((entry) => {
+            const ref = typeof entry === "string" ? entry : entry.model;
+            const model = findPiHostModel(ref, registry, "pi");
+            return model ? [`${model.provider}/${model.id}`] : [];
+        });
         add(results, "pass", `Pi historian model chain resolves: ${usable.join(", ")}`);
     }
 }

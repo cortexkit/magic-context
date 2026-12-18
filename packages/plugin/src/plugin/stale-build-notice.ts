@@ -1,6 +1,7 @@
 import type { HarnessId } from "../shared/harness";
 import { pushNotification } from "../shared/rpc-notifications";
 import { registerStalePluginBuildHost } from "../shared/stale-plugin-build";
+import { bindFreeTierNotice } from "./free-tier-notice-host";
 
 interface ToastClient {
     tui?: {
@@ -15,6 +16,10 @@ export function bindStaleBuildNotice(
     moduleUrl: string,
     harness: HarnessId = "opencode",
 ): void {
+    // Both OpenCode entries (whose bytes are sha256-pinned) call this first thing
+    // with the host's client, so the free-tier refusal notice binds its channel
+    // here too instead of adding a call to either entry.
+    bindFreeTierNotice(client, harness === "opencode2" ? "opencode2" : "opencode");
     registerStalePluginBuildHost({
         moduleUrl,
         harness,

@@ -7,16 +7,11 @@ import {
 	iterateAsyncEntriesToRawMessageRange,
 	iterateEntriesToRawMessageRange,
 } from "../read-session-pi";
-import {
-	asyncLines,
-	asyncSessionHeaders,
-	lines,
-} from "./bounded-session-reader";
-import { defaultPiSessionHeaders } from "./pi-session-history";
+import { asyncLines, lines } from "./bounded-session-reader";
+import { piSessionHeaders } from "./pi-session-history";
 
 export interface PiPrimerRawProviderDeps {
-	/** An explicit session directory, as accepted by SessionManager.listAll. */
-	sessionDir?: string;
+	sessionDir?: string | null;
 }
 
 const MAX_PARTS = 256;
@@ -140,9 +135,7 @@ export function createPiPrimerRawProviderFactory(
 ): (sessionId: string) => Promise<RawMessageProvider | null> {
 	return async (sessionId) => {
 		try {
-			const headers = deps.sessionDir
-				? asyncSessionHeaders(deps.sessionDir, false)
-				: defaultPiSessionHeaders();
+			const headers = piSessionHeaders(deps.sessionDir);
 			let path: string | null = null;
 			for await (const header of headers) {
 				if (header.id === sessionId) {

@@ -67,7 +67,14 @@ export function embeddingModelsMatch(served: string, requested: string): boolean
     }
 
     // With zero or one tag, compare the untagged names using every existing rule.
-    return matchNormalizedEmbeddingModels(servedModel.base, requestedModel.base);
+    // A `/` separator is the same vendor boundary as `-` (a relay may serve
+    // `BAAI/bge-m3` for requested `baai-bge-m3`), so normalize it before
+    // comparing. The `:tag` split above already ran on the original spelling,
+    // where a `:` before the last `/` is not a tag.
+    return matchNormalizedEmbeddingModels(
+        servedModel.base.replace(/\//g, "-"),
+        requestedModel.base.replace(/\//g, "-"),
+    );
 }
 
 export interface EmbeddingTextPrefixes {

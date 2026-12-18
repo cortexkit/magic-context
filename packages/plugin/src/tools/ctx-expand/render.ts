@@ -91,8 +91,14 @@ function keyArg(input: Record<string, unknown> | null | undefined): string {
         const v = input[k];
         if (typeof v === "string" && v.length > 0) return truncate(v, 60);
     }
-    if (typeof input.description === "string") return truncate(input.description, 60);
-    return "";
+    const description =
+        typeof input.description === "string" ? truncate(input.description, 60) : "";
+    if (typeof input.command === "string") {
+        const command = truncate(input.command.replace(/\s+/g, " "), 200);
+        if (command)
+            return description && description !== command ? `${description} — ${command}` : command;
+    }
+    return description;
 }
 
 /**

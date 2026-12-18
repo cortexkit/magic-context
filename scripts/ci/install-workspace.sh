@@ -15,5 +15,7 @@ case "${1:-}" in
   --pause-after-first) retry_options=("$1" "$2"); shift 2 ;;
   --resume-after-first) retry_options=("$1"); shift ;;
 esac
+# macOS runners run Bash 3.2, where an empty array under `set -u` counts as
+# unbound, so expand it only when it has elements.
 exec "$python" scripts/ci/retry-install.py --label 'workspace dependencies' --timeout "$seconds" \
-  "${retry_options[@]}" -- bun install "$@"
+  ${retry_options[@]+"${retry_options[@]}"} -- bun install "$@"

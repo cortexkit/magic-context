@@ -1,4 +1,5 @@
 import type { MessagePort, Worker } from "node:worker_threads";
+import { inRootAsyncContext } from "./sqlite";
 
 /**
  * Stopping a worker thread that still has a SQLite connection open.
@@ -154,7 +155,7 @@ export function createWorkerShutdown(
             }
             giveUp?.addEventListener("abort", terminate, { once: true });
             if (giveUp?.aborted) terminate();
-            const fallback = setTimeout(terminate, deadlineMs);
+            const fallback = inRootAsyncContext(() => setTimeout(terminate, deadlineMs));
             // A host that is exiting must not wait for this timer.
             fallback.unref?.();
             closing = exit.then(() => {

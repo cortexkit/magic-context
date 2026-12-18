@@ -17,6 +17,7 @@ import {
     runnerFeedRow,
     runnerStepFacts,
     runnerStepFactsSchema,
+    runnerUsageSkipReason,
     runnerWarmTouchSchema,
     type RunnerCacheChain,
     type RunnerFeedRow,
@@ -458,7 +459,15 @@ export async function scanRunnerFeed(args: {
                 continue;
             }
             if (head.last && row.occurred_at_ms <= head.last.at) continue;
-            head.pending[id] = { row, firstRun: head.pending[id]?.firstRun ?? state.run };
+            const prior = head.pending[id];
+            // Astrocyte later replaces a step's runner row with the row it records
+            // from the harness's file, and file rows never carry `cache_chain`
+            // (the fact lives only in the 24-hour feed). Keep the chain fact the
+            // runner row reported so the replacement doesn't erase it.
+            const carried = row.cache_chain === undefined && prior?.row.cache_chain !== undefined
+                ? { ...row, cache_chain: prior.row.cache_chain }
+                : row;
+            head.pending[id] = { row: carried, firstRun: prior?.firstRun ?? state.run };
         }
         if (page.next !== null && page.next === state.cursor)
             throw new Error("usage feed cursor did not advance");
@@ -482,7 +491,7 @@ export async function scanRunnerFeed(args: {
             const barrier = ordered.findIndex(([, pending]) => pending.firstRun >= state.run);
             if (barrier >= 0) for (const [, { row }] of ordered.slice(barrier)) {
                 if (!row.warm_up && heads.has(row.session) && row.provider === "anthropic" && row.model && row.prompt &&
-                    row.cache_read === 0 && (row.cache_write ?? 0) >= 20_000) {
+                    row.cache_read === 0 && (row.cache_write ?? 0) >= 20_000 && !runnerUsageSkipReason(row)) {
                     settlingWaveAt = Math.min(settlingWaveAt, row.occurred_at_ms);
                     break;
                 }
@@ -520,6 +529,12 @@ export async function scanRunnerFeed(args: {
         }
         const facts = heads.get(row.session);
         if (!facts || row.occurred_at_ms > now) continue;
+        // Partial usage is not evidence about the cache, even on a keep-warm send.
+        if (runnerUsageSkipReason(row)) {
+            delete head.pending[id];
+            summary.skipped++;
+            continue;
+        }
         // A row still stabilizing can extend the wave past its current deadline.
         // Don't judge later rows against a closed wave before that row is ready.
         if (state.wave.open) {

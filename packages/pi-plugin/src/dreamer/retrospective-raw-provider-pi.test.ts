@@ -14,7 +14,7 @@ describe("PiRetrospectiveRawProvider", () => {
 		const db = new Database(":memory:");
 		try {
 			db.exec(
-				"CREATE TABLE schema_migrations_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+				"CREATE TABLE schema_migrations_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE session_meta (session_id TEXT PRIMARY KEY, is_subagent INTEGER)",
 			);
 			advanceSessionActivity(db, "active", 300);
 			advanceSessionActivity(db, "idle", 100);

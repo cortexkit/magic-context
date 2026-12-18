@@ -820,6 +820,17 @@ describe("OpenAICompatibleEmbeddingProvider model-substitution guard", () => {
         expect(provider._getFailureCount()).toBe(0);
     });
 
+    test("accepts a Vendor/Model separator spelling of the catalog id (issue 1122)", async () => {
+        fetchSpy.mockImplementation((async () => modelResponse("BAAI/bge-m3")) as FetchLike);
+        const provider = new OpenAICompatibleEmbeddingProvider({
+            endpoint: "http://127.0.0.1:65535",
+            model: "baai-bge-m3",
+        });
+        const result = await provider.embed("text");
+        expect(result).not.toBeNull();
+        expect(provider._getFailureCount()).toBe(0);
+    });
+
     test("accepts when the endpoint omits the model field (cannot compare)", async () => {
         fetchSpy.mockImplementation(
             (async () =>

@@ -2,9 +2,15 @@ import type { MessageData } from "../store-reader";
 
 const changed = "The Code Mode tool catalog has changed.";
 const replacement = `${changed} This catalog supersedes the previous Code Mode tool catalog.`;
+const packedChanged = "Code Mode catalog updated.";
+const packedReplacement = `${packedChanged} This catalog replaces the previous one:`;
+const hasReplacementMarker = (text: string) =>
+    text.startsWith(replacement) || text.startsWith(packedReplacement);
+const hasPackedDeltaMarker = (text: string) =>
+    text === packedChanged || text.startsWith(`${packedChanged}\n\n`);
 
 // Mirrors render()/update() in OpenCode packages/core/src/codemode/instructions.ts
-// at v2.0.22, v2.1.4 and v2.2.5. This labels the catalog part only; whole-row
+// including the new update wording in v2.6.0. This labels the catalog part only; whole-row
 // retirement must use supersededInstructionIDs to account for every source in
 // metadata.instructionSources, including sources other than Code Mode.
 export function codeModeCatalogKind(
@@ -18,10 +24,10 @@ export function codeModeCatalogKind(
         const sources = metadata.instructionSources;
         if (!Array.isArray(sources) || !sources.includes("core/codemode")) return undefined;
         if (sources.length !== 1)
-            return text.startsWith(replacement) ? "combined-replacement" : undefined;
+            return hasReplacementMarker(text) ? "combined-replacement" : undefined;
     }
-    if (text.startsWith(replacement)) return "replacement";
-    if (text.startsWith(changed)) return "incremental";
+    if (hasReplacementMarker(text) || text === packedRemoved) return "replacement";
+    if (text.startsWith(changed) || hasPackedDeltaMarker(text)) return "incremental";
     if (
         keyed ||
         text.startsWith("# Code Mode\n") ||
@@ -38,13 +44,14 @@ const date = "core/date";
 // The fixed texts below are OpenCode's own renderings from v2.0.15 through
 // v2.2.6: codemode/instructions.ts (render, update, removed),
 // mcp/instructions.ts (entries, render, update, removed) and
-// instructions/builtins.ts (core/date). Only the MCP "have changed" section is
-// newer: update() writes it from v2.1.3 on, where earlier hosts restated the
-// whole list.
+// instructions/builtins.ts (core/date), with the 2.6 Code Mode wording
+// alongside the originals.
 const noCodeModeTools =
     "No Code Mode tools are currently available. Later Code Mode catalog updates may add or remove tools. Do not call `execute` unless there is at least one available Code Mode tool.";
 const codeModeRemoved =
     "Code Mode tools are no longer available. Do not use any previously listed Code Mode tools.";
+const packedRemoved =
+    "The `execute` tool is no longer available. Permitted tools are now available as direct tool calls.";
 // render() ends the catalog prompt with one of these headings (the first up to
 // v2.2.0, the second from v2.2.1), then lists the tools.
 const catalogHeadings = ["## Available tools", "## Code Mode tools (call only inside `execute`)"];
@@ -77,16 +84,29 @@ interface SourcePart {
 const mentions = (part: SourcePart) =>
     part.full ? [] : [...(part.entries ?? []), ...(part.removed ?? [])];
 
+function replacementRendering(text: string): string | undefined {
+    for (const marker of [replacement, packedReplacement]) {
+        if (text.startsWith(`${marker}\n\n`)) return text.slice(marker.length + 2);
+    }
+}
+
 function codeModePart(text: string): SourcePart | undefined {
-    if (text === noCodeModeTools || text === codeModeRemoved || text.startsWith("# Code Mode\n"))
+    if (
+        text === noCodeModeTools ||
+        text === codeModeRemoved ||
+        text === packedRemoved ||
+        text.startsWith("# Code Mode\n")
+    )
         return { full: true };
-    if (text.startsWith(`${replacement}\n\n`)) {
-        const rendered = text.slice(replacement.length + 2);
+    const rendered = replacementRendering(text);
+    if (rendered !== undefined) {
         return rendered === noCodeModeTools || rendered.startsWith("# Code Mode\n")
             ? { full: true }
             : undefined;
     }
-    return text.startsWith(`${changed}\n\n`) ? { full: false } : undefined;
+    return text.startsWith(`${changed}\n\n`) || hasPackedDeltaMarker(text)
+        ? { full: false }
+        : undefined;
 }
 
 /**
@@ -95,12 +115,15 @@ function codeModePart(text: string): SourcePart | undefined {
  */
 function startsWithFullCatalog(text: string): boolean {
     const begins = (whole: string) => text === whole || text.startsWith(`${whole}\n\n`);
+    const rendered = replacementRendering(text);
     return (
         text.startsWith("# Code Mode\n") ||
-        text.startsWith(`${replacement}\n\n# Code Mode\n`) ||
+        rendered?.startsWith("# Code Mode\n") === true ||
         begins(noCodeModeTools) ||
-        begins(`${replacement}\n\n${noCodeModeTools}`) ||
-        begins(codeModeRemoved)
+        rendered === noCodeModeTools ||
+        rendered?.startsWith(`${noCodeModeTools}\n\n`) === true ||
+        begins(codeModeRemoved) ||
+        begins(packedRemoved)
     );
 }
 
@@ -111,10 +134,8 @@ function startsWithFullCatalog(text: string): boolean {
  * heading means another part follows.
  */
 function wholeCatalog(text: string): boolean {
-    if (text === codeModeRemoved) return true;
-    const rendered = text.startsWith(`${replacement}\n\n`)
-        ? text.slice(replacement.length + 2)
-        : text;
+    if (text === codeModeRemoved || text === packedRemoved) return true;
+    const rendered = replacementRendering(text) ?? text;
     if (rendered === noCodeModeTools) return true;
     if (!rendered.startsWith("# Code Mode\n")) return false;
     const ends = catalogHeadings

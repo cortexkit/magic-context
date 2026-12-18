@@ -77,6 +77,7 @@ import {
 import { resolveSessionCacheTtl } from "@magic-context/core/features/magic-context/session-cache-ttl";
 import {
 	HYGIENE_PROVIDER_UNITS_VERSION,
+	runWithRequestOnlyCalibration,
 	sessionDecisionCalibration,
 	transitionSessionHygieneUnits,
 } from "@magic-context/core/features/magic-context/session-decision-calibration";
@@ -168,6 +169,10 @@ import {
 	freezeTemporalDecisions,
 	observeTemporalDecisions,
 } from "@magic-context/core/features/magic-context/temporal-decisions";
+import {
+	finishTokenCountSidecar,
+	withTokenCountSidecar,
+} from "@magic-context/core/features/magic-context/token-count-sidecar";
 import {
 	findNewestPiAssistantEntryId,
 	hasPendingPiSystemPromptHashChange,
@@ -479,6 +484,7 @@ import {
 	isPiAnthropicMessagesRoute,
 	keptCallsKeepMarkerFor,
 } from "./kept-call-route-pi";
+import { findPiHostModel } from "./model-chain-health";
 import {
 	canClearNativeReasoning,
 	NATIVE_TOOL_REMOVAL_MARKER,
@@ -586,10 +592,12 @@ import {
 	clearPiLiveUsageClassification,
 	formatPiPressureForLog,
 	isPiLiveUsageRawBranchEstimate,
+	isPiPersistedProjection,
 	noteRejectedPiUsage,
 	piPressureEvidenceLimit,
 	piProviderUsageWasRejected,
 	recordPiLiveUsageClassification,
+	recordPiPersistedProjection,
 	resolvePiPressureSnapshotWithEstimateGuard,
 } from "./pi-pressure";
 import { resolvePiProvenInputFloor } from "./pi-proven-floor";
@@ -600,6 +608,7 @@ import {
 	PiDegradedPassError,
 	PiStorageBusyError,
 	piFallbackRefusal,
+	pricePiTokenCounts,
 } from "./pi-raw-fallback";
 import { readPiRequestToolsFingerprint } from "./pi-request-tools";
 import {
@@ -5424,7 +5433,7 @@ export function registerPiContextHandler(
 				strictEntryIds,
 				alignedEntryIds,
 			);
-			const lkgModelKey = resolvePiContextModelKey(ctx) ?? null;
+			const lkgModelKey = deliveryModelKey ?? null;
 			const lkgContextModel = (ctx as { model?: { provider?: unknown } }).model;
 			const lkgProviderKey =
 				typeof lkgContextModel?.provider === "string"
@@ -5529,7 +5538,20 @@ export function registerPiContextHandler(
 							options.db,
 							sessionId,
 						);
-						return getOrCreateSessionMeta(options.db, sessionId);
+						return getOrCreateSessionMeta(
+							options.db,
+							sessionId,
+							(admissionSnapshot) => {
+								sessionDecisionCalibration(options.db, sessionId, {
+									modelKey: deliveryModelKey,
+									bustPermitted: false,
+									adoptOnModelSwitch: true,
+									bustReason: "model-switch",
+									onAdopt: (message) => sessionLog(sessionId, message),
+									admissionSnapshot,
+								});
+							},
+						);
 					},
 					{
 						signal,
@@ -5957,7 +5979,7 @@ export function registerPiContextHandler(
 				}
 			}
 			const previousModelKey = liveModelBySession.get(sessionId);
-			const currentModelKey = resolvePiContextModelKey(ctx);
+			const currentModelKey = deliveryModelKey;
 			const refusedInputTokens =
 				options.compactionOff || sessionId !== passSessionId
 					? undefined
@@ -6067,6 +6089,7 @@ export function registerPiContextHandler(
 					...usageReset,
 					clearedReasoningThroughTag: 0,
 				});
+				recordPiPersistedProjection(options.db, sessionId, undefined);
 				clearHistorianFailureState(options.db, sessionId);
 				clearPersistedReasoningWatermark(options.db, sessionId);
 				clearDetectedContextLimit(options.db, sessionId);
@@ -6102,6 +6125,7 @@ export function registerPiContextHandler(
 					lastContextPercentage: 0,
 					lastInputTokens: 0,
 				});
+				recordPiPersistedProjection(options.db, sessionId, undefined);
 				sessionMetaForUsage.lastContextPercentage = 0;
 				sessionMetaForUsage.lastInputTokens = 0;
 			}
@@ -6124,11 +6148,9 @@ export function registerPiContextHandler(
 					})();
 			let usagePercentage = 0;
 			let usageInputTokens = 0;
-			// Persisted usage (from message_end via persistPiPressureFromMessageEnd)
-			// already has its percentage computed against the sane-bounded +
-			// detected-limit-corrected effective limit, so it's authoritative and
-			// must NOT be recomputed below. The fallback path (raw getContextUsage)
-			// uses Pi's own denominator and DOES need correcting.
+			// Persisted usage from message_end uses the corrected window already,
+			// whether the count came from the provider or from a projection. The
+			// fallback getContextUsage figure still uses Pi's own denominator.
 			let usedPersistedUsage = false;
 			if (
 				sessionMetaForUsage.lastContextPercentage > 0 &&
@@ -6313,31 +6335,34 @@ export function registerPiContextHandler(
 				const counts = tokenizePiMessages(
 					replay?.ok ? replay.messages : event.messages,
 				);
+				const calibration = sessionDecisionCalibration(options.db, sessionId);
 				const envelope = readPiLkgFitEnvelope(
 					ctx,
 					pi,
 					currentModelKey,
-					sessionDecisionCalibration(options.db, sessionId),
+					calibration,
+					toolWireSchema,
 				);
-				fallbackInputTokens =
-					counts.conversation +
-					counts.toolCall +
-					(envelope?.systemTokens ?? 0) +
-					(envelope?.toolDefinitionTokens ?? 0);
+				// Pressure uses the calibrated count without the extra unknown-model margin used for admission.
+				fallbackInputTokens = pricePiTokenCounts(counts, calibration, envelope);
 			}
+			const pressureSnapshot = resolvePiPressureSnapshotWithEstimateGuard({
+				providerInputLimit,
+				fallbackInputTokens,
+				sessionId,
+				source: "transform",
+				liveIsRawBranchEstimate: piLiveUsageIsRawBranchEstimate,
+				persistedFromLive: !usedPersistedUsage,
+				persistedIsProjection:
+					usedPersistedUsage &&
+					isPiPersistedProjection(options.db, sessionId, sessionMetaForUsage),
+				persistedPercentage: usagePercentage,
+				persistedInputTokens: usageInputTokens,
+				liveInputTokens: usageResetAfterRefusal ? undefined : piUsage?.tokens,
+				usableContextLimit: usageContextLimit,
+			});
 			({ percentage: usagePercentage, inputTokens: usageInputTokens } =
-				resolvePiPressureSnapshotWithEstimateGuard({
-					providerInputLimit,
-					fallbackInputTokens,
-					sessionId,
-					source: "transform",
-					liveIsRawBranchEstimate: piLiveUsageIsRawBranchEstimate,
-					persistedFromLive: !usedPersistedUsage,
-					persistedPercentage: usagePercentage,
-					persistedInputTokens: usageInputTokens,
-					liveInputTokens: usageResetAfterRefusal ? undefined : piUsage?.tokens,
-					usableContextLimit: usageContextLimit,
-				}));
+				pressureSnapshot);
 			const realUsagePercentageBeforeEmergencyBump = usagePercentage;
 			// Emergency bump LAST so it floors recovery pressure without capping
 			// a higher live forward-pressure reading.
@@ -6773,6 +6798,7 @@ export function registerPiContextHandler(
 				projectIdentity,
 				projectDirectory,
 				sessionMeta,
+				requestModelKey: deliveryModelKey,
 				effectiveSystemHash: systemHashForPass,
 				messages: event.messages,
 				richTextRows,
@@ -6861,6 +6887,7 @@ export function registerPiContextHandler(
 				contextUsage: {
 					percentage: usagePercentage,
 					inputTokens: usageInputTokens,
+					includesRecentMessages: pressureSnapshot.includesRecentMessages,
 				},
 				isCacheBusting,
 				userFlushOrigin: hasExplicitRefreshRequest(
@@ -8087,7 +8114,7 @@ export function registerPiContextHandler(
 												})
 											: undefined,
 										contextUsage: recoverUnknownUsage
-											? recoveryUsage
+											? { ...recoveryUsage, includesRecentMessages: true }
 											: pipelineArgs.contextUsage,
 									}),
 								);
@@ -9061,22 +9088,49 @@ export function registerPiContextHandler(
 	};
 	const contextHandler: Parameters<typeof registerPiGuardedContext>[1] = (
 		...args
-	) =>
-		withTransformTimingSummary(async () => {
-			const result = (await runHandler(...args)) ?? undefined;
-			// Every main request handed to the host, whichever path built it, is
-			// compared here with the saved copy a busy-store resend would send
-			// (resend-copy-state-pi.ts). A pass that returns nothing hands the host
-			// its own messages. A pass that found no session has no saved copy.
-			const [event, , budget] = args;
-			const sessionId = passSessionByBudget.get(budget);
-			if (sessionId && !budget.sideTurn)
-				notePiRequestHandedToHost(
-					sessionId,
-					result ? result.messages : event.messages,
+	) => {
+		const [, ctx, budget] = args;
+		const countSessionId = ctx.sessionManager
+			? resolveSessionId(ctx)
+			: undefined;
+		const timedPass = () =>
+			withTransformTimingSummary(async () => {
+				let returned = false;
+				try {
+					const result = (await runHandler(...args)) ?? undefined;
+					// Every main request handed to the host, whichever path built it, is
+					// compared here with the saved copy a busy-store resend would send
+					// (resend-copy-state-pi.ts). A pass that returns nothing hands the host
+					// its own messages. A pass that found no session has no saved copy.
+					const [event] = args;
+					const sessionId = passSessionByBudget.get(budget);
+					if (sessionId && !budget.sideTurn)
+						notePiRequestHandedToHost(
+							sessionId,
+							result ? result.messages : event.messages,
+						);
+					returned = result !== undefined;
+					return result;
+				} finally {
+					if (countSessionId) finishTokenCountSidecar(returned);
+				}
+			});
+		const pass = () =>
+			countSessionId
+				? withTokenCountSidecar(countSessionId, timedPass)
+				: timedPass();
+		const sideSessionId = budget.sideTurn ? countSessionId : undefined;
+		// An Oh My Pi side turn is not the session's next request. It is sized
+		// with its own model's ratios, but the session's frozen calibration stays
+		// as the session's own passes left it.
+		return sideSessionId === undefined
+			? pass()
+			: runWithRequestOnlyCalibration(
+					sideSessionId,
+					resolvePiContextModelKey(ctx),
+					pass,
 				);
-			return result;
-		});
+	};
 	registerPiGuardedContext(pi, contextHandler, {
 		onPassStart:
 			cloneInheritance &&
@@ -9514,15 +9568,8 @@ function spawnPiHistorianRun(args: {
 						? boundarySnapshot()
 						: boundarySnapshot;
 				if (!runBoundary) return;
-				const findHostModel = (key: string) => {
-					const slash = key.indexOf("/");
-					if (slash < 1) return undefined;
-					return ctx.modelRegistry?.find(
-						key.slice(0, slash),
-						key.slice(slash + 1),
-					);
-				};
 				const readBranchEntries = resolvePiReadBranchEntries(ctx);
+				const modelHarness = getHarness() === "omp" ? "omp" : "pi";
 				await runPiHistorian({
 					db,
 					// OMP's RPC UI adapter reports hasUI=true even without a TUI.
@@ -9546,9 +9593,11 @@ function spawnPiHistorianRun(args: {
 					fallbackModelId,
 					historianChunkTokens: historian.historianChunkTokens,
 					historianContextLimit: historian.historianContextLimit,
-					resolveHostOutputLimit: (model) => findHostModel(model)?.maxTokens,
+					resolveHostOutputLimit: (model) =>
+						findPiHostModel(model, ctx.modelRegistry, modelHarness)?.maxTokens,
 					resolveHostContextLimit: (model) =>
-						findHostModel(model)?.contextWindow,
+						findPiHostModel(model, ctx.modelRegistry, modelHarness)
+							?.contextWindow,
 					boundarySnapshot: runBoundary,
 					providerRecovery,
 					reportDrainSkip,
@@ -10283,6 +10332,7 @@ interface RunPipelineArgs {
 	sideTurn?: boolean;
 	providerOverflowRecovery?: boolean;
 	refusedInputTokens?: number;
+	requestModelKey?: string;
 	dropBranchEntries?: readonly unknown[];
 	evaluateHistorianBeforeReclaim?: (
 		result: Pick<
@@ -10449,7 +10499,11 @@ interface RunPipelineArgs {
 	forceMaterialization?: boolean;
 	/** Resolved escalation band for this pass (defaults to 85 for test/direct callers). */
 	forceMaterializationPercentage?: number;
-	contextUsage: { percentage: number; inputTokens: number };
+	contextUsage: {
+		percentage: number;
+		inputTokens: number;
+		includesRecentMessages: boolean;
+	};
 	/**
 	 * One-shot signal that the injection cache should be invalidated and
 	 * the prepared block rebuilt on this pass. Mirrors OpenCode's
@@ -14059,9 +14113,8 @@ function runSynchronousPipeline(
 	const deferredHistoryRefresh =
 		canConsumeDeferredLate && deferredHistoryRefreshWasPending;
 	const shouldApplyPendingOps = publishedWorkDrainAllowed;
-	// The emergency planner reads the provider's measure of the previous
-	// request, while the queued drops landing first take content out of the
-	// request this pass serves. Measure the tagged content before anything
+	// The emergency planner starts from a count that precedes the queued drops
+	// landing on this pass. Measure the tagged content before anything
 	// lands, so the planner takes exactly that removed mass off the reading
 	// instead of treating it as fixed. Unlike OpenCode, Pi's targets do not name
 	// the reasoning a drop takes off the request, so that reasoning stays in the
@@ -14076,11 +14129,12 @@ function runSynchronousPipeline(
 		(args.forceMaterialization === true || measuredSizeRefusal) &&
 		args.emergencyCeilingTokens !== undefined &&
 		args.emergencyCeilingTokens > 0;
-	// Tags the previous reading never measured (the newest step's output and
-	// text): they must not lower the planner's fixed floor.
-	const tagsNewerThanReading = emergencyPlannerMayRun
-		? tagsSinceReading(transcript.messages, newTargets)
-		: undefined;
+	// Only a previous-request reading excludes the newest step's output and
+	// text. A projection includes them and would count them twice as new tags.
+	const tagsNewerThanReading =
+		emergencyPlannerMayRun && !args.contextUsage.includesRecentMessages
+			? tagsSinceReading(transcript.messages, newTargets)
+			: undefined;
 	const queuedDropTags = new Set(pendingOps.map((op) => op.tagId));
 	// Images inside tool results are mass the emergency drop can remove, so
 	// both the planner and the measurement before the drain count them. A
@@ -15970,11 +16024,14 @@ function runSynchronousPipeline(
 						: args.schedulerDecision === "execute"
 							? "execute"
 							: "unknown";
+	// A model switch has already adopted its ratio. For the same model, wait
+	// until work proves the pass rebuilt before updating the frozen policy.
 	const activeCalibration = sessionDecisionCalibration(
 		args.db,
 		args.sessionId,
 		{
 			bustPermitted: bustedThisPass,
+			modelKey: args.requestModelKey,
 			bustReason: calibrationBustReason,
 			onAdopt: (message) => sessionLog(args.sessionId, message),
 		},

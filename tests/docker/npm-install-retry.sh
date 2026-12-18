@@ -88,6 +88,8 @@ for attempt in 1 2 3; do
     fi
 
     retry=true
+    # Network blips clear in a few seconds. A tarball 404 overrides this below.
+    pause=$((attempt * 2))
     if (( status == 124 || status == 137 )); then
         reason="timeout after ${attempt_timeout}s"
     elif [[ -e $checking ]]; then
@@ -99,6 +101,21 @@ for attempt in 1 2 3; do
         reason=${code:-"npm exited $status"}
         case $code in
             ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ERR_SOCKET_TIMEOUT|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ENOTFOUND|EPIPE|E408|E429|E5[0-9][0-9]) ;;
+            E404)
+                # A publish can list a version before the registry serves its
+                # tarball. npm's 404 then names that tarball
+                # (registry.npmjs.org/<name>/-/<file>.tgz, scopes included).
+                # A missing package or version has no such URL, and waiting
+                # will not create it.
+                if grep -Eq 'registry\.npmjs\.org/(@[^/[:space:]]+/)?[^/[:space:]]+/-/[^/[:space:]]+\.tgz' "$log"; then
+                    # Between attempts, not inside the per-attempt timeout.
+                    # Propagation has taken a couple of minutes, so wait 60s
+                    # then 120s. Other failures keep the short backoff.
+                    pause=$((attempt * 60))
+                else
+                    retry=false
+                fi
+                ;;
             *) retry=false ;;
         esac
     fi
@@ -115,5 +132,5 @@ for attempt in 1 2 3; do
     fi
     rm -rf -- "$reset_dir" || fail "$reason; could not clean $reset_dir"
     printf '%s: attempt %s/3 failed (%s) in %ss; retrying\n' "$label" "$attempt" "$reason" "$duration" >&2
-    sleep "$((attempt * 2))"
+    sleep "$pause"
 done

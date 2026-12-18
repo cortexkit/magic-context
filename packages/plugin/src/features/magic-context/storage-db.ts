@@ -3344,6 +3344,7 @@ export async function openDatabaseAsync(
             log(`[magic-context] storage fatal: failed to open ${dbPath}: ${detail}`);
             throw new Error(
                 `[magic-context] storage unavailable: ${detail}. Magic Context is disabled for this run; check log for details.`,
+                { cause: error },
             );
         } finally {
             log(

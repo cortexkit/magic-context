@@ -54,6 +54,13 @@ export function isRealUserRequest(message: unknown): boolean {
     );
 }
 
+export function hasAnthropicPartMetadata(part: Record<string, unknown>): boolean {
+    return (
+        (isRecord(part.metadata) && isRecord(part.metadata.anthropic)) ||
+        (isRecord(part.providerMetadata) && isRecord(part.providerMetadata.anthropic))
+    );
+}
+
 /** Host-independent inference for pure adapters; live callers also supply their route. */
 export function hasAnthropicReasoning(messages: readonly unknown[]): boolean {
     return messages.some((message) => {
@@ -75,9 +82,6 @@ export function hasAnthropicReasoning(messages: readonly unknown[]): boolean {
         )
             return true;
         const parts = Array.isArray(message.parts) ? message.parts : [];
-        return parts.some(
-            (part) =>
-                isRecord(part) && isRecord(part.metadata) && isRecord(part.metadata.anthropic),
-        );
+        return parts.some((part) => isRecord(part) && hasAnthropicPartMetadata(part));
     });
 }

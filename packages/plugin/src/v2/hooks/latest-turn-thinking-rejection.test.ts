@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { getThinkingBindingRecoveryTarget } from "../../features/magic-context/storage-meta-persisted";
+import * as hiddenCompletion from "../hidden-completion";
 import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 import type { SessionContext } from "./types";
 
@@ -77,6 +78,69 @@ test("OpenCode 2 usage drops an unwanted event before reading its data", async (
         await f.cleanup();
     }
 });
+
+test("ordinary execution failures arm thinking recovery without reaching the hidden executor", async () => {
+    const events = eventBus();
+    const createExecutor = spyOn(hiddenCompletion, "createV2HiddenCompletionExecutor");
+    try {
+        const f = await oc2ContextFixture(52104, {
+            area: "ordinary-execution-failure",
+            appVersion: "2.4.3",
+            instructions: false,
+            temporal: false,
+            cacheTtl: "never",
+            provider: "anthropic",
+            model: "claude-fable-5-2",
+            eventStream: events.stream,
+        });
+        try {
+            const [host, options] = createExecutor.mock.calls[0]!;
+            expect(host.get).toBeFunction();
+            expect(options.hook.owns(f.session)).toBe(false);
+            await f.pass();
+            f.respond();
+            const signedID = f.rows.at(-1)!.id;
+            f.user("Next task.", 1000);
+            await f.pass((draft) => {
+                draft.messages
+                    .find((message) => message.id === signedID)!
+                    .content.unshift({
+                        type: "reasoning",
+                        text: THINKING,
+                        native: { anthropic: { signature: "signed-block" } },
+                    });
+            });
+            await events.emit({
+                type: "session.step.failed",
+                data: {
+                    sessionID: f.session,
+                    assistantMessageID: "failed-step",
+                    error: LATEST_TURN_ERROR,
+                },
+            });
+            await events.emit({
+                type: "session.execution.failed",
+                data: { sessionID: f.session, error: LATEST_TURN_ERROR },
+            });
+            expect(getThinkingBindingRecoveryTarget(f.db, f.session)).toStartWith(
+                "latest_thinking_original_turn:",
+            );
+            expect((await host.get!({ sessionID: f.session })).error).toBeUndefined();
+
+            const child = "ses-registered-hidden-child";
+            options.hook.registerChild(child);
+            await events.emit({
+                type: "session.execution.failed",
+                data: { sessionID: child, error: LATEST_TURN_ERROR },
+            });
+            expect((await host.get!({ sessionID: child })).error).toEqual(LATEST_TURN_ERROR);
+        } finally {
+            await f.cleanup();
+        }
+    } finally {
+        createExecutor.mockRestore();
+    }
+}, 60000);
 
 for (const source of ["session.step.failed", "session.execution.failed"] as const) {
     test(`OpenCode 2: a ${source} refusing the latest turn's thinking removes it from the retry`, async () => {

@@ -46,9 +46,11 @@ import {
     clearHistorianFailureState,
     clearPersistedReasoningWatermark,
     clearThinkingBindingRecoveryIf,
+    type EmergencyRecoveryOrigin,
     getChannel1NudgeState,
     getChannel2NudgeState,
     getEmergencyInputSample,
+    getImageBudgetRefusedInput,
     getLastNudgeUndropped,
     getMergedReasoningStrippedIds,
     getOverflowState,
@@ -118,6 +120,7 @@ import {
 import { DegradedPassRefusalError, degradedPassError } from "./degraded-pass-refusal";
 import { deriveTriggerBudget } from "./derive-budgets";
 import { clearDiagnosticLogState, diagnosticStateChanged } from "./diagnostic-log-state";
+import type { EmergencyWireProjection } from "./emergency-drop";
 import { contextRefusalError, EmergencyFailClosedError } from "./emergency-fail-closed";
 import {
     escalationBands,
@@ -136,6 +139,7 @@ import {
     estimateFinalWireInputTokens,
     estimateMessageTokens,
     type FinalWireTokenEstimate,
+    type FinalWireTokenEstimateInput,
 } from "./final-wire-token-estimate";
 import type { ForeignTextParts } from "./foreign-text-parts";
 import {
@@ -1044,7 +1048,14 @@ export function createTransform(deps: TransformDeps) {
         output: {
             messages: unknown[];
             /** A host may provide a sizing-only view of its post-hook request for admission. */
-            messagesForFinalFit?: () => readonly MessageLike[] | undefined;
+            inputForFinalFit?: (
+                checkpointRebuildPermitted: boolean,
+            ) => FinalWireTokenEstimateInput | undefined;
+            projectEmergencyWire?: (
+                messagesForSizing: () => readonly MessageLike[],
+                canEditWholePrefix: boolean,
+                imageBudgetRecovery: boolean,
+            ) => EmergencyWireProjection | undefined;
         },
         warmFitRetry?: { tokens: number; limit: number },
     ): Promise<void> => {
@@ -1568,17 +1579,41 @@ export function createTransform(deps: TransformDeps) {
             compartmentDirectory.length > 0;
         const fallbackModelId = deps.getFallbackModelId?.(sessionId);
 
+        // OpenCode 2 supplies the current request model on the draft, which its
+        // context hook records as the live model before this pass. OpenCode 1
+        // selects it from the newest user message; the last assistant may still
+        // belong to the previous model on a switching turn. A caller that runs
+        // the transform without a live model still gets the newest user
+        // message's model before the last assistant's, on both hosts.
+        const liveModel = deps.liveModelBySession?.get(sessionId);
+        const newestUserModel = findNewestUserModel(messages);
+        const currentOutgoingModel =
+            (deps.storeGeneration === "v2" ? liveModel : newestUserModel) ??
+            liveModel ??
+            newestUserModel ??
+            findLastAssistantModel(messages);
+        const recoveredBudgetModel = !currentOutgoingModel
+            ? host.hostModelFallback(sessionId)
+            : null;
+        const modelForCalibration = currentOutgoingModel ?? recoveredBudgetModel;
+        const calibrationModelKey = modelForCalibration
+            ? resolveModelKey(modelForCalibration.providerID, modelForCalibration.modelID)
+            : deps.getModelKey?.(sessionId);
+        const passCalibration = sessionDecisionCalibration(db, sessionId, {
+            modelKey: calibrationModelKey,
+            bustPermitted: false,
+            adoptOnModelSwitch: true,
+            bustReason: "model-switch",
+            onAdopt: (message) => sessionLog(sessionId, message),
+        });
+
         // A foreign commit (including message indexing) invalidates even a warm
         // owner digest. Preparing it without waiting can skip the only pass with
         // enough pressure to start the historian. Wait before taking usage and
         // decision snapshots, not after preparing the render from those snapshots.
         if (fullFeatureMode && !compactionOff && historianRunnable) {
             const tOwners = performance.now();
-            await waitForTagOwners(
-                db,
-                sessionId,
-                sessionDecisionCalibration(db, sessionId).proseRatio,
-            );
+            await waitForTagOwners(db, sessionId, passCalibration.proseRatio);
             sessionMeta = getOrCreateSessionMeta(db, sessionId);
             ownerEvidence = recoverCachedSessionProjectOwner(db, sessionId, sessionMeta);
             servedProjectIdentity = reconcileServedSessionProjectIdentity(
@@ -1624,23 +1659,6 @@ export function createTransform(deps: TransformDeps) {
         // usage, so threshold checks (95% blocking, 80% emergency nudge) and the
         // history budget don't run on the previous model's numbers.
         if (deps.liveModelBySession) {
-            // The model the request will ACTUALLY go to. The newest USER message
-            // carries the selected (possibly just-switched) model, and OpenCode
-            // resolves the outgoing request from it (`lastUser.model`). On a
-            // switching turn the array ends with [..., OLD assistant, NEW user]:
-            // the last ASSISTANT still reads OLD (assistant model is flat
-            // info.providerID/modelID) while the newest USER reads NEW (nested
-            // info.model). Prefer the newest user; if that message somehow
-            // carries no model, prefer the live map (chat.message set it to the
-            // just-selected model BEFORE this pass) over the last assistant. The
-            // last assistant still reads the OLD model on a switching turn, so
-            // falling straight to it would reintroduce the mis-resolution. Use the
-            // last assistant only when neither is available (fork / cold-start
-            // replay with an empty live map).
-            const currentOutgoingModel =
-                findNewestUserModel(messages) ??
-                deps.liveModelBySession.get(sessionId) ??
-                findLastAssistantModel(messages);
             if (currentOutgoingModel) {
                 // Always track the outgoing model as the live model (seeds an
                 // empty map after restart; keeps it current otherwise).
@@ -1809,11 +1827,10 @@ export function createTransform(deps: TransformDeps) {
         let overflowStateMutatedThisPass = false;
         let recoveryNoEligibleHeadCount =
             earlyStateSnapshot.protectedTail.recoveryNoEligibleHeadCount;
-        let emergencyRecoveryOrigin:
-            | "provider_overflow"
-            | "proactive_model_shrink"
-            | "history_boundary_over_window"
-            | null = null;
+        let emergencyRecoveryOrigin: EmergencyRecoveryOrigin | null = null;
+        const imageBudgetRecovery =
+            !compactionOff &&
+            earlyStateSnapshot.overflow.emergencyRecoveryOrigin === "image_budget_over_window";
         let usagePercentageSynthetic = false;
         // The host's input identity and, on a pass that starts with recovery
         // armed, the recovery state it starts from; a refused history cut
@@ -1983,6 +2000,18 @@ export function createTransform(deps: TransformDeps) {
                 failPass("overflow-state-read-failure", error);
             }
         }
+        if (imageBudgetRecovery) {
+            // Subagents use the same latch for pressure, but not for history recovery.
+            const refusedTokens = getImageBudgetRefusedInput(
+                sessionId,
+                deps.getModelKey?.(sessionId),
+            );
+            contextUsageEarly = {
+                inputTokens: refusedTokens ?? contextUsageEarly.inputTokens,
+                percentage: Math.max(95, contextUsageEarly.percentage),
+            };
+            usagePercentageSynthetic = true;
+        }
         // Resolve the model's stable context limit directly so the history
         // budget does not depend on volatile live-usage percentage (which is 0
         // on the first pass after restart). Mirrors how the event handler
@@ -2004,7 +2033,7 @@ export function createTransform(deps: TransformDeps) {
         // deliberately fall through to the live-usage path inside the resolver.
         let modelForBudget = deps.liveModelBySession?.get(sessionId);
         if (!modelForBudget) {
-            const recovered = host.hostModelFallback(sessionId);
+            const recovered = currentOutgoingModel ?? recoveredBudgetModel;
             if (recovered) {
                 modelForBudget = recovered;
                 // Seed the live map so the scheduler / notification / sidebar
@@ -3722,7 +3751,7 @@ export function createTransform(deps: TransformDeps) {
                     : "unknown";
         sessionDecisionCalibration(db, sessionId, {
             bustPermitted: protectionCacheBustingPass,
-            modelKey: hardModelKey || currentModelKeyForBoundary,
+            modelKey: calibrationModelKey,
             bustReason: calibrationBustReason,
             onAdopt: (message) => sessionLog(sessionId, message),
         });
@@ -4200,6 +4229,23 @@ export function createTransform(deps: TransformDeps) {
             protectedCount: protectionWindow.status.protectedCount,
             emergencyCeilingTokens,
             ...(refusedInputTokens === undefined ? {} : { refusedInputTokens }),
+            projectEmergencyWire: output.projectEmergencyWire
+                ? (canEditWholePrefix) =>
+                      output.projectEmergencyWire?.(
+                          () =>
+                              servedRequestForSizing(
+                                  pricedPassSizingInputFor(messages, {
+                                      meta: sessionMeta,
+                                      hardSignals: m0HardSignals,
+                                      headFolds: canEditWholePrefix && protectionFoldWillBust,
+                                      reasoning: undefined,
+                                  }),
+                                  { editsWholePrefix: canEditWholePrefix, clearsReasoning: false },
+                              ),
+                          canEditWholePrefix,
+                          imageBudgetRecovery,
+                      )
+                : undefined,
             pendingCompartmentInjection,
             prefixTrimSourceOrder,
             coveredHostInstructions,
@@ -4310,6 +4356,37 @@ export function createTransform(deps: TransformDeps) {
         // here; overflow propagates to native compaction instead of blocking.
         const finalWireTail = describeFinalWireTail(messages);
         const logIncompleteFinalWire = createFinalWireIncompleteLogger(sessionId);
+        // Share the host's sizing snapshot when it replaces the head or
+        // budgets images after the shared transform.
+        let hostFitInput: FinalWireTokenEstimateInput | null | undefined;
+        const finalFitInput = (): FinalWireTokenEstimateInput => {
+            if (hostFitInput === undefined)
+                hostFitInput =
+                    output.inputForFinalFit?.(postTransformResult.prefixMutationPermitted) ?? null;
+            return (
+                hostFitInput ?? {
+                    messages,
+                    systemPromptTokens: sessionMeta.systemPromptTokens,
+                    providerID: modelForBudget?.providerID,
+                    modelID: modelForBudget?.modelID,
+                    agentName: notificationParams.agent,
+                    sessionId,
+                }
+            );
+        };
+        const finalFitCounts = (served: FinalWireTokenEstimate) => {
+            const input = finalFitInput();
+            return fitRequestCounts(
+                served,
+                input.systemPromptTokens,
+                input.toolDefinitionTokens ??
+                    getExactSessionToolDefinitionTokens(
+                        modelForBudget?.providerID,
+                        modelForBudget?.modelID,
+                        sessionId,
+                    ),
+            );
+        };
         // The durable refusal marker remembers, across restarts, that a held
         // signed turn could not be made to fit. It applies only to a held pass:
         // an unheld pass strips and drains like any model without prefix-bound
@@ -4324,12 +4401,7 @@ export function createTransform(deps: TransformDeps) {
                 finalWireEstimate = finalWireUsage.estimate(
                     sessionId,
                     {
-                        messages,
-                        systemPromptTokens: sessionMeta.systemPromptTokens,
-                        providerID: modelForBudget?.providerID,
-                        modelID: modelForBudget?.modelID,
-                        agentName: notificationParams.agent,
-                        sessionId,
+                        ...finalFitInput(),
                         systemPromptHash: sessionMeta.systemPromptHash,
                     },
                     boundaryContextLimit,
@@ -4357,22 +4429,18 @@ export function createTransform(deps: TransformDeps) {
                     ? finalWireUsage.estimate(
                           sessionId,
                           {
-                              messages,
-                              systemPromptTokens: sessionMeta.systemPromptTokens,
-                              providerID: modelForBudget?.providerID,
-                              modelID: modelForBudget?.modelID,
-                              agentName: notificationParams.agent,
-                              sessionId,
+                              ...finalFitInput(),
                               systemPromptHash: sessionMeta.systemPromptHash,
                           },
                           boundaryContextLimit,
                       )
                     : undefined);
             if (finalWireEstimate) {
-                logIncompleteFinalWire(finalWireEstimate, messages);
+                const sizedMessages = hostFitInput?.messages ?? messages;
+                logIncompleteFinalWire(finalWireEstimate, sizedMessages);
                 sessionLog(
                     sessionId,
-                    `transform: final-wire telemetry estimate=${finalWireEstimate.tokens} trusted=${finalWireEstimate.trusted} conversation=${finalWireEstimate.messageTokens.conversation} tools=${finalWireEstimate.messageTokens.toolCall} system=${finalWireEstimate.systemTokens} toolDefinitions=${finalWireEstimate.toolDefinitionTokens ?? "unknown"} tail=${finalWireTail}`,
+                    `transform: final-wire telemetry estimate=${finalWireEstimate.tokens} trusted=${finalWireEstimate.trusted} conversation=${finalWireEstimate.messageTokens.conversation} tools=${finalWireEstimate.messageTokens.toolCall} system=${finalWireEstimate.systemTokens} toolDefinitions=${finalWireEstimate.toolDefinitionTokens ?? "unknown"} tail=${hostFitInput ? describeFinalWireTail(sizedMessages) : finalWireTail}`,
                 );
             }
             // Count the request this pass serves, for the next pass's execute
@@ -4390,14 +4458,9 @@ export function createTransform(deps: TransformDeps) {
                 servedPressureTokens = finalWireEstimate?.pressureTokens;
                 if (servedPressureTokens === undefined) {
                     try {
-                        servedPressureTokens = estimateFinalWireInputTokens({
-                            messages,
-                            systemPromptTokens: sessionMeta.systemPromptTokens,
-                            providerID: modelForBudget?.providerID,
-                            modelID: modelForBudget?.modelID,
-                            agentName: notificationParams.agent,
-                            sessionId,
-                        }).pressureTokens;
+                        servedPressureTokens = estimateFinalWireInputTokens(
+                            finalFitInput(),
+                        ).pressureTokens;
                     } catch (error) {
                         sessionLog(
                             sessionId,
@@ -4406,8 +4469,8 @@ export function createTransform(deps: TransformDeps) {
                     }
                 }
             }
-            // What the recovery check counts: the request above, plus the text
-            // an OpenCode 2 host adds after this transform.
+            // Older OpenCode 2 hosts count checkpoint framing separately.
+            // The host sizing snapshot already includes it.
             // Two inputs come from the previous turn and are accepted as they
             // are. The system prompt size is the last one measured: OpenCode 1
             // builds the system prompt after this transform, so on a model
@@ -4419,7 +4482,7 @@ export function createTransform(deps: TransformDeps) {
             // and the next pass counts with the new model's own sizes.
             const recoveryAdmissionTokens =
                 recoveryAdmissionPass && servedPressureTokens !== undefined
-                    ? servedPressureTokens + recoveryHostAddedTokens
+                    ? servedPressureTokens + (hostFitInput ? 0 : recoveryHostAddedTokens)
                     : undefined;
             localWireReadings.record({
                 sessionId,
@@ -4532,15 +4595,7 @@ export function createTransform(deps: TransformDeps) {
             // too little to spend a summarizer call on.
             if (postTransformResult.prefixTrimStatus === "refused") {
                 const untrimmed =
-                    finalWireEstimate ??
-                    estimateFinalWireInputTokens({
-                        messages,
-                        systemPromptTokens: sessionMeta.systemPromptTokens,
-                        providerID: modelForBudget?.providerID,
-                        modelID: modelForBudget?.modelID,
-                        agentName: notificationParams.agent,
-                        sessionId,
-                    });
+                    finalWireEstimate ?? estimateFinalWireInputTokens(finalFitInput());
                 if (untrimmed.tokens > boundaryContextLimit) {
                     const stateKey = historyBoundaryRecoveryStateKey(db, sessionId, passInputKey);
                     let remedy: HistoryBoundaryRefusalRemedy = "flush";
@@ -4602,23 +4657,8 @@ export function createTransform(deps: TransformDeps) {
                 }
             }
             if (warmAppendFit) {
-                const served = estimateFinalWireInputTokens({
-                    messages,
-                    systemPromptTokens: sessionMeta.systemPromptTokens,
-                    providerID: modelForBudget?.providerID,
-                    modelID: modelForBudget?.modelID,
-                    agentName: notificationParams.agent,
-                    sessionId,
-                });
-                const { localTokens, provenTokens } = fitRequestCounts(
-                    served,
-                    sessionMeta.systemPromptTokens,
-                    getExactSessionToolDefinitionTokens(
-                        modelForBudget?.providerID,
-                        modelForBudget?.modelID,
-                        sessionId,
-                    ),
-                );
+                const served = estimateFinalWireInputTokens(finalFitInput());
+                const { localTokens, provenTokens } = finalFitCounts(served);
                 if (
                     provenTokens !== undefined
                         ? provenTokens > warmAppendFit.limit
@@ -4640,27 +4680,12 @@ export function createTransform(deps: TransformDeps) {
             // this pass reclaimed, a request still over the window does not go
             // out: the wrapper replays the last good request or refuses.
             if (unmanagedOverWindowPass) {
-                const served = estimateFinalWireInputTokens({
-                    messages: output.messagesForFinalFit?.() ?? messages,
-                    systemPromptTokens: sessionMeta.systemPromptTokens,
-                    providerID: modelForBudget?.providerID,
-                    modelID: modelForBudget?.modelID,
-                    agentName: notificationParams.agent,
-                    sessionId,
-                });
+                const served = estimateFinalWireInputTokens(finalFitInput());
                 const {
                     localTokens,
                     toolDefinitionTokens: localToolDefinitionTokens,
                     provenTokens: fitProvenTokens,
-                } = fitRequestCounts(
-                    served,
-                    sessionMeta.systemPromptTokens,
-                    getExactSessionToolDefinitionTokens(
-                        modelForBudget?.providerID,
-                        modelForBudget?.modelID,
-                        sessionId,
-                    ),
-                );
+                } = finalFitCounts(served);
                 const provenTokens = warmFitRetry ? fitProvenTokens : undefined;
                 const servedTokens = provenTokens ?? localTokens;
                 const toolDefinitionTokens =
@@ -4870,14 +4895,7 @@ export function createTransform(deps: TransformDeps) {
             );
             if (requestChangingDegradations.length > 0) {
                 try {
-                    finalWireEstimate ??= estimateFinalWireInputTokens({
-                        messages,
-                        systemPromptTokens: sessionMeta.systemPromptTokens,
-                        providerID: modelForBudget?.providerID,
-                        modelID: modelForBudget?.modelID,
-                        agentName: notificationParams.agent,
-                        sessionId,
-                    });
+                    finalWireEstimate ??= estimateFinalWireInputTokens(finalFitInput());
                 } catch (error) {
                     sessionLog(sessionId, "degraded pass size guard could not estimate:", error);
                 }
@@ -4901,7 +4919,7 @@ export function createTransform(deps: TransformDeps) {
                 }
             }
         }
-        logIncompleteFinalWire(finalWireEstimate, messages);
+        logIncompleteFinalWire(finalWireEstimate, hostFitInput?.messages ?? messages);
         if (!finalWireEstimate) {
             sessionLog(
                 sessionId,
@@ -4967,6 +4985,7 @@ export function createTransform(deps: TransformDeps) {
             }
             throw new Error("Cannot persist the last-good untagged-message record");
         };
+        if (imageBudgetRecovery && !fullFeatureMode) clearEmergencyRecovery(db, sessionId);
         reclaim?.markRetired();
         reclaim?.settle?.();
         // The system date rides a bust, but on a prefix-bound model only one
@@ -5393,12 +5412,7 @@ export function createTransform(deps: TransformDeps) {
         if (passOutcome.captureEligible)
             afterCapture(sessionId, "final wire usage capture", () =>
                 finalWireUsage.capture(sessionId, {
-                    messages,
-                    systemPromptTokens: sessionMeta.systemPromptTokens,
-                    providerID: modelForBudget?.providerID,
-                    modelID: modelForBudget?.modelID,
-                    agentName: notificationParams.agent,
-                    sessionId,
+                    ...finalFitInput(),
                     systemPromptHash: sessionMeta.systemPromptHash,
                 }),
             );

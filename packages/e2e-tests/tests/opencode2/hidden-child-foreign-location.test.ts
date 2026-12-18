@@ -28,6 +28,7 @@ import {
 	waitForOpenCode2Observation,
 	waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
+import { prepareContextStore } from "../../src/prepare-context-db";
 
 /**
  * Issue 639: a read-only Magic Context background agent edited the user's
@@ -106,8 +107,43 @@ async function twoDirectoryHost(options: { dreamerDisabledAtBoot?: boolean } = {
 			],
 		}),
 	);
+	const storageDir = fixture.env.MAGIC_CONTEXT_STORAGE_DIR!;
+	const dbPath = join(storageDir, "context.db");
+	const identityA = resolveProjectIdentityForSession(fixture.cwd);
+	if (!identityA) throw new Error("project A has no identity");
+	const memoryIds: number[] = [];
+	/** Adds unmapped memories to A and makes its map-memories task due now. */
+	const seedDueMapping = (count: number, busyTimeoutMs?: number) => {
+		const db = openTestDb(dbPath, { create: false });
+		try {
+			if (busyTimeoutMs !== undefined) db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+			db.transaction(() => {
+				for (let index = 0; index < count; index++)
+					memoryIds.push(
+						insertMemory(db as never, {
+							projectPath: identityA,
+							category: "ARCHITECTURE",
+							content: `Fixture claim ${memoryIds.length} is recorded in fact.txt.`,
+						}).id,
+					);
+				db.prepare(
+					`INSERT INTO task_schedule_state (project_path, task, last_run_at, next_due_at, schedule, last_status, last_error, retry_count)
+					 VALUES (?, 'map-memories', NULL, ?, NULL, NULL, NULL, 0)
+					 ON CONFLICT(project_path, task) DO UPDATE SET last_run_at = NULL, next_due_at = excluded.next_due_at,
+					   schedule = NULL, last_status = NULL, last_error = NULL, retry_count = 0`,
+				).run(identityA, Date.now() - 60_000);
+			}).immediate();
+		} finally {
+			db.close();
+		}
+	};
+	// Make the task due before the host can start a competing SQLite writer.
+	// Neither location has a session yet, so the first turns still drive the scenario.
+	prepareContextStore(storageDir);
+	seedDueMapping(3);
 	const host = await spawnOpencode2({
 		existingIsolation: fixture,
+		prepareContextDatabase: false,
 		magicContextConfig: { dreamer: dreamerConfig(options.dreamerDisabledAtBoot === true) },
 	});
 	copyFileSync(join(fixture.cwd, "opencode.json"), join(projectB, "opencode.json"));
@@ -127,41 +163,11 @@ async function twoDirectoryHost(options: { dreamerDisabledAtBoot?: boolean } = {
 	console.log(
 		`issue-639 host ${execFileSync(CLI, ["--version"], { encoding: "utf8", env: host.env }).trim()} pid=${host.pid} lsof db=${JSON.stringify(dbPaths)}`,
 	);
-	// The identity the plugin derives for A, as each of its passes does.
-	const identityA = resolveProjectIdentityForSession(fixture.cwd);
-	if (!identityA) throw new Error("project A has no identity");
 	if (options.dreamerDisabledAtBoot !== true)
 		await waitForOpenCode2Observation(host, "directory A's dream timer registration", () =>
 			readPluginLog(host.env).includes(`[dreamer] registered project ${identityA} (`) ? true : undefined);
-	const memoryIds: number[] = [];
-	/** Adds unmapped memories to A and makes its map-memories task due now. */
-	const seedDueMapping = (count: number) => {
-		const db = openTestDb(join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"), {
-			fileMustExist: true,
-		}, Database);
-		try {
-			db.exec("PRAGMA busy_timeout = 5000");
-			for (let index = 0; index < count; index++)
-				memoryIds.push(
-					insertMemory(db as never, {
-						projectPath: identityA,
-						category: "ARCHITECTURE",
-						content: `Fixture claim ${memoryIds.length} is recorded in fact.txt.`,
-					}).id,
-				);
-			db.prepare(
-				`INSERT INTO task_schedule_state (project_path, task, last_run_at, next_due_at, schedule, last_status, last_error, retry_count)
-				 VALUES (?, 'map-memories', NULL, ?, NULL, NULL, NULL, 0)
-				 ON CONFLICT(project_path, task) DO UPDATE SET last_run_at = NULL, next_due_at = excluded.next_due_at,
-				   schedule = NULL, last_status = NULL, last_error = NULL, retry_count = 0`,
-			).run(identityA, Date.now() - 60_000);
-		} finally {
-			db.close();
-		}
-	};
-	seedDueMapping(3);
 	const mappedCount = () => {
-		const read = openTestDb(join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"), {
+		const read = openTestDb(dbPath, {
 			readonly: true,
 			fileMustExist: true,
 		}, Database);
@@ -440,7 +446,9 @@ test(
 
 			// Turned off again, with new work due: nothing more runs.
 			setDisable(true);
-			state.seedDueMapping(2);
+			// The new work must stay out of the first mapping run. This live seed takes
+			// the writer once and gives the host up to 30 seconds to release it.
+			state.seedDueMapping(2, 30_000);
 			const disabledAgain = await endTurn(host, client, projectA, "work after turning it off again");
 			const barrier = await endTurn(host, client, projectA, "disabled-again completion marker");
 			await waitForActivity(host, barrier);

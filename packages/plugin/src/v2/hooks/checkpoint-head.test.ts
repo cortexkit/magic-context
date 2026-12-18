@@ -65,6 +65,7 @@ async function fixture(
         require: () => db,
         probe: async () => db,
         reason: () => null,
+        retrySoon: () => false,
     });
     const path = spyOn(readerModule, "gaDatabasePath").mockReturnValue(join(dir, "opencode.db"));
     const values = new Map<string, unknown>();
