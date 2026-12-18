@@ -555,8 +555,965 @@
     "language": {
       "type": "string",
       "default": "",
+      "oneOf": [
+        {
+          "const": "",
+          "title": "English",
+          "description": "The default: the summarizer writes English without a language instruction."
+        },
+        {
+          "const": "ar",
+          "title": "Arabic (العربية)",
+          "description": "The summarizer writes Arabic; code ar."
+        },
+        {
+          "const": "bn",
+          "title": "Bangla (বাংলা)",
+          "description": "The summarizer writes Bangla; code bn."
+        },
+        {
+          "const": "zh",
+          "title": "Chinese (中文)",
+          "description": "The summarizer writes Chinese; code zh."
+        },
+        {
+          "const": "cs",
+          "title": "Czech (Čeština)",
+          "description": "The summarizer writes Czech; code cs."
+        },
+        {
+          "const": "da",
+          "title": "Danish (dansk)",
+          "description": "The summarizer writes Danish; code da."
+        },
+        {
+          "const": "nl",
+          "title": "Dutch (Nederlands)",
+          "description": "The summarizer writes Dutch; code nl."
+        },
+        {
+          "const": "fi",
+          "title": "Finnish (suomi)",
+          "description": "The summarizer writes Finnish; code fi."
+        },
+        {
+          "const": "fr",
+          "title": "French (français)",
+          "description": "The summarizer writes French; code fr."
+        },
+        {
+          "const": "de",
+          "title": "German (Deutsch)",
+          "description": "The summarizer writes German; code de."
+        },
+        {
+          "const": "el",
+          "title": "Greek (Ελληνικά)",
+          "description": "The summarizer writes Greek; code el."
+        },
+        {
+          "const": "he",
+          "title": "Hebrew (עברית)",
+          "description": "The summarizer writes Hebrew; code he."
+        },
+        {
+          "const": "hi",
+          "title": "Hindi (हिन्दी)",
+          "description": "The summarizer writes Hindi; code hi."
+        },
+        {
+          "const": "hu",
+          "title": "Hungarian (magyar)",
+          "description": "The summarizer writes Hungarian; code hu."
+        },
+        {
+          "const": "id",
+          "title": "Indonesian (Indonesia)",
+          "description": "The summarizer writes Indonesian; code id."
+        },
+        {
+          "const": "it",
+          "title": "Italian (Italiano)",
+          "description": "The summarizer writes Italian; code it."
+        },
+        {
+          "const": "ja",
+          "title": "Japanese (日本語)",
+          "description": "The summarizer writes Japanese; code ja."
+        },
+        {
+          "const": "ko",
+          "title": "Korean (한국어)",
+          "description": "The summarizer writes Korean; code ko."
+        },
+        {
+          "const": "ms",
+          "title": "Malay (Melayu)",
+          "description": "The summarizer writes Malay; code ms."
+        },
+        {
+          "const": "no",
+          "title": "Norwegian (norsk)",
+          "description": "The summarizer writes Norwegian; code no."
+        },
+        {
+          "const": "fa",
+          "title": "Persian (فارسی)",
+          "description": "The summarizer writes Persian; code fa."
+        },
+        {
+          "const": "pl",
+          "title": "Polish (polski)",
+          "description": "The summarizer writes Polish; code pl."
+        },
+        {
+          "const": "pt",
+          "title": "Portuguese (Português)",
+          "description": "The summarizer writes Portuguese; code pt."
+        },
+        {
+          "const": "ro",
+          "title": "Romanian (română)",
+          "description": "The summarizer writes Romanian; code ro."
+        },
+        {
+          "const": "ru",
+          "title": "Russian (Русский)",
+          "description": "The summarizer writes Russian; code ru."
+        },
+        {
+          "const": "es",
+          "title": "Spanish (Español)",
+          "description": "The summarizer writes Spanish; code es."
+        },
+        {
+          "const": "sv",
+          "title": "Swedish (Svenska)",
+          "description": "The summarizer writes Swedish; code sv."
+        },
+        {
+          "const": "th",
+          "title": "Thai (ไทย)",
+          "description": "The summarizer writes Thai; code th."
+        },
+        {
+          "const": "tr",
+          "title": "Turkish (Türkçe)",
+          "description": "The summarizer writes Turkish; code tr."
+        },
+        {
+          "const": "uk",
+          "title": "Ukrainian (Українська)",
+          "description": "The summarizer writes Ukrainian; code uk."
+        },
+        {
+          "const": "ur",
+          "title": "Urdu (اردو)",
+          "description": "The summarizer writes Urdu; code ur."
+        },
+        {
+          "const": "vi",
+          "title": "Vietnamese (Tiếng Việt)",
+          "description": "The summarizer writes Vietnamese; code vi."
+        },
+        {
+          "const": "ab",
+          "title": "Abkhazian",
+          "description": "The summarizer writes Abkhazian; code ab."
+        },
+        {
+          "const": "aa",
+          "title": "Afar",
+          "description": "The summarizer writes Afar; code aa."
+        },
+        {
+          "const": "af",
+          "title": "Afrikaans",
+          "description": "The summarizer writes Afrikaans; code af."
+        },
+        {
+          "const": "ak",
+          "title": "Akan",
+          "description": "The summarizer writes Akan; code ak."
+        },
+        {
+          "const": "sq",
+          "title": "Albanian (shqip)",
+          "description": "The summarizer writes Albanian; code sq."
+        },
+        {
+          "const": "am",
+          "title": "Amharic (አማርኛ)",
+          "description": "The summarizer writes Amharic; code am."
+        },
+        {
+          "const": "an",
+          "title": "Aragonese",
+          "description": "The summarizer writes Aragonese; code an."
+        },
+        {
+          "const": "hy",
+          "title": "Armenian (հայերեն)",
+          "description": "The summarizer writes Armenian; code hy."
+        },
+        {
+          "const": "as",
+          "title": "Assamese (অসমীয়া)",
+          "description": "The summarizer writes Assamese; code as."
+        },
+        {
+          "const": "av",
+          "title": "Avaric",
+          "description": "The summarizer writes Avaric; code av."
+        },
+        {
+          "const": "ae",
+          "title": "Avestan",
+          "description": "The summarizer writes Avestan; code ae."
+        },
+        {
+          "const": "ay",
+          "title": "Aymara",
+          "description": "The summarizer writes Aymara; code ay."
+        },
+        {
+          "const": "az",
+          "title": "Azerbaijani (azərbaycan)",
+          "description": "The summarizer writes Azerbaijani; code az."
+        },
+        {
+          "const": "bm",
+          "title": "Bambara (bamanakan)",
+          "description": "The summarizer writes Bambara; code bm."
+        },
+        {
+          "const": "ba",
+          "title": "Bashkir (башҡорт)",
+          "description": "The summarizer writes Bashkir; code ba."
+        },
+        {
+          "const": "eu",
+          "title": "Basque (euskara)",
+          "description": "The summarizer writes Basque; code eu."
+        },
+        {
+          "const": "be",
+          "title": "Belarusian (беларуская)",
+          "description": "The summarizer writes Belarusian; code be."
+        },
+        {
+          "const": "bh",
+          "title": "Bhojpuri",
+          "description": "The summarizer writes Bhojpuri; code bh."
+        },
+        {
+          "const": "bi",
+          "title": "Bislama",
+          "description": "The summarizer writes Bislama; code bi."
+        },
+        {
+          "const": "bs",
+          "title": "Bosnian (bosanski)",
+          "description": "The summarizer writes Bosnian; code bs."
+        },
+        {
+          "const": "br",
+          "title": "Breton (brezhoneg)",
+          "description": "The summarizer writes Breton; code br."
+        },
+        {
+          "const": "bg",
+          "title": "Bulgarian (български)",
+          "description": "The summarizer writes Bulgarian; code bg."
+        },
+        {
+          "const": "my",
+          "title": "Burmese (မြန်မာ)",
+          "description": "The summarizer writes Burmese; code my."
+        },
+        {
+          "const": "ca",
+          "title": "Catalan (català)",
+          "description": "The summarizer writes Catalan; code ca."
+        },
+        {
+          "const": "ch",
+          "title": "Chamorro",
+          "description": "The summarizer writes Chamorro; code ch."
+        },
+        {
+          "const": "ce",
+          "title": "Chechen (нохчийн)",
+          "description": "The summarizer writes Chechen; code ce."
+        },
+        {
+          "const": "cu",
+          "title": "Church Slavic",
+          "description": "The summarizer writes Church Slavic; code cu."
+        },
+        {
+          "const": "cv",
+          "title": "Chuvash (чӑваш чӗлхи)",
+          "description": "The summarizer writes Chuvash; code cv."
+        },
+        {
+          "const": "kw",
+          "title": "Cornish (kernewek)",
+          "description": "The summarizer writes Cornish; code kw."
+        },
+        {
+          "const": "co",
+          "title": "Corsican",
+          "description": "The summarizer writes Corsican; code co."
+        },
+        {
+          "const": "cr",
+          "title": "Cree",
+          "description": "The summarizer writes Cree; code cr."
+        },
+        {
+          "const": "hr",
+          "title": "Croatian (Hrvatski)",
+          "description": "The summarizer writes Croatian; code hr."
+        },
+        {
+          "const": "dv",
+          "title": "Divehi",
+          "description": "The summarizer writes Divehi; code dv."
+        },
+        {
+          "const": "dz",
+          "title": "Dzongkha (རྫོང་ཁ)",
+          "description": "The summarizer writes Dzongkha; code dz."
+        },
+        {
+          "const": "eo",
+          "title": "Esperanto",
+          "description": "The summarizer writes Esperanto; code eo."
+        },
+        {
+          "const": "et",
+          "title": "Estonian (eesti)",
+          "description": "The summarizer writes Estonian; code et."
+        },
+        {
+          "const": "ee",
+          "title": "Ewe (eʋegbe)",
+          "description": "The summarizer writes Ewe; code ee."
+        },
+        {
+          "const": "fo",
+          "title": "Faroese (føroyskt)",
+          "description": "The summarizer writes Faroese; code fo."
+        },
+        {
+          "const": "fj",
+          "title": "Fijian",
+          "description": "The summarizer writes Fijian; code fj."
+        },
+        {
+          "const": "ff",
+          "title": "Fula (Pulaar)",
+          "description": "The summarizer writes Fula; code ff."
+        },
+        {
+          "const": "gl",
+          "title": "Galician (galego)",
+          "description": "The summarizer writes Galician; code gl."
+        },
+        {
+          "const": "lg",
+          "title": "Ganda (Luganda)",
+          "description": "The summarizer writes Ganda; code lg."
+        },
+        {
+          "const": "ka",
+          "title": "Georgian (ქართული)",
+          "description": "The summarizer writes Georgian; code ka."
+        },
+        {
+          "const": "gn",
+          "title": "Guarani",
+          "description": "The summarizer writes Guarani; code gn."
+        },
+        {
+          "const": "gu",
+          "title": "Gujarati (ગુજરાતી)",
+          "description": "The summarizer writes Gujarati; code gu."
+        },
+        {
+          "const": "ht",
+          "title": "Haitian Creole",
+          "description": "The summarizer writes Haitian Creole; code ht."
+        },
+        {
+          "const": "ha",
+          "title": "Hausa",
+          "description": "The summarizer writes Hausa; code ha."
+        },
+        {
+          "const": "iw",
+          "title": "Hebrew (עברית), old code iw",
+          "description": "The summarizer writes Hebrew; code iw."
+        },
+        {
+          "const": "hz",
+          "title": "Herero",
+          "description": "The summarizer writes Herero; code hz."
+        },
+        {
+          "const": "ho",
+          "title": "Hiri Motu",
+          "description": "The summarizer writes Hiri Motu; code ho."
+        },
+        {
+          "const": "is",
+          "title": "Icelandic (íslenska)",
+          "description": "The summarizer writes Icelandic; code is."
+        },
+        {
+          "const": "io",
+          "title": "Ido",
+          "description": "The summarizer writes Ido; code io."
+        },
+        {
+          "const": "ig",
+          "title": "Igbo",
+          "description": "The summarizer writes Igbo; code ig."
+        },
+        {
+          "const": "in",
+          "title": "Indonesian (Indonesia), old code in",
+          "description": "The summarizer writes Indonesian; code in."
+        },
+        {
+          "const": "ia",
+          "title": "Interlingua (interlingua)",
+          "description": "The summarizer writes Interlingua; code ia."
+        },
+        {
+          "const": "ie",
+          "title": "Interlingue",
+          "description": "The summarizer writes Interlingue; code ie."
+        },
+        {
+          "const": "iu",
+          "title": "Inuktitut",
+          "description": "The summarizer writes Inuktitut; code iu."
+        },
+        {
+          "const": "ik",
+          "title": "Inupiaq",
+          "description": "The summarizer writes Inupiaq; code ik."
+        },
+        {
+          "const": "ga",
+          "title": "Irish (Gaeilge)",
+          "description": "The summarizer writes Irish; code ga."
+        },
+        {
+          "const": "jv",
+          "title": "Javanese (Jawa)",
+          "description": "The summarizer writes Javanese; code jv."
+        },
+        {
+          "const": "jw",
+          "title": "Javanese (Jawa), old code jw",
+          "description": "The summarizer writes Javanese; code jw."
+        },
+        {
+          "const": "kl",
+          "title": "Kalaallisut (kalaallisut)",
+          "description": "The summarizer writes Kalaallisut; code kl."
+        },
+        {
+          "const": "kn",
+          "title": "Kannada (ಕನ್ನಡ)",
+          "description": "The summarizer writes Kannada; code kn."
+        },
+        {
+          "const": "kr",
+          "title": "Kanuri",
+          "description": "The summarizer writes Kanuri; code kr."
+        },
+        {
+          "const": "ks",
+          "title": "Kashmiri (کٲشُر)",
+          "description": "The summarizer writes Kashmiri; code ks."
+        },
+        {
+          "const": "kk",
+          "title": "Kazakh (қазақ тілі)",
+          "description": "The summarizer writes Kazakh; code kk."
+        },
+        {
+          "const": "km",
+          "title": "Khmer (ខ្មែរ)",
+          "description": "The summarizer writes Khmer; code km."
+        },
+        {
+          "const": "ki",
+          "title": "Kikuyu (Gikuyu)",
+          "description": "The summarizer writes Kikuyu; code ki."
+        },
+        {
+          "const": "rw",
+          "title": "Kinyarwanda (Ikinyarwanda)",
+          "description": "The summarizer writes Kinyarwanda; code rw."
+        },
+        {
+          "const": "kv",
+          "title": "Komi",
+          "description": "The summarizer writes Komi; code kv."
+        },
+        {
+          "const": "kg",
+          "title": "Kongo",
+          "description": "The summarizer writes Kongo; code kg."
+        },
+        {
+          "const": "kj",
+          "title": "Kuanyama",
+          "description": "The summarizer writes Kuanyama; code kj."
+        },
+        {
+          "const": "ku",
+          "title": "Kurdish (kurdî (kurmancî))",
+          "description": "The summarizer writes Kurdish; code ku."
+        },
+        {
+          "const": "ky",
+          "title": "Kyrgyz (кыргызча)",
+          "description": "The summarizer writes Kyrgyz; code ky."
+        },
+        {
+          "const": "lo",
+          "title": "Lao (ລາວ)",
+          "description": "The summarizer writes Lao; code lo."
+        },
+        {
+          "const": "la",
+          "title": "Latin",
+          "description": "The summarizer writes Latin; code la."
+        },
+        {
+          "const": "lv",
+          "title": "Latvian (latviešu)",
+          "description": "The summarizer writes Latvian; code lv."
+        },
+        {
+          "const": "li",
+          "title": "Limburgish",
+          "description": "The summarizer writes Limburgish; code li."
+        },
+        {
+          "const": "ln",
+          "title": "Lingala (lingála)",
+          "description": "The summarizer writes Lingala; code ln."
+        },
+        {
+          "const": "lt",
+          "title": "Lithuanian (lietuvių)",
+          "description": "The summarizer writes Lithuanian; code lt."
+        },
+        {
+          "const": "lu",
+          "title": "Luba-Katanga (Tshiluba)",
+          "description": "The summarizer writes Luba-Katanga; code lu."
+        },
+        {
+          "const": "lb",
+          "title": "Luxembourgish (Lëtzebuergesch)",
+          "description": "The summarizer writes Luxembourgish; code lb."
+        },
+        {
+          "const": "mk",
+          "title": "Macedonian (македонски)",
+          "description": "The summarizer writes Macedonian; code mk."
+        },
+        {
+          "const": "mg",
+          "title": "Malagasy",
+          "description": "The summarizer writes Malagasy; code mg."
+        },
+        {
+          "const": "ml",
+          "title": "Malayalam (മലയാളം)",
+          "description": "The summarizer writes Malayalam; code ml."
+        },
+        {
+          "const": "mt",
+          "title": "Maltese (Malti)",
+          "description": "The summarizer writes Maltese; code mt."
+        },
+        {
+          "const": "gv",
+          "title": "Manx (Gaelg)",
+          "description": "The summarizer writes Manx; code gv."
+        },
+        {
+          "const": "mr",
+          "title": "Marathi (मराठी)",
+          "description": "The summarizer writes Marathi; code mr."
+        },
+        {
+          "const": "mh",
+          "title": "Marshallese",
+          "description": "The summarizer writes Marshallese; code mh."
+        },
+        {
+          "const": "mn",
+          "title": "Mongolian (монгол)",
+          "description": "The summarizer writes Mongolian; code mn."
+        },
+        {
+          "const": "mi",
+          "title": "Māori",
+          "description": "The summarizer writes Māori; code mi."
+        },
+        {
+          "const": "na",
+          "title": "Nauru",
+          "description": "The summarizer writes Nauru; code na."
+        },
+        {
+          "const": "nv",
+          "title": "Navajo",
+          "description": "The summarizer writes Navajo; code nv."
+        },
+        {
+          "const": "ng",
+          "title": "Ndonga",
+          "description": "The summarizer writes Ndonga; code ng."
+        },
+        {
+          "const": "ne",
+          "title": "Nepali (नेपाली)",
+          "description": "The summarizer writes Nepali; code ne."
+        },
+        {
+          "const": "nd",
+          "title": "North Ndebele (isiNdebele)",
+          "description": "The summarizer writes North Ndebele; code nd."
+        },
+        {
+          "const": "se",
+          "title": "Northern Sami (davvisámegiella)",
+          "description": "The summarizer writes Northern Sami; code se."
+        },
+        {
+          "const": "nb",
+          "title": "Norwegian Bokmål (norsk bokmål)",
+          "description": "The summarizer writes Norwegian Bokmål; code nb."
+        },
+        {
+          "const": "nn",
+          "title": "Norwegian Nynorsk (norsk nynorsk)",
+          "description": "The summarizer writes Norwegian Nynorsk; code nn."
+        },
+        {
+          "const": "ny",
+          "title": "Nyanja",
+          "description": "The summarizer writes Nyanja; code ny."
+        },
+        {
+          "const": "oc",
+          "title": "Occitan (occitan)",
+          "description": "The summarizer writes Occitan; code oc."
+        },
+        {
+          "const": "or",
+          "title": "Odia (ଓଡ଼ିଆ)",
+          "description": "The summarizer writes Odia; code or."
+        },
+        {
+          "const": "oj",
+          "title": "Ojibwa",
+          "description": "The summarizer writes Ojibwa; code oj."
+        },
+        {
+          "const": "om",
+          "title": "Oromo (Oromoo)",
+          "description": "The summarizer writes Oromo; code om."
+        },
+        {
+          "const": "os",
+          "title": "Ossetic (ирон)",
+          "description": "The summarizer writes Ossetic; code os."
+        },
+        {
+          "const": "pi",
+          "title": "Pali",
+          "description": "The summarizer writes Pali; code pi."
+        },
+        {
+          "const": "ps",
+          "title": "Pashto (پښتو)",
+          "description": "The summarizer writes Pashto; code ps."
+        },
+        {
+          "const": "pa",
+          "title": "Punjabi (ਪੰਜਾਬੀ)",
+          "description": "The summarizer writes Punjabi; code pa."
+        },
+        {
+          "const": "qu",
+          "title": "Quechua (Runasimi)",
+          "description": "The summarizer writes Quechua; code qu."
+        },
+        {
+          "const": "mo",
+          "title": "Romanian (română), old code mo",
+          "description": "The summarizer writes Romanian; code mo."
+        },
+        {
+          "const": "rm",
+          "title": "Romansh (rumantsch)",
+          "description": "The summarizer writes Romansh; code rm."
+        },
+        {
+          "const": "rn",
+          "title": "Rundi (Ikirundi)",
+          "description": "The summarizer writes Rundi; code rn."
+        },
+        {
+          "const": "sm",
+          "title": "Samoan",
+          "description": "The summarizer writes Samoan; code sm."
+        },
+        {
+          "const": "sg",
+          "title": "Sango (Sängö)",
+          "description": "The summarizer writes Sango; code sg."
+        },
+        {
+          "const": "sa",
+          "title": "Sanskrit (संस्कृत भाषा)",
+          "description": "The summarizer writes Sanskrit; code sa."
+        },
+        {
+          "const": "sc",
+          "title": "Sardinian (sardu)",
+          "description": "The summarizer writes Sardinian; code sc."
+        },
+        {
+          "const": "gd",
+          "title": "Scottish Gaelic (Gàidhlig)",
+          "description": "The summarizer writes Scottish Gaelic; code gd."
+        },
+        {
+          "const": "sr",
+          "title": "Serbian (српски)",
+          "description": "The summarizer writes Serbian; code sr."
+        },
+        {
+          "const": "sh",
+          "title": "Serbo-Croatian",
+          "description": "The summarizer writes Serbo-Croatian; code sh."
+        },
+        {
+          "const": "sn",
+          "title": "Shona (chiShona)",
+          "description": "The summarizer writes Shona; code sn."
+        },
+        {
+          "const": "ii",
+          "title": "Sichuan Yi (ꆈꌠꉙ)",
+          "description": "The summarizer writes Sichuan Yi; code ii."
+        },
+        {
+          "const": "sd",
+          "title": "Sindhi (سنڌي)",
+          "description": "The summarizer writes Sindhi; code sd."
+        },
+        {
+          "const": "si",
+          "title": "Sinhala (සිංහල)",
+          "description": "The summarizer writes Sinhala; code si."
+        },
+        {
+          "const": "sk",
+          "title": "Slovak (Slovenčina)",
+          "description": "The summarizer writes Slovak; code sk."
+        },
+        {
+          "const": "sl",
+          "title": "Slovenian (slovenščina)",
+          "description": "The summarizer writes Slovenian; code sl."
+        },
+        {
+          "const": "so",
+          "title": "Somali (Soomaali)",
+          "description": "The summarizer writes Somali; code so."
+        },
+        {
+          "const": "nr",
+          "title": "South Ndebele",
+          "description": "The summarizer writes South Ndebele; code nr."
+        },
+        {
+          "const": "st",
+          "title": "Southern Sotho (Sesotho)",
+          "description": "The summarizer writes Southern Sotho; code st."
+        },
+        {
+          "const": "su",
+          "title": "Sundanese (Basa Sunda)",
+          "description": "The summarizer writes Sundanese; code su."
+        },
+        {
+          "const": "sw",
+          "title": "Swahili (Kiswahili)",
+          "description": "The summarizer writes Swahili; code sw."
+        },
+        {
+          "const": "ss",
+          "title": "Swati",
+          "description": "The summarizer writes Swati; code ss."
+        },
+        {
+          "const": "tl",
+          "title": "Tagalog",
+          "description": "The summarizer writes Tagalog; code tl."
+        },
+        {
+          "const": "ty",
+          "title": "Tahitian",
+          "description": "The summarizer writes Tahitian; code ty."
+        },
+        {
+          "const": "tg",
+          "title": "Tajik (тоҷикӣ)",
+          "description": "The summarizer writes Tajik; code tg."
+        },
+        {
+          "const": "ta",
+          "title": "Tamil (தமிழ்)",
+          "description": "The summarizer writes Tamil; code ta."
+        },
+        {
+          "const": "tt",
+          "title": "Tatar (татар)",
+          "description": "The summarizer writes Tatar; code tt."
+        },
+        {
+          "const": "te",
+          "title": "Telugu (తెలుగు)",
+          "description": "The summarizer writes Telugu; code te."
+        },
+        {
+          "const": "bo",
+          "title": "Tibetan (བོད་སྐད་)",
+          "description": "The summarizer writes Tibetan; code bo."
+        },
+        {
+          "const": "ti",
+          "title": "Tigrinya (ትግርኛ)",
+          "description": "The summarizer writes Tigrinya; code ti."
+        },
+        {
+          "const": "to",
+          "title": "Tongan (lea fakatonga)",
+          "description": "The summarizer writes Tongan; code to."
+        },
+        {
+          "const": "ts",
+          "title": "Tsonga",
+          "description": "The summarizer writes Tsonga; code ts."
+        },
+        {
+          "const": "tn",
+          "title": "Tswana (Setswana)",
+          "description": "The summarizer writes Tswana; code tn."
+        },
+        {
+          "const": "tk",
+          "title": "Turkmen (Türkmen dili)",
+          "description": "The summarizer writes Turkmen; code tk."
+        },
+        {
+          "const": "tw",
+          "title": "Twi",
+          "description": "The summarizer writes Twi; code tw."
+        },
+        {
+          "const": "ug",
+          "title": "Uyghur (ئۇيغۇرچە)",
+          "description": "The summarizer writes Uyghur; code ug."
+        },
+        {
+          "const": "uz",
+          "title": "Uzbek (o‘zbek)",
+          "description": "The summarizer writes Uzbek; code uz."
+        },
+        {
+          "const": "ve",
+          "title": "Venda",
+          "description": "The summarizer writes Venda; code ve."
+        },
+        {
+          "const": "vo",
+          "title": "Volapük",
+          "description": "The summarizer writes Volapük; code vo."
+        },
+        {
+          "const": "wa",
+          "title": "Walloon",
+          "description": "The summarizer writes Walloon; code wa."
+        },
+        {
+          "const": "cy",
+          "title": "Welsh (Cymraeg)",
+          "description": "The summarizer writes Welsh; code cy."
+        },
+        {
+          "const": "fy",
+          "title": "Western Frisian (Frysk)",
+          "description": "The summarizer writes Western Frisian; code fy."
+        },
+        {
+          "const": "wo",
+          "title": "Wolof",
+          "description": "The summarizer writes Wolof; code wo."
+        },
+        {
+          "const": "xh",
+          "title": "Xhosa (IsiXhosa)",
+          "description": "The summarizer writes Xhosa; code xh."
+        },
+        {
+          "const": "yi",
+          "title": "Yiddish (ייִדיש)",
+          "description": "The summarizer writes Yiddish; code yi."
+        },
+        {
+          "const": "ji",
+          "title": "Yiddish (ייִדיש), old code ji",
+          "description": "The summarizer writes Yiddish; code ji."
+        },
+        {
+          "const": "yo",
+          "title": "Yoruba (Èdè Yorùbá)",
+          "description": "The summarizer writes Yoruba; code yo."
+        },
+        {
+          "const": "za",
+          "title": "Zhuang (Vahcuengh)",
+          "description": "The summarizer writes Zhuang; code za."
+        },
+        {
+          "const": "zu",
+          "title": "Zulu (isiZulu)",
+          "description": "The summarizer writes Zulu; code zu."
+        },
+        {
+          "const": "en",
+          "title": "English, stated in the prompt",
+          "description": "Tells the summarizer in its prompt to write English; the default writes English without that instruction."
+        }
+      ],
       "title": "Summary language",
-      "description": "The language the summarizer writes its prose in, as a language code; empty writes English.",
+      "description": "The language the summarizer writes its prose in. English unless you pick another.",
       "x-ck-level": "simple",
       "x-ck-apply": "live",
       "x-ck-layers": [

@@ -395,7 +395,9 @@ Default: `500`. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/language`
 
-**Summary language.** The language the summarizer writes its prose in, as a language code; empty writes English.
+**Summary language.** The language the summarizer writes its prose in. English unless you pick another.
+
+Choices: English (the default, stored as empty), about thirty common languages, then every other language the summarizer can name by its two-letter code, and last "English, stated in the prompt" (`en`), which also tells the summarizer in its prompt to write English.
 
 Default: empty. Set by: you. Level: Simple.
 

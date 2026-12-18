@@ -163,7 +163,7 @@ impl Converter {
                         _ => this.unknown(at),
                     })
                 }
-                "language" => self.leaf(&at, value, text),
+                "language" => self.leaf(&at, value, language),
                 "keep_subagents" => self.leaf(&at, value, boolean),
                 "compaction" => self.object(&at, value, &mut |this, key, at, value| match key {
                     "enabled" => this.leaf(at, value, boolean),
@@ -608,6 +608,29 @@ fn text(value: &Value) -> Verdict {
         Keep
     } else {
         Drop("not text".into())
+    }
+}
+
+/// `language`: the schema takes the empty string (English) or a two-letter
+/// code the summarizer names, in lower case. The reader trims and lowercases
+/// the code and treats any other text as English, so a spelling that differs
+/// only in case or spaces is rewritten, and other text becomes the empty
+/// string.
+fn language(value: &Value) -> Verdict {
+    let Some(written) = value.as_str() else {
+        return Drop("not text".into());
+    };
+    let code = written.trim().to_ascii_lowercase();
+    let known = code.is_empty() || crate::content_language::resolve_language_name(Some(&code)).is_some();
+    match (known, code == written) {
+        (true, true) => Keep,
+        (true, false) => Replace(json!(code), None),
+        (false, _) => Replace(
+            json!(""),
+            Some(format!(
+                "{written:?} is not a language code ck-mc knows, so summaries were written in English; now empty (English)"
+            )),
+        ),
     }
 }
 

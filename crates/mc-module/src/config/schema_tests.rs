@@ -1361,3 +1361,55 @@ fn whole_number_settings_refuse_fractions() {
         assert_eq!(node["type"], "number", "{path}");
     }
 }
+
+/// The summary language is a picker: English (the empty string) first and
+/// the default, then the common languages, then every other code the
+/// summarizer names, and `en` last. Every value the reader acts on stays
+/// valid, so existing files keep their meaning.
+#[test]
+fn summary_language_offers_every_code_the_summarizer_names() {
+    let node = &schema_value()["properties"]["language"];
+    assert_eq!(node["type"], "string");
+    assert_eq!(node["default"], "");
+    let branches = node["oneOf"].as_array().unwrap();
+    let consts: Vec<&str> = branches
+        .iter()
+        .map(|branch| branch["const"].as_str().unwrap())
+        .collect();
+    assert_eq!(consts.first(), Some(&""));
+    assert_eq!(branches[0]["title"], "English");
+    assert_eq!(consts.last(), Some(&"en"));
+    let turkish = branches.iter().find(|branch| branch["const"] == "tr").unwrap();
+    assert_eq!(turkish["title"], "Turkish (Türkçe)");
+    // The two tables the code reads agree, and the picker holds exactly them.
+    let catalog: BTreeSet<&str> = crate::catalog::definition()
+        .language_names
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let offered: BTreeSet<&str> = consts.iter().copied().filter(|code| !code.is_empty()).collect();
+    assert_eq!(offered, catalog);
+    assert_eq!(offered.len() + 1, consts.len(), "a code is listed twice");
+    for code in &offered {
+        assert!(
+            crate::content_language::resolve_language_name(Some(code)).is_some(),
+            "{code}"
+        );
+        review(json!({"language": code})).unwrap_or_else(|refusal| panic!("{code}: {refusal}"));
+        assert!(super::convert::convert_0_49(&json!({"language": code})).0.is_empty(), "{code}");
+    }
+    review(json!({"language": ""})).unwrap();
+    for refused in ["TR", " tr", "en-US", "klingon"] {
+        assert!(review(json!({"language": refused})).is_err(), "{refused}");
+    }
+    // The converter rewrites a spelling the reader reads the same way and
+    // turns other text into English.
+    for (written, converted) in [("TR", "tr"), (" de ", "de"), ("en-US", ""), ("klingon", "")] {
+        let (edits, _) = super::convert::convert_0_49(&json!({"language": written}));
+        assert_eq!(
+            edits,
+            [super::edit::Edit::set("/language", json!(converted))],
+            "{written}"
+        );
+    }
+}
