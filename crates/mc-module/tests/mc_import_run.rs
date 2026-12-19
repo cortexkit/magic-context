@@ -412,6 +412,30 @@ async fn any_harness_state_or_context_rows_refuse_before_the_first_write() {
 }
 
 #[tokio::test]
+async fn memories_saved_from_the_chat_do_not_make_the_destination_occupied() {
+    let fixture = Fixture::new();
+    // The project step of the same import copies the chat's memories first,
+    // and each keeps the chat as its source.
+    fixture
+        .db()
+        .execute_batch(
+            "INSERT INTO memories(level, owner_id, category, origin_category, content, normalized_hash,
+                              first_seen_at, created_at, updated_at, last_seen_at, source_session_id)
+             VALUES ('project', 'pj-a', 'constraints', 'constraint', 'from the chat', 'from the chat',
+                     1, 1, 1, 1, 'target');",
+        )
+        .unwrap();
+    run(&fixture.engine(), request()).await.unwrap();
+    assert_eq!(
+        count(
+            &fixture.db(),
+            "SELECT count(*) FROM memories WHERE source_session_id='target'"
+        ),
+        1
+    );
+}
+
+#[tokio::test]
 async fn durable_destination_claim_blocks_competing_source_even_without_context_rows() {
     let fixture = Fixture::new();
     fixture

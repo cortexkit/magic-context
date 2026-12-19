@@ -453,6 +453,13 @@ fn require_vacant(
         .into_iter()
         .chain([("session_agent".into(), "session".into(), true)])
     {
+        // `source_session_id` only records which chat a row came from, such as
+        // a memory saved from this chat. The project step of the same import
+        // copies those memories before the history step runs, so they don't
+        // mean another chat already lives at the destination.
+        if column == "source_session_id" {
+            continue;
+        }
         let partial = own.filter(|_| column == "session_id").and_then(|_| {
             chat_copy::PARTIAL_TABLES
                 .iter()
