@@ -1447,10 +1447,12 @@ async fn app_meta(machine: &Machine, session: &SessionRef) -> Result<Value, Stri
 
 /// The app reads hold nothing of a session from before a move once the
 /// move installs another machine's copy over it, under the session's
-/// runner or another runner of the same harness and session: until its
-/// next Setup the session is answered as one this process never saw. The
-/// same holds on the source once it releases the session. Another
-/// session's projection is left as it was.
+/// runner or another runner of the same harness and session. The session
+/// is known under the runner the move installed it for, and until its next
+/// Setup the parts only a Setup makes answer not ready; the earlier
+/// runner's name no longer matches it. The same holds on the source once
+/// it releases the session, where it is answered as one this process never
+/// saw. Another session's projection is left as it was.
 #[tokio::test]
 async fn the_app_reads_hold_nothing_of_a_session_a_move_replaced_or_released() {
     for runner in [RUNNER, "other-runner"] {
@@ -1470,9 +1472,15 @@ async fn the_app_reads_hold_nothing_of_a_session_a_move_replaced_or_released() {
         let never_seen = app_meta(&b, &key("never-seen")).await.unwrap_err();
         assert_eq!(never_seen, "session_not_found");
         for session in [&earlier, &key("s1")] {
+            // The installed copy is known under the move's runner only.
+            let expected = if session.runner == RUNNER {
+                "store_unavailable"
+            } else {
+                "session_runner_mismatch"
+            };
             assert_eq!(
                 app_meta(&b, session).await,
-                Err(never_seen.clone()),
+                Err(expected.to_owned()),
                 "{runner}"
             );
             let refused = b
@@ -1483,7 +1491,7 @@ async fn the_app_reads_hold_nothing_of_a_session_a_move_replaced_or_released() {
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(refused.code, never_seen, "{runner}");
+            assert_eq!(refused.code, expected, "{runner}");
         }
         assert_eq!(app_meta(&b, &key("b1")).await, Ok(json!("b1")));
         // Past the source's gate, which refuses the session session_moved.
