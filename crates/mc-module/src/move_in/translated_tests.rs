@@ -21,6 +21,8 @@ mod stretch_rekey_tests;
 #[path = "text_budget_tests.rs"]
 mod text_budget_tests;
 
+#[path = "thalamus_agy_tests.rs"]
+mod thalamus_agy_tests;
 #[path = "thalamus_fixture_tests.rs"]
 mod thalamus_fixture;
 #[path = "thalamus_reverse_fixture_tests.rs"]

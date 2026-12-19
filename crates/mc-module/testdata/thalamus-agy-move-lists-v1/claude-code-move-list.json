@@ -1,0 +1,174 @@
+{
+  "context_window": 524288,
+  "messages": [
+    {
+      "entry": 1,
+      "mid": "step-0",
+      "source_entry": 1,
+      "source_mid": "6f28e6bf69f75f7efdf179cde67c7a4887b91e9e789eeeaa88da99231ca80b89"
+    },
+    {
+      "entry": 2,
+      "mid": "step-1",
+      "source_entry": 2,
+      "source_mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f"
+    },
+    {
+      "entry": 3,
+      "mid": "step-2",
+      "source_entry": 3,
+      "source_mid": "e2b95acfd2e03436d50fa5911a08e06d0e685bad1fb6ef7f657c50b584f87131"
+    },
+    {
+      "entry": 4,
+      "mid": "step-3",
+      "source_entry": 4,
+      "source_mid": "cd60e52b526443e3da5f2a67791fc7f0412faadf036e4c20cff8c8bf33e25897"
+    },
+    {
+      "entry": 5,
+      "mid": "step-4",
+      "source_entry": 5,
+      "source_mid": "44bea8bcd215a31aa7954d7fb8d2fdc62b0dad6a596e70c781efa4966ecd10a6"
+    },
+    {
+      "added": true,
+      "entry": 6,
+      "mid": "step-5",
+      "source_entry": null
+    },
+    {
+      "entry": 7,
+      "mid": "step-6",
+      "source_entry": 6,
+      "source_mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f.1"
+    },
+    {
+      "entry": 8,
+      "mid": "step-7",
+      "source_entry": 7,
+      "source_mid": "8e8b0263c0f850a862f4d45d9bee2190c777a1bf68558ccf7817c064084144d4"
+    },
+    {
+      "entry": 9,
+      "mid": "step-8",
+      "source_entry": 8,
+      "source_mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f.2"
+    },
+    {
+      "entry": 10,
+      "mid": "step-9",
+      "source_entry": 9,
+      "source_mid": "6cac59137d732618e371e8ca0e85243ccaca177346d612c4481f593255c25d22"
+    },
+    {
+      "entry": 11,
+      "mid": "step-10",
+      "source_entry": 10,
+      "source_mid": "99501c05de38c43a6c95d724ddcd9b8f794c5c6594ff53307b23a4e49e1f0582"
+    },
+    {
+      "entry": 12,
+      "mid": "step-11",
+      "source_entry": 11,
+      "source_mid": "6f28e6bf69f75f7efdf179cde67c7a4887b91e9e789eeeaa88da99231ca80b89.1"
+    },
+    {
+      "entry": 13,
+      "mid": "step-12",
+      "source_entry": 12,
+      "source_mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f.3"
+    },
+    {
+      "entry": 14,
+      "mid": "step-13",
+      "source_entry": 13,
+      "source_mid": "e2b95acfd2e03436d50fa5911a08e06d0e685bad1fb6ef7f657c50b584f87131.1"
+    },
+    {
+      "entry": 15,
+      "mid": "step-14",
+      "source_entry": 14,
+      "source_mid": "cd60e52b526443e3da5f2a67791fc7f0412faadf036e4c20cff8c8bf33e25897.1"
+    },
+    {
+      "entry": 16,
+      "mid": "step-15",
+      "source_entry": 15,
+      "source_mid": "44bea8bcd215a31aa7954d7fb8d2fdc62b0dad6a596e70c781efa4966ecd10a6.1"
+    },
+    {
+      "added": true,
+      "entry": 17,
+      "mid": "step-16",
+      "source_entry": null
+    },
+    {
+      "entry": 18,
+      "mid": "step-17",
+      "source_entry": 16,
+      "source_mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f.4"
+    },
+    {
+      "entry": 19,
+      "mid": "step-18",
+      "source_entry": 17,
+      "source_mid": "8e8b0263c0f850a862f4d45d9bee2190c777a1bf68558ccf7817c064084144d4.1"
+    },
+    {
+      "entry": 20,
+      "mid": "step-19",
+      "source_entry": 18,
+      "source_mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f.5"
+    },
+    {
+      "entry": 21,
+      "mid": "step-20",
+      "source_entry": 19,
+      "source_mid": "6cac59137d732618e371e8ca0e85243ccaca177346d612c4481f593255c25d22.1"
+    },
+    {
+      "entry": 22,
+      "mid": "step-21",
+      "source_entry": 20,
+      "source_mid": "44c69a4e3379fc2cc1710e5513ac58ca28a48656b87662f3b27fc0f407d5d6c9"
+    },
+    {
+      "entry": 23,
+      "mid": "step-22",
+      "source_entry": 21,
+      "source_mid": "6aa1869dcf693c4b745161aa72e57d25b4ca77a753be563bc161d0625218b3e9"
+    },
+    {
+      "entry": 24,
+      "mid": "step-23",
+      "source_entry": 22,
+      "source_mid": "msg_standin_0001"
+    }
+  ],
+  "model": {
+    "model": "antigravity-gemini-4-neon",
+    "provider": "google"
+  },
+  "newest": {
+    "digest": "a6e60f52ed20c046f31bcd2e5e10b0e4e7b6dfde59c2d810b76020c7a46aec95",
+    "mid": "step-23",
+    "ordinal": 24
+  },
+  "now": 1797709381490,
+  "output_reserve": 65536,
+  "preset": "head",
+  "rules": {
+    "history_edit_cost": "suffix",
+    "signed_parts": "none"
+  },
+  "session": {
+    "harness": "antigravity",
+    "runner": "thalamus-harness",
+    "session": "dcb9defd-ec04-46de-8a18-5f0818e42b56"
+  },
+  "source_harness": "claude-code",
+  "source_runner_entries": true,
+  "source_session": "ses_1234567890abcdef1234567890abcdef",
+  "tag_floor": 24
+}

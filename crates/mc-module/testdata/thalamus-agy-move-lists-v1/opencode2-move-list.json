@@ -1,0 +1,150 @@
+{
+  "context_window": 524288,
+  "messages": [
+    {
+      "entry": 1,
+      "mid": "step-0",
+      "source_entry": 1,
+      "source_mid": "msg_19e70448800000urce0000000000"
+    },
+    {
+      "entry": 2,
+      "mid": "step-1",
+      "source_entry": 2,
+      "source_mid": "msg_19e70448801000urce0000000001"
+    },
+    {
+      "entry": 3,
+      "mid": "step-2",
+      "source_entry": 3,
+      "source_mid": "msg_19e70448803000urce0000000003"
+    },
+    {
+      "entry": 4,
+      "mid": "step-3",
+      "source_entry": 4,
+      "source_mid": "msg_19e70448804000urce0000000004"
+    },
+    {
+      "added": true,
+      "entry": 5,
+      "mid": "step-4",
+      "source_entry": null
+    },
+    {
+      "entry": 6,
+      "mid": "step-5",
+      "source_entry": 5,
+      "source_mid": "msg_19e70448805000urce0000000005"
+    },
+    {
+      "entry": 7,
+      "mid": "step-6",
+      "source_entry": 6,
+      "source_mid": "msg_19e70448807000urce0000000007"
+    },
+    {
+      "entry": 8,
+      "mid": "step-7",
+      "source_entry": 7,
+      "source_mid": "msg_19e70448808000urce0000000008"
+    },
+    {
+      "entry": 9,
+      "mid": "step-8",
+      "source_entry": 8,
+      "source_mid": "msg_19e7044880a000urce0000000010"
+    },
+    {
+      "entry": 10,
+      "mid": "step-9",
+      "source_entry": 9,
+      "source_mid": "msg_19e7044880b000urce0000000011"
+    },
+    {
+      "entry": 11,
+      "mid": "step-10",
+      "source_entry": 10,
+      "source_mid": "msg_19e7044880d000urce0000000013"
+    },
+    {
+      "entry": 12,
+      "mid": "step-11",
+      "source_entry": 11,
+      "source_mid": "msg_19e7044880e000urce0000000014"
+    },
+    {
+      "entry": 13,
+      "mid": "step-12",
+      "source_entry": 12,
+      "source_mid": "msg_19e70448810000urce0000000016"
+    },
+    {
+      "entry": 14,
+      "mid": "step-13",
+      "source_entry": 13,
+      "source_mid": "msg_19e70448811000urce0000000017"
+    },
+    {
+      "added": true,
+      "entry": 15,
+      "mid": "step-14",
+      "source_entry": null
+    },
+    {
+      "entry": 16,
+      "mid": "step-15",
+      "source_entry": 14,
+      "source_mid": "msg_19e70448812000urce0000000018"
+    },
+    {
+      "entry": 17,
+      "mid": "step-16",
+      "source_entry": 15,
+      "source_mid": "msg_19e70448814000urce0000000020"
+    },
+    {
+      "entry": 18,
+      "mid": "step-17",
+      "source_entry": 16,
+      "source_mid": "msg_19e70448815000urce0000000021"
+    },
+    {
+      "entry": 19,
+      "mid": "step-18",
+      "source_entry": 17,
+      "source_mid": "msg_19e70448817000urce0000000023"
+    },
+    {
+      "entry": 20,
+      "mid": "step-19",
+      "source_entry": 18,
+      "source_mid": "msg_19e70448818000urce0000000024"
+    }
+  ],
+  "model": {
+    "model": "antigravity-gemini-4-neon",
+    "provider": "google"
+  },
+  "newest": {
+    "digest": "69df369e4cb0d051ce6ea98f2f0a4c4003ff485fe03969eb79bbab0a237f6721",
+    "mid": "step-19",
+    "ordinal": 20
+  },
+  "now": 1797709378573,
+  "output_reserve": 65536,
+  "preset": "head",
+  "rules": {
+    "history_edit_cost": "suffix",
+    "signed_parts": "none"
+  },
+  "session": {
+    "harness": "antigravity",
+    "runner": "thalamus-harness",
+    "session": "e5add123-f9d3-45f0-8db5-d2a952c7839f"
+  },
+  "source_harness": "opencode2",
+  "source_runner_entries": true,
+  "source_session": "ses_harness_move_agy_source",
+  "tag_floor": 18
+}
