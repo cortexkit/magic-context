@@ -438,6 +438,8 @@ enum Command {
     SummarizerSaved(SessionRef),
     ColdSummarizerStopped(SessionRef, summarizer::Projection),
     ForgetSession(SessionRef, ForgetScope),
+    /// The module installed the session's rows: see [`Replica::installed`].
+    Installed(SessionRef),
     /// The session's worker saved its projection and stopped: see
     /// [`Replica::release`].
     Release(SessionRef),
@@ -666,6 +668,7 @@ impl AppRead {
                             replica.cold_summarizer_stopped(key, projection);
                         }
                         Command::ForgetSession(key, scope) => replica.forget_session(&key, scope),
+                        Command::Installed(key) => replica.installed(key),
                         Command::Release(key) => replica.release(&key),
                         Command::Read(method, params, reply) => {
                             let _ = reply.send(replica.read(&method, &params));
@@ -812,6 +815,14 @@ impl AppRead {
     /// or replaced. See [`Replica::forget_session`].
     pub(crate) fn forget_session(&self, key: &SessionRef, scope: ForgetScope) {
         let _ = self.tx.send(Command::ForgetSession(key.clone(), scope));
+    }
+
+    /// The module installed the session's rows (an agent-data move or
+    /// restore, a legacy import, a harness switch's move): the session is
+    /// known to the reads from now on, before its first Setup. See
+    /// [`Replica::installed`].
+    pub(crate) fn installed(&self, key: &SessionRef) {
+        let _ = self.tx.send(Command::Installed(key.clone()));
     }
 
     /// The session's worker saved its projection and stopped: the snapshot
@@ -995,6 +1006,20 @@ impl Replica {
         }
     }
 
+    /// The module installed the session's rows in `mc.db` (and, for some
+    /// installs, `sessions.db`), so it is known from now on, although no
+    /// Setup has given it a projection yet. Until one does, its summaries
+    /// are read from `mc.db` and the parts only a Setup makes answer as
+    /// not ready ([`Replica::read`]). An agent-data install clears the
+    /// session's `sessions.db` rows, so `sessions.db` alone would not name
+    /// it; after a restart the module names it again from the move journal.
+    fn installed(&mut self, key: SessionRef) {
+        if self.known.insert(key.clone()) {
+            // A watch may already name the session: its reads now answer.
+            self.watches.changed(key);
+        }
+    }
+
     fn warn_head(&self, key: &SessionRef, result: &Value) {
         let version = result["as_of"]["view"].as_u64();
         let other = result["messages"].as_array().is_some_and(|messages| {
@@ -1097,16 +1122,61 @@ impl Replica {
                 }
             }
         }
-        let key = &snapshot.key;
-        for summary in &mut snapshot.compartments {
-            let mut times = [None; 2];
-            for (time, (mid, ordinal)) in times.iter_mut().zip(summary.boundaries()) {
-                *time = snapshot.messages.get(mid).map(|message| message.at_ms)
-                .or_else(|| self.store.as_ref().and_then(|conn| conn.query_row("SELECT at_ms FROM app_read_message_index WHERE runner=?1 AND harness=?2 AND session=?3 AND message_id=?4",params![key.runner,key.harness,key.session,mid], |row| crate::store::read_unsigned(row, 0)).ok()))
-                .or_else(|| self.context.as_ref().and_then(|conn| conn.query_row("SELECT map.message_time_ms FROM message_fts_rowid_map map JOIN message_history_source src USING(session_id,message_ordinal) WHERE map.session_id=?1 AND src.harness=?2 AND src.message_id=?3 AND map.message_ordinal=?4", params![key.session,key.harness,mid,(ordinal >= 0).then_some(ordinal)], |row| crate::store::read_optional_unsigned(row, 0)).ok().flatten()));
-            }
-            summary.at_ms = times;
+        for position in 0..snapshot.compartments.len() {
+            let times = self.summary_times(
+                &snapshot.key,
+                &snapshot.messages,
+                &snapshot.compartments[position],
+            );
+            snapshot.compartments[position].at_ms = times;
         }
+    }
+
+    /// When the summary's first and last message were written: from the
+    /// rows the replica holds, then the saved message index, then the
+    /// message search index.
+    fn summary_times(
+        &self,
+        key: &SessionRef,
+        messages: &BTreeMap<String, Arc<Message>>,
+        summary: &summaries::Summary,
+    ) -> [Option<u64>; 2] {
+        let mut times = [None; 2];
+        for (time, (mid, ordinal)) in times.iter_mut().zip(summary.boundaries()) {
+            *time = messages.get(mid).map(|message| message.at_ms)
+            .or_else(|| self.store.as_ref().and_then(|conn| conn.query_row("SELECT at_ms FROM app_read_message_index WHERE runner=?1 AND harness=?2 AND session=?3 AND message_id=?4",params![key.runner,key.harness,key.session,mid], |row| crate::store::read_unsigned(row, 0)).ok()))
+            .or_else(|| self.context.as_ref().and_then(|conn| conn.query_row("SELECT map.message_time_ms FROM message_fts_rowid_map map JOIN message_history_source src USING(session_id,message_ordinal) WHERE map.session_id=?1 AND src.harness=?2 AND src.message_id=?3 AND map.message_ordinal=?4", params![key.session,key.harness,mid,(ordinal >= 0).then_some(ordinal)], |row| crate::store::read_optional_unsigned(row, 0)).ok().flatten()));
+        }
+        times
+    }
+
+    /// What a known session with no saved projection holds for the reads
+    /// of its summaries: their index, read from `mc.db` for this read only
+    /// and not kept, so the session's first projection is loaded or built
+    /// as before. It holds no message rows, view decisions or token counts,
+    /// which only a Setup makes. The summaries' message times are left
+    /// unread; the read that shows one summary reads that one's.
+    fn stored_summaries(&self, key: &SessionRef) -> Result<Snapshot, Refusal> {
+        let compartments = match &self.context {
+            Some(conn) => summaries::read_index(conn, key).map_err(|_| {
+                error(
+                    "store_unavailable",
+                    "The session's summaries could not be read.",
+                )
+            })?,
+            None => Vec::new(),
+        };
+        Ok(Snapshot {
+            key: key.clone(),
+            base: 0,
+            newest: 0,
+            ready: false,
+            meta: Value::Null,
+            breakdown: Breakdown::default(),
+            compartments,
+            messages: BTreeMap::new(),
+            decisions: Vec::new(),
+        })
     }
 
     /// Read the session's summary index again if `mc.db` refused it at
@@ -1341,7 +1411,12 @@ impl Replica {
             return self.read_summarizer(&key, p, summarizer::status_now());
         }
         let loaded = self.ensure_loaded(&key);
+        // Whether the store answered and holds no projection of the session:
+        // no Setup has made one since it was installed or created.
+        let unsaved = loaded.is_ok() && !self.snapshots.contains_key(&key);
         self.retry_summaries(&key);
+        let stored;
+        let mut stored_only = false;
         let snapshot = match loaded.and_then(|()| self.locate(&key)) {
             Err(refusal)
                 if matches!(method, "context.head" | "context.head_section")
@@ -1351,6 +1426,20 @@ impl Replica {
                 return self
                     .kept_head(&key, method, params)
                     .unwrap_or_else(|| Err(head::not_ready()))
+            }
+            // The session's summaries are in `mc.db` whether or not a Setup
+            // has run, so the reads of them answer from there. Every other
+            // part needs the projection a Setup makes, and stays refused as
+            // not ready until then.
+            Err(refusal)
+                if matches!(method, "context.states" | "context.compartment")
+                    && refusal.code == "store_unavailable"
+                    && unsaved
+                    && self.known.contains(&key) =>
+            {
+                stored = self.stored_summaries(&key)?;
+                stored_only = true;
+                &stored
             }
             result => result?,
         };
@@ -1422,7 +1511,9 @@ impl Replica {
             }
             "context.states" => {
                 let ids = strings(p.get("message_ids"), 100)?;
-                if !snapshot.ready {
+                // With no projection yet, every message the summaries don't
+                // cover reads as not indexed, which is what the reads know.
+                if !snapshot.ready && !stored_only {
                     return Err(error(
                         "store_unavailable",
                         "The session transcript is not ready.",
@@ -1469,7 +1560,12 @@ impl Replica {
                     })?
                     .flatten()
                     .ok_or_else(not_found)?;
-                let row = summaries::render(&body, summary.at_ms);
+                let at_ms = if stored_only {
+                    self.summary_times(&key, &snapshot.messages, summary)
+                } else {
+                    summary.at_ms
+                };
+                let row = summaries::render(&body, at_ms);
                 json!({"state":"ready", "version":version(&row), "compartment":row})
             }
             "context.cache_why" => {

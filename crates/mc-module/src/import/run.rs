@@ -169,6 +169,40 @@ impl RunEngine {
         Fut: Future<Output = Result<RunList, Refusal>>,
         V: FnOnce(ViewInputs<'_>) -> Result<FirstView, Refusal> + Send + 'static,
     {
+        // Told once the chat's rows are in place, so the app reads know it
+        // before its first Setup.
+        let installed = module.clone().map(|module| {
+            let destination = &request.destination;
+            let key = cortexkit_role_compaction::read::SessionRef::new(
+                &destination.runner,
+                &destination.harness,
+                &destination.session,
+            );
+            (module, key)
+        });
+        let result = self
+            .run_admitted(module, request, digest, read_list, build_view)
+            .await;
+        if let (Ok(_), Some((module, key))) = (&result, &installed) {
+            module.app_installed(key);
+        }
+        result
+    }
+
+    async fn run_admitted<C, F, Fut, V>(
+        self: &Arc<Self>,
+        module: Option<Module<C>>,
+        request: RunParams,
+        digest: String,
+        read_list: F,
+        build_view: V,
+    ) -> Result<Vec<u8>, WriteFailure>
+    where
+        C: RunnerClient + Router + Send + Sync + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<RunList, Refusal>>,
+        V: FnOnce(ViewInputs<'_>) -> Result<FirstView, Refusal> + Send + 'static,
+    {
         let engine = self.clone();
         let (request, digest, action, hold) = tokio::task::spawn_blocking(move || {
             let db = ContextDb::open_for_move(&engine.module.path)

@@ -122,6 +122,9 @@ pub trait Host: Send + Sync {
 
     /// An installed archive or move brought in rows a legacy key still owns.
     fn wake_legacy_projects(&self) {}
+    /// A session `activate` installed here is served again: what reads
+    /// the module serves before the session's first Setup may name it.
+    fn activated(&self, _session: &SessionRef) {}
     /// One call to Engram's session door, given at most `deadline`: the
     /// reply's `result`, or the door's refusal.
     fn door(
@@ -222,13 +225,16 @@ async fn carry_out<H: Host>(host: &H, after: Vec<After>) {
                 );
                 host.forget(&session, &cut);
             }
-            After::Activated(session, cut) => tracing::info!(
-                cut = %cut,
-                runner = %session.runner,
-                harness = %session.harness,
-                session = %session.session,
-                "ck-mc: session: activated by an agent-data cut and served again from the rows the move installed"
-            ),
+            After::Activated(session, cut) => {
+                tracing::info!(
+                    cut = %cut,
+                    runner = %session.runner,
+                    harness = %session.harness,
+                    session = %session.session,
+                    "ck-mc: session: activated by an agent-data cut and served again from the rows the move installed"
+                );
+                host.activated(&session);
+            }
             After::Remove(folder) => match std::fs::remove_dir_all(&folder) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

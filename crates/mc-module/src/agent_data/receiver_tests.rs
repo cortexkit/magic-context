@@ -1749,3 +1749,6 @@ mod operation_compat_tests;
 
 #[path = "moved_surfaces_tests.rs"]
 mod moved_surfaces_tests;
+
+#[path = "receiver_app_read_tests.rs"]
+mod app_read_tests;

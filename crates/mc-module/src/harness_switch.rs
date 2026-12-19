@@ -2007,6 +2007,9 @@ where
         Err(_) if move_started => return Err(incomplete()),
         Err(error) => return Err(stopped(error)),
     };
+    // The new chat's rows are in place: the app reads know it before its
+    // first Setup.
+    module.app_installed(&params.destination.session_ref());
     tracing::info!(
         switch_id = %params.switch_id,
         source_advanced = moved.source_advanced,

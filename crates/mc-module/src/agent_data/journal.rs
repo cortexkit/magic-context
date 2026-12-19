@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use cortexkit_role_agent_data::refs::Refs;
 use cortexkit_role_agent_data::release::ArchiveId;
 use cortexkit_role_agent_data::step::Step;
+use cortexkit_role_compaction::read::SessionRef;
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -685,6 +686,28 @@ impl Journal {
                 })
                 .collect(),
         )
+    }
+
+    /// Every session an activated cut installed on this machine that no
+    /// later move released from it: a look under the journal lock. Empty
+    /// when the journal can't be read, whose gate refuses every session.
+    pub(crate) fn installed_sessions(&self) -> Vec<SessionRef> {
+        let current = self.contents.lock().expect("agent-data journal");
+        let Some(contents) = current.as_ref() else {
+            return Vec::new();
+        };
+        contents
+            .cuts
+            .values()
+            .filter(|cut| cut.step == Step::Activated)
+            .flat_map(|cut| cut.imported.iter())
+            .filter(|one| {
+                contents
+                    .session(&one.runner, &one.harness, &one.session)
+                    .is_none_or(|entry| entry.released.is_none())
+            })
+            .map(|one| SessionRef::new(&one.runner, &one.harness, &one.session))
+            .collect()
     }
 
     /// Run `look` while holding the journal lock, so the Gate's move holds

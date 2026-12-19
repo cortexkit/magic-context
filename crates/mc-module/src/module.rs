@@ -529,6 +529,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             Arc::clone(&sharing),
             Arc::clone(&packs),
         );
+        // An agent-data move or restore clears the `sessions.db` rows of the
+        // sessions it installs, so until their first Setup only the move
+        // journal names them; the app reads load every other session they
+        // know from `sessions.db`.
+        for key in journal.installed_sessions() {
+            app_read.installed(&key);
+        }
         let search = db.as_ref().map(|db| {
             crate::search::background::Background::new(
                 client.clone(),
@@ -1196,6 +1203,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 }
             }
         }
+    }
+
+    /// The module installed the session's rows here (an agent-data move or
+    /// restore, a legacy import, a harness switch's move): the app reads
+    /// know the session from now on, before its first Setup.
+    pub(crate) fn app_installed(&self, session: &SessionRef) {
+        self.inner.app_read.installed(session);
     }
 
     /// Drop what this process keeps for a session a move took over: its
@@ -4237,6 +4251,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> crate::agent_data::Host f
         self.inner.legacy_wake.installed_legacy_rows();
     }
 
+    fn activated(&self, session: &SessionRef) {
+        self.app_installed(session);
+    }
+
     async fn door(
         &self,
         method: &str,
@@ -4900,6 +4918,10 @@ mod quiet_session_tests;
 #[cfg(test)]
 #[path = "import/worker_tests.rs"]
 mod import_worker_tests;
+
+#[cfg(test)]
+#[path = "import/app_read_tests.rs"]
+mod import_app_read_tests;
 
 /// A tool call for this chat that passed admission tells the first sender
 /// and waits for the receiver before it takes the worker-map lock. Tests
