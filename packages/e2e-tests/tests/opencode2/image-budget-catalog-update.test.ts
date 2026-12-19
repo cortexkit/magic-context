@@ -32,7 +32,7 @@ const version = process.env.MC_E2E_OPENCODE2_VERSION;
 // after the pass read the catalog), then asks the host to rebuild its model list.
 // Synchronous plugin logging keeps the log file in call order, so the test can
 // check that the event reached the process before the final fit was logged.
-test.skipIf(!["2.4.6", "2.5.0", "2.5.1", "2.6.0", "2.6.3", "2.6.4"].some((checked) => checked === version))(
+test.skipIf(!["2.4.6", "2.5.0", "2.5.1", "2.6.0", "2.6.3", "2.6.4", "2.6.5"].some((checked) => checked === version))(
 	"a model update between the catalog read and the final fit keeps the host image budget for a five-image turn",
 	async () => {
 		const fixture = isolation();
