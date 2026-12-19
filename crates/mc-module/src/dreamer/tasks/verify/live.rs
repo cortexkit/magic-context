@@ -21,7 +21,7 @@
 //!   a later run plans it again.
 //!
 //! The live branches are the default branch and the branches the person's
-//! `dreamer.branches` setting names for the project ([`Refs::lines`]): the
+//! `branches` setting names for the project ([`Refs::lines`]): the
 //! lines people run, such as a release line kept beside the main one. Which
 //! lines exist is the person's statement, never a guess from the worktrees
 //! that happen to exist: side checkouts come and go, and stale ones made old

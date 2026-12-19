@@ -230,8 +230,15 @@ fn each_reshape_converts_as_the_design_table_says() {
             json!({"dreamer": {"max_tokens": 5000000}}),
         ),
         (
-            json!({"dreamer": {"projects": [" git:abc ", "dir:def"]}}),
-            json!({"dreamer": {"projects": {"kind": "listed", "projects": ["git:abc", "dir:def"]}}}),
+            json!({"dreamer": {"projects": [" pj-16a17c32f5e0199b ", "pj-5e35d7b9a79f35ee"]}}),
+            json!({"dreamer": {"maintenance_default": "listed", "project_settings": {
+                "pj-16a17c32f5e0199b": {"maintenance": "on"},
+                "pj-5e35d7b9a79f35ee": {"maintenance": "on"}
+            }}}),
+        ),
+        (
+            json!({"dreamer": {"projects": {"kind": "all"}, "branches": {"pj-16a17c32f5e0199b": [" mode3-clean ", ""]}}}),
+            json!({"dreamer": {"project_settings": {"pj-16a17c32f5e0199b": {"branches": ["mode3-clean"]}}}}),
         ),
         (
             json!({"dreamer":{"tasks":{"keeper":{"projects":[" git:abc ", "dir:def"]}}}}),
@@ -347,7 +354,7 @@ fn values_todays_reader_ignores_are_removed_with_a_note_naming_them() {
         ),
         (
             json!({"dreamer": {"projects": "every"}}),
-            json!({"dreamer": {"projects": {"kind": "listed", "projects": []}}}),
+            json!({"dreamer": {"maintenance_default": "listed"}}),
         ),
         (
             json!({"execute_threshold_tokens": {"default": 120000.5}}),
@@ -542,13 +549,24 @@ fn the_last_value_is_converted_and_the_bom_and_crlf_are_kept() {
     );
 }
 
+/// The older `dreamer.branches` entries move into each project's own
+/// `branches`; an entry for a key that is not a project id, or a value that
+/// is not a map, is removed with a note, as the reader skipped it.
 #[test]
-fn dreamer_branches_survives_conversion() {
-    let file = json!({"dreamer": {"branches": {"pj-a": ["master", "release/1.x"]}}});
-    let (edits, notes) = convert_0_49(&file);
-    assert!(edits.is_empty(), "{edits:?} {notes:?}");
-    let (edits, _) = convert_0_49(&json!({"dreamer": {"branches": ["master"]}}));
-    assert_eq!(edits, [Edit::remove("/dreamer/branches")]);
+fn dreamer_branches_move_into_each_projects_settings() {
+    let file = json!({"dreamer": {"branches": {"pj-0123456789abcdef": ["master", "release/1.x"], "pj-a": ["next"]}}});
+    let (converted, notes) = convert(&file);
+    assert_eq!(
+        converted,
+        json!({"dreamer": {"project_settings": {"pj-0123456789abcdef": {"branches": ["master", "release/1.x"]}}}}),
+        "{notes:?}"
+    );
+    assert!(
+        notes.iter().any(|note| note.starts_with("/dreamer/branches/pj-a: not a project id")),
+        "{notes:?}"
+    );
+    let (converted, _) = convert(&json!({"dreamer": {"branches": ["master"]}}));
+    assert_eq!(converted, json!({"dreamer": {}}));
 }
 
 /// Every setting the schema declares, written at its default, comes through
@@ -586,4 +604,95 @@ fn every_schema_default_survives_conversion() {
         checked += 1;
     }
     assert!(checked > 20, "only {checked} schema defaults were checked");
+}
+
+/// This computer's real `dreamer.projects` and `dreamer.branches`: after the
+/// conversion the same six projects get maintenance, no other project does,
+/// Magic Context's project still has `mode3-clean` as another live branch,
+/// and the daemon accepts the result.
+#[test]
+fn the_live_project_list_and_branches_keep_their_meaning() {
+    const LISTED: [&str; 6] = [
+        "pj-16a17c32f5e0199b",
+        "pj-5e35d7b9a79f35ee",
+        "pj-c0f9035834e111ec",
+        "pj-5a080e1ad8e37500",
+        "pj-d05191a8211c9c85",
+        "pj-2c8308f3a2200d3b",
+    ];
+    let file = json!({"dreamer": {
+        "branches": {"pj-16a17c32f5e0199b": ["mode3-clean"]},
+        "projects": {"kind": "listed", "projects": LISTED}
+    }});
+    let read = |file: &Value| {
+        super::dreamer_settings(Some(super::UserTier::from_managed(file.clone()).value())).unwrap()
+    };
+    let before = read(&file);
+    let (converted, notes) = convert(&file);
+    assert_eq!(
+        converted,
+        json!({"dreamer": {
+            "maintenance_default": "listed",
+            "project_settings": {
+                "pj-16a17c32f5e0199b": {"maintenance": "on", "branches": ["mode3-clean"]},
+                "pj-5e35d7b9a79f35ee": {"maintenance": "on"},
+                "pj-c0f9035834e111ec": {"maintenance": "on"},
+                "pj-5a080e1ad8e37500": {"maintenance": "on"},
+                "pj-d05191a8211c9c85": {"maintenance": "on"},
+                "pj-2c8308f3a2200d3b": {"maintenance": "on"}
+            }
+        }}),
+        "{notes:?}"
+    );
+    let after = read(&converted);
+    let unlisted = "pj-0000000000000001";
+    for project in LISTED.into_iter().chain([unlisted]) {
+        let expected = project != unlisted;
+        assert_eq!(before.runs_for(project), expected, "before: {project}");
+        assert_eq!(after.runs_for(project), expected, "after: {project}");
+        assert_eq!(after.keeper_runs_for(project), expected, "keeper: {project}");
+    }
+    assert_eq!(before.branches, after.branches);
+    assert_eq!(
+        after.branches["pj-16a17c32f5e0199b"],
+        vec!["mode3-clean".to_owned()]
+    );
+    for pointer in ["/dreamer/projects", "/dreamer/branches"] {
+        assert!(
+            notes.iter().any(|note| note.starts_with(&format!("{pointer}: "))),
+            "{pointer}: {notes:?}"
+        );
+    }
+    super::review::schema()
+        .review_tuple(
+            &[subc_client_rs::config::LayerValue::new(
+                subc_client_rs::config::Layer::User,
+                converted.clone(),
+            )],
+            &subc_client_rs::config::ValidationContext::new("magic-context", None),
+        )
+        .unwrap_or_else(|refusal| panic!("{refusal:?} for {converted}"));
+    assert!(convert_0_49(&converted).0.is_empty());
+}
+
+/// A file that already sets a per-project key is read by those keys alone,
+/// so the older keys beside them are only removed, whatever they said.
+#[test]
+fn older_project_keys_beside_the_per_project_keys_are_removed() {
+    let file = json!({"dreamer": {
+        "maintenance_default": "all",
+        "projects": ["pj-0123456789abcdef"],
+        "branches": {"pj-0123456789abcdef": ["next"]}
+    }});
+    let (converted, notes) = convert(&file);
+    assert_eq!(
+        converted,
+        json!({"dreamer": {"maintenance_default": "all"}})
+    );
+    for pointer in ["/dreamer/projects", "/dreamer/branches"] {
+        assert!(
+            notes.contains(&format!("{pointer}: ignored, since dreamer.maintenance_default or dreamer.project_settings is set and takes its place; removed")),
+            "{pointer}: {notes:?}"
+        );
+    }
 }

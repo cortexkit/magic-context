@@ -467,12 +467,12 @@ fn shown_when_invalid_annotations_are_refused_by_both_checks() {
             "not on a named setting",
         ),
         (
-            "/properties/dreamer/properties/branches/patternProperties/^\\S+$",
+            "/properties/dreamer/properties/project_settings/patternProperties/^pj-[0-9a-f]{16}$",
             good.clone(),
             "not on a named setting",
         ),
         (
-            "/properties/dreamer/properties/branches/patternProperties/^\\S+$/items",
+            "/properties/dreamer/properties/project_settings/patternProperties/^pj-[0-9a-f]{16}$/properties/branches/items",
             good.clone(),
             "not on a named setting",
         ),
@@ -762,8 +762,6 @@ fn every_union_variant_can_be_chosen_over_the_defaults() {
         json!({"embedding": {"api_key": {"kind": "none"}}}),
         json!({"embedding": {"api_key": {"kind": "vault", "key": {"vault_ref": "openai"}}}}),
         json!({"rerank_backend": {"api_key": {"kind": "vault", "key": {"vault_ref": "cohere"}}}}),
-        json!({"dreamer": {"projects": {"kind": "all"}}}),
-        json!({"dreamer": {"projects": {"kind": "listed", "projects": ["git:abc"]}}}),
     ] {
         review(user.clone()).unwrap_or_else(|refusal| panic!("{user}: {refusal}"));
     }
@@ -777,6 +775,9 @@ fn every_union_variant_can_be_chosen_over_the_defaults() {
         json!({"clock_note": false}),
         json!({"dreamer": {"disable": true}}),
         json!({"temporal_awareness": true}),
+        // Replaced by the per-project keys.
+        json!({"dreamer": {"projects": {"kind": "all"}}}),
+        json!({"dreamer": {"branches": {"pj-0123456789abcdef": ["next"]}}}),
     ] {
         assert!(review(refused.clone()).is_err(), "{refused}");
     }
@@ -901,6 +902,9 @@ fn reader_keys() -> BTreeSet<String> {
         "/dreamer/projects",
         "/dreamer/branches",
         "/dreamer/branches/*",
+        "/dreamer/maintenance_default",
+        "/dreamer/project_settings",
+        "/dreamer/project_settings/*",
         "/dreamer/tasks/keeper/projects",
         "/dreamer/tasks/keeper/apply",
         "/dreamer/tasks/keeper/apply_min_confidence",
@@ -935,6 +939,11 @@ fn renamed(key: &str) -> &str {
         "/rerank/api_key" => "/rerank_backend/api_key",
         // Read when `apply` is unset, so older files keep their meaning.
         "/dreamer/tasks/keeper/apply_min_confidence" => "/dreamer/tasks/keeper/apply",
+        // Read only from a file that sets neither per-project key; the
+        // conversion moves them into those keys.
+        "/dreamer/projects" => "/dreamer/maintenance_default",
+        "/dreamer/branches" => "/dreamer/project_settings",
+        "/dreamer/branches/*" => "/dreamer/project_settings/*",
         other => other,
     }
 }
@@ -1550,5 +1559,143 @@ fn summary_language_offers_every_code_the_summarizer_names() {
             [super::edit::Edit::set("/language", json!(converted))],
             "{written}"
         );
+    }
+}
+
+/// The two per-project maintenance settings, exactly as Alfonso Desktop
+/// draws them on each project's page, and the values the daemon takes.
+#[test]
+fn the_per_project_maintenance_settings_are_pinned() {
+    let dreamer = &schema_value()["properties"]["dreamer"]["properties"];
+    assert_eq!(
+        dreamer["maintenance_default"],
+        json!({
+            "type": "string",
+            "default": "all",
+            "oneOf": [
+                {
+                    "const": "all",
+                    "title": "Every project with chats",
+                    "description": "Maintenance runs for every project that has chats on this computer, except projects switched off on their own page."
+                },
+                {
+                    "const": "listed",
+                    "title": "Only projects switched on",
+                    "description": "Maintenance runs only for projects switched on on their own page."
+                }
+            ],
+            "title": "Nightly maintenance for projects",
+            "description": "Which projects get background maintenance when a project's own setting follows this one.",
+            "x-ck-level": "advanced",
+            "x-ck-apply": "live",
+            "x-ck-layers": ["user"]
+        })
+    );
+    let user = || json!(["user"]);
+    assert_eq!(
+        dreamer["project_settings"],
+        json!({
+            "type": "object",
+            "unevaluatedProperties": false,
+            "additionalProperties": false,
+            "patternProperties": {
+                (super::convert::PROJECT_KEY_PATTERN): {
+                    "type": "object",
+                    "unevaluatedProperties": false,
+                    "additionalProperties": false,
+                    "properties": {
+                        "maintenance": {
+                            "type": "string",
+                            "default": "follow",
+                            "oneOf": [
+                                {"const": "follow", "title": "Follow the stack setting", "description": "Nightly maintenance for projects decides."},
+                                {"const": "on", "title": "On", "description": "Maintenance runs for this project."},
+                                {"const": "off", "title": "Off", "description": "Maintenance never runs for this project."}
+                            ],
+                            "title": "Nightly maintenance",
+                            "description": "Whether background maintenance runs for this project.",
+                            "x-ck-apply": "live",
+                            "x-ck-layers": user()
+                        },
+                        "branches": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "default": "",
+                                "title": "Branch name",
+                                "description": "A branch people run besides the default branch.",
+                                "x-ck-apply": "live",
+                                "x-ck-layers": user()
+                            },
+                            "default": [],
+                            "title": "Other live branches",
+                            "description": "Branches people run besides the default branch; nightly tasks read them too.",
+                            "x-ck-apply": "live",
+                            "x-ck-layers": user()
+                        }
+                    },
+                    "title": "Project settings",
+                    "description": "One project's maintenance settings.",
+                    "x-ck-apply": "live",
+                    "x-ck-layers": user()
+                }
+            },
+            "default": {},
+            "title": "Project settings",
+            "description": "Each project's maintenance settings, by project id, shown on the project's page.",
+            "x-ck-level": "advanced",
+            "x-ck-apply": "live",
+            "x-ck-layers": user()
+        })
+    );
+    assert_eq!(super::convert::PROJECT_KEY_PATTERN, "^pj-[0-9a-f]{16}$");
+
+    let project = "pj-16a17c32f5e0199b";
+    for default in ["all", "listed"] {
+        for maintenance in ["follow", "on", "off"] {
+            let settings = json!({"dreamer": {
+                "maintenance_default": default,
+                "project_settings": {(project): {"maintenance": maintenance, "branches": ["mode3-clean"]}}
+            }});
+            let view = review(settings.clone()).unwrap_or_else(|refusal| panic!("{settings}: {refusal}"));
+            assert_eq!(view.effective["dreamer"]["maintenance_default"], default);
+            assert_eq!(
+                view.effective["dreamer"]["project_settings"],
+                settings["dreamer"]["project_settings"]
+            );
+        }
+    }
+    for refused in [
+        json!({"dreamer": {"maintenance_default": "some"}}),
+        json!({"dreamer": {"project_settings": {(project): {"maintenance": "yes"}}}}),
+        json!({"dreamer": {"project_settings": {(project): {"other": true}}}}),
+        json!({"dreamer": {"project_settings": {"pj-16A17C32F5E0199B": {"maintenance": "on"}}}}),
+        json!({"dreamer": {"project_settings": {"pj-a": {"maintenance": "on"}}}}),
+        json!({"dreamer": {"project_settings": {"magic-context": {"maintenance": "on"}}}}),
+    ] {
+        assert!(review(refused.clone()).is_err(), "{refused}");
+    }
+    // Only the user's settings may say which projects get maintenance.
+    let context = ValidationContext::new(crate::MODULE_ID, Some(project.into()));
+    for layer in [Layer::Workspace, Layer::Project] {
+        for overlay in [
+            json!({"dreamer": {"maintenance_default": "listed"}}),
+            json!({"dreamer": {"project_settings": {(project): {"maintenance": "on"}}}}),
+        ] {
+            let refusal = schema()
+                .review_tuple(
+                    &[
+                        LayerValue::new(Layer::User, json!({})),
+                        LayerValue::new(layer, overlay.clone()),
+                    ],
+                    &context,
+                )
+                .expect_err("only the user layer sets it");
+            assert_eq!(
+                refusal.code,
+                subc_config::RefusalCode::LayerForbidden,
+                "{layer:?} {overlay}"
+            );
+        }
     }
 }

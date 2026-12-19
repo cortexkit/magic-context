@@ -112,7 +112,7 @@ fn project_folder_outside(roots: &[String], data_root: Option<&Path>) -> Option<
 }
 
 /// A live branch: the default branch, or a branch the person's
-/// `dreamer.branches` setting names for the project.
+/// `branches` setting names for the project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LiveBranch {
     /// The branch's name.
@@ -211,7 +211,7 @@ impl Refs {
     }
 
     /// The live branches: the default branch first, then each branch of
-    /// `named` (the project's `dreamer.branches` entry), local or else
+    /// `named` (the project's `branches` setting), local or else
     /// origin's, once per commit. A named branch git doesn't know is left
     /// out with a log line. A named tip is still live when it is an ancestor
     /// of the default tip: a release can keep running code main removed. Which

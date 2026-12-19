@@ -1033,6 +1033,127 @@ fn dreamer_branches_name_each_projects_other_live_branches() {
     );
 }
 
+/// A project's own `maintenance` decides for it; `follow`, or no setting,
+/// takes `maintenance_default`: every project for `all` (also when unset),
+/// only projects switched on for `listed`.
+#[test]
+fn each_projects_maintenance_choice_under_both_defaults() {
+    const ON: &str = "pj-000000000000000a";
+    const OFF: &str = "pj-000000000000000b";
+    const FOLLOW: &str = "pj-000000000000000c";
+    const UNSET: &str = "pj-000000000000000d";
+    const OTHER: &str = "pj-000000000000000e";
+    let project_settings = json!({
+        ON: {"maintenance": "on"},
+        OFF: {"maintenance": "off"},
+        FOLLOW: {"maintenance": "follow"},
+        UNSET: {"branches": ["next"]},
+    });
+    for (default, follows) in [(None, true), (Some("all"), true), (Some("listed"), false)] {
+        let mut dreamer = json!({"project_settings": project_settings});
+        if let Some(default) = default {
+            dreamer["maintenance_default"] = json!(default);
+        }
+        let settings = dreamer_settings(Some(&json!({ "dreamer": dreamer }))).unwrap();
+        for (project, expected) in [
+            (ON, true),
+            (OFF, false),
+            (FOLLOW, follows),
+            (UNSET, follows),
+            (OTHER, follows),
+        ] {
+            assert_eq!(settings.runs_for(project), expected, "{default:?}: {project}");
+        }
+        assert_eq!(
+            settings.branches,
+            [(UNSET.to_owned(), vec!["next".to_owned()])].into(),
+            "{default:?}"
+        );
+    }
+    // The default alone, with no project's own setting.
+    let listed = dreamer_settings(Some(&json!({"dreamer": {"maintenance_default": "listed"}})));
+    assert!(!listed.unwrap().runs_for(OTHER));
+    // A value that can't be read never widens: an unknown default is
+    // `listed`, and an unknown choice is off.
+    let unreadable = dreamer_settings(Some(&json!({"dreamer": {
+        "maintenance_default": "some",
+        "project_settings": {ON: {"maintenance": "yes"}, OFF: "on"}
+    }})))
+    .unwrap();
+    assert!(!unreadable.runs_for(ON));
+    assert!(!unreadable.runs_for(OFF));
+    assert!(!unreadable.runs_for(OTHER));
+    let all = dreamer_settings(Some(&json!({"dreamer": {
+        "project_settings": {ON: {"maintenance": "yes"}}
+    }})))
+    .unwrap();
+    assert!(!all.runs_for(ON));
+    assert!(all.runs_for(OTHER));
+}
+
+/// With either per-project key set, `dreamer.projects` and `dreamer.branches`
+/// are not read; the log says so once for the file.
+#[test]
+fn the_per_project_keys_win_over_the_older_ones_and_the_log_says_so_once() {
+    const LISTED: &str = "pj-000000000000000a";
+    const OTHER: &str = "pj-000000000000000b";
+    let file = json!({"dreamer": {
+        "projects": [LISTED],
+        "branches": {LISTED: ["release"]},
+        "project_settings": {OTHER: {"maintenance": "off", "branches": ["next"]}}
+    }});
+    let settings = dreamer_settings(Some(&file)).unwrap();
+    // Every project but the one switched off, so the older list is not read.
+    assert!(settings.runs_for(LISTED));
+    assert!(!settings.runs_for(OTHER));
+    assert!(settings.runs_for("pj-000000000000000c"));
+    assert_eq!(
+        settings.branches,
+        [(OTHER.to_owned(), vec!["next".to_owned()])].into()
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let user = root.path().join("user.jsonc");
+    let loader = Loader::with_user_path(user.clone());
+    let mut warnings = Vec::new();
+    for tick in [1, 2] {
+        rewrite_config(&user, &file.to_string(), tick);
+        loader.read_with_warning(&user, &mut |warning| warnings.push(warning));
+    }
+    assert_eq!(
+        warnings,
+        [format!(
+            "{}: dreamer.projects and dreamer.branches are ignored: dreamer.maintenance_default or dreamer.project_settings is set and takes their place",
+            user.display()
+        )]
+    );
+    // A project's file never logs it: its dreamer settings are not read.
+    let project = root.path().join("project.jsonc");
+    rewrite_config(&project, &file.to_string(), 1);
+    loader.read_with_warning(&project, &mut |warning| warnings.push(warning));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
+/// The keeper's projects, when unset, are the projects maintenance runs for,
+/// as the per-project keys decide them.
+#[test]
+fn unset_keeper_projects_follow_the_per_project_maintenance() {
+    const ON: &str = "pj-000000000000000a";
+    const OFF: &str = "pj-000000000000000b";
+    const OTHER: &str = "pj-000000000000000c";
+    for (default, other) in [("all", true), ("listed", false)] {
+        let settings = dreamer_settings(Some(&json!({"dreamer": {
+            "maintenance_default": default,
+            "project_settings": {ON: {"maintenance": "on"}, OFF: {"maintenance": "off"}}
+        }})))
+        .unwrap();
+        assert_eq!(settings.keeper_projects, None);
+        assert!(settings.keeper_runs_for(ON), "{default}");
+        assert!(!settings.keeper_runs_for(OFF), "{default}");
+        assert_eq!(settings.keeper_runs_for(OTHER), other, "{default}");
+    }
+}
+
 #[test]
 fn a_dreamer_schedule_that_cannot_match_a_date_keeps_the_default() {
     let settings = dreamer_settings(Some(&json!({"dreamer": {"tasks": {

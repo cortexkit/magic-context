@@ -28,6 +28,9 @@ use super::nightly_tasks::TASK_KINDS;
 /// `:` (OpenRouter, Vertex and local model names do).
 pub(crate) const MODEL_KEY_PATTERN: &str = r"^(default|[^\s/]+(/\S+)?)$";
 
+/// The pattern a `dreamer.project_settings` key matches: a project id.
+pub(crate) const PROJECT_KEY_PATTERN: &str = "^pj-[0-9a-f]{16}$";
+
 /// Keys the 0.49 plugin read from the same file, by pointer, that ck-mc has
 /// no use for. The list only shapes the note; every key outside the schema is
 /// removed whether it is listed or not.
@@ -531,11 +534,163 @@ impl Converter {
                 },
                 "max_tokens" if budget.is_some() => {}
                 "max_tokens" => self.leaf(&member_at, value, |v| integer(v, 1, None)),
-                "projects" => self.leaf(&member_at, value, |value| projects(value, "dreamer")),
-                "branches" => self.leaf(&member_at, value, branches),
+                // Moved into the per-project keys below, together.
+                "projects" | "branches" => {}
+                "maintenance_default" => self.leaf(&member_at, value, |v| match v.as_str() {
+                    Some("all" | "listed") => Keep,
+                    // The reader takes any other value as `listed`.
+                    _ => Replace(
+                        json!("listed"),
+                        Some("neither \"all\" nor \"listed\", so only projects switched on got maintenance; now \"listed\"".into()),
+                    ),
+                }),
+                "project_settings" => self.project_settings(&member_at, value),
                 "tasks" => self.tasks(&member_at, value),
                 _ => self.unknown(&member_at),
             }
+        }
+        self.older_project_keys(at, map);
+    }
+
+    /// `dreamer.project_settings`, kept as the reader reads it: an entry
+    /// whose maintenance can't be read is off, and branches that can't be
+    /// read are none.
+    fn project_settings(&mut self, at: &str, value: &Value) {
+        let Some(entries) = value.as_object() else {
+            return self.drop_value(at, "not a map of project ids");
+        };
+        for (project, entry) in entries {
+            let entry_at = child(at, project);
+            if !project_key(project) {
+                self.edits.push(Edit::remove(&entry_at));
+                self.notes.push(format!(
+                    "{entry_at}: not a project id (pj- and 16 lowercase hex digits), so no project has it; removed"
+                ));
+                continue;
+            }
+            let Some(members) = entry.as_object() else {
+                self.edits
+                    .push(Edit::set(&entry_at, json!({"maintenance": "off"})));
+                self.notes.push(format!(
+                    "{entry_at}: not an object, so maintenance was off for the project; now maintenance \"off\""
+                ));
+                continue;
+            };
+            for (key, value) in members {
+                let member_at = child(&entry_at, key);
+                match key.as_str() {
+                    "maintenance" => self.leaf(&member_at, value, |v| match v.as_str() {
+                        Some("follow" | "on" | "off") => Keep,
+                        _ => Replace(
+                            json!("off"),
+                            Some("not \"follow\", \"on\" or \"off\", so maintenance was off for the project; now \"off\"".into()),
+                        ),
+                    }),
+                    "branches" => self.leaf(&member_at, value, |v| {
+                        if v.as_array().is_some_and(|names| names.iter().all(Value::is_string)) {
+                            Keep
+                        } else {
+                            Drop("not a list of branch names".into())
+                        }
+                    }),
+                    _ => self.unknown(&member_at),
+                }
+            }
+        }
+    }
+
+    /// The older `dreamer.projects` and `dreamer.branches` become the
+    /// per-project keys that replace them, with the same meaning: a listed
+    /// set becomes `maintenance_default: "listed"` with maintenance `on` for
+    /// each listed project, every project needs nothing (it is the default),
+    /// and each project's branches move into its own `branches`. A file that
+    /// already sets a per-project key is read by those keys alone, so the
+    /// older ones are only removed.
+    fn older_project_keys(&mut self, at: &str, map: &Map<String, Value>) {
+        let projects = map.get("projects");
+        let branches = map.get("branches");
+        if projects.is_none() && branches.is_none() {
+            return;
+        }
+        let projects_at = child(at, "projects");
+        let branches_at = child(at, "branches");
+        let settings_at = child(at, "project_settings");
+        if map.contains_key("maintenance_default") || map.contains_key("project_settings") {
+            for (value, member_at) in [(projects, &projects_at), (branches, &branches_at)] {
+                if value.is_some() {
+                    self.edits.push(Edit::remove(member_at));
+                    self.notes.push(format!(
+                        "{member_at}: ignored, since dreamer.maintenance_default or dreamer.project_settings is set and takes its place; removed"
+                    ));
+                }
+            }
+            return;
+        }
+        if let Some(value) = projects {
+            self.edits.push(Edit::remove(&projects_at));
+            match listed_projects(value) {
+                None => self.notes.push(format!(
+                    "{projects_at}: every project gets maintenance, the default; removed"
+                )),
+                Some(listed) => {
+                    if listed.is_none() {
+                        self.notes.push(format!(
+                            "{projects_at}: not a list of project ids, so the dreamer ran for no project; now no project is switched on"
+                        ));
+                    }
+                    self.edits.push(Edit::set(
+                        child(at, "maintenance_default"),
+                        json!("listed"),
+                    ));
+                    for id in listed.into_iter().flatten() {
+                        if project_key(&id) {
+                            self.edits.push(Edit::set(
+                                child(&child(&settings_at, &id), "maintenance"),
+                                json!("on"),
+                            ));
+                        } else {
+                            self.notes.push(format!(
+                                "{projects_at}: {id:?} is not a project id (pj- and 16 lowercase hex digits), so no project has it; left out"
+                            ));
+                        }
+                    }
+                    self.notes.push(format!(
+                        "{projects_at}: now dreamer.maintenance_default \"listed\" with maintenance \"on\" for each listed project in dreamer.project_settings; removed"
+                    ));
+                }
+            }
+        }
+        if let Some(value) = branches {
+            self.edits.push(Edit::remove(&branches_at));
+            let Some(entries) = value.as_object() else {
+                return self.notes.push(format!(
+                    "{branches_at}: not a map of project ids to branch names; ck-mc ignored it, so it is removed"
+                ));
+            };
+            for (project, names) in entries {
+                let id = project.trim();
+                let Some(names) = super::branch_names(names) else {
+                    self.notes.push(format!(
+                        "{}: not a list of branch names; ck-mc ignored it, so it is removed",
+                        child(&branches_at, project)
+                    ));
+                    continue;
+                };
+                if !project_key(id) {
+                    self.notes.push(format!(
+                        "{}: not a project id (pj- and 16 lowercase hex digits), so no project has it; removed",
+                        child(&branches_at, project)
+                    ));
+                } else if !names.is_empty() {
+                    self.edits.push(Edit::set(
+                        child(&child(&settings_at, id), "branches"),
+                        json!(names),
+                    ));
+                }
+            }
+            self.notes.push(format!(
+                "{branches_at}: each project's branches are now its branches in dreamer.project_settings; removed"
+            ));
         }
     }
 
@@ -731,6 +886,37 @@ fn protected_tokens(value: &Value) -> Verdict {
     }
 }
 
+/// The older `dreamer.projects` as the reader took it: `None` for every
+/// project, `Some(Some(ids))` for the listed ids, trimmed, and `Some(None)`
+/// for a value that is not a list of ids, under which the dreamer ran for
+/// no project.
+fn listed_projects(value: &Value) -> Option<Option<Vec<String>>> {
+    if value == &json!({"kind": "all"}) {
+        return None;
+    }
+    let ids = if value.get("kind") == Some(&json!("listed"))
+        && value.as_object().is_some_and(|map| map.len() == 2)
+    {
+        &value["projects"]
+    } else {
+        value
+    };
+    Some(ids.as_array().and_then(|ids| {
+        ids.iter()
+            .map(|id| id.as_str().map(|id| id.trim().to_owned()))
+            .collect()
+    }))
+}
+
+/// A key `dreamer.project_settings` takes: a project id.
+fn project_key(key: &str) -> bool {
+    use std::sync::OnceLock;
+    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    PATTERN
+        .get_or_init(|| regex::Regex::new(PROJECT_KEY_PATTERN).expect("project key pattern"))
+        .is_match(key)
+}
+
 fn projects(value: &Value, task: &str) -> Verdict {
     if value == &json!({"kind": "all"}) {
         return Keep;
@@ -756,17 +942,6 @@ fn projects(value: &Value, task: &str) -> Verdict {
                 "not a list of project ids, so the {task} ran for no project; now an empty list"
             )),
         ),
-    }
-}
-
-/// `dreamer.branches` has no 0.49 form: it is kept as written. The reader
-/// skips a project whose entry is not a list of branch names, with a warning,
-/// so only a value that is not a map at all is removed here.
-fn branches(value: &Value) -> Verdict {
-    if value.is_object() {
-        Keep
-    } else {
-        Drop("not a map of project ids to branch names".into())
     }
 }
 

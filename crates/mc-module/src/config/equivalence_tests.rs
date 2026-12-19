@@ -133,10 +133,15 @@ fn equivalent_files_resolve_to_the_same_settings_in_both_builds() {
     }
 }
 
-/// What the dreamer runs with: its budget, its projects and each task's
-/// schedule. A schedule for a task not in `TASK_KINDS` is never read, and
-/// the conversion drops it.
-fn dreamer(user: &Value) -> Option<(u64, Option<std::collections::BTreeSet<String>>, Vec<String>)> {
+/// What the dreamer runs with: its budget, which projects it runs for and
+/// each task's schedule. A schedule for a task not in `TASK_KINDS` is never
+/// read, and the conversion drops it.
+///
+/// Which projects is asked of project ids, the only keys a project can have
+/// (`pj-` and 16 hex digits): the conversion removes a listed id of another
+/// shape, such as a 0.49 `git:` identity, since no project carries it.
+fn dreamer(user: &Value) -> Option<(u64, Vec<bool>, Vec<String>)> {
+    let candidates = ["pj-0000000000000001", "pj-ffffffffffffffff"];
     super::dreamer_settings(Some(user)).map(|settings| {
         let schedules =
             super::nightly_tasks::TASK_KINDS
@@ -147,7 +152,11 @@ fn dreamer(user: &Value) -> Option<(u64, Option<std::collections::BTreeSet<Strin
                     })
                 })
                 .collect();
-        (settings.budget_tokens, settings.projects, schedules)
+        let projects = candidates
+            .iter()
+            .map(|project| settings.runs_for(project))
+            .collect();
+        (settings.budget_tokens, projects, schedules)
     })
 }
 

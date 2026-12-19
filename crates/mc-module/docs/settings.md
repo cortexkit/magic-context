@@ -2,13 +2,21 @@
 
 The Settings page shows one sentence per setting. This file holds the longer explanation, under a heading named by the setting's key path.
 
-## `/dreamer/branches`
+## `/dreamer/maintenance_default`
 
-**Other live branches.** Each project's live branches besides its default branch, by project id. Background maintenance never rewrites or archives a memory of a project with more than one live branch, since the memory may describe another line.
+**Nightly maintenance for projects.** Which projects get background maintenance when a project's own setting follows this one: `all` (Every project with chats, the default) runs it for every project that has chats on this computer, except projects switched off on their own page; `listed` (Only projects switched on) runs it only for projects switched on there.
 
-## `/dreamer/projects`
+## `/dreamer/project_settings`
 
-**Maintenance projects.** The projects the dreamer runs for. Absent means every project with a session.
+**Project settings.** Each project's maintenance settings, by project id (`pj-` and 16 lowercase hex digits), shown on the project's page. Only the user's settings file holds them; a project's settings file can't switch maintenance on or off. An older file's `dreamer.projects` and `dreamer.branches` are read only while neither per-project key is set, and the startup conversion moves them here.
+
+## `/dreamer/project_settings/branches`
+
+**Other live branches.** Branches people run besides the default branch; nightly tasks read them too. Background maintenance never rewrites or archives a memory of a project with more than one live branch, since the memory may describe another line.
+
+## `/dreamer/project_settings/maintenance`
+
+**Nightly maintenance.** Whether background maintenance runs for this project: `follow` (the default) leaves it to `/dreamer/maintenance_default`, `on` runs it, `off` never runs it.
 
 ## `/embedding/api_key`
 

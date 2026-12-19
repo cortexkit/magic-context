@@ -970,6 +970,64 @@ async fn nightly_reads_the_folder_record_with_no_live_chats_or_marker() {
     );
 }
 
+/// Which projects get nightly maintenance is the user's choice alone: a
+/// project's own settings file that switches maintenance on for its project
+/// schedules nothing while the user's settings leave the project off.
+#[tokio::test]
+async fn a_project_file_cannot_switch_on_maintenance_the_user_leaves_off() {
+    let fixture = Fixture::new(Reply::NoPin);
+    fixture.record(record(&compiled(1), true));
+    let module = fixture.start();
+    module.inner.session_projects.lock().unwrap().insert(
+        fixture.route.session.clone(),
+        fixture.route.project.clone().unwrap(),
+    );
+    let db = module.context_store().unwrap();
+    let engine = crate::dreamer::engine::Engine::new("this", crate::dreamer::tasks());
+    let scheduled = || {
+        db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM dream_schedules WHERE level = 'project' AND owner_id = ?1",
+                [PROJECT],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .unwrap()
+    };
+    let folder = fixture.dir.path();
+    std::fs::create_dir_all(folder.join(".cortexkit")).unwrap();
+    std::fs::write(
+        folder.join(".cortexkit/magic-context.jsonc"),
+        json!({"dreamer": {
+            "maintenance_default": "all",
+            "project_settings": {PROJECT: {"maintenance": "on"}}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let user = folder.join("user.jsonc");
+    let settings_for = |settings: Value| {
+        std::fs::write(&user, settings.to_string()).unwrap();
+        crate::config::Config::Files(crate::config::Loader::with_user_path(user.clone()))
+            .dreamer()
+            .unwrap()
+    };
+    let left_off = settings_for(json!({"dreamer": {"maintenance_default": "listed"}}));
+    module
+        .learn_dreamer_projects(db, &engine, &left_off, now_ms())
+        .await;
+    assert_eq!(scheduled(), 0);
+    // The user's own settings switch it on, and its tasks are scheduled.
+    let switched_on = settings_for(json!({"dreamer": {
+        "maintenance_default": "listed",
+        "project_settings": {PROJECT: {"maintenance": "on"}}
+    }}));
+    module
+        .learn_dreamer_projects(db, &engine, &switched_on, now_ms())
+        .await;
+    assert!(scheduled() > 0);
+}
+
 #[tokio::test]
 async fn nightly_checks_only_due_folders_and_forgets_three_consecutive_mismatches() {
     let fixture = Fixture::new(Reply::NoPin);

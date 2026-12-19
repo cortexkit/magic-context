@@ -290,8 +290,10 @@ impl Config {
             None => None,
         };
         let user = tier.as_ref().map(UserTier::value);
+        let maintenance = Maintenance::read(user.and_then(|user| user.get("dreamer")));
         let settings = crate::dreamer::engine::Settings {
-            projects: dreamer_projects(user.and_then(|user| user.get("dreamer"))),
+            projects: maintenance.projects,
+            excluded_projects: maintenance.excluded,
             ..Default::default()
         };
         Some((dreamer_enabled(user), settings.runs_for(project)))
@@ -331,21 +333,24 @@ pub(crate) struct ToolOptions<'a> {
 
 /// The dreamer's settings from the user's file, the same keys the 0.49
 /// dreamer read: `dreamer.disable`, `dreamer.maxTokens` and each task's
-/// `dreamer.tasks.<kind>.schedule`, plus `dreamer.projects`, the project ids
-/// it runs for (every project when absent), and `dreamer.branches`, each
-/// project's live branches besides its default branch. The keeper also has
-/// its own project list and apply threshold. Only the user's file is read: a project's file
-/// can't start background runs or raise the token budget on this computer.
+/// `dreamer.tasks.<kind>.schedule`, plus which projects get maintenance and
+/// each project's live branches besides its default branch ([`Maintenance`]).
+/// The keeper also has its own project list and apply threshold. Only the
+/// user's file is read: a project's file can't start background runs, choose
+/// which projects get them or raise the token budget on this computer.
 fn dreamer_settings(user: Option<&Value>) -> Option<crate::dreamer::engine::Settings> {
     dreamer_enabled(user).then(|| read_dreamer_settings(user))
 }
 
 fn read_dreamer_settings(user: Option<&Value>) -> crate::dreamer::engine::Settings {
     let dreamer = user.and_then(|user| user.get("dreamer"));
+    let maintenance = Maintenance::read(dreamer);
     let mut settings = crate::dreamer::engine::Settings {
-        projects: dreamer_projects(dreamer),
+        projects: maintenance.projects,
+        excluded_projects: maintenance.excluded,
         keeper_projects: keeper_projects(dreamer),
         apply_min_confidence: keeper_apply_min_confidence(dreamer),
+        branches: maintenance.branches,
         ..Default::default()
     };
     if let Some(budget) = dreamer
@@ -354,31 +359,6 @@ fn read_dreamer_settings(user: Option<&Value>) -> crate::dreamer::engine::Settin
         .filter(|budget| *budget > 0)
     {
         settings.budget_tokens = budget;
-    }
-    // A project's entry that can't be read is left out with a warning: the
-    // project then has one line, as it had before the setting existed.
-    for (project, names) in dreamer
-        .and_then(|dreamer| dreamer.get("branches"))
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
-        let listed: Option<Vec<String>> = names.as_array().and_then(|names| {
-            names
-                .iter()
-                .map(|name| name.as_str().map(|name| name.trim().to_owned()))
-                .filter(|name| name.as_ref().is_none_or(|name| !name.is_empty()))
-                .collect()
-        });
-        match listed {
-            Some(listed) => {
-                settings.branches.insert(project.trim().to_owned(), listed);
-            }
-            None => tracing::warn!(
-                %project,
-                "ck-mc: dreamer.branches entry is not a list of branch names; the project has one live branch"
-            ),
-        }
     }
     for (kind, task) in dreamer
         .and_then(|dreamer| dreamer.get("tasks"))
@@ -400,6 +380,150 @@ fn read_dreamer_settings(user: Option<&Value>) -> crate::dreamer::engine::Settin
         }
     }
     settings
+}
+
+/// Which projects get background maintenance, and each project's live
+/// branches besides its default branch, as the user's `dreamer` settings say.
+///
+/// The per-project keys decide when either is set: `maintenance_default`
+/// (`all`, the default: every project with a session; `listed`: only the
+/// projects switched on) and `project_settings`, by project id, with each
+/// project's `maintenance` (`follow` the default, `on` or `off`) and
+/// `branches`. Otherwise the older keys decide as they always did:
+/// `projects`, the ids maintenance runs for (every project when absent), and
+/// `branches`, each project's branches by id. A file that sets both kinds is
+/// read by the per-project keys alone; the log says so once per file
+/// ([`setting_notes`]).
+struct Maintenance {
+    /// [`crate::dreamer::engine::Settings::projects`].
+    projects: Option<BTreeSet<String>>,
+    /// [`crate::dreamer::engine::Settings::excluded_projects`].
+    excluded: BTreeSet<String>,
+    branches: HashMap<String, Vec<String>>,
+}
+
+impl Maintenance {
+    fn read(dreamer: Option<&Value>) -> Self {
+        match dreamer.filter(|dreamer| uses_project_settings(dreamer)) {
+            Some(dreamer) => Self::per_project(dreamer),
+            None => Self {
+                projects: dreamer_projects(dreamer),
+                excluded: BTreeSet::new(),
+                branches: dreamer
+                    .and_then(|dreamer| dreamer.get("branches"))
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(project, names)| {
+                        let listed = branch_names(names);
+                        if listed.is_none() {
+                            tracing::warn!(
+                                %project,
+                                "ck-mc: dreamer.branches entry is not a list of branch names; the project has one live branch"
+                            );
+                        }
+                        Some((project.trim().to_owned(), listed?))
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    /// A value that can't be read never widens where maintenance runs: an
+    /// unknown `maintenance_default` reads as `listed`, and a project whose
+    /// `maintenance` can't be read is off.
+    fn per_project(dreamer: &Value) -> Self {
+        let listed = match dreamer.get("maintenance_default") {
+            None => false,
+            Some(choice) => match choice.as_str() {
+                Some("all") => false,
+                Some("listed") => true,
+                _ => {
+                    tracing::warn!(
+                        "ck-mc: dreamer.maintenance_default is neither \"all\" nor \"listed\"; only projects switched on get maintenance"
+                    );
+                    true
+                }
+            },
+        };
+        let entries = dreamer.get("project_settings");
+        if entries.is_some_and(|entries| !entries.is_object()) {
+            tracing::warn!(
+                "ck-mc: dreamer.project_settings is not a map of project ids; no project's own setting applies"
+            );
+        }
+        let mut on = BTreeSet::new();
+        let mut excluded = BTreeSet::new();
+        let mut branches = HashMap::new();
+        for (project, entry) in entries
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let id = project.trim().to_owned();
+            match entry.get("maintenance").map(Value::as_str) {
+                None | Some(Some("follow")) if entry.is_object() => {}
+                Some(Some("on")) => {
+                    on.insert(id.clone());
+                }
+                Some(Some("off")) => {
+                    excluded.insert(id.clone());
+                }
+                _ => {
+                    tracing::warn!(
+                        %project,
+                        "ck-mc: dreamer.project_settings entry's maintenance is not \"follow\", \"on\" or \"off\"; maintenance is off for the project"
+                    );
+                    excluded.insert(id.clone());
+                }
+            }
+            let Some(names) = entry.get("branches") else {
+                continue;
+            };
+            match branch_names(names) {
+                Some(listed) => {
+                    branches.insert(id, listed);
+                }
+                None => tracing::warn!(
+                    %project,
+                    "ck-mc: dreamer.project_settings entry's branches is not a list of branch names; the project has one live branch"
+                ),
+            }
+        }
+        if listed {
+            Self {
+                projects: Some(on),
+                excluded: BTreeSet::new(),
+                branches,
+            }
+        } else {
+            Self {
+                projects: None,
+                excluded,
+                branches,
+            }
+        }
+    }
+}
+
+/// Whether the `dreamer` settings set either per-project key, so that the
+/// older `projects` and `branches` are not read.
+fn uses_project_settings(dreamer: &Value) -> bool {
+    dreamer.get("maintenance_default").is_some() || dreamer.get("project_settings").is_some()
+}
+
+/// A project's branch names, trimmed, without empty ones; `None` when the
+/// value is not a list of names. The caller leaves such an entry out with a
+/// warning: the project then has one line, as it had before the setting
+/// existed.
+fn branch_names(names: &Value) -> Option<Vec<String>> {
+    names.as_array().and_then(|names| {
+        names
+            .iter()
+            .map(|name| name.as_str().map(|name| name.trim().to_owned()))
+            .filter(|name| name.as_ref().is_none_or(|name| !name.is_empty()))
+            .collect()
+    })
 }
 
 fn dreamer_projects(dreamer: Option<&Value>) -> Option<BTreeSet<String>> {
@@ -848,8 +972,33 @@ fn setting_notes(value: &Value, user: bool) -> Vec<String> {
         notes.extend(crate::search::rerank::module_note(value, "rerank"));
         notes.extend(crate::search::rerank::module_note(value, "embedding"));
         notes.extend(nightly_tasks::notes(value));
+        notes.extend(superseded_project_keys(value));
     }
     notes
+}
+
+/// The note for a user file that sets both the per-project maintenance keys
+/// and the older ones they replace: only the per-project keys are read
+/// ([`Maintenance`]).
+fn superseded_project_keys(value: &Value) -> Option<String> {
+    let dreamer = value.get("dreamer").filter(|dreamer| uses_project_settings(dreamer))?;
+    let older: Vec<_> = ["projects", "branches"]
+        .into_iter()
+        .filter(|key| dreamer.get(key).is_some())
+        .map(|key| format!("dreamer.{key}"))
+        .collect();
+    if older.is_empty() {
+        return None;
+    }
+    let (verb, pronoun) = if older.len() == 1 {
+        ("is", "its")
+    } else {
+        ("are", "their")
+    };
+    Some(format!(
+        "{} {verb} ignored: dreamer.maintenance_default or dreamer.project_settings is set and takes {pronoun} place",
+        older.join(" and ")
+    ))
 }
 
 #[cfg(test)]

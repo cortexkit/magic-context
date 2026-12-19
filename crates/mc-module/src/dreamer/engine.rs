@@ -89,11 +89,14 @@ pub struct Settings {
     /// including retries after account waits or a module restart.
     pub budget_tokens: u64,
     /// The projects the dreamer runs for, by id; `None` for every project
-    /// with a session in this process. The dreamer then acts as if only
-    /// these projects had sessions: their own tasks, their one-time tasks,
-    /// the person's own tasks carried by one of them, and the shared tasks
-    /// of their workspaces.
+    /// with a session in this process except those in `excluded_projects`.
+    /// The dreamer then acts as if only these projects had sessions: their
+    /// own tasks, their one-time tasks, the person's own tasks carried by
+    /// one of them, and the shared tasks of their workspaces.
     pub projects: Option<BTreeSet<String>>,
+    /// Projects whose own setting switches maintenance off while `projects`
+    /// is `None` (every project). Ignored when `projects` names the projects.
+    pub excluded_projects: BTreeSet<String>,
     /// Restrict the keeper to these projects. `None` follows the dreamer;
     /// an empty list switches the keeper off.
     pub keeper_projects: Option<Vec<String>>,
@@ -115,6 +118,7 @@ impl Default for Settings {
             schedules: HashMap::new(),
             budget_tokens: DEFAULT_BUDGET_TOKENS,
             projects: None,
+            excluded_projects: BTreeSet::new(),
             keeper_projects: None,
             apply_min_confidence: DEFAULT_KEEPER_APPLY_MIN_CONFIDENCE,
             branches: HashMap::new(),
@@ -258,9 +262,10 @@ pub fn task_words(kind: &str) -> Option<(&'static str, &'static str)> {
 impl Settings {
     /// Whether the dreamer runs for `project`.
     pub fn runs_for(&self, project: &str) -> bool {
-        self.projects
-            .as_ref()
-            .is_none_or(|projects| projects.contains(project))
+        match &self.projects {
+            Some(projects) => projects.contains(project),
+            None => !self.excluded_projects.contains(project),
+        }
     }
 
     /// The keeper's list can narrow the dreamer's project list, not widen it.

@@ -85,7 +85,7 @@ pub(crate) struct TaskContext<'a> {
     /// guidance for head agents of the run's workspace.
     pub guidance: Option<&'a str>,
     /// The project's live branches besides its default branch, as the
-    /// person's `dreamer.branches` setting lists them; empty for every
+    /// person's `branches` setting for the project lists them; empty for every
     /// other owner and for a project with one line.
     pub branches: &'a [String],
 }

@@ -88,7 +88,7 @@ When routing ends a run in a wait and no model really failed (an account limit, 
 
 - *Stop a memory from being used:* archive it in the apps, or tell the agent it is wrong and it will correct or retire it.
 - *Undo a night's maintenance:* open the dreamer's runs for the project and undo the run. A memory that was changed again since the run is left as it is.
-- *Choose which projects are maintained:* set [`/dreamer/projects`](#/dreamer/projects). A project outside the list shows no dreamer tasks.
+- *Choose which projects are maintained:* switch [`/dreamer/project_settings/maintenance`](#/dreamer/project_settings/maintenance) on or off on the project's page, or set [`/dreamer/maintenance_default`](#/dreamer/maintenance_default) for the projects that follow it. A project maintenance doesn't run for shows no dreamer tasks.
 - *Search by meaning:* by default this uses the Local AI Engine's marked embedding lane when one is available. If that lane or its fingerprint changes, Magic Context keeps the old vectors but searches only the current lane's vectors as background upkeep fills them in. To use a hosted embedding service instead, set [`/embedding/provider`](#/embedding/provider), the endpoint and a Credential Vault entry for its key.
 - *Summaries in your language:* set [`/language`](#/language).
 
@@ -630,15 +630,29 @@ Default: on. Set by: you. Level: Simple.
 
 Default: `20000000`. Set by: you. Level: Advanced.
 
-### `/dreamer/projects`
+### `/dreamer/maintenance_default`
 
-**Maintenance projects.** The projects the dreamer runs for. Absent means every project with a session. To name them, set `{"kind": "listed", "projects": ["<project id>", …]}`.
+**Nightly maintenance for projects.** Which projects get background maintenance when a project's own setting follows this one. `all` (Every project with chats) runs it for every project that has chats on this computer, except projects switched off on their own page; `listed` (Only projects switched on) runs it only for projects switched on there.
 
-Default: not set. Set by: you. Level: Advanced.
+Default: `"all"`. Set by: you. Level: Advanced.
 
-### `/dreamer/branches`
+### `/dreamer/project_settings`
 
-**Other live branches.** Each project's live branches besides its default branch, by project id. Background maintenance never rewrites or archives a memory of a project with more than one live branch, since the memory may describe another line.
+**Project settings.** Each project's maintenance settings, by project id (`pj-` and 16 lowercase hex digits). Alfonso Desktop shows them on the project's page. Only your own settings file can hold them: a project's settings file can't switch maintenance on or off for any project.
+
+Default: none. Set by: you. Level: Advanced.
+
+A settings file from before these settings may still say `dreamer.projects` and `dreamer.branches`. Magic Context reads them while neither `/dreamer/maintenance_default` nor `/dreamer/project_settings` is set, and the one-time rewrite of your settings file at startup converts them: a list of projects becomes `listed` with maintenance `on` for each project in it, and each project's branches move into its own `branches`. A file that sets both kinds is read by the new settings alone, and the log says so once.
+
+### `/dreamer/project_settings/maintenance`
+
+**Nightly maintenance.** Whether background maintenance runs for this project: `follow` (the default, shown as Follow the stack setting) leaves it to [`/dreamer/maintenance_default`](#/dreamer/maintenance_default), `on` runs it, `off` never runs it.
+
+Default: `"follow"`. Set by: you. Level: Advanced.
+
+### `/dreamer/project_settings/branches`
+
+**Other live branches.** Branches people run besides the default branch; nightly tasks read them too. Background maintenance never rewrites or archives a memory of a project with more than one live branch, since the memory may describe another line.
 
 Default: none. Set by: you. Level: Advanced.
 
@@ -692,7 +706,7 @@ Default: `"0 4 * * 0"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/keeper/projects`
 
-**Memory keeper projects.** Projects whose keeper runs on this computer. Unset means every project maintenance runs for; an empty list switches the keeper off on this computer. A list can narrow [`/dreamer/projects`](#/dreamer/projects), but cannot add projects excluded from maintenance.
+**Memory keeper projects.** Projects whose keeper runs on this computer. Unset means every project maintenance runs for; an empty list switches the keeper off on this computer. A list can narrow the projects maintenance runs for ([`/dreamer/maintenance_default`](#/dreamer/maintenance_default) and each project's [`/dreamer/project_settings/maintenance`](#/dreamer/project_settings/maintenance)), but cannot add projects excluded from maintenance.
 
 Choose `{"kind":"all"}` to follow maintenance, or `{"kind":"listed","projects":["project-id"]}` to restrict the keeper. To switch it off on this computer, choose `{"kind":"listed","projects":[]}`.
 
@@ -872,7 +886,7 @@ An older build still enforces the move journal but ignores the newer outgoing ch
 **Common problems.**
 
 - *An agent does not seem to know something it was told.* Search for it in the apps' memory list. If it is archived, restore it. If it was never saved, tell the agent to remember it. If no memory is saved for the project at all, run `ck doctor`: a refused memory pack stops saving.
-- *No dreamer tasks run for a project.* Background maintenance runs only for the projects in [`/dreamer/projects`](#/dreamer/projects), and only while [`/dreamer/enabled`](#/dreamer/enabled) is on.
+- *No dreamer tasks run for a project.* Background maintenance runs only for the projects [`/dreamer/maintenance_default`](#/dreamer/maintenance_default) and the project's own [`/dreamer/project_settings/maintenance`](#/dreamer/project_settings/maintenance) switch on, and only while [`/dreamer/enabled`](#/dreamer/enabled) is on.
 - *A dreamer task changed a memory wrongly.* Undo the run, or undo the one change in the memory's history.
 - *Search finds exact words but not related ones.* Search by meaning needs an embedding model: the Local AI Engine, or a hosted endpoint in [`/embedding/provider`](#/embedding/provider). With `off`, search is by words only.
 - *The session was compacted and the agent lost a detail.* Ask the agent to look it up: it can search the history and expand the original messages.
