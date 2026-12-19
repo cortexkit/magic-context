@@ -18,6 +18,7 @@ mod render;
 mod resolve;
 mod schema;
 mod stretch_prompts;
+mod task_kinds;
 pub(crate) mod visibility;
 
 #[cfg(test)]
@@ -57,6 +58,8 @@ pub(crate) use resolve::{
 pub use resolve::{MemoryContext, ProfilePin};
 pub(crate) use schema::is_category_tag;
 pub(crate) use stretch_prompts::{stretch_prompts, STRETCH_PROMPT_EPOCH};
+pub(crate) use task_kinds::RECORD_KEY as TASK_KINDS_RECORD_KEY;
+pub use task_kinds::{bundled_task_kinds, installed_task_kinds};
 
 /// The bundled software profile: the only one ck-mc installs.
 #[allow(dead_code)] // For the history head's workspace-level memories, not built yet.

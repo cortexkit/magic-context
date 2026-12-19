@@ -658,7 +658,17 @@ Default: none. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks`
 
-**Maintenance task schedules.** Each task's schedule.
+**Maintenance task schedules.** The schedule of each nightly task the installed memory packs declare.
+
+Settings list the tasks of the memory packs installed on this computer: the bundled packs, and those of the last install Magic Context acknowledged. A pack installed or removed shows in Settings after Magic Context restarts. The headings below cover every task a pack may declare; memory-swe 1.3 and later declares the keeper in place of `map-memories`, `verify` and `verify-broad`.
+
+A setting for a task no installed pack declares, such as the schedule of `map-memories` left from an older pack, is kept as written and ignored: the task does not run.
+
+### `/dreamer/tasks/schedule`
+
+**Kept schedule.** The schedule a task no installed memory pack declares had, as written. Ignored.
+
+Default: empty. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/classify-memories`
 

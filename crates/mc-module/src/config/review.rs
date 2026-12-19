@@ -1,6 +1,7 @@
 //! The daemon's review of settings (`config.review`), the
-//! schema ck-mc declares (`assets/settings-schema.json`), and the checks the
-//! schema can't state.
+//! schema ck-mc declares (built from `assets/settings-schema.json` and the
+//! nightly tasks of the installed memory packs), and the checks the schema
+//! can't state.
 //!
 //! The daemon validates every proposal against the schema; the module merges
 //! the layers ([`Schema::review_tuple`]), then checks what only it knows:
@@ -11,6 +12,7 @@
 //! Each problem is a refusal naming its field. An accepted proposal is
 //! described as one change per field that changes.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -20,14 +22,64 @@ use subc_client_rs::config::{
     FieldChange, Layer, LayerValue, RecordedValue, Schema, ValidationContext,
 };
 
-/// The schema ck-mc declares. `rerank_backend` is user-only so an overlay can
-/// disable reranking without changing where the backend sends text or a key.
+/// Every setting ck-mc knows, with a node under `dreamer.tasks` for every
+/// nightly task kind a memory pack may declare. What ck-mc declares is
+/// [`schema_value`]: this file with only the installed packs' task kinds
+/// named. `rerank_backend` is user-only so an overlay can disable reranking
+/// without changing where the backend sends text or a key.
 pub(crate) const SCHEMA_JSON: &str = include_str!("../../assets/settings-schema.json");
 
-/// [`SCHEMA_JSON`], parsed.
-pub(crate) fn schema_value() -> &'static Value {
+/// [`SCHEMA_JSON`], parsed: the settings of every task kind. The module page
+/// documents this whole set.
+pub(crate) fn catalog_value() -> &'static Value {
     static VALUE: OnceLock<Value> = OnceLock::new();
     VALUE.get_or_init(|| serde_json::from_str(SCHEMA_JSON).expect("settings-schema.json parses"))
+}
+
+/// The task kinds the installed memory packs declare, set once at startup
+/// from ck-mc's record of the last install it acknowledged
+/// ([`install_task_kinds`]).
+static INSTALLED_TASK_KINDS: OnceLock<BTreeSet<String>> = OnceLock::new();
+
+/// Name the task kinds the installed memory packs declare, before anything
+/// reads the schema. The daemon takes ck-mc's schema once per connection, so
+/// the list is fixed until ck-mc restarts. Returns `false`, changing nothing,
+/// when the schema was already built: it then lists the bundled packs' kinds.
+#[cfg(feature = "managed-settings")]
+pub fn install_task_kinds(kinds: BTreeSet<String>) -> bool {
+    INSTALLED_TASK_KINDS.set(kinds).is_ok() && SCHEMA_VALUE.get().is_none()
+}
+
+static SCHEMA_VALUE: OnceLock<Value> = OnceLock::new();
+
+/// The schema ck-mc declares: [`settings_schema`] for the task kinds named
+/// at startup, or for the bundled packs' kinds when none were (a test, or a
+/// command that runs without the daemon).
+pub(crate) fn schema_value() -> &'static Value {
+    SCHEMA_VALUE.get_or_init(|| {
+        let kinds = INSTALLED_TASK_KINDS
+            .get()
+            .cloned()
+            .unwrap_or_else(crate::memory_profile::bundled_task_kinds);
+        settings_schema(&kinds)
+    })
+}
+
+/// The settings schema for a computer whose memory packs declare the task
+/// kinds `kinds`: [`catalog_value`] with only those kinds named under
+/// `dreamer.tasks`. A kind ck-mc has no settings for is left out. Every other
+/// key under `dreamer.tasks` matches the map's one pattern, whose entry takes
+/// a schedule only, so a setting left from a removed pack stays valid and is
+/// ignored by every reader.
+pub(crate) fn settings_schema(kinds: &BTreeSet<String>) -> Value {
+    let mut schema = catalog_value().clone();
+    if let Some(tasks) = schema
+        .pointer_mut("/properties/dreamer/properties/tasks/properties")
+        .and_then(Value::as_object_mut)
+    {
+        tasks.retain(|kind, _| kinds.contains(kind));
+    }
+    schema
 }
 
 /// The schema as the daemon's rules read it. The file is compiled in, so a
@@ -36,7 +88,7 @@ pub(crate) fn schema() -> &'static Schema {
     static SCHEMA: OnceLock<Schema> = OnceLock::new();
     SCHEMA.get_or_init(|| {
         Schema::new(schema_value().clone())
-            .expect("settings-schema.json follows the daemon's rules")
+            .expect("the declared settings schema follows the daemon's rules")
     })
 }
 
@@ -45,6 +97,10 @@ pub(crate) fn schema() -> &'static Schema {
 pub(crate) struct Field {
     pub pointer: String,
     pub secret: bool,
+    /// For a map that also names some keys, each a field of its own (the
+    /// nightly tasks): those keys. The field then stands for the map's other
+    /// entries, each compared and described on its own.
+    pub named: Option<BTreeSet<String>>,
 }
 
 /// Every field, in schema order.
@@ -58,18 +114,35 @@ pub(crate) fn fields() -> &'static [Field] {
 }
 
 fn collect_fields(node: &Value, path: &str, out: &mut Vec<Field>) {
-    let section = node.get("type").and_then(Value::as_str) == Some("object")
+    let group = node.get("type").and_then(Value::as_str) == Some("object")
         && node.get("x-ck-kind").is_none()
-        && node.get("patternProperties").is_none()
         && node.get("oneOf").is_none();
-    if section {
-        for (key, child) in node["properties"].as_object().into_iter().flatten() {
+    let named = node["properties"]
+        .as_object()
+        .filter(|named| !named.is_empty());
+    let patterns = node.get("patternProperties").is_some();
+    if group && (!patterns || named.is_some()) {
+        for (key, child) in named.into_iter().flatten() {
             collect_fields(child, &super::edit::child(path, key), out);
+        }
+        if patterns {
+            out.push(Field {
+                pointer: path.to_owned(),
+                secret: holds_credential(node),
+                named: Some(
+                    named
+                        .into_iter()
+                        .flatten()
+                        .map(|(key, _)| key.clone())
+                        .collect(),
+                ),
+            });
         }
     } else {
         out.push(Field {
             pointer: path.to_owned(),
             secret: holds_credential(node),
+            named: None,
         });
     }
 }
@@ -238,8 +311,13 @@ pub(crate) fn checks(effective: &Value, user_path: &Path) -> Vec<(String, String
             problems.push(("/clock_note".to_owned(), why));
         }
     }
-    for kind in super::nightly_tasks::TASK_KINDS {
-        let pointer = format!("/dreamer/tasks/{kind}/schedule");
+    // Every entry under `dreamer.tasks`, a kind no installed pack declares
+    // included: the schema gives each a schedule.
+    let tasks = effective
+        .pointer("/dreamer/tasks")
+        .and_then(Value::as_object);
+    for kind in tasks.into_iter().flat_map(|tasks| tasks.keys()) {
+        let pointer = format!("{}/schedule", super::edit::child("/dreamer/tasks", kind));
         if let Some(schedule) = text(&pointer) {
             let schedule = schedule.trim();
             if !schedule.is_empty() && crate::dreamer::cron::Cron::parse(schedule).is_none() {
@@ -265,7 +343,8 @@ pub(crate) fn checks(effective: &Value, user_path: &Path) -> Vec<(String, String
 
 /// One change per field whose value or source differs between the view in
 /// force and the reviewed effective settings. A field that can hold a
-/// credential is recorded by digest only.
+/// credential is recorded by digest only. Each entry of a map that also names
+/// some keys is a field of its own.
 pub(crate) fn changes(
     module_id: &str,
     base: Option<&ConfigView>,
@@ -274,38 +353,72 @@ pub(crate) fn changes(
 ) -> Vec<FieldChange> {
     let mut changes = Vec::new();
     for field in fields() {
-        let old = base
-            .and_then(|base| base.effective.pointer(&field.pointer))
-            .cloned()
-            .unwrap_or(Value::Null);
-        let new = effective
-            .pointer(&field.pointer)
-            .cloned()
-            .unwrap_or(Value::Null);
-        let old_source = base.map_or(Layer::Default, |base| source(&base.sources, &field.pointer));
-        let new_source = source(sources, &field.pointer);
-        if old == new && old_source == new_source {
-            continue;
-        }
-        let record = |value: &Value| {
-            if field.secret && !value.is_null() {
-                RecordedValue::redacted(value).unwrap_or_else(|_| RecordedValue::new(Value::Null))
-            } else {
-                RecordedValue::new(value.clone())
+        let pointers = match &field.named {
+            None => vec![field.pointer.clone()],
+            Some(named) => {
+                let keys = |value: Option<&Value>| {
+                    value
+                        .and_then(|value| value.pointer(&field.pointer))
+                        .and_then(Value::as_object)
+                        .into_iter()
+                        .flat_map(|map| map.keys().cloned())
+                        .collect::<BTreeSet<_>>()
+                };
+                let mut others = keys(base.map(|base| &base.effective));
+                others.extend(keys(Some(effective)));
+                others
+                    .iter()
+                    .filter(|key| !named.contains(*key))
+                    .map(|key| super::edit::child(&field.pointer, key))
+                    .collect()
             }
         };
-        let mut change = FieldChange::new(
-            module_id,
-            field.pointer.clone(),
-            record(&old),
-            record(&new),
-            ApplyKind::Live,
-        );
-        change.old_source = old_source;
-        change.new_source = new_source;
-        changes.push(change);
+        for pointer in pointers {
+            if let Some(change) =
+                change(module_id, base, effective, sources, &pointer, field.secret)
+            {
+                changes.push(change);
+            }
+        }
     }
     changes
+}
+
+fn change(
+    module_id: &str,
+    base: Option<&ConfigView>,
+    effective: &Value,
+    sources: &std::collections::BTreeMap<String, Layer>,
+    pointer: &str,
+    secret: bool,
+) -> Option<FieldChange> {
+    let old = base
+        .and_then(|base| base.effective.pointer(pointer))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let new = effective.pointer(pointer).cloned().unwrap_or(Value::Null);
+    let old_source = base.map_or(Layer::Default, |base| source(&base.sources, pointer));
+    let new_source = source(sources, pointer);
+    if old == new && old_source == new_source {
+        return None;
+    }
+    let record = |value: &Value| {
+        if secret && !value.is_null() {
+            RecordedValue::redacted(value).unwrap_or_else(|_| RecordedValue::new(Value::Null))
+        } else {
+            RecordedValue::new(value.clone())
+        }
+    };
+    let mut change = FieldChange::new(
+        module_id,
+        pointer.to_owned(),
+        record(&old),
+        record(&new),
+        ApplyKind::Live,
+    );
+    change.old_source = old_source;
+    change.new_source = new_source;
+    Some(change)
 }
 
 /// The layer a field's value comes from: the highest layer among its

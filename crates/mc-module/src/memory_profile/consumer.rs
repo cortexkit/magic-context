@@ -530,6 +530,15 @@ fn effective(held: &Held) -> (Vec<&Value>, Vec<&Value>) {
     )
 }
 
+/// The kinds of the nightly tasks that chats using any of `held` get.
+pub(super) fn task_kinds(held: &[Arc<Held>]) -> BTreeSet<String> {
+    held.iter()
+        .flat_map(|held| effective(held).1)
+        .map(|task| text(task, "kind").to_owned())
+        .filter(|kind| !kind.is_empty())
+        .collect()
+}
+
 /// How many of `entries` came from a pack other than `name` (a parent).
 /// The merge marks each entry with the pack it came from (`_from`).
 fn inherited(entries: &[&Value], name: &str) -> usize {

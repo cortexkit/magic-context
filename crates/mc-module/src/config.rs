@@ -52,6 +52,8 @@ pub mod managed;
 mod nightly_tasks;
 #[cfg(any(test, feature = "managed-settings"))]
 pub(crate) mod review;
+#[cfg(feature = "managed-settings")]
+pub use review::install_task_kinds;
 mod user_tier;
 
 use crate::embedding;
@@ -1865,5 +1867,7 @@ mod review_tests;
 mod schema_tests;
 #[cfg(test)]
 mod shown_when_tests;
+#[cfg(test)]
+mod task_schema_tests;
 #[cfg(test)]
 mod tests;

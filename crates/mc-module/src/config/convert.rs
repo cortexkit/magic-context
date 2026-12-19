@@ -740,7 +740,12 @@ impl Converter {
 
     fn tasks(&mut self, at: &str, value: &Value) {
         self.object(at, value, &mut |this, kind, at, task| {
-            if !TASK_KINDS.contains(&kind) {
+            // A kind ck-mc no longer knows fits the schema's pattern for a
+            // task no installed pack declares, and keeps its schedule. The
+            // 0.49 plugin's own task names go, as its other keys do.
+            if PLUGIN_KEYS.contains(&at)
+                || (!TASK_KINDS.contains(&kind) && !super::nightly_tasks::fits_task_pattern(kind))
+            {
                 return this.unknown(at);
             }
             this.object(at, task, &mut |this, key, at, value| match key {

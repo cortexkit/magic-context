@@ -714,6 +714,14 @@ async fn serve(
         settings.managed(&data_dir)
     };
     let db = mc_module::context_store_startup::open(&context_path).map_err(CliPathRefusal)?;
+    // The settings schema names the nightly tasks of the installed memory
+    // packs, as last recorded. The daemon takes the schema once per
+    // connection, so a pack change shows in Settings at the next start.
+    #[cfg(feature = "managed-settings")]
+    if !mc_module::config::install_task_kinds(mc_module::memory_profile::installed_task_kinds(&db))
+    {
+        tracing::warn!("ck-mc: the settings schema was built before the installed task kinds were read; it lists the bundled packs' tasks");
+    }
     let store = Store::open(&sessions_path).map_err(CliPathRefusal)?;
     // Moves are enforced in every build: the journal is read before any
     // session is served, so a session a move holds is refused from the

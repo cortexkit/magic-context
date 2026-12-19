@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use subc_client_rs::config::{Layer, LayerValue, ValidationContext};
 use subc_config::{settings_coverage, SettingsCoverage};
 
-use super::review::{schema, schema_value};
+use super::review::{catalog_value, schema, schema_value};
 
 fn context() -> ValidationContext {
     ValidationContext::new("magic-context", None)
@@ -38,8 +38,10 @@ fn the_schema_follows_the_daemons_rules() {
 fn module_page_documents_settings_schema() {
     let page = std::fs::read_to_string("../../docs/module/magic-context.md")
         .expect("read docs/module/magic-context.md from the workspace");
+    // The page documents the settings of every task kind, not only the
+    // kinds the packs installed on the computer running the test declare.
     let coverage =
-        settings_coverage(schema_value(), &page).unwrap_or_else(|error| panic!("{error}"));
+        settings_coverage(catalog_value(), &page).unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(
         coverage,
         SettingsCoverage {
@@ -105,10 +107,15 @@ fn settings_level(node: &Value) -> Option<SettingsLevel> {
     }
 }
 
+/// A group of named settings. A map that also names some keys (the nightly
+/// tasks) is a group of those keys.
 fn is_settings_group(node: &Value) -> bool {
     node["type"] == "object"
         && node.get("x-ck-kind").is_none()
-        && node.get("patternProperties").is_none()
+        && (node.get("patternProperties").is_none()
+            || node["properties"]
+                .as_object()
+                .is_some_and(|named| !named.is_empty()))
         && node.get("oneOf").is_none()
 }
 
@@ -736,8 +743,13 @@ fn every_node_carries_its_metadata_and_keeps_the_daemons_rules() {
         let required = node["x-ck-required"] == true;
         // A section holds fields and carries no value of its own. A union's
         // payload and a credential are required where they appear; every
-        // other field has a default.
-        if !section || node.get("patternProperties").is_some() {
+        // other field has a default. A map is a field, unless it also names
+        // keys (the nightly tasks): then the named keys carry the defaults,
+        // and an own default would replace theirs.
+        let named = node["properties"]
+            .as_object()
+            .is_some_and(|named| !named.is_empty());
+        if !section || (node.get("patternProperties").is_some() && !named) {
             assert!(
                 map.contains_key("default") != required,
                 "{path}: exactly one of default and x-ck-required"
@@ -918,11 +930,21 @@ fn reader_keys() -> BTreeSet<String> {
             .map(|key| format!("/embedding/{key}")),
     );
     keys.extend(super::SECRET_SETTINGS.iter().map(|key| (*key).to_owned()));
-    keys.extend(
-        crate::dreamer::tasks()
-            .iter()
-            .map(|task| format!("/dreamer/tasks/{}/schedule", task.kind())),
-    );
+    // A task kind the declared schema doesn't name is read through the
+    // map's pattern entry, which takes any task's schedule; the readers walk
+    // the whole map to set unknown names aside (`nightly_tasks`).
+    let named = schema_value()
+        .pointer("/properties/dreamer/properties/tasks/properties")
+        .and_then(Value::as_object)
+        .unwrap();
+    keys.extend(crate::dreamer::tasks().iter().map(|task| {
+        if named.contains_key(task.kind()) {
+            format!("/dreamer/tasks/{}/schedule", task.kind())
+        } else {
+            "/dreamer/tasks/*".to_owned()
+        }
+    }));
+    keys.insert("/dreamer/tasks".to_owned());
     keys
 }
 
@@ -979,7 +1001,9 @@ fn the_dreamer_tasks_are_the_tasks_ck_mc_runs_with_their_default_schedules() {
         .collect();
     let listed: BTreeSet<&str> = super::nightly_tasks::TASK_KINDS.into_iter().collect();
     assert_eq!(registered, listed);
-    let tasks = schema_value()
+    // The asset has every kind; the declared schema names only the installed
+    // packs' kinds, with these nodes (`task_schema_tests`).
+    let tasks = catalog_value()
         .pointer("/properties/dreamer/properties/tasks/properties")
         .and_then(Value::as_object)
         .unwrap();
@@ -1154,10 +1178,19 @@ fn the_schema_defaults_are_the_readers_defaults() {
     assert_eq!(dreamer.keeper_projects, default.keeper_projects);
     assert_eq!(dreamer.apply_min_confidence, default.apply_min_confidence);
     assert_eq!(default.apply_min_confidence, 90);
+    // Each task the installed packs declare gets its schedule from the
+    // schema; any other falls back to the code's default schedule
+    // (`Settings::schedule`), which is the same.
+    let named = schema_value()
+        .pointer("/properties/dreamer/properties/tasks/properties")
+        .and_then(Value::as_object)
+        .unwrap();
     for kind in super::nightly_tasks::TASK_KINDS {
         assert_eq!(
             dreamer.schedules.get(kind).map(String::as_str),
-            Some(crate::dreamer::engine::default_schedule(kind)),
+            named
+                .contains_key(kind)
+                .then(|| crate::dreamer::engine::default_schedule(kind)),
             "{kind}"
         );
     }

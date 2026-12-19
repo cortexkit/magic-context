@@ -14,6 +14,7 @@ use super::consumer::{self, HoldError, Package, Trim, KIND};
 use super::{EntorhinalPacks, Loader, READ_DEADLINE};
 use crate::bus::Bus;
 use crate::client::{EntorhinalRefusal, RunnerClient};
+use crate::context_db::ContextDb;
 use crate::entorhinal_changes::{spawn_marker, MarkerTask, WatchState};
 
 const READ: &str = "catalog.install_generation";
@@ -49,6 +50,7 @@ pub(crate) fn spawn<C: RunnerClient>(
     loader: Arc<Loader>,
     wake: Arc<Notify>,
     bus: Arc<Bus>,
+    db: Option<Arc<ContextDb>>,
     refresh_live_projects: impl Fn() + Send + Sync + 'static,
 ) -> ActivationTask {
     let install_watch = Arc::new(WatchState::for_marker_revision(
@@ -83,7 +85,10 @@ pub(crate) fn spawn<C: RunnerClient>(
         let mut state = State::default();
         let source = Arc::new(EntorhinalPacks::new(Arc::clone(&client)));
         loop {
-            if state.poll(client.as_ref(), &loader, &source).await {
+            if state
+                .poll(client.as_ref(), &loader, &source, db.as_deref())
+                .await
+            {
                 tokio::select! {
                     () = wake.notified() => {},
                     () = tokio::time::sleep(RETRY) => {},
@@ -217,6 +222,7 @@ impl State {
         client: &C,
         loader: &Arc<Loader>,
         source: &Arc<EntorhinalPacks<C>>,
+        db: Option<&ContextDb>,
     ) -> bool {
         let snapshot = match read(client).await {
             Ok(snapshot) => snapshot,
@@ -250,7 +256,7 @@ impl State {
             // An empty filtered closure can be a removal that still needs
             // this consumer's ack. Entorhinal checks the caller's ack row
             // before it records anything, and refuses unrelated consumers.
-            let _held = if empty {
+            let held = if empty {
                 Vec::new()
             } else {
                 match consumer::hold_all(loader, source.clone(), &packages).await {
@@ -275,8 +281,13 @@ impl State {
                 call::<Acknowledged>(client, ACK, json!({"target": "install", "generation": id}))
                     .await;
             let outcome = ack_outcome(client, &id, reply).await;
+            if outcome == AckOutcome::Accepted {
+                if let Some(db) = db {
+                    record_task_kinds(db, &id, &consumer::task_kinds(&held));
+                }
+            }
             progress.done = outcome != AckOutcome::Retry;
-            retry |= outcome != AckOutcome::Done;
+            retry |= !matches!(outcome, AckOutcome::Done | AckOutcome::Accepted);
         }
         retry
     }
@@ -284,9 +295,21 @@ impl State {
 
 #[derive(PartialEq, Eq)]
 enum AckOutcome {
+    /// Entorhinal took this acknowledgement: the install is what this
+    /// computer uses from now on.
+    Accepted,
     Done,
     ReplacedByReady,
     Retry,
+}
+
+/// Record the task kinds of the install Entorhinal just accepted, which the
+/// settings schema lists from the next start on. A failed write keeps the
+/// record before it; the tasks themselves run either way.
+fn record_task_kinds(db: &ContextDb, generation: &str, kinds: &BTreeSet<String>) {
+    if let Err(error) = db.with_connection(|conn| super::task_kinds::record(conn, kinds)) {
+        tracing::warn!(%generation, %error, "ck-mc: memory pack: the installed task kinds could not be recorded; settings keep the list recorded before");
+    }
 }
 
 async fn ack_outcome(
@@ -304,7 +327,7 @@ async fn ack_outcome(
                 ) =>
         {
             tracing::info!(%generation, outcome = %reply.generation.state, "ck-mc: memory pack: install acknowledgement accepted");
-            AckOutcome::Done
+            AckOutcome::Accepted
         }
         Err(CallError::Refused(refusal))
             if matches!(refusal.code.as_str(), "invalid_transition" | "plan_stale") =>

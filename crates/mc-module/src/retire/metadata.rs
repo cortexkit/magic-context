@@ -55,6 +55,9 @@ const FAMILIES: &[(&str, Class)] = &[
     ("replica_hub_not_set_up", Global),
     ("replica_join_history_unreadable", Global),
     ("replica_routine_skips", Global),
+    // The nightly task kinds of the last memory pack install ck-mc
+    // acknowledged, for the settings it declares. No chat data.
+    (crate::memory_profile::TASK_KINDS_RECORD_KEY, Global),
     // Standalone plugin keys (including families the Rust mover can update).
     (move_batches::SEARCH_SKIP_PREFIX, IndexSkip),
     ("retrospective_activity:", Session),

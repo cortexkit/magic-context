@@ -2059,6 +2059,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             Arc::clone(&self.inner.packs),
             Arc::clone(&self.inner.pack_activation_wake),
             bus,
+            self.inner.db.clone(),
             move || project_packs::wake(&module),
         )
     }

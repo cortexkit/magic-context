@@ -210,11 +210,21 @@ impl Router for Script {
 }
 
 async fn poll(script: &Script, state: &mut State, loader: &Arc<Loader>) -> bool {
+    poll_recording(script, state, loader, None).await
+}
+
+async fn poll_recording(
+    script: &Script,
+    state: &mut State,
+    loader: &Arc<Loader>,
+    db: Option<&ContextDb>,
+) -> bool {
     state
         .poll(
             script,
             loader,
             &Arc::new(EntorhinalPacks::new(Arc::new(script.clone()))),
+            db,
         )
         .await
 }
@@ -277,6 +287,52 @@ async fn ready_packs_are_loaded_and_acknowledged_then_seen_active() {
     );
     assert!(script.0.member_reads.load(Ordering::SeqCst) > 0);
     assert!(!poll(&script, &mut state, &loader).await);
+    script.finished();
+}
+
+/// An accepted acknowledgement records the enabled task kinds of what the
+/// install holds, for the settings schema of the next start. The legal pack
+/// declares no tasks of its own and gets memory-base's user memory review.
+#[tokio::test]
+async fn an_accepted_acknowledgement_records_the_installed_task_kinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
+    let recorded = || db.with_connection(|conn| super::super::task_kinds::recorded(conn));
+    let pack = legal(|_| {});
+    let closure = json!([pack_entry(&pack)]);
+    let script = Script::new([ready(closure.clone()), ack("active", closure)]);
+    script.serve(pack);
+    assert_eq!(recorded(), None);
+    let loader = Arc::new(Loader::default());
+    assert!(!poll_recording(&script, &mut State::default(), &loader, Some(&db)).await);
+    assert_eq!(
+        recorded(),
+        Some(BTreeSet::from(["review-user-memories".to_owned()]))
+    );
+    script.finished();
+}
+
+/// A refused acknowledgement leaves the record as it was.
+#[tokio::test]
+async fn a_refused_acknowledgement_records_no_task_kinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
+    let before = BTreeSet::from(["keeper".to_owned()]);
+    db.with_connection(|conn| super::super::task_kinds::record(conn, &before))
+        .unwrap();
+    let pack = legal(|_| {});
+    let closure = json!([pack_entry(&pack)]);
+    let script = Script::new([
+        ready(closure),
+        Exchange(ACK_BYTES.into(), refusal("activation_blocked", None)),
+    ]);
+    script.serve(pack);
+    let loader = Arc::new(Loader::default());
+    poll_recording(&script, &mut State::default(), &loader, Some(&db)).await;
+    assert_eq!(
+        db.with_connection(|conn| super::super::task_kinds::recorded(conn)),
+        Some(before)
+    );
     script.finished();
 }
 

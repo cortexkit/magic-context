@@ -18,6 +18,10 @@ The Settings page shows one sentence per setting. This file holds the longer exp
 
 **Nightly maintenance.** Whether background maintenance runs for this project: `follow` (the default) leaves it to `/dreamer/maintenance_default`, `on` runs it, `off` never runs it.
 
+## `/dreamer/tasks`
+
+**Maintenance task schedules.** The nightly tasks listed are those the memory packs on this computer declare: the bundled packs, and those of the last install Magic Context acknowledged. Magic Context reads that list when it starts, so a pack installed or removed shows here after a restart. A setting for a task no installed pack declares, such as a `map-memories` or `verify` schedule left from memory-swe 1.2, is kept as written and ignored: the task does not run.
+
 ## `/embedding/api_key`
 
 **Embedding API key.** The API key the embedding endpoint sends, as a CortexKit vault credential. Absent means no key. A key is never written here as text: store it in the vault and name it here.

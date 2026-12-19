@@ -209,9 +209,10 @@ fn a_review_names_one_change_per_changed_field_and_hides_keys() {
     // nothing; a union nobody set has none.
     let first = review(&user, None, Path::new(USER_FILE));
     let effective = view(user.clone(), 1).effective;
+    // A map's unnamed entries are changes of their own; this view has none.
     let valued = super::review::fields()
         .iter()
-        .filter(|field| effective.pointer(&field.pointer).is_some())
+        .filter(|field| field.named.is_none() && effective.pointer(&field.pointer).is_some())
         .count();
     assert_eq!(first.fields.len(), valued);
     assert!(valued < super::review::fields().len());
