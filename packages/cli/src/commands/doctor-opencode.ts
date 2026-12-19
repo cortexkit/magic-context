@@ -44,6 +44,10 @@ import {
 } from "@magic-context/core/shared/data-path";
 import { parseJsoncRecovering } from "@magic-context/core/shared/jsonc-parser";
 import {
+    findMalformedModelReferences,
+    formatMalformedModelReference,
+} from "@magic-context/core/shared/model-resolution";
+import {
     resolveNpmRegistryUrl,
     resolveUserNpmrcPath,
 } from "@magic-context/core/shared/npm-registry";
@@ -230,6 +234,16 @@ export function findUnknownConfiguredModels(
         }
         return [];
     });
+}
+
+/**
+ * Fail each OpenCode historian or dreamer model setting that is set but is not
+ * a `provider/model` reference. OpenCode 1 and 2 read the same harness blocks.
+ */
+export function checkModelReferenceFormat(config: unknown, fail: (message: string) => void): void {
+    for (const ref of findMalformedModelReferences(config, "opencode")) {
+        fail(formatMalformedModelReference(ref));
+    }
 }
 
 export function checkConfiguredVariantCatalog(
@@ -1656,6 +1670,8 @@ export async function runDoctor(
             log.info(rerankConfigSummary(result.rerank));
             autoUpdateEnabled = result.auto_update !== false;
             checkConfiguredVariantCatalog(result, hostGeneration, warn);
+            // OpenCode 1 and 2 both read the opencode harness blocks.
+            checkModelReferenceFormat(result, fail);
             const warnings = result.configWarnings ?? [];
             if (warnings.length > 0) {
                 warn(

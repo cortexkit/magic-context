@@ -66,9 +66,34 @@ export function normalizeModelEntry(
     return qualifier ? { model, qualifier } : { model };
 }
 
+/**
+ * Split a `provider/model` reference at its first slash. Both sides must be
+ * non-blank after trimming; the model id may itself contain slashes
+ * (`lemonade/GLM-4.7-Flash-GGUF/main`). Every host reads model references
+ * through this one rule, so a reference the doctor accepts is one the runtime
+ * can dispatch.
+ */
+export function splitProviderModel(
+    ref: string,
+): { providerID: string; modelID: string } | undefined {
+    const slash = ref.indexOf("/");
+    if (slash < 0) return undefined;
+    const providerID = ref.slice(0, slash).trim();
+    const modelID = ref.slice(slash + 1).trim();
+    return providerID && modelID ? { providerID, modelID } : undefined;
+}
+
+/**
+ * Whether a configured primary model can be dispatched on this harness. OMP
+ * also accepts its `@role` selectors (expanded by its child CLI, not by a
+ * provider registry) as a primary; no other host has a bare model form.
+ */
+export function isDispatchablePrimaryModel(model: string, harness: ModelHarness): boolean {
+    return splitProviderModel(model) !== undefined || (harness === "omp" && model.startsWith("@"));
+}
+
 function isValidModelReference(entry: ResolvedModelEntry): boolean {
-    const slash = entry.model.indexOf("/");
-    return slash > 0 && slash < entry.model.length - 1;
+    return splitProviderModel(entry.model) !== undefined;
 }
 
 function sameAttempt(a: ResolvedModelEntry, b: ResolvedModelEntry): boolean {
@@ -142,6 +167,12 @@ export function resolveHistorianModel(
 export interface ResolvedDreamerTaskModel {
     primary?: ResolvedModelEntry;
     fallbacks: ResolvedModelEntry[];
+    /**
+     * Config key of an effective primary that is set but is not a usable
+     * `provider/model` reference. The task must not run: its fallbacks or the
+     * session model would silently stand in for a model the user named.
+     */
+    malformedPrimaryKey?: string;
     schedule?: string;
     timeoutMinutes?: number;
     promotionThreshold?: number;
@@ -195,16 +226,13 @@ export function resolveDreamerTaskModel(args: {
         harness: args.harness,
     });
     const fallbacks = resolveFallbackEntries(fallbackSource, args.harness);
+    const primaryKey = taskHasModel ? `${source}.tasks.${args.task}.model` : `${source}.model`;
 
     return {
-        primary: primary
-            ? {
-                  ...primary,
-                  sourceConfigKey: taskHasModel
-                      ? `${source}.tasks.${args.task}.model`
-                      : `${source}.model`,
-              }
-            : undefined,
+        primary: primary ? { ...primary, sourceConfigKey: primaryKey } : undefined,
+        ...(primary && !isDispatchablePrimaryModel(primary.model, args.harness)
+            ? { malformedPrimaryKey: primaryKey }
+            : {}),
         fallbacks: fallbacks.map((entry) => ({
             ...entry,
             sourceConfigKey: taskHasFallbacks
@@ -219,6 +247,119 @@ export function resolveDreamerTaskModel(args: {
                 ? schedulingTask.promotion_threshold
                 : undefined,
     };
+}
+
+export interface MalformedModelReference {
+    /** Config key of the entry, e.g. `dreamer.opencode.tasks.curate.model`. */
+    configKey: string;
+    agent: "historian" | "dreamer";
+    /** `primary` is an agent's or task's own model; `fallback` one fallback entry. */
+    slot: "primary" | "fallback";
+    /** Dreamer task that owns the setting; absent for a harness-wide setting. */
+    task?: string;
+}
+
+function configuredModelText(entry: unknown): string | undefined {
+    return typeof entry === "string" ? readString(entry) : readString(asRecord(entry)?.model);
+}
+
+function collectMalformedModelReferences(args: {
+    block: ConfigRecord;
+    prefix: string;
+    agent: MalformedModelReference["agent"];
+    harness: ModelHarness;
+    task?: string;
+    found: MalformedModelReference[];
+}): void {
+    const owner = { agent: args.agent, ...(args.task ? { task: args.task } : {}) };
+    // A blank or absent model is an intentional default, never a diagnostic.
+    const primary = configuredModelText(args.block.model);
+    if (primary && !isDispatchablePrimaryModel(primary, args.harness)) {
+        args.found.push({ configKey: `${args.prefix}.model`, slot: "primary", ...owner });
+    }
+    const fallbacks = args.block.fallback_models;
+    const entries = Array.isArray(fallbacks)
+        ? fallbacks
+        : fallbacks === undefined
+          ? []
+          : [fallbacks];
+    entries.forEach((entry, index) => {
+        const model = configuredModelText(entry);
+        if (!model || splitProviderModel(model)) return;
+        args.found.push({
+            configKey: Array.isArray(fallbacks)
+                ? `${args.prefix}.fallback_models[${index}]`
+                : `${args.prefix}.fallback_models`,
+            slot: "fallback",
+            ...owner,
+        });
+    });
+}
+
+/**
+ * Every set model reference the given harness reads that is not a usable
+ * `provider/model` reference, for startup notices and doctor. It walks the
+ * same harness block the resolvers select (OMP inherits the Pi block only
+ * when it has none of its own) and skips a disabled historian or dreamer.
+ */
+export function findMalformedModelReferences(
+    config: unknown,
+    harness: ModelHarness,
+): MalformedModelReference[] {
+    const found: MalformedModelReference[] = [];
+    for (const agent of ["historian", "dreamer"] as const) {
+        const container = asRecord(asRecord(config)?.[agent]);
+        const block = resolveHarnessBlock(container, harness);
+        if (!block || container?.disable === true) continue;
+        const prefix = `${agent}.${sourceHarness(container, harness)}`;
+        collectMalformedModelReferences({ block, prefix, agent, harness, found });
+        if (agent !== "dreamer") continue;
+        for (const [task, value] of Object.entries(asRecord(block.tasks) ?? {})) {
+            const taskBlock = asRecord(value);
+            if (!taskBlock) continue;
+            const taskPrefix = `${prefix}.tasks.${task}`;
+            collectMalformedModelReferences({
+                block: taskBlock,
+                prefix: taskPrefix,
+                agent,
+                harness,
+                task,
+                found,
+            });
+        }
+    }
+    return found;
+}
+
+/**
+ * One diagnostic line. It names the config key and the required format but
+ * never repeats the configured value, which may come from a substituted file.
+ */
+export function formatMalformedModelReference(ref: MalformedModelReference): string {
+    const consequence =
+        ref.slot === "fallback"
+            ? "This fallback is ignored."
+            : ref.agent === "historian"
+              ? "Summaries may use a different model or be unavailable."
+              : ref.task
+                ? `Dreamer skips the ${ref.task} task until this is fixed.`
+                : "Dreamer skips tasks that use this default until it is fixed.";
+    return `${ref.configKey}: use provider/model. ${consequence}`;
+}
+
+/** The skip reason recorded for a dreamer task whose effective primary is malformed. */
+export function formatMalformedPrimarySkipReason(configKey: string, task: string): string {
+    return `${configKey}: use provider/model. Dreamer skips the ${task} task until this is fixed.`;
+}
+
+/** The startup notice listing every malformed reference, one per line. */
+export function formatMalformedModelReferencesNotice(
+    refs: readonly MalformedModelReference[],
+): string {
+    return [
+        "Magic Context: Check the model settings in magic-context.jsonc.",
+        ...refs.map((ref) => `  ${formatMalformedModelReference(ref)}`),
+    ].join("\n");
 }
 
 /**

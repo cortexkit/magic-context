@@ -23,6 +23,7 @@ import { inspectPinnedOpenCodePluginSchemaFences } from "../lib/opencode-plugin-
 import { runV22BackfillCommands } from "../lib/v22-backfill-commands";
 import {
     checkConfiguredVariantCatalog,
+    checkModelReferenceFormat,
     checkUserMemoriesDreamerCompatibility,
     collectNpmReleaseAgeWarnings,
     compareVersions,
@@ -48,6 +49,52 @@ function migrate(input: Record<string, unknown>) {
     });
     return { config: input, logs, result };
 }
+
+describe("OpenCode model reference format", () => {
+    it("fails each OpenCode model setting that lacks a provider, without its value", () => {
+        const failures: string[] = [];
+        checkModelReferenceFormat(
+            {
+                historian: {
+                    opencode: {
+                        model: "gpt-5-secret",
+                        fallback_models: ["openai/gpt-5", { model: "openai/" }],
+                    },
+                    pi: { model: "pi-only" },
+                },
+                dreamer: {
+                    opencode: {
+                        model: "/missing",
+                        tasks: {
+                            curate: { model: "openai/gpt-5" },
+                            verify: { model: "  " },
+                        },
+                    },
+                },
+            },
+            (message) => failures.push(message),
+        );
+        expect(failures).toEqual([
+            "historian.opencode.model: use provider/model. Summaries may use a different model or be unavailable.",
+            "historian.opencode.fallback_models[1]: use provider/model. This fallback is ignored.",
+            "dreamer.opencode.model: use provider/model. Dreamer skips tasks that use this default until it is fixed.",
+        ]);
+        expect(failures.join("\n")).not.toContain("gpt-5-secret");
+    });
+
+    it("passes valid, slash-bearing and absent models", () => {
+        const failures: string[] = [];
+        checkModelReferenceFormat(
+            {
+                historian: { opencode: { model: "lemonade/GLM-4.7-Flash-GGUF/main" } },
+                dreamer: { opencode: {} },
+            },
+            (message) => failures.push(message),
+        );
+        checkModelReferenceFormat({}, (message) => failures.push(message));
+        expect(failures).toEqual([]);
+    });
+});
 
 describe("OpenCode model catalog parsing", () => {
     it("reports configured variants absent from the matching catalog model", () => {

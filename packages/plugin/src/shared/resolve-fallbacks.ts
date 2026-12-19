@@ -1,4 +1,4 @@
-import type { ModelInput, ResolvedModelEntry } from "./model-resolution";
+import { type ModelInput, type ResolvedModelEntry, splitProviderModel } from "./model-resolution";
 
 /**
  * Resolve the fallback model list to attempt for a hidden-agent (historian /
@@ -36,8 +36,7 @@ function normalizeUserFallbacks(userFallbacks: readonly string[] | string | unde
 }
 
 function isValidModelSpec(spec: string): boolean {
-    const slash = spec.indexOf("/");
-    return slash > 0 && slash < spec.length - 1;
+    return splitProviderModel(spec) !== undefined;
 }
 
 function dedupe(list: string[]): string[] {
@@ -53,18 +52,13 @@ function dedupe(list: string[]): string[] {
 
 /**
  * Parse a "provider/modelID" string into the OpenCode `model` object shape.
- * Returns null on invalid input.
+ * Returns null on invalid input, including a blank provider or model side.
  *
  * Note: only splits on the FIRST "/" — modelID can legitimately contain slashes
  * (e.g. `lemonade/GLM-4.7-Flash-GGUF/main`).
  */
 export function parseProviderModel(spec: string): { providerID: string; modelID: string } | null {
-    const slash = spec.indexOf("/");
-    if (slash < 1 || slash >= spec.length - 1) return null;
-    return {
-        providerID: spec.slice(0, slash).trim(),
-        modelID: spec.slice(slash + 1).trim(),
-    };
+    return splitProviderModel(spec) ?? null;
 }
 
 /**

@@ -332,6 +332,7 @@ import { createV2RpcLiveSessionState } from "./rpc-live-state";
 import { createV2RustRefusalRecovery, resolveV2RustModeModuleClient } from "./rust-mode";
 import { hasRequiredSessionAPI, OPENCODE2_SESSION_API_NOTICE } from "./session-api-gate";
 import { runV2SessionProjectBackfill } from "./session-project-backfill";
+import { reportV2StartupConfigWarnings } from "./startup-config-notice";
 import { createV2StorageGate, probeV2StorageAtBoot, startV2StorageRecovery } from "./storage-gate";
 import {
     dropStorageNotices,
@@ -1264,9 +1265,7 @@ type ContextCleanup = Partial<
 export async function registerContext(context: V2Context) {
     const directory = context.location.directory;
     const config = loadPluginConfigDetailed(directory).config;
-    for (const warning of new Set(config.configWarnings)) {
-        log(`[magic-context] config warning: ${warning}`);
-    }
+    reportV2StartupConfigWarnings(config);
     log(`[magic-context] OpenCode 2 keep_subagents=${config.keep_subagents === true}`);
     setHomeProjectPermission(config.allow_home_project);
     if (!config.enabled) return;

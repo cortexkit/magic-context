@@ -82,7 +82,10 @@ import { primaryOnlyToolIds } from "./plugin/subagent-tool-policy";
 import { createToolRegistry } from "./plugin/tool-registry";
 import { getMagicContextBuiltinCommands } from "./shared/builtin-commands";
 import { claimConfigParseFailuresOnce } from "./shared/config-diagnostics";
-import { buildOpenCodeConfigWarningBanner } from "./shared/config-warning-surface";
+import {
+    buildOpenCodeConfigWarningBanner,
+    withMalformedModelWarnings,
+} from "./shared/config-warning-surface";
 import {
     type ConflictResult,
     detectConflicts,
@@ -190,6 +193,11 @@ const server: Plugin = async (ctx) => {
             ...(pluginConfig.configWarnings ?? []),
         ];
     }
+    // A model setting without a provider joins the startup config banner, so the
+    // user sees which key to fix instead of a historian or dreamer quietly
+    // running on another model.
+    const startupWarnings = withMalformedModelWarnings(pluginConfig.configWarnings, pluginConfig);
+    if (startupWarnings) pluginConfig.configWarnings = startupWarnings;
     // Apply process-wide storage policy and SQLite tuning before the first
     // openDatabase() below. Storage is user-tier only, so it is shared safely by
     // every project handled by this plugin process.

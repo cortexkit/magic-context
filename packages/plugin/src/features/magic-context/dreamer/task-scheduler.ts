@@ -49,6 +49,12 @@ export interface DreamTaskRuntimeConfig {
     modelConfigKey?: string;
     /** Configured Pi chain contained no models in Pi's registry. */
     modelChainUnavailable?: boolean;
+    /**
+     * Config key of an effective primary model that is set but not a usable
+     * `provider/model` reference. The executor skips the task instead of letting
+     * a fallback or the session model stand in for it.
+     */
+    malformedModelConfigKey?: string;
     thinkingLevel?: PiThinkingLevel;
     language?: string;
     timeoutMinutes: number;

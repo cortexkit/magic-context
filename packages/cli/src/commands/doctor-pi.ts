@@ -41,6 +41,10 @@ import {
     parseJsoncRecovering,
     sanitizeParsedJson,
 } from "@magic-context/core/shared/jsonc-parser";
+import {
+    findMalformedModelReferences,
+    formatMalformedModelReference,
+} from "@magic-context/core/shared/model-resolution";
 import { piHarnessKindFromExecutable } from "@magic-context/core/shared/pi-executable";
 import { classifyProcessKind, readProcessCommand } from "@magic-context/core/shared/rpc-utils";
 import { loadPiConfig } from "@magic-context/pi-core/config";
@@ -597,6 +601,19 @@ function findPiMagicContextCacheDirs(
 }
 
 /**
+ * Fail every historian or dreamer model setting Pi reads that is not a
+ * `provider/model` reference.
+ */
+function checkPiModelReferenceFormat(
+    results: CheckResult[],
+    config: ReturnType<typeof loadPiConfig>["config"],
+): void {
+    for (const ref of findMalformedModelReferences(config, "pi")) {
+        add(results, "fail", formatMalformedModelReference(ref));
+    }
+}
+
+/**
  * Check the historian and scheduled dreamer model chains against the models
  * Pi lists, using the same provider order as the runtime. In an empty chain,
  * report the configured references and their closest listed matches. In a
@@ -840,6 +857,7 @@ async function runHealthChecks(options: {
     }
 
     if (piPluginInstalled) checkPiModelChains(results, pi, loadedConfig.config, options.deps);
+    checkPiModelReferenceFormat(results, loadedConfig.config);
 
     const storage = getMagicContextStorageResolution();
     const storageDir = storage.path;
