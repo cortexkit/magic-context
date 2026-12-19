@@ -1662,16 +1662,14 @@ describe("Pi doctor", () => {
 
         expect(code).toBe(1);
         const output = prompts.messages.join("\n");
-        const format =
-            'is not a "provider/model" reference: write it as a provider id, a slash, then the model id.';
         expect(output).toContain(
-            `FAIL historian.pi.model ${format} Until it is fixed the historian ignores it, so it may run on a fallback model, on the session's model, or not at all.`,
+            "FAIL historian.pi.model: use provider/model. Summaries may use a different model or be unavailable.",
         );
         expect(output).toContain(
-            `FAIL historian.pi.fallback_models[1] ${format} This fallback entry is ignored.`,
+            "FAIL historian.pi.fallback_models[1]: use provider/model. This fallback is ignored.",
         );
         expect(output).toContain(
-            `FAIL dreamer.pi.tasks.curate.model ${format} Until it is fixed the curate dreamer task is skipped.`,
+            "FAIL dreamer.pi.tasks.curate.model: use provider/model. Dreamer skips the curate task until this is fixed.",
         );
         expect(output).not.toContain("dreamer.pi.model");
         expect(output).not.toContain("gpt-5-secret");

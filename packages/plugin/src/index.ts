@@ -82,7 +82,10 @@ import { primaryOnlyToolIds } from "./plugin/subagent-tool-policy";
 import { createToolRegistry } from "./plugin/tool-registry";
 import { getMagicContextBuiltinCommands } from "./shared/builtin-commands";
 import { claimConfigParseFailuresOnce } from "./shared/config-diagnostics";
-import { buildOpenCodeConfigWarningBanner } from "./shared/config-warning-surface";
+import {
+    buildOpenCodeConfigWarningBanner,
+    withMalformedModelWarnings,
+} from "./shared/config-warning-surface";
 import {
     type ConflictResult,
     detectConflicts,
@@ -99,8 +102,6 @@ import { shapeV1HiddenMessage } from "./shared/hidden-zen-read";
 import { setKeepSubagents } from "./shared/keep-subagents";
 import { flushLogger, log } from "./shared/logger";
 import {
-    findMalformedModelReferences,
-    formatMalformedModelReference,
     resolveHistorianAgentOverrides,
     resolveHistorianModel,
     resolveOpenCodeAgentOverrides,
@@ -195,13 +196,8 @@ const server: Plugin = async (ctx) => {
     // A model setting without a provider joins the startup config banner, so the
     // user sees which key to fix instead of a historian or dreamer quietly
     // running on another model.
-    const malformedModels = findMalformedModelReferences(pluginConfig, "opencode");
-    if (malformedModels.length > 0) {
-        pluginConfig.configWarnings = [
-            ...(pluginConfig.configWarnings ?? []),
-            ...malformedModels.map(formatMalformedModelReference),
-        ];
-    }
+    const startupWarnings = withMalformedModelWarnings(pluginConfig.configWarnings, pluginConfig);
+    if (startupWarnings) pluginConfig.configWarnings = startupWarnings;
     // Apply process-wide storage policy and SQLite tuning before the first
     // openDatabase() below. Storage is user-tier only, so it is shared safely by
     // every project handled by this plugin process.

@@ -39,17 +39,8 @@ function curate(dreamer: Record<string, unknown>, harness: "pi" | "omp") {
 }
 
 describe("Pi dreamer with a model setting that lacks a provider", () => {
-	test("registry validation keeps the skip marker after promoting a fallback", async () => {
-		const task = curate(
-			{ pi: { model: "gpt-5", fallback_models: ["mock/known"] } },
-			"pi",
-		);
-		if (!task) throw new Error("curate task missing");
-		expect(task).toMatchObject({
-			model: { model: "mock/known" },
-			malformedModelConfigKey: "dreamer.pi.model",
-		});
-
+	/** Run curate manually through the shared executor; return the recorded run and session calls. */
+	async function runCurate(task: NonNullable<ReturnType<typeof curate>>) {
 		db = new Database(":memory:");
 		initializeDatabase(db);
 		runMigrations(db);
@@ -86,13 +77,57 @@ describe("Pi dreamer with a model setting that lacks a provider", () => {
 				openOpenCodeDb: () => null,
 			}),
 		});
-
 		expect(calls).toEqual([]);
 		expect(summary.ran).toEqual([]);
 		expect(summary.failed).toEqual([]);
-		const run = JSON.parse(getDreamRuns(db, project)[0]?.tasks_json ?? "[]")[0];
+		return JSON.parse(getDreamRuns(db, project)[0]?.tasks_json ?? "[]")[0];
+	}
+
+	test("registry validation keeps the skip marker after promoting a fallback", async () => {
+		const task = curate(
+			{ pi: { model: "gpt-5", fallback_models: ["mock/known"] } },
+			"pi",
+		);
+		if (!task) throw new Error("curate task missing");
+		expect(task).toMatchObject({
+			model: { model: "mock/known" },
+			malformedModelConfigKey: "dreamer.pi.model",
+		});
+		const run = await runCurate(task);
 		expect(run.status).toBe("skipped");
-		expect(run.skipReason).toContain("dreamer.pi.model");
+		expect(run.skipReason).toBe(
+			"dreamer.pi.model: use provider/model. Dreamer skips the curate task until this is fixed.",
+		);
+	});
+
+	test("with no usable fallback the recorded reason names the key, not the empty chain", async () => {
+		const task = curate(
+			{ pi: { model: "gpt-5", tasks: { curate: { model: "mock/" } } } },
+			"pi",
+		);
+		if (!task) throw new Error("curate task missing");
+		// Registry validation empties the chain and the format marker survives.
+		expect(task).toMatchObject({
+			modelChainUnavailable: true,
+			malformedModelConfigKey: "dreamer.pi.tasks.curate.model",
+		});
+		const run = await runCurate(task);
+		expect(run.status).toBe("skipped");
+		expect(run.skipReason).toBe(
+			"dreamer.pi.tasks.curate.model: use provider/model. Dreamer skips the curate task until this is fixed.",
+		);
+	});
+
+	test("a well-formed model Pi does not list keeps the empty-chain reason", async () => {
+		const task = curate({ pi: { model: "mock/missing" } }, "pi");
+		if (!task) throw new Error("curate task missing");
+		expect(task.modelChainUnavailable).toBe(true);
+		expect(task.malformedModelConfigKey).toBeUndefined();
+		const run = await runCurate(task);
+		expect(run.status).toBe("skipped");
+		expect(run.skipReason).toBe(
+			"Pi model chain is empty (no configured model resolves in Pi)",
+		);
 	});
 
 	test("an OMP role selector stays a valid primary on OMP only", () => {

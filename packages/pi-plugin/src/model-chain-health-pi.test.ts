@@ -913,8 +913,8 @@ describe("Pi extension reports an empty historian chain at session start", () =>
 		expect(notify).toHaveBeenCalledTimes(1);
 		expect(notify.mock.calls[0]).toEqual([
 			[
-				'⚠️ Magic Context: A model setting in magic-context.jsonc is not "provider/model".',
-				`  historian.pi.model is not a "provider/model" reference: write it as a provider id, a slash, then the model id. Until it is fixed the historian ignores it, so it may run on a fallback model, on the session's model, or not at all.`,
+				"Magic Context: Check the model settings in magic-context.jsonc.",
+				"  historian.pi.model: use provider/model. Summaries may use a different model or be unavailable.",
 			].join("\n"),
 			"warning",
 		]);
@@ -940,12 +940,75 @@ describe("Pi extension reports an empty historian chain at session start", () =>
 		const later = notify.mock.calls.slice(1).map(([message]) => message);
 		expect(
 			later.filter((message) =>
-				message.includes("dreamer.pi.tasks.curate.model is not a"),
+				message.includes("dreamer.pi.tasks.curate.model: use provider/model."),
 			),
 		).toHaveLength(1);
 		expect(
 			later.some((message) => message.includes("historian.pi.model")),
 		).toBe(false);
 		expect(notify.mock.calls.join("\n")).not.toContain("gpt-secret");
+	}, 20_000);
+
+	it("leaves disabled agents alone and reads the reloaded dreamer block", async () => {
+		const root = isolatedConfig({
+			historian: { disable: true, pi: { model: "historian-bare" } },
+			dreamer: { disable: true, pi: { model: "dreamer-bare" } },
+		});
+		spyOn(loggerModule, "log").mockImplementation(() => undefined);
+		dreamerTest.setStartDreamScheduleTimerFactory(async () => () => {});
+
+		const runtime = createPi();
+		await magicContextPiExtension(runtime.pi);
+		const notify = mock((_message: string, _level?: string) => undefined);
+		const ctx = {
+			cwd: root,
+			hasUI: true,
+			modelRegistry: registry(),
+			sessionManager: { getSessionId: () => "ses-malformed-disabled" },
+			ui: { notify, setStatus: () => undefined },
+		};
+		await runtime.emit("session_start", ctx);
+		await runtime.agentTurn(ctx);
+		expect(notify).not.toHaveBeenCalled();
+
+		// The reload enables the dreamer; its live block is what gets checked.
+		// The historian stays disabled and is still not reported.
+		const enabled = {
+			historian: { disable: true, pi: { model: "historian-bare" } },
+			dreamer: {
+				pi: {
+					model: "dreamer-bare",
+					fallback_models: ["ollama-cloud/deepseek-v4.1-flash"],
+				},
+			},
+		};
+		writeFileSync(
+			join(root, "config", "cortexkit", "magic-context.jsonc"),
+			JSON.stringify(enabled),
+		);
+		await runtime.agentTurn(ctx);
+		const formatNotices = () =>
+			notify.mock.calls
+				.map(([message]) => message)
+				.filter((message) => message.startsWith("Magic Context: Check"));
+		expect(formatNotices()).toEqual([
+			[
+				"Magic Context: Check the model settings in magic-context.jsonc.",
+				"  dreamer.pi.model: use provider/model. Dreamer skips tasks that use this default until it is fixed.",
+			].join("\n"),
+		]);
+
+		// A reload that disables the dreamer again reports nothing, even for a
+		// setting that would otherwise be a new notice.
+		writeFileSync(
+			join(root, "config", "cortexkit", "magic-context.jsonc"),
+			JSON.stringify({
+				...enabled,
+				dreamer: { disable: true, pi: { model: "dreamer-other-bare" } },
+			}),
+		);
+		await runtime.agentTurn(ctx);
+		expect(formatNotices()).toHaveLength(1);
+		expect(notify.mock.calls.join("\n")).not.toContain("-bare");
 	}, 20_000);
 });

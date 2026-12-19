@@ -667,11 +667,13 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
         };
         const migrationRequired = projectNeedsSingleStoreMigration(db, projectIdentity);
         // A task whose configured model cannot be dispatched records a skip before
-        // any module route, parent lookup or model call.
-        const modelSkipReason = config.modelChainUnavailable
-            ? "Pi model chain is empty (no configured model resolves in Pi)"
-            : config.malformedModelConfigKey
-              ? formatMalformedPrimarySkipReason(config.malformedModelConfigKey)
+        // any module route, parent lookup or model call. A malformed primary also
+        // empties a Pi chain that has no other usable entry; its reason names the
+        // config key to fix, so it wins over the generic empty-chain reason.
+        const modelSkipReason = config.malformedModelConfigKey
+            ? formatMalformedPrimarySkipReason(config.malformedModelConfigKey, config.task)
+            : config.modelChainUnavailable
+              ? "Pi model chain is empty (no configured model resolves in Pi)"
               : undefined;
         let moduleRoute: Awaited<ReturnType<typeof resolveDreamerModuleRoute>>;
         if (

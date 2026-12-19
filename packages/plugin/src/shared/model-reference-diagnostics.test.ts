@@ -111,17 +111,26 @@ describe("findMalformedModelReferences", () => {
         const notice = formatMalformedModelReferencesNotice(
             findMalformedModelReferences(
                 {
-                    historian: { opencode: { model: "secret-model" } },
-                    dreamer: { opencode: { tasks: { curate: { model: "other-secret" } } } },
+                    historian: {
+                        opencode: { model: "secret-model", fallback_models: ["fallback-secret"] },
+                    },
+                    dreamer: {
+                        opencode: {
+                            model: "default-secret",
+                            tasks: { curate: { model: "other-secret" } },
+                        },
+                    },
                 },
                 "opencode",
             ),
         );
         expect(notice).toBe(
             [
-                '\u26a0\ufe0f Magic Context: 2 model settings in magic-context.jsonc are not "provider/model".',
-                `  historian.opencode.model is not a "provider/model" reference: write it as a provider id, a slash, then the model id. Until it is fixed the historian ignores it, so it may run on a fallback model, on the session's model, or not at all.`,
-                '  dreamer.opencode.tasks.curate.model is not a "provider/model" reference: write it as a provider id, a slash, then the model id. Until it is fixed the curate dreamer task is skipped.',
+                "Magic Context: Check the model settings in magic-context.jsonc.",
+                "  historian.opencode.model: use provider/model. Summaries may use a different model or be unavailable.",
+                "  historian.opencode.fallback_models[0]: use provider/model. This fallback is ignored.",
+                "  dreamer.opencode.model: use provider/model. Dreamer skips tasks that use this default until it is fixed.",
+                "  dreamer.opencode.tasks.curate.model: use provider/model. Dreamer skips the curate task until this is fixed.",
             ].join("\n"),
         );
         expect(notice).not.toContain("secret");

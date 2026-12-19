@@ -331,9 +331,6 @@ export function findMalformedModelReferences(
     return found;
 }
 
-const PROVIDER_MODEL_FORMAT =
-    'is not a "provider/model" reference: write it as a provider id, a slash, then the model id';
-
 /**
  * One diagnostic line. It names the config key and the required format but
  * never repeats the configured value, which may come from a substituted file.
@@ -341,30 +338,26 @@ const PROVIDER_MODEL_FORMAT =
 export function formatMalformedModelReference(ref: MalformedModelReference): string {
     const consequence =
         ref.slot === "fallback"
-            ? "This fallback entry is ignored."
+            ? "This fallback is ignored."
             : ref.agent === "historian"
-              ? "Until it is fixed the historian ignores it, so it may run on a fallback model, on the session's model, or not at all."
+              ? "Summaries may use a different model or be unavailable."
               : ref.task
-                ? `Until it is fixed the ${ref.task} dreamer task is skipped.`
-                : "Until it is fixed every dreamer task that uses this default model is skipped.";
-    return `${ref.configKey} ${PROVIDER_MODEL_FORMAT}. ${consequence}`;
+                ? `Dreamer skips the ${ref.task} task until this is fixed.`
+                : "Dreamer skips tasks that use this default until it is fixed.";
+    return `${ref.configKey}: use provider/model. ${consequence}`;
 }
 
 /** The skip reason recorded for a dreamer task whose effective primary is malformed. */
-export function formatMalformedPrimarySkipReason(configKey: string): string {
-    return `${configKey} ${PROVIDER_MODEL_FORMAT}; the task does not run until it is fixed`;
+export function formatMalformedPrimarySkipReason(configKey: string, task: string): string {
+    return `${configKey}: use provider/model. Dreamer skips the ${task} task until this is fixed.`;
 }
 
 /** The startup notice listing every malformed reference, one per line. */
 export function formatMalformedModelReferencesNotice(
     refs: readonly MalformedModelReference[],
 ): string {
-    const subject =
-        refs.length === 1
-            ? "A model setting in magic-context.jsonc is"
-            : `${refs.length} model settings in magic-context.jsonc are`;
     return [
-        `⚠️ Magic Context: ${subject} not "provider/model".`,
+        "Magic Context: Check the model settings in magic-context.jsonc.",
         ...refs.map((ref) => `  ${formatMalformedModelReference(ref)}`),
     ].join("\n");
 }

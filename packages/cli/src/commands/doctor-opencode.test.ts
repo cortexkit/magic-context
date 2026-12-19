@@ -74,12 +74,10 @@ describe("OpenCode model reference format", () => {
             },
             (message) => failures.push(message),
         );
-        const format =
-            'is not a "provider/model" reference: write it as a provider id, a slash, then the model id.';
         expect(failures).toEqual([
-            `historian.opencode.model ${format} Until it is fixed the historian ignores it, so it may run on a fallback model, on the session's model, or not at all.`,
-            `historian.opencode.fallback_models[1] ${format} This fallback entry is ignored.`,
-            `dreamer.opencode.model ${format} Until it is fixed every dreamer task that uses this default model is skipped.`,
+            "historian.opencode.model: use provider/model. Summaries may use a different model or be unavailable.",
+            "historian.opencode.fallback_models[1]: use provider/model. This fallback is ignored.",
+            "dreamer.opencode.model: use provider/model. Dreamer skips tasks that use this default until it is fixed.",
         ]);
         expect(failures.join("\n")).not.toContain("gpt-5-secret");
     });

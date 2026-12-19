@@ -33,8 +33,8 @@ test("a model setting without a provider is queued once as a warning toast", () 
         expect(payload).toEqual({
             variant: "warning",
             message: [
-                '\u26a0\ufe0f Magic Context: A model setting in magic-context.jsonc is not "provider/model".',
-                '  dreamer.opencode.model is not a "provider/model" reference: write it as a provider id, a slash, then the model id. Until it is fixed every dreamer task that uses this default model is skipped.',
+                "Magic Context: Check the model settings in magic-context.jsonc.",
+                "  dreamer.opencode.model: use provider/model. Dreamer skips tasks that use this default until it is fixed.",
             ].join("\n"),
         });
         expect(JSON.stringify(payload)).not.toContain("gpt-5-secret");

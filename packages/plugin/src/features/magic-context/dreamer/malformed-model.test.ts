@@ -122,7 +122,7 @@ describe("a dreamer task whose effective primary model lacks a provider", () => 
             const run = JSON.parse(getDreamRuns(db, project)[0]!.tasks_json)[0];
             expect(run.status).toBe("skipped");
             expect(run.skipReason).toBe(
-                'dreamer.opencode.model is not a "provider/model" reference: write it as a provider id, a slash, then the model id; the task does not run until it is fixed',
+                "dreamer.opencode.model: use provider/model. Dreamer skips the curate task until this is fixed.",
             );
             const state = getTaskScheduleState(db, project, "curate")!;
             expect(state.lastStatus).toBe("skipped");
