@@ -286,7 +286,11 @@ describe("issue 1154: doctor --issue with OpenCode 1 and OpenCode 2 installed", 
     it("picks the newest existing log as primary, not the first in list order", () => {
         const paths = writeBothHostLogs();
         // The user went back to OpenCode 1: its log is now the newer file.
-        utimesSync(paths.oc1Log, new Date("2026-08-01T00:00:00Z"), new Date("2026-08-01T00:00:00Z"));
+        utimesSync(
+            paths.oc1Log,
+            new Date("2026-08-01T00:00:00Z"),
+            new Date("2026-08-01T00:00:00Z"),
+        );
 
         const { logFiles, primaryLog } = collectOpenCodeIssueLogs({ ...paths, override: null });
 

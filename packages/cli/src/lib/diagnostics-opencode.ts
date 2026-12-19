@@ -549,7 +549,9 @@ export function collectHistorianDumps(
         getMagicContextHistorianDir("opencode"),
     ],
 ): DiagnosticReport["historianDumps"] {
-    const roots = [...new Set(typeof historianRoots === "string" ? [historianRoots] : historianRoots)];
+    const roots = [
+        ...new Set(typeof historianRoots === "string" ? [historianRoots] : historianRoots),
+    ];
     const sessionDirs = roots
         .flatMap((root) => scanHistorianSessionDumpDirs(root))
         .sort((a, b) => (b.files[0]?.mtime ?? 0) - (a.files[0]?.mtime ?? 0));

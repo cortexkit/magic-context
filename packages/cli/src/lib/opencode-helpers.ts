@@ -201,9 +201,7 @@ export async function chooseOpenCodeHostGeneration(
             host,
             version: openCodeVersionLabel(host.version),
             shadowedVersion:
-                selection?.shadowed && reports[0]
-                    ? openCodeVersionLabel(reports[0].version)
-                    : null,
+                selection?.shadowed && reports[0] ? openCodeVersionLabel(reports[0].version) : null,
             noVersion: null,
         };
     }
