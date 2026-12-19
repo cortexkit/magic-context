@@ -33,7 +33,10 @@ import { teardownChildSession } from "../../../shared/child-session-teardown";
 import { describeError } from "../../../shared/error-message";
 import { getHarness } from "../../../shared/harness";
 import { log } from "../../../shared/logger";
-import type { ModelInput } from "../../../shared/model-resolution";
+import {
+    formatMalformedPrimarySkipReason,
+    type ModelInput,
+} from "../../../shared/model-resolution";
 import { getSdkContextLimit } from "../../../shared/models-dev-cache";
 import { isRecord } from "../../../shared/record-type-guard";
 import { sanitizeDiagnosticText } from "../../../shared/redaction";
@@ -663,11 +666,18 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
             return `${config.task} incomplete: ${remaining} remain (was ${backlogAtStart.pending} at run start; processed ${processed} this run)`;
         };
         const migrationRequired = projectNeedsSingleStoreMigration(db, projectIdentity);
+        // A task whose configured model cannot be dispatched records a skip before
+        // any module route, parent lookup or model call.
+        const modelSkipReason = config.modelChainUnavailable
+            ? "Pi model chain is empty (no configured model resolves in Pi)"
+            : config.malformedModelConfigKey
+              ? formatMalformedPrimarySkipReason(config.malformedModelConfigKey)
+              : undefined;
         let moduleRoute: Awaited<ReturnType<typeof resolveDreamerModuleRoute>>;
         if (
             !checkoutSkipReason &&
             !migrationRequired &&
-            !config.modelChainUnavailable &&
+            !modelSkipReason &&
             (config.task === "curate" ||
                 config.task === "map-memories" ||
                 config.task === "compress-cues" ||
@@ -690,7 +700,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
             }
         }
         const parent =
-            checkoutSkipReason || migrationRequired || config.modelChainUnavailable
+            checkoutSkipReason || migrationRequired || modelSkipReason
                 ? deps.parentSessionId
                 : await resolveParentSessionId(deadline);
         deps.manualShutdown?.throwIfAborted();
@@ -864,8 +874,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 return { status: "skipped", detail: reason };
             };
             if (checkoutSkipReason) return skip(checkoutSkipReason);
-            if (config.modelChainUnavailable)
-                return skip("Pi model chain is empty (no configured model resolves in Pi)");
+            if (modelSkipReason) return skip(modelSkipReason);
             if (migrationRequired) return skip(renderSingleStoreMigrationRequiredRefusal());
             // A visible host must not create a background root. Skip the whole
             // scheduled task before opening batches or advancing task cursors;

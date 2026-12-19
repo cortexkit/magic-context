@@ -99,6 +99,8 @@ import { shapeV1HiddenMessage } from "./shared/hidden-zen-read";
 import { setKeepSubagents } from "./shared/keep-subagents";
 import { flushLogger, log } from "./shared/logger";
 import {
+    findMalformedModelReferences,
+    formatMalformedModelReference,
     resolveHistorianAgentOverrides,
     resolveHistorianModel,
     resolveOpenCodeAgentOverrides,
@@ -188,6 +190,16 @@ const server: Plugin = async (ctx) => {
         pluginConfig.configWarnings = [
             ...configMigrationWarnings,
             ...(pluginConfig.configWarnings ?? []),
+        ];
+    }
+    // A model setting without a provider joins the startup config banner, so the
+    // user sees which key to fix instead of a historian or dreamer quietly
+    // running on another model.
+    const malformedModels = findMalformedModelReferences(pluginConfig, "opencode");
+    if (malformedModels.length > 0) {
+        pluginConfig.configWarnings = [
+            ...(pluginConfig.configWarnings ?? []),
+            ...malformedModels.map(formatMalformedModelReference),
         ];
     }
     // Apply process-wide storage policy and SQLite tuning before the first

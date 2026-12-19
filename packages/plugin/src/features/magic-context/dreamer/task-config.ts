@@ -35,6 +35,9 @@ export function buildDreamTaskRuntimeConfigs(
             fallbackModels: resolved.fallbacks,
             modelConfigKey:
                 resolved.primary?.sourceConfigKey ?? resolved.fallbacks[0]?.sourceConfigKey,
+            ...(resolved.malformedPrimaryKey
+                ? { malformedModelConfigKey: resolved.malformedPrimaryKey }
+                : {}),
             thinkingLevel:
                 harness === "pi"
                     ? (resolved.primary?.qualifier as DreamTaskRuntimeConfig["thinkingLevel"])

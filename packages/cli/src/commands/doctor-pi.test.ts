@@ -1628,6 +1628,55 @@ describe("Pi doctor", () => {
         expect(output).not.toContain("dreamer task verify");
     });
 
+    it("fails each model setting that lacks a provider, naming the key but not the value", async () => {
+        const root = makeTempRoot();
+        const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+        const agentDir = setEnv(root, cwd);
+        writeHealthyFiles(agentDir, cwd);
+        writeFileSync(
+            join(root, ".config", "cortexkit", "magic-context.jsonc"),
+            JSON.stringify({
+                embedding: { provider: "local" },
+                historian: {
+                    pi: {
+                        model: "gpt-5-secret",
+                        fallback_models: ["ollama-cloud/deepseek-v4.1-flash", "/nope"],
+                    },
+                },
+                dreamer: {
+                    pi: {
+                        model: "ollama-cloud/deepseek-v4.1-flash",
+                        tasks: { curate: { model: "ollama-cloud/" } },
+                    },
+                },
+            }),
+        );
+        const prompts = new MockPrompts();
+        const options = baseOptions(root, cwd, prompts);
+        options.deps = {
+            ...options.deps,
+            listPiModels: () => ["ollama-cloud/deepseek-v4.1-flash"],
+        };
+
+        const code = await runDoctor(options);
+
+        expect(code).toBe(1);
+        const output = prompts.messages.join("\n");
+        const format =
+            'is not a "provider/model" reference: write it as a provider id, a slash, then the model id.';
+        expect(output).toContain(
+            `FAIL historian.pi.model ${format} Until it is fixed the historian ignores it, so it may run on a fallback model, on the session's model, or not at all.`,
+        );
+        expect(output).toContain(
+            `FAIL historian.pi.fallback_models[1] ${format} This fallback entry is ignored.`,
+        );
+        expect(output).toContain(
+            `FAIL dreamer.pi.tasks.curate.model ${format} Until it is fixed the curate dreamer task is skipped.`,
+        );
+        expect(output).not.toContain("dreamer.pi.model");
+        expect(output).not.toContain("gpt-5-secret");
+    });
+
     it("reports the historian chain that resolves in Pi's model list", async () => {
         const root = makeTempRoot();
         const cwd = makeTempRoot("mc-pi-doctor-cwd-");

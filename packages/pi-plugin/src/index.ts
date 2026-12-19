@@ -122,6 +122,8 @@ import {
 	sessionLog,
 } from "@magic-context/core/shared/logger";
 import {
+	findMalformedModelReferences,
+	formatMalformedModelReferencesNotice,
 	type ModelInput,
 	resolveHistorianModel,
 } from "@magic-context/core/shared/model-resolution";
@@ -1686,11 +1688,14 @@ async function startPiMagicContextRuntime(
 		project: ResolvedPiProjectDeps,
 	): void {
 		const registry = ctx.modelRegistry;
-		if (!registry) return;
 		try {
 			const live = liveReaderFor(project.projectDir, project.config).poll();
-			modelChainsCheckedGeneration.set(project.projectDir, live.generation);
 			const checked = historianRunConfig(project.config, live.effective);
+			// A model setting without a provider is a config error, not a registry
+			// miss, so it is reported without waiting for the catalogue.
+			reportMalformedPiModelReferences(ctx, checked);
+			if (!registry) return;
+			modelChainsCheckedGeneration.set(project.projectDir, live.generation);
 			const historian = resolveHistorianFromConfig(
 				checked,
 				PI_HARNESS_KIND,
@@ -1770,6 +1775,28 @@ async function startPiMagicContextRuntime(
 			}
 		} catch (err) {
 			warn("model chain check failed:", err);
+		}
+	}
+	/**
+	 * Warn once per process for each distinct set of historian or dreamer model
+	 * settings that lack a provider. Pi shows it through `ui.notify`; a session
+	 * without UI (print or RPC mode) only gets the log line.
+	 */
+	function reportMalformedPiModelReferences(
+		ctx: PiModelChainReportContext,
+		config: MagicContextConfig,
+	): void {
+		const malformed = findMalformedModelReferences(config, PI_HARNESS_KIND);
+		if (malformed.length === 0) return;
+		const notice = formatMalformedModelReferencesNotice(malformed);
+		if (!loggedPiModelChainLines.has(notice)) {
+			loggedPiModelChainLines.add(notice);
+			warn(notice);
+		}
+		if (notifiedPiModelChainKeys.has(notice)) return;
+		if (ctx.hasUI && typeof ctx.ui?.notify === "function") {
+			notifiedPiModelChainKeys.add(notice);
+			ctx.ui.notify(notice, "warning");
 		}
 	}
 	/**

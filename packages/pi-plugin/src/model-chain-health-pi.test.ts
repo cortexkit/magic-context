@@ -882,4 +882,70 @@ describe("Pi extension reports an empty historian chain at session start", () =>
 		]);
 		expect(notify).toHaveBeenCalledTimes(0);
 	}, 20_000);
+
+	it("notifies a model setting without a provider once, and again after a reload changes it", async () => {
+		const root = isolatedConfig({
+			historian: {
+				pi: {
+					model: "gpt-secret",
+					fallback_models: ["ollama-cloud/deepseek-v4.1-flash"],
+				},
+			},
+			dreamer: { disable: true },
+		});
+		spyOn(loggerModule, "log").mockImplementation(() => undefined);
+		dreamerTest.setStartDreamScheduleTimerFactory(async () => () => {});
+
+		const runtime = createPi();
+		await magicContextPiExtension(runtime.pi);
+		const notify = mock((_message: string, _level?: string) => undefined);
+		const ctx = {
+			cwd: root,
+			hasUI: true,
+			modelRegistry: registry(),
+			sessionManager: { getSessionId: () => "ses-malformed" },
+			ui: { notify, setStatus: () => undefined },
+		};
+		await runtime.emit("session_start", ctx);
+		await runtime.emit("session_start", ctx);
+		await runtime.agentTurn(ctx);
+
+		expect(notify).toHaveBeenCalledTimes(1);
+		expect(notify.mock.calls[0]).toEqual([
+			[
+				'⚠️ Magic Context: A model setting in magic-context.jsonc is not "provider/model".',
+				`  historian.pi.model is not a "provider/model" reference: write it as a provider id, a slash, then the model id. Until it is fixed the historian ignores it, so it may run on a fallback model, on the session's model, or not at all.`,
+			].join("\n"),
+			"warning",
+		]);
+
+		// A reload adds a dreamer task override without a provider.
+		writeFileSync(
+			join(root, "config", "cortexkit", "magic-context.jsonc"),
+			JSON.stringify({
+				historian: {
+					pi: { model: "ollama-cloud/deepseek-v4.1-flash" },
+				},
+				dreamer: {
+					pi: {
+						model: "ollama-cloud/deepseek-v4.1-flash",
+						tasks: { curate: { model: "ollama-cloud/" } },
+					},
+				},
+			}),
+		);
+		await runtime.agentTurn(ctx);
+		// Pi's registry notice for the now-empty curate chain may also arrive;
+		// the format notice is the one with the config key.
+		const later = notify.mock.calls.slice(1).map(([message]) => message);
+		expect(
+			later.filter((message) =>
+				message.includes("dreamer.pi.tasks.curate.model is not a"),
+			),
+		).toHaveLength(1);
+		expect(
+			later.some((message) => message.includes("historian.pi.model")),
+		).toBe(false);
+		expect(notify.mock.calls.join("\n")).not.toContain("gpt-secret");
+	}, 20_000);
 });
