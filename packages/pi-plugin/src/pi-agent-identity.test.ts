@@ -345,6 +345,9 @@ it("does not add SQL to an ordinary primary session's writer admission", async (
 		expect(admission).toEqual([
 			"BEGIN IMMEDIATE",
 			expect.stringContaining("INSERT INTO context_privilege_state"),
+			expect.stringMatching(
+				/^SELECT .* FROM session_meta WHERE session_id = \?$/s,
+			),
 			"UPDATE context_privilege_state SET enabled = 0 WHERE id = 1",
 			"COMMIT",
 		]);
