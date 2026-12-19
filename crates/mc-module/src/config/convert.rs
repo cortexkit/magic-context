@@ -638,10 +638,8 @@ impl Converter {
                             "{projects_at}: not a list of project ids, so the dreamer ran for no project; now no project is switched on"
                         ));
                     }
-                    self.edits.push(Edit::set(
-                        child(at, "maintenance_default"),
-                        json!("listed"),
-                    ));
+                    self.edits
+                        .push(Edit::set(child(at, "maintenance_default"), json!("listed")));
                     for id in listed.into_iter().flatten() {
                         if project_key(&id) {
                             self.edits.push(Edit::set(

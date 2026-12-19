@@ -455,11 +455,7 @@ impl Maintenance {
         let mut on = BTreeSet::new();
         let mut excluded = BTreeSet::new();
         let mut branches = HashMap::new();
-        for (project, entry) in entries
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-        {
+        for (project, entry) in entries.and_then(Value::as_object).into_iter().flatten() {
             let id = project.trim().to_owned();
             match entry.get("maintenance").map(Value::as_str) {
                 None | Some(Some("follow")) if entry.is_object() => {}
@@ -981,7 +977,9 @@ fn setting_notes(value: &Value, user: bool) -> Vec<String> {
 /// and the older ones they replace: only the per-project keys are read
 /// ([`Maintenance`]).
 fn superseded_project_keys(value: &Value) -> Option<String> {
-    let dreamer = value.get("dreamer").filter(|dreamer| uses_project_settings(dreamer))?;
+    let dreamer = value
+        .get("dreamer")
+        .filter(|dreamer| uses_project_settings(dreamer))?;
     let older: Vec<_> = ["projects", "branches"]
         .into_iter()
         .filter(|key| dreamer.get(key).is_some())

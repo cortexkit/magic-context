@@ -237,8 +237,8 @@ fn each_reshape_converts_as_the_design_table_says() {
             }}}),
         ),
         (
-            json!({"dreamer": {"projects": {"kind": "all"}, "branches": {"pj-16a17c32f5e0199b": [" mode3-clean ", ""]}}}),
-            json!({"dreamer": {"project_settings": {"pj-16a17c32f5e0199b": {"branches": ["mode3-clean"]}}}}),
+            json!({"dreamer": {"projects": {"kind": "all"}, "branches": {"pj-16a17c32f5e0199b": [" release/1.x ", ""]}}}),
+            json!({"dreamer": {"project_settings": {"pj-16a17c32f5e0199b": {"branches": ["release/1.x"]}}}}),
         ),
         (
             json!({"dreamer":{"tasks":{"keeper":{"projects":[" git:abc ", "dir:def"]}}}}),
@@ -562,7 +562,9 @@ fn dreamer_branches_move_into_each_projects_settings() {
         "{notes:?}"
     );
     assert!(
-        notes.iter().any(|note| note.starts_with("/dreamer/branches/pj-a: not a project id")),
+        notes
+            .iter()
+            .any(|note| note.starts_with("/dreamer/branches/pj-a: not a project id")),
         "{notes:?}"
     );
     let (converted, _) = convert(&json!({"dreamer": {"branches": ["master"]}}));
@@ -608,10 +610,12 @@ fn every_schema_default_survives_conversion() {
 
 /// This computer's real `dreamer.projects` and `dreamer.branches`: after the
 /// conversion the same six projects get maintenance, no other project does,
-/// Magic Context's project still has `mode3-clean` as another live branch,
+/// Magic Context's project still has its other live branch,
 /// and the daemon accepts the result.
 #[test]
 fn the_live_project_list_and_branches_keep_their_meaning() {
+    /// The other live branch Magic Context's project names on this computer.
+    const LIVE_BRANCH: &str = "mode3-clean";
     const LISTED: [&str; 6] = [
         "pj-16a17c32f5e0199b",
         "pj-5e35d7b9a79f35ee",
@@ -621,7 +625,7 @@ fn the_live_project_list_and_branches_keep_their_meaning() {
         "pj-2c8308f3a2200d3b",
     ];
     let file = json!({"dreamer": {
-        "branches": {"pj-16a17c32f5e0199b": ["mode3-clean"]},
+        "branches": {"pj-16a17c32f5e0199b": [LIVE_BRANCH]},
         "projects": {"kind": "listed", "projects": LISTED}
     }});
     let read = |file: &Value| {
@@ -634,7 +638,7 @@ fn the_live_project_list_and_branches_keep_their_meaning() {
         json!({"dreamer": {
             "maintenance_default": "listed",
             "project_settings": {
-                "pj-16a17c32f5e0199b": {"maintenance": "on", "branches": ["mode3-clean"]},
+                "pj-16a17c32f5e0199b": {"maintenance": "on", "branches": [LIVE_BRANCH]},
                 "pj-5e35d7b9a79f35ee": {"maintenance": "on"},
                 "pj-c0f9035834e111ec": {"maintenance": "on"},
                 "pj-5a080e1ad8e37500": {"maintenance": "on"},
@@ -650,16 +654,22 @@ fn the_live_project_list_and_branches_keep_their_meaning() {
         let expected = project != unlisted;
         assert_eq!(before.runs_for(project), expected, "before: {project}");
         assert_eq!(after.runs_for(project), expected, "after: {project}");
-        assert_eq!(after.keeper_runs_for(project), expected, "keeper: {project}");
+        assert_eq!(
+            after.keeper_runs_for(project),
+            expected,
+            "keeper: {project}"
+        );
     }
     assert_eq!(before.branches, after.branches);
     assert_eq!(
         after.branches["pj-16a17c32f5e0199b"],
-        vec!["mode3-clean".to_owned()]
+        vec![LIVE_BRANCH.to_owned()]
     );
     for pointer in ["/dreamer/projects", "/dreamer/branches"] {
         assert!(
-            notes.iter().any(|note| note.starts_with(&format!("{pointer}: "))),
+            notes
+                .iter()
+                .any(|note| note.starts_with(&format!("{pointer}: "))),
             "{pointer}: {notes:?}"
         );
     }

@@ -1062,7 +1062,11 @@ fn each_projects_maintenance_choice_under_both_defaults() {
             (UNSET, follows),
             (OTHER, follows),
         ] {
-            assert_eq!(settings.runs_for(project), expected, "{default:?}: {project}");
+            assert_eq!(
+                settings.runs_for(project),
+                expected,
+                "{default:?}: {project}"
+            );
         }
         assert_eq!(
             settings.branches,

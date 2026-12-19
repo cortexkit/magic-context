@@ -1655,9 +1655,10 @@ fn the_per_project_maintenance_settings_are_pinned() {
         for maintenance in ["follow", "on", "off"] {
             let settings = json!({"dreamer": {
                 "maintenance_default": default,
-                "project_settings": {(project): {"maintenance": maintenance, "branches": ["mode3-clean"]}}
+                "project_settings": {(project): {"maintenance": maintenance, "branches": ["release/1.x"]}}
             }});
-            let view = review(settings.clone()).unwrap_or_else(|refusal| panic!("{settings}: {refusal}"));
+            let view =
+                review(settings.clone()).unwrap_or_else(|refusal| panic!("{settings}: {refusal}"));
             assert_eq!(view.effective["dreamer"]["maintenance_default"], default);
             assert_eq!(
                 view.effective["dreamer"]["project_settings"],

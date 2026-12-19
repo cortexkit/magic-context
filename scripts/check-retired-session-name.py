@@ -72,6 +72,8 @@ def allow_list():
            ("src/memory_changed_tests.rs", 1))
     module("The verification fixture names the historical branch literally.",
            f"{OLD}-clean", ("src/dreamer/tasks/verify/lines_tests.rs", 5))
+    module("The converter test uses this Mac's real branch setting.",
+           f"{OLD}-clean", ("src/config/convert_tests.rs", 1))
     allow("The release script must match the literal branch accepted by the tag workflow.",
           f"{OLD}-clean", ("scripts/cut-ck-mc-release.sh", 1))
 
