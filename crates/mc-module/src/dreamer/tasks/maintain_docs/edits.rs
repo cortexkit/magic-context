@@ -34,30 +34,41 @@ use crate::dreamer::dropped::{Dropped, Kind};
 /// The actions a change may take.
 const ACTIONS: [&str; 3] = ["replace", "remove", "add"];
 
-/// The JSON array of an answer: the whole reply, or the first code fence's
-/// content, or the reply from its first `[` to its last `]`. A reply with no
-/// array is refused; an empty array is an answer.
+/// The one JSON array of an answer, wherever it stands in the reply: alone,
+/// in a code fence, or among prose. An empty array is an answer.
+///
+/// The reply is read from each `[` in turn as JSON; an array found there is
+/// taken whole, and the reading goes on after its end, so the arrays inside
+/// it and any code fences in its text don't count. A `[` that starts no JSON
+/// (a bracket in prose) is passed over. The reply is refused when it holds
+/// no array, more than one, or a `[{` that starts no readable JSON: a
+/// malformed answer, whose inner arrays must not be taken for it.
 pub(crate) fn parse_answer(reply: &str) -> Result<Vec<Value>, String> {
-    let fenced = reply.find("```").and_then(|open| {
-        let after = &reply[open + 3..];
-        let body = after
-            .find('\n')
-            .filter(|end| !after[..*end].contains('['))
-            .map_or(after, |end| &after[end + 1..]);
-        body.find("```").map(|close| &body[..close])
-    });
-    let brackets = match (reply.find('['), reply.rfind(']')) {
-        (Some(start), Some(end)) if start <= end => Some(&reply[start..=end]),
-        _ => None,
-    };
-    [Some(reply), fenced, brackets]
-        .into_iter()
-        .flatten()
-        .find_map(|text| match serde_json::from_str::<Value>(text.trim()) {
-            Ok(Value::Array(changes)) => Some(changes),
-            _ => None,
-        })
-        .ok_or_else(|| "the reply holds no JSON array of section changes".into())
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = reply[from..].find('[') {
+        let start = from + offset;
+        let mut values = serde_json::Deserializer::from_str(&reply[start..]).into_iter::<Value>();
+        match values.next() {
+            Some(Ok(Value::Array(changes))) => {
+                found.push(changes);
+                from = start + values.byte_offset();
+            }
+            Some(Err(error)) if reply[start + 1..].trim_start().starts_with('{') => {
+                return Err(format!(
+                    "the reply's JSON array of section changes can't be read: {error}"
+                ));
+            }
+            _ => from = start + 1,
+        }
+    }
+    match found.len() {
+        0 => Err("the reply holds no JSON array of section changes".into()),
+        1 => Ok(found.remove(0)),
+        count => Err(format!(
+            "the reply holds {count} JSON arrays, not one array of section changes"
+        )),
+    }
 }
 
 /// One section of a document: its heading line and its line range.

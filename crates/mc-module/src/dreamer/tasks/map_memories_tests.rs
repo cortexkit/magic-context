@@ -1245,13 +1245,18 @@ async fn retry_a_step_capped_child_records_when_and_what_it_tried() {
 async fn an_invalid_final_reply_records_the_attempt_but_still_fails_the_run() {
     let ran = through_engine(
         store(&[row(1), row(2)]),
-        &[Ends::Reply("I did not return a mappings manifest.")],
+        &[
+            Ends::Reply("I did not return a mappings manifest."),
+            // The one request for the manifest alone gets none either.
+            Ends::Reply("Still no manifest."),
+        ],
         &Settings::default(),
     )
     .await;
 
     assert_eq!(ran.run.0, "failed");
     assert!(ran.record().0.unwrap().contains("the reply can't be used"));
+    assert_eq!(ran.client.sends.lock().unwrap().len(), 2);
     assert!(ran.mapped(1).is_empty());
     assert!(attempt_metadata(&ran.db, 1)["dreamerMappingAttempt"].is_object());
     assert!(

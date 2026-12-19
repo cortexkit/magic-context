@@ -1033,8 +1033,8 @@ async fn an_account_wait_still_stops_verification_before_later_batches() {
 
 /// The engine runs `verify-broad` end to end: each memory goes alone to a
 /// runner that takes plans, with AFT's reader tools; a final message without
-/// a complete manifest fails that model, and the next model's manifest is
-/// applied.
+/// a complete manifest, asked once more for the manifest alone and still
+/// without one, fails that model, and the next model's manifest is applied.
 #[tokio::test]
 async fn a_broad_run_goes_through_the_engine_and_writes_what_the_reply_decides() {
     let fixture = live_and_gone(&[
@@ -1046,6 +1046,7 @@ async fn a_broad_run_goes_through_the_engine_and_writes_what_the_reply_decides()
         &[
             // Memory 2 goes first, its code name gone.
             Ends::Reply("I checked it; it holds."),
+            Ends::Reply("It still holds."),
             Ends::Reply(ARCHIVE_2),
             Ends::Reply(
                 "<verify>\n<verified id=\"1\" files=\"src/live.rs\" cites=\"src/live.rs:1-1\"/>\n</verify>",
@@ -1060,15 +1061,21 @@ async fn a_broad_run_goes_through_the_engine_and_writes_what_the_reply_decides()
         ("swe:verify-broad", "applied", 2, 2)
     );
     let children: Vec<String> = ran.sent().into_iter().map(|(child, _)| child).collect();
-    // The first model's reply about memory 2 was refused; memory 1 had a
-    // child of its own.
+    // The first model's replies about memory 2 were refused, the second in
+    // the same child; memory 1 had a child of its own.
     assert_eq!(
         children,
-        ["mc-dream:1.0:0.0", "mc-dream:1.0:1.0", "mc-dream:1.1:0.0"]
+        [
+            "mc-dream:1.0:0.0",
+            "mc-dream:1.0:0.0",
+            "mc-dream:1.0:1.0",
+            "mc-dream:1.1:0.0"
+        ]
     );
     {
         let sends = ran.client.sends.lock().unwrap();
-        let (child, request) = &sends[1];
+        assert_eq!(sends[1].1.send_id, "mc-dream:1.0:0.0:reformat");
+        let (child, request) = &sends[2];
         assert_eq!(child.project_root.as_deref(), Some(ran.root.as_str()));
         let plan = request.plan.as_ref().expect("a plan");
         assert_eq!(

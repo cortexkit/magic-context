@@ -64,6 +64,48 @@ fn an_answer_is_one_json_array_alone_fenced_or_in_text() {
 }
 
 #[test]
+fn one_array_is_found_among_bracketed_prose_or_in_a_fence_whose_text_holds_a_fence() {
+    let changes = json!([{"file": "STRUCTURE.md", "text": "## Layout\n```\nsrc/\n```\n[link](x)"}]);
+    for reply in [
+        format!("I read [STRUCTURE.md] first.\n{changes}\nSee [ARCHITECTURE.md]."),
+        format!("Here is the answer:\n```json\n{changes}\n```\nThat is all [done]."),
+        format!("```\n{changes:#}\n```"),
+        "Nothing changes [both checked]:\n```json\n[]\n```".to_owned(),
+    ] {
+        let answer = parse_answer(&reply).unwrap_or_else(|error| panic!("{reply}: {error}"));
+        if reply.contains("[]") {
+            assert!(answer.is_empty(), "{reply}");
+        } else {
+            assert_eq!(answer, *changes.as_array().unwrap(), "{reply}");
+        }
+    }
+}
+
+#[test]
+fn two_arrays_or_a_malformed_array_are_refused() {
+    let changes = json!([{"file": "ARCHITECTURE.md"}]);
+    for reply in [
+        format!("{changes}\nor else []"),
+        format!("```json\n[]\n```\n```json\n{changes}\n```"),
+    ] {
+        assert_eq!(
+            parse_answer(&reply).unwrap_err(),
+            "the reply holds 2 JSON arrays, not one array of section changes",
+            "{reply}"
+        );
+    }
+    // An invalid escape spoils the answer; the `[]` quoted in its text must
+    // not be taken for an empty answer.
+    let error =
+        parse_answer(r#"[{"file": "STRUCTURE.md", "text": "a \_ b, and `[]` means none"}]"#)
+            .unwrap_err();
+    assert!(
+        error.starts_with("the reply's JSON array of section changes can't be read: "),
+        "{error}"
+    );
+}
+
+#[test]
 fn sections_run_to_the_next_same_or_higher_heading_and_skip_fenced_lines() {
     let text = "intro\n# A\none\n```\n# not a heading\n```\n## B\ntwo\n### C\n## D\n# E\n";
     let found = sections(text);

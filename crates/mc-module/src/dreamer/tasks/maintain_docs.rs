@@ -61,6 +61,10 @@ pub(crate) const KIND: &str = "maintain-docs";
 pub(crate) const INPUT_FRAME: &str = "dreamer/maintain-docs.input";
 /// The action a task declaration names proposing a change by.
 const ACTION: &str = "propose-doc-change";
+/// What a child whose completed reply holds no usable answer is told, once,
+/// after why the reply can't be read ([`TaskInput::reformat`]).
+pub(crate) const REFORMAT: &str =
+    "Reply with only the JSON array of section changes, `[]` when nothing changes, and nothing else.";
 /// The documents' budget together, in the module's tokens.
 pub(crate) const BUDGET: u64 = crate::project_docs::DOCS_BUDGET_TOKENS;
 
@@ -657,6 +661,10 @@ impl TaskInput for DocsBatch {
 
     fn accepts(&self, reply: &str) -> Result<(), String> {
         edits::parse_answer(reply).map(drop)
+    }
+
+    fn reformat(&self) -> Option<&'static str> {
+        Some(REFORMAT)
     }
 }
 

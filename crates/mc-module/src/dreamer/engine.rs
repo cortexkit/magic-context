@@ -3279,3 +3279,7 @@ mod retire_tests;
 #[cfg(test)]
 #[path = "engine_roots_tests.rs"]
 mod roots_tests;
+
+#[cfg(test)]
+#[path = "engine_docs_reformat_tests.rs"]
+mod docs_reformat_tests;

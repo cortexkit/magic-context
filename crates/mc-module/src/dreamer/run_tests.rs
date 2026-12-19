@@ -27,6 +27,8 @@ use cortexkit_role_llm_runner::tool_calls::{ToolCallsPage, ToolCallsRequest};
 pub(crate) mod dispatch_fence;
 #[path = "run_error_policy_tests.rs"]
 mod run_error_policy_tests;
+#[path = "run_reformat_tests.rs"]
+mod run_reformat_tests;
 
 /// How the runner ends one run.
 #[derive(Clone)]

@@ -18,7 +18,11 @@
 //! reaches it is sent the task's finalize message ([`StepCap::finalize`]) in
 //! the same child, and that reply is the
 //! run's answer. When it can't be used, the run is skipped
-//! ([`TaskError::Skipped`]) instead of trying another model.
+//! ([`TaskError::Skipped`]) instead of trying another model. A code-reading
+//! run that completes with a reply its task can't use is asked once, in the
+//! same child and for one step, to answer again in the task's format
+//! ([`TaskInput::reformat`]); only when that reply can't be used either does
+//! the model fail.
 //!
 //! The task's input is built after the model is chosen, so it can fit the
 //! model's window. A transient provider error retries twice on the same
@@ -66,6 +70,10 @@ pub const STEP_CAP: u64 = 12;
 const FINALIZE_STEPS: u64 = 1;
 /// A batch can ask for no more than two repairs of an accepted reply.
 const MAX_REPAIRS: usize = 2;
+/// How many characters of each unusable reply a failed format request
+/// quotes in its error, so the batch's recorded error shows what the model
+/// answered.
+const REPLY_HEAD_CHARS: usize = 300;
 
 /// How a task's child runs are capped ([`TaskInput::step_cap`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +110,14 @@ pub trait TaskInput: Sync {
     /// any reply the task can't use. Only a task that reads code takes more
     /// than one step.
     fn step_cap(&self) -> Option<StepCap> {
+        None
+    }
+    /// The task's answer format, restated for a code-reading child whose
+    /// completed reply the task can't use. That child is asked once more,
+    /// in the same conversation and for one step, to answer in this format
+    /// ([`reformat_message`]), and that reply is read instead. `None` asks
+    /// nothing, and the reply fails its model as it is.
+    fn reformat(&self) -> Option<&'static str> {
         None
     }
 }
@@ -1020,76 +1036,158 @@ async fn run_inner<C: RunnerClient + Router>(
                         request_specific: false,
                     });
                 }
-                Ok((mut reply, run_id)) => match task.accepts(&reply.text) {
-                    Ok(()) => {
-                        for turn in 1..=MAX_REPAIRS {
-                            let Some(repair) = task.repair(&reply.text) else {
-                                break;
-                            };
-                            if budget_spent(job.remaining_tokens, batch_usage(usage)) {
-                                report(Outcome::Failed, &reports).await;
-                                return Err(TaskError::BudgetStopped(batch_usage(usage)));
-                            }
-                            let repair_id = format!("{send_id}:repair:{turn}");
-                            let mut spent = None;
-                            let repaired = continue_child(
-                                client,
-                                repair.prompt(),
-                                &child,
-                                &repair_id,
-                                &how,
-                                &mut spent,
-                                fence.clone(),
-                            )
-                            .await;
-                            retain_usage(&mut usage, &mut reports, repair_id, spent);
-                            match repaired {
-                                Ok(ended) => {
-                                    reply.steps = reply
-                                        .steps
-                                        .zip(ended.reply.steps)
-                                        .map(|(before, after)| before + after);
-                                    if let Some(text) = (!ended.step_capped
-                                        && !ended.reply.length_capped)
-                                        .then(|| repair.merge(&ended.reply.text))
-                                        .flatten()
-                                    {
-                                        reply.text = text;
-                                    }
-                                }
-                                Err(SummaryError::PackChanged) => {
-                                    report(Outcome::Cancelled, &reports).await;
-                                    return Err(TaskError::PackChanged(batch_usage(usage)));
-                                }
-                                // The original answer is still usable. Don't reroute the
-                                // whole batch or charge another attempt after a failed send.
-                                Err(_) => break,
-                            }
-                        }
-                        let has_tool_result = job.demand.kind
-                            == super::tasks::refresh_primers::KIND
-                            && tool_evidence::confirmed(client, &child, &run_id, deadline).await;
-                        break Ok(TaskReply {
-                            text: reply.text,
-                            model: model.clone(),
-                            runner: answer.runner.module.clone(),
-                            child: child.session.session,
-                            usage,
-                            steps: reply.steps,
-                            has_tool_result,
-                        });
-                    }
-                    Err(problem) => {
-                        unusable_reply = true;
-                        break Err(AttemptError::Failed {
-                            error: format!(
+                Ok((mut reply, run_id)) => {
+                    let usable = match task.accepts(&reply.text) {
+                        Ok(()) => Ok(()),
+                        Err(problem) => {
+                            let unusable = format!(
                                 "the reply can't be used: {problem} (child {})",
                                 child.session.session
-                            ),
-                            request_specific: false,
-                        });
+                            );
+                            match task.reformat().filter(|_| job.demand.reads_code) {
+                                None => Err(unusable),
+                                Some(format) => {
+                                    // A long run of tool reads can end in prose,
+                                    // or in an answer wrapped in more than the
+                                    // task reads. Ask once, without more reads,
+                                    // for the answer alone before failing the
+                                    // model.
+                                    if budget_spent(job.remaining_tokens, batch_usage(usage)) {
+                                        report(Outcome::Failed, &reports).await;
+                                        return Err(TaskError::BudgetStopped(batch_usage(usage)));
+                                    }
+                                    let reformat_id = format!("{send_id}:reformat");
+                                    let mut spent = None;
+                                    let answered = continue_child(
+                                        client,
+                                        &reformat_message(&problem, format),
+                                        &child,
+                                        &reformat_id,
+                                        &how,
+                                        &mut spent,
+                                        fence.clone(),
+                                    )
+                                    .await;
+                                    retain_usage(&mut usage, &mut reports, reformat_id, spent);
+                                    let again = match answered {
+                                        Ok(ended) => {
+                                            reply.steps = reply
+                                                .steps
+                                                .zip(ended.reply.steps)
+                                                .map(|(before, after)| before + after);
+                                            let usable = if ended.step_capped {
+                                                Err("it asked for another read instead of answering"
+                                                .to_owned())
+                                            } else if ended.reply.length_capped {
+                                                Err("the reply hit its output limit".to_owned())
+                                            } else {
+                                                task.accepts(&ended.reply.text)
+                                            };
+                                            let text = ended.reply.text;
+                                            match usable {
+                                                Ok(()) => Ok(text),
+                                                Err(problem) => Err((problem, text)),
+                                            }
+                                        }
+                                        Err(
+                                            SummaryError::AccountWait(wait)
+                                            | SummaryError::NeverRan(wait),
+                                        ) => {
+                                            break Err(AttemptError::Wait(wait));
+                                        }
+                                        Err(SummaryError::PackChanged) => {
+                                            report(Outcome::Cancelled, &reports).await;
+                                            return Err(TaskError::PackChanged(batch_usage(usage)));
+                                        }
+                                        Err(error) => Err((
+                                            format!("the send failed: {error}"),
+                                            String::new(),
+                                        )),
+                                    };
+                                    match again {
+                                    Ok(text) => {
+                                        reply.text = text;
+                                        Ok(())
+                                    }
+                                    Err((problem, text)) => Err(format!(
+                                        "{unusable}; asked once more for the answer alone, it still can't be used: {problem}; the first reply began {}; the second began {}",
+                                        reply_head(&reply.text),
+                                        reply_head(&text)
+                                    )),
+                                }
+                                }
+                            }
+                        }
+                    };
+                    match usable {
+                        Ok(()) => {
+                            for turn in 1..=MAX_REPAIRS {
+                                let Some(repair) = task.repair(&reply.text) else {
+                                    break;
+                                };
+                                if budget_spent(job.remaining_tokens, batch_usage(usage)) {
+                                    report(Outcome::Failed, &reports).await;
+                                    return Err(TaskError::BudgetStopped(batch_usage(usage)));
+                                }
+                                let repair_id = format!("{send_id}:repair:{turn}");
+                                let mut spent = None;
+                                let repaired = continue_child(
+                                    client,
+                                    repair.prompt(),
+                                    &child,
+                                    &repair_id,
+                                    &how,
+                                    &mut spent,
+                                    fence.clone(),
+                                )
+                                .await;
+                                retain_usage(&mut usage, &mut reports, repair_id, spent);
+                                match repaired {
+                                    Ok(ended) => {
+                                        reply.steps = reply
+                                            .steps
+                                            .zip(ended.reply.steps)
+                                            .map(|(before, after)| before + after);
+                                        if let Some(text) = (!ended.step_capped
+                                            && !ended.reply.length_capped)
+                                            .then(|| repair.merge(&ended.reply.text))
+                                            .flatten()
+                                        {
+                                            reply.text = text;
+                                        }
+                                    }
+                                    Err(SummaryError::PackChanged) => {
+                                        report(Outcome::Cancelled, &reports).await;
+                                        return Err(TaskError::PackChanged(batch_usage(usage)));
+                                    }
+                                    // The original answer is still usable. Don't reroute the
+                                    // whole batch or charge another attempt after a failed send.
+                                    Err(_) => break,
+                                }
+                            }
+                            let has_tool_result = job.demand.kind
+                                == super::tasks::refresh_primers::KIND
+                                && tool_evidence::confirmed(client, &child, &run_id, deadline)
+                                    .await;
+                            break Ok(TaskReply {
+                                text: reply.text,
+                                model: model.clone(),
+                                runner: answer.runner.module.clone(),
+                                child: child.session.session,
+                                usage,
+                                steps: reply.steps,
+                                has_tool_result,
+                            });
+                        }
+                        Err(error) => {
+                            unusable_reply = true;
+                            break Err(AttemptError::Failed {
+                                error,
+                                request_specific: false,
+                            });
+                        }
                     }
-                },
+                }
                 Err(SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait)) => {
                     break Err(AttemptError::Wait(wait));
                 }
@@ -1277,6 +1375,22 @@ async fn finalize<C: RunnerClient>(
             Err(format!("the send failed: {error}")),
         )),
     }
+}
+
+/// What a code-reading child whose completed reply its task can't use is
+/// sent, once: why that reply can't be read, then the task's answer format
+/// ([`TaskInput::reformat`]).
+pub(crate) fn reformat_message(problem: &str, format: &str) -> String {
+    format!("Your last message can't be read as your answer: {problem}. Don't read anything more. {format}")
+}
+
+/// The start of an unusable reply, quoted on one line, for a failed batch's
+/// error.
+fn reply_head(text: &str) -> String {
+    format!(
+        "{:?}",
+        text.chars().take(REPLY_HEAD_CHARS).collect::<String>()
+    )
 }
 
 /// Send one more turn without changing the child's system, tools or policy.

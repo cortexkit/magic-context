@@ -53,6 +53,9 @@ pub(crate) const MAX_ANSWER: usize = 20_000;
 const NO_ANSWER: &str = "none yet";
 /// What it shows when the summary the question last came up in is gone.
 const NO_ORIENTATION: &str = "none";
+/// What a child whose completed reply holds no usable answer is told, once,
+/// after why the reply can't be read ([`TaskInput::reformat`]).
+pub(crate) const REFORMAT: &str = "Reply with only the JSON object `{\"answer\": \"...\"}`, `{\"answer\": \"\"}` when you could not find the code, and nothing else.";
 /// The action a task declaration names writing an answer by.
 const ACTION: &str = "set-primer-answer";
 
@@ -518,6 +521,10 @@ impl TaskInput for RefreshBatch {
 
     fn accepts(&self, reply: &str) -> Result<(), String> {
         parse_answer(reply).map(drop)
+    }
+
+    fn reformat(&self) -> Option<&'static str> {
+        Some(REFORMAT)
     }
 }
 

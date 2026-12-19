@@ -118,6 +118,9 @@ const HISTORY_TIMEOUT: Duration = Duration::from_secs(30);
 /// manifest is the batch's answer.
 pub(crate) const FINALIZE: &str =
     "Stop reading now. Answer with what you have verified; mark anything you could not check as SKIP.";
+/// What a child whose completed reply holds no usable manifest is told,
+/// once, after why the reply can't be read ([`TaskInput::reformat`]).
+pub(crate) const REFORMAT: &str = "Reply with only one complete `<verify>` XML manifest, with a verdict for every memory, and nothing else.";
 /// One day, in milliseconds.
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// How long a memory a verify run decided without confirming it waits
@@ -1527,6 +1530,10 @@ impl TaskInput for VerifyBatch {
             steps: STEP_CAP,
             finalize: FINALIZE,
         })
+    }
+
+    fn reformat(&self) -> Option<&'static str> {
+        Some(REFORMAT)
     }
 }
 

@@ -91,6 +91,9 @@ pub(crate) const MAP_STEP_CAP: u64 = 4;
 /// What a child whose run reached [`MAP_STEP_CAP`] is sent, once; its
 /// reply's manifest is the batch's answer.
 pub(crate) const FINALIZE: &str = "Stop reading now. Answer with the mappings you have decided; leave any id you could not decide unmapped.";
+/// What a child whose completed reply holds no usable manifest is told,
+/// once, after why the reply can't be read ([`TaskInput::reformat`]).
+pub(crate) const REFORMAT: &str = "Reply with only one complete `<mappings>` XML manifest covering every memory you decided, and nothing else.";
 /// At most this many memories already marked file-independent are sent
 /// again in one run (see [`select`]).
 pub(crate) const MAX_REPAIRS: usize = 20;
@@ -1039,6 +1042,10 @@ impl TaskInput for MapBatch {
             steps: MAP_STEP_CAP,
             finalize: FINALIZE,
         })
+    }
+
+    fn reformat(&self) -> Option<&'static str> {
+        Some(REFORMAT)
     }
 }
 
