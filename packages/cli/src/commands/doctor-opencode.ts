@@ -76,6 +76,7 @@ import {
     type CollectDiagnosticsOptions,
     collectDiagnostics,
     type DiagnosticReport,
+    readOpenCodeStoreGeneration,
 } from "../lib/diagnostics-opencode";
 import {
     checkLocalEmbeddingRuntime,
@@ -92,8 +93,11 @@ import { migrateDreamerV2ForDoctor } from "../lib/migrate-dreamer-v2-doctor";
 import { migrateExperimentalPinKeyFilesForDoctor } from "../lib/migrate-experimental-doctor";
 import { detectOpenCodeInstallations } from "../lib/opencode-detect";
 import {
+    chooseOpenCodeHostGeneration,
+    describeOpenCodeHostChoice,
     describeOpenCodeInstallations,
     type OpenCodeInstallationReport,
+    openCodeVersionLabel,
     selectOpenCodeStoreHost,
 } from "../lib/opencode-helpers";
 import {
@@ -776,6 +780,17 @@ async function warnOutdatedBeforeIssue(
     return proceed;
 }
 
+/**
+ * Name the OpenCode host the report describes before the user picks a session,
+ * since the session list comes from that host's store.
+ */
+function logOpenCodeHostChoice(report: DiagnosticReport): void {
+    if (!report.openCodeHost) return;
+    log.info(
+        `OpenCode host: ${describeOpenCodeHostChoice(report.openCodeHost)}. Sessions and the plugin cache are read for this host; plugin logs are read for both OpenCode 2 and OpenCode 1.`,
+    );
+}
+
 export async function runIssueFlow(
     options: { reportPath?: string } = {},
     deps: IssueFlowDeps = { collectDiagnostics },
@@ -789,6 +804,7 @@ export async function runIssueFlow(
         await warnOutdatedBeforeIssue(freshness, { platform, interactive: false });
         try {
             const report = await deps.collectDiagnostics({ npmVersions: freshness.npmVersions });
+            logOpenCodeHostChoice(report);
             const bundled = await bundleIssueReport(
                 report,
                 "Generated non-interactively by `doctor --issue --report`.",
@@ -829,6 +845,7 @@ export async function runIssueFlow(
     try {
         const report = await deps.collectDiagnostics({ npmVersions: freshness.npmVersions });
         s.stop("Diagnostics collected");
+        logOpenCodeHostChoice(report);
 
         // Ask the user which session this issue relates to. Only show the
         // picker when there's more than one recent session — otherwise the
@@ -1384,21 +1401,27 @@ export async function runDoctor(
     }
     // Plugin registration follows the active (PATH) install; store checks follow the
     // OpenCode 2 CLI when one is installed beside an OpenCode 1 that PATH resolves
-    // first, because that is the host converting and serving the store.
+    // first, because that is the host converting and serving the store. With no
+    // CLI version to go by (OpenCode Desktop), the store on disk decides; the
+    // issue report uses the same rule.
     const storeHostSelection = selectOpenCodeStoreHost(
         installationReports,
         openCodeHostGenerationFromVersion,
     );
     const storeHost = storeHostSelection?.host ?? activeInstallation;
-    const storeGeneration = openCodeHostGenerationFromVersion(storeHost.version);
+    const storeChoice = await chooseOpenCodeHostGeneration(installationReports, () =>
+        readOpenCodeStoreGeneration(),
+    );
+    const storeGeneration = storeChoice.generation;
+    if (storeChoice.source !== "cli") {
+        log.info(`Store checks use ${describeOpenCodeHostChoice(storeChoice)}.`);
+    }
     const openCodeDbResolution = resolveOpenCodeDbPath(storeGeneration);
     if (storeHostSelection?.shadowed) {
         const activeStore = resolveOpenCodeDbPath(hostGeneration).path;
         const shared = activeStore === openCodeDbResolution.path;
-        // OpenChamber's bundled CLI prints "opencode v2.0.16" rather than "2.0.16".
-        const versionLabel = (version: string) => version.replace(/^opencode\s+v?/i, "");
-        const activeVersion = versionLabel(activeInstallation.version);
-        const storeVersion = versionLabel(storeHost.version);
+        const activeVersion = openCodeVersionLabel(activeInstallation.version);
+        const storeVersion = openCodeVersionLabel(storeHost.version);
         warn(
             `OpenCode ${activeVersion} (${activeInstallation.path}) is first on PATH, and OpenCode ${storeVersion} is also installed (${storeHost.path})${shared ? `; both use ${openCodeDbResolution.path}` : ""}.`,
         );
@@ -2502,7 +2525,7 @@ export async function runDoctor(
             ...(hostGeneration === "v2" || storeGeneration === "v2" ? ["opencode2" as const] : []),
         ];
         const logFiles = logHarnesses
-            .flatMap((harness) => hosts.get(harness)?.files ?? [])
+            .flatMap((harness) => hosts.get(harness)?.files ?? inspectMagicContextLogs(harness))
             .filter(
                 (file, index, all) => all.findIndex((other) => other.path === file.path) === index,
             );
@@ -2526,7 +2549,7 @@ export async function runDoctor(
     const sessionDumps = diagnostics.historianDumps.sessionDumps;
     if (sessionDumps.count > 0) {
         warn(
-            `Historian debug dumps: ${sessionDumps.count} file(s) across ${sessionDumps.sessionCount} session(s) in ${sessionDumps.dir}`,
+            `Historian debug dumps: ${sessionDumps.count} file(s) across ${sessionDumps.sessionCount} session(s) in ${(sessionDumps.dirs ?? [sessionDumps.dir]).join(", ")}`,
         );
         for (const session of sessionDumps.sessions) {
             log.info(`  [${session.sessionId}] ${session.count} file(s)`);
@@ -2568,7 +2591,9 @@ export async function runDoctor(
     // can find old artifacts without spelunking the tmp dir.
     const legacy = diagnostics.historianDumps.legacyDumps;
     if (legacy.count > 0) {
-        log.info(`Legacy historian dumps (pre-v0.18.x): ${legacy.count} file(s) in ${legacy.dir}`);
+        log.info(
+            `Legacy historian dumps (pre-v0.18.x): ${legacy.count} file(s) in ${(legacy.dirs ?? [legacy.dir]).join(", ")}`,
+        );
     }
 
     // 11. Check OMO config

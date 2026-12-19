@@ -7,7 +7,19 @@ import {
 } from "./diagnostics-opencode";
 import { capBodyToGithubLimit, prepareIssueReport } from "./issue-body";
 import { parseLogLine, readLogLines } from "./log-lines";
+import { describeOpenCodeHostChoice } from "./opencode-helpers";
 import { sanitizeConfigValue, sanitizeDiagnosticText } from "./redaction";
+
+/**
+ * The active install's version for the issue's Environment line. OpenCode
+ * Desktop ships no CLI to ask, so it has no version; it is still installed.
+ */
+function openCodeEnvironmentVersion(report: DiagnosticReport): string {
+    if (report.opencodeVersion) return report.opencodeVersion;
+    if (report.opencodeInstallKind === "desktop") return "Desktop (version unknown)";
+    if (report.opencodeInstallKind === "cli") return "CLI (version unknown)";
+    return "not installed";
+}
 
 /** Credential/path-prefix redaction for diagnostic text, not a public log projection.
  * Issue attachments use prepareIssueReport so source and tool content is removed too.
@@ -150,7 +162,12 @@ export async function bundleIssueReport(
         `- magic-context CLI: v${report.pluginVersion}${report.pluginCache.cached ? ` (installed plugin: v${report.pluginCache.cached})` : ""}`,
         `- OS: ${report.platform} ${report.arch}`,
         `- Node: ${report.nodeVersion}`,
-        `- OpenCode: ${report.opencodeVersion ?? "not installed"}`,
+        `- OpenCode: ${openCodeEnvironmentVersion(report)}`,
+        // Which OpenCode generation the session and plugin-cache sections
+        // describe, and why; logs are read for both generations either way.
+        ...(report.openCodeHost
+            ? [`- OpenCode host: ${describeOpenCodeHostChoice(report.openCodeHost)}`]
+            : []),
         "",
         "## Configuration",
         `Config from \`${sanitizedConfigPath}\`:`,

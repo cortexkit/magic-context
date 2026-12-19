@@ -57,6 +57,8 @@ export interface LogFileInspection {
     sizeKb: number;
     lineCount: number;
     grammar: DetectedLogGrammar;
+    /** Last modification time of an existing file, for picking the newest log. */
+    mtimeMs?: number;
 }
 
 const FLEET_ENVELOPE =
@@ -479,6 +481,7 @@ export function inspectLogFile(path: string): LogFileInspection {
     }
     try {
         const content = readFileSync(path, "utf8");
+        const stat = statSync(path);
         const lines = content.split(/\r?\n/).filter((line) => line.length > 0);
         const grammars = new Set(
             lines.flatMap((line) => {
@@ -491,9 +494,10 @@ export function inspectLogFile(path: string): LogFileInspection {
         return {
             path,
             exists: true,
-            sizeKb: Math.round(statSync(path).size / 1024),
+            sizeKb: Math.round(stat.size / 1024),
             lineCount: lines.length,
             grammar,
+            mtimeMs: stat.mtimeMs,
         };
     } catch {
         return { path, exists: true, sizeKb: 0, lineCount: 0, grammar: "unknown" };
