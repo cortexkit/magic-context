@@ -85,9 +85,7 @@ fn daily_list_carries_short_fields_and_prints_exact_calls_in_their_parts() {
             "old_text":"The old rollout","new_text":null,"evidence":proposed,
         }),
     );
-    let applied = |id: i64, note: &str| {
-        json!({"id":id,"note":note,"proof":"record","evidence":cited,"route":{"model":"m"},"local_date":"2026-12-10"})
-    };
+    let applied = |id: i64, note: &str| json!({"id":id,"note":note,"proof":"record","evidence":cited,"route":{"model":"m"},"local_date":"2026-12-10"});
     queue(
         &db,
         10,

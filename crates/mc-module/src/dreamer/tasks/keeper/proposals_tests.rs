@@ -419,7 +419,11 @@ KIND | REF            | SHOWS
 #[test]
 fn get_shows_the_proposed_text_cited_evidence_and_answer_calls_after_the_memory() {
     let mut f = Fixture::new();
-    f.memory(1, "swe:project-rules", "Run every integration fixture by hand.");
+    f.memory(
+        1,
+        "swe:project-rules",
+        "Run every integration fixture by hand.",
+    );
     let number = f.proposal(
         1,
         "rewrite",
@@ -463,7 +467,11 @@ KIND   | REF               | SHOWS
 file   | ci/release.yml:12 | The release job runs every fixture.
 memory | 19                | Prior context."
     );
-    assert!(view.text.starts_with("Found 1 active memory:"), "{}", view.text);
+    assert!(
+        view.text.starts_with("Found 1 active memory:"),
+        "{}",
+        view.text
+    );
     assert!(
         view.text.ends_with(&format!("\n\n{expected}")),
         "{}",

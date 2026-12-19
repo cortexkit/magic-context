@@ -106,7 +106,10 @@ fn describe(memory: i64, p: &Proposal) -> String {
         serde_json::from_str::<Value>(&p.evidence),
     ) else {
         // Unreadable rows still show what is stored rather than nothing.
-        return format!("{heading}\nPayload: {}\nEvidence: {}", p.payload, p.evidence);
+        return format!(
+            "{heading}\nPayload: {}\nEvidence: {}",
+            p.payload, p.evidence
+        );
     };
     // The evidence record repeats the verdict's proof and evidence; prefer it
     // and fall back to the verdict for rows that only stored them there.
@@ -117,7 +120,9 @@ fn describe(memory: i64, p: &Proposal) -> String {
             .find(|value| !value.is_null())
     };
     let cell = |value: &Value| {
-        let text = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+        let text = value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned);
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     };
     let mut rows: Vec<Vec<String>> = Vec::new();
