@@ -681,8 +681,52 @@
           "message": "The session has not set up with its runner since the module started."
         },
         "context.states": {
-          "code": "store_unavailable",
-          "message": "The session read projection is not ready."
+          "as_of_ms": 0,
+          "compartments": [
+            {
+              "compartment_id": "1",
+              "first_message_id": "msg00001",
+              "last_message_id": "msg00004",
+              "ordinal": 1
+            }
+          ],
+          "messages": [
+            {
+              "compartment_id": "1",
+              "dropped_parts": [],
+              "items": [],
+              "message_id": "msg00001",
+              "outside_reason": null,
+              "parts": {
+                "dropped": 0,
+                "stamped": 0,
+                "tagged": 0
+              },
+              "split": null,
+              "stamped_parts": [],
+              "state": "summarized"
+            },
+            {
+              "compartment_id": null,
+              "dropped_parts": [],
+              "items": [],
+              "message_id": "msg00005",
+              "outside_reason": "not_indexed",
+              "parts": {
+                "dropped": 0,
+                "stamped": 0,
+                "tagged": 0
+              },
+              "split": null,
+              "stamped_parts": [],
+              "state": "outside"
+            }
+          ],
+          "moved_from_standalone": false,
+          "op": "context.states",
+          "schema": 1,
+          "state": "ready",
+          "version": "mca1:2dca15d83705ef30cfd67022b74250e09ca07c07c6df30194c01e5a277b41138"
         },
         "notes.page": {
           "as_of_ms": 0,

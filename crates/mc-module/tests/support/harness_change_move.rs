@@ -536,6 +536,14 @@ fn persist_app_project(dir: &std::path::Path, session: &SessionRef) {
     ).unwrap();
 }
 
+/// Writes a sample only when its bytes change, so a run that leaves a tagged
+/// sample folder as it is never rewrites it.
+fn write_if_changed(path: &std::path::Path, body: &str) {
+    if std::fs::read_to_string(path).ok().as_deref() != Some(body) {
+        std::fs::write(path, body).unwrap();
+    }
+}
+
 fn remember_sample(mut value: Value, path: &str) {
     // The watch cursor names this process's hub, not the session or move.
     for phase in ["forward", "reverse"] {
@@ -550,7 +558,7 @@ fn remember_sample(mut value: Value, path: &str) {
         .join(path);
     let body = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
     if std::env::var_os("MC_WRITE_MOVE_APP_SAMPLES").is_some() {
-        std::fs::write(path, body).unwrap();
+        write_if_changed(&path, &body);
     } else {
         assert_eq!(body, std::fs::read_to_string(path).unwrap());
     }
@@ -579,7 +587,7 @@ fn remember_local_move_samples(samples: [(&str, Value); 3]) {
         .collect();
     let path = root.join("SHA256SUMS");
     if std::env::var_os("MC_WRITE_MOVE_APP_SAMPLES").is_some() {
-        std::fs::write(&path, &sums).unwrap();
+        write_if_changed(&path, &sums);
     }
     assert_eq!(std::fs::read_to_string(path).unwrap(), sums);
 }
@@ -966,7 +974,7 @@ async fn same_harness_and_session_runner_move_keeps_app_bytes() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("testdata/harness-change-move/apps-runner-only.json");
     if std::env::var_os("MC_WRITE_MOVE_APP_SAMPLES").is_some() {
-        std::fs::write(path, body).unwrap();
+        write_if_changed(&path, &body);
     } else {
         assert_eq!(body.as_bytes(), std::fs::read(path).unwrap());
     }
