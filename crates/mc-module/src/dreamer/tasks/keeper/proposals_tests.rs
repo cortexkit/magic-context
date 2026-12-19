@@ -383,14 +383,28 @@ fn get_shows_the_full_open_payload_and_other_computers_cannot_answer() {
         &[],
     );
     let view = f.call(json!({"action":"get", "ids":[1]})).unwrap();
-    assert!(view.text.contains(&format!(
-        "Open keeper proposal #{number} for memory #1 (end)"
-    )));
-    assert!(view.text.contains("\"until\":\"Verified by hand.\""));
-    assert!(view.text.contains("\"until_date\":\"2026-12-10\""));
-    assert!(view
-        .text
-        .contains("Evidence: {\"proof\":\"file\",\"evidence\":[{\"ref\":\"main/proof.txt\"}]}"));
+    let expected = format!(
+        "Open keeper proposal #{number} for memory #1 (end):
+
+FIELD      | VALUE
+-----------+------
+confidence | 89
+proof      | file
+note       | Judged.
+until      | Verified by hand.
+until_date | 2026-12-10
+accept     | {}
+keep       | {}
+
+Evidence:
+
+KIND | REF            | SHOWS
+-----+----------------+------
+-    | main/proof.txt | -",
+        accept_call(1, number),
+        keep_call(1, number),
+    );
+    assert!(view.text.contains(&expected), "{}", view.text);
     let before = f.conn.total_changes();
     for call in [accept_call(1, number), keep_call(1, number)] {
         assert_eq!(
@@ -400,6 +414,61 @@ fn get_shows_the_full_open_payload_and_other_computers_cannot_answer() {
     }
     assert_eq!(f.conn.total_changes(), before);
     assert_eq!(f.status(number), "open");
+}
+
+#[test]
+fn get_shows_the_proposed_text_cited_evidence_and_answer_calls_after_the_memory() {
+    let mut f = Fixture::new();
+    f.memory(1, "swe:project-rules", "Run every integration fixture by hand.");
+    let number = f.proposal(
+        1,
+        "rewrite",
+        json!({"new_text":"The release job runs\n  every fixture.","reasoning":"The CI job replaced the manual list."}),
+        &[],
+    );
+    let evidence = json!({"id":1,"verdict":"rewrite","confidence":89,"note":"Judged.","proof":"code",
+        "evidence":[{"kind":"file","ref":"ci/release.yml:12","shows":"The release job runs every fixture."},
+                    {"kind":"memory","ref":"19","shows":"Prior context."}],
+        "route":{"model":"keeper-model"}});
+    f.conn
+        .execute(
+            "UPDATE keeper_proposals SET evidence_json=?2 WHERE proposal_id=?1",
+            params![number, evidence.to_string()],
+        )
+        .unwrap();
+    let view = f.call(json!({"action":"get", "ids":[1]})).unwrap();
+    let accept = accept_call(1, number);
+    let keep = keep_call(1, number);
+    for (call, action) in [(&accept, "accept"), (&keep, "keep")] {
+        assert_eq!(call["action"], action);
+        assert_eq!(call["ids"], json!([1, number]));
+    }
+    let expected = format!(
+        "Open keeper proposal #{number} for memory #1 (rewrite):
+
+FIELD      | VALUE
+-----------+------
+confidence | 89
+proof      | code
+note       | Judged.
+new_text   | The release job runs every fixture.
+reasoning  | The CI job replaced the manual list.
+accept     | {accept}
+keep       | {keep}
+
+Evidence:
+
+KIND   | REF               | SHOWS
+-------+-------------------+------
+file   | ci/release.yml:12 | The release job runs every fixture.
+memory | 19                | Prior context."
+    );
+    assert!(view.text.starts_with("Found 1 active memory:"), "{}", view.text);
+    assert!(
+        view.text.ends_with(&format!("\n\n{expected}")),
+        "{}",
+        view.text
+    );
 }
 
 #[test]

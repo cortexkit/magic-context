@@ -107,18 +107,38 @@ fn required_id(payload: &Value, field: &str) -> Result<i64, String> {
         .ok_or_else(|| format!("keeper list item missing {field}"))
 }
 
+/// Proposal and change items keep their small fields and drop the texts and
+/// the evidence record, so one body can list several times more decisions.
+/// The stored item keeps the full payload, and `ctx_memory get` shows an open
+/// proposal in full. The evidence record's `note`, `proof` and `local_date`
+/// are short, so they are copied to the top level first.
+fn compact(payload: &mut Value, copied: &[&str]) {
+    let fields = payload.as_object_mut().expect("rendered an item object");
+    let evidence = fields.remove("evidence");
+    for field in copied {
+        let value = evidence.as_ref().and_then(|evidence| evidence.get(*field));
+        if let Some(value) = value.filter(|value| !value.is_null()) {
+            fields.insert((*field).to_owned(), value.clone());
+        }
+    }
+    fields.remove("old_text");
+    fields.remove("new_text");
+}
+
 fn render(kind: &str, raw: &str) -> Result<Value, String> {
     let mut payload: Value = serde_json::from_str(raw).map_err(display)?;
     let id = required_id(&payload, "id")?;
     match kind {
         "proposal" => {
             let number = required_id(&payload, "proposal_id")?;
+            compact(&mut payload, &["note", "proof"]);
             payload["calls"] = json!({
                 "accept": proposals::accept_call(id, number),
                 "decline": proposals::keep_call(id, number),
             });
         }
         "change" => {
+            compact(&mut payload, &["note", "local_date"]);
             if let Some(revision) = payload["archived_revision"].as_i64() {
                 payload["calls"] = json!({"restore": proposals::restore_call(id, revision)});
             }
@@ -131,7 +151,7 @@ fn render(kind: &str, raw: &str) -> Result<Value, String> {
 fn truncate(payload: &Value, budget: usize) -> Result<Value, String> {
     let evidence = payload.get("evidence").map(Value::to_string);
     let mut base = payload.clone();
-    for field in ["reason", "old_text", "new_text", "evidence"] {
+    for field in ["reason", "note", "old_text", "new_text", "evidence"] {
         base.as_object_mut()
             .expect("rendered an item object")
             .remove(field);
@@ -142,7 +162,7 @@ fn truncate(payload: &Value, budget: usize) -> Result<Value, String> {
     let render_at = |limit: usize| {
         let mut item = base.clone();
         let prefix = |text: &str| json!(&text[..text.floor_char_boundary(limit)]);
-        for field in ["reason", "old_text", "new_text"] {
+        for field in ["reason", "note", "old_text", "new_text"] {
             if let Some(value) = payload.get(field) {
                 item[field] = value.as_str().map_or_else(|| value.clone(), prefix);
             }

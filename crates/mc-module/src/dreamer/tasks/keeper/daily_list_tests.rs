@@ -50,27 +50,52 @@ fn pass(db: &ContextDb, day: u32, status: &str) {
     )).unwrap();
 }
 
+/// The fields Automations' keeper-list flow reads from every item, with the
+/// JSON type each must keep.
+fn assert_flow_fields(item: &Value, kind: &str) {
+    assert!(item["id"].is_i64(), "{item}");
+    assert!(item["verdict"].is_string(), "{item}");
+    assert!(item["confidence"].is_i64(), "{item}");
+    assert!(item["note"].is_string(), "{item}");
+    match kind {
+        "proposal" => {
+            assert!(item["proposal_id"].is_i64(), "{item}");
+            assert!(item["calls"]["accept"].is_object(), "{item}");
+            assert!(item["calls"]["decline"].is_object(), "{item}");
+        }
+        _ => assert!(item["calls"]["restore"].is_object(), "{item}"),
+    }
+    for dropped in ["old_text", "new_text", "evidence"] {
+        assert!(item.get(dropped).is_none(), "{dropped} in {item}");
+    }
+}
+
 #[test]
-fn daily_list_preserves_payloads_and_prints_exact_calls_in_their_parts() {
+fn daily_list_carries_short_fields_and_prints_exact_calls_in_their_parts() {
     let (_dir, db) = store();
     let until = "The deployment is finished";
-    let evidence = json!({"evidence":[{"kind":"memory","ref":"19","shows":"the rollout"}]});
+    let cited = json!([{"kind":"memory","ref":"19","shows":"the rollout"}]);
+    let proposed = json!({"id":4,"verdict":"end","confidence":88,"note":"Rollout ends.","proof":"record","evidence":cited});
     let number = proposal(
         &db,
         10,
         4,
         json!({
             "verdict":"end","confidence":88,"reason":"below 90","until":until,"until_date":"2026-12-24",
-            "old_text":"The old rollout","new_text":null,"evidence":evidence,
+            "old_text":"The old rollout","new_text":null,"evidence":proposed,
         }),
     );
+    let applied = |id: i64, note: &str| {
+        json!({"id":id,"note":note,"proof":"record","evidence":cited,"route":{"model":"m"},"local_date":"2026-12-10"})
+    };
     queue(
         &db,
         10,
         "change",
         json!({
             "id":5,"verdict":"end","confidence":96,"reason":"automation takes over","until":until,
-            "until_date":"2026-12-24","decision_key":"ends","old_text":"The feature check is manual","new_text":null,"evidence":evidence,
+            "until_date":"2026-12-24","decision_key":"ends","old_text":"The feature check is manual","new_text":null,
+            "evidence":applied(5, "automation takes over"),
         }),
     );
     queue(
@@ -79,7 +104,7 @@ fn daily_list_preserves_payloads_and_prints_exact_calls_in_their_parts() {
         "change",
         json!({
             "id":6,"verdict":"merge","confidence":97,"reason":"duplicate","into":19,"decision_key":"merges",
-            "old_text":"Surviving rule","new_text":null,"evidence":evidence,"archived_revision":27,
+            "old_text":"Surviving rule","new_text":null,"evidence":applied(6, "duplicate"),"archived_revision":27,
         }),
     );
     let unsure = json!({"id":9,"verdict":"unsure","confidence":65,"reason":"no reliable proof"});
@@ -95,23 +120,84 @@ fn daily_list_preserves_payloads_and_prints_exact_calls_in_their_parts() {
         assert_eq!(item["until_date"], "2026-12-24");
     }
     assert_eq!(
-        proposal["calls"],
-        json!({
-            "accept":{"action":"accept","content":"","category":"","ids":[4,number]},
-            "decline":{"action":"keep","content":"","category":"","ids":[4,number]},
+        proposal,
+        &json!({
+            "id":4,"proposal_id":number,"verdict":"end","confidence":88,"reason":"below 90",
+            "note":"Rollout ends.","proof":"record","until":until,"until_date":"2026-12-24",
+            "calls":{
+                "accept":{"action":"accept","content":"","category":"","ids":[4,number]},
+                "decline":{"action":"keep","content":"","category":"","ids":[4,number]},
+            },
         })
     );
-    assert_eq!(proposal["evidence"], evidence);
+    assert_flow_fields(proposal, "proposal");
     assert_eq!(end["decision_key"], "ends");
+    assert_eq!(end["note"], "automation takes over");
+    assert_eq!(end["local_date"], "2026-12-10");
     assert!(end.get("calls").is_none());
+    assert!(end.get("proof").is_none());
     let merge = &body["changes"][1];
-    assert_eq!(merge["into"], 19);
-    assert_eq!(merge["old_text"], "Surviving rule");
     assert_eq!(
-        merge["calls"],
-        json!({"restore":{"action":"restore","content":"","category":"","ids":[6,27]}})
+        merge,
+        &json!({
+            "id":6,"verdict":"merge","confidence":97,"reason":"duplicate","note":"duplicate","into":19,
+            "decision_key":"merges","local_date":"2026-12-10","archived_revision":27,
+            "calls":{"restore":{"action":"restore","content":"","category":"","ids":[6,27]}},
+        })
     );
+    assert_flow_fields(merge, "change");
     assert_eq!(body["could_not_decide"], json!([unsure]));
+}
+
+/// About 1.5 KB of text per proposal, shaped like the keeper's own records.
+fn realistic_proposal(db: &ContextDb, id: i64) -> i64 {
+    let sentence = "The release workflow runs the integration fixtures on every tag and blocks publishing until they pass. ";
+    let old_text = sentence.repeat(6);
+    let new_text = sentence.repeat(5);
+    let note = "The workflow now runs every fixture itself, so the manual checklist in this rule is out of date.";
+    let evidence = json!({
+        "id":id,"verdict":"rewrite","confidence":86,"note":note,"proof":"code",
+        "evidence":[
+            {"kind":"file","ref":"main/.github/workflows/release.yml:42","shows":sentence.repeat(2)},
+            {"kind":"memory","ref":"1187","shows":"An older rule already records that the workflow owns the fixtures."},
+        ],
+        "route":{"model":"keeper-model"},
+    });
+    proposal(
+        db,
+        10,
+        id,
+        json!({
+            "verdict":"rewrite","confidence":86,"reason":"confidence below 90",
+            "old_text":old_text,"new_text":new_text,"evidence":evidence,
+        }),
+    )
+}
+
+#[test]
+fn daily_list_carries_sixty_of_a_hundred_realistic_proposals() {
+    let (_dir, db) = store();
+    for id in 1..=100 {
+        realistic_proposal(&db, 1000 + id);
+    }
+    let stored: usize = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT length(payload_json) FROM keeper_list_items LIMIT 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .unwrap() as usize;
+    assert!(stored > 1500, "each stored item carries its full payload");
+    seal(&db, PROJECT, date(10), true).unwrap();
+    let body = body(&db, 10);
+    let listed = body["proposals"].as_array().unwrap();
+    assert!(listed.len() >= 60, "only {} proposals fit", listed.len());
+    for (offset, item) in listed.iter().enumerate() {
+        assert_eq!(item["id"], 1001 + offset as i64);
+        assert_flow_fields(item, "proposal");
+    }
 }
 
 #[test]
@@ -121,7 +207,7 @@ fn daily_list_caps_the_whole_body_without_leapfrogging_an_older_item() {
         &db,
         10,
         1,
-        json!({"verdict":"rewrite","new_text":"p".repeat(10_000)}),
+        json!({"verdict":"rewrite","reason":"p".repeat(10_000)}),
     );
     queue(
         &db,
@@ -133,7 +219,7 @@ fn daily_list_caps_the_whole_body_without_leapfrogging_an_older_item() {
         &db,
         10,
         "change",
-        json!({"id":3,"old_text":"c".repeat(12_000)}),
+        json!({"id":3,"reason":"c".repeat(12_000)}),
     );
     queue(
         &db,
@@ -158,41 +244,39 @@ fn daily_list_caps_the_whole_body_without_leapfrogging_an_older_item() {
 #[test]
 fn daily_list_trims_utf8_and_counts_json_escaping_without_cutting_calls_or_conditions() {
     let (_dir, db) = store();
-    let new = "€".repeat(20_000);
-    let old = "漢".repeat(12_000);
+    let note = "€".repeat(20_000);
     let reason = "\u{0}\"".repeat(12_000);
-    let evidence = json!({"evidence":[{"shows":"📄".repeat(20_000)}]});
+    let evidence = json!({"note":note,"proof":"code","evidence":[{"shows":"📄".repeat(20_000)}]});
     let until = "漏".repeat(200);
     let number = proposal(
         &db,
         10,
         100,
         json!({"verdict":"rewrite","reason":reason,
-        "old_text":old,"new_text":new,"evidence":evidence}),
+        "old_text":"漢".repeat(12_000),"new_text":"€".repeat(20_000),"evidence":evidence}),
     );
     seal(&db, PROJECT, date(10), true).unwrap();
     let shown = body(&db, 10);
     let item = &shown["proposals"][0];
-    for (field, full) in [
-        ("new_text", new),
-        ("old_text", old),
-        ("reason", reason),
-        ("evidence_excerpt", evidence.to_string()),
-    ] {
+    for (field, full) in [("note", note), ("reason", reason)] {
         let excerpt = item[field].as_str().unwrap();
         assert!(
             !excerpt.is_empty() && excerpt.len() < full.len() && full.starts_with(excerpt),
             "{field}"
         );
     }
+    for dropped in ["old_text", "new_text", "evidence", "evidence_excerpt"] {
+        assert!(item.get(dropped).is_none(), "{dropped}");
+    }
     assert_eq!(item["truncated"], "See ctx_memory get for memory 100");
     assert_eq!(item["id"], 100);
+    assert_eq!(item["proof"], "code");
     assert_eq!(item["calls"]["accept"]["ids"], json!([100, number]));
     let end = proposal(
         &db,
         11,
         101,
-        json!({"verdict":"end","old_text":"é".repeat(20_000),
+        json!({"verdict":"end","evidence":{"note":"é".repeat(20_000)},
         "until":until,"until_date":"2026-12-24"}),
     );
     seal(&db, PROJECT, date(11), true).unwrap();
@@ -262,7 +346,7 @@ fn daily_list_reasks_seven_days_after_first_inclusion_not_after_proposal_creatio
         &db,
         10,
         "change",
-        json!({"id":1,"old_text":"a".repeat(24_300)}),
+        json!({"id":1,"reason":"a".repeat(24_300)}),
     );
     let number = proposal(
         &db,
@@ -306,7 +390,7 @@ fn daily_list_drains_removed_project_commits_on_consecutive_dates_across_restart
             &db,
             10,
             "change",
-            json!({"id":id,"old_text":"a".repeat(24_000)}),
+            json!({"id":id,"reason":"a".repeat(24_000)}),
         );
     }
     queue(&db, 10, "undecided", json!({"id":3,"reason":"unsure"}));

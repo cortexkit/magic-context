@@ -82,6 +82,9 @@ fn open(
     .optional()
 }
 
+/// The daily keeper list carries only a proposal's short fields, so `get`
+/// shows the rest: the proposed text or merge target, the evidence with its
+/// refs and prose, and the exact calls that accept or decline it.
 pub(crate) fn describe_open(
     conn: &Connection,
     project: &str,
@@ -90,12 +93,105 @@ pub(crate) fn describe_open(
 ) -> Result<Option<String>, String> {
     Ok(open(conn, project, memory, reader)
         .map_err(display)?
-        .map(|p| {
-            format!(
-                "Open keeper proposal #{} for memory #{memory} ({}):\nPayload: {}\nEvidence: {}",
-                p.number, p.kind, p.payload, p.evidence,
+        .map(|p| describe(memory, &p)))
+}
+
+fn describe(memory: i64, p: &Proposal) -> String {
+    let heading = format!(
+        "Open keeper proposal #{} for memory #{memory} ({}):",
+        p.number, p.kind
+    );
+    let (Ok(payload), Ok(evidence)) = (
+        serde_json::from_str::<Value>(&p.payload),
+        serde_json::from_str::<Value>(&p.evidence),
+    ) else {
+        // Unreadable rows still show what is stored rather than nothing.
+        return format!("{heading}\nPayload: {}\nEvidence: {}", p.payload, p.evidence);
+    };
+    // The evidence record repeats the verdict's proof and evidence; prefer it
+    // and fall back to the verdict for rows that only stored them there.
+    let field = |name: &str| {
+        [&evidence, &payload]
+            .into_iter()
+            .filter_map(|source| source.get(name))
+            .find(|value| !value.is_null())
+    };
+    let cell = |value: &Value| {
+        let text = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for name in [
+        "confidence",
+        "proof",
+        "note",
+        "new_text",
+        "into",
+        "until",
+        "until_date",
+        "reasoning",
+    ] {
+        if let Some(value) = field(name) {
+            rows.push(vec![name.to_owned(), cell(value)]);
+        }
+    }
+    rows.push(vec![
+        "accept".into(),
+        accept_call(memory, p.number).to_string(),
+    ]);
+    rows.push(vec!["keep".into(), keep_call(memory, p.number).to_string()]);
+    let mut parts = vec![heading, table(&["FIELD", "VALUE"], &rows)];
+    let cited: Vec<Vec<String>> = field("evidence")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            Vec::from(
+                ["kind", "ref", "shows"]
+                    .map(|name| entry.get(name).map_or_else(|| "-".into(), &cell)),
             )
-        }))
+        })
+        .collect();
+    parts.push(if cited.is_empty() {
+        "Evidence: none".into()
+    } else {
+        format!("Evidence:\n\n{}", table(&["KIND", "REF", "SHOWS"], &cited))
+    });
+    parts.join("\n\n")
+}
+
+/// A table in the layout `ctx_memory get` uses for memories: every column
+/// but the last padded to its widest cell, cells joined by ` | `.
+fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let last = headers.len() - 1;
+    let widths: Vec<usize> = (0..last)
+        .map(|column| {
+            rows.iter()
+                .map(|row| row[column].chars().count())
+                .chain([headers[column].len()])
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let line = |row: &[String]| {
+        let mut cells: Vec<String> = (0..last)
+            .map(|column| format!("{:<width$}", row[column], width = widths[column]))
+            .collect();
+        cells.push(row[last].clone());
+        cells.join(" | ")
+    };
+    let header: Vec<String> = headers.iter().map(|name| (*name).to_owned()).collect();
+    let mut lines = vec![
+        line(&header),
+        widths
+            .iter()
+            .map(|width| "-".repeat(*width))
+            .chain(["-".repeat(headers[last].len())])
+            .collect::<Vec<_>>()
+            .join("-+-"),
+    ];
+    lines.extend(rows.iter().map(|row| line(row)));
+    lines.join("\n")
 }
 
 fn eligible(
