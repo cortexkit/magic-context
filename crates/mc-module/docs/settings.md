@@ -20,7 +20,7 @@ The Settings page shows one sentence per setting. This file holds the longer exp
 
 ## `/dreamer/tasks`
 
-**Maintenance task schedules.** The nightly tasks listed are those the memory packs on this computer declare: the bundled packs, and those of the last install Magic Context acknowledged. Magic Context reads that list when it starts, so a pack installed or removed shows here after a restart. A setting for a task no installed pack declares, such as a `map-memories` or `verify` schedule left from memory-swe 1.2, is kept as written and ignored: the task does not run.
+**Maintenance task schedules.** The nightly tasks listed are those the memory packs on this computer declare: the bundled packs, and those of the last install Magic Context acknowledged. Magic Context reads that list when it starts, so a pack installed or removed shows here after a restart. At that start it also removes from the settings file the settings of any task no installed pack runs, such as a `map-memories` or `verify` schedule left from memory-swe 1.2, with a note for each in its log; the old file is saved first. Those tasks do not run.
 
 ## `/embedding/api_key`
 

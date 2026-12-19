@@ -1,5 +1,6 @@
 //! The conversion of a 0.49 user settings file to the shape ck-mc declares
-//! to the daemon (`assets/settings-schema.json`), as pointer edits.
+//! to the daemon (`assets/settings-schema.json`, with the nightly tasks of
+//! the installed memory packs), as pointer edits.
 //!
 //! [`convert_0_49`] is pure: it reads the parsed file and says what to
 //! change, and the one-time rewrite makes those changes to the file's text
@@ -9,7 +10,11 @@
 //! - a value ck-mc ignores today, so that the default applies, is removed,
 //!   since the schema would refuse it and its absence means the same;
 //! - a key outside the schema is removed: the 0.49 plugin's keys mean nothing
-//!   to ck-mc, and the old file is saved before the rewrite.
+//!   to ck-mc, and the old file is saved before the rewrite;
+//! - the settings of a nightly task no installed memory pack declares are
+//!   removed: the schema names only the installed packs' tasks, and no other
+//!   task runs. A pack removed later has its tasks' settings removed at the
+//!   next start.
 //!
 //! What can't be converted is left as written, with a note: a literal API key
 //! (it belongs in the vault), and `{env:…}` or `{file:…}` inside a string
@@ -18,10 +23,11 @@
 //!
 //! Converting a converted file gives no edits.
 
+use std::collections::BTreeSet;
+
 use serde_json::{json, Map, Value};
 
 use super::edit::{child, Edit};
-use super::nightly_tasks::TASK_KINDS;
 
 /// The pattern a per-model key matches: `default`, a model name, or
 /// `provider/model`, where the model part may hold further slashes, `@` and
@@ -107,9 +113,23 @@ const PLUGIN_TASK_KEYS: [&str; 6] = [
 /// The edits that turn a 0.49 user file's parsed value into the managed
 /// shape, and a line for each thing a person may want to know: what was
 /// removed, and what could not be converted. Each note names the setting by
-/// its JSON pointer.
+/// its JSON pointer. The nightly tasks kept are those the declared schema
+/// names ([`super::review::declared_task_kinds`]), so ck-mc must name the
+/// installed task kinds before this runs.
 pub fn convert_0_49(value: &Value) -> (Vec<Edit>, Vec<String>) {
-    let mut converter = Converter::default();
+    convert_with_tasks(value, &super::review::declared_task_kinds())
+}
+
+/// [`convert_0_49`] for a computer whose declared schema names the nightly
+/// task kinds `installed`.
+pub(crate) fn convert_with_tasks(
+    value: &Value,
+    installed: &BTreeSet<String>,
+) -> (Vec<Edit>, Vec<String>) {
+    let mut converter = Converter {
+        installed: installed.clone(),
+        ..Converter::default()
+    };
     match value.as_object() {
         Some(root) => converter.root(root),
         None => converter
@@ -123,6 +143,8 @@ pub fn convert_0_49(value: &Value) -> (Vec<Edit>, Vec<String>) {
 struct Converter {
     edits: Vec<Edit>,
     notes: Vec<String>,
+    /// The nightly task kinds whose settings stay under `dreamer.tasks`.
+    installed: BTreeSet<String>,
 }
 
 /// What one value needs.
@@ -740,13 +762,18 @@ impl Converter {
 
     fn tasks(&mut self, at: &str, value: &Value) {
         self.object(at, value, &mut |this, kind, at, task| {
-            // A kind ck-mc no longer knows fits the schema's pattern for a
-            // task no installed pack declares, and keeps its schedule. The
-            // 0.49 plugin's own task names go, as its other keys do.
-            if PLUGIN_KEYS.contains(&at)
-                || (!TASK_KINDS.contains(&kind) && !super::nightly_tasks::fits_task_pattern(kind))
-            {
+            // The 0.49 plugin's own task names go, as its other keys do.
+            if PLUGIN_KEYS.contains(&at) {
                 return this.unknown(at);
+            }
+            // The declared schema names only the tasks the installed memory
+            // packs declare; any other task's settings are removed whole.
+            if !this.installed.contains(kind) {
+                this.edits.push(Edit::remove(at));
+                this.notes.push(format!(
+                    "{at}: no installed memory pack runs the {kind:?} task; removed"
+                ));
+                return;
             }
             this.object(at, task, &mut |this, key, at, value| match key {
                 "schedule" => this.leaf(at, value, |v| match v.as_str() {

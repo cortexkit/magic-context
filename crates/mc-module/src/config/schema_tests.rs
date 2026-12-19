@@ -107,15 +107,10 @@ fn settings_level(node: &Value) -> Option<SettingsLevel> {
     }
 }
 
-/// A group of named settings. A map that also names some keys (the nightly
-/// tasks) is a group of those keys.
 fn is_settings_group(node: &Value) -> bool {
     node["type"] == "object"
         && node.get("x-ck-kind").is_none()
-        && (node.get("patternProperties").is_none()
-            || node["properties"]
-                .as_object()
-                .is_some_and(|named| !named.is_empty()))
+        && node.get("patternProperties").is_none()
         && node.get("oneOf").is_none()
 }
 
@@ -743,13 +738,8 @@ fn every_node_carries_its_metadata_and_keeps_the_daemons_rules() {
         let required = node["x-ck-required"] == true;
         // A section holds fields and carries no value of its own. A union's
         // payload and a credential are required where they appear; every
-        // other field has a default. A map is a field, unless it also names
-        // keys (the nightly tasks): then the named keys carry the defaults,
-        // and an own default would replace theirs.
-        let named = node["properties"]
-            .as_object()
-            .is_some_and(|named| !named.is_empty());
-        if !section || (node.get("patternProperties").is_some() && !named) {
+        // other field has a default.
+        if !section || node.get("patternProperties").is_some() {
             assert!(
                 map.contains_key("default") != required,
                 "{path}: exactly one of default and x-ck-required"
@@ -930,21 +920,16 @@ fn reader_keys() -> BTreeSet<String> {
             .map(|key| format!("/embedding/{key}")),
     );
     keys.extend(super::SECRET_SETTINGS.iter().map(|key| (*key).to_owned()));
-    // A task kind the declared schema doesn't name is read through the
-    // map's pattern entry, which takes any task's schedule; the readers walk
-    // the whole map to set unknown names aside (`nightly_tasks`).
-    let named = schema_value()
-        .pointer("/properties/dreamer/properties/tasks/properties")
-        .and_then(Value::as_object)
-        .unwrap();
-    keys.extend(crate::dreamer::tasks().iter().map(|task| {
-        if named.contains_key(task.kind()) {
-            format!("/dreamer/tasks/{}/schedule", task.kind())
-        } else {
-            "/dreamer/tasks/*".to_owned()
-        }
-    }));
-    keys.insert("/dreamer/tasks".to_owned());
+    // The declared schema names only the installed packs' tasks. The startup
+    // conversion removes any other task's settings from the user file, so
+    // its reader never finds one.
+    let named = super::review::declared_task_kinds();
+    keys.extend(
+        crate::dreamer::tasks()
+            .iter()
+            .filter(|task| named.contains(task.kind()))
+            .map(|task| format!("/dreamer/tasks/{}/schedule", task.kind())),
+    );
     keys
 }
 
@@ -1207,7 +1192,7 @@ fn keeper_projects_survive_conversion_without_changing_other_task_settings() {
     let user = json!({"dreamer":{"tasks":{
         "keeper":{"projects":{"kind":"listed", "projects":["one", "two"]}, "schedule":"0 1 * * *"},
         "curate":{"schedule":"0 4 * * 0"},
-        "verify":{"schedule":""}
+        "maintain-docs":{"schedule":""}
     }}});
     assert!(super::convert::convert_0_49(&user).0.is_empty());
     let checked = review(user).unwrap();
@@ -1219,7 +1204,7 @@ fn keeper_projects_survive_conversion_without_changing_other_task_settings() {
     );
     assert_eq!(settings.schedules["keeper"], "0 1 * * *");
     assert_eq!(settings.schedules["curate"], "0 4 * * 0");
-    assert_eq!(settings.schedules["verify"], "");
+    assert_eq!(settings.schedules["maintain-docs"], "");
     let invalid = json!({"dreamer":{"tasks":{"keeper":{"projects":{"kind":"listed", "projects":["one", 2]}}}}});
     assert!(review(invalid.clone()).is_err());
     let (edits, _) = super::convert::convert_0_49(&invalid);

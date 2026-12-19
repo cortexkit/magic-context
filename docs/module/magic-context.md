@@ -662,14 +662,7 @@ Default: none. Set by: you. Level: Advanced.
 
 Settings list the tasks of the memory packs installed on this computer: the bundled packs, and those of the last install Magic Context acknowledged. A pack installed or removed shows in Settings after Magic Context restarts. The headings below cover every task a pack may declare; memory-swe 1.3 and later declares the keeper in place of `map-memories`, `verify` and `verify-broad`.
 
-A setting for a task no installed pack declares, such as the schedule of `map-memories` left from an older pack, is kept as written and ignored: the task does not run.
-
-### `/dreamer/tasks/schedule`
-
-**Kept schedule.** The schedule a task no installed memory pack declares had, as written. Ignored.
-
-Default: empty. Set by: you. Level: Advanced.
-
+When Magic Context starts, it removes from your settings file the settings of any task no installed memory pack runs, such as the schedule of `map-memories` left from an older pack, or the tasks of a pack you removed. It notes each one it removes in its log and saves the old file first. Those tasks do not run.
 ### `/dreamer/tasks/classify-memories`
 
 **Memory classification.** The classify-memories task.

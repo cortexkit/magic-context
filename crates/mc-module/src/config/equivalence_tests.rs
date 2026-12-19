@@ -134,18 +134,21 @@ fn equivalent_files_resolve_to_the_same_settings_in_both_builds() {
 }
 
 /// What the dreamer runs with: its budget, which projects it runs for and
-/// each task's schedule. A schedule for a task not in `TASK_KINDS` is never
-/// read, and the conversion drops it.
+/// the schedule of each task the declared schema names. A schedule for a
+/// task no installed memory pack declares is never run, and the conversion
+/// removes it.
 ///
 /// Which projects is asked of project ids, the only keys a project can have
 /// (`pj-` and 16 hex digits): the conversion removes a listed id of another
 /// shape, such as a 0.49 `git:` identity, since no project carries it.
 fn dreamer(user: &Value) -> Option<(u64, Vec<bool>, Vec<String>)> {
     let candidates = ["pj-0000000000000001", "pj-ffffffffffffffff"];
+    let installed = super::review::declared_task_kinds();
     super::dreamer_settings(Some(user)).map(|settings| {
         let schedules =
             super::nightly_tasks::TASK_KINDS
                 .iter()
+                .filter(|kind| installed.contains(**kind))
                 .map(|kind| {
                     settings.schedules.get(*kind).cloned().unwrap_or_else(|| {
                         crate::dreamer::engine::default_schedule(kind).to_owned()

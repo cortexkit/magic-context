@@ -2875,30 +2875,6 @@
               ]
             }
           },
-          "patternProperties": {
-            "^[a-z0-9][a-z0-9-]*$": {
-              "type": "object",
-              "unevaluatedProperties": false,
-              "properties": {
-                "schedule": {
-                  "type": "string",
-                  "default": "",
-                  "title": "Kept schedule",
-                  "description": "The schedule this task had, as written. Ignored: no installed memory pack declares the task.",
-                  "x-ck-apply": "live",
-                  "x-ck-layers": [
-                    "user"
-                  ]
-                }
-              },
-              "title": "Task no installed pack declares",
-              "description": "A nightly task setting from a memory pack that is no longer installed, or from an older Magic Context. It is kept as written and ignored.",
-              "x-ck-apply": "live",
-              "x-ck-layers": [
-                "user"
-              ]
-            }
-          },
           "title": "Maintenance task schedules",
           "description": "The schedule of each nightly task the installed memory packs declare.",
           "x-ck-level": "advanced",

@@ -249,8 +249,8 @@ fn each_reshape_converts_as_the_design_table_says() {
             json!({"dreamer":{"tasks":{"keeper":{"projects":{"kind":"listed", "projects":[]}}}}}),
         ),
         (
-            json!({"dreamer": {"tasks": {"verify": {"schedule": "0 4 * * *"}, "retrospective": {"schedule": "0 5 * * *"}}}}),
-            json!({"dreamer": {"tasks": {"verify": {"schedule": "0 4 * * *"}}}}),
+            json!({"dreamer": {"tasks": {"curate": {"schedule": "0 4 * * *"}, "retrospective": {"schedule": "0 5 * * *"}}}}),
+            json!({"dreamer": {"tasks": {"curate": {"schedule": "0 4 * * *"}}}}),
         ),
         (
             json!({"temporal_awareness": true, "language": "en"}),
@@ -329,8 +329,8 @@ fn values_todays_reader_ignores_are_removed_with_a_note_naming_them() {
         ),
         (json!({"dreamer": {"maxTokens": -1}}), "/dreamer/maxTokens"),
         (
-            json!({"dreamer": {"tasks": {"verify": {"schedule": "every day"}}}}),
-            "/dreamer/tasks/verify/schedule",
+            json!({"dreamer": {"tasks": {"curate": {"schedule": "every day"}}}}),
+            "/dreamer/tasks/curate/schedule",
         ),
         (
             json!({"dreamer": {"tasks": {"curate": "weekly"}}}),
@@ -409,7 +409,7 @@ fn keys_outside_the_schema_are_removed_and_the_plugins_are_named_as_its() {
     let file = json!({
         "cache_ttl": "5m",
         "historian": {"model": "x"},
-        "dreamer": {"model": "y", "tasks": {"retrospective": {"schedule": ""}, "verify": {"model": "z"}}},
+        "dreamer": {"model": "y", "tasks": {"retrospective": {"schedule": ""}, "curate": {"model": "z"}}},
         "embedding": {"local_runtime": "onnx"},
         "made_up": 1,
         "memory": {"made_up": true}
@@ -420,7 +420,7 @@ fn keys_outside_the_schema_are_removed_and_the_plugins_are_named_as_its() {
         "/historian",
         "/dreamer/model",
         "/dreamer/tasks/retrospective",
-        "/dreamer/tasks/verify/model",
+        "/dreamer/tasks/curate/model",
         "/embedding/local_runtime",
     ] {
         assert!(edits.contains(&Edit::remove(pointer)), "{pointer}");
