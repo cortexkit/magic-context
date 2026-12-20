@@ -1031,6 +1031,71 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn view_read_keys(path: &Path, session: &str) -> rusqlite::Result<Vec<SessionRef>> {
+        let conn = crate::view_reads::open_read_only(path)?;
+        let mut stmt = conn.prepare(
+            "SELECT runner,harness FROM sessions WHERE session=?1
+             UNION SELECT runner,harness FROM app_read_headers WHERE session=?1
+             UNION SELECT runner,harness FROM memory_contexts WHERE session=?1
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![session, (crate::view_reads::MAX_KEYS + 1) as i64],
+            |row| {
+                Ok(SessionRef::new(
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    session,
+                ))
+            },
+        )?;
+        rows.collect()
+    }
+
+    /// Only the exact Setup identity and expected pack, not a restored session.
+    #[cfg(test)]
+    pub(crate) fn view_read_lead(
+        path: &Path,
+        key: &SessionRef,
+    ) -> rusqlite::Result<Option<crate::view_reads::Lead>> {
+        let mut conn = crate::view_reads::open_read_only(path)?;
+        let tx = conn.transaction()?;
+        // An installation can carry the old host's Setup scope until the
+        // destination's first Setup. Its move receipt is not a Setup.
+        let lead = tx
+            .query_row(
+                "SELECT json_extract(state,'$.setup_scope'),json_extract(state,'$.preset')
+             FROM sessions WHERE runner=?1 AND harness=?2 AND session=?3
+               AND json_extract(state,'$.move_reply') IS NULL",
+                params![key.runner, key.harness, key.session],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((Some(scope), Some(preset))) = lead else {
+            return Ok(None);
+        };
+        let context: Option<String> = tx
+            .query_row(
+                "SELECT context FROM memory_contexts WHERE runner=?1 AND harness=?2 AND session=?3",
+                params![key.runner, key.harness, key.session],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(crate::catalog::Preset::parse(&preset)
+            .zip(serde_json::from_str(&scope).ok())
+            .map(|(preset, scope)| crate::view_reads::Lead {
+                scope,
+                preset,
+                expected: context.and_then(|text| serde_json::from_str(&text).ok()),
+            }))
+    }
+
     pub(crate) fn move_source_cut(
         &self,
         runner: Option<&str>,

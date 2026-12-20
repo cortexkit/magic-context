@@ -291,6 +291,23 @@ fn note_row(row: &rusqlite::Row) -> rusqlite::Result<StoredNote> {
     })
 }
 
+/// A by-id view never inherits a project's smart notes. The caller must
+/// first prove which runner owns this harness and session pair.
+#[cfg(test)]
+pub(crate) fn view_session_note(
+    conn: &Connection,
+    key: &cortexkit_role_compaction::read::SessionRef,
+    id: i64,
+) -> rusqlite::Result<Option<StoredNote>> {
+    use rusqlite::OptionalExtension;
+    conn.prepare_cached(&format!(
+        "SELECT {NOTE_COLUMNS} FROM notes WHERE id=?1 AND type='session'
+         AND harness=?2 AND session_id=?3"
+    ))?
+    .query_row(params![id, key.harness, key.session], note_row)
+    .optional()
+}
+
 /// `?, ?, …` for `count` binds.
 fn placeholders(count: usize) -> String {
     vec!["?"; count].join(", ")

@@ -451,6 +451,7 @@ async fn quiet_expiry_forgets_only_the_retired_sessions_setup_and_checkout() {
             SetUp {
                 epoch: Some("epoch".into()),
                 preset: crate::catalog::Preset::Worker,
+                view_generation: Arc::new(()),
             }
         )]
         .into()

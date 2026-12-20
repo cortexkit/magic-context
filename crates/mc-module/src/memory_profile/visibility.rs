@@ -184,6 +184,13 @@ pub(crate) fn background_move_allowed(prior: &str, sensitive: bool, next: &str) 
 pub struct Reader(String);
 
 impl Reader {
+    /// Unlike prompt rendering, a page cannot substitute a fallback profile
+    /// when the session's current pack was not checked.
+    #[cfg(test)]
+    pub(crate) fn for_view(context: &MemoryContext) -> Option<Self> {
+        Some(Self::from_packages(resolve::checked_packages(context)?))
+    }
+
     pub(crate) fn for_session(context: Option<&MemoryContext>) -> Self {
         Self::checked_for_session(context).unwrap_or_default()
     }

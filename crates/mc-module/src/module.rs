@@ -54,6 +54,8 @@ mod stretch_worker;
 #[cfg(test)]
 #[path = "summary/stretch/write/worker_tests.rs"]
 mod stretch_worker_tests;
+#[cfg(test)]
+mod view_reads;
 #[path = "module/wrapup_timer.rs"]
 mod wrapup_timer;
 
@@ -122,6 +124,8 @@ struct Inner<C> {
     /// the `statement_order` module). In memory only: after a restart every
     /// session is set up again.
     set_up: Mutex<HashMap<SessionRef, SetUp>>,
+    #[cfg(test)]
+    view_read_slots: Arc<tokio::sync::Semaphore>,
     setup_count: AtomicUsize,
     /// The chats in memory whose reads of their transcript from the runner
     /// may be refused, so the health report can count long refusals.
@@ -218,6 +222,8 @@ enum Dropped {
 struct SetUp {
     epoch: Option<String>,
     preset: crate::catalog::Preset,
+    #[cfg(test)]
+    view_generation: Arc<()>,
 }
 
 #[cfg(test)]
@@ -318,6 +324,8 @@ enum Job {
         until: u64,
         reply: oneshot::Sender<Result<run::lab::SessionInput, String>>,
     },
+    #[cfg(test)]
+    ViewScope(view_reads::Probe),
 }
 
 #[derive(Clone, Copy)]
@@ -595,6 +603,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 workers: Mutex::new(HashMap::new()),
                 set_up: Mutex::new(HashMap::new()),
                 setup_count: AtomicUsize::new(0),
+                #[cfg(test)]
+                view_read_slots: Arc::new(tokio::sync::Semaphore::new(
+                    view_reads::CONCURRENT_READS,
+                )),
                 refused_reads: Default::default(),
                 summaries_running: Mutex::new(0),
                 stretch_queue: Arc::default(),
@@ -1511,7 +1523,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .send(Job::Setup(route, request, features))
                 .map_err(|_| ModuleError::Stopped)?;
         }
-        set_up.insert(key, SetUp { epoch, preset });
+        set_up.insert(
+            key,
+            SetUp {
+                epoch,
+                preset,
+                #[cfg(test)]
+                view_generation: Arc::new(()),
+            },
+        );
         self.inner
             .setup_count
             .store(set_up.len(), Ordering::Relaxed);
@@ -3038,6 +3058,17 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                 };
                 let mut job = match job {
+                    #[cfg(test)]
+                    Job::ViewScope(probe) => {
+                        probe.answer(
+                            &inner,
+                            &held_key,
+                            session.as_ref(),
+                            carry.as_ref(),
+                            held.is_empty() && unread.is_empty(),
+                        );
+                        continue;
+                    }
                     Job::SummaryLab { from, until, reply } => {
                         // A lab run only reads the session's inputs. It is answered
                         // before the steps every other job starts with, so that it
@@ -3933,6 +3964,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         continue;
                     }
                     Job::SummaryLab { .. } => unreachable!("lab input reads bypass work dispatch"),
+                    #[cfg(test)]
+                    Job::ViewScope(_) => unreachable!("view scope reads bypass work dispatch"),
                     Job::Idle(reply) => {
                         if retry_save {
                             retry_save = !retry_checkpoint(
@@ -4346,6 +4379,8 @@ fn hold(
             let _ = reply.send(Err("the session is being moved".into()));
             None
         }
+        #[cfg(test)]
+        Job::ViewScope(_) => None,
         Job::Idle(_)
         | Job::Busy(_)
         | Job::Resume
@@ -4398,6 +4433,8 @@ fn job_kind(job: &Job) -> &'static str {
         Job::ProjectPack(..) => "project_pack",
         Job::Recent { .. } => "recent",
         Job::SummaryLab { .. } => "summary_lab",
+        #[cfg(test)]
+        Job::ViewScope(_) => "view_scope",
     }
 }
 
@@ -4803,113 +4840,7 @@ mod memory_context_retry_tests;
 mod memory_context_recording;
 
 #[cfg(test)]
-mod config_tests {
-    use super::*;
-    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
-    use cortexkit_role_compaction::setup::ModelRef;
-
-    #[cfg(feature = "managed-settings")]
-    #[test]
-    fn managed_setup_in_an_unregistered_folder_uses_only_the_user_view() {
-        use subc_client_rs::config::{ConfigLayer, ConfigLayerSnapshot, ConfigStatus, ConfigView};
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir(root.join(".cortexkit")).unwrap();
-        std::fs::write(
-            root.join(".cortexkit/magic-context.jsonc"),
-            r#"{"execute_threshold_percentage":90}"#,
-        )
-        .unwrap();
-        let loader =
-            crate::config::Loader::with_user_path(root.join("user.jsonc")).managed_offline(root);
-        let user = serde_json::json!({"execute_threshold_percentage":{"default":70}});
-        loader
-            .config_apply(&ConfigView::new(
-                1,
-                user.clone(),
-                Default::default(),
-                vec![],
-                ConfigStatus::Active,
-            ))
-            .unwrap();
-        let mut project = ConfigView::new(
-            0,
-            user,
-            Default::default(),
-            vec![ConfigLayerSnapshot::file(
-                crate::MODULE_ID,
-                ConfigLayer::Project,
-                root.join(".cortexkit/magic-context.jsonc")
-                    .to_string_lossy(),
-                Some(br#"{"execute_threshold_percentage":{"default":85}}"#.to_vec()),
-            )],
-            ConfigStatus::Unstamped,
-        );
-        project.project_id = Some("pj-registered".to_owned());
-        loader.config_apply(&project).unwrap();
-        let config = Config::Files(loader);
-        let mut route = Route {
-            session: SessionRef::new("runner", "test", "folder-config"),
-            project: None,
-            workdir: Some(root.to_string_lossy().into_owned()),
-            agent_id: None,
-        };
-        assert_eq!(
-            route_settings(&config, &route, "test/model", 100_000).execute_threshold_percentage,
-            70.0
-        );
-        route.project = Some(crate::route::Project {
-            id: "pj-registered".to_owned(),
-            root: root.to_string_lossy().into_owned(),
-        });
-        assert_eq!(
-            route_settings(&config, &route, "test/model", 100_000).execute_threshold_percentage,
-            85.0
-        );
-    }
-
-    #[test]
-    fn folder_only_setup_and_first_tool_match_later_passes() {
-        let root = std::env::temp_dir().join(format!("ck-mc-folder-config-{}", std::process::id()));
-        std::fs::create_dir_all(root.join(".cortexkit")).unwrap();
-        std::fs::write(root.join("user.jsonc"), "{}").unwrap();
-        std::fs::write(root.join(".cortexkit/magic-context.jsonc"), r#"{"execute_threshold_percentage":85,"history_budget_percentage":0.2,"memory":{"injection_budget_tokens":5000}}"#).unwrap();
-        let config = Config::Files(crate::config::Loader::with_user_path(
-            root.join("user.jsonc"),
-        ));
-        let route = Route {
-            session: SessionRef::new("runner", "test", "folder-config"),
-            project: None,
-            workdir: Some(root.to_string_lossy().into_owned()),
-            agent_id: None,
-        };
-        let request = SetupRequest::new(
-            "config-test",
-            ModelRef::new("test", "model"),
-            200_000,
-            32_000,
-            ProviderRules::new(SignedParts::None, EditCost::Suffix),
-            Vec::new(),
-            0,
-        );
-        let session = Session::new(&route, &request, preset::Features::NONE, None);
-        let (folder, model, usable) = session.config_inputs();
-        let later = config.resolve_for_project(folder, session.config_project_id(), &model, usable);
-        let setup = route_settings(&config, &route, &model, usable);
-        let first_tool = route_settings(&config, &route, "", 0);
-        assert_eq!(later.execute_threshold_percentage, 85.0);
-        assert_eq!(
-            setup.execute_threshold_percentage,
-            later.execute_threshold_percentage
-        );
-        assert_eq!(
-            setup.history_budget_percentage,
-            later.history_budget_percentage
-        );
-        assert_eq!(first_tool.memory_budget_tokens, later.memory_budget_tokens);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}
+mod config_tests;
 
 #[cfg(test)]
 #[path = "quiet_session_tests.rs"]

@@ -185,6 +185,8 @@ pub mod upkeep;
 mod user_commands;
 pub mod vault;
 pub mod view_builder;
+#[cfg(test)]
+pub(crate) mod view_reads;
 #[cfg(windows)]
 mod windows_file;
 pub mod workspace;

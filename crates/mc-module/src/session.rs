@@ -919,7 +919,34 @@ fn same(applied: &AppliedView, view: &View) -> bool {
 /// module keeps of the session.
 pub(crate) struct QuietCarry(Box<Session>);
 
+#[cfg(test)]
+impl Session {
+    pub(crate) fn view_read_lead(&self) -> Option<crate::view_reads::Lead> {
+        let scope = self.setup_scope.as_ref()?;
+        // A tools-only restore can still be carrying the tool route's scope.
+        // Never answer using a saved Setup that disagrees with that worker.
+        if !self.compacting()
+            || self.project != scope.project
+            || self.workdir != scope.workdir
+            || self.agent_id != scope.agent_id
+            || self.waiting_for_adoption()
+        {
+            return None;
+        }
+        Some(crate::view_reads::Lead {
+            scope: scope.clone(),
+            preset: self.preset,
+            expected: self.current_memory_context().cloned(),
+        })
+    }
+}
+
 impl QuietCarry {
+    #[cfg(test)]
+    pub(crate) fn view_read_lead(&self) -> Option<crate::view_reads::Lead> {
+        self.0.view_read_lead()
+    }
+
     /// The session's settings inputs, as [`Session::config_inputs`].
     pub(crate) fn config_inputs(&self) -> (Option<&str>, String, u64) {
         self.0.config_inputs()

@@ -42,7 +42,7 @@ impl FleetPlacement {
     }
 }
 
-async fn read(
+pub(crate) async fn read(
     client: &impl RunnerClient,
     session: &SessionRef,
     agent: &str,
