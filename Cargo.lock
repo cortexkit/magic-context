@@ -762,9 +762,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-occipital-lang"
-version = "0.1.25"
+version = "0.1.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e29006cca29a43e4aef9b2f69c9481da1d2e0da1ee39a4bf20490a0ccb361066"
+checksum = "2935a831f8771bd7d40bec7d1c39062824dd5a54c81eb260c44b91543ebc0780"
 dependencies = [
  "cortexkit-rich-ui-syntax 0.4.1",
  "hmac-sha256",

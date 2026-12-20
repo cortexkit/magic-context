@@ -152,25 +152,30 @@ pub(super) fn evaluate(
         truncated: false,
         truncated_fields: vec![],
     });
-    let rendered = evaluate_template(
-        view_manifest.template[slot]["source"]
-            .as_str()
-            .unwrap()
-            .as_bytes(),
-        &context,
-        &HostValues::default(),
-    )
-    .unwrap_or_else(|error| panic!("{} {slot}: {error:?}", binding.name));
-    assert_eq!(rendered.abort, None);
-    assert!(
-        rendered
-            .diagnostics
-            .iter()
-            .all(|diag| diag.severity() != occipital_lang::Severity::Error),
-        "{slot}: {:?}",
-        rendered.diagnostics
-    );
-    rendered.tree.unwrap()
+    let source = view_manifest.template[slot]["source"].as_str().unwrap();
+    let draw = |context: &CheckContext, reader: &str| {
+        let rendered = evaluate_template(source.as_bytes(), context, &HostValues::default())
+            .unwrap_or_else(|error| panic!("{} {slot} ({reader}): {error:?}", binding.name));
+        assert_eq!(rendered.abort, None);
+        assert!(
+            rendered
+                .diagnostics
+                .iter()
+                .all(|diag| diag.severity() != occipital_lang::Severity::Error),
+            "{slot} ({reader}): {:?}",
+            rendered.diagnostics
+        );
+        rendered.tree.unwrap()
+    };
+    let checked = draw(&context, "registry");
+    // Chat Views checks the schemas, but the apps receive only the values.
+    // A page can pass the registry check and still be rejected on opening.
+    let tool = context.tool.as_mut().unwrap();
+    tool.input.schema = Default::default();
+    tool.view.schema = Default::default();
+    let displayed = draw(&context, "app");
+    assert_eq!(displayed, checked, "{} {slot}", binding.name);
+    displayed
 }
 
 fn parts<'a>(nodes: &'a [TreeNode], want: &str) -> Vec<&'a TreeNode> {

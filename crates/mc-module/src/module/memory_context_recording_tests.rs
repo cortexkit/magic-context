@@ -896,9 +896,39 @@ async fn assert_project_pack_ignored(case: &str) {
         "stored context bytes for bundled SWE 1.3.1 when there is no project pack"
     );
     assert_eq!(output, old_output, "Setup and prompt bytes for {case}");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&output)),
+        "4f2561d173bc92eb8f8c2d24642efbd0259879081e65abe3ac6d00d7c20c9a1e",
+        "full recording with the runner's call-key declaration"
+    );
+
+    // The catalog's call_key flag asks the session host to identify each call
+    // for Chat Views. Removing it and recomputing the digest fields must recover
+    // the earlier recordings without changing the prompts or initial view.
     let mut classic_output: serde_json::Value = serde_json::from_slice(&output).unwrap();
     let mut classic_catalog: serde_json::Value =
         serde_json::from_str(classic_output["catalog"].as_str().unwrap()).unwrap();
+    let mut recording_digest = |catalog: &mut Value| {
+        let fields = catalog.as_object_mut().unwrap();
+        fields.remove("catalog_digest");
+        fields.remove("generation");
+        let digest = format!("{:x}", Sha256::digest(serde_jcs::to_vec(fields).unwrap()));
+        fields.insert("catalog_digest".into(), json!(digest));
+        fields.insert("generation".into(), json!(digest));
+        classic_output["catalog"] = json!(serde_jcs::to_string(catalog).unwrap());
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&classic_output).unwrap())
+        )
+    };
+    assert_eq!(
+        classic_catalog
+            .as_object_mut()
+            .unwrap()
+            .remove("capabilities"),
+        Some(json!({"call_key": true}))
+    );
+    let codemode = recording_digest(&mut classic_catalog);
     let mut opt_ins = Vec::new();
     for tool in classic_catalog["tools"].as_array_mut().unwrap() {
         if let Some(modes) = tool.as_object_mut().unwrap().remove("modes") {
@@ -911,19 +941,8 @@ async fn assert_project_pack_ignored(case: &str) {
         opt_ins,
         ["ctx_expand", "ctx_memory", "ctx_note", "ctx_search"]
     );
-    // Pin both the classic catalog and the variant that advertises codemode.
-    let fields = classic_catalog.as_object_mut().unwrap();
-    fields.remove("catalog_digest");
-    fields.remove("generation");
-    let digest = format!("{:x}", Sha256::digest(serde_jcs::to_vec(fields).unwrap()));
-    fields.insert("catalog_digest".into(), json!(digest));
-    fields.insert("generation".into(), json!(digest));
-    classic_output["catalog"] = json!(serde_jcs::to_string(&classic_catalog).unwrap());
     assert_eq!(
-        (
-            format!("{:x}", Sha256::digest(serde_json::to_vec(&classic_output).unwrap())),
-            format!("{:x}", Sha256::digest(&output)),
-        ),
+        (recording_digest(&mut classic_catalog), codemode),
         (
             "5b84df4861a77382fe1ddc89d6b39f268a590ba954bab96874dcfa300b75c3b9".to_owned(),
             "d1093e1d9180c07018706ca2815f2ac9624a1eb0c2af72d610dd9f32d65b83a1".to_owned(),
