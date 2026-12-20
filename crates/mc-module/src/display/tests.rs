@@ -1,4 +1,10 @@
-use std::sync::atomic::AtomicBool;
+use std::{
+    cell::Cell,
+    future::Future,
+    pin::pin,
+    sync::atomic::AtomicBool,
+    task::{Context, Poll, Waker},
+};
 
 use cortexkit_role_tool_display::{canonical_body, DisplayLimits, TOOL_DISPLAY_CAPABILITY};
 use serde_json::json;
@@ -20,12 +26,41 @@ use crate::tool_views::{
 
 use super::{
     discovery::Target,
-    wire::{pinned_route, SendCheck},
+    wire::{guarded_send, pinned_route, SendCheck},
     *,
 };
 
 const SERVER: &str = "display-provider";
 const DAEMON: &str = "incarnation-a";
+
+#[test]
+fn guarded_send_rechecks_liveness_before_resuming_a_parked_operation() {
+    for remains_live in [true, false] {
+        let live = Arc::new(AtomicBool::new(true));
+        let check = Arc::clone(&live);
+        let sent = Cell::new(false);
+        let (resume, parked) = oneshot::channel::<()>();
+        let mut operation = pin!(guarded_send(
+            Box::new(move || check.load(Ordering::Acquire)),
+            async {
+                parked.await.unwrap();
+                sent.set(true);
+                "answer"
+            },
+        ));
+        let mut context = Context::from_waker(Waker::noop());
+        assert_eq!(operation.as_mut().poll(&mut context), Poll::Pending);
+        assert!(!sent.get());
+
+        live.store(remains_live, Ordering::Release);
+        resume.send(()).unwrap();
+        assert_eq!(
+            operation.as_mut().poll(&mut context),
+            Poll::Ready(remains_live.then_some("answer")),
+        );
+        assert_eq!(sent.get(), remains_live);
+    }
+}
 
 fn provider(name: &str, spawn: u64) -> CatalogEntry {
     let mut entry = CatalogEntry::new(name, vec![], vec![]);

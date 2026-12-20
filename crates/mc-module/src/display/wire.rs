@@ -1,4 +1,9 @@
-use std::time::Duration;
+use std::{
+    future::{poll_fn, Future},
+    pin::pin,
+    task::Poll,
+    time::Duration,
+};
 
 use cortexkit_role_tool_display::DisplayLimits;
 use serde::{Deserialize, Serialize};
@@ -23,9 +28,24 @@ pub(super) struct Description {
     pub(super) tool_display: DisplayLimits,
 }
 
-/// Checked on the wire runtime, after any lazy consumer connection, just
-/// before invoking the pinned SDK call.
-pub(super) type SendCheck = Box<dyn FnOnce() -> bool + Send>;
+/// Checked on the wire runtime before each poll of the pinned SDK call.
+pub(super) type SendCheck = Box<dyn Fn() -> bool + Send>;
+
+pub(super) async fn guarded_send<T>(
+    admit: SendCheck,
+    operation: impl Future<Output = T>,
+) -> Option<T> {
+    let mut operation = pin!(operation);
+    poll_fn(move |cx| {
+        // The SDK can park before it queues a request. Don't resume it after
+        // invalidation; a request already handed off cannot be recalled here.
+        if !admit() {
+            return Poll::Ready(None);
+        }
+        operation.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
 
 #[async_trait]
 pub(super) trait Wire: Send + Sync {
@@ -72,13 +92,12 @@ impl Wire for SubcRunnerClient {
         let (target, identity, pin, options) = pinned_route(target);
         consumer
             .on_wire(|consumer| async move {
-                if !admit() {
-                    return Ok(None);
-                }
-                consumer
-                    .call_with_target_pin(target, identity, pin, body, options)
-                    .await
-                    .map(Some)
+                guarded_send(
+                    admit,
+                    consumer.call_with_target_pin(target, identity, pin, body, options),
+                )
+                .await
+                .transpose()
             })
             .await
             .ok()?
