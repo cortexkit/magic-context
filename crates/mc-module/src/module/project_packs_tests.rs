@@ -219,6 +219,105 @@ async fn cold_app_reads_show_the_stored_catalog_choice_without_loading_it() {
     }
 }
 
+#[tokio::test]
+async fn cold_project_view_rechecks_its_catalog_pack_without_persisting() {
+    use crate::tool_views::read::{Read, ReadError};
+    use cortexkit_role_tool_display::{ViewReadCall, ViewReadRequest};
+
+    let fixture = Fixture::new(Reply::NoPin);
+    let pack = legal_project(|_| {});
+    let pin = pack.pack.clone();
+    fixture.record(record(&pin, true));
+    fixture.serve(pack);
+
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let key = &fixture.route.session;
+    let context = saved(&module, key);
+    assert_eq!(context.profile.state, "resolved");
+    assert_eq!(
+        crate::memory_profile::project::origin(&context),
+        Some("catalog")
+    );
+    let category = context.category_ids.as_ref().unwrap()["MATTER_RULES"].as_str();
+    let text = "Submit a matter log for this chat.";
+    write(&module, &fixture.route, "MATTER_RULES", text)
+        .await
+        .unwrap();
+    let (id, retrievals) = module.store_db().unwrap().with_connection(|conn| {
+        conn.query_row(
+            "SELECT id, retrieval_count FROM memories WHERE content=?1",
+            [text],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    });
+    module.idle_foreground(key).await.unwrap();
+    let state = module.serving_store().unwrap().load(key).unwrap();
+    let stored_pack = fixture.row();
+    drop(module);
+
+    let cold = fixture.start();
+    let writes = writes(&cold);
+    assert!(saved(&cold, key).loaded.is_none());
+    let request = serde_json::to_value(ViewReadRequest::new(
+        ViewReadCall::new(
+            subc_protocol::Principal::Reserved {
+                module_id: key.runner.clone(),
+            },
+            &key.session,
+            "call-1",
+        ),
+        vec![id.to_string()],
+    ))
+    .unwrap();
+    let before = fixture.catalog_reads();
+    let body = cold
+        .read_authorized_view(Read::Memories, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"items":[
+            {"id":id.to_string(),"found":true,"text":text,"facts":{"category":category,"level":"project"}},
+        ]})
+    );
+    assert!(
+        fixture.catalog_reads() > before,
+        "a cold view must check the catalog chain"
+    );
+
+    for (name, pack) in [
+        ("changed", record(&compiled(1), true)),
+        ("blocked", blocked_record(&pin)),
+        ("missing", record(&pin, false)),
+    ] {
+        fixture.record(pack);
+        let result = cold
+            .read_authorized_view(Read::Memories, request.clone())
+            .await;
+        assert!(
+            matches!(result, Err(ReadError::ScopeUnavailable)),
+            "{name}: {result:?}"
+        );
+    }
+    assert!(!cold.has_worker(&key.harness, &key.session));
+    assert_eq!(writes.load(Ordering::Relaxed), 0);
+    assert_eq!(fixture.row(), stored_pack);
+    assert_eq!(cold.serving_store().unwrap().load(key).unwrap(), state);
+    cold.store_db().unwrap().with_connection(|conn| {
+        assert_eq!(
+            conn.query_row(
+                "SELECT retrieval_count FROM memories WHERE id=?1",
+                [id],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            retrievals
+        );
+    });
+}
+
 #[tokio::test(start_paused = true)]
 async fn setup_and_tool_first_use_the_stamped_root_before_the_workdir() {
     for setup in [true, false] {

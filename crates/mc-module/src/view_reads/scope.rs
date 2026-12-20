@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use cortexkit_agent_identity::{AgentStatus, WhereStatus};
+use cortexkit_project_identity::Presence;
 use cortexkit_role_compaction::read::SessionRef;
 
 use crate::catalog::{self, Preset};
@@ -22,9 +24,16 @@ pub(crate) struct Lead {
 #[derive(Clone)]
 pub(crate) struct Verified {
     context: MemoryContext,
-    agent_location: Option<serde_json::Value>,
+    agent_location: Option<Residence>,
     pub authority: Authority,
     pub reader: Reader,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Residence {
+    status: WhereStatus,
+    holder: Option<String>,
+    epoch: i64,
 }
 
 impl Verified {
@@ -138,23 +147,27 @@ impl Lead {
                 return None;
             };
             if fresh_agent.agent.agent_id != agent
+                || fresh_agent.agent.status != AgentStatus::Live
                 || !fresh_agent.whereabouts.known
                 || fresh_agent.whereabouts.stale
-                || !matches!(
-                    fresh_agent.whereabouts.moving,
-                    cortexkit_project_identity::Presence::Missing
-                )
+                || !matches!(fresh_agent.whereabouts.moving, Presence::Missing)
             {
                 return None;
             }
-            // Timestamps and unrelated agent metadata do not authorize a
-            // read. A changed location epoch or holder does change the fence.
-            let location = serde_json::to_value(&fresh_agent.whereabouts).ok()?;
-            Some(serde_json::json!([
-                location["epoch"],
-                location["holder"],
-                location["status"]
-            ]))
+            let location = fresh_agent.whereabouts;
+            // Two matching observations must still show that the agent is
+            // held here or unclaimed, not held on another machine.
+            match (&location.status, location.holder.as_deref(), location.epoch) {
+                (WhereStatus::HeldHere, Some(holder), epoch) if !holder.is_empty() && epoch > 0 => {
+                }
+                (WhereStatus::Unclaimed, None, 0) => {}
+                _ => return None,
+            }
+            Some(Residence {
+                status: location.status,
+                holder: location.holder,
+                epoch: location.epoch,
+            })
         } else {
             None
         };

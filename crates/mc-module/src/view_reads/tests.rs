@@ -41,6 +41,9 @@ struct Client(Arc<Mutex<Wire>>);
 #[derive(Default)]
 struct Wire {
     project: Option<Value>,
+    agent: Option<Value>,
+    next_agent: Option<Value>,
+    agent_reads: usize,
     fleet: Option<Value>,
     next_authority_read: Option<Pause>,
     transcripts: usize,
@@ -87,7 +90,12 @@ impl RunnerClient for Client {
             match request["method"].as_str().unwrap() {
                 "context.project" => (wire.project.clone(), wire.next_authority_read.take()),
                 "context.session" => {
-                    let mut reply = fixture_reply("session", 1);
+                    wire.agent_reads += 1;
+                    let mut reply = wire
+                        .next_agent
+                        .take()
+                        .or_else(|| wire.agent.clone())
+                        .unwrap_or_else(|| fixture_reply("session", 1));
                     reply["result"]["agent"]["agent_id"] = request["params"]["agent_id"].clone();
                     (Some(reply), None)
                 }
@@ -247,6 +255,118 @@ async fn scope_denied(module: &Module<Client>, read: Read, key: &SessionRef, ids
         matches!(result, Err(ReadError::ScopeUnavailable)),
         "{result:?}"
     );
+}
+
+fn residence(agent_status: &str, status: &str, holder: Option<&str>, epoch: i64) -> Value {
+    let mut reply = fixture_reply("session", 1);
+    reply["result"]["agent"]["status"] = json!(agent_status);
+    reply["result"]["where"]["status"] = json!(status);
+    reply["result"]["where"]["holder"] = json!(holder);
+    reply["result"]["where"]["epoch"] = json!(epoch);
+    reply
+}
+
+#[tokio::test]
+async fn stable_nonlocal_residence_refuses_the_whole_view() {
+    let fixture = Fixture::new();
+    let module = fixture.module();
+    Fixture::setup(&module, &fixture.route).await;
+    let key = &fixture.route.session;
+    let id = Fixture::note(&module, key, "local note");
+    fixture.client.0.lock().unwrap().agent =
+        Some(residence("live", "held_elsewhere", Some("other-box"), 7));
+    let result = module
+        .read_authorized_view(Read::Notes, request(key, &[id, 99999]))
+        .await;
+    assert!(
+        matches!(result, Err(ReadError::ScopeUnavailable)),
+        "a matching held_elsewhere pair authorized the page"
+    );
+}
+
+#[tokio::test]
+async fn live_local_and_unclaimed_agents_can_read_views() {
+    let fixture = Fixture::new();
+    let module = fixture.module();
+    Fixture::setup(&module, &fixture.route).await;
+    let key = &fixture.route.session;
+    let id = Fixture::note(&module, key, "local note");
+    for (status, holder, epoch) in [("held_here", Some("local-box"), 7), ("unclaimed", None, 0)] {
+        fixture.client.0.lock().unwrap().agent = Some(residence("live", status, holder, epoch));
+        assert_eq!(
+            page(&module, Read::Notes, key, &[id]).await["items"][0]["text"],
+            "local note"
+        );
+    }
+}
+
+#[tokio::test]
+async fn two_valid_residence_answers_must_agree() {
+    let fixture = Fixture::new();
+    let module = fixture.module();
+    Fixture::setup(&module, &fixture.route).await;
+    let key = &fixture.route.session;
+    let id = Fixture::note(&module, key, "local note");
+    for (status, holder, epoch) in [
+        ("held_here", Some("other-holder"), 7),
+        ("held_here", Some("first-holder"), 8),
+        ("unclaimed", None, 0),
+    ] {
+        {
+            let mut wire = fixture.client.0.lock().unwrap();
+            wire.next_agent = Some(residence("live", "held_here", Some("first-holder"), 7));
+            wire.agent = Some(residence("live", status, holder, epoch));
+        }
+        scope_denied(&module, Read::Notes, key, &[id]).await;
+    }
+}
+
+#[tokio::test]
+async fn unrecognized_or_inconsistent_residence_and_nonlive_agents_refuse_views() {
+    let fixture = Fixture::new();
+    let module = fixture.module();
+    Fixture::setup(&module, &fixture.route).await;
+    let key = &fixture.route.session;
+    let id = Fixture::note(&module, key, "local note");
+    for (agent, status, holder, epoch) in [
+        ("unknown", "held_here", Some("local-box"), 7),
+        ("retired", "held_here", Some("local-box"), 7),
+        ("live", "archived", Some("local-box"), 7),
+        ("live", "future-residence", Some("local-box"), 7),
+        ("live", "held_here", None, 7),
+        ("live", "held_here", Some(""), 7),
+        ("live", "held_here", Some("local-box"), 0),
+        ("live", "unclaimed", Some("local-box"), 0),
+        ("live", "unclaimed", None, 7),
+    ] {
+        fixture.client.0.lock().unwrap().agent = Some(residence(agent, status, holder, epoch));
+        let result = module
+            .read_authorized_view(Read::Notes, request(key, &[id]))
+            .await;
+        assert!(
+            matches!(result, Err(ReadError::ScopeUnavailable)),
+            "{agent}/{status}/{holder:?}/{epoch}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_and_stale_hub_residence_refuses_without_a_second_read() {
+    let fixture = Fixture::new();
+    let module = fixture.module();
+    Fixture::setup(&module, &fixture.route).await;
+    let key = &fixture.route.session;
+    let id = Fixture::note(&module, key, "local note");
+    let before = {
+        let mut wire = fixture.client.0.lock().unwrap();
+        let mut reply = residence("live", "unclaimed", None, 0);
+        reply["result"]["where"]["known"] = json!(false);
+        reply["result"]["where"]["stale"] = json!(true);
+        wire.agent = Some(reply);
+        wire.agent_reads
+    };
+    scope_denied(&module, Read::Notes, key, &[id]).await;
+    assert_eq!(fixture.client.0.lock().unwrap().agent_reads, before + 1);
 }
 
 #[test]
