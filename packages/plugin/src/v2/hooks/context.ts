@@ -332,6 +332,7 @@ import { createV2RpcLiveSessionState } from "./rpc-live-state";
 import { createV2RustRefusalRecovery, resolveV2RustModeModuleClient } from "./rust-mode";
 import { hasRequiredSessionAPI, OPENCODE2_SESSION_API_NOTICE } from "./session-api-gate";
 import { runV2SessionProjectBackfill } from "./session-project-backfill";
+import { reportV2StartupConfigWarnings } from "./startup-config-notice";
 import { createV2StorageGate, probeV2StorageAtBoot, startV2StorageRecovery } from "./storage-gate";
 import {
     dropStorageNotices,
@@ -831,6 +832,18 @@ interface RecoveredInstructions {
 
 const contextPass = new AsyncLocalStorage<V2ContextPass>();
 
+/** What the host's model catalog says about one model's image input. */
+interface ImageBudgetCatalogRow {
+    imageInput: boolean;
+    runtimeProvider: string | undefined;
+}
+
+/** The catalog row one managed pass held for its model when it started. */
+interface KeptImageBudgetRow {
+    key: string;
+    model: ImageBudgetCatalogRow;
+}
+
 function noteCheckpointWithoutTail(
     sessionID: string,
     cut: ReturnType<V2StoreReader["latestCompaction"]>,
@@ -1252,9 +1265,7 @@ type ContextCleanup = Partial<
 export async function registerContext(context: V2Context) {
     const directory = context.location.directory;
     const config = loadPluginConfigDetailed(directory).config;
-    for (const warning of new Set(config.configWarnings)) {
-        log(`[magic-context] config warning: ${warning}`);
-    }
+    reportV2StartupConfigWarnings(config);
     log(`[magic-context] OpenCode 2 keep_subagents=${config.keep_subagents === true}`);
     setHomeProjectPermission(config.allow_home_project);
     if (!config.enabled) return;
@@ -1423,13 +1434,7 @@ async function setupContext(
 ) {
     const directory = context.location.directory;
     const applyImageBudget = hasPostHookImageBudget(context.app?.version);
-    const imageBudgetModels = new Map<
-        string,
-        {
-            imageInput: boolean;
-            runtimeProvider: string | undefined;
-        }
-    >();
+    const imageBudgetModels = new Map<string, ImageBudgetCatalogRow>();
     const checkedFitModels = new BoundedSessionMap<true>(1000);
     const loggedUnknownImageCapabilities = new BoundedSessionMap<true>(1000);
     const loggedUnknownImageProviders = new BoundedSessionMap<true>(1000);
@@ -1501,9 +1506,17 @@ async function setupContext(
             if (fitCatalogInFlight?.read === read) fitCatalogInFlight = undefined;
         }
     };
-    const budgetedDraft = (draft: SessionContext) => {
+    /**
+     * `kept` is the row one managed pass held when it started. A `model.updated`
+     * or `provider.updated` event empties the live map at any point, so a pass
+     * whose catalog read finished before the event would otherwise size its
+     * final fit without the host's image budget and refuse a request the host
+     * shrinks below the window. Only the pass that read the row may hand it in;
+     * the post-pass admission check passes nothing and re-reads the catalog.
+     */
+    const budgetedDraft = (draft: SessionContext, kept?: KeptImageBudgetRow) => {
         const key = fitModelKey(draft);
-        const model = imageBudgetModels.get(key);
+        const model = imageBudgetModels.get(key) ?? (kept?.key === key ? kept.model : undefined);
         const runtimeProvider = model?.runtimeProvider;
         if (
             !model &&
@@ -3869,6 +3882,14 @@ async function setupContext(
             void withoutSqliteTransformPass(() => warmModelLimitCacheFromCatalog(context));
         if (applyImageBudget && !compactionOff && !imageBudgetModels.get(fitModelKey(draft)))
             await withoutSqliteTransformPass(() => prepareFitCatalog(draft));
+        // Keep this pass's row in a local, never in shared state: two passes of one
+        // session can overlap (an interrupt followed by a new request), and neither
+        // may size its request with the other's catalog read.
+        const keptImageBudget: KeptImageBudgetRow | undefined = (() => {
+            const key = fitModelKey(draft);
+            const model = imageBudgetModels.get(key);
+            return model ? { key, model } : undefined;
+        })();
         agents.set(draft.sessionID, draft.agent);
         // Per-model descriptions are applied to this request's draft only.
         // `context.tool.transform` must never be called from here: the host keeps
@@ -3921,7 +3942,7 @@ async function setupContext(
                     );
                     const sizing = requestSizingInput(
                         sizingDraft,
-                        budgetedDraft(sizingDraft).messages,
+                        budgetedDraft(sizingDraft, keptImageBudget).messages,
                     );
                     return (
                         measureLkgReplay({
@@ -4661,7 +4682,7 @@ async function setupContext(
                                   mapped.render(false, messagesForSizing(), sources),
                                   checkpointRebuildPermitted,
                               );
-                              const sizing = budgetedDraft(sizingDraft);
+                              const sizing = budgetedDraft(sizingDraft, keptImageBudget);
                               if (!imageBudgetRecovery && !sizing.evictedImages) return undefined;
                               const estimate = estimateCheckpointRequest(
                                   sizingDraft,
@@ -4692,7 +4713,7 @@ async function setupContext(
                               mapped.render(false),
                               checkpointRebuildPermitted,
                           );
-                          const sizing = budgetedDraft(sizingDraft);
+                          const sizing = budgetedDraft(sizingDraft, keptImageBudget);
                           // Keep the shared estimator unless we can model a fixed image-budget
                           // eviction or have a checkpoint carrier to include in the count.
                           if ((!checkpoint || submitted === undefined) && !sizing.evictedImages)

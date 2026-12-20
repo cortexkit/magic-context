@@ -20,9 +20,8 @@ import { HEAD_IDS } from "./payload";
 import type { SessionContext, V2Message } from "./types";
 
 test("every pinned OpenCode version using the post-hook image budget has been checked upstream", () => {
-    // 2.5 keeps 2.4.6's rules; 2.6 still uses the same byte thresholds, and
-    // 2.6.3 has no media-limit source change from 2.6.0.
-    const checkedVersions = ["2.4.6", "2.5.0", "2.5.1", "2.6.0", "2.6.3"];
+    // 2.5 keeps 2.4.6's rules; 2.6.3 through 2.6.5 keep 2.6.0's media limits.
+    const checkedVersions = ["2.4.6", "2.5.0", "2.5.1", "2.6.0", "2.6.3", "2.6.4", "2.6.5"];
     expect(versions.compatibility.filter(hasPostHookImageBudget)).toEqual(checkedVersions);
     expect(hasPostHookImageBudget("2.4.5")).toBe(false);
     expect(hasPostHookImageBudget("2.4.6-rc.1")).toBe(false);
@@ -552,6 +551,221 @@ test.each([
         expect(attempt.error).toBeDefined();
     } finally {
         update.resolve();
+        post.mockRestore();
+        await f.cleanup();
+    }
+});
+
+/**
+ * A host event stream that delivers `model.updated` when the test asks. `emit`
+ * resolves once every subscriber has handled the event, so a test can place the
+ * event at an exact point of a running pass.
+ */
+function modelUpdates() {
+    const subscribers = new Set<(handled: () => void) => void>();
+    const untilAborted = (signal: AbortSignal) =>
+        new Promise<void>((resolve) => {
+            if (signal.aborted) resolve();
+            else signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+    const stream = async function* ({
+        signal,
+        types,
+    }: {
+        signal: AbortSignal;
+        types?: readonly string[];
+    }): AsyncGenerator<unknown> {
+        if (types && !types.includes("model.updated")) {
+            await untilAborted(signal);
+            return;
+        }
+        const queue: (() => void)[] = [];
+        let wake: (() => void) | undefined;
+        const deliver = (handled: () => void) => {
+            queue.push(handled);
+            wake?.();
+        };
+        subscribers.add(deliver);
+        const stop = () => wake?.();
+        signal.addEventListener("abort", stop);
+        try {
+            while (!signal.aborted) {
+                const handled = queue.shift();
+                if (!handled) {
+                    await new Promise<void>((resolve) => {
+                        wake = resolve;
+                    });
+                    wake = undefined;
+                    continue;
+                }
+                yield { type: "model.updated" };
+                // The subscriber asks for the next event only after handling this one.
+                handled();
+            }
+        } finally {
+            subscribers.delete(deliver);
+            signal.removeEventListener("abort", stop);
+        }
+    };
+    const emit = async () => {
+        if (subscribers.size === 0) throw new Error("no model.updated subscriber");
+        await Promise.all(
+            [...subscribers].map((deliver) => new Promise<void>((resolve) => deliver(resolve))),
+        );
+    };
+    return { stream, emit };
+}
+
+/**
+ * One turn whose five large PNGs put the request over the window until the
+ * host's image budget replaces four of them, as on OpenCode 2.6.0.
+ */
+function fiveImageRaceFixture(seed: number, listed: () => boolean) {
+    const model = "image-budget-race-model";
+    const limit = { context: 20_000, output: 1_024 };
+    const updates = modelUpdates();
+    const fixture = oc2ContextFixture(seed, {
+        area: "image-budget-race",
+        appVersion: "2.6.0",
+        model,
+        limit,
+        listModels: () =>
+            listed()
+                ? [
+                      {
+                          id: model,
+                          modelID: model,
+                          providerID: "openai",
+                          package: "@opencode/ai/providers/openai",
+                          limit,
+                          capabilities: { input: ["text", "image"] },
+                      },
+                  ]
+                : [],
+        eventStream: updates.stream,
+    });
+    const fiveImageTurn = (draft: SessionContext) => {
+        draft.messages = draft.messages.slice(-3);
+        draft.messages.at(-1)!.content.push(...fiveImages());
+    };
+    return { fixture, emit: updates.emit, fiveImageTurn };
+}
+
+const FIRST_PASS_REDUCED = "over-window first pass reduced";
+const CATALOG_UNAVAILABLE = "catalog input capabilities unavailable";
+
+test("a model update after the pass read the catalog still sizes the final fit with the host image budget", async () => {
+    const race = fiveImageRaceFixture(289, () => true);
+    const f = await race.fixture;
+    const postprocessOriginal = postprocess.runPostTransformPhase;
+    let emitted = false;
+    // The post-transform phase runs after the pass read the catalog and before
+    // the final fit: the event lands between the two.
+    const post = spyOn(postprocess, "runPostTransformPhase").mockImplementation(async (args) => {
+        const result = await postprocessOriginal(args);
+        if (!emitted) {
+            emitted = true;
+            await race.emit();
+        }
+        return result;
+    });
+    try {
+        f.respond();
+        f.user("Count these images.", 1000);
+        const turn = await f.attempt(race.fiveImageTurn);
+        expect(emitted).toBe(true);
+        expect(turn.logs).not.toContainEqual(expect.stringContaining(CATALOG_UNAVAILABLE));
+        expect(turn.logs).not.toContainEqual(expect.stringContaining("(MC-H06)"));
+        expect(turn.logs).toContainEqual(expect.stringContaining(FIRST_PASS_REDUCED));
+        expect(turn.error).toBeUndefined();
+        expect(textAndImageTokens(budgetImageSizingMessages(turn.draft.messages))).toBeLessThan(
+            20_000,
+        );
+    } finally {
+        post.mockRestore();
+        await f.cleanup();
+    }
+});
+
+test("the admission check after a model update sizes the untrimmed draft, not the pass's kept catalog row", async () => {
+    let listed = true;
+    const race = fiveImageRaceFixture(290, () => listed);
+    const f = await race.fixture;
+    const postprocessOriginal = postprocess.runPostTransformPhase;
+    let emitted = false;
+    const post = spyOn(postprocess, "runPostTransformPhase").mockImplementation(async (args) => {
+        const result = await postprocessOriginal(args);
+        if (!emitted) {
+            emitted = true;
+            // The update removes the model's image metadata from the catalog.
+            listed = false;
+            await race.emit();
+        }
+        return result;
+    });
+    try {
+        f.respond();
+        f.user("Count these images.", 1000);
+        const turn = await f.attempt(race.fiveImageTurn);
+        expect(emitted).toBe(true);
+        // The final fit inside the pass used the row the pass started with.
+        expect(turn.logs).toContainEqual(expect.stringContaining(FIRST_PASS_REDUCED));
+        expect(turn.logs).not.toContainEqual(expect.stringContaining("(MC-H06)"));
+        // The admission check re-read the catalog, found no row and refused the
+        // untrimmed five-image request.
+        expect(turn.logs).toContainEqual(expect.stringContaining("arm=image-budget-over-window"));
+        expect(turn.error).toBeDefined();
+    } finally {
+        post.mockRestore();
+        await f.cleanup();
+    }
+});
+
+test("two overlapping passes of one session never share their kept catalog rows", async () => {
+    let listed = true;
+    const race = fiveImageRaceFixture(291, () => listed);
+    const f = await race.fixture;
+    const postprocessOriginal = postprocess.runPostTransformPhase;
+    const firstPaused = Promise.withResolvers<void>();
+    const resumeFirst = Promise.withResolvers<void>();
+    let calls = 0;
+    const post = spyOn(postprocess, "runPostTransformPhase").mockImplementation(async (args) => {
+        const result = await postprocessOriginal(args);
+        if (calls++ === 0) {
+            firstPaused.resolve();
+            await resumeFirst.promise;
+        }
+        return result;
+    });
+    try {
+        f.respond();
+        f.user("Count these images.", 1000);
+        // The first pass reads a catalog with the model's image metadata, then
+        // waits before its final fit.
+        const first = f.attempt(race.fiveImageTurn);
+        await firstPaused.promise;
+        listed = false;
+        await race.emit();
+        // The second pass reads a catalog without the row. It must not size its
+        // request with the first pass's row.
+        const second = await f.attempt(race.fiveImageTurn);
+        expect(second.logs).toContainEqual(expect.stringContaining(CATALOG_UNAVAILABLE));
+        expect(second.logs).toContainEqual(expect.stringContaining("(MC-H06)"));
+        expect(second.error).toBeDefined();
+        // Restore the catalog without another event: the first pass's live row is
+        // still gone, so its final fit depends on the row it kept. The second pass
+        // must not have removed that row when it finished.
+        listed = true;
+        resumeFirst.resolve();
+        const turn = await first;
+        expect(turn.logs).toContainEqual(expect.stringContaining(FIRST_PASS_REDUCED));
+        // This log window also holds the second pass's refusal, and only that one.
+        expect(
+            turn.logs.filter((line) => line.includes("over-window first pass not sent")),
+        ).toHaveLength(1);
+        expect(turn.error).toBeUndefined();
+    } finally {
+        resumeFirst.resolve();
         post.mockRestore();
         await f.cleanup();
     }

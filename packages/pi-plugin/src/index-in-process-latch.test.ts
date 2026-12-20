@@ -278,6 +278,100 @@ describe("Pi in-process child guard (#247)", () => {
 			db.close();
 		}
 	}, 15_000);
+
+	it("startup maintenance lists sessions once on first boot and zero times when both backfills are complete (#1149)", async () => {
+		const configHome = isolateXdgEnv();
+		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
+		const projectDir = join(configHome, "project-1149");
+		mkdirSync(projectDir, { recursive: true });
+		const sessionPath = join(configHome, "session-1149.jsonl");
+		writeFileSync(
+			sessionPath,
+			[
+				JSON.stringify({ type: "session", timestamp: "2020-01-01T00:00:00Z" }),
+				JSON.stringify({
+					type: "message",
+					message: { timestamp: 1700, role: "user" },
+				}),
+			].join("\n"),
+		);
+
+		const callbacks: Array<() => void> = [];
+		const schedule = spyOn(
+			bootQuiet,
+			"scheduleAfterBootQuiet",
+		).mockImplementation((task, delay) => {
+			if (delay === 0) callbacks.push(task);
+			const timer = setTimeout(() => {}, 0);
+			clearTimeout(timer);
+			return timer;
+		});
+		let listCalls = 0;
+		const list = spyOn(
+			piSessionApi,
+			"loadDefaultPiSessionApi",
+		).mockResolvedValue({
+			listSessions: () => {
+				listCalls++;
+				return [{ id: "s-1149", cwd: projectDir, path: sessionPath }];
+			},
+			loadEntriesFromFile: () => [],
+		});
+		let latestActivityRun: Promise<void> | undefined;
+		const realActivity = piActivity.backfillPiSessionActivity;
+		const activity = spyOn(
+			piActivity,
+			"backfillPiSessionActivity",
+		).mockImplementation((targetDb, harness, pathsOrLoader) => {
+			const p = realActivity(targetDb, harness, pathsOrLoader);
+			latestActivityRun = p;
+			return p;
+		});
+		let observedDb: Database | undefined;
+		const runBackfill = projectBackfill.runSessionProjectBackfill;
+		const run = spyOn(
+			projectBackfill,
+			"runSessionProjectBackfill",
+		).mockImplementation((targetDb, source, options) => {
+			observedDb = targetDb;
+			return runBackfill(targetDb, source, options);
+		});
+
+		const bootAndRunMaintenance = async () => {
+			latestActivityRun = undefined;
+			await magicContextPiExtension(createCountingPi().pi);
+			expect(callbacks).toHaveLength(1);
+			callbacks.pop()?.();
+			await run.mock.results.at(-1)?.value;
+			await Promise.resolve();
+			await Promise.resolve();
+			if (latestActivityRun) await latestActivityRun;
+		};
+
+		try {
+			// First boot: both backfills need to run -> listSessions() called exactly once, activity advances.
+			await bootAndRunMaintenance();
+			expect(listCalls).toBe(1);
+			expect(observedDb).toBeDefined();
+			expect(
+				observedDb
+					?.prepare(
+						"SELECT value FROM schema_migrations_meta WHERE key = 'retrospective_activity:s-1149'",
+					)
+					.get(),
+			).toEqual({ value: "1700" });
+
+			// Second boot against the same persisted store: both backfills complete -> 0 listSessions() calls.
+			__test.clearPiStartupMaintenanceClaim();
+			await bootAndRunMaintenance();
+			expect(listCalls).toBe(1);
+		} finally {
+			run.mockRestore();
+			activity.mockRestore();
+			list.mockRestore();
+			schedule.mockRestore();
+		}
+	}, 15_000);
 	it("registers independent sessions in the same process", async () => {
 		isolateXdgEnv();
 		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];

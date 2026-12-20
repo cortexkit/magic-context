@@ -279,7 +279,7 @@ function hasMigratedV2Schema(tables: Set<string>): boolean {
 }
 
 /** A native OpenCode 2 store, or a v1 store an OpenCode 2 host has migrated. */
-function isOpenCodeV2Store(
+export function isOpenCodeV2Store(
     db: OpenCodeStoreSchemaDatabase,
     schema: "main" | "oc_backfill" = "main",
 ): boolean {

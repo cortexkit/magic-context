@@ -72,6 +72,11 @@ const ENUMS = new Set([
     "query error",
     "path missing",
     "schema too old",
+    // OpenCode host choice (generation and what decided it).
+    "v1",
+    "v2",
+    "store",
+    "guess",
 ]);
 const CONFIG_ENUMS = new Set([
     "ts",

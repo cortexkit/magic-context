@@ -11,11 +11,15 @@ import {
 } from "@magic-context/core/shared/data-path";
 import {
     assertOpenCodeStoreGeneration,
+    detectOpenCodeStoreGeneration,
     formatOpenCodeDbDoctorLine,
+    isOpenCodeV2Store,
     type OpenCodeDbPathResolution,
     type OpenCodeHostGeneration,
+    type OpenCodeStoreGeneration,
     openCodeDbPathExists,
     openCodeHostGenerationFromVersion,
+    type ResolveOpenCodeDbPathOptions,
     resolveOpenCodeDbPath,
 } from "@magic-context/core/shared/opencode-db-path";
 import { parse as parseJsonc } from "comment-json";
@@ -26,9 +30,14 @@ import {
     scanHistorianDumpFiles,
     scanHistorianSessionDumpDirs,
 } from "./historian-dump-dirs";
-import { inspectMagicContextLogs, type LogFileInspection } from "./log-lines";
+import { inspectMagicContextLogs, type LogFileInspection, type LogPathOptions } from "./log-lines";
 import { detectOpenCodeInstallations } from "./opencode-detect";
-import { describeOpenCodeInstallations, type OpenCodeInstallationReport } from "./opencode-helpers";
+import {
+    chooseOpenCodeHostGeneration,
+    describeOpenCodeInstallations,
+    type OpenCodeHostSummary,
+    type OpenCodeInstallationReport,
+} from "./opencode-helpers";
 import {
     getOpenCodePluginCacheRoots,
     getOpenCodePluginPackageJsonPath,
@@ -60,6 +69,11 @@ export interface DiagnosticReport {
     opencodeVersion: string | null;
     /** Every detected install, with the first detection-ladder rung marked active. */
     opencodeInstallations: OpenCodeInstallationReport[];
+    /**
+     * The OpenCode generation the session store and plugin cache sections
+     * describe, and how it was decided. Logs are read for both generations.
+     */
+    openCodeHost?: OpenCodeHostSummary;
     configPaths: ConfigPaths;
     opencodeConfigHasPlugin: boolean;
     tuiConfigHasPlugin: boolean;
@@ -173,10 +187,14 @@ export interface SessionHistorianBucket {
 export interface HistorianDumpsReport {
     /**
      * Dumps written by current plugins: one subdirectory per session under
-     * `${tmpdir}/opencode/magic-context/historian/`.
+     * `${tmpdir}/<harness>/magic-context/historian/`. The OpenCode issue report
+     * reads both the `opencode2` and the `opencode` historian root.
      */
     sessionDumps: {
+        /** The first historian root read; `dirs` lists every root. */
         dir: string;
+        /** Every historian root read, in the order they were read. */
+        dirs?: string[];
         /** Dump files across every session directory. */
         count: number;
         /** Session directories holding at least one dump. */
@@ -190,12 +208,13 @@ export interface HistorianDumpsReport {
      */
     byProject: ProjectHistorianBucket[];
     /**
-     * Dumps that plugins before 0.18 wrote directly into
-     * `${tmpdir}/opencode/magic-context/historian/`, without a session
-     * subdirectory. Empty on fresh installs.
+     * Dumps that plugins before 0.18 wrote directly into a historian root,
+     * without a session subdirectory. Empty on fresh installs.
      */
     legacyDumps: {
+        /** The first historian root read; `dirs` lists every root. */
         dir: string;
+        dirs?: string[];
         count: number;
         recent: HistorianDumpSummary[];
     };
@@ -519,13 +538,23 @@ const DUMPS_PER_BUCKET_LIMIT = 5;
  *   - `legacyDumps`: files directly in the harness historian dir, from plugins
  *     before 0.18.
  *
- * `historianRoot` is the harness historian dir; tests pass a scratch dir.
+ * `historianRoots` are the harness historian dirs, read in order: the OpenCode
+ * 2 plugin writes under `opencode2` and the OpenCode 1 plugin under
+ * `opencode`, and one machine can have run both. Tests pass scratch dirs.
  */
 export function collectHistorianDumps(
     recentSessions: RecentSessionSummary[],
-    historianRoot: string = getMagicContextHistorianDir("opencode"),
+    historianRoots: string | readonly string[] = [
+        getMagicContextHistorianDir("opencode2"),
+        getMagicContextHistorianDir("opencode"),
+    ],
 ): DiagnosticReport["historianDumps"] {
-    const sessionDirs = scanHistorianSessionDumpDirs(historianRoot);
+    const roots = [
+        ...new Set(typeof historianRoots === "string" ? [historianRoots] : historianRoots),
+    ];
+    const sessionDirs = roots
+        .flatMap((root) => scanHistorianSessionDumpDirs(root))
+        .sort((a, b) => (b.files[0]?.mtime ?? 0) - (a.files[0]?.mtime ?? 0));
 
     // Build per-project buckets from unique directories. We iterate the recent
     // sessions in time-DESC order, so the first session that touches a given
@@ -555,11 +584,14 @@ export function collectHistorianDumps(
         });
     }
 
-    const legacyListing = listDumpsInDir(historianRoot, DUMPS_PER_BUCKET_LIMIT);
+    const legacyFiles = roots
+        .flatMap((root) => scanHistorianDumpFiles(root).map((file) => ({ root, file })))
+        .sort((a, b) => b.file.mtime - a.file.mtime);
 
     return {
         sessionDumps: {
-            dir: historianRoot,
+            dir: roots[0] ?? "",
+            dirs: roots,
             count: sessionDirs.reduce((sum, session) => sum + session.files.length, 0),
             sessionCount: sessionDirs.length,
             sessions: sessionDirs.slice(0, SESSION_DUMP_BUCKET_LIMIT).map((session) => ({
@@ -570,9 +602,12 @@ export function collectHistorianDumps(
         },
         byProject: [...buckets.values()],
         legacyDumps: {
-            dir: historianRoot,
-            count: legacyListing.count,
-            recent: legacyListing.recent,
+            dir: roots[0] ?? "",
+            dirs: roots,
+            count: legacyFiles.length,
+            recent: legacyFiles
+                .slice(0, DUMPS_PER_BUCKET_LIMIT)
+                .flatMap(({ root, file }) => summarizeDumps(root, [file], 1)),
         },
     };
 }
@@ -811,15 +846,60 @@ export async function collectHistorianRuns(
 }
 
 /**
- * Plugin logs an issue report reads for this host. The OpenCode 2 plugin writes
- * under the `opencode2` temp subtree, so on an OpenCode 2 host its log comes
- * first; the OpenCode 1 log follows because a machine that just upgraded has
- * its earlier history there.
+ * Plugin logs an issue report reads. The OpenCode 2 plugin writes under the
+ * `opencode2` temp subtree and the OpenCode 1 plugin under `opencode`. Both are
+ * read whatever host doctor detects: the detected host can be wrong (OpenCode
+ * Desktop reports no version), and a machine that ran both, or just upgraded,
+ * has history in both. Their lines are merged by timestamp when bundled.
  */
-export function openCodeIssueLogHarnesses(
-    hostGeneration: "v1" | "v2",
-): Array<"opencode" | "opencode2"> {
-    return hostGeneration === "v2" ? ["opencode2", "opencode"] : ["opencode"];
+export function openCodeIssueLogHarnesses(): Array<"opencode" | "opencode2"> {
+    return ["opencode2", "opencode"];
+}
+
+/**
+ * Inspect every issue-report log candidate. The primary log, shown as the
+ * report's single `logFile`, is the most recently written existing file, so a
+ * stale log from a host the user stopped running does not stand for the run.
+ */
+export function collectOpenCodeIssueLogs(options: LogPathOptions = {}): {
+    logFiles: LogFileInspection[];
+    primaryLog: LogFileInspection;
+} {
+    const logFiles = openCodeIssueLogHarnesses()
+        .flatMap((harness) => inspectMagicContextLogs(harness, options))
+        .filter((file, index, all) => all.findIndex((other) => other.path === file.path) === index);
+    const newest = logFiles
+        .filter((file) => file.exists)
+        .reduce<LogFileInspection | undefined>(
+            (best, file) => (!best || (file.mtimeMs ?? 0) > (best.mtimeMs ?? 0) ? file : best),
+            undefined,
+        );
+    // getMagicContextLogPaths always returns at least the temp path, so the list is never empty.
+    return { logFiles, primaryLog: newest ?? (logFiles[0] as LogFileInspection) };
+}
+
+/**
+ * The generation of the OpenCode store on disk, for hosts that report no
+ * version. The store the OpenCode 2 resolver names is read first, then the
+ * OpenCode 1 one; the first readable store that shows a generation decides. A
+ * store OpenCode 2 converted from OpenCode 1 keeps the old tables beside the
+ * new ones, and counts as OpenCode 2.
+ */
+export async function readOpenCodeStoreGeneration(
+    options: ResolveOpenCodeDbPathOptions = {},
+): Promise<OpenCodeStoreGeneration> {
+    const paths = [
+        resolveOpenCodeDbPath("v2", options).path,
+        resolveOpenCodeDbPath("v1", options).path,
+    ].filter((path, index, all) => path !== ":memory:" && all.indexOf(path) === index);
+    for (const path of paths) {
+        const result = await collectDatabaseRows<OpenCodeStoreGeneration>(path, (db) => [
+            isOpenCodeV2Store(db) ? "v2" : detectOpenCodeStoreGeneration(db),
+        ]);
+        const generation = result.available ? result.rows[0] : undefined;
+        if (generation && generation !== "unknown") return generation;
+    }
+    return "unknown";
 }
 
 // ── Main entry ─────────────────────────────────────────────────────
@@ -857,12 +937,17 @@ export async function collectDiagnostics(
     }
     const opencodeInstallations = describeOpenCodeInstallations(detectOpenCodeInstallations());
     const activeInstallation = opencodeInstallations[0];
-    const hostGeneration = openCodeHostGenerationFromVersion(activeInstallation?.version);
-    const logFiles = openCodeIssueLogHarnesses(hostGeneration)
-        .flatMap((harness) => inspectMagicContextLogs(harness))
-        .filter((file, index, all) => all.findIndex((other) => other.path === file.path) === index);
-    const primaryLog = logFiles.find((file) => file.exists) ?? logFiles[0];
-    const conflictResult = detectConflicts(process.cwd(), { compactionEnabled, hostGeneration });
+    // Store-bound sections (session picker, plugin cache) follow the host the
+    // shared rule picks; plugin configuration still follows the active install.
+    const hostChoice = await chooseOpenCodeHostGeneration(opencodeInstallations, () =>
+        readOpenCodeStoreGeneration(),
+    );
+    const hostGeneration = hostChoice.generation;
+    const { logFiles, primaryLog } = collectOpenCodeIssueLogs();
+    const conflictResult = detectConflicts(process.cwd(), {
+        compactionEnabled,
+        hostGeneration: openCodeHostGenerationFromVersion(activeInstallation?.version),
+    });
     const openCodeDatabaseResolution = resolveOpenCodeDbPath(hostGeneration);
     const recentSessions = await collectRecentSessions(openCodeDatabaseResolution, hostGeneration);
     let openCodeInstallKind: "cli" | "desktop" | "none" = "none";
@@ -881,6 +966,13 @@ export async function collectDiagnostics(
                 ? activeInstallation.version
                 : null,
         opencodeInstallations,
+        openCodeHost: {
+            generation: hostChoice.generation,
+            source: hostChoice.source,
+            version: hostChoice.version,
+            shadowedVersion: hostChoice.shadowedVersion,
+            noVersion: hostChoice.noVersion,
+        },
         configPaths,
         opencodeConfigHasPlugin: configHasPluginEntry(opencodeConfig.value),
         tuiConfigHasPlugin: configHasPluginEntry(tuiConfig.value),
@@ -982,7 +1074,9 @@ export function renderDiagnosticsMarkdown(report: DiagnosticReport): string {
 
     const historianDumps = {
         sessionDumps: {
-            dir: sanitizeString(report.historianDumps.sessionDumps.dir),
+            dirs: (
+                report.historianDumps.sessionDumps.dirs ?? [report.historianDumps.sessionDumps.dir]
+            ).map(sanitizeString),
             count: report.historianDumps.sessionDumps.count,
             sessionCount: report.historianDumps.sessionDumps.sessionCount,
             sessions: report.historianDumps.sessionDumps.sessions,
@@ -995,7 +1089,9 @@ export function renderDiagnosticsMarkdown(report: DiagnosticReport): string {
             recent: bucket.recent,
         })),
         legacyDumps: {
-            dir: sanitizeString(report.historianDumps.legacyDumps.dir),
+            dirs: (
+                report.historianDumps.legacyDumps.dirs ?? [report.historianDumps.legacyDumps.dir]
+            ).map(sanitizeString),
             count: report.historianDumps.legacyDumps.count,
             recent: report.historianDumps.legacyDumps.recent,
         },
@@ -1062,7 +1158,7 @@ export function renderDiagnosticsMarkdown(report: DiagnosticReport): string {
         "",
         "### Historian dumps",
         "(Metadata only — XML content is not included in this report.)",
-        "`sessionDumps` lists the per-session directories under `<temp dir>/opencode/magic-context/historian/` that current plugins write to. `byProject` lists dumps that plugins up to 0.49.57 wrote under `<project>/.cortexkit/magic-context/historian/`, and `legacyDumps` those from plugins before 0.18.",
+        "`sessionDumps` lists the per-session directories under `<temp dir>/opencode2/magic-context/historian/` (OpenCode 2) and `<temp dir>/opencode/magic-context/historian/` (OpenCode 1) that current plugins write to. `byProject` lists dumps that plugins up to 0.49.57 wrote under `<project>/.cortexkit/magic-context/historian/`, and `legacyDumps` those from plugins before 0.18.",
         "```json",
         JSON.stringify(historianDumps, null, 2),
         "```",

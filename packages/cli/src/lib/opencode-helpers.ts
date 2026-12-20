@@ -1,5 +1,10 @@
 import { execFileSync, execSync } from "node:child_process";
 import { extname } from "node:path";
+import {
+    type OpenCodeHostGeneration,
+    type OpenCodeStoreGeneration,
+    openCodeHostGenerationFromVersion,
+} from "@magic-context/core/shared/opencode-db-path";
 import type { OpenCodeInstallation } from "./opencode-detect";
 
 export interface OpenCodeCommandInvocation {
@@ -134,6 +139,108 @@ export function selectOpenCodeStoreHost(
             report.kind === "cli" && hasVersion(report) && generationOf(report.version) === "v2",
     );
     return v2 ? { host: v2, shadowed: true } : { host: active, shadowed: false };
+}
+
+/**
+ * How the OpenCode host generation of a doctor run was decided. Every field but
+ * `host` is a version or a fixed word, so the issue report can carry it through
+ * its privacy filter and render the same sentence the terminal shows.
+ */
+export interface OpenCodeHostSummary {
+    generation: OpenCodeHostGeneration;
+    /**
+     * `cli`: a CLI's reported version (the store host from `selectOpenCodeStoreHost`).
+     * `store`: no usable version, so the schema of the OpenCode store on disk decided.
+     * `guess`: neither a version nor a recognisable store; OpenCode 1 is assumed.
+     */
+    source: "cli" | "store" | "guess";
+    /** The version the deciding CLI reported; null unless `source` is `cli`. */
+    version: string | null;
+    /** The version of the CLI PATH finds first, when a different CLI decided. */
+    shadowedVersion: string | null;
+    /**
+     * Why no version decided: OpenCode Desktop (it ships no CLI to ask), a CLI
+     * that did not report one, or no install at all. Null when a CLI decided.
+     */
+    noVersion: "desktop" | "cli" | "none" | null;
+}
+
+export interface OpenCodeHostChoice extends OpenCodeHostSummary {
+    /** The CLI whose version decided; null when the store or the guess decided. */
+    host: OpenCodeInstallationReport | null;
+}
+
+/** OpenChamber's bundled CLI prints "opencode v2.0.16" rather than "2.0.16". */
+export function openCodeVersionLabel(version: string): string {
+    return version.replace(/^opencode\s+v?/i, "");
+}
+
+/**
+ * Decide which OpenCode generation the store-bound doctor checks describe (the
+ * session store, the plugin cache). Plain doctor and the issue report share it.
+ *
+ * 1. A CLI that reports a version decides, using `selectOpenCodeStoreHost`, so an
+ *    OpenCode 2 CLI wins over an OpenCode 1 CLI that PATH resolves first.
+ * 2. With no usable version (OpenCode Desktop ships no CLI to ask, or the CLI
+ *    would not run), the OpenCode store on disk decides. OpenCode Desktop 2.x
+ *    would otherwise count as OpenCode 1, because an unknown version maps to 1.
+ * 3. Otherwise OpenCode 1 is a guess, and the description says so.
+ *
+ * `readStoreGeneration` is only called in case 2.
+ */
+export async function chooseOpenCodeHostGeneration(
+    reports: readonly OpenCodeInstallationReport[],
+    readStoreGeneration: () => OpenCodeStoreGeneration | Promise<OpenCodeStoreGeneration>,
+): Promise<OpenCodeHostChoice> {
+    const selection = selectOpenCodeStoreHost(reports, openCodeHostGenerationFromVersion);
+    const host = selection?.host;
+    if (host && /\d/.test(host.version)) {
+        return {
+            generation: openCodeHostGenerationFromVersion(host.version),
+            source: "cli",
+            host,
+            version: openCodeVersionLabel(host.version),
+            shadowedVersion:
+                selection?.shadowed && reports[0] ? openCodeVersionLabel(reports[0].version) : null,
+            noVersion: null,
+        };
+    }
+
+    const noVersion = !host ? "none" : host.kind === "desktop" ? "desktop" : "cli";
+    const store = await readStoreGeneration();
+    return {
+        generation: store === "unknown" ? "v1" : store,
+        source: store === "unknown" ? "guess" : "store",
+        host: null,
+        version: null,
+        shadowedVersion: null,
+        noVersion,
+    };
+}
+
+/**
+ * The host choice as one plain sentence, e.g. "OpenCode 2.4.2 CLI" or
+ * "OpenCode 2 (from the OpenCode store, because OpenCode Desktop does not
+ * report its version)". It never contains a path, so the issue report can show it.
+ */
+export function describeOpenCodeHostChoice(choice: OpenCodeHostSummary): string {
+    const major = choice.generation === "v2" ? 2 : 1;
+    if (choice.source === "cli") {
+        const behind = choice.shadowedVersion
+            ? ` (an OpenCode ${choice.shadowedVersion} CLI comes first on PATH)`
+            : "";
+        return `OpenCode ${choice.version ?? major} CLI${behind}`;
+    }
+    const why =
+        choice.noVersion === "desktop"
+            ? "OpenCode Desktop does not report its version"
+            : choice.noVersion === "cli"
+              ? "the OpenCode CLI did not report a version"
+              : "no OpenCode install was found";
+    if (choice.source === "store") {
+        return `OpenCode ${major} (from the OpenCode store, because ${why})`;
+    }
+    return `OpenCode ${major} (a guess: ${why}, and no readable OpenCode store shows which version wrote it)`;
 }
 
 export function getAvailableModels(binary?: string | null): string[] {

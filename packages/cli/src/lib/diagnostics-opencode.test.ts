@@ -13,14 +13,12 @@ import {
 } from "./diagnostics-opencode";
 
 // The OpenCode 2 plugin logs to <tmp>/opencode2/magic-context/, not the
-// OpenCode 1 subtree; an issue report on an OpenCode 2 host that read only the
-// OpenCode 1 log attached a file that stopped growing at the upgrade.
+// OpenCode 1 subtree; an issue report that read only the OpenCode 1 log
+// attached a file that stopped growing at the upgrade. The detected host can be
+// wrong (OpenCode Desktop reports no version), so both logs are always read.
 describe("issue report log selection", () => {
-    it("reads the OpenCode 2 plugin log first on an OpenCode 2 host", () => {
-        expect(openCodeIssueLogHarnesses("v2")).toEqual(["opencode2", "opencode"]);
-    });
-    it("reads only the OpenCode 1 plugin log on an OpenCode 1 host", () => {
-        expect(openCodeIssueLogHarnesses("v1")).toEqual(["opencode"]);
+    it("reads the OpenCode 2 plugin log first, then the OpenCode 1 log, on every host", () => {
+        expect(openCodeIssueLogHarnesses()).toEqual(["opencode2", "opencode"]);
     });
 });
 
@@ -241,6 +239,7 @@ describe("historian dump collection", () => {
         const dumps = collectHistorianDumps([], join(root, "missing"));
         expect(dumps.sessionDumps).toEqual({
             dir: join(root, "missing"),
+            dirs: [join(root, "missing")],
             count: 0,
             sessionCount: 0,
             sessions: [],

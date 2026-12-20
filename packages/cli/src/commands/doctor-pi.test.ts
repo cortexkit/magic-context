@@ -1628,6 +1628,53 @@ describe("Pi doctor", () => {
         expect(output).not.toContain("dreamer task verify");
     });
 
+    it("fails each model setting that lacks a provider, naming the key but not the value", async () => {
+        const root = makeTempRoot();
+        const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+        const agentDir = setEnv(root, cwd);
+        writeHealthyFiles(agentDir, cwd);
+        writeFileSync(
+            join(root, ".config", "cortexkit", "magic-context.jsonc"),
+            JSON.stringify({
+                embedding: { provider: "local" },
+                historian: {
+                    pi: {
+                        model: "gpt-5-secret",
+                        fallback_models: ["ollama-cloud/deepseek-v4.1-flash", "/nope"],
+                    },
+                },
+                dreamer: {
+                    pi: {
+                        model: "ollama-cloud/deepseek-v4.1-flash",
+                        tasks: { curate: { model: "ollama-cloud/" } },
+                    },
+                },
+            }),
+        );
+        const prompts = new MockPrompts();
+        const options = baseOptions(root, cwd, prompts);
+        options.deps = {
+            ...options.deps,
+            listPiModels: () => ["ollama-cloud/deepseek-v4.1-flash"],
+        };
+
+        const code = await runDoctor(options);
+
+        expect(code).toBe(1);
+        const output = prompts.messages.join("\n");
+        expect(output).toContain(
+            "FAIL historian.pi.model: use provider/model. Summaries may use a different model or be unavailable.",
+        );
+        expect(output).toContain(
+            "FAIL historian.pi.fallback_models[1]: use provider/model. This fallback is ignored.",
+        );
+        expect(output).toContain(
+            "FAIL dreamer.pi.tasks.curate.model: use provider/model. Dreamer skips the curate task until this is fixed.",
+        );
+        expect(output).not.toContain("dreamer.pi.model");
+        expect(output).not.toContain("gpt-5-secret");
+    });
+
     it("reports the historian chain that resolves in Pi's model list", async () => {
         const root = makeTempRoot();
         const cwd = makeTempRoot("mc-pi-doctor-cwd-");

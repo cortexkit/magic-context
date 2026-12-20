@@ -21,7 +21,13 @@ export function isHostRuntimeCrash(exit: HostExit): boolean {
 		!exit.signalledByHarness &&
 		(exit.signal !== null || (exit.code !== null && exit.code !== 0)) &&
 		exit.stderr.split(/\r?\n/).includes(BUN_CRASH_LINE) &&
-		/^panic\([^\r\n]*\):/m.test(exit.stderr)
+		(/^panic\([^\r\n]*\):/m.test(exit.stderr) ||
+			// Bun 1.4 can omit the thread name. A bare `panic:` line alone
+			// isn't evidence of a runtime crash, so match the native fault,
+			// its OS signal and the accompanying report together.
+			(exit.signal === "SIGSEGV" &&
+				/^panic: Segmentation fault at address 0x[\da-fA-F]+$/m.test(exit.stderr) &&
+				/^\s*https:\/\/bun\.report\/\d+\.\d+\.\d+\/\S+\s*$/m.test(exit.stderr)))
 	);
 }
 

@@ -59,7 +59,7 @@ for (const mode of [
 	"alias-from-xai-host-only",
 	"alias-from-xai",
 ] as const) {
-	test.skipIf(!["2.4.6", "2.5.0", "2.5.1", "2.6.0", "2.6.3"].some((checked) => checked === version))(
+	test.skipIf(!["2.4.6", "2.5.0", "2.5.1", "2.6.0", "2.6.3", "2.6.4", "2.6.5"].some((checked) => checked === version))(
 		`host budget probe: ${mode}`,
 		async () => {
 			const fixture = isolation();
@@ -193,7 +193,7 @@ for (const mode of [
 	);
 }
 
-test.skipIf(!["2.4.5", "2.4.6", "2.5.0", "2.5.1", "2.6.0", "2.6.3"].some((checked) => checked === version))(
+test.skipIf(!["2.4.5", "2.4.6", "2.5.0", "2.5.1", "2.6.0", "2.6.3", "2.6.4", "2.6.5"].some((checked) => checked === version))(
 	"the exact host image budget can make a five-image turn fit after Magic Context's hook",
 	async () => {
 		const fixture = isolation();

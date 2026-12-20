@@ -11,6 +11,10 @@ import {
     getMagicContextStorageResolution,
     isMagicContextStorageOutsideEngram,
 } from "@magic-context/core/shared/data-path";
+import {
+    findMalformedModelReferences,
+    formatMalformedModelReference,
+} from "@magic-context/core/shared/model-resolution";
 import { loadPiConfig } from "@magic-context/pi-core/config";
 import { parse as parseJsonc, stringify as stringifyJsonc } from "comment-json";
 import { OmpAdapter } from "../adapters/omp";
@@ -376,6 +380,10 @@ async function runHealthChecks(options: {
     if (loaded.warnings.length === 0)
         add(results, "pass", "Magic Context runtime config loads successfully");
     else for (const warning of loaded.warnings.slice(0, 5)) add(results, "warn", warning);
+    // OMP reads its own harness blocks, or the Pi blocks when it has none.
+    for (const ref of findMalformedModelReferences(loaded.config, "omp")) {
+        add(results, "fail", formatMalformedModelReference(ref));
+    }
 
     const storage = getMagicContextStorageResolution();
     const dbPath = join(storage.path, "context.db");
