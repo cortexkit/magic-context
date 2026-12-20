@@ -52,6 +52,9 @@ mod catalog;
 mod codemode;
 #[path = "transport_project_removal.rs"]
 mod project_removal;
+#[path = "display/consumer.rs"]
+mod runner_consumer;
+use runner_consumer::RunnerConsumer;
 
 /// A `harness_move.list_page` reply as it travels on the chat's
 /// `compaction-runner` route: the page itself, bare. The compaction
@@ -624,45 +627,6 @@ impl crate::spend::BudgetRoute for SharedConsumer {
     }
 }
 
-/// The SDK can reconnect inline on any call, registering a new socket and
-/// spawning its reader and writer on the calling runtime. Keep those tasks
-/// on the module runtime: the same connection carries lease ACKs.
-struct RunnerConsumer<'a> {
-    consumer: &'a Arc<SubcConsumer>,
-    runtime: &'a crate::dreamer::runtime::OnRuntime,
-}
-
-impl RunnerConsumer<'_> {
-    fn current_epoch(&self) -> u64 {
-        self.consumer.current_epoch()
-    }
-
-    async fn on_wire<T, F>(
-        &self,
-        operation: impl FnOnce(Arc<SubcConsumer>) -> F,
-    ) -> Result<T, subc_client_rs::CallError>
-    where
-        F: std::future::Future<Output = Result<T, subc_client_rs::CallError>> + Send + 'static,
-        T: Send + 'static,
-    {
-        self.runtime
-            .run(operation(Arc::clone(self.consumer)))
-            .await
-            .map_err(|error| subc_client_rs::CallError::OutcomeUnknown(Box::new(error)))?
-    }
-
-    async fn call(
-        &self,
-        target: RouteTarget,
-        identity: BindIdentity,
-        body: Vec<u8>,
-        options: CallOptions,
-    ) -> Result<Vec<u8>, subc_client_rs::CallError> {
-        self.on_wire(|consumer| async move { consumer.call(target, identity, body, options).await })
-            .await
-    }
-}
-
 impl SubcRunnerClient {
     pub fn new(connection_file: PathBuf, child_scopes: Arc<ChildScopes>) -> Self {
         Self {
@@ -958,23 +922,6 @@ fn route_target(role: &str, module_id: &str) -> RouteTarget {
 }
 
 impl SubcRunnerClient {
-    /// The connection to the daemon, made on first use.
-    async fn consumer(&self) -> Result<RunnerConsumer<'_>, String> {
-        Ok(RunnerConsumer {
-            consumer: self.consumer.get().await?,
-            runtime: &self.consumer.runtime,
-        })
-    }
-
-    async fn catalog_modules(&self) -> Result<Vec<subc_client_rs::CatalogEntry>, String> {
-        let consumer = self.consumer().await?;
-        let catalog = consumer
-            .on_wire(|consumer| async move { consumer.catalog_list().await })
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        Ok(catalog.modules)
-    }
-
     /// Runner discovery and Thalamus's import lists live on the management
     /// surface before the installed chat has a serving plan.
     pub(crate) async fn import_management(
