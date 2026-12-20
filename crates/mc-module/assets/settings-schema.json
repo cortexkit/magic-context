@@ -2470,6 +2470,7 @@
           "default": {},
           "title": "Project settings",
           "description": "Each project's maintenance settings, by project id, shown on the project's page.",
+          "x-ck-key-kind": "project_ref",
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -2489,6 +2490,7 @@
                   "default": "0 6 * * *",
                   "title": "Memory classification schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
@@ -2513,6 +2515,7 @@
                   "default": "0 4 * * *",
                   "title": "Memory cue compression schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
@@ -2537,6 +2540,7 @@
                   "default": "0 4 * * 0",
                   "title": "Memory curation schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
@@ -2561,6 +2565,7 @@
                   "default": "0 4 * * 0",
                   "title": "Workspace memory curation schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
@@ -2585,6 +2590,7 @@
                   "default": "0 2 * * *",
                   "title": "Memory keeper schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-kind": "schedule",
                   "x-ck-level": "expert",
                   "x-ck-apply": "live",
                   "x-ck-layers": ["user"]
@@ -2691,6 +2697,7 @@
                   "default": "",
                   "title": "Workspace memory promotion schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
@@ -2715,6 +2722,7 @@
                   "default": "30 5 * * *",
                   "title": "Documentation maintenance schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
@@ -2739,6 +2747,7 @@
                   "default": "0 2 * * *",
                   "title": "Memory file mapping schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
@@ -2763,6 +2772,7 @@
                   "default": "0 5 * * *",
                   "title": "Recurring mistake review schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
@@ -2787,6 +2797,7 @@
                   "default": "0 3 * * *",
                   "title": "Primer refresh schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
@@ -2811,6 +2822,7 @@
                   "default": "0 3 * * *",
                   "title": "User memory review schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
@@ -2835,6 +2847,7 @@
                   "default": "0 3 * * *",
                   "title": "Memory verification schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
@@ -2859,6 +2872,7 @@
                   "default": "0 4 * * 0",
                   "title": "Full memory verification schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [

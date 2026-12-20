@@ -35,24 +35,23 @@ cortexkit-tokens = "0.2"
 # subc-core is the daemon itself. No workspace member depends on it, so Cargo
 # never locks it; the line is here on purpose, as the one place that pins the
 # daemon revision the integration tests build (scripts/cargo-lock-pins.py reads
-# it, and preflight fails without it). This revision matches subc-daemon 0.56.3.
+# it, and preflight fails without it). This revision matches subc-daemon 0.68.18.
 # A build machine that accepts only git sources found in Cargo.lock refuses
 # the manifest because of this line: remove it in that run's working tree,
 # uncommitted, and never in a commit.
 # The vault client takes our SDK's SubcConsumer; the managed settings
 # loader uses the SDK's project-scoped config delivery.
-subc-protocol = "=0.39.8"
-subc-control = "=0.48.2"
-subc-transport = "=0.19.0"
-subc-client-rs = "=0.48.4"
-subc-config = "=0.1.24"
-subc-os = "=0.1.61"
+subc-protocol = "=0.40.6"
+subc-control = "=0.52.5"
+subc-transport = "=0.20.0"
+subc-client-rs = "=0.52.11"
+subc-config = "=0.2.13"
+subc-os = "=0.1.73"
 # The daemon the registration live suite boots in-process
 # (crates/mc-module/tests/registration_live.rs), with its test support on.
-# It shares the SDK's subc-protocol and subc-transport versions. It can keep
-# an older subc-control crate because the tests send control messages over the wire.
-subc-daemon = { version = "=0.56.3", features = ["test-support"] }
-subc-core = { git = "https://github.com/cortexkit/subconscious", rev = "d15ee6aa72a32517ffb021e1a6b51ced184ede96" }
+# It shares the SDK's config, control, protocol and transport crates.
+subc-daemon = { version = "=0.68.18", features = ["test-support"] }
+subc-core = { git = "https://github.com/cortexkit/subconscious", rev = "ccf6335363a212c1ff4745118a7dfdfc0567c04f" }
 
 
 # The compaction contract (compaction-provider/v2, compaction-runner/v1).

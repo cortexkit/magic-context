@@ -86,7 +86,7 @@ cortexkit-role-routing = "=0.9.1"
 cortexkit-role-budget = "=0.1.8"
 # A session moves between machines through the agent-data/v1 contract.
 cortexkit-role-agent-data = "=0.4.2"
-cortexkit-role-user-commands = "=0.1.6"
+cortexkit-role-user-commands = "=0.1.7"
 # Search query embeddings: one HTTPS POST per explicit search, no redirects.
 # A session's memory context comes from Entorhinal, in these
 # published request and reply types.
@@ -104,12 +104,12 @@ cortexkit-bus-trait = "=0.3.1"
 cortexkit-bus-naming = "=0.5.17"
 # The computer's box id (`BusClient::box_id`), which names every memory this
 # computer shares with the user's other computers (`replica/`).
-cortexkit-bus-client = "=0.5.3"
+cortexkit-bus-client = "=0.6.2"
 # API keys the user names as `{vault:<credential id>}` are read from the
 # CortexKit vault over ck-mc's own SDK consumer (`vault.rs`), and shared
 # memories are sealed and opened under the fleet epoch key with its typed
 # fleet epoch calls (`replica/seal.rs`).
-cortexkit-claustrum-client = "=0.20.1"
+cortexkit-claustrum-client = "=0.22.3"
 # Used directly for the bus events that carry a payload and replica traffic.
 async-nats = { version = "0.50", default-features = false, features = ["jetstream"] }
 futures-util = { version = "0.3.34", default-features = false }

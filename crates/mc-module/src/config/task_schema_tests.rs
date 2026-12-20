@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
-use subc_client_rs::config::{Layer, LayerValue, Schema, ValidationContext};
+use subc_config::{Layer, LayerValue, Schema, ValidationContext};
 
 use super::convert::{convert_0_49, convert_with_tasks};
 use super::edit::{apply, Edit};
@@ -147,7 +147,17 @@ fn the_declared_tasks_follow_the_installed_packs() {
         // A file setting everything each named task takes is valid, keeper's
         // projects and apply included; a task the schema doesn't name is
         // refused at its own pointer.
-        let user = every_task_setting(&kinds(&expected));
+        let expected = kinds(&expected);
+        let mut user = every_task_setting(&expected);
+        let task_settings = &mut user["dreamer"]["tasks"];
+        task_settings["curate"]["schedule"] = json!("  0,30 9-17/2 * * 1-5,7  ");
+        task_settings["lift-workspace"]["schedule"] = json!("");
+        task_settings["maintain-docs"]["schedule"] = json!(" \t\n");
+        assert_eq!(
+            convert_with_tasks(&user, &expected),
+            (vec![], vec![]),
+            "{case}"
+        );
         let tuple = declared
             .review_tuple(&[LayerValue::new(Layer::User, user.clone())], &context())
             .unwrap_or_else(|refusal| panic!("{case}: {refusal:?}"));
@@ -155,7 +165,13 @@ fn the_declared_tasks_follow_the_installed_packs() {
             tuple.effective["dreamer"]["tasks"],
             user["dreamer"]["tasks"]
         );
-        let mut extra = user.clone();
+        let mut invalid_step = user.clone();
+        invalid_step["dreamer"]["tasks"]["curate"]["schedule"] = json!("*/4294967296 * * * *");
+        let refusal = declared
+            .review_tuple(&[LayerValue::new(Layer::User, invalid_step)], &context())
+            .expect_err("a step above u32::MAX is not a runnable cron schedule");
+        assert_eq!(refusal.path, "/dreamer/tasks/curate/schedule", "{case}");
+        let mut extra = user;
         extra["dreamer"]["tasks"]["retired-task"] = json!({"schedule": ""});
         let refusal = declared
             .review_tuple(&[LayerValue::new(Layer::User, extra)], &context())
@@ -174,6 +190,57 @@ fn every_kind_ck_mc_knows_has_settings() {
     let tasks = &catalog_value()["properties"]["dreamer"]["properties"]["tasks"];
     assert!(tasks.get("patternProperties").is_none());
     assert_eq!(tasks["unevaluatedProperties"], json!(false));
+}
+
+fn assert_schedule_hints(case: &str, schema: &Value, expected: &[&str]) {
+    fn collect(node: &Value, path: &str, found: &mut BTreeSet<String>) {
+        match node {
+            Value::Object(object) => {
+                assert!(
+                    !object.contains_key("x-ck-unit"),
+                    "unexpected unit at {path}"
+                );
+                if node["x-ck-kind"] == "schedule" {
+                    assert_eq!(node["type"], "string", "{path}");
+                    assert_eq!(node["x-ck-layers"], json!(["user"]), "{path}");
+                    found.insert(path.to_owned());
+                }
+                for (key, child) in object {
+                    collect(child, &super::edit::child(path, key), found);
+                }
+            }
+            Value::Array(children) => {
+                for (i, child) in children.iter().enumerate() {
+                    collect(child, &format!("{path}/{i}"), found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut found = BTreeSet::new();
+    collect(schema, "", &mut found);
+    let expected = expected
+        .iter()
+        .map(|kind| {
+            format!("/properties/dreamer/properties/tasks/properties/{kind}/properties/schedule")
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(found, expected, "{case}");
+    declare(schema);
+}
+
+#[test]
+fn task_schedule_display_hint_inventory_is_exact() {
+    assert_schedule_hints(
+        "static catalog",
+        catalog_value(),
+        &super::nightly_tasks::TASK_KINDS,
+    );
+    assert_schedule_hints("bundled packs", super::review::schema_value(), &SWE_1_3);
+    let extra = [SWE_1_3.as_slice(), &["verify"]].concat();
+    assert_schedule_hints("one extra kind", &settings_schema(&kinds(&extra)), &extra);
+    assert_schedule_hints("no kinds", &settings_schema(&BTreeSet::new()), &[]);
 }
 
 #[test]

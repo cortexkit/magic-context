@@ -30,8 +30,9 @@ fn review(user: Value) -> Result<subc_client_rs::config::ConfigView, String> {
 
 #[test]
 fn the_schema_follows_the_daemons_rules() {
-    subc_client_rs::config::Schema::new(schema_value().clone())
+    let _: subc_config::Schema = subc_client_rs::config::Schema::new(schema_value().clone())
         .expect("the daemon's rules accept it");
+    let _: subc_config::Layer = Layer::User;
 }
 
 #[test]
@@ -1093,7 +1094,7 @@ fn model_maps_take_the_model_keys_todays_lookup_matches() {
 }
 
 #[test]
-fn only_model_keyed_maps_declare_the_model_ref_key_kind() {
+fn key_kind_display_hint_inventory_is_exact() {
     let schema = declared_schema();
     let mut nodes = Vec::new();
     walk(&schema, String::new(), &mut nodes);
@@ -1106,9 +1107,11 @@ fn only_model_keyed_maps_declare_the_model_ref_key_kind() {
         json!(key_kinds)
     );
     let model_ref = json!("model_ref");
+    let project_ref = json!("project_ref");
     assert_eq!(
         key_kinds,
         BTreeMap::from([
+            ("/dreamer/project_settings", &project_ref),
             ("/execute_threshold_percentage", &model_ref),
             ("/execute_threshold_tokens", &model_ref),
             ("/keep_reasoning_tokens", &model_ref),
@@ -1661,6 +1664,7 @@ fn the_per_project_maintenance_settings_are_pinned() {
             "default": {},
             "title": "Project settings",
             "description": "Each project's maintenance settings, by project id, shown on the project's page.",
+            "x-ck-key-kind": "project_ref",
             "x-ck-level": "advanced",
             "x-ck-apply": "live",
             "x-ck-layers": user()
@@ -1675,6 +1679,7 @@ fn the_per_project_maintenance_settings_are_pinned() {
                 "maintenance_default": default,
                 "project_settings": {(project): {"maintenance": maintenance, "branches": ["release/1.x"]}}
             }});
+            assert_eq!(super::convert::convert_0_49(&settings), (vec![], vec![]));
             let view =
                 review(settings.clone()).unwrap_or_else(|refusal| panic!("{settings}: {refusal}"));
             assert_eq!(view.effective["dreamer"]["maintenance_default"], default);
