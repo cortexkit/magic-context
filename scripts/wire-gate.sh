@@ -6,9 +6,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# The daemon the fleet runs, built with its test-support binary for the stamp tests.
-# Bump it together with the subc crates.
-DAEMON_REV=d15ee6aa72a32517ffb021e1a6b51ced184ede96
+# Build the stamp-test binary from the same checked workspace pin as native CI.
+# An independent revision here can pass the wire suite against an older daemon.
+pins="$(python3 scripts/cargo-lock-pins.py)"
+DAEMON_REV="$(printf '%s\n' "$pins" | sed -n 's/^subc_revision=//p')"
+[[ "$DAEMON_REV" =~ ^[0-9a-f]{40}$ ]] || { echo 'Missing or invalid daemon revision' >&2; exit 1; }
 
 target_dir=$(cargo metadata --format-version 1 --no-deps --locked |
 	python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
