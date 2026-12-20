@@ -142,7 +142,7 @@ test("each Astrocyte cause decides the class when both steps carry facts", async
         "cause-tools_or_system_changed": ["plan_changed", "tools digest changed"],
         "cause-view_changed": ["view", "view 1→2"],
         "cause-signed_floor_moved": ["plan_changed", "signed floor floor-1→floor-2"],
-        "cause-unexplained": ["unexplained", "no account, model, expiry, tools, system, view or signed-floor change"],
+        "cause-unexplained": ["unexplained", "no recorded change in account, model, tools, system, view or signed floor; no proven expiry"],
     } as const;
     for (const [step, [kind, facts]] of Object.entries(expected)) {
         const observation = s.observations.get(step);
@@ -270,7 +270,7 @@ const accountWaveRows = () => {
     ];
 };
 const PROVEN_WORDING = "The account change is proven by the runner's account facts";
-const UNPROVEN_WORDING = "The feed carries no account, so this is not proven. A tool or system change for many sessions looks the same from here.";
+const UNPROVEN_WORDING = "An account change is not proven for every session. A local retry can use another login without changing the recorded account. A tool or system change for many sessions looks the same from here.";
 
 test("account changes Astrocyte proves still group into one zero-read wave", async () => {
     const rows = accountWaveRows();
@@ -303,12 +303,12 @@ test("a wave whose every member's account change is proven says so in its wake",
 
 test("a wave with any member lacking proof of an account change keeps the unproven wake", async () => {
     const [alpha0, alpha1, beta0, beta1] = accountWaveRows();
-    // Astrocyte's same-account rewrite: facts present, account unchanged.
+    // The recorded account can stay the same even if a retry uses a different login.
     const sameAccount = ["baseline-5", "cause-unexplained"]
         .map((step) => inSession(metered(sampleRow(step)), "beta", 2 * MINUTE - 50_000));
     const cases = {
         "a member without facts": [alpha0!, alpha1!, withoutFacts(beta0!), withoutFacts(beta1!)],
-        "a member whose account did not change": [alpha0!, alpha1!, ...sameAccount],
+        "a member whose recorded account did not change": [alpha0!, alpha1!, ...sameAccount],
     };
     for (const [mixed, rows] of Object.entries(cases)) {
         const s = await scan(rows, [], ["alpha", "beta"]);
