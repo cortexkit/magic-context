@@ -115,7 +115,7 @@ fn project(
             format!("Primer {}", hit.id),
             Cow::Borrowed(hit.content.as_str()),
             how(hit.match_type),
-            date(hit.created_at),
+            hit.created_at.and_then(date),
             0,
         ),
         Hit::Message(hit) => (
@@ -304,5 +304,117 @@ mod tests {
         assert_eq!(line["text"], "Previously indexed excerpt");
         assert_eq!(line["how"], "meaning");
         assert!(line.get("spans").is_none());
+    }
+
+    fn dated_reply_preserves_hits(
+        conn: &rusqlite::Connection,
+        source: &str,
+        write_fractional_date: impl FnOnce(),
+    ) {
+        let scope = search::Scope {
+            harness: "mock",
+            session: "session",
+            project: Some("project"),
+            workspace: None,
+            agent: None,
+            memory_reader: Default::default(),
+            cutoff: i64::MAX,
+            visible_messages: None,
+            seen: &Default::default(),
+            memory_enabled: true,
+            git_commits_enabled: false,
+            git_repository: None,
+            semantic: None,
+        };
+        let input = serde_json::json!({
+            "query": "timeproof", "sources": [source],
+            "from": "2023-11-14", "to": "2023-11-15",
+        });
+        let render = || {
+            let prepared = search::prepare(
+                conn,
+                &mut search::messages::Coverage::default(),
+                &scope,
+                &input,
+                None,
+            )
+            .unwrap();
+            let mut observed = None;
+            let reply = search::render_observed(None, &scope, prepared, "", Some(&mut observed));
+            (
+                reply,
+                serde_json::to_value(observed.unwrap().detail).unwrap(),
+            )
+        };
+        let (expected_reply, mut expected_detail) = render();
+        assert!(
+            expected_reply.contains("Found 2 results"),
+            "{expected_reply}"
+        );
+        assert_eq!(
+            expected_detail["hits"][0]["date"],
+            "2023-11-14T22:13:20+00:00"
+        );
+        assert_eq!(
+            expected_detail["hits"][1]["date"],
+            "2023-11-14T22:13:20.001+00:00"
+        );
+        expected_detail["hits"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("date");
+        write_fractional_date();
+        let (reply, detail) = render();
+        assert_eq!(
+            reply, expected_reply,
+            "{source} candidates must survive a fractional timestamp"
+        );
+        assert_eq!(detail, expected_detail);
+    }
+
+    #[test]
+    fn fractional_display_date_keeps_the_ranked_primer_hits() {
+        let conn = crate::context_db::ContextDb::fresh_in_memory();
+        conn.execute_batch("INSERT INTO primers (id, project_path, question, answer, created_at, updated_at) VALUES
+            (1, 'project', 'timeproof alpha', 'One', 1700000000000, 1700000000000),
+            (2, 'project', 'timeproof bravo', 'Two', 1700000000001, 1700000000001);").unwrap();
+        dated_reply_preserves_hits(&conn, "primer", || {
+            conn.execute(
+                "UPDATE primers SET created_at = 1700000000001.5 WHERE id = 2",
+                [],
+            )
+            .unwrap();
+            assert_eq!(
+                conn.query_row(
+                    "SELECT typeof(created_at) FROM primers WHERE id = 2",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+                "real"
+            );
+        });
+    }
+
+    #[test]
+    fn fractional_display_date_keeps_the_ranked_message_hits() {
+        let conn = crate::context_db::ContextDb::fresh_in_memory();
+        conn.execute_batch("INSERT INTO message_history_fts (rowid, session_id, message_ordinal, message_id, role, content) VALUES
+            (1, 'session', 1, 'first', 'assistant', 'timeproof alpha'),
+            (2, 'session', 2, 'second', 'assistant', 'timeproof bravo');
+            INSERT INTO message_fts_rowid_map (session_id, message_ordinal, fts_rowid, message_time_ms) VALUES
+            ('session', 1, 1, 1700000000000), ('session', 2, 2, 1700000000001);").unwrap();
+        dated_reply_preserves_hits(&conn, "message", || {
+            conn.execute("UPDATE message_fts_rowid_map SET message_time_ms = 1700000000001.5 WHERE fts_rowid = 2", []).unwrap();
+            assert_eq!(
+                conn.query_row(
+                    "SELECT typeof(message_time_ms) FROM message_fts_rowid_map WHERE fts_rowid = 2",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+                "real"
+            );
+        });
     }
 }

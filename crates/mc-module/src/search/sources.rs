@@ -1038,7 +1038,7 @@ pub struct PrimerHit {
     pub score: f64,
     pub match_type: &'static str,
     #[cfg(test)]
-    pub(super) created_at: i64,
+    pub(super) created_at: Option<i64>,
 }
 
 /// Active primers ranked by full-text match over question and answer, and by
@@ -1064,14 +1064,15 @@ pub fn search_primers(
         i64,
         Option<Vec<u8>>,
         Option<String>,
-        i64,
+        Option<i64>,
     );
     let read_primers = || -> rusqlite::Result<Vec<Row>> {
-        let mut statement = conn.prepare_cached(
-            "SELECT id, question, answer, total_support, question_embedding, question_embedding_model_id, created_at
+        let date_projection = if cfg!(test) { ", created_at" } else { "" };
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT id, question, answer, total_support, question_embedding, question_embedding_model_id{date_projection}
                FROM primers WHERE project_path = ?1 AND status = 'active'
                 AND created_at BETWEEN ?2 AND ?3",
-        )?;
+        ))?;
         let rows = statement.query_map(params![project, from, to], |row| {
             Ok((
                 row.get(0)?,
@@ -1080,7 +1081,13 @@ pub fn search_primers(
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
-                row.get(6)?,
+                // SQLite can admit a REAL timestamp through BETWEEN. Only
+                // its optional display date needs an integer value.
+                if cfg!(test) {
+                    row.get_ref(6)?.as_i64().ok()
+                } else {
+                    None
+                },
             ))
         })?;
         rows.collect()

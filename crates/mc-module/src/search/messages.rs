@@ -1443,7 +1443,7 @@ fn query_raw_after(
                 bm25: row.get(4)?,
                 rowid: row.get(5)?,
                 #[cfg(test)]
-                date: row.get(6)?,
+                date: row.get_ref(6)?.as_i64().ok(),
             })
         };
         let visible = serde_json::to_string(&within.visible.cloned().unwrap_or_default())
