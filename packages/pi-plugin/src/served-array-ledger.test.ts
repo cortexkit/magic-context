@@ -2,6 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	appendFileSync,
+	existsSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
@@ -13,6 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { piServedLedgerLockDir } from "@magic-context/core/features/magic-context/pi-served-array-files";
 import * as storagePermissions from "@magic-context/core/shared/storage-permissions";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
@@ -523,6 +525,36 @@ console.log(JSON.stringify([...getPiServedTagNumbers("restart", ${JSON.stringify
 			expect(readdirSync(dirname(digestPath))).toHaveLength(1);
 		} finally {
 			atomicSpy.mockRestore();
+		}
+	});
+
+	test("body capture appends under the shared ledger mutex (#1148)", () => {
+		const storageDir = temporaryDirectory();
+		const sessionId = "body-mutex-capture";
+		const bodyPath = getPiServedArrayBodyPath(sessionId, storageDir);
+		const lockDir = piServedLedgerLockDir(bodyPath);
+		let sawLockDirDuringBodyWrite = false;
+		const originalWrite = storagePermissions.writeStorageFileSync;
+		const writeSpy = spyOn(
+			storagePermissions,
+			"writeStorageFileSync",
+		).mockImplementation((filePath, content, options) => {
+			if (filePath === bodyPath) {
+				sawLockDirDuringBodyWrite = existsSync(lockDir);
+			}
+			return originalWrite(filePath, content, options);
+		});
+		try {
+			capturePiServedArray(sessionId, [message(0)], {
+				storageDir,
+				fullBodyCapture: true,
+			});
+			flushPiServedArrayLedger();
+			expect(sawLockDirDuringBodyWrite).toBe(true);
+			expect(existsSync(bodyPath)).toBe(true);
+			expect(existsSync(lockDir)).toBe(false);
+		} finally {
+			writeSpy.mockRestore();
 		}
 	});
 });

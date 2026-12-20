@@ -13,9 +13,10 @@ import {
 	getPiServedArrayBodiesFilePath,
 	getPiServedArrayDigestsFilePath,
 	getPiServedTagNumbersFilePath,
+	PI_SERVED_ARRAY_BODIES_DIR,
 	PI_SERVED_ARRAY_DIGESTS_DIR,
 	registerPiServedSessionRemovalHook,
-	withPiServedDigestMutex,
+	withPiServedLedgerMutex,
 } from "@magic-context/core/features/magic-context/pi-served-array-files";
 import { BoundedSessionMap } from "@magic-context/core/shared/bounded-session-map";
 import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path";
@@ -611,6 +612,10 @@ function isDigestLedgerPath(filePath: string): boolean {
 	return path.basename(path.dirname(filePath)) === PI_SERVED_ARRAY_DIGESTS_DIR;
 }
 
+function isBodyLedgerPath(filePath: string): boolean {
+	return path.basename(path.dirname(filePath)) === PI_SERVED_ARRAY_BODIES_DIR;
+}
+
 function compactDigestLedgerIfOversized(filePath: string): void {
 	if (!isDigestLedgerPath(filePath)) return;
 	let size: number;
@@ -647,8 +652,8 @@ function appendPendingLines(filePath: string, lines: string[]): void {
 			});
 			compactDigestLedgerIfOversized(filePath);
 		};
-		if (isDigestLedgerPath(filePath)) {
-			withPiServedDigestMutex(filePath, write);
+		if (isDigestLedgerPath(filePath) || isBodyLedgerPath(filePath)) {
+			withPiServedLedgerMutex(filePath, write);
 		} else {
 			write();
 		}

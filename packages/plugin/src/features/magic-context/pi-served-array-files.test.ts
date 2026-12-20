@@ -19,6 +19,7 @@ import {
     getPiServedArrayDigestsFilePath,
     getPiServedTagNumbersFilePath,
     PI_SERVED_ARRAY_RETENTION_MS,
+    piServedLedgerLockDir,
     registerPiServedSessionRemovalHook,
     removePiServedArrayFiles,
     resetPiServedArraySweepThrottleForTests,
@@ -366,31 +367,52 @@ describe("Pi served-array file retention (#1148)", () => {
             utimesSync(staleTarget.digest, freshTime, freshTime);
             utimesSync(staleTarget.body, expiredTime, expiredTime);
 
-            // Candidates in sorted order:
-            //   digests: aaa-fresh-keeper, zzz-stale-target
-            //   bodies:  aaa-fresh-keeper, zzz-stale-target
-            // With maxFilesPerTick = 1, ticks 1-3 inspect kept fresh files, tick 4 removes stale body.
-            const t1 = await sweepPiServedArrayFiles(db, now, storageDir, {
-                maxFilesPerTick: 1,
-                yieldFn: () => Promise.resolve(),
-            });
-            const t2 = await sweepPiServedArrayFiles(db, now, storageDir, {
-                maxFilesPerTick: 1,
-                yieldFn: () => Promise.resolve(),
-            });
-            const t3 = await sweepPiServedArrayFiles(db, now, storageDir, {
-                maxFilesPerTick: 1,
-                yieldFn: () => Promise.resolve(),
-            });
-            const t4 = await sweepPiServedArrayFiles(db, now, storageDir, {
-                maxFilesPerTick: 1,
-                yieldFn: () => Promise.resolve(),
-            });
+            const originalReaddir = fs.readdirSync;
+            let digestReaddirs = 0;
+            let bodyReaddirs = 0;
+            const digestDir = dirname(freshDigestOnly.digest);
+            const bodyDir = dirname(freshDigestOnly.body);
+            const readdirSpy = spyOn(fs, "readdirSync").mockImplementation(((
+                ...args: Parameters<typeof fs.readdirSync>
+            ) => {
+                const target = String(args[0]);
+                if (target === digestDir) digestReaddirs++;
+                else if (target === bodyDir) bodyReaddirs++;
+                return originalReaddir(...args);
+            }) as typeof fs.readdirSync);
 
-            expect(t1).toEqual({ removedDigests: 0, removedBodies: 0 });
-            expect(t2).toEqual({ removedDigests: 0, removedBodies: 0 });
-            expect(t3).toEqual({ removedDigests: 0, removedBodies: 0 });
-            expect(t4).toEqual({ removedDigests: 0, removedBodies: 1 });
+            try {
+                // Candidates in sorted order:
+                //   digests: aaa-fresh-keeper, zzz-stale-target
+                //   bodies:  aaa-fresh-keeper, zzz-stale-target
+                // With maxFilesPerTick = 1, ticks 1-3 inspect kept fresh files, tick 4 removes stale body.
+                // Each directory is read once and reused across continuation ticks.
+                const t1 = await sweepPiServedArrayFiles(db, now, storageDir, {
+                    maxFilesPerTick: 1,
+                    yieldFn: () => Promise.resolve(),
+                });
+                const t2 = await sweepPiServedArrayFiles(db, now, storageDir, {
+                    maxFilesPerTick: 1,
+                    yieldFn: () => Promise.resolve(),
+                });
+                const t3 = await sweepPiServedArrayFiles(db, now, storageDir, {
+                    maxFilesPerTick: 1,
+                    yieldFn: () => Promise.resolve(),
+                });
+                const t4 = await sweepPiServedArrayFiles(db, now, storageDir, {
+                    maxFilesPerTick: 1,
+                    yieldFn: () => Promise.resolve(),
+                });
+
+                expect(t1).toEqual({ removedDigests: 0, removedBodies: 0 });
+                expect(t2).toEqual({ removedDigests: 0, removedBodies: 0 });
+                expect(t3).toEqual({ removedDigests: 0, removedBodies: 0 });
+                expect(t4).toEqual({ removedDigests: 0, removedBodies: 1 });
+                expect(digestReaddirs).toBe(1);
+                expect(bodyReaddirs).toBe(1);
+            } finally {
+                readdirSpy.mockRestore();
+            }
 
             expect(existsSync(freshDigestOnly.digest)).toBe(true);
             expect(existsSync(freshDigestOnly.body)).toBe(true);
@@ -435,35 +457,34 @@ describe("Pi served-array file retention (#1148)", () => {
         });
     });
 
-    test("body sweep rename-aside restores the file if an append lands on the inode between pre-rename stat and post-rename check", async () => {
+    test("body sweep takes the shared ledger mutex before unlinking so concurrent body writers serialize", async () => {
         await withStorageFixture(async ({ db, storageDir }) => {
             const now = Date.parse("2026-12-18T12:00:00Z");
             const expiredTime = new Date(now - PI_SERVED_ARRAY_RETENTION_MS - 60_000);
-            const files = createAllThreePiServedFiles("ses-body-rename-race", storageDir);
+            const files = createAllThreePiServedFiles("ses-body-mutex", storageDir);
             utimesSync(files.body, expiredTime, expiredTime);
             utimesSync(files.digest, new Date(now), new Date(now));
 
-            const originalRename = fs.renameSync;
-            const racing = spyOn(fs, "renameSync").mockImplementation(((
-                oldPath: fs.PathLike,
-                newPath: fs.PathLike,
-            ) => {
-                originalRename(oldPath, newPath);
-                if (String(oldPath) === files.body) {
-                    // Simulate a writer that already opened the old inode finishing its append.
-                    appendFileSync(String(newPath), '{"version":1,"inFlight":true}\n');
+            const lockDir = piServedLedgerLockDir(files.body);
+            let sawLockDirDuringUnlink = false;
+            const originalUnlink = fs.unlinkSync;
+            const unlinkSpy = spyOn(fs, "unlinkSync").mockImplementation(((target: fs.PathLike) => {
+                if (String(target) === files.body) {
+                    sawLockDirDuringUnlink = existsSync(lockDir);
                 }
-            }) as typeof fs.renameSync);
+                return originalUnlink(target);
+            }) as typeof fs.unlinkSync);
 
             try {
                 const result = await sweepPiServedArrayFiles(db, now, storageDir, {
                     yieldFn: () => Promise.resolve(),
                 });
-                expect(result.removedBodies).toBe(0);
-                expect(existsSync(files.body)).toBe(true);
-                expect(readFileSync(files.body, "utf8")).toContain('"inFlight":true');
+                expect(result.removedBodies).toBe(1);
+                expect(sawLockDirDuringUnlink).toBe(true);
+                expect(existsSync(files.body)).toBe(false);
+                expect(existsSync(lockDir)).toBe(false);
             } finally {
-                racing.mockRestore();
+                unlinkSpy.mockRestore();
             }
         });
     });

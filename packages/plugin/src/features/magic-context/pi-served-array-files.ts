@@ -1,12 +1,10 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
     closeSync,
-    linkSync,
     lstatSync,
     openSync,
     readdirSync,
     readSync,
-    renameSync,
     rmdirSync,
     unlinkSync,
 } from "node:fs";
@@ -36,16 +34,16 @@ export function piServedSessionFileStem(sessionId: string): string {
     return `${readable || "session"}-${hash}`;
 }
 
-export function piServedDigestLockDir(filePath: string): string {
+export function piServedLedgerLockDir(filePath: string): string {
     return `${filePath}.locks`;
 }
 
 /**
- * Serialize read-modify-write (compaction) against concurrent appends/reads on a
- * single session's digest ledger, removing the empty lock directory afterward.
+ * Serialize appends, compaction, and sweep removal on a single session's
+ * digest or body ledger, removing the empty lock directory afterward.
  */
-export function withPiServedDigestMutex<T>(filePath: string, work: () => T): T {
-    const lockDir = piServedDigestLockDir(filePath);
+export function withPiServedLedgerMutex<T>(filePath: string, work: () => T): T {
+    const lockDir = piServedLedgerLockDir(filePath);
     try {
         return withStorageFileMutex(lockDir, work);
     } finally {
@@ -56,6 +54,9 @@ export function withPiServedDigestMutex<T>(filePath: string, work: () => T): T {
         }
     }
 }
+
+export const piServedDigestLockDir = piServedLedgerLockDir;
+export const withPiServedDigestMutex = withPiServedLedgerMutex;
 
 export function getPiServedArrayDigestsFilePath(
     sessionId: string,
@@ -123,17 +124,13 @@ interface StaleFileSnapshot {
 /**
  * Unlink a stale file only after verifying right before removal that its
  * `mtimeMs`, `size`, `ino`, and age have not changed since the earlier check.
- * When `renameAside` is true (used for unmutexed body files, whose writer opens
- * by path on each append), the stale file is renamed to a unique sibling temp
- * path first and re-checked before unlinking so a fresh append opening the
- * original path after rename is never lost and an append to the open inode
- * before rename is restored rather than deleted.
+ * Callers hold `withPiServedLedgerMutex(filePath, ...)` for digest/body ledgers
+ * so appends and sweep removal never race on the same path.
  */
 function removeUnchangedStaleFile(
     filePath: string,
     expected: StaleFileSnapshot,
     now: number,
-    renameAside: boolean,
 ): boolean {
     try {
         const current = lstatSync(filePath);
@@ -146,35 +143,8 @@ function removeUnchangedStaleFile(
         ) {
             return false;
         }
-        if (!renameAside) {
-            unlinkSync(filePath);
-            return true;
-        }
-        const stagedPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-        renameSync(filePath, stagedPath);
-        try {
-            const staged = lstatSync(stagedPath);
-            if (
-                !staged.isFile() ||
-                staged.isSymbolicLink() ||
-                now - staged.mtimeMs <= PI_SERVED_ARRAY_RETENTION_MS ||
-                staged.mtimeMs !== expected.mtimeMs ||
-                staged.size !== expected.size ||
-                staged.ino !== expected.ino
-            ) {
-                try {
-                    linkSync(stagedPath, filePath);
-                    unlinkSync(stagedPath);
-                } catch {
-                    // A new file was already created at `filePath`; leave `stagedPath` intact.
-                }
-                return false;
-            }
-            unlinkSync(stagedPath);
-            return true;
-        } catch {
-            return false;
-        }
+        unlinkSync(filePath);
+        return true;
     } catch {
         return false;
     }
@@ -305,6 +275,8 @@ function resolveLedgerSessionId(entry: string, filePath: string): string | null 
 interface SweepCursor {
     readonly dirIndex: 0 | 1;
     readonly afterEntry: string;
+    readonly cachedEntries?: readonly string[];
+    readonly cachedIndex?: number;
 }
 
 interface SweepState {
@@ -336,12 +308,12 @@ const SWEEP_DIRS = [
  * `pi-served-tag-numbers` is intentionally excluded: it is never removed by age while
  * its session exists, only on permanent session deletion.
  *
- * Loads active `lkg_slots` session stems once per sweep, bounds the number of candidate
- * files processed per maintenance tick and carries a keyset cursor across ticks so kept
- * files never starve later stale files, yields between bounded batches, re-checks
- * `SELECT 1 FROM lkg_slots WHERE session_id = ?` right before unlink, and verifies
- * mtime/size/inode (with rename-aside for unmutexed body files) so a concurrent fresh
- * append is never deleted.
+ * Loads active `lkg_slots` session stems once per sweep, caches each directory's sorted
+ * listing across continuation ticks so large backlogs are not re-read and re-sorted on
+ * every slice, caps candidate collection and inspection to `maxFilesPerTick`, yields
+ * between bounded batches, re-checks `SELECT 1 FROM lkg_slots WHERE session_id = ?`
+ * right before unlink, and serializes digest and body unlink against concurrent appends
+ * via `withPiServedLedgerMutex`.
  */
 export async function sweepPiServedArrayFiles(
     db: Database,
@@ -383,23 +355,45 @@ export async function sweepPiServedArrayFiles(
         readonly entry: string;
         readonly filePath: string;
         readonly isLedgerFile: boolean;
+        readonly entries: readonly string[];
+        readonly entryIndex: number;
     }
 
+    const maxFilesPerTick = Math.max(
+        1,
+        options.maxFilesPerTick ?? PI_SERVED_SWEEP_MAX_FILES_PER_TICK,
+    );
     const resumeCursor = state?.cursor;
     const candidates: SweepCandidate[] = [];
+    let reachedCap = false;
+
     for (const { subDir, kind, dirIndex } of SWEEP_DIRS) {
         if (resumeCursor && dirIndex < resumeCursor.dirIndex) continue;
         if (!isRealStorageSubdirectory(storageDir, subDir)) continue;
         const dirPath = path.join(storageDir, subDir);
-        let entries: string[];
-        try {
-            entries = readdirSync(dirPath).sort();
-        } catch {
-            continue;
+        const reusingCachedListing =
+            resumeCursor !== undefined &&
+            dirIndex === resumeCursor.dirIndex &&
+            resumeCursor.cachedEntries !== undefined;
+        let entries: readonly string[];
+        if (reusingCachedListing) {
+            entries = resumeCursor.cachedEntries;
+        } else {
+            try {
+                entries = readdirSync(dirPath).sort();
+            } catch {
+                continue;
+            }
         }
         const afterEntry =
             resumeCursor && dirIndex === resumeCursor.dirIndex ? resumeCursor.afterEntry : "";
-        for (const entry of entries) {
+        let startIndex = 0;
+        if (reusingCachedListing && resumeCursor.cachedIndex !== undefined) {
+            startIndex = Math.max(0, resumeCursor.cachedIndex);
+        }
+        for (let i = startIndex; i < entries.length; i++) {
+            const entry = entries[i];
+            if (!entry) continue;
             if (afterEntry && entry <= afterEntry) continue;
             const isLedgerFile = SESSION_STEM_FILE.test(entry);
             const isTempFile = !isLedgerFile && ATOMIC_TEMP_FILE.test(entry);
@@ -411,15 +405,18 @@ export async function sweepPiServedArrayFiles(
                 entry,
                 filePath: path.join(dirPath, entry),
                 isLedgerFile,
+                entries,
+                entryIndex: i,
             });
+            if (candidates.length >= maxFilesPerTick) {
+                reachedCap = true;
+                break;
+            }
         }
+        if (reachedCap) break;
     }
 
-    const maxFilesPerTick = Math.max(
-        1,
-        options.maxFilesPerTick ?? PI_SERVED_SWEEP_MAX_FILES_PER_TICK,
-    );
-    const limit = Math.min(candidates.length, maxFilesPerTick);
+    const limit = candidates.length;
     const batchSize = Math.max(1, options.batchSize ?? SWEEP_BATCH_SIZE);
     let cursor = 0;
     let removedDigests = 0;
@@ -444,17 +441,11 @@ export async function sweepPiServedArrayFiles(
                     };
                     const unlinkIfUnchanged = (): boolean => {
                         if (isLedgerFile && hasLiveSlotNow(entry, filePath)) return false;
-                        return removeUnchangedStaleFile(
-                            filePath,
-                            expected,
-                            now,
-                            kind === "body" && isLedgerFile,
-                        );
+                        return removeUnchangedStaleFile(filePath, expected, now);
                     };
-                    const deleted =
-                        kind === "digest" && isLedgerFile
-                            ? withPiServedDigestMutex(filePath, unlinkIfUnchanged)
-                            : unlinkIfUnchanged();
+                    const deleted = isLedgerFile
+                        ? withPiServedLedgerMutex(filePath, unlinkIfUnchanged)
+                        : unlinkIfUnchanged();
                     if (deleted) {
                         if (kind === "digest") removedDigests++;
                         else removedBodies++;
@@ -468,18 +459,28 @@ export async function sweepPiServedArrayFiles(
         { budgetMs: options.budgetMs ?? 2000, yieldFn: options.yieldFn },
     );
 
-    if (cursor >= candidates.length) {
+    if (!reachedCap && cursor >= candidates.length) {
         sweepStateByDir.set(storageDir, { lastCompletedAt: now, cursor: undefined });
     } else if (cursor > 0) {
         const lastProcessed = candidates[cursor - 1];
         if (lastProcessed) {
-            sweepStateByDir.set(storageDir, {
-                lastCompletedAt: state?.lastCompletedAt,
-                cursor: {
-                    dirIndex: lastProcessed.dirIndex,
-                    afterEntry: lastProcessed.entry,
-                },
-            });
+            const hasMoreInDir = lastProcessed.entryIndex + 1 < lastProcessed.entries.length;
+            const hasMoreDirs = lastProcessed.dirIndex + 1 < SWEEP_DIRS.length;
+            if (!hasMoreInDir && !hasMoreDirs) {
+                sweepStateByDir.set(storageDir, { lastCompletedAt: now, cursor: undefined });
+            } else {
+                sweepStateByDir.set(storageDir, {
+                    lastCompletedAt: state?.lastCompletedAt,
+                    cursor: {
+                        dirIndex: hasMoreInDir
+                            ? lastProcessed.dirIndex
+                            : ((lastProcessed.dirIndex + 1) as 0 | 1),
+                        afterEntry: hasMoreInDir ? lastProcessed.entry : "",
+                        cachedEntries: hasMoreInDir ? lastProcessed.entries : undefined,
+                        cachedIndex: hasMoreInDir ? lastProcessed.entryIndex + 1 : undefined,
+                    },
+                });
+            }
         }
     }
 
