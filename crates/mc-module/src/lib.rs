@@ -187,6 +187,8 @@ pub mod vault;
 pub mod view_builder;
 #[cfg(test)]
 pub(crate) mod view_reads;
+#[cfg(test)]
+pub(crate) mod view_templates;
 #[cfg(windows)]
 mod windows_file;
 pub mod workspace;
