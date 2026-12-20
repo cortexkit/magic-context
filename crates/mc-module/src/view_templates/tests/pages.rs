@@ -176,6 +176,57 @@ fn declared_reads_render_serialized_current_items_and_individual_misses() {
 }
 
 #[test]
+fn long_notes_and_the_stored_reply_pass_through_without_rebuilding_strings() {
+    use crate::tool_views::read::{NoteFacts, ReadItem};
+
+    // One note is longer than a template-created string can be. Together
+    // with the stored reply these notes also exceed the text-node limit.
+    let tool = ToolView::Note;
+    let mut data = answered(tool);
+    let reply = "r".repeat(50_000);
+    data["output"] = json!(reply);
+    let ids = ["1", "2", "3", "4", "5"];
+    data["record"]["ids"] = json!(ids);
+    data["record"]["readIds"] = json!(ids);
+    data["record"]["count"] = json!(ids.len());
+    validate_record(data["record"].as_object().unwrap(), &tool.record_schema()).unwrap();
+    let notes = [
+        "a".repeat(70_000),
+        "b".repeat(55_000),
+        "c".repeat(55_000),
+        "d".repeat(55_000),
+    ];
+    let mut items: Vec<_> = ids
+        .iter()
+        .zip(&notes)
+        .map(|(id, text)| ReadItem::Found {
+            id: (*id).into(),
+            text: text.clone(),
+            facts: NoteFacts {
+                status: Some("active".into()),
+            },
+        })
+        .collect();
+    items.push(ReadItem::Missing { id: "5".into() });
+    let read = wire(ReadReply { items });
+    assert!(serde_json::to_vec(&read).unwrap().len() < 256 * 1024);
+    read_status(tool, &mut data, json!({"status":"ready", "value":read}));
+    let page = render(tool, "page", data);
+    assert!(has_hint(&page, "Item 5 is not available now"));
+    let mut folds = parts(&page.blocks, "Fold");
+    for expected in notes.iter().chain([&reply]) {
+        let value = text(prop(folds.next().unwrap(), "text").unwrap());
+        assert!(
+            value == expected,
+            "expected {} bytes, got {}",
+            expected.len(),
+            value.len()
+        );
+    }
+    assert!(folds.next().is_none());
+}
+
+#[test]
 fn absent_failed_and_unsupported_reads_keep_the_stored_reply() {
     for tool in [ToolView::Memory, ToolView::Note] {
         let unavailable = answered(tool);

@@ -1,8 +1,8 @@
 use crate::tool_views::{read::Read, ToolView};
 
-// Occipital's evaluator budgets 262,144 Unicode scalars for a rendered tree.
-// If an optional section exceeds that budget, show the original tool reply
-// instead of silently shortening search excerpts or current item text.
+// Bound each optional section, not the combined page. Fold and Matches
+// receive host strings directly as properties, so a mixed page can also
+// show the stored reply without spending the evaluator's text-node budget.
 const PAGE_TEXT_SCALARS: usize = 262_144;
 
 pub(super) fn source(tool: ToolView) -> Option<String> {
