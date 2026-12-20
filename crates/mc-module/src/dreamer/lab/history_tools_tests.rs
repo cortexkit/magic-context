@@ -112,7 +112,8 @@ fn ordinary_message_lane_and_fused_history_keep_their_fixture_output() {
             message_id: "session-p-2".into(),
             role: "assistant".into(),
             content: "sharedterm advice".into(),
-            score: 1.0
+            score: 1.0,
+            date: None,
         }]]
     );
     let scope = search::Scope {

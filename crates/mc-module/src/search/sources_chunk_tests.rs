@@ -414,6 +414,7 @@ fn search_chunks_collecting_reference(
                     score,
                     match_type: "semantic",
                     snippet: None,
+                    date: end_time,
                 },
             );
         }

@@ -56,12 +56,32 @@ fn archive_decision(
     Ok(None)
 }
 
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn restore(
     conn: &mut Connection,
     project: &str,
     id: i64,
     archived_revision: Option<i64>,
     reader: &crate::memory_profile::visibility::Reader,
+) -> Result<(), String> {
+    restore_observed(
+        conn,
+        project,
+        id,
+        archived_revision,
+        reader,
+        #[cfg(test)]
+        None,
+    )
+}
+
+pub(crate) fn restore_observed(
+    conn: &mut Connection,
+    project: &str,
+    id: i64,
+    archived_revision: Option<i64>,
+    reader: &crate::memory_profile::visibility::Reader,
+    #[cfg(test)] placement: Option<&mut Option<super::Placement>>,
 ) -> Result<(), String> {
     let store = |error: rusqlite::Error| error.to_string();
     let refuse = |reason: &str| format!("Error: Cannot restore memory [ID: {id}]: {reason}.");
@@ -162,7 +182,17 @@ pub(crate) fn restore(
         params![key, history_json(&decision)],
     )
     .map_err(store)?;
-    tx.commit().map_err(store)
+    tx.commit().map_err(store)?;
+    #[cfg(test)]
+    if let Some(placement) = placement {
+        *placement = Some(super::Placement {
+            id,
+            category: memory.category_id,
+            level: owner.level,
+            readable: true,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

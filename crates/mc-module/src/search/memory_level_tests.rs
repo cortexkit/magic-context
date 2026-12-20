@@ -361,6 +361,7 @@ fn a_workspace_hit_names_its_level_and_a_project_hit_reads_as_before() {
             category: "swe:constraints".into(),
             content: "keep one store file".into(),
             hint_content: "keep one store file".into(),
+            created_at: 0,
             score: 0.9,
             match_type: "fts",
         })

@@ -1140,20 +1140,52 @@ impl ContextDb {
         scope: &NoteScope,
         now_ms: i64,
     ) -> Result<Vec<(i64, bool)>, String> {
+        self.dismiss_notes_observed(
+            ids,
+            scope,
+            now_ms,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    pub(crate) fn dismiss_notes_observed(
+        &self,
+        ids: &[i64],
+        scope: &NoteScope,
+        now_ms: i64,
+        #[cfg(test)] mut ownership: Option<&mut Vec<bool>>,
+    ) -> Result<Vec<(i64, bool)>, String> {
+        const UPDATE: &str = "UPDATE notes SET status = 'dismissed', updated_at = ?2
+                     WHERE id = ?1 AND status != 'dismissed'
+                       AND ((type = 'session' AND session_id = ?3 AND harness = ?4)
+                         OR (type = 'smart' AND project_path = ?5))";
         self.with_connection(|conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut outcomes = Vec::new();
+            #[cfg(test)]
+            let mut observed = Vec::new();
             for id in ids {
-                let changed = tx.execute(
-                    "UPDATE notes SET status = 'dismissed', updated_at = ?2
-                     WHERE id = ?1 AND status != 'dismissed'
-                       AND ((type = 'session' AND session_id = ?3 AND harness = ?4)
-                         OR (type = 'smart' AND project_path = ?5))",
-                    params![id, now_ms, scope.session, scope.harness, scope.project],
-                )?;
+                let values = params![id, now_ms, scope.session, scope.harness, scope.project];
+                #[cfg(test)]
+                if ownership.is_some() {
+                    let mut statement =
+                        tx.prepare_cached(&format!("{UPDATE} RETURNING type = 'session'"))?;
+                    let mut rows = statement.query(values)?;
+                    let local = rows.next()?.map(|row| row.get::<_, bool>(0)).transpose()?;
+                    while rows.next()?.is_some() {}
+                    outcomes.push((*id, local.is_some()));
+                    observed.push(local.unwrap_or(false));
+                    continue;
+                }
+                let changed = tx.execute(UPDATE, values)?;
                 outcomes.push((*id, changed == 1));
             }
             tx.commit()?;
+            #[cfg(test)]
+            if let Some(ownership) = ownership.take() {
+                *ownership = observed;
+            }
             Ok::<_, rusqlite::Error>(outcomes)
         })
         .map_err(|error| error.to_string())
@@ -1167,14 +1199,47 @@ impl ContextDb {
         content: &str,
         now_ms: i64,
     ) -> Result<bool, String> {
+        self.update_note_content_observed(
+            id,
+            scope,
+            content,
+            now_ms,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    pub(crate) fn update_note_content_observed(
+        &self,
+        id: i64,
+        scope: &NoteScope,
+        content: &str,
+        now_ms: i64,
+        #[cfg(test)] ownership: Option<&mut bool>,
+    ) -> Result<bool, String> {
+        const UPDATE: &str = "UPDATE notes SET content = ?2, updated_at = ?3 WHERE id = ?1";
         if self.note_in_scope(id, scope)?.is_none() {
             return Ok(false);
         }
+        #[cfg(test)]
+        if let Some(ownership) = ownership {
+            let observe = || -> rusqlite::Result<Option<bool>> {
+                let conn = self.lock();
+                let mut statement = conn.prepare_cached(&format!(
+                    "{UPDATE} RETURNING COALESCE(type = 'session' AND session_id = ?4 AND harness = ?5, 0)"
+                ))?;
+                let mut rows =
+                    statement.query(params![id, content, now_ms, scope.session, scope.harness])?;
+                let local = rows.next()?.map(|row| row.get::<_, bool>(0)).transpose()?;
+                while rows.next()?.is_some() {}
+                Ok(local)
+            };
+            let local = observe().map_err(|error| error.to_string())?;
+            *ownership = local.unwrap_or(false);
+            return Ok(local.is_some());
+        }
         self.lock()
-            .execute(
-                "UPDATE notes SET content = ?2, updated_at = ?3 WHERE id = ?1",
-                params![id, content, now_ms],
-            )
+            .execute(UPDATE, params![id, content, now_ms])
             .map(|changed| changed == 1)
             .map_err(|error| error.to_string())
     }

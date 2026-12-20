@@ -13,6 +13,12 @@ use serde_json::{Map, Value};
 
 use crate::context_db::{ContextDb, NoteScope, StoredNote};
 
+#[cfg(test)]
+use crate::{
+    tool_facts::items::{ItemObservation, NoteRow, Page},
+    tool_views::summary::NoteAction,
+};
+
 const GLANCE_TITLE_MAX: usize = 80;
 /// A note untouched for this long is marked stale in the glance.
 const STALE_AFTER_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -114,6 +120,7 @@ fn render_glance(
     offset: usize,
     now_ms: i64,
     filter: Option<&str>,
+    #[cfg(test)] facts: Option<&mut Page<NoteRow>>,
 ) -> String {
     let ordered = order(notes);
     let total = ordered.len();
@@ -122,6 +129,19 @@ fn render_glance(
         return EMPTY_READ_REPLY.to_owned();
     }
     let rows: Vec<String> = page.iter().map(|note| glance_row(note, now_ms)).collect();
+    #[cfg(test)]
+    let observe = |facts: &mut Page<NoteRow>, count: usize, end: usize| {
+        let mut start = "## Notes\n\n".len();
+        for (note, row) in page.iter().zip(&rows).take(count) {
+            let span = start..start + row.len();
+            start = span.end + 1;
+            if span.end <= end {
+                observe_read(facts, note, now_ms, span);
+            } else {
+                facts.lose_item();
+            }
+        }
+    };
     let footer = |count| {
         let next = offset + count;
         let remaining = total - next;
@@ -139,6 +159,10 @@ fn render_glance(
     };
     let whole = render(page.len());
     if crate::tool_output::fits(&whole) {
+        #[cfg(test)]
+        if let Some(facts) = facts {
+            observe(facts, page.len(), whole.len());
+        }
         return whole;
     }
     if !crate::tool_output::fits(&render(1)) {
@@ -149,7 +173,14 @@ fn render_glance(
             footer(1),
             read_guidance(&body)
         );
-        return crate::tool_output::read_preview(body, &guidance);
+        let (reply, end) = crate::tool_output::read_preview_with_end(body, &guidance);
+        #[cfg(test)]
+        if let Some(facts) = facts {
+            observe(facts, 1, end);
+        }
+        #[cfg(not(test))]
+        let _ = end;
+        return reply;
     }
     let mut low = 1;
     let mut high = page.len() - 1;
@@ -161,7 +192,27 @@ fn render_glance(
             high = mid - 1;
         }
     }
-    render(low)
+    let reply = render(low);
+    #[cfg(test)]
+    if let Some(facts) = facts {
+        observe(facts, low, reply.len());
+    }
+    reply
+}
+
+#[cfg(test)]
+fn observe_read(
+    facts: &mut Page<NoteRow>,
+    note: &StoredNote,
+    now_ms: i64,
+    span: std::ops::Range<usize>,
+) {
+    facts.push(
+        span,
+        note.id,
+        NoteRow::new(Some(&note.status), Some(age(touched_at(note), now_ms))),
+        note.kind == "session",
+    );
 }
 
 fn note_body(note: &StoredNote, now_ms: i64) -> String {
@@ -231,7 +282,7 @@ fn save_note(
     insert: impl FnOnce() -> Result<i64, String>,
     read_active: impl FnOnce() -> Result<Vec<StoredNote>, String>,
     now_ms: i64,
-) -> Result<String, String> {
+) -> Result<(i64, String), String> {
     let id = insert()?;
     // The note is committed; failing to read the receipt's counts must not
     // tell the caller to retry the write.
@@ -243,7 +294,7 @@ fn save_note(
         );
         Vec::new()
     });
-    Ok(write_reply(id, &active, now_ms))
+    Ok((id, write_reply(id, &active, now_ms)))
 }
 
 /// `note_ids` for the actions that take them: one for update, 1–50 for
@@ -305,6 +356,25 @@ pub fn run(
     anchor: Option<u64>,
     now_ms: i64,
 ) -> Result<String, String> {
+    run_observed(
+        db,
+        scope,
+        input,
+        anchor,
+        now_ms,
+        #[cfg(test)]
+        None,
+    )
+}
+
+pub(crate) fn run_observed(
+    db: &ContextDb,
+    scope: &NoteScope,
+    input: &Value,
+    anchor: Option<u64>,
+    now_ms: i64,
+    #[cfg(test)] observed: Option<&mut Option<ItemObservation>>,
+) -> Result<String, String> {
     let empty = Map::new();
     let args = input.as_object().unwrap_or(&empty);
     let action = action(input);
@@ -320,11 +390,17 @@ pub fn run(
         "write" => {
             let content = text(args, "content")
                 .ok_or("Error: 'content' is required when action is 'write'.")?;
-            let reply = save_note(
+            let (_id, reply) = save_note(
                 || db.add_session_note(scope, content, anchor, now_ms),
                 || db.session_notes(scope, &["active"]),
                 now_ms,
             )?;
+            #[cfg(test)]
+            if let Some(observed) = observed {
+                let mut facts = Page::applied(1, 1);
+                facts.push(0..reply.len(), _id, NoteRow::new(None, None), true);
+                *observed = Some(ItemObservation::Note(NoteAction::Write, facts));
+            }
             Ok(if text(args, "surface_condition").is_some() {
                 format!("{reply}\n{SMART_NOTE_REPLY}")
             } else {
@@ -333,15 +409,37 @@ pub fn run(
         }
         "dismiss" => {
             let ids = targeted.expect("checked");
-            let outcomes = db.dismiss_notes(&ids, scope, now_ms)?;
+            #[cfg(test)]
+            let mut ownership = Vec::new();
+            let outcomes = db.dismiss_notes_observed(
+                &ids,
+                scope,
+                now_ms,
+                #[cfg(test)]
+                observed.as_ref().map(|_| &mut ownership),
+            )?;
             if let [(id, done)] = outcomes[..] {
-                return Ok(if done {
+                let reply = if done {
                     format!("Note #{id} dismissed.")
                 } else {
                     format!(
                         "Error: Note #{id} not found in your session/project or already dismissed."
                     )
-                });
+                };
+                #[cfg(test)]
+                if let Some(observed) = observed {
+                    let mut facts = Page::applied(usize::from(done), 1);
+                    if done {
+                        facts.push(
+                            0..reply.len(),
+                            id,
+                            NoteRow::new(Some("dismissed"), None),
+                            ownership[0],
+                        );
+                    }
+                    *observed = Some(ItemObservation::Note(NoteAction::Dismiss, facts));
+                }
+                return Ok(reply);
             }
             let dismissed = outcomes.iter().filter(|(_, done)| *done).count();
             let lines: Vec<String> = outcomes
@@ -353,11 +451,21 @@ pub fn run(
                     )
                 })
                 .collect();
-            Ok(format!(
-                "Dismissed {dismissed} of {} notes.\n{}",
-                outcomes.len(),
-                lines.join("\n")
-            ))
+            let heading = format!("Dismissed {dismissed} of {} notes.\n", outcomes.len());
+            #[cfg(test)]
+            if let Some(observed) = observed {
+                let mut facts = Page::applied(dismissed, outcomes.len());
+                let mut start = heading.len();
+                for (((id, done), local), line) in outcomes.iter().zip(ownership).zip(&lines) {
+                    let span = start..start + line.len();
+                    start = span.end + 1;
+                    if *done {
+                        facts.push(span, *id, NoteRow::new(Some("dismissed"), None), local);
+                    }
+                }
+                *observed = Some(ItemObservation::Note(NoteAction::Dismiss, facts));
+            }
+            Ok(format!("{heading}{}", lines.join("\n")))
         }
         "update" => {
             let id = targeted.expect("checked")[0];
@@ -366,6 +474,10 @@ pub fn run(
                     .note_in_scope(id, scope)?
                     .is_some_and(|note| note.kind == "session")
             {
+                #[cfg(test)]
+                if let Some(observed) = observed {
+                    *observed = Some(ItemObservation::Note(NoteAction::Update, Page::error()));
+                }
                 return Ok("Error: Only a note created with a condition can have one. Write a new note with surface_condition, and dismiss this one.".into());
             }
             let Some(content) = text(args, "content") else {
@@ -373,11 +485,29 @@ pub fn run(
                     "Error: Provide 'content' and/or 'surface_condition' to update.".into(),
                 );
             };
-            if db.update_note_content(id, scope, content, now_ms)? {
-                Ok(crate::tool_output::read_preview(
-                    format!("Updated note #{id}:\nContent: {content}"),
-                    "",
-                ))
+            #[cfg(test)]
+            let mut local = false;
+            if db.update_note_content_observed(
+                id,
+                scope,
+                content,
+                now_ms,
+                #[cfg(test)]
+                observed.as_ref().map(|_| &mut local),
+            )? {
+                let body = format!("Updated note #{id}:\nContent: {content}");
+                #[cfg(test)]
+                if let Some(observed) = observed {
+                    let mut facts = Page::applied(1, 1);
+                    let len = body.len();
+                    let (reply, end) = crate::tool_output::read_preview_with_end(body, "");
+                    if local && len <= end {
+                        facts.push(0..len, id, NoteRow::new(None, None), true);
+                    }
+                    *observed = Some(ItemObservation::Note(NoteAction::Update, facts));
+                    return Ok(reply);
+                }
+                Ok(crate::tool_output::read_preview(body, ""))
             } else {
                 Err(format!(
                     "Error: Note #{id} not found in your session/project or has no compatible fields to update."
@@ -385,20 +515,38 @@ pub fn run(
             }
         }
         "read" => {
+            #[cfg(test)]
+            let mut facts = observed.as_ref().map(|_| Page::read());
             let body = match targeted {
                 Some(ids) => {
-                    let lines: Vec<String> = ids
-                        .iter()
-                        .map(|id| {
-                            Ok(match db.note_in_scope(*id, scope)? {
-                                Some(note) => note_body(&note, now_ms),
-                                None => format!("- Note #{id}: not_found"),
-                            })
-                        })
-                        .collect::<Result<_, String>>()?;
-                    let body = format!("## Notes by ID\n\n{}", lines.join("\n\n"));
+                    let mut body = String::from("## Notes by ID\n\n");
+                    for (at, id) in ids.into_iter().enumerate() {
+                        if at > 0 {
+                            body.push_str("\n\n");
+                        }
+                        match db.note_in_scope(id, scope)? {
+                            Some(note) => {
+                                let start = body.len();
+                                body.push_str(&note_body(&note, now_ms));
+                                #[cfg(test)]
+                                if let Some(facts) = &mut facts {
+                                    observe_read(facts, &note, now_ms, start..body.len());
+                                }
+                                #[cfg(not(test))]
+                                let _ = start;
+                            }
+                            None => body.push_str(&format!("- Note #{id}: not_found")),
+                        }
+                    }
                     let hint = read_guidance(&body);
-                    crate::tool_output::read_preview(body, hint)
+                    let (reply, end) = crate::tool_output::read_preview_with_end(body, hint);
+                    #[cfg(test)]
+                    if let Some(facts) = &mut facts {
+                        facts.retain_prefix(end);
+                    }
+                    #[cfg(not(test))]
+                    let _ = end;
+                    reply
                 }
                 None => {
                     let filter = args.get("filter").and_then(Value::as_str);
@@ -436,9 +584,15 @@ pub fn run(
                         filter.filter(|value| {
                             matches!(*value, "all" | "active" | "pending" | "ready" | "dismissed")
                         }),
+                        #[cfg(test)]
+                        facts.as_mut(),
                     )
                 }
             };
+            #[cfg(test)]
+            if let (Some(observed), Some(facts)) = (observed, facts) {
+                *observed = Some(ItemObservation::Note(NoteAction::Read, facts));
+            }
             Ok(body)
         }
         other => Err(format!("Error: unknown action '{other}'.")),
@@ -468,7 +622,7 @@ mod tests {
             },
             10,
         );
-        assert_eq!(reply, Ok("Saved session note #1.".into()));
+        assert_eq!(reply, Ok((1, "Saved session note #1.".into())));
     }
 
     fn note(id: i64, status: &str, content: &str, updated_at: i64) -> StoredNote {
@@ -491,7 +645,7 @@ mod tests {
             note(2, "dismissed", &"t".repeat(90), 40 * day),
             note(3, "active", "Newest", 40 * day + 1),
         ];
-        let glance = render_glance(notes, 2, 0, 41 * day, Some("all"));
+        let glance = render_glance(notes, 2, 0, 41 * day, Some("all"), None);
         assert_eq!(
             glance,
             format!(

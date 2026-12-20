@@ -33,6 +33,7 @@ fn search_admits_whole_ranked_hits_before_byte_and_line_caps() {
                     score: 1.0 / id as f64,
                     match_type: "lexical",
                     snippet: (id > 1).then(|| content.clone()),
+                    date: None,
                 })
             })
             .collect();
@@ -45,6 +46,8 @@ fn search_admits_whole_ranked_hits_before_byte_and_line_caps() {
                 texts: vec![],
                 limit: 3,
                 diagnostics: Diagnostics::default(),
+                matches: None,
+                reordered: false,
             },
         );
         let result = ToolResult::new(vec![ContentPart::text(&answer)]);
@@ -66,6 +69,7 @@ fn memory(preview: &str, full_content: &str) -> Hit {
         category: "WORKFLOW_RULES".into(),
         content: preview.into(),
         hint_content: full_content.into(),
+        created_at: 0,
         score: 0.95,
         match_type: "hybrid",
     })

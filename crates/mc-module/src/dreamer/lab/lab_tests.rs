@@ -1637,6 +1637,7 @@ async fn frozen_search_sizes_multiply_independently_per_group() {
             sha: format!("commit-{n}"),
             short_sha: format!("commit-{n}"),
             content: "groupterm commit".into(),
+            subject: "groupterm commit".into(),
             committed_at: n,
             score,
             match_type: "fts",

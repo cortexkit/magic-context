@@ -15,6 +15,9 @@ use serde_json::Value;
 use super::{text, utc_date, Level};
 use crate::memory_writes::{self, Writer};
 
+#[cfg(test)]
+use super::{DisplayRow, ItemObservation, MemoryAction, MemoryRowKind, Page};
+
 /// Rows on one page.
 pub(super) const PAGE: usize = 100;
 /// Characters of a memory's text a row shows.
@@ -36,6 +39,8 @@ struct Row {
     importance: Option<i64>,
     created_at: i64,
     content: String,
+    #[cfg(test)]
+    category_id: String,
 }
 
 /// `offset` as a row number: absent means the first row.
@@ -107,6 +112,7 @@ pub(super) fn list(
     who: &Writer,
     input: &Value,
     reader: &crate::memory_profile::visibility::Reader,
+    #[cfg(test)] observed: Option<&mut Option<ItemObservation>>,
 ) -> Result<String, String> {
     let store = |error: rusqlite::Error| error.to_string();
     let level = super::level(input, who)?;
@@ -123,9 +129,13 @@ pub(super) fn list(
             |row| row.get(0),
         )
         .map_err(store)?;
+    #[cfg(test)]
+    let category_column = ", category";
+    #[cfg(not(test))]
+    let category_column = "";
     let rows = tx
         .prepare(&format!(
-            "SELECT id, origin_category, importance, created_at, content {LISTED}
+            "SELECT id, origin_category, importance, created_at, content{category_column} {LISTED}
               ORDER BY id LIMIT ?6 OFFSET ?7"
         ))
         .and_then(|mut statement| {
@@ -147,6 +157,8 @@ pub(super) fn list(
                             importance: row.get(2)?,
                             created_at: row.get(3)?,
                             content: row.get(4)?,
+                            #[cfg(test)]
+                            category_id: row.get(5)?,
                         })
                     },
                 )?
@@ -160,6 +172,10 @@ pub(super) fn list(
         category.unwrap_or("all")
     );
     if rows.is_empty() {
+        #[cfg(test)]
+        if let Some(observed) = observed {
+            *observed = Some(ItemObservation::Memory(MemoryAction::List, Page::read()));
+        }
         return Ok(format!("{heading}\nNo memories at this offset."));
     }
     let lines: Vec<String> = rows.iter().map(line).collect();
@@ -168,21 +184,42 @@ pub(super) fn list(
     // row shown, so nothing is skipped.
     let mut shown = lines.len();
     loop {
-        let reply = page(&heading, &lines[..shown], start, total);
+        let _lead = format!("{heading} Showing {}–{}.\n", start + 1, start + shown);
+        let reply = page(&_lead, &lines[..shown], start, total);
         if shown == 1 || crate::tool_output::fits(&reply) {
+            #[cfg(test)]
+            if let Some(observed) = observed {
+                let mut facts = Page::read();
+                let mut start = _lead.len();
+                let readable = match level {
+                    Level::Project => who.own_agent().is_none(),
+                    Level::Agent | Level::Workspace => true,
+                    Level::Global => false,
+                };
+                for (row, line) in rows.iter().zip(&lines).take(shown) {
+                    let span = start..start + line.len();
+                    start = span.end + 1;
+                    facts.push(
+                        span,
+                        row.id,
+                        DisplayRow::new(MemoryRowKind::Ordinary, &row.category_id, level_name),
+                        readable,
+                    );
+                }
+                let (reply, omitted) = crate::tool_output::bounded_with_cut(reply);
+                facts.retain_reply(omitted.as_ref());
+                *observed = Some(ItemObservation::Memory(MemoryAction::List, facts));
+                return Ok(reply);
+            }
             return Ok(crate::tool_output::bounded(reply));
         }
         shown -= 1;
     }
 }
 
-fn page(heading: &str, lines: &[String], start: usize, total: usize) -> String {
+fn page(lead: &str, lines: &[String], start: usize, total: usize) -> String {
     let end = start + lines.len();
-    let mut reply = format!(
-        "{heading} Showing {}–{end}.\n{}",
-        start + 1,
-        lines.join("\n")
-    );
+    let mut reply = format!("{lead}{}", lines.join("\n"));
     if end < total {
         reply.push_str(&format!("\nNext page: offset={end}."));
     }

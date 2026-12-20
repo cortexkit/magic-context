@@ -246,7 +246,7 @@ pub(crate) fn quote_fts_term(term: &str) -> String {
     format!("\"{}\"", crate::cjk::cjk_split(term).replace('"', "\"\""))
 }
 
-fn word_regex() -> &'static Regex {
+pub(super) fn word_regex() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     regex(&CELL, r"[\p{L}\p{N}_]+")
 }

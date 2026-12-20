@@ -1,6 +1,7 @@
 //! Optional observations from the execution that produced a session tool reply.
 
 pub(crate) mod context;
+pub(crate) mod items;
 
 use std::ops::Range;
 
@@ -9,12 +10,16 @@ use crate::tool_views::record::{Common, Effect, Label, Outcome, Record, ScalarOr
 #[derive(Default)]
 pub(crate) struct Collector {
     pub(crate) context: Option<context::ContextFacts>,
+    pub(crate) items: Option<items::ItemObservation>,
 }
 
 impl Collector {
     pub(crate) fn retain_reply(&mut self, omitted: Option<Range<usize>>) {
         if let Some(context::ContextFacts::Reduce(reduce)) = self.context.as_mut() {
-            reduce.retain_reply(omitted);
+            reduce.retain_reply(omitted.clone());
+        }
+        if let Some(items) = &mut self.items {
+            items.retain_reply(omitted.as_ref());
         }
     }
 }
@@ -63,7 +68,7 @@ impl<A, F, D> Facts<A, F, D> {
     }
 }
 
-pub(super) fn count(value: usize) -> Option<i64> {
+pub(crate) fn count(value: usize) -> Option<i64> {
     i64::try_from(value).ok().filter(|n| *n > 0)
 }
 

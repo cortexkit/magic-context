@@ -303,6 +303,17 @@ pub fn key(hit: &Hit) -> String {
 /// message inside a summary the summary lane found counts for that summary.
 /// At most [`POOL`] hits, best fused score first, ties in first-seen order.
 pub fn fuse(lanes: &Lanes) -> Vec<Hit> {
+    fuse_observed(
+        lanes,
+        #[cfg(test)]
+        None,
+    )
+}
+
+pub(super) fn fuse_observed(
+    lanes: &Lanes,
+    #[cfg(test)] mut matches: Option<&mut HashMap<String, crate::tool_views::detail::MatchHow>>,
+) -> Vec<Hit> {
     let chunks: Vec<&super::sources::ChunkHit> = lanes
         .chunk_vector
         .iter()
@@ -337,6 +348,23 @@ pub fn fuse(lanes: &Lanes) -> Vec<Hit> {
             let id = key(&hit);
             if !seen.insert(id.clone()) {
                 continue;
+            }
+            #[cfg(test)]
+            if let Some(matches) = matches.as_mut() {
+                use crate::tool_views::detail::MatchHow::{Both, Meaning, Words};
+                let how = if name.ends_with("_vector") {
+                    Meaning
+                } else {
+                    Words
+                };
+                matches
+                    .entry(id.clone())
+                    .and_modify(|prior| {
+                        if std::mem::discriminant(prior) != std::mem::discriminant(&how) {
+                            *prior = Both;
+                        }
+                    })
+                    .or_insert(how);
             }
             let score = 1.0 / (RRF_K + index as f64 + 1.0);
             match at.get(&id) {
@@ -1423,6 +1451,7 @@ mod tests {
             category: "ARCHITECTURE".into(),
             content: format!("memory {id}"),
             hint_content: format!("memory {id}"),
+            created_at: 0,
             score: 0.5,
             match_type: "fts",
         })
@@ -1435,6 +1464,7 @@ mod tests {
             role: "user".into(),
             content: "text".into(),
             score: 0.5,
+            date: None,
         })
     }
 
@@ -1448,6 +1478,7 @@ mod tests {
             score: 0.5,
             match_type: "semantic",
             snippet: None,
+            date: None,
         })
     }
 
@@ -1510,6 +1541,7 @@ mod tests {
             category: "ARCHITECTURE".into(),
             content: "Old preview".into(),
             hint_content: "Old preview".into(),
+            created_at: 1,
             score: 1.0,
             match_type: "fts",
         });

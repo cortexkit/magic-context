@@ -226,6 +226,7 @@ fn close(tx: &Transaction<'_>, proposal: i64, status: &str) -> Result<(), String
     Ok(())
 }
 
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn keep(
     conn: &mut Connection,
     project: &str,
@@ -233,6 +234,28 @@ pub(crate) fn keep(
     number: Option<i64>,
     policy: &Policy<'_>,
     access: Access<'_>,
+) -> Result<String, String> {
+    keep_observed(
+        conn,
+        project,
+        memory,
+        number,
+        policy,
+        access,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn keep_observed(
+    conn: &mut Connection,
+    project: &str,
+    memory: i64,
+    number: Option<i64>,
+    policy: &Policy<'_>,
+    access: Access<'_>,
+    #[cfg(test)] placement: Option<&mut Option<crate::memory_writes::Placement>>,
 ) -> Result<String, String> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -283,12 +306,17 @@ pub(crate) fn keep(
         State::Judged,
     )?;
     tx.commit().map_err(display)?;
+    #[cfg(test)]
+    if let Some(placement) = placement {
+        *placement = Some(crate::memory_writes::Placement::of(&row.memory, true));
+    }
     Ok(match number {
         Some(number) => format!("Declined proposal {number}; kept memory [ID: {memory}]."),
         None => format!("Kept memory [ID: {memory}]."),
     })
 }
 
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn accept(
     conn: &mut Connection,
     project: &str,
@@ -297,6 +325,36 @@ pub(crate) fn accept(
     content: &str,
     policy: &Policy<'_>,
     access: Access<'_>,
+) -> Result<String, String> {
+    accept_observed(
+        conn,
+        project,
+        memory,
+        number,
+        content,
+        policy,
+        access,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) struct Accepted {
+    pub(crate) source: crate::memory_writes::Placement,
+    pub(crate) affects_survivor: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accept_observed(
+    conn: &mut Connection,
+    project: &str,
+    memory: i64,
+    number: i64,
+    content: &str,
+    policy: &Policy<'_>,
+    access: Access<'_>,
+    #[cfg(test)] accepted: Option<&mut Option<Accepted>>,
 ) -> Result<String, String> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -416,6 +474,13 @@ pub(crate) fn accept(
     .map_err(display)?
     .ok_or("Error: The proposal could not be recorded; nothing was changed.")?;
     tx.commit().map_err(display)?;
+    #[cfg(test)]
+    if let Some(accepted) = accepted {
+        *accepted = Some(Accepted {
+            source: crate::memory_writes::Placement::of(&source.memory, true),
+            affects_survivor: survivor.is_some(),
+        });
+    }
     let edit = if edited { " with edited text" } else { "" };
     Ok(format!(
         "Accepted proposal {number}{edit} for memory [ID: {memory}]."

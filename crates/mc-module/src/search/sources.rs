@@ -172,6 +172,8 @@ pub struct MemoryHit {
     pub(super) hint_content: String,
     pub score: f64,
     pub match_type: &'static str,
+    #[cfg(test)]
+    pub(super) created_at: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -545,6 +547,8 @@ fn search_memories_inner(
                         hint_content: memory.content.clone(),
                         score,
                         match_type,
+                        #[cfg(test)]
+                        created_at: memory.created_at,
                     })
                 })
                 .collect();
@@ -592,6 +596,8 @@ fn search_memories_inner(
             hint_content: memory.content.clone(),
             score,
             match_type,
+            #[cfg(test)]
+            created_at: memory.created_at,
         })
         .collect();
     (hits, suppressed)
@@ -800,6 +806,25 @@ pub struct CommitHit {
     pub content: String,
     pub score: f64,
     pub match_type: &'static str,
+    #[cfg(test)]
+    pub(crate) subject: String,
+}
+
+#[cfg(test)]
+fn commit_excerpt(message: &str) -> (String, String) {
+    let excerpt = preview(message);
+    let subject = preview(message.lines().next().unwrap_or_default());
+    let subject = if excerpt.starts_with(&subject) {
+        subject
+    } else if excerpt
+        .strip_suffix('…')
+        .is_some_and(|prefix| subject.starts_with(prefix))
+    {
+        excerpt.clone()
+    } else {
+        String::new()
+    };
+    (excerpt, subject)
 }
 
 /// Commits ranked by full-text match (or, when none matches, by the query as
@@ -949,13 +974,19 @@ pub(super) fn ranked_commits(
                 .iter()
                 .filter_map(|(sha, (short_sha, message, committed_at))| {
                     let score = scores.get(sha)? * factor;
+                    #[cfg(test)]
+                    let (content, subject) = commit_excerpt(message);
+                    #[cfg(not(test))]
+                    let content = preview(message);
                     (score > 0.0).then(|| CommitHit {
                         sha: sha.clone(),
                         short_sha: short_sha.clone(),
                         committed_at: *committed_at,
-                        content: preview(message),
+                        content,
                         score,
                         match_type,
+                        #[cfg(test)]
+                        subject,
                     })
                 })
                 .collect();
@@ -973,11 +1004,17 @@ pub(super) fn ranked_commits(
         .filter_map(|(sha, (short_sha, message, committed_at))| {
             let (score, match_type) =
                 hybrid(meaning.get(&sha).copied(), fts_scores.get(&sha).copied())?;
+            #[cfg(test)]
+            let (content, subject) = commit_excerpt(&message);
+            #[cfg(not(test))]
+            let content = preview(&message);
             Some(CommitHit {
                 sha,
                 short_sha,
                 committed_at,
-                content: preview(&message),
+                content,
+                #[cfg(test)]
+                subject,
                 score,
                 match_type,
             })
@@ -1000,6 +1037,8 @@ pub struct PrimerHit {
     pub content: String,
     pub score: f64,
     pub match_type: &'static str,
+    #[cfg(test)]
+    pub(super) created_at: i64,
 }
 
 /// Active primers ranked by full-text match over question and answer, and by
@@ -1018,10 +1057,18 @@ pub fn search_primers(
         return Vec::new();
     }
     let (from, to) = dates.map_or((i64::MIN, i64::MAX), |dates| (dates.from, dates.to));
-    type Row = (i64, String, String, i64, Option<Vec<u8>>, Option<String>);
+    type Row = (
+        i64,
+        String,
+        String,
+        i64,
+        Option<Vec<u8>>,
+        Option<String>,
+        i64,
+    );
     let read_primers = || -> rusqlite::Result<Vec<Row>> {
         let mut statement = conn.prepare_cached(
-            "SELECT id, question, answer, total_support, question_embedding, question_embedding_model_id
+            "SELECT id, question, answer, total_support, question_embedding, question_embedding_model_id, created_at
                FROM primers WHERE project_path = ?1 AND status = 'active'
                 AND created_at BETWEEN ?2 AND ?3",
         )?;
@@ -1033,6 +1080,7 @@ pub fn search_primers(
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
             ))
         })?;
         rows.collect()
@@ -1086,13 +1134,15 @@ pub fn search_primers(
             .iter()
             .enumerate()
             .filter_map(|(rank, id)| {
-                let (id, question, answer, support, ..) = by_id.get(id)?;
+                let (id, question, answer, support, _, _, _created_at) = by_id.get(id)?;
                 Some(PrimerHit {
                     id: *id,
                     support: *support,
                     content: preview(&text_of(question, answer)),
                     score: linear_decay(rank, words_ranked.len()),
                     match_type: "fts",
+                    #[cfg(test)]
+                    created_at: *_created_at,
                 })
             })
             .take(HALF_LIMIT)
@@ -1101,43 +1151,51 @@ pub fn search_primers(
     let mut meaning_half: Vec<PrimerHit> = Vec::new();
     let mut hits: Vec<PrimerHit> = primers
         .into_iter()
-        .filter_map(|(id, question, answer, support, blob, model_id)| {
-            let meaning = match (semantic, blob, model_id) {
-                (Some(semantic), Some(blob), Some(model_id)) if model_id == semantic.model_id => {
-                    embedding::decode(&blob).map_or(0.0, |vector| {
-                        embedding::similarity(semantic.vector, &vector)
-                    })
+        .filter_map(
+            |(id, question, answer, support, blob, model_id, _created_at)| {
+                let meaning = match (semantic, blob, model_id) {
+                    (Some(semantic), Some(blob), Some(model_id))
+                        if model_id == semantic.model_id =>
+                    {
+                        embedding::decode(&blob).map_or(0.0, |vector| {
+                            embedding::similarity(semantic.vector, &vector)
+                        })
+                    }
+                    _ => 0.0,
+                };
+                let words = fts_scores.get(&id).copied().unwrap_or(0.0);
+                if halves.is_some() && meaning > 0.0 {
+                    meaning_half.push(PrimerHit {
+                        id,
+                        support,
+                        content: preview(&text_of(&question, &answer)),
+                        score: meaning,
+                        match_type: "semantic",
+                        #[cfg(test)]
+                        created_at: _created_at,
+                    });
                 }
-                _ => 0.0,
-            };
-            let words = fts_scores.get(&id).copied().unwrap_or(0.0);
-            if halves.is_some() && meaning > 0.0 {
-                meaning_half.push(PrimerHit {
+                if meaning <= 0.0 && words <= 0.0 {
+                    return None;
+                }
+                let (score, match_type) = if meaning > 0.0 && words > 0.0 {
+                    (meaning * SEMANTIC_WEIGHT + words * FTS_WEIGHT, "hybrid")
+                } else if meaning > 0.0 {
+                    (meaning, "semantic")
+                } else {
+                    (words, "fts")
+                };
+                Some(PrimerHit {
                     id,
                     support,
                     content: preview(&text_of(&question, &answer)),
-                    score: meaning,
-                    match_type: "semantic",
-                });
-            }
-            if meaning <= 0.0 && words <= 0.0 {
-                return None;
-            }
-            let (score, match_type) = if meaning > 0.0 && words > 0.0 {
-                (meaning * SEMANTIC_WEIGHT + words * FTS_WEIGHT, "hybrid")
-            } else if meaning > 0.0 {
-                (meaning, "semantic")
-            } else {
-                (words, "fts")
-            };
-            Some(PrimerHit {
-                id,
-                support,
-                content: preview(&text_of(&question, &answer)),
-                score,
-                match_type,
-            })
-        })
+                    score,
+                    match_type,
+                    #[cfg(test)]
+                    created_at: _created_at,
+                })
+            },
+        )
         .collect();
     if let Some(halves) = halves {
         halves.meaning = rank_half(
@@ -1179,6 +1237,8 @@ pub struct ChunkHit {
     /// The best message hit in the covered range, or the summary text if
     /// there are no runner messages to recover.
     pub snippet: Option<String>,
+    #[cfg(test)]
+    pub(super) date: Option<i64>,
 }
 
 impl ChunkHit {
@@ -1349,6 +1409,8 @@ fn search_chunks_scoped(
                         score,
                         match_type: "semantic",
                         snippet,
+                        #[cfg(test)]
+                        date: end_time,
                     },
                 );
             }

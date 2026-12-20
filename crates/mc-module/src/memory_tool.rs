@@ -153,9 +153,30 @@ fn shown_verification(memory: &memory_writes::MemoryRow) -> String {
     memory.verification_status.clone()
 }
 
+#[cfg(test)]
+use crate::{
+    tool_facts::items::{ItemObservation, MemoryRow as DisplayRow, MemoryRowKind, Page},
+    tool_views::summary::MemoryAction,
+};
+
+#[cfg(not(test))]
+use memory_writes::{
+    mutate_as as apply_mutation, restore::restore as restore_memory, save_at_as as apply_save,
+};
+#[cfg(test)]
+use memory_writes::{
+    mutate_observed as apply_mutation, restore::restore_observed as restore_memory,
+    save_at_observed as apply_save,
+};
+#[cfg(not(test))]
+use proposals::{accept as accept_proposal, keep as keep_memory};
+#[cfg(test)]
+use proposals::{accept_observed as accept_proposal, keep_observed as keep_memory};
+
 fn format_list(
     conn: &Connection,
     memories: &[memory_writes::MemoryRow],
+    #[cfg(test)] facts: Option<&mut Page<DisplayRow>>,
 ) -> rusqlite::Result<String> {
     if memories.is_empty() {
         return Ok("No active memories found.".into());
@@ -224,7 +245,31 @@ fn format_list(
             .collect::<Vec<_>>()
             .join("-+-"),
     ];
-    lines.extend(rows.iter().map(format_row));
+    #[cfg(test)]
+    let mut facts = facts.map(|facts| {
+        (
+            facts,
+            lines.iter().map(|line| line.len() + 1).sum::<usize>(),
+        )
+    });
+    for (_memory, cells) in memories.iter().zip(&rows) {
+        let line = format_row(cells);
+        #[cfg(test)]
+        if let Some((facts, start)) = &mut facts {
+            facts.push(
+                *start..*start + line.len(),
+                _memory.id,
+                DisplayRow::new(
+                    MemoryRowKind::Ordinary,
+                    &_memory.category_id,
+                    &_memory.level,
+                ),
+                true,
+            );
+            *start += line.len() + 1;
+        }
+        lines.push(line);
+    }
     Ok(lines.join("\n"))
 }
 
@@ -274,6 +319,27 @@ pub(crate) fn call_with_keeper(
     reader: &crate::memory_profile::visibility::Reader,
     keeper: Option<&proposals::Policy<'_>>,
 ) -> Result<Reply, String> {
+    call_observed(
+        conn,
+        who,
+        input,
+        ordinal,
+        reader,
+        keeper,
+        #[cfg(test)]
+        None,
+    )
+}
+
+pub(crate) fn call_observed(
+    conn: &mut Connection,
+    who: &Writer,
+    input: &Value,
+    ordinal: Option<u64>,
+    reader: &crate::memory_profile::visibility::Reader,
+    keeper: Option<&proposals::Policy<'_>>,
+    #[cfg(test)] observed: Option<&mut Option<ItemObservation>>,
+) -> Result<Reply, String> {
     let store = |error: rusqlite::Error| error.to_string();
     let action = action(input);
     match action {
@@ -307,23 +373,47 @@ pub(crate) fn call_with_keeper(
                         ),
                         None => (SaveLevel::Project, Change::project_memories(who.project)),
                     };
-                    let receipt = memory_writes::save_at_as(
+                    #[cfg(test)]
+                    let mut placement = None;
+                    let receipt = apply_save(
                         conn,
                         who,
                         save_level,
                         category,
                         content,
                         Some(reader),
+                        #[cfg(test)]
+                        observed.as_ref().map(|_| &mut placement),
                     )
                     .map_err(store)?;
+                    let text = saved(&receipt, category, level);
+                    #[cfg(test)]
+                    if let Some(observed) = observed {
+                        *observed = Some(observe_save(&receipt, placement, text.len()));
+                    }
                     Ok(Reply {
-                        text: saved(&receipt, category, level),
+                        text,
                         changed: vec![changed],
                     })
                 }
-                Level::Workspace => write_workspace(conn, who, category, content, reader),
+                Level::Workspace => write_workspace(
+                    conn,
+                    who,
+                    category,
+                    content,
+                    reader,
+                    #[cfg(test)]
+                    observed,
+                ),
                 Level::Global => {
                     memory_writes::observe(conn, who, category, content, ordinal).map_err(store)?;
+                    #[cfg(test)]
+                    if let Some(observed) = observed {
+                        *observed = Some(ItemObservation::Memory(
+                            MemoryAction::Review,
+                            Page::applied(1, 1),
+                        ));
+                    }
                     // The apps' global page counts the review's pending
                     // observations, so its reload hint covers this one.
                     Ok(Reply {
@@ -362,8 +452,18 @@ pub(crate) fn call_with_keeper(
             // count line and the header appear once and not once per id.
             // Ids that gave nothing follow the table, one per line.
             let mut parts = Vec::new();
+            #[cfg(test)]
+            let mut facts = observed.as_ref().map(|_| Page::read());
             if !found.is_empty() {
-                parts.push(format_list(&tx, &found).map_err(store)?);
+                parts.push(
+                    format_list(
+                        &tx,
+                        &found,
+                        #[cfg(test)]
+                        facts.as_mut(),
+                    )
+                    .map_err(store)?,
+                );
                 for memory in found
                     .iter()
                     .filter(|memory| memory.is_project_owned_by(who.project))
@@ -379,13 +479,34 @@ pub(crate) fn call_with_keeper(
             if !missing.is_empty() {
                 parts.push(missing.join("\n"));
             }
-            Ok(Reply::read(crate::tool_output::read_preview(
-                parts.join("\n\n"),
-                "",
-            )))
+            let (reply, end) = crate::tool_output::read_preview_with_end(parts.join("\n\n"), "");
+            #[cfg(test)]
+            if let (Some(observed), Some(mut facts)) = (observed, facts) {
+                facts.retain_prefix(end);
+                *observed = Some(ItemObservation::Memory(MemoryAction::Get, facts));
+            }
+            #[cfg(not(test))]
+            let _ = end;
+            Ok(Reply::read(reply))
         }
-        "list" => list::list(conn, who, input, reader).map(Reply::read),
-        "update" | "archive" | "merge" => mutate(conn, who, action, input, reader),
+        "list" => list::list(
+            conn,
+            who,
+            input,
+            reader,
+            #[cfg(test)]
+            observed,
+        )
+        .map(Reply::read),
+        "update" | "archive" | "merge" => mutate(
+            conn,
+            who,
+            action,
+            input,
+            reader,
+            #[cfg(test)]
+            observed,
+        ),
         "restore" => {
             let requested = keeper_ids(input).unwrap_or_default();
             let (id, revision) = match requested.as_slice() {
@@ -393,9 +514,27 @@ pub(crate) fn call_with_keeper(
                 [id, revision] => (*id, Some(*revision)),
                 _ => return Err("Error: 'ids' must contain a positive integer memory ID and optionally its positive integer archived revision when action is 'restore'.".into()),
             };
-            memory_writes::restore::restore(conn, who.project, id, revision, reader)?;
+            #[cfg(test)]
+            let mut placement = None;
+            restore_memory(
+                conn,
+                who.project,
+                id,
+                revision,
+                reader,
+                #[cfg(test)]
+                observed.as_ref().map(|_| &mut placement),
+            )?;
+            let text = format!("Restored memory [ID: {id}].");
+            #[cfg(test)]
+            if let Some(observed) = observed {
+                if let Some(placement) = &mut placement {
+                    placement.readable &= who.own_agent().is_none();
+                }
+                *observed = Some(observe_one(MemoryAction::Restore, placement, text.len()));
+            }
             Ok(Reply {
-                text: format!("Restored memory [ID: {id}]."),
+                text,
                 changed: vec![Change::project_memories(who.project)],
             })
         }
@@ -410,20 +549,42 @@ pub(crate) fn call_with_keeper(
             let keeper = keeper.ok_or(proposals::OTHER_COMPUTER)?;
             let access = proposals::Access { reader, categories };
             let requested = keeper_ids(input).unwrap_or_default();
+            #[cfg(test)]
+            let mut placement = None;
+            #[cfg(test)]
+            let mut accepted = None;
             let reply = match (action, requested.as_slice()) {
                 ("accept", [memory, proposal]) => {
                     let content = input.get("content").and_then(Value::as_str).ok_or(
                         "Error: 'content' must be a string when action is 'accept'.",
                     )?;
-                    proposals::accept(conn, who.project, *memory, *proposal, content, keeper, access)?
+                    accept_proposal(conn, who.project, *memory, *proposal, content, keeper, access, #[cfg(test)] observed.as_ref().map(|_| &mut accepted))?
                 }
                 ("keep", [memory, proposal]) => {
-                    proposals::keep(conn, who.project, *memory, Some(*proposal), keeper, access)?
+                    keep_memory(conn, who.project, *memory, Some(*proposal), keeper, access, #[cfg(test)] observed.as_ref().map(|_| &mut placement))?
                 }
-                ("keep", [memory]) => proposals::keep(conn, who.project, *memory, None, keeper, access)?,
+                ("keep", [memory]) => keep_memory(conn, who.project, *memory, None, keeper, access, #[cfg(test)] observed.as_ref().map(|_| &mut placement))?,
                 ("accept", _) => return Err("Error: 'ids' must contain a positive integer memory ID followed by its positive integer proposal number when action is 'accept'.".into()),
                 _ => return Err("Error: 'ids' must contain a positive integer memory ID and optionally its positive integer proposal number when action is 'keep'.".into()),
             };
+            #[cfg(test)]
+            if let Some(observed) = observed {
+                *observed = Some(if let Some(accepted) = accepted {
+                    // Acceptance names the source in its reply, but not a
+                    // second row changed by an accepted merge proposal.
+                    let count = if accepted.affects_survivor { 2 } else { 1 };
+                    let mut facts = Page::applied(count, count);
+                    let mut source = accepted.source;
+                    source.readable &= !accepted.affects_survivor && who.own_agent().is_none();
+                    push_placement(&mut facts, &source, MemoryRowKind::Ordinary, 0..reply.len());
+                    ItemObservation::Memory(MemoryAction::Accept, facts)
+                } else {
+                    if let Some(placement) = &mut placement {
+                        placement.readable &= who.own_agent().is_none();
+                    }
+                    observe_one(MemoryAction::Keep, placement, reply.len())
+                });
+            }
             Ok(Reply {
                 text: reply,
                 changed: vec![Change::project_memories(who.project)],
@@ -433,6 +594,51 @@ pub(crate) fn call_with_keeper(
             "Error: Action '{other}' is not allowed in this context."
         )),
     }
+}
+
+#[cfg(test)]
+fn push_placement(
+    facts: &mut Page<DisplayRow>,
+    placement: &memory_writes::Placement,
+    kind: MemoryRowKind,
+    span: std::ops::Range<usize>,
+) {
+    facts.push(
+        span,
+        placement.id,
+        DisplayRow::new(kind, &placement.category, &placement.level),
+        placement.readable,
+    );
+}
+
+#[cfg(test)]
+fn observe_one(
+    action: MemoryAction,
+    placement: Option<memory_writes::Placement>,
+    len: usize,
+) -> ItemObservation {
+    let mut facts = Page::applied(1, 1);
+    if let Some(placement) = placement {
+        push_placement(&mut facts, &placement, MemoryRowKind::Ordinary, 0..len);
+    }
+    ItemObservation::Memory(action, facts)
+}
+
+#[cfg(test)]
+fn observe_save(
+    receipt: &memory_writes::Receipt,
+    placement: Option<memory_writes::Placement>,
+    len: usize,
+) -> ItemObservation {
+    if !receipt.applied {
+        return ItemObservation::Memory(MemoryAction::Write, Page::error());
+    }
+    let action = if receipt.reason == "live_match" {
+        MemoryAction::Match
+    } else {
+        MemoryAction::Write
+    };
+    observe_one(action, placement, len)
 }
 
 fn keeper_ids(input: &Value) -> Option<Vec<i64>> {
@@ -488,6 +694,7 @@ fn write_workspace(
     category: &str,
     content: &str,
     reader: &crate::memory_profile::visibility::Reader,
+    #[cfg(test)] observed: Option<&mut Option<ItemObservation>>,
 ) -> Result<Reply, String> {
     let Some(workspace) = who.workspace() else {
         return Err(
@@ -514,17 +721,26 @@ fn write_workspace(
         level: "workspace".into(),
         owner: workspace.to_owned(),
     };
-    let receipt = memory_writes::save_at_as(
+    #[cfg(test)]
+    let mut placement = None;
+    let receipt = apply_save(
         conn,
         who,
         SaveLevel::Workspace,
         category,
         content,
         Some(reader),
+        #[cfg(test)]
+        observed.as_ref().map(|_| &mut placement),
     )
     .map_err(|error| error.to_string())?;
+    let text = saved(&receipt, category, Level::Workspace);
+    #[cfg(test)]
+    if let Some(observed) = observed {
+        *observed = Some(observe_save(&receipt, placement, text.len()));
+    }
     Ok(Reply {
-        text: saved(&receipt, category, Level::Workspace),
+        text,
         changed: vec![changed],
     })
 }
@@ -543,6 +759,7 @@ fn mutate(
     action: &str,
     input: &Value,
     reader: &crate::memory_profile::visibility::Reader,
+    #[cfg(test)] observed: Option<&mut Option<ItemObservation>>,
 ) -> Result<Reply, String> {
     let store = |error: rusqlite::Error| error.to_string();
     let content = text(input, "content");
@@ -659,27 +876,60 @@ fn mutate(
         category,
         reason,
     };
-    match memory_writes::mutate_as(conn, who, &change, Some(reader)) {
-        Ok(receipt) => Ok(Reply {
-            text: match operation {
+    #[cfg(test)]
+    let mut placements = Vec::new();
+    match apply_mutation(conn, who, &change, Some(reader), #[cfg(test)] observed.as_ref().map(|_| &mut placements)) {
+        Ok(receipt) => {
+            #[cfg(test)]
+            let mut observed = observed.map(|slot| (slot, Page::applied(ids.len(), ids.len())));
+            let text = match operation {
                 Operation::Update => {
-                    format!("Updated memory [ID: {}] in {shown_category}.", ids[0])
+                    let text = format!("Updated memory [ID: {}] in {shown_category}.", ids[0]);
+                    #[cfg(test)]
+                    if let (Some((_, facts)), Some(row)) = (&mut observed, placements.first()) {
+                        push_placement(facts, row, MemoryRowKind::Ordinary, 0..text.len());
+                    }
+                    text
                 }
-                Operation::Merge => format!(
-                    "Merged memories [{joined}] into canonical memory [ID: {}] in {shown_category}; superseded [{}].",
-                    receipt.memory_id.unwrap_or_default(),
-                    receipt.superseded_ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")
-                ),
+                Operation::Merge => {
+                    let prefix = format!("Merged memories [{joined}] into canonical memory [ID: ");
+                    let survivor = receipt.memory_id.unwrap_or_default().to_string();
+                    let middle = format!("] in {shown_category}; superseded [");
+                    #[cfg(test)]
+                    if let Some((_, facts)) = &mut observed {
+                        let start = prefix.len();
+                        if let Some((row, merged)) = placements.split_first() {
+                            push_placement(facts, row, MemoryRowKind::Survivor, start..start + survivor.len());
+                            observe_ids(facts, merged, MemoryRowKind::Merged, start + survivor.len() + middle.len());
+                        }
+                    }
+                    let superseded = receipt.superseded_ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+                    format!("{prefix}{survivor}{middle}{superseded}].")
+                }
                 Operation::Archive => {
                     let plural = if ids.len() > 1 { "memories" } else { "memory" };
+                    let prefix = format!("Archived {plural} [ID: ");
+                    #[cfg(test)]
+                    if let Some((_, facts)) = &mut observed {
+                        observe_ids(facts, &placements, MemoryRowKind::Ordinary, prefix.len());
+                    }
                     match reason {
-                        Some(reason) => format!("Archived {plural} [ID: {joined}] ({reason})."),
-                        None => format!("Archived {plural} [ID: {joined}]."),
+                        Some(reason) => format!("{prefix}{joined}] ({reason})."),
+                        None => format!("{prefix}{joined}]."),
                     }
                 }
-            },
-            changed,
-        }),
+            };
+            #[cfg(test)]
+            if let Some((slot, facts)) = observed {
+                let action = match operation {
+                    Operation::Update => MemoryAction::Update,
+                    Operation::Archive => MemoryAction::Archive,
+                    Operation::Merge => MemoryAction::Merge,
+                };
+                *slot = Some(ItemObservation::Memory(action, facts));
+            }
+            Ok(Reply { text, changed })
+        }
         Err(MutationError::Refused(Refused::Duplicate(id))) => Err(match operation {
             Operation::Merge => format!(
                 "Error: Memory content already exists as ID {id}; update or archive existing duplicates instead."
@@ -692,6 +942,20 @@ fn mutate(
             _ => format!("Error: {reason}; memories [{joined}] are unchanged."),
         }),
         Err(MutationError::Store(error)) => Err(error),
+    }
+}
+
+#[cfg(test)]
+fn observe_ids(
+    facts: &mut Page<DisplayRow>,
+    placements: &[memory_writes::Placement],
+    kind: MemoryRowKind,
+    mut start: usize,
+) {
+    for row in placements {
+        let end = start + row.id.to_string().len();
+        push_placement(facts, row, kind, start..end);
+        start = end + ", ".len();
     }
 }
 

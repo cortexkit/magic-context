@@ -1921,6 +1921,8 @@ fn lexical_summaries(
             score,
             match_type: "lexical",
             snippet,
+            #[cfg(test)]
+            date: None,
         });
         hits.sort_by(|a, b| {
             b.score
@@ -2197,6 +2199,7 @@ mod tests {
                         sha: n.to_string(),
                         short_sha: n.to_string(),
                         content: "Relevant commit".into(),
+                        subject: "Relevant commit".into(),
                         committed_at: n,
                         score: 0.8,
                         match_type: "fts",
@@ -2234,6 +2237,7 @@ mod tests {
                                 score: 0.8,
                                 match_type: "lexical",
                                 snippet: Some("Matches the query.".into()),
+                                date: None,
                             }),
                             session: Some("lab".into()),
                             date: EvidenceDate::Instant(Some(ordinal * 1000)),
@@ -2259,6 +2263,7 @@ mod tests {
                     sha: "abc123".into(),
                     short_sha: "abc123".into(),
                     content: "Matches the query.".into(),
+                    subject: "Matches the query.".into(),
                     committed_at: 9000,
                     score: 0.8,
                     match_type: "fts",
@@ -2421,6 +2426,7 @@ mod tests {
             score: 0.8,
             match_type: "semantic",
             snippet: None,
+            date: None,
         });
         assert_eq!(
             sources::search_chunks(&conn, "s", "p", 4, i64::MAX, None, semantic),

@@ -127,6 +127,27 @@ pub fn get_memory(conn: &Connection, id: i64) -> rusqlite::Result<Option<MemoryR
     .optional()
 }
 
+fn get_placed_memory(
+    conn: &Connection,
+    id: i64,
+    #[cfg(test)] visibility: Option<(&crate::memory_profile::visibility::Reader, &mut bool)>,
+) -> rusqlite::Result<Option<MemoryRow>> {
+    #[cfg(test)]
+    if let Some((reader, visible)) = visibility {
+        return conn.query_row(
+            &format!("SELECT {ROW_COLUMNS}, CASE WHEN typeof(sensitive) = 'integer'
+                THEN mc_memory_visible(category, sensitive, ?2) ELSE 0 END FROM memories WHERE id = ?1"),
+            params![id, reader.sql_arg()],
+            |result| {
+                let memory = row(result)?;
+                *visible = result.get(16).unwrap_or(false);
+                Ok(memory)
+            },
+        ).optional();
+    }
+    get_memory(conn, id)
+}
+
 /// A tool lookup sees a private id in the same way it sees a missing id.
 pub(crate) fn get_agent_memory(
     conn: &Connection,
@@ -488,6 +509,26 @@ pub struct Receipt {
     pub superseded_ids: Vec<i64>,
 }
 
+#[cfg(test)]
+pub(crate) struct Placement {
+    pub(crate) id: i64,
+    pub(crate) category: String,
+    pub(crate) level: String,
+    pub(crate) readable: bool,
+}
+
+#[cfg(test)]
+impl Placement {
+    pub(crate) fn of(row: &MemoryRow, readable: bool) -> Self {
+        Self {
+            id: row.id,
+            category: row.category_id.clone(),
+            level: row.level.clone(),
+            readable,
+        }
+    }
+}
+
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -648,6 +689,32 @@ pub(crate) fn insert_memory(
     source_type: &str,
     importance: Option<i64>,
 ) -> rusqlite::Result<MemoryRow> {
+    insert_placed_memory(
+        tx,
+        new_row,
+        project,
+        category,
+        content,
+        session,
+        source_type,
+        importance,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_placed_memory(
+    tx: &Transaction,
+    new_row: &crate::memory_levels::NewRow,
+    project: &str,
+    category: &str,
+    content: &str,
+    session: &str,
+    source_type: &str,
+    importance: Option<i64>,
+    #[cfg(test)] visibility: Option<(&crate::memory_profile::visibility::Reader, &mut bool)>,
+) -> rusqlite::Result<MemoryRow> {
     let now = now_ms();
     let profile = new_row.origin_profile.as_ref();
     tx.execute(
@@ -679,7 +746,13 @@ pub(crate) fn insert_memory(
         ],
     )?;
     let id = tx.last_insert_rowid();
-    get_memory(tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    get_placed_memory(
+        tx,
+        id,
+        #[cfg(test)]
+        visibility,
+    )?
+    .ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
 /// Who writes: the session and the project its memories belong to.
@@ -801,6 +874,27 @@ pub(crate) fn save_at_as(
     content: &str,
     reader: Option<&crate::memory_profile::visibility::Reader>,
 ) -> rusqlite::Result<Receipt> {
+    save_at_observed(
+        conn,
+        who,
+        level,
+        category,
+        content,
+        reader,
+        #[cfg(test)]
+        None,
+    )
+}
+
+pub(crate) fn save_at_observed(
+    conn: &mut Connection,
+    who: &Writer,
+    level: SaveLevel,
+    category: &str,
+    content: &str,
+    reader: Option<&crate::memory_profile::visibility::Reader>,
+    #[cfg(test)] placement: Option<&mut Option<Placement>>,
+) -> rusqlite::Result<Receipt> {
     let key = decision_key();
     let tx = immediate(conn)?;
     let workspace = (level == SaveLevel::Workspace)
@@ -873,6 +967,8 @@ pub(crate) fn save_at_as(
             return Ok(receipt);
         }
     }
+    #[cfg(test)]
+    let mut visible = reader.is_some() && matched.is_some();
     let memory = match &matched {
         Some(memory) => {
             let now = now_ms();
@@ -888,7 +984,7 @@ pub(crate) fn save_at_as(
                 crate::memory_levels::NewRow::decide(&placer, who.project, Some(&owner), category)?;
             // The row's source project is the session's project, so a
             // workspace memory shows which member project it came from.
-            let memory = insert_memory(
+            let memory = insert_placed_memory(
                 &tx,
                 &new_row,
                 who.project,
@@ -897,6 +993,10 @@ pub(crate) fn save_at_as(
                 who.session,
                 "agent",
                 Some(50),
+                #[cfg(test)]
+                reader
+                    .filter(|_| placement.is_some())
+                    .map(|reader| (reader, &mut visible)),
             )
             .map_err(|error| agent_key_conflict(error, reader.is_some()))?;
             crate::memory_line::stamp(&tx, memory.id, who.line)?;
@@ -917,6 +1017,10 @@ pub(crate) fn save_at_as(
         true,
     )?;
     tx.commit()?;
+    #[cfg(test)]
+    if let Some(placement) = placement {
+        *placement = Some(Placement::of(&memory, visible && who.owns(&memory)));
+    }
     Ok(Receipt {
         applied: true,
         reason: reason.to_owned(),
@@ -1020,6 +1124,23 @@ pub(crate) fn mutate_as(
     who: &Writer,
     change: &Change,
     reader: Option<&crate::memory_profile::visibility::Reader>,
+) -> Result<Receipt, MutationError> {
+    mutate_observed(
+        conn,
+        who,
+        change,
+        reader,
+        #[cfg(test)]
+        None,
+    )
+}
+
+pub(crate) fn mutate_observed(
+    conn: &mut Connection,
+    who: &Writer,
+    change: &Change,
+    reader: Option<&crate::memory_profile::visibility::Reader>,
+    #[cfg(test)] placements: Option<&mut Vec<Placement>>,
 ) -> Result<Receipt, MutationError> {
     let Change {
         operation,
@@ -1153,6 +1274,8 @@ pub(crate) fn mutate_as(
         }
     }
     let mut canonical: Option<MemoryRow> = None;
+    #[cfg(test)]
+    let mut visible = false;
     let mut superseded_ids = Vec::new();
     match operation {
         Operation::Update => {
@@ -1167,7 +1290,14 @@ pub(crate) fn mutate_as(
             .map_err(|error| agent_key_conflict(error, reader.is_some()))?;
             // The agent wrote the new text in its session, on its line.
             crate::memory_line::stamp(&tx, first.id, who.line)?;
-            canonical = get_memory(&tx, first.id)?;
+            canonical = get_placed_memory(
+                &tx,
+                first.id,
+                #[cfg(test)]
+                reader
+                    .filter(|_| placements.is_some())
+                    .map(|reader| (reader, &mut visible)),
+            )?;
         }
         Operation::Archive => {
             for source in &sources {
@@ -1263,7 +1393,14 @@ pub(crate) fn mutate_as(
             )?;
             clear_derived(&tx, survivor.id)?;
             crate::memory_line::stamp(&tx, survivor.id, line.as_ref())?;
-            canonical = get_memory(&tx, survivor.id)?;
+            canonical = get_placed_memory(
+                &tx,
+                survivor.id,
+                #[cfg(test)]
+                reader
+                    .filter(|_| placements.is_some())
+                    .map(|reader| (reader, &mut visible)),
+            )?;
         }
     }
     let mut after = Vec::new();
@@ -1314,6 +1451,22 @@ pub(crate) fn mutate_as(
         params![key, history],
     )?;
     tx.commit()?;
+    #[cfg(test)]
+    if let Some(placements) = placements {
+        if let Some(canonical) = &canonical {
+            placements.push(Placement::of(canonical, visible && who.owns(canonical)));
+        }
+        placements.extend(
+            sources
+                .iter()
+                .filter(|row| match operation {
+                    Operation::Archive => true,
+                    Operation::Merge => row.id != memory_id,
+                    Operation::Update => false,
+                })
+                .map(|row| Placement::of(row, reader.is_some())),
+        );
+    }
     Ok(Receipt {
         applied: true,
         reason: operation.name().to_owned(),

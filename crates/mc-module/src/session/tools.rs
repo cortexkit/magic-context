@@ -6,7 +6,37 @@ use crate::dreamer::tasks::keeper::{gate, lines::Lines, proposals};
 use std::fmt::Write as _;
 
 #[cfg(test)]
-use crate::tool_facts::{context, Collector};
+use crate::{
+    memory_tool::call_observed as memory_call,
+    notes::run_observed as note_call,
+    search::{
+        by_ids_observed as search_by_ids, prepare_observed as prepare_search,
+        render_observed as search_reply,
+    },
+};
+#[cfg(not(test))]
+use crate::{
+    memory_tool::call_with_keeper as memory_call,
+    notes::run as note_call,
+    search::{
+        by_ids as search_by_ids, prepare_stamped as prepare_search, render_reply as search_reply,
+    },
+};
+#[cfg(test)]
+use crate::{
+    tool_facts::{
+        context,
+        items::{self, ItemObservation, Page},
+        Collector,
+    },
+    tool_views::summary::{MemoryAction, NoteAction},
+};
+
+struct SearchAnswer<T> {
+    body: T,
+    #[cfg(test)]
+    facts: Option<items::SearchResult>,
+}
 
 struct ToolObservation<'a> {
     timing: &'a mut crate::tool_timing::ToolTiming,
@@ -116,6 +146,14 @@ impl Session {
                 Ok(body) => (body, false),
                 Err(body) => (body, true),
             };
+            if is_error && facts.items.is_none() {
+                facts.items = match name {
+                    "ctx_memory" => Some(ItemObservation::Memory(MemoryAction::Get, Page::error())),
+                    "ctx_note" => Some(ItemObservation::Note(NoteAction::Read, Page::error())),
+                    "ctx_search" => Some(ItemObservation::Search(items::search_error())),
+                    _ => None,
+                };
+            }
             let (body, omitted) = crate::tool_output::bounded_with_cut(body);
             facts.retain_reply(omitted);
             return if is_error { Err(body) } else { Ok(body) };
@@ -253,13 +291,18 @@ impl Session {
                     let reader = crate::memory_profile::visibility::Reader::for_session(
                         self.memory_context.as_ref(),
                     );
-                    crate::memory_tool::call_with_keeper(
+                    memory_call(
                         conn,
                         &who,
                         input,
                         ordinal,
                         &reader,
                         policy.as_ref(),
+                        #[cfg(test)]
+                        observation
+                            .facts
+                            .as_deref_mut()
+                            .map(|facts| &mut facts.items),
                     )
                 });
                 timing.mark("memory");
@@ -274,6 +317,8 @@ impl Session {
                 })
             }
             "ctx_search" => {
+                // A free-form query may contain private text. Display sees
+                // result counts, but no query title while running or afterward.
                 let db = Arc::clone(
                     self.db
                         .as_ref()
@@ -284,21 +329,42 @@ impl Session {
                     &self.search_scope(settings, &empty),
                 ));
                 timing.mark("scope");
+                #[cfg(test)]
+                let observe = observation.facts.is_some();
                 let (by_ids, stamps) = {
                     let (db, scope, input) = (Arc::clone(&db), Arc::clone(&scope), input.clone());
                     on_blocking_thread(move || {
                         db.with_search_reader(|conn, _| {
                             let mut stamps = crate::tool_timing::Stamps::default();
                             stamps.mark("ids_wait");
-                            let answer = crate::search::by_ids(conn, &scope.scope(None), &input);
+                            #[cfg(test)]
+                            let mut projected = None;
+                            let body = search_by_ids(
+                                conn,
+                                &scope.scope(None),
+                                &input,
+                                #[cfg(test)]
+                                observe.then_some(&mut projected),
+                            );
                             stamps.mark("ids");
-                            (answer, stamps)
+                            (
+                                SearchAnswer {
+                                    body,
+                                    #[cfg(test)]
+                                    facts: projected,
+                                },
+                                stamps,
+                            )
                         })
                     })
                     .await
                 };
                 timing.append(&stamps);
-                if let Some(answer) = by_ids {
+                if let Some(answer) = by_ids.body {
+                    #[cfg(test)]
+                    if let Some(facts) = observation.facts.as_deref_mut() {
+                        facts.items = by_ids.facts.map(ItemObservation::Search);
+                    }
                     return answer;
                 }
                 // Embedded once, before the store is touched, so the request
@@ -346,6 +412,11 @@ impl Session {
                     input,
                     fork,
                     timing,
+                    #[cfg(test)]
+                    observation
+                        .facts
+                        .as_deref_mut()
+                        .map(|facts| &mut facts.items),
                 )
                 .await
             }
@@ -360,7 +431,18 @@ impl Session {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_millis() as i64);
-                let answer = crate::notes::run(db, &scope, input, anchor, now);
+                let answer = note_call(
+                    db,
+                    &scope,
+                    input,
+                    anchor,
+                    now,
+                    #[cfg(test)]
+                    observation
+                        .facts
+                        .as_deref_mut()
+                        .map(|facts| &mut facts.items),
+                );
                 if let (Ok(_), Some(project)) = (&answer, scope.project) {
                     if crate::notes::writes(input) {
                         db.changed(crate::app_read::Change::Notes {
@@ -425,6 +507,7 @@ impl Session {
         input: &Value,
         fork: bool,
         timing: &mut crate::tool_timing::ToolTiming,
+        #[cfg(test)] observed: Option<&mut Option<ItemObservation>>,
     ) -> Result<String, String> {
         use crate::search::rerank::{self, Reranker, Skipped};
         let query = input
@@ -467,6 +550,8 @@ impl Session {
             (Reranker::Remote(remote), _) if prose => Some(remote.top_n),
             _ => None,
         };
+        #[cfg(test)]
+        let observe = observed.is_some();
         let prepare = |embedded: Option<(Vec<f32>, String, String)>, pool| {
             let (db, scope, input) = (Arc::clone(&db), Arc::clone(&scope), input.clone());
             on_blocking_thread(move || {
@@ -474,13 +559,15 @@ impl Session {
                     let mut stamps = crate::tool_timing::Stamps::default();
                     stamps.mark("read_wait");
                     let scope = scope.scope(embedded.as_ref().map(semantic));
-                    let prepared = crate::search::prepare_stamped(
+                    let prepared = prepare_search(
                         conn,
                         coverage,
                         &scope,
                         &input,
                         pool,
                         &mut stamps,
+                        #[cfg(test)]
+                        observe,
                     );
                     (prepared, stamps)
                 })
@@ -559,8 +646,25 @@ impl Session {
         // Counting retrievals is the reply's one write, and it feeds memory
         // ranking and the dreamer's memory curation; a fork's reply skips it,
         // and so never waits for the shared connection either.
+        let render = move |conn: Option<&mut rusqlite::Connection>| {
+            #[cfg(test)]
+            let mut projected = None;
+            let body = search_reply(
+                conn,
+                &scope.scope(None),
+                prepared,
+                &footer,
+                #[cfg(test)]
+                observe.then_some(&mut projected),
+            );
+            SearchAnswer {
+                body,
+                #[cfg(test)]
+                facts: projected,
+            }
+        };
         let (answer, stamps) = if fork {
-            let answer = crate::search::render_reply(None, &scope.scope(None), prepared, &footer);
+            let answer = render(None);
             let mut stamps = crate::tool_timing::Stamps::default();
             stamps.mark("finish");
             (answer, stamps)
@@ -571,12 +675,7 @@ impl Session {
                 db.with_connection(|conn| {
                     let mut stamps = crate::tool_timing::Stamps::default();
                     stamps.mark("write_wait");
-                    let answer = crate::search::render_reply(
-                        Some(conn),
-                        &scope.scope(None),
-                        prepared,
-                        &footer,
-                    );
+                    let answer = render(Some(conn));
                     stamps.mark("finish");
                     (answer, stamps)
                 })
@@ -584,7 +683,11 @@ impl Session {
             .await
         };
         timing.append(&stamps);
-        Ok(answer)
+        #[cfg(test)]
+        if let Some(observed) = observed {
+            *observed = answer.facts.map(ItemObservation::Search);
+        }
+        Ok(answer.body)
     }
 
     /// What a search may read for this session: messages up to the last
@@ -1153,6 +1256,371 @@ mod context_facts_tests {
         session.index_ready = true;
         session.index.extend(entries);
         session
+    }
+
+    fn item_session(dir: &tempfile::TempDir) -> Session {
+        use crate::memory_context::ContextAnswer;
+        let mut session = session([]);
+        session.project = Some(crate::route::Project {
+            id: "display-facts-project".into(),
+            root: dir.path().to_str().unwrap().into(),
+        });
+        session.db = Some(Arc::new(
+            ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap(),
+        ));
+        let records: Vec<Value> = serde_json::from_str(include_str!(
+            "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
+        ))
+        .unwrap();
+        let mut context = records[0]["reply"]["result"].clone();
+        context["domain"] = Value::Null;
+        let context = crate::memory_profile::resolve(
+            &ContextAnswer::Answer(serde_json::from_value(context).unwrap()),
+            &ContextAnswer::NotAnswering,
+            &[],
+        );
+        session.authority = crate::memory_levels::Authority::from_context(&context);
+        session.memory_context = Some(context);
+        session
+    }
+
+    async fn item_call(
+        session: &mut Session,
+        view: ToolView,
+        input: Value,
+    ) -> (Result<String, String>, Value, Option<Value>) {
+        let mut collector = Collector::default();
+        let name = match view {
+            ToolView::Memory => "ctx_memory",
+            ToolView::Note => "ctx_note",
+            ToolView::Search => "ctx_search",
+            _ => unreachable!(),
+        };
+        let reply = session
+            .tool_timed_observed(
+                &Runner::default(),
+                &Settings {
+                    memory_enabled: true,
+                    ..Settings::default()
+                },
+                name,
+                &input,
+                ToolOptions {
+                    fork: false,
+                    dreamer: None,
+                },
+                ToolObservation {
+                    timing: &mut crate::tool_timing::ToolTiming::new(std::time::Instant::now()),
+                    facts: Some(&mut collector),
+                },
+            )
+            .await;
+        fn wire<A: serde::Serialize, F: serde::Serialize, D: serde::Serialize>(
+            facts: crate::tool_facts::Facts<A, F, D>,
+        ) -> (Value, Option<Value>) {
+            let (record, detail) = facts.into_record(12);
+            (
+                serde_json::to_value(record).unwrap(),
+                detail.map(|detail| serde_json::to_value(detail).unwrap()),
+            )
+        }
+        let (body, detail) = match collector.items.unwrap() {
+            ItemObservation::Memory(action, page) => wire(page.memory(action)),
+            ItemObservation::Note(action, page) => wire(page.note(action)),
+            ItemObservation::Search(facts) => wire(facts),
+        };
+        cortexkit_role_tool_display::schema::validate_record(
+            body.as_object().unwrap(),
+            &view.record_schema(),
+        )
+        .unwrap();
+        if let Some(detail) = &detail {
+            cortexkit_role_tool_display::schema::validate_detail(detail.as_object().unwrap())
+                .unwrap();
+        }
+        (reply, body, detail)
+    }
+
+    #[tokio::test]
+    async fn item_facts_distinguish_save_match_review_and_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = item_session(&dir);
+        let input = json!({"action":"write", "category":"CONSTRAINTS", "level":"project", "content":"Body sentinel"});
+        let (reply, saved, detail) = item_call(&mut session, ToolView::Memory, input.clone()).await;
+        assert_eq!(reply.unwrap(), "Saved memory [ID: 1] in CONSTRAINTS.");
+        assert_eq!(saved["action"], "write");
+        assert_eq!(saved["effect"], "applied");
+        assert_eq!(saved["ids"], "1");
+        assert_eq!(saved["levels"], "project");
+        assert_eq!(saved["readIds"], "1");
+        assert!(saved["categories"].as_str().unwrap().contains(':'));
+        assert!(saved.get("label").is_none());
+        assert!(!detail.unwrap().to_string().contains("sentinel"));
+
+        let (reply, matched, _) = item_call(&mut session, ToolView::Memory, input.clone()).await;
+        assert_eq!(
+            reply.unwrap(),
+            "Memory already exists [ID: 1] in CONSTRAINTS (seen count incremented)."
+        );
+        assert_eq!(matched["action"], "match");
+        assert_eq!(matched["effect"], "applied");
+        assert_eq!(matched["readIds"], "1");
+
+        let (reply, review, detail) = item_call(
+            &mut session,
+            ToolView::Memory,
+            json!({
+                "action":"write", "category":"PREFERENCES", "level":"global",
+                "content":"My family prefers to keep this medical news away from work.",
+            }),
+        )
+        .await;
+        assert!(reply.unwrap().starts_with("Not saved as a memory:"));
+        assert_eq!(review["action"], "review");
+        assert_eq!(review["effect"], "applied");
+        for field in ["ids", "levels", "readIds", "label"] {
+            assert!(review.get(field).is_none());
+        }
+        assert!(detail.is_none());
+
+        let (_, archived, _) = item_call(
+            &mut session,
+            ToolView::Memory,
+            json!({
+                "action":"archive", "ids":[1], "reason":"Medical news for my family",
+            }),
+        )
+        .await;
+        assert_eq!(archived["readIds"], "1");
+        assert!(archived.get("archiveReason").is_none());
+        let (reply, pending, detail) = item_call(&mut session, ToolView::Memory, input).await;
+        assert_eq!(reply.unwrap(), "archived_match: memory was not saved.");
+        assert_eq!(
+            pending,
+            json!({"durationMs":12,"outcome":"error","effect":"none"})
+        );
+        assert!(detail.is_none());
+    }
+
+    #[tokio::test]
+    async fn item_facts_note_reads_omit_a_preview_straddler_and_private_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = item_session(&dir);
+        for content in [
+            "Short note sentinel".to_owned(),
+            format!("Private family news\n{}", "line\n".repeat(3_000)),
+            "Last note".into(),
+        ] {
+            let (reply, record, detail) =
+                item_call(&mut session, ToolView::Note, json!({"content":content})).await;
+            assert!(reply.unwrap().starts_with("Saved session note"));
+            assert!(record.get("label").is_none());
+            assert!(record.get("status").is_none());
+            assert!(!detail.unwrap().to_string().contains("note sentinel"));
+        }
+        let (reply, body, detail) = item_call(
+            &mut session,
+            ToolView::Note,
+            json!({"action":"read","note_ids":[1]}),
+        )
+        .await;
+        assert!(reply.unwrap().contains("Short note sentinel"));
+        assert_eq!(body["readIds"], "1");
+        assert_eq!(body["status"], "active");
+        assert!(!detail.unwrap().to_string().contains("Short note sentinel"));
+
+        let (reply, body, detail) = item_call(
+            &mut session,
+            ToolView::Note,
+            json!({"action":"read","note_ids":[1,2,3]}),
+        )
+        .await;
+        let reply = reply.unwrap();
+        assert!(reply.contains("bytes across"));
+        assert!(reply.contains("Private family news"));
+        assert!(!reply.contains("Last note"));
+        assert_eq!(body["ids"], "1");
+        assert_eq!(body["count"], 1);
+        assert!(body.get("readIds").is_none());
+        assert_eq!(detail.unwrap()["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn item_facts_note_mutations_use_observed_booleans_and_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = item_session(&dir);
+        let _ = item_call(&mut session, ToolView::Note, json!({"content":"One"})).await;
+        let _ = item_call(&mut session, ToolView::Note, json!({"content":"Two"})).await;
+        let db = session.db.as_ref().unwrap().clone();
+        db.with_connection(|conn| conn.execute_batch("CREATE TRIGGER refuse_second_dismiss BEFORE UPDATE OF status ON notes WHEN new.id = 2 BEGIN SELECT RAISE(ABORT, 'fixture refusal'); END;")).unwrap();
+        let (reply, record, detail) = item_call(
+            &mut session,
+            ToolView::Note,
+            json!({"action":"dismiss","note_ids":[1,2]}),
+        )
+        .await;
+        assert!(reply.is_err());
+        assert_eq!(
+            record,
+            json!({"durationMs":12,"outcome":"error","effect":"none"})
+        );
+        assert!(detail.is_none());
+        db.with_connection(|conn| conn.execute_batch("DROP TRIGGER refuse_second_dismiss"))
+            .unwrap();
+
+        let (reply, record, _) = item_call(
+            &mut session,
+            ToolView::Note,
+            json!({"action":"dismiss","note_ids":[1,99]}),
+        )
+        .await;
+        assert_eq!(
+            reply.unwrap(),
+            "Dismissed 1 of 2 notes.\n- Note #1: dismissed\n- Note #99: not_found"
+        );
+        assert_eq!(record["outcome"], "partial");
+        assert_eq!(record["readIds"], "1");
+        assert_eq!(record["status"], "dismissed");
+        for input in [
+            json!({"action":"dismiss","note_ids":[1]}),
+            json!({"action":"dismiss","note_ids":[1,99]}),
+            json!({"action":"update","note_ids":[99],"content":"New"}),
+            json!({"action":"update","note_ids":[2],"content":"New","surface_condition":"Build finished"}),
+        ] {
+            let (_, record, detail) = item_call(&mut session, ToolView::Note, input).await;
+            assert_eq!(
+                record,
+                json!({"durationMs":12,"outcome":"error","effect":"none"})
+            );
+            assert!(detail.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn item_facts_search_ids_and_words_do_not_publish_the_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = item_session(&dir);
+        let _ = item_call(&mut session, ToolView::Memory, json!({
+            "action":"write", "category":"CONSTRAINTS", "level":"project", "content":"A blue lantern by the café",
+        })).await;
+        let (reply, record, detail) =
+            item_call(&mut session, ToolView::Search, json!({"query":"1"})).await;
+        assert!(reply.unwrap().contains("[memory]"));
+        assert_eq!(record["shown"], 1);
+        assert!(record.get("label").is_none());
+        let detail = detail.unwrap();
+        assert_eq!(detail["hits"][0]["locator"]["id"], "1");
+        let line = &detail["groups"][0]["lines"][0];
+        assert!(line.get("how").is_none());
+        assert!(line.get("spans").is_none());
+
+        let (reply, record, detail) =
+            item_call(&mut session, ToolView::Search, json!({"query":"lantern"})).await;
+        let reply = reply.unwrap();
+        assert_eq!(record["shown"], 1);
+        let detail = detail.unwrap();
+        let line = &detail["groups"][0]["lines"][0];
+        let excerpt = line["text"].as_str().unwrap();
+        assert!(reply.lines().any(|line| line == excerpt), "{reply}");
+        assert_eq!(line["how"], "words");
+        let span = &line["spans"][0];
+        assert_eq!(
+            &excerpt
+                [span["start"].as_u64().unwrap() as usize..span["end"].as_u64().unwrap() as usize],
+            "lantern"
+        );
+        assert!(record.get("label").is_none());
+
+        for query in [
+            "I keep my family medical appointments secret",
+            "\u{001b}[31munknown",
+        ] {
+            let (_, record, detail) =
+                item_call(&mut session, ToolView::Search, json!({"query":query})).await;
+            assert!(record.get("label").is_none());
+            assert!(detail.is_none());
+        }
+        let (reply, error, detail) =
+            item_call(&mut session, ToolView::Search, json!({"query":""})).await;
+        assert!(reply.is_err());
+        assert_eq!(
+            error,
+            json!({"durationMs":12,"outcome":"error","effect":"none"})
+        );
+        assert!(detail.is_none());
+    }
+
+    #[tokio::test]
+    async fn item_facts_memory_merge_uses_survivor_and_list_keeps_page_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = item_session(&dir);
+        for content in ["One memory", "A second memory"] {
+            let _ = item_call(&mut session, ToolView::Memory, json!({
+                "action":"write", "category":"CONSTRAINTS", "level":"project", "content":content,
+            })).await;
+        }
+        let (reply, record, detail) = item_call(
+            &mut session,
+            ToolView::Memory,
+            json!({
+                "action":"merge","ids":[1,2],"content":"A merged fact separate from the sources.",
+            }),
+        )
+        .await;
+        assert_eq!(reply.unwrap(), "Merged memories [1, 2] into canonical memory [ID: 3] in CONSTRAINTS; superseded [1, 2].");
+        assert_eq!(record["survivor"], "3");
+        assert_eq!(record["merged"], json!(["1", "2"]));
+        assert_eq!(record["readIds"], json!(["3", "1", "2"]));
+        assert_eq!(record["count"], 2);
+        assert!(!detail.unwrap().to_string().contains("merged fact"));
+
+        let db = session.db.as_ref().unwrap().clone();
+        db.with_connection(|conn| conn.execute_batch("WITH RECURSIVE n(i) AS (SELECT 4 UNION ALL SELECT i+1 FROM n WHERE i < 109)
+            INSERT INTO memories (id, level, owner_id, category, origin_category, content, normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
+            SELECT i, 'project', 'display-facts-project', 'mc:unmapped', 'CONSTRAINTS', 'Visible short item', 'display-' || i, 1, 1, 1, 1 FROM n")).unwrap();
+        let (reply, record, detail) =
+            item_call(&mut session, ToolView::Memory, json!({"action":"list"})).await;
+        assert!(reply.unwrap().ends_with("Next page: offset=100."));
+        assert_eq!(record["count"], 100);
+        assert!(record.get("ids").is_none());
+        assert!(record.get("readIds").is_none());
+        assert_eq!(detail.unwrap()["items"].as_array().unwrap().len(), 100);
+        let (_, record, _) = item_call(
+            &mut session,
+            ToolView::Memory,
+            json!({"action":"list", "offset":100}),
+        )
+        .await;
+        assert_eq!(record["count"], 7);
+        assert_eq!(
+            record["readIds"],
+            json!(["103", "104", "105", "106", "107", "108", "109"])
+        );
+    }
+
+    #[tokio::test]
+    async fn item_facts_project_smart_notes_never_become_local_read_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = item_session(&dir);
+        let _ = item_call(&mut session, ToolView::Note, json!({"content":"Local"})).await;
+        let db = session.db.as_ref().unwrap().clone();
+        db.with_connection(|conn| conn.execute_batch("INSERT INTO notes(id, type, status, content, session_id, harness, project_path, created_at, updated_at)
+            VALUES (2, 'smart', 'ready', 'From another chat', 'another', 'mock', 'display-facts-project', 1, 1)")).unwrap();
+        let (reply, record, _) =
+            item_call(&mut session, ToolView::Note, json!({"action":"read"})).await;
+        assert!(reply.unwrap().contains("From another chat"));
+        assert_eq!(record["ids"], json!(["2", "1"]));
+        assert!(record.get("readIds").is_none());
+        let (reply, record, _) = item_call(
+            &mut session,
+            ToolView::Note,
+            json!({"action":"dismiss", "note_ids":[1,2]}),
+        )
+        .await;
+        assert!(reply.unwrap().starts_with("Dismissed 2 of 2"));
+        assert_eq!(record["outcome"], "success");
+        assert_eq!(record["ids"], json!(["1", "2"]));
+        assert!(record.get("readIds").is_none());
     }
 
     fn entry(ordinal: u64, tag: u64, role: Role, body: PartBody) -> Entry {

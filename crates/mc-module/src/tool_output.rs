@@ -98,12 +98,19 @@ pub(crate) fn prefix_end(heading: &str, text: &str, footer: &str) -> usize {
 
 /// An oversized read with no cursor keeps a prefix and says how much of the
 /// original didn't fit. `guidance` remains visible even when the body is cut.
-pub(crate) fn read_preview(mut body: String, guidance: &str) -> String {
+pub(crate) fn read_preview(body: String, guidance: &str) -> String {
+    read_preview_with_end(body, guidance).0
+}
+
+/// Also return the byte boundary of the retained original body. Guidance
+/// and the omission notice are not part of any returned item.
+pub(crate) fn read_preview_with_end(mut body: String, guidance: &str) -> (String, usize) {
+    let end = body.len();
     body.push_str(guidance);
     if fits(&body) {
-        return body;
+        return (body, end);
     }
-    body.truncate(body.len() - guidance.len());
+    body.truncate(end);
     let notice = |text: &str| {
         let lines = cortexkit_role_tool_provider::result::text_lines(text);
         format!(
@@ -115,7 +122,7 @@ pub(crate) fn read_preview(mut body: String, guidance: &str) -> String {
     let footer = notice(&body[cut..]);
     body.truncate(cut);
     body.push_str(&footer);
-    body
+    (body, cut)
 }
 
 #[cfg(test)]
@@ -196,5 +203,22 @@ mod tests {
             Some(&cut)
         ));
         assert!(!survived(&cut, Some(&cut)));
+    }
+
+    #[test]
+    fn preview_reports_original_body_bytes_without_guidance() {
+        let guidance = "\n\nRead a smaller page.";
+        assert_eq!(
+            read_preview_with_end("café".into(), guidance),
+            (format!("café{guidance}"), "café".len())
+        );
+        let body = format!("first\n{}\nlast", "🦀\n".repeat(3_000));
+        let (reply, end) = read_preview_with_end(body.clone(), guidance);
+        assert!(end < body.len());
+        assert!(body.is_char_boundary(end));
+        assert_eq!(&reply[..end], &body[..end]);
+        assert!(reply[end..].starts_with(&format!("\n\n[{} bytes across", body.len() - end)));
+        assert!(reply.ends_with(guidance));
+        assert!(fits(&reply));
     }
 }
