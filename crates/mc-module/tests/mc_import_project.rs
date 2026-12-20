@@ -391,6 +391,37 @@ async fn none_skips_folders_and_bad_folders_copy_nothing_from_a_present_store() 
 }
 
 #[tokio::test]
+async fn project_writer_contention_refuses_cleanly_and_can_resume() {
+    let f = Fixture::new();
+    let old = f.legacy(SCHEMA_105);
+    let (folder, key) = f.folder("shared");
+    legacy_memory(&old, 1, &key, "Shared legacy key", "shared");
+    user_memory(&old, "User fact");
+    let params = request("held", "pj-a", &[&folder]);
+
+    // Keep the lock until the normal store deadline actually expires. The
+    // refusal must not depend on how quickly the other import happens to run.
+    let mut other = Connection::open(f.dir.path().join("mc.db")).unwrap();
+    let lock = other
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let error = project(params.clone(), &f.old, f.module.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "busy");
+    assert_eq!(
+        serde_json::to_value(error).unwrap()["detail"]["retry_after_ms"],
+        2000
+    );
+    f.assert_detached();
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM mc_import_origins"), 0);
+    lock.rollback().unwrap();
+    let done = project(params, &f.old, f.module.clone()).await.unwrap();
+    assert_eq!((done.memories, done.user_memories), (1, 1));
+    f.assert_detached();
+}
+
+#[tokio::test]
 async fn concurrent_projects_copy_shared_user_origins_only_once() {
     let f = Fixture::new();
     let old = f.legacy(SCHEMA_105);
@@ -400,6 +431,15 @@ async fn concurrent_projects_copy_shared_user_origins_only_once() {
         user_memory(&old, &format!("User fact {n}"));
     }
     let second_db = Arc::new(ContextDb::open(&f.dir.path().join("mc.db")).unwrap());
+    // Exercise two successful writers even on slow disks. The separate lock
+    // test covers the normal deadline; here each connection must wait for the
+    // other's batch rather than racing that deadline.
+    for db in [&f.module, &second_db] {
+        db.with_connection(|conn| {
+            conn.busy_timeout(std::time::Duration::from_secs(30))
+                .unwrap()
+        });
+    }
     let (a, b) = tokio::join!(
         project(request("a", "pj-a", &[&shared]), &f.old, f.module.clone()),
         project(request("b", "pj-b", &[&shared]), &f.old, second_db),
