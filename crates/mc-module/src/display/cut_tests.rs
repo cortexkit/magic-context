@@ -42,11 +42,14 @@ async fn targeted_preview_excludes_partial_notes_at_independent_line_and_escape_
     let direct = direct(&mut harness).await;
     let pin = pin("ctx_note", false);
 
-    for (key, oversized, kind) in [
-        ("preview-lines", line_id, "LINE"),
-        ("preview-bytes", byte_id, "BYTE"),
+    for (key, ids, kind) in [
+        ("preview-lines", vec![first, line_id, last_id], "LINE"),
+        ("preview-bytes", vec![first, byte_id, last_id], "BYTE"),
+        // A clipped last note makes the list incomplete. Omit readIds so the app
+        // shows the stored reply instead of fetching just the first note.
+        ("preview-last", vec![first, line_id], "LINE"),
     ] {
-        let input = json!({"action":"read","note_ids":[first, oversized, last_id]});
+        let input = json!({"action":"read","note_ids":ids});
         let original = request(&mut harness, direct, named("ctx_note", input.clone())).await;
         let reply = request(
             &mut harness,
