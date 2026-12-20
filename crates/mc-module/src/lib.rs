@@ -176,6 +176,8 @@ mod tls;
 pub mod tokens;
 mod tool_output;
 pub mod tool_timing;
+#[cfg(test)]
+pub(crate) mod tool_views;
 pub mod transport;
 pub mod upkeep;
 mod user_commands;

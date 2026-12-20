@@ -79,6 +79,7 @@ serde_jcs = "0.2"
 # Model tool calls and the edit to a person's message come through these
 # published contracts, each on a route of its own.
 cortexkit-role-tool-provider = { workspace = true }
+cortexkit-role-tool-display = "=0.1.19"
 cortexkit-role-step-transform-provider = { workspace = true }
 # Routing picks a summarizer model the session's own runner can run; ck-mc
 # has no model chain of its own and never falls back to the session's model.
@@ -129,6 +130,8 @@ windows-sys = { version = "=0.61.2", default-features = false, features = ["Win3
 
 [dev-dependencies]
 cortexkit-log-manifest = "=0.3.1"
+cortexkit-occipital-lang = "=0.1.25"
+cortexkit-occipital-registry = "=0.1.11"
 cortexkit-role-tool-provider-conformance = "=0.15.43"
 rusqlite = { workspace = true, features = ["trace"] }
 tokio = { workspace = true, features = ["test-util"] }

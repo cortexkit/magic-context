@@ -761,6 +761,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-occipital-lang"
+version = "0.1.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e29006cca29a43e4aef9b2f69c9481da1d2e0da1ee39a4bf20490a0ccb361066"
+dependencies = [
+ "cortexkit-rich-ui-syntax 0.4.1",
+ "hmac-sha256",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cortexkit-occipital-registry"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "153691b1c7e7311b02504e66bc0f6313854436a6372fd17a619ae99e244c59c6"
+dependencies = [
+ "cortexkit-occipital-lang",
+ "cortexkit-role-tool-display",
+ "hmac-sha256",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cortexkit-paths"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -797,6 +822,15 @@ name = "cortexkit-rich-ui-syntax"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98509395f8f7afce4127b6c6e1f1eaf11ee20fba57a86c27a21da67e10a3bc45"
+dependencies = [
+ "pulldown-cmark",
+]
+
+[[package]]
+name = "cortexkit-rich-ui-syntax"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e82e05be85534be746c3892f13dae65a6cb266a8656af95619fcc2e9eccf94b5"
 dependencies = [
  "pulldown-cmark",
 ]
@@ -850,7 +884,7 @@ version = "0.9.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07fc7a6bb630beed942dd4cfe715f32fc802089f0aee9a9a0b5c3c552dc8f08e"
 dependencies = [
- "cortexkit-rich-ui-syntax",
+ "cortexkit-rich-ui-syntax 0.3.0",
  "cortexkit-role-tool-provider",
  "serde",
  "serde_jcs",
@@ -864,7 +898,7 @@ version = "0.10.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b01d9ccdbb9a7b47a549540e851cf99f24c49cd66152995cdc6375671301012"
 dependencies = [
- "cortexkit-rich-ui-syntax",
+ "cortexkit-rich-ui-syntax 0.3.0",
  "cortexkit-role-tool-provider",
  "serde",
  "serde_jcs",
@@ -1487,6 +1521,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmac-sha256"
+version = "1.1.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31a17b77a21a02f480e364d98169d1ffff4d510db7fbd968bcc1f7a501decef9"
+
+[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1874,6 +1914,8 @@ dependencies = [
  "cortexkit-doctor-conformance",
  "cortexkit-log",
  "cortexkit-log-manifest",
+ "cortexkit-occipital-lang",
+ "cortexkit-occipital-registry",
  "cortexkit-paths",
  "cortexkit-persona",
  "cortexkit-project-identity",
@@ -1883,6 +1925,7 @@ dependencies = [
  "cortexkit-role-llm-runner 0.10.12",
  "cortexkit-role-routing",
  "cortexkit-role-step-transform-provider",
+ "cortexkit-role-tool-display",
  "cortexkit-role-tool-provider",
  "cortexkit-role-tool-provider-conformance",
  "cortexkit-role-user-commands",
