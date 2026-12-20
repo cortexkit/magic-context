@@ -586,6 +586,8 @@ esac
         self.assertEqual((self.bin / "ck-mc").read_bytes(), self.staged.read_bytes())
 
     def test_successful_placement_updates_shared_declaration_and_stages_exact_bytes(self):
+        host = self.seed_shared_declaration(self.shared_staging / "ck-mc.current")
+        self.seed_shared_declaration()
         run = subprocess.run(["bash", str(SCRIPT), str(self.staged)], env=self.env,
                              cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -594,6 +596,7 @@ esac
         card = self.shared_staging / card_name
         sidecar = self.shared_staging / f"{card_name}.sha256"
         declaration = self.shared_staging / "magic-context.current"
+        self.assertEqual(host.read_bytes(), declaration.read_bytes())
         self.assertEqual(card.read_bytes(), (self.bin / "ck-mc").read_bytes())
         self.assertEqual(card.read_bytes(), self.staged.read_bytes())
         self.assertEqual(sidecar.read_text(), f"{hashlib.sha256(card.read_bytes()).hexdigest()}  {card_name}\n")
@@ -635,6 +638,7 @@ esac
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("on disk without restarting", run.stdout)
         self.assertFalse(restart_log.exists(), "--no-restart must not restart the module")
+        self.assertIn(f"revision={NEW}\n", (self.shared_staging / "ck-mc.current").read_text())
         self.assertEqual((self.bin / "ck-mc").read_bytes(), self.staged.read_bytes())
         self.assertTrue((self.bin / "staging" / ("ck-mc.rollback." + OLD)).exists())
         placed = subprocess.run(["bash", str(SCRIPT), str(self.staged)], env=env,
@@ -654,6 +658,7 @@ esac
 
     def test_dry_run_never_writes(self):
         self.seed_shared_declaration()
+        self.seed_shared_declaration(self.shared_staging / "ck-mc.current")
         def snapshot():
             return {str(p.relative_to(self.home)): hashlib.sha256(p.read_bytes()).hexdigest()
                     for p in self.home.rglob("*") if p.is_file()}

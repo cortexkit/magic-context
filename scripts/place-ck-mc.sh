@@ -96,6 +96,7 @@ check_shared_declarations() {
     local expected
     expected=$(printf '%s\n%s' "$shared_stage" "$staged_sha")
     for candidate in \
+        "$(dirname "$shared_staging")/ck-mc.current" \
         "$(dirname "$shared_staging")/magic-context.current" \
         "$(dirname "$shared_staging")/ck-magic-context.current" \
         "$shared_staging/ck-magic-context.current"; do
@@ -144,12 +145,19 @@ publish_shared_stage() (
     (cd "$shared_staging" && shasum -a 256 -c "$(basename "$sidecar")" >/dev/null) ||
         die "shared staging sidecar does not verify its card"
 
+    # The fleet installer looks up the binary name. The guest installer still
+    # reads the module name. Publish one timestamp and revision for both.
+    local declaration
     declared_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    manifest_tmp=$(mktemp "$shared_staging/.magic-context.current.XXXXXXXX") || die "cannot make shared declaration temp"
-    printf 'stage=%s\nrevision=%s\ndeclared_at=%s\n' \
-        "$card" "$staged_sha" "$declared_at" > "$manifest_tmp"
-    mv -f "$manifest_tmp" "$shared_staging/magic-context.current"
-    manifest_tmp=""
+    for declaration in ck-mc.current magic-context.current; do
+        manifest_tmp=$(mktemp "$shared_staging/.$declaration.XXXXXXXX") || die "cannot make shared declaration temp"
+        printf 'stage=%s\nrevision=%s\ndeclared_at=%s\n' \
+            "$card" "$staged_sha" "$declared_at" > "$manifest_tmp"
+        mv -f "$manifest_tmp" "$shared_staging/$declaration"
+        manifest_tmp=""
+    done
+    cmp -s "$shared_staging/ck-mc.current" "$shared_staging/magic-context.current" ||
+        die "shared staging declarations differ"
     finished=1
 )
 if [[ -n "$source_ref" ]]; then
