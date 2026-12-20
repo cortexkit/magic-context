@@ -19,6 +19,8 @@ mod cuts;
 mod samples;
 #[path = "scope_tests.rs"]
 mod scope;
+#[path = "search_dispatch_tests.rs"]
+mod search_dispatch;
 
 fn tool_input(name: &str, input: Value, call_key: &str, pin: &str) -> Vec<u8> {
     serde_json::to_vec(&pinned(name, input, Some(call_key), pin)).unwrap()
