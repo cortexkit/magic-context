@@ -12,9 +12,26 @@ use crate::lanes::{self, PartKey};
 pub(crate) enum Stamp {
     Queue(PartKey),
     AcknowledgeOnly,
-    Skip(&'static str),
+    Skip(SkipReason),
     SelfCall,
     BeforeCut,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SkipReason {
+    ProtectedNotice,
+    ProtectedFile,
+    ProviderFraming,
+}
+
+impl SkipReason {
+    pub(crate) fn reply(self) -> &'static str {
+        match self {
+            Self::ProtectedNotice => "is a kept notice from the person",
+            Self::ProtectedFile => "is a file in a protected message",
+            Self::ProviderFraming => "is provider framing, nothing to reclaim",
+        }
+    }
 }
 
 /// Classify a resolved tag for `ctx_reduce` and for reminders about what it
@@ -29,18 +46,18 @@ pub(crate) fn classify_stamp(
     queued: &BTreeSet<PartKey>,
 ) -> Stamp {
     if crate::neutral::protects_from_explicit_drop(entry) {
-        Stamp::Skip("is a kept notice from the person")
+        Stamp::Skip(SkipReason::ProtectedNotice)
     } else if matches!(&part.body, PartBody::File(_))
         && crate::neutral::protects_from_automatic_reclaim(entry)
     {
-        Stamp::Skip("is a file in a protected message")
+        Stamp::Skip(SkipReason::ProtectedFile)
     } else if matches!(&part.body, PartBody::Tool(tool) if lanes::normalize_tool_name(&tool.name) == "ctx_reduce")
     {
         Stamp::SelfCall
     } else if entry.role == Role::Assistant
         && matches!(&part.body, PartBody::Text { text } if text.trim().is_empty())
     {
-        Stamp::Skip("is provider framing, nothing to reclaim")
+        Stamp::Skip(SkipReason::ProviderFraming)
     } else if cut.is_some_and(|cut| entry.ordinal <= cut) {
         Stamp::BeforeCut
     } else if Some(entry.mid.as_str()) == first_kept || covered {

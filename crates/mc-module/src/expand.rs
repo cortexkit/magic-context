@@ -19,6 +19,12 @@ use crate::reads::{self, EntryReader};
 use crate::summary::chunk;
 use crate::tool_output;
 
+#[cfg(test)]
+use crate::{
+    tool_facts::{context, Collector},
+    tool_views::record::ExpandPage,
+};
+
 /// The most a range answer shows, in tokens.
 pub const TOKEN_BUDGET: u64 = 15_000;
 const DISPLAY_LINE_BYTES: usize = 8_192;
@@ -136,20 +142,72 @@ fn role_label(entry: &Entry) -> String {
     .to_owned()
 }
 
+struct RecoveredPart {
+    text: String,
+    #[cfg(test)]
+    unsent: bool,
+}
+
+impl RecoveredPart {
+    fn new(text: String, _unsent: bool) -> Self {
+        Self {
+            text,
+            #[cfg(test)]
+            unsent: _unsent,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RecoveryText {
+    text: String,
+    #[cfg(test)]
+    unsent_starts: Vec<usize>,
+}
+
+impl RecoveryText {
+    fn new(text: String) -> Self {
+        Self {
+            text,
+            #[cfg(test)]
+            unsent_starts: Vec::new(),
+        }
+    }
+
+    fn push_part(&mut self, part: RecoveredPart) {
+        #[cfg(test)]
+        if part.unsent {
+            self.unsent_starts.push(self.text.len());
+        }
+        self.text.push_str(&part.text);
+    }
+
+    #[cfg(test)]
+    fn has_unsent(&self, retained: std::ops::Range<usize>) -> bool {
+        self.unsent_starts.iter().any(|&start| {
+            retained.start <= start
+                && start + crate::neutral::OMITTED_PART_LABEL.len() <= retained.end
+        })
+    }
+}
+
 fn recovered_part(
     entry: &Entry,
     part: &Part,
     preview: Option<crate::count::Counter>,
-) -> Option<String> {
+) -> Option<RecoveredPart> {
     use crate::neutral::OMITTED_PART_LABEL;
 
     let omitted = !crate::neutral::carries_part(part);
     let label = |text| {
-        if omitted {
-            format!("{OMITTED_PART_LABEL}\n{text}")
-        } else {
-            text
-        }
+        RecoveredPart::new(
+            if omitted {
+                format!("{OMITTED_PART_LABEL}\n{text}")
+            } else {
+                text
+            },
+            omitted,
+        )
     };
     let rendered = match preview {
         Some(counter) => render_part_preview(&part.body, counter),
@@ -158,7 +216,7 @@ fn recovered_part(
     let rendered = match rendered {
         Some(rendered) => rendered,
         // Recovery does not expose reasoning text, even when it was unsent.
-        None if omitted => return Some(OMITTED_PART_LABEL.into()),
+        None if omitted => return Some(RecoveredPart::new(OMITTED_PART_LABEL.into(), true)),
         None => return None,
     };
     if let Some((_, words)) =
@@ -306,7 +364,7 @@ fn recovery_label(entry: &Entry) -> String {
     }
 }
 
-fn preview_parts(entry: &Entry, counter: crate::count::Counter) -> Vec<String> {
+fn preview_parts(entry: &Entry, counter: crate::count::Counter) -> Vec<RecoveredPart> {
     if only_tool_results(entry) {
         return Vec::new();
     }
@@ -324,7 +382,12 @@ fn preview_parts(entry: &Entry, counter: crate::count::Counter) -> Vec<String> {
         .filter_map(|part| recovered_part(entry, part, Some(counter)))
         .collect();
     if let Some(lines) = notice {
-        parts.splice(0..0, lines.into_iter().map(|line| format!("    • {line}")));
+        parts.splice(
+            0..0,
+            lines
+                .into_iter()
+                .map(|line| RecoveredPart::new(format!("    • {line}"), false)),
+        );
     }
     parts
 }
@@ -342,7 +405,50 @@ pub async fn run<C: EntryReader>(
     counter: crate::count::Counter,
     numbers_unknown: NumbersUnknown<'_>,
 ) -> Result<String, String> {
-    let mode = mode(input)?;
+    run_observed(
+        client,
+        session,
+        limits,
+        Request {
+            input,
+            last_summarized,
+            counter,
+        },
+        numbers_unknown,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+pub(crate) struct Request<'a> {
+    pub(crate) input: &'a Value,
+    pub(crate) last_summarized: Option<u64>,
+    pub(crate) counter: crate::count::Counter,
+}
+
+pub(crate) async fn run_observed<C: EntryReader>(
+    client: &C,
+    session: &SessionRef,
+    limits: reads::Limits,
+    request: Request<'_>,
+    numbers_unknown: NumbersUnknown<'_>,
+    #[cfg(test)] facts: Option<&mut Collector>,
+) -> Result<String, String> {
+    let Request {
+        input,
+        last_summarized,
+        counter,
+    } = request;
+    let mode = mode(input);
+    #[cfg(test)]
+    let selector = mode.as_ref().map(context::selector).unwrap_or_default();
+    #[cfg(test)]
+    let mut page = ExpandPage::default();
+    #[cfg(test)]
+    let mut observed = facts.is_some().then_some(&mut page);
+    let reply = async {
+    let mode = mode?;
     let offset = match input.get("offset") {
         None => 0,
         Some(value) => {
@@ -355,9 +461,17 @@ pub async fn run<C: EntryReader>(
                 .ok_or("Error: offset must be a non-negative integer.")?
         }
     };
+    #[cfg(test)]
+    if let Some(page) = observed.as_deref_mut().filter(|_| !matches!(mode, Mode::Range { .. })) {
+        page.offset = i64::try_from(offset).ok();
+    }
     match mode {
-        Mode::Tag(tag) => by_tag(client, session, limits, tag, offset, numbers_unknown).await,
-        Mode::Message(number) => by_message(client, session, limits, number, offset).await,
+        Mode::Tag(tag) => by_tag(client, session, limits, tag, offset, numbers_unknown,
+            #[cfg(test)] observed,
+        ).await,
+        Mode::Message(number) => by_message(client, session, limits, number, offset,
+            #[cfg(test)] observed,
+        ).await,
         Mode::Range {
             start,
             end,
@@ -372,12 +486,22 @@ pub async fn run<C: EntryReader>(
             }
             let end_clamped = last_summarized.map_or(end, |last| end.min(last));
             if verbose {
-                verbose_range(client, session, limits, start, end_clamped, counter).await
+                verbose_range(client, session, limits, start, end_clamped, counter,
+                    #[cfg(test)] observed,
+                ).await
             } else {
-                range(client, session, limits, start, end, end_clamped, counter).await
+                range(client, session, limits, start..=end_clamped, end, counter,
+                    #[cfg(test)] observed,
+                ).await
             }
         }
     }
+    }.await;
+    #[cfg(test)]
+    if let Some(facts) = facts {
+        context::expanded(facts, selector, page, reply.is_ok());
+    }
+    reply
 }
 
 /// What a session knows about tag numbers the runner can't place
@@ -396,6 +520,7 @@ async fn by_tag<C: EntryReader>(
     tag: u64,
     offset: usize,
     numbers: NumbersUnknown<'_>,
+    #[cfg(test)] page: Option<&mut ExpandPage>,
 ) -> Result<String, String> {
     if numbers.refused.contains(&tag) {
         return Err(reads::numbers_unknown_error(&[tag], numbers.summarized));
@@ -416,11 +541,15 @@ async fn by_tag<C: EntryReader>(
         None => format!(
             "no tag {tag} in this session; if {tag} came from a <session-history> heading or a ctx_search hit, it is an ordinal: use message={tag}"
         ),
-        Some((entry, part)) => single_item(
-            &recovered_part(entry, part, None).unwrap_or_default(),
-            offset,
-            &format!("tag={tag}"),
-        ),
+        Some((entry, part)) => {
+            let mut text = RecoveryText::default();
+            if let Some(part) = recovered_part(entry, part, None) {
+                text.push_part(part);
+            }
+            single_item(&text, offset, &format!("tag={tag}"),
+                #[cfg(test)] page.map(|page| (page, entry.ordinal)),
+            )
+        }
     })
 }
 
@@ -430,6 +559,7 @@ async fn by_message<C: EntryReader>(
     limits: reads::Limits,
     number: u64,
     offset: usize,
+    #[cfg(test)] page: Option<&mut ExpandPage>,
 ) -> Result<String, String> {
     // Ordinals count from 1, so a message's number is its ordinal.
     let entries = reads::full_range(client, session, number, number + 1, limits, |_| true).await?;
@@ -442,44 +572,67 @@ async fn by_message<C: EntryReader>(
         &full_message(&entry),
         offset,
         &format!("message={number}"),
+        #[cfg(test)]
+        page.map(|page| (page, entry.ordinal)),
     ))
 }
 
-fn full_message(entry: &Entry) -> String {
-    let rendered: Vec<String> = crate::neutral::all_parts(entry)
+fn full_message(entry: &Entry) -> RecoveryText {
+    let rendered: Vec<_> = crate::neutral::all_parts(entry)
         .filter_map(|part| recovered_part(entry, part, None))
         .collect();
-    let mut lines = vec![
-        format!("[{}] {} — full recovery:", entry.ordinal, role_label(entry)),
-        String::new(),
-    ];
+    let mut reply = RecoveryText::new(format!(
+        "[{}] {} — full recovery:\n\n",
+        entry.ordinal,
+        role_label(entry)
+    ));
     if rendered.is_empty() {
-        lines.push(
-            "  (no recoverable content — message had only structural/reasoning parts)".into(),
-        );
+        reply
+            .text
+            .push_str("  (no recoverable content — message had only structural/reasoning parts)");
     } else {
-        lines.extend(rendered);
+        for (index, part) in rendered.into_iter().enumerate() {
+            if index > 0 {
+                reply.text.push('\n');
+            }
+            reply.push_part(part);
+        }
     }
-    lines.join("\n")
+    reply
 }
 
-fn display_lines(text: &str) -> String {
-    let mut display = String::new();
-    for mut line in text.split_inclusive('\n') {
+fn display_lines(text: &RecoveryText) -> RecoveryText {
+    let mut display = RecoveryText::default();
+    #[cfg(test)]
+    let (mut original_offset, mut unsent) = (0, text.unsent_starts.iter().copied().peekable());
+    for mut line in text.text.split_inclusive('\n') {
+        #[cfg(test)]
+        {
+            if unsent.next_if_eq(&original_offset).is_some() {
+                display.unsent_starts.push(display.text.len());
+            }
+            original_offset += line.len();
+        }
         while line.strip_suffix('\n').unwrap_or(line).len() > DISPLAY_LINE_BYTES {
             let cut = line.floor_char_boundary(DISPLAY_LINE_BYTES);
-            display.push_str(&line[..cut]);
-            display.push('\n');
+            display.text.push_str(&line[..cut]);
+            display.text.push('\n');
             line = &line[cut..];
         }
-        display.push_str(line);
+        display.text.push_str(line);
     }
     display
 }
 
-fn single_item(text: &str, offset: usize, selector: &str) -> String {
+fn single_item(
+    text: &RecoveryText,
+    offset: usize,
+    selector: &str,
+    #[cfg(test)] observed: Option<(&mut ExpandPage, u64)>,
+) -> String {
     use cortexkit_role_tool_provider::result::text_lines;
-    let display = display_lines(text);
+    let rendered = display_lines(text);
+    let display = &rendered.text;
     let start = if offset == 0 {
         0
     } else if let Some((at, _)) = display.match_indices('\n').nth(offset - 1) {
@@ -489,15 +642,36 @@ fn single_item(text: &str, offset: usize, selector: &str) -> String {
     };
     let rest = &display[start..];
     if offset > 0 && rest.is_empty() {
+        #[cfg(test)]
+        if let Some((page, _)) = observed {
+            context::page_limits(page, false, false, false);
+        }
         return format!("No more display lines for {selector} at offset {offset}.");
     }
     if tool_output::fits(rest) {
+        #[cfg(test)]
+        if let Some((page, ordinal)) = observed {
+            if !rest.is_empty() {
+                context::include_message(page, ordinal);
+            }
+            context::page_limits(
+                page,
+                false,
+                false,
+                rendered.has_unsent(start..display.len()),
+            );
+        }
         return rest.to_owned();
     }
     let footer = |offset| format!("Continue with ctx_expand({selector}, offset={offset})");
-    let end = tool_output::prefix_end("", rest, &footer(text_lines(&display)));
+    let end = tool_output::prefix_end("", rest, &footer(text_lines(display)));
     // Even an entirely JSON-escaped display line fits under the byte limit.
     let end = rest[..end].rfind('\n').expect("one display line fits") + 1;
+    #[cfg(test)]
+    if let Some((page, ordinal)) = observed {
+        context::include_message(page, ordinal);
+        context::page_limits(page, true, true, rendered.has_unsent(start..start + end));
+    }
     format!(
         "{}{footer}",
         &rest[..end],
@@ -509,11 +683,12 @@ async fn range<C: EntryReader>(
     client: &C,
     session: &SessionRef,
     limits: reads::Limits,
-    start: u64,
+    ordinals: std::ops::RangeInclusive<u64>,
     asked_end: u64,
-    end: u64,
     counter: crate::count::Counter,
+    #[cfg(test)] page: Option<&mut ExpandPage>,
 ) -> Result<String, String> {
+    let (start, end) = ordinals.into_inner();
     // The chunk stops at the budget; the read stops once it has read more
     // text than the budget could show.
     let byte_cap = TOKEN_BUDGET * 8;
@@ -533,6 +708,8 @@ async fn range<C: EntryReader>(
             counter,
             false,
             hit_read_budget,
+            #[cfg(test)]
+            page,
         ));
     }
     let Some(mut chunk) = chunk::build(&entries, TOKEN_BUDGET, counter) else {
@@ -569,8 +746,25 @@ async fn range<C: EntryReader>(
                 counter,
                 false,
                 hit_read_budget,
+                #[cfg(test)]
+                page,
             ));
         }
+    }
+    #[cfg(test)]
+    if let Some(page) = page {
+        for &ordinal in &chunk.validation.present_ordinals {
+            if chunk
+                .validation
+                .hidden_ordinals
+                .binary_search(&ordinal)
+                .is_err()
+            {
+                context::include_message(page, ordinal);
+            }
+        }
+        let more = chunk.validation.end_index < end;
+        context::page_limits(page, more, more, false);
     }
     Ok(chunk_page(&chunk, end))
 }
@@ -605,6 +799,7 @@ async fn verbose_range<C: EntryReader>(
     start: u64,
     end: u64,
     counter: crate::count::Counter,
+    #[cfg(test)] page: Option<&mut ExpandPage>,
 ) -> Result<String, String> {
     let (entries, hit_read_budget) =
         read_range(client, session, limits, start, end, TOKEN_BUDGET * 8).await?;
@@ -615,6 +810,8 @@ async fn verbose_range<C: EntryReader>(
         counter,
         true,
         hit_read_budget,
+        #[cfg(test)]
+        page,
     ))
 }
 
@@ -642,6 +839,7 @@ fn recovery_blocks(
     counter: crate::count::Counter,
     preview: bool,
     hit_read_budget: bool,
+    #[cfg(test)] mut page: Option<&mut ExpandPage>,
 ) -> String {
     if entries.is_empty() {
         return format!(
@@ -652,6 +850,8 @@ fn recovery_blocks(
     let mut used = 0;
     let mut last = start - 1;
     let mut truncated = false;
+    #[cfg(test)]
+    let (mut cut, mut unsent) = (false, false);
     for entry in entries {
         let number = entry.ordinal;
         let parts = if preview {
@@ -669,17 +869,17 @@ fn recovery_blocks(
             continue;
         }
         let header = format!("[{number}] {}", recovery_label(entry));
-        let block = if parts.is_empty() {
-            header
-        } else {
-            format!("{header}\n{}", parts.join("\n"))
-        };
-        let cost = counter.count(&block);
+        let mut block = RecoveryText::new(header);
+        for part in parts {
+            block.text.push('\n');
+            block.push_part(part);
+        }
+        let cost = counter.count(&block.text);
         let previous_len = body.len();
         if previous_len != 0 {
             body.push_str("\n\n");
         }
-        body.push_str(&block);
+        body.push_str(&block.text);
         let page_fits = tool_output::fits(&recovery_page(
             start,
             number,
@@ -706,26 +906,34 @@ fn recovery_blocks(
                 notice.clone()
             };
             let block = display_lines(&block);
-            let cut = tool_output::prefix_end(&heading, &block, &footer);
-            let cut = block[..cut].rfind('\n').unwrap_or(cut);
+            let prefix_end = tool_output::prefix_end(&heading, &block.text, &footer);
+            let prefix_end = block.text[..prefix_end].rfind('\n').unwrap_or(prefix_end);
             body.clear();
-            body.push_str(&block[..cut]);
+            body.push_str(&block.text[..prefix_end]);
             body.push_str(&notice);
             last = number;
             truncated = number < end;
+            #[cfg(test)]
+            {
+                cut = true;
+                unsent = block.has_unsent(0..prefix_end);
+            }
             break;
+        }
+        #[cfg(test)]
+        if let Some(page) = page.as_deref_mut() {
+            context::include_message(page, number);
+            unsent |= block.has_unsent(0..block.text.len());
         }
         used += cost;
         last = number;
     }
-    recovery_page(
-        start,
-        last,
-        end,
-        preview,
-        truncated || (hit_read_budget && last < end),
-        &body,
-    )
+    let more = truncated || (hit_read_budget && last < end);
+    #[cfg(test)]
+    if let Some(page) = page {
+        context::page_limits(page, more, cut || more, unsent);
+    }
+    recovery_page(start, last, end, preview, more, &body)
 }
 
 fn recovery_heading(start: u64, last: u64, preview: bool) -> String {
@@ -814,5 +1022,200 @@ mod tests {
     fn detached_summary_coordinates_are_not_raw_expand_addresses() {
         assert!(mode(&json!({"message": 0})).is_err());
         assert!(mode(&json!({"start": 0, "end": 0})).is_err());
+    }
+
+    mod context_facts {
+        use super::*;
+        use crate::{tool_facts::context::ContextFacts, tool_views::ToolView};
+        use cortexkit_role_compaction::read::{Head, ReadPage, ReadRequest, Select};
+        use cortexkit_role_tool_display::schema::{validate_record, validate_start};
+
+        struct Transcript(Vec<Entry>);
+
+        impl EntryReader for Transcript {
+            async fn read_entries(
+                &self,
+                _: &SessionRef,
+                request: ReadRequest,
+            ) -> Result<ReadPage, crate::client::ClientError> {
+                let entries = self
+                    .0
+                    .iter()
+                    .filter(|entry| match &request.select {
+                        Select::After { after_ordinal, .. } => {
+                            entry.ordinal > after_ordinal.unwrap_or(0)
+                        }
+                        Select::Tags { tags } => entry
+                            .parts
+                            .iter()
+                            .any(|part| part.tag.is_some_and(|tag| tags.contains(&tag))),
+                        _ => unreachable!(),
+                    })
+                    .cloned()
+                    .collect();
+                Ok(ReadPage::new(entries, Head::new()))
+            }
+        }
+
+        fn entry(n: u64, text: &str, omitted: bool) -> Entry {
+            let mut part = Part::new("p", PartBody::Text { text: text.into() });
+            part.omitted = omitted;
+            part.tag = (!omitted).then_some(n + 50);
+            Entry::new(n, format!("m{n}"), Role::User, 0, vec![part])
+        }
+
+        async fn expand(
+            transcript: Transcript,
+            input: Value,
+            last_summarized: Option<u64>,
+        ) -> (Result<String, String>, Value) {
+            let mut collector = Collector::default();
+            let answer = run_observed(
+                &transcript,
+                &SessionRef::new("runner", "mock", "expand-facts"),
+                reads::Limits::default(),
+                Request {
+                    input: &input,
+                    last_summarized,
+                    counter: crate::count::Counter::for_model(None),
+                },
+                NumbersUnknown {
+                    refused: &mut Default::default(),
+                    summarized: last_summarized.is_some(),
+                },
+                Some(&mut collector),
+            )
+            .await;
+            let ContextFacts::Expand(facts) = collector.context.unwrap() else {
+                panic!("expected expand facts")
+            };
+            let (record, detail) = facts.into_record(3);
+            assert!(detail.is_none());
+            let wire = serde_json::to_value(record).unwrap();
+            validate_record(wire.as_object().unwrap(), &ToolView::Expand.record_schema()).unwrap();
+            (answer, wire)
+        }
+
+        #[tokio::test]
+        async fn clamped_selector_is_distinct_from_the_returned_ordinals() {
+            let (answer, wire) = expand(
+                Transcript(vec![
+                    entry(9, "first", false),
+                    entry(11, "last", false),
+                    entry(12, "live", false),
+                ]),
+                json!({"start":8,"end":14}),
+                Some(11),
+            )
+            .await;
+            let answer = answer.unwrap();
+            assert!(answer.starts_with("Messages 9-11 (3 messages,"), "{answer}");
+            assert!(answer.contains("first") && answer.contains("last"));
+            assert!(!answer.contains("live"));
+            assert_eq!(
+                wire,
+                json!({"durationMs":3,"outcome":"success","effect":"none","action":"ctx_expand","count":2,
+                "fromMessage":8,"toMessage":14,"firstMessage":9,"lastMessage":11,"returned":2,"more":false,"cut":false})
+            );
+        }
+
+        #[tokio::test]
+        async fn an_error_preserves_the_valid_start_selector_without_an_action() {
+            let input = json!({"tag":"§53§","offset":-1});
+            let start = serde_json::to_value(context::selector(&mode(&input).unwrap())).unwrap();
+            validate_start(
+                start.as_object().unwrap(),
+                &ToolView::Expand.record_schema(),
+            )
+            .unwrap();
+            assert_eq!(start, json!({"tag":53}));
+            let (answer, wire) = expand(Transcript(vec![]), input, None).await;
+            assert_eq!(
+                answer.unwrap_err(),
+                "Error: offset must be a non-negative integer."
+            );
+            assert_eq!(
+                wire,
+                json!({"durationMs":3,"outcome":"error","effect":"none","tag":53})
+            );
+        }
+
+        #[tokio::test]
+        async fn already_visible_range_uses_the_neutral_case() {
+            let (answer, wire) =
+                expand(Transcript(vec![]), json!({"start":9,"end":12}), Some(8)).await;
+            assert_eq!(answer.unwrap(), "Range 9-12 is entirely within the live tail (after the last compacted message 8); those messages are already visible in context.");
+            assert_eq!(
+                wire,
+                json!({"durationMs":3,"outcome":"success","effect":"none","fromMessage":9,"toMessage":12})
+            );
+            assert_eq!(
+                ToolView::Expand
+                    .summary()
+                    .cases
+                    .into_iter()
+                    .find(|case| {
+                        case.when
+                            .as_ref()
+                            .is_none_or(|when| wire[&when.field] == when.is)
+                    })
+                    .unwrap()
+                    .verb,
+                "Requested earlier history"
+            );
+        }
+
+        #[tokio::test]
+        async fn offset_pages_report_unsent_only_if_the_marker_is_returned() {
+            let long = "🦀\\\"".repeat(16_000);
+            let transcript = || Transcript(vec![entry(1, &long, true)]);
+            let (answer, first) = expand(transcript(), json!({"message":1}), None).await;
+            let answer = answer.unwrap();
+            assert!(
+                answer.starts_with("[1] U (user) — full recovery:\n\n(not sent to the model)\n"),
+                "missing unsent marker"
+            );
+            assert!(answer.contains("Continue with ctx_expand(message=1, offset="));
+            assert_eq!(
+                first,
+                json!({"durationMs":3,"outcome":"success","effect":"none","action":"ctx_expand","count":1,
+                "fromMessage":1,"toMessage":1,"firstMessage":1,"lastMessage":1,"returned":1,"offset":0,"more":true,"cut":true,"unsent":true})
+            );
+
+            let (answer, continued) =
+                expand(transcript(), json!({"message":1,"offset":4}), None).await;
+            let answer = answer.unwrap();
+            assert!(answer.starts_with('🦀'));
+            assert!(!answer.contains(crate::neutral::OMITTED_PART_LABEL));
+            assert_eq!(continued["offset"], 4);
+            assert_eq!(continued["returned"], 1);
+            assert_eq!(continued["action"], "ctx_expand");
+            assert!(continued.get("unsent").is_none());
+
+            let (answer, exhausted) =
+                expand(transcript(), json!({"message":1,"offset":200}), None).await;
+            assert_eq!(
+                answer.unwrap(),
+                "No more display lines for message=1 at offset 200."
+            );
+            assert_eq!(
+                exhausted,
+                json!({"durationMs":3,"outcome":"success","effect":"none","fromMessage":1,"toMessage":1,"offset":200,"more":false,"cut":false})
+            );
+        }
+
+        #[tokio::test]
+        async fn a_literal_marker_in_a_carried_message_is_not_an_unsent_fact() {
+            let (answer, facts) = expand(
+                Transcript(vec![entry(1, crate::neutral::OMITTED_PART_LABEL, false)]),
+                json!({"tag":51}),
+                None,
+            )
+            .await;
+            assert!(answer.unwrap().contains(crate::neutral::OMITTED_PART_LABEL));
+            assert_eq!(facts["tag"], 51);
+            assert_eq!(facts["firstMessage"], 1);
+            assert!(facts.get("unsent").is_none());
+        }
     }
 }

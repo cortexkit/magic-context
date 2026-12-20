@@ -1,5 +1,7 @@
 //! Reply-only shaping: stored transcripts, memories and notes stay unchanged.
 
+use std::ops::Range;
+
 use cortexkit_role_tool_provider::result::{
     legacy_model_visible_bytes, legacy_model_visible_lines, model_visible_bytes,
     model_visible_lines, ContentPart, ToolResult, MAX_MODEL_VISIBLE_BYTES, MAX_MODEL_VISIBLE_LINES,
@@ -26,23 +28,30 @@ pub(crate) fn fits(text: &str) -> bool {
 /// Keep both ends of a reply that has no paging operation, such as a tool
 /// error. Tools with a meaningful continuation budget it before reaching here.
 pub(crate) fn bounded(text: String) -> String {
+    bounded_with_cut(text).0
+}
+
+/// The omitted byte interval is in the original UTF-8 reply, not the result
+/// with the omission marker. An item survives only if its whole span remains.
+pub(crate) fn bounded_with_cut(text: String) -> (String, Option<Range<usize>>) {
     if fits(&text) {
-        return text;
+        return (text, None);
     }
     let mut low = 0;
     let mut high = text.len().min(MAX_MODEL_VISIBLE_BYTES);
     while low < high {
         let mid = low + (high - low).div_ceil(2);
-        if fits(&cut_middle(&text, mid)) {
+        if fits(&cut_middle(&text, mid).0) {
             low = mid;
         } else {
             high = mid - 1;
         }
     }
-    cut_middle(&text, low)
+    let (reply, omitted) = cut_middle(&text, low);
+    (reply, Some(omitted))
 }
 
-fn cut_middle(text: &str, limit: usize) -> String {
+fn cut_middle(text: &str, limit: usize) -> (String, Range<usize>) {
     let marker_budget = format!(
         "\n[… {} bytes omitted here to fit the tool result limit …]\n",
         usize::MAX
@@ -58,10 +67,13 @@ fn cut_middle(text: &str, limit: usize) -> String {
         tail += 1;
     }
     let omitted = tail - head;
-    format!(
-        "{}\n[… {omitted} bytes omitted here to fit the tool result limit …]\n{}",
-        &text[..head],
-        &text[tail..]
+    (
+        format!(
+            "{}\n[… {omitted} bytes omitted here to fit the tool result limit …]\n{}",
+            &text[..head],
+            &text[tail..]
+        ),
+        head..tail,
     )
 }
 
@@ -149,5 +161,40 @@ mod tests {
         let shaped = bounded(text);
         assert!(fits(&shaped));
         assert!(shaped.contains("bytes omitted here"));
+    }
+
+    #[test]
+    fn middle_cut_reports_original_boundaries_with_legacy_escaping() {
+        let short = "🦀\n\"\\".to_owned();
+        assert_eq!(bounded_with_cut(short.clone()), (short, None));
+
+        // The text alone fits, but its escaped legacy envelope does not.
+        let original = format!("BEGIN{}END", "🦀\0\"\\".repeat(6_000));
+        assert!(original.len() < MAX_MODEL_VISIBLE_BYTES);
+        let (shaped, omitted) = bounded_with_cut(original.clone());
+        let cut = omitted.expect("legacy escape expansion requires a cut");
+        assert!(fits(&shaped));
+        assert!(original.is_char_boundary(cut.start) && original.is_char_boundary(cut.end));
+        assert_eq!(
+            shaped,
+            format!(
+                "{}\n[… {} bytes omitted here to fit the tool result limit …]\n{}",
+                &original[..cut.start],
+                cut.len(),
+                &original[cut.end..]
+            )
+        );
+        use crate::tool_facts::survived;
+        assert!(survived(&(0..cut.start), Some(&cut)));
+        assert!(survived(&(cut.end..original.len()), Some(&cut)));
+        assert!(!survived(
+            &(original.floor_char_boundary(cut.start - 1)..cut.end),
+            Some(&cut)
+        ));
+        assert!(!survived(
+            &(cut.start..original.ceil_char_boundary(cut.end + 1)),
+            Some(&cut)
+        ));
+        assert!(!survived(&cut, Some(&cut)));
     }
 }

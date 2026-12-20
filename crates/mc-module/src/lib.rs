@@ -174,6 +174,8 @@ pub mod thread_protection;
 mod thread_protection_tests;
 mod tls;
 pub mod tokens;
+#[cfg(test)]
+mod tool_facts;
 mod tool_output;
 pub mod tool_timing;
 #[cfg(test)]

@@ -3,6 +3,16 @@
 use super::*;
 use crate::config::ToolOptions;
 use crate::dreamer::tasks::keeper::{gate, lines::Lines, proposals};
+use std::fmt::Write as _;
+
+#[cfg(test)]
+use crate::tool_facts::{context, Collector};
+
+struct ToolObservation<'a> {
+    timing: &'a mut crate::tool_timing::ToolTiming,
+    #[cfg(test)]
+    facts: Option<&'a mut Collector>,
+}
 
 impl Session {
     /// A `ctx_*` tool call.
@@ -73,8 +83,44 @@ impl Session {
         options: ToolOptions<'_>,
         timing: &mut crate::tool_timing::ToolTiming,
     ) -> Result<String, String> {
-        self.tool_unbounded(client, settings, name, input, options, timing)
-            .await
+        self.tool_timed_observed(
+            client,
+            settings,
+            name,
+            input,
+            options,
+            ToolObservation {
+                timing,
+                #[cfg(test)]
+                facts: None,
+            },
+        )
+        .await
+    }
+
+    async fn tool_timed_observed<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        settings: &Settings,
+        name: &str,
+        input: &Value,
+        options: ToolOptions<'_>,
+        mut observation: ToolObservation<'_>,
+    ) -> Result<String, String> {
+        let reply = self
+            .tool_unbounded(client, settings, name, input, options, &mut observation)
+            .await;
+        #[cfg(test)]
+        if let Some(facts) = observation.facts {
+            let (body, is_error) = match reply {
+                Ok(body) => (body, false),
+                Err(body) => (body, true),
+            };
+            let (body, omitted) = crate::tool_output::bounded_with_cut(body);
+            facts.retain_reply(omitted);
+            return if is_error { Err(body) } else { Ok(body) };
+        }
+        reply
             .map(crate::tool_output::bounded)
             .map_err(crate::tool_output::bounded)
     }
@@ -86,8 +132,9 @@ impl Session {
         name: &str,
         input: &Value,
         options: ToolOptions<'_>,
-        timing: &mut crate::tool_timing::ToolTiming,
+        observation: &mut ToolObservation<'_>,
     ) -> Result<String, String> {
+        let timing = &mut *observation.timing;
         let fork = options.fork;
         if !self.tools_only && !self.index_ready && matches!(name, "ctx_reduce" | "ctx_keep") {
             return Err("transcript catch-up is incomplete; retry after the next notice".into());
@@ -98,8 +145,28 @@ impl Session {
             "ctx_reduce" | "ctx_expand" | "ctx_keep" if self.tools_only => Err(format!(
                 "{name} works only in a session Magic Context compacts."
             )),
-            "ctx_reduce" => self.ctx_reduce(client, input).await,
-            "ctx_keep" if self.features.ctx_keep => self.ctx_keep(settings, input),
+            "ctx_reduce" => {
+                self.ctx_reduce_observed(
+                    client,
+                    input,
+                    #[cfg(test)]
+                    observation.facts.as_deref_mut(),
+                )
+                .await
+            }
+            "ctx_keep" if self.features.ctx_keep => {
+                let answer = self.ctx_keep(
+                    settings,
+                    input,
+                    #[cfg(test)]
+                    observation.facts.as_deref_mut(),
+                );
+                #[cfg(test)]
+                if let Some(facts) = observation.facts.as_deref_mut().filter(|_| answer.is_err()) {
+                    context::keep_error(facts);
+                }
+                answer
+            }
             "ctx_memory" => {
                 let db = self
                     .db
@@ -317,17 +384,21 @@ impl Session {
                 // and keeping it honours the compaction contract's rule that
                 // ck-mc never asks the runner for those tags again.
                 let reader = self.read_wait.reader(client);
-                crate::expand::run(
+                crate::expand::run_observed(
                     &reader,
                     &self.key,
                     self.limits,
-                    input,
-                    last_summarized,
-                    self.counter(),
+                    crate::expand::Request {
+                        input,
+                        last_summarized,
+                        counter: self.counter(),
+                    },
                     crate::expand::NumbersUnknown {
                         refused: &mut self.numbers_unknown_tags,
                         summarized,
                     },
+                    #[cfg(test)]
+                    observation.facts.as_deref_mut(),
                 )
                 .await
                 .map_err(|error| tool_read_failure(error, reader.retry_remaining()))
@@ -649,7 +720,12 @@ impl Session {
     /// importance. Tags are kept in that order up to `keep_max_percentage`
     /// of the usable window; the rest are named in the answer rather than
     /// refused, since a refusal would only cost another turn.
-    fn ctx_keep(&mut self, settings: &Settings, input: &Value) -> Result<String, String> {
+    fn ctx_keep(
+        &mut self,
+        settings: &Settings,
+        input: &Value,
+        #[cfg(test)] facts: Option<&mut Collector>,
+    ) -> Result<String, String> {
         let spec = input.get("tags").and_then(Value::as_str).ok_or(
             "ctx_keep needs `tags`, the tags to keep, most important first, such as \"12,3-5\"",
         )?;
@@ -714,24 +790,44 @@ impl Session {
                     .last()
                     .map_or(entry.ordinal, |last| last.ordinal),
             });
+        #[cfg(test)]
+        if let Some(facts) = facts {
+            context::kept(facts, &kept_tags, &missing, &over);
+        }
         Ok(answer)
     }
 
+    #[cfg(test)]
     pub(super) async fn ctx_reduce<C: RunnerClient>(
         &mut self,
         client: &C,
         input: &Value,
+    ) -> Result<String, String> {
+        self.ctx_reduce_observed(client, input, None).await
+    }
+
+    async fn ctx_reduce_observed<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        input: &Value,
+        #[cfg(test)] facts: Option<&mut Collector>,
     ) -> Result<String, String> {
         let Some(spec) = input
             .get("drop")
             .and_then(Value::as_str)
             .filter(|spec| !spec.is_empty())
         else {
+            #[cfg(test)]
+            context::reduce_error(facts);
             return Ok("Error: 'drop' must be provided as a string of tag numbers, for example {\"drop\": \"3-5,8\"}.".into());
         };
         let tags = match reduce::parse_tags(spec) {
             Ok(tags) => tags,
-            Err(error) => return Ok(format!("Error: Invalid range syntax. {error}")),
+            Err(error) => {
+                #[cfg(test)]
+                context::reduce_error(facts);
+                return Ok(format!("Error: Invalid range syntax. {error}"));
+            }
         };
         // The bounded live index no longer holds compacted tags. Ask the raw
         // transcript for missing handles before classifying them as unknown.
@@ -748,6 +844,8 @@ impl Session {
             .filter(|tag| self.numbers_unknown_tags.contains(tag))
             .collect();
         if !refused.is_empty() {
+            #[cfg(test)]
+            context::reduce_error(facts);
             // A `session` chat's plan may not carry `ctx_expand`, so its
             // error names no tool the model may not have.
             return Ok(crate::reads::numbers_unknown_error_for(
@@ -763,6 +861,8 @@ impl Session {
             match crate::reads::by_tags_placed(&reader, &self.key, missing, self.limits).await {
                 Ok(entries) => entries,
                 Err(crate::reads::TagsRead::NumbersUnknown(refused)) => {
+                    #[cfg(test)]
+                    context::reduce_error(facts);
                     self.numbers_unknown_tags.extend(refused.iter().copied());
                     // A `session` chat's plan may not carry `ctx_expand`, so
                     // its error names no tool the model may not have.
@@ -773,6 +873,8 @@ impl Session {
                     ));
                 }
                 Err(crate::reads::TagsRead::Failed(error)) => {
+                    #[cfg(test)]
+                    context::reduce_error(facts);
                     return Err(tool_read_failure(error, reader.retry_remaining()));
                 }
             }
@@ -792,6 +894,8 @@ impl Session {
             .filter(|tag| find(*tag).is_none())
             .collect();
         if !unknown.is_empty() {
+            #[cfg(test)]
+            context::reduce_error(facts);
             return Ok(format!(
                 "Error: Unknown tag(s) {}. Check available tags in conversation.",
                 list(&unknown)
@@ -811,6 +915,8 @@ impl Session {
         let mut skipped = Vec::new();
         let mut summarized = Vec::new();
         let mut selected = Vec::new();
+        #[cfg(test)]
+        let mut stamped_tags = Vec::new();
         let requested = tags.len();
         for tag in tags {
             let (entry, part) = find(tag).expect("all tags resolved");
@@ -825,14 +931,26 @@ impl Session {
                 reduce::Stamp::Queue(key) => {
                     selected.push(key);
                     stamped += 1;
+                    #[cfg(test)]
+                    if facts.is_some() {
+                        stamped_tags.push(tag);
+                    }
                 }
-                reduce::Stamp::AcknowledgeOnly => stamped += 1,
-                reduce::Stamp::Skip(reason) => skipped.push(format!("§{tag}§ {reason}")),
+                reduce::Stamp::AcknowledgeOnly => {
+                    stamped += 1;
+                    #[cfg(test)]
+                    if facts.is_some() {
+                        stamped_tags.push(tag);
+                    }
+                }
+                reduce::Stamp::Skip(reason) => skipped.push((tag, reason)),
                 reduce::Stamp::SelfCall => self_stamps += 1,
                 reduce::Stamp::BeforeCut => summarized.push(tag),
             }
         }
         if !summarized.is_empty() && summarized.len() == requested {
+            #[cfg(test)]
+            context::reduce_error(facts);
             let conflicts = summarized
                 .iter()
                 .map(|tag| format!("§{tag}§ is from before compaction"))
@@ -854,11 +972,26 @@ impl Session {
             self.nudges.reduced();
         }
         let mut answer = reduce::reply(stamped, self_stamps);
+        #[cfg(test)]
+        let mut skip_spans = Vec::new();
         if !skipped.is_empty() {
             if !answer.is_empty() {
                 answer.push(' ');
             }
-            answer.push_str(&format!("Skipped: {}.", skipped.join("; ")));
+            answer.push_str("Skipped: ");
+            for (index, (tag, reason)) in skipped.into_iter().enumerate() {
+                if index > 0 {
+                    answer.push_str("; ");
+                }
+                #[cfg(test)]
+                let start = answer.len();
+                write!(answer, "§{tag}§ {}", reason.reply()).expect("write to String");
+                #[cfg(test)]
+                if facts.is_some() {
+                    skip_spans.push(context::SkippedStamp::new(tag, reason, start..answer.len()));
+                }
+            }
+            answer.push('.');
         }
         if answer.is_empty() {
             answer =
@@ -866,9 +999,25 @@ impl Session {
                     .into();
         }
         if !summarized.is_empty() {
-            answer.push_str(&format!(
-                "\nSkipped (already summarized): {}.",
-                list(&summarized)
+            answer.push_str("\nSkipped (already summarized): ");
+            for (index, tag) in summarized.into_iter().enumerate() {
+                if index > 0 {
+                    answer.push_str(", ");
+                }
+                #[cfg(test)]
+                let start = answer.len();
+                write!(answer, "§{tag}§").expect("write to String");
+                #[cfg(test)]
+                if facts.is_some() {
+                    skip_spans.push(context::SkippedStamp::before_cut(tag, start..answer.len()));
+                }
+            }
+            answer.push('.');
+        }
+        #[cfg(test)]
+        if let Some(facts) = facts {
+            facts.context = Some(context::ContextFacts::Reduce(
+                context::ReduceObservation::accepted(&stamped_tags, self_stamps, added, skip_spans),
             ));
         }
         Ok(answer)
@@ -913,4 +1062,413 @@ fn tool_read_failure(mut error: String, remaining: Option<std::time::Duration>) 
         ));
     }
     error
+}
+
+#[cfg(test)]
+mod context_facts_tests {
+    use super::*;
+    use crate::{
+        client::{Child, ClientError},
+        tool_views::ToolView,
+    };
+    use cortexkit_role_compaction::{
+        part::{FileMedia, Part, ToolPart, ToolStatus},
+        read::{Entry, Head, NoticeOrigin, ReadPage, Role},
+        rules::{EditCost, ProviderRules, SignedParts},
+        setup::ModelRef,
+        view::{AppliedViewAnswer, ApplyViewAnswer},
+    };
+    use cortexkit_role_llm_runner::{
+        run::{RunResult, RunResultRequest},
+        send::SendReply,
+    };
+    use serde_json::json;
+
+    #[derive(Default)]
+    struct Runner {
+        refuse: bool,
+    }
+
+    impl RunnerClient for Runner {
+        async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
+            if self.refuse {
+                Err(ClientError::refused(
+                    cortexkit_role_compaction::wire::codes::NUMBERS_UNKNOWN,
+                    "unplaced",
+                ))
+            } else {
+                Ok(ReadPage::new(vec![], Head::new()))
+            }
+        }
+        async fn apply_view(
+            &self,
+            _: &SessionRef,
+            _: ApplyViewRequest,
+        ) -> Result<ApplyViewAnswer, ClientError> {
+            unreachable!("tools do not publish a view")
+        }
+        async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
+            unreachable!()
+        }
+        async fn send(&self, _: &SessionRef, _: SendRequest) -> Result<SendReply, ClientError> {
+            unreachable!()
+        }
+        async fn send_child(&self, _: &Child, _: SendRequest) -> Result<SendReply, ClientError> {
+            unreachable!()
+        }
+        async fn child_result(
+            &self,
+            _: &Child,
+            _: RunResultRequest,
+        ) -> Result<RunResult, ClientError> {
+            unreachable!()
+        }
+    }
+
+    fn session(entries: impl IntoIterator<Item = Entry>) -> Session {
+        let route = Route {
+            session: SessionRef::new("test", "mock", "stamp-facts"),
+            project: None,
+            workdir: None,
+            agent_id: None,
+        };
+        let request = SetupRequest::new(
+            "worker",
+            ModelRef::new("test", "model"),
+            100_000,
+            1_000,
+            ProviderRules::new(SignedParts::None, EditCost::Suffix),
+            vec![],
+            1,
+        );
+        let mut session = Session::new(
+            &route,
+            &request,
+            Features {
+                ctx_keep: true,
+                ..Features::NONE
+            },
+            None,
+        );
+        session.index_ready = true;
+        session.index.extend(entries);
+        session
+    }
+
+    fn entry(ordinal: u64, tag: u64, role: Role, body: PartBody) -> Entry {
+        Entry::new(
+            ordinal,
+            format!("m{ordinal}"),
+            role,
+            0,
+            vec![Part::new("p", body).with_tag(tag)],
+        )
+    }
+
+    fn text(ordinal: u64, words: &str) -> Entry {
+        entry(
+            ordinal,
+            ordinal,
+            Role::Assistant,
+            PartBody::Text { text: words.into() },
+        )
+    }
+
+    async fn call(
+        session: &mut Session,
+        runner: &Runner,
+        view: ToolView,
+        input: Value,
+    ) -> (String, Value, Option<Value>) {
+        let mut collector = Collector::default();
+        let reply = session
+            .tool_timed_observed(
+                runner,
+                &Settings::default(),
+                match view {
+                    ToolView::Reduce => "ctx_reduce",
+                    ToolView::Keep => "ctx_keep",
+                    _ => unreachable!(),
+                },
+                &input,
+                ToolOptions {
+                    fork: false,
+                    dreamer: None,
+                },
+                ToolObservation {
+                    timing: &mut crate::tool_timing::ToolTiming::new(std::time::Instant::now()),
+                    facts: Some(&mut collector),
+                },
+            )
+            .await
+            .expect("legacy reply is Ok, even for these tool errors");
+        fn wire<A: serde::Serialize, F: serde::Serialize, D: serde::Serialize>(
+            facts: crate::tool_facts::Facts<A, F, D>,
+        ) -> (Value, Option<Value>) {
+            let (record, detail) = facts.into_record(12);
+            (
+                serde_json::to_value(record).unwrap(),
+                detail.map(|detail| serde_json::to_value(detail).unwrap()),
+            )
+        }
+        let (body, detail) = match collector.context.unwrap() {
+            context::ContextFacts::Reduce(observation) => wire(observation.facts),
+            context::ContextFacts::Keep(facts) => wire(facts),
+            _ => unreachable!(),
+        };
+        cortexkit_role_tool_display::schema::validate_record(
+            body.as_object().unwrap(),
+            &view.record_schema(),
+        )
+        .unwrap();
+        if let Some(detail) = &detail {
+            cortexkit_role_tool_display::schema::validate_detail(detail.as_object().unwrap())
+                .unwrap();
+        }
+        (reply, body, detail)
+    }
+
+    fn summary(view: ToolView, body: &Value) -> String {
+        view.summary()
+            .cases
+            .into_iter()
+            .find(|case| {
+                case.when
+                    .as_ref()
+                    .is_none_or(|when| body[&when.field] == when.is)
+            })
+            .unwrap()
+            .verb
+    }
+
+    #[tokio::test]
+    async fn acknowledgement_only_is_noop_after_a_queue_write() {
+        let mut session = session([text(1, "one")]);
+        for effect in ["applied", "noop"] {
+            let (reply, record, detail) = call(
+                &mut session,
+                &Runner::default(),
+                ToolView::Reduce,
+                json!({"drop":"1"}),
+            )
+            .await;
+            assert_eq!(reply, "1 tag stamped.");
+            assert_eq!(
+                record,
+                json!({"durationMs":12,"outcome":"success","action":"drop","effect":effect,"count":1,"ranges":"1"})
+            );
+            assert!(detail.is_none());
+            assert_eq!(session.queued.len(), 1);
+            assert_eq!(
+                summary(ToolView::Reduce, &record),
+                if effect == "noop" {
+                    "Made no change"
+                } else {
+                    "Stamped items"
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_self_and_before_cut_are_independent() {
+        let mut session = session([
+            text(1, "summarized"),
+            text(2, "queued"),
+            entry(
+                3,
+                3,
+                Role::Assistant,
+                PartBody::Tool(ToolPart::new(
+                    "call",
+                    "ctx_reduce",
+                    json!({}),
+                    ToolStatus::Completed,
+                )),
+            ),
+        ]);
+        session.cut = Some(1);
+        let (reply, record, detail) = call(
+            &mut session,
+            &Runner::default(),
+            ToolView::Reduce,
+            json!({"drop":"1-3"}),
+        )
+        .await;
+        assert_eq!(reply, "1 tag stamped.\nSkipped (already summarized): §1§.");
+        assert_eq!(
+            record,
+            json!({"durationMs":12,"outcome":"partial","action":"drop","effect":"applied","count":1,"ranges":"2","selfCount":1,"skipped":1,"skipReasons":"before_cut"})
+        );
+        assert_eq!(
+            detail.unwrap()["skipped"],
+            json!([{"range":"1","reason":"before_cut"}])
+        );
+        assert_eq!(session.queued, BTreeSet::from([("m2".into(), "p".into())]));
+
+        let (reply, record, _) = call(
+            &mut session,
+            &Runner::default(),
+            ToolView::Reduce,
+            json!({"drop":"3"}),
+        )
+        .await;
+        assert_eq!(
+            reply,
+            "Nothing stamped: ctx_reduce calls are cleaned up automatically."
+        );
+        assert_eq!(
+            record,
+            json!({"durationMs":12,"outcome":"success","selfCount":1})
+        );
+        assert_eq!(summary(ToolView::Reduce, &record), "Requested stamping");
+    }
+
+    #[tokio::test]
+    async fn protected_skips_keep_their_exact_replies_and_route_neutrally() {
+        use cortexkit_role_compaction::read::HostFrame;
+        use cortexkit_role_llm_runner::attribution::host_frames::{
+            CLAUDE_CODE_MID_TURN, CLAUDE_CODE_MID_TURN_HEAD, CLAUDE_CODE_MID_TURN_TAIL,
+        };
+        let mut file = entry(
+            2,
+            2,
+            Role::User,
+            PartBody::File(FileMedia::inline("text/plain", Some(10_000))),
+        );
+        file.parts.push(Part::new(
+            "words",
+            PartBody::Text {
+                text: format!(
+                    "{CLAUDE_CODE_MID_TURN_HEAD}Protected words{CLAUDE_CODE_MID_TURN_TAIL}"
+                )
+                .into(),
+            },
+        ));
+        let file = file
+            .with_host_frame(
+                HostFrame::new(
+                    "words",
+                    CLAUDE_CODE_MID_TURN,
+                    CLAUDE_CODE_MID_TURN_HEAD.len() as u32,
+                    CLAUDE_CODE_MID_TURN_TAIL.len() as u32,
+                ),
+                true,
+            )
+            .unwrap();
+        let mut session = session([
+            text(1, "kept").with_notice(NoticeOrigin::new("core").with_keep(true)),
+            file,
+            text(3, " \n"),
+        ]);
+        let (reply, record, _) = call(
+            &mut session,
+            &Runner::default(),
+            ToolView::Reduce,
+            json!({"drop":"1-3"}),
+        )
+        .await;
+        assert_eq!(reply, "Skipped: §1§ is a kept notice from the person; §2§ is a file in a protected message; §3§ is provider framing, nothing to reclaim.");
+        assert_eq!(
+            record,
+            json!({"durationMs":12,"outcome":"success","skipped":3,"skipReasons":["protected_notice","protected_file","provider_framing"]})
+        );
+        assert_eq!(summary(ToolView::Reduce, &record), "Requested stamping");
+        assert!(session.queued.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ok_errors_preserve_reply_bytes_without_any_success_facts() {
+        let mut session = session([text(1, "before cut")]);
+        session.cut = Some(1);
+        const MISSING: &str = "Error: 'drop' must be provided as a string of tag numbers, for example {\"drop\": \"3-5,8\"}.";
+        const REFUSED: &str = "Error: §99§ can't be addressed by tag number: that part of the history no longer has tag numbers the runner can establish. Read it by message instead: ctx_expand message=<ordinal>, or a start/end range.";
+        for (input, refuse, expected) in [
+            (json!({}), false, MISSING),
+            (json!({"drop":""}), false, MISSING),
+            (
+                json!({"drop":"3-1"}),
+                false,
+                "Error: Invalid range syntax. Invalid range \"3-1\": start (3) must be <= end (1)",
+            ),
+            (
+                json!({"drop":"2"}),
+                false,
+                "Error: Unknown tag(s) §2§. Check available tags in conversation.",
+            ),
+            (
+                json!({"drop":"1"}),
+                false,
+                "Error: Conflicting operations — §1§ is from before compaction.",
+            ),
+            (json!({"drop":"99"}), true, REFUSED),
+            (json!({"drop":"99"}), false, REFUSED),
+        ] {
+            let (reply, record, detail) =
+                call(&mut session, &Runner { refuse }, ToolView::Reduce, input).await;
+            assert_eq!(reply.as_bytes(), expected.as_bytes());
+            assert_eq!(
+                record,
+                json!({"durationMs":12,"outcome":"error","effect":"none"})
+            );
+            assert_eq!(summary(ToolView::Reduce, &record), "Requested stamping");
+            assert!(detail.is_none());
+            assert!(session.queued.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_selection_keep_is_applied_and_count_is_absent() {
+        let mut session = session([]);
+        let (reply, record, detail) = call(
+            &mut session,
+            &Runner::default(),
+            ToolView::Keep,
+            json!({"tags":"2,3","note":"continue the task"}),
+        )
+        .await;
+        assert_eq!(reply, "Keeping only your task and the newest items. Messages from the person also stay. Everything else before this call is removed before your next step. Not found: §2§, §3§.");
+        assert_eq!(
+            record,
+            json!({"durationMs":12,"outcome":"success","action":"keep","effect":"applied","notFound":2})
+        );
+        assert_eq!(detail, Some(json!({"notFound":["2-3"]})));
+        assert_eq!(session.pending_keep, Some(BTreeSet::new()));
+    }
+
+    #[tokio::test]
+    async fn middle_cut_keeps_only_complete_skips_and_preserves_stamp_count() {
+        let tags = 1_000_000_000..=1_000_000_998;
+        let mut session = session(std::iter::once(text(1, "queue me")).chain(
+            tags.clone().enumerate().map(|(i, tag)| {
+                entry(
+                    i as u64 + 2,
+                    tag,
+                    Role::Assistant,
+                    PartBody::Text { text: " ".into() },
+                )
+            }),
+        ));
+        let (reply, record, detail) = call(
+            &mut session,
+            &Runner::default(),
+            ToolView::Reduce,
+            json!({"drop":"1,1000000000-1000000998"}),
+        )
+        .await;
+        let visible: Vec<_> = tags
+            .filter(|tag| {
+                reply.contains(&format!("§{tag}§ is provider framing, nothing to reclaim"))
+            })
+            .map(|tag| json!({"range":tag.to_string(),"reason":"provider_framing"}))
+            .collect();
+        assert!(reply.starts_with("1 tag stamped. Skipped: §1000000000§"));
+        assert!(reply.ends_with("§1000000998§ is provider framing, nothing to reclaim."));
+        assert!(reply.contains("bytes omitted here to fit the tool result limit"));
+        assert!(visible.len() < 999);
+        assert_eq!(record["outcome"], "partial");
+        assert_eq!(record["count"], 1);
+        assert_eq!(record["skipped"], visible.len());
+        assert_eq!(detail.unwrap()["skipped"], json!(visible));
+    }
 }
