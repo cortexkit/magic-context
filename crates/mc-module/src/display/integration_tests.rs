@@ -13,6 +13,9 @@ use crate::{
     store::{Durable, SetupScope, Store},
 };
 
+#[path = "conformance_tests.rs"]
+mod conformance;
+
 const RUNNER: &str = "fixture-runner";
 const CHAT: &str = "fixture-chat";
 const HOST: &str = "fixture-host";
@@ -173,6 +176,18 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::configured(
+            |_, _, _, _| {},
+            |_, _| {},
+            |_| crate::pass::Settings::default().into(),
+        )
+    }
+
+    fn configured(
+        seed: impl FnOnce(&ContextDb, &Store, &SessionRef, &mut Durable),
+        runner: impl FnOnce(&mut SubcRunnerClient, &SessionRef),
+        config: impl FnOnce(&std::path::Path) -> crate::config::Config,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_str().unwrap().to_owned();
         let db_path = dir.path().join("context.db");
@@ -190,24 +205,21 @@ impl Fixture {
         let (expected, load) =
             crate::memory_profile::project::prepare(ContextAnswer::Answer(context), Some(PROJECT));
         assert!(load.is_none());
-        store
-            .save(
-                &key,
-                &Durable {
-                    preset: Some("head".into()),
-                    setup_scope: Some(SetupScope {
-                        project: Some(Project {
-                            id: PROJECT.into(),
-                            root: root.clone(),
-                        }),
-                        workdir: Some(root),
-                        agent_id: None,
-                    }),
-                    ..Durable::default()
-                },
-            )
-            .unwrap();
+        let mut durable = Durable {
+            preset: Some(crate::catalog::Preset::Head.as_str().into()),
+            setup_scope: Some(SetupScope {
+                project: Some(Project {
+                    id: PROJECT.into(),
+                    root: root.clone(),
+                }),
+                workdir: Some(root),
+                agent_id: None,
+            }),
+            ..Durable::default()
+        };
         store.keep_memory_context(&key, expected);
+        seed(&db, &store, &key, &mut durable);
+        store.save(&key, &durable).unwrap();
         let note_id = db
             .add_session_note(
                 &NoteScope {
@@ -228,9 +240,10 @@ impl Fixture {
             Arc::new(ChildScopes::new(crate::MODULE_ID)),
         );
         client.test_entorhinal = Some(entorhinal);
+        runner(&mut client, &key);
         let handler = Handler::new(Module::new(
             client,
-            crate::pass::Settings::default(),
+            config(dir.path()),
             Some(db),
             Some(store),
         ));
@@ -659,13 +672,22 @@ fn description() -> Value {
 
 async fn record(events: &mut mpsc::UnboundedReceiver<Event>, key: &str, schema: &str) -> Value {
     assert!(describe(events).await.respond(Some(description())).await);
+    write(events, key, schema, "record").await
+}
+
+async fn write(
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    key: &str,
+    schema: &str,
+    kind: &str,
+) -> Value {
     catalog(events, vec![provider(SERVER, SPAWN)]).await;
     let Event::Call(write) = next_event(events).await else {
         panic!("expected a pinned display.write")
     };
     assert_eq!(write.json["name"], "display.write");
     assert_eq!(write.json["arguments"]["call_key"], key);
-    assert_eq!(write.json["arguments"]["kind"], "record");
+    assert_eq!(write.json["arguments"]["kind"], kind);
     assert_eq!(write.json["arguments"]["runner"], json!(principal(RUNNER)));
     assert_eq!(write.json["arguments"]["schema_pin"], schema);
     let body = write.json["arguments"]["body"].clone();

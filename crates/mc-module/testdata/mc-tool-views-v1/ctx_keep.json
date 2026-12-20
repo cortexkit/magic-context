@@ -1,0 +1,204 @@
+{
+  "variants": [
+    {
+      "green": {
+        "call": {
+          "arguments": {
+            "note": "Keep the fictional menu draft.",
+            "tags": "3,5,6,20"
+          },
+          "call_key": "fixture-green",
+          "name": "ctx_keep",
+          "schema_pin": "tp1:ctx_keep:561806892f006137c79069467e315c4c979b416c7e6d0392088039ea809fde70:1"
+        },
+        "view": {
+          "call": {
+            "finishedAtMs": null,
+            "isError": false,
+            "outputBytes": 39,
+            "phase": "answered",
+            "startedAtMs": null,
+            "unanswered": null
+          },
+          "completion": null,
+          "detail": {
+            "notFound": [
+              "20"
+            ],
+            "overLimit": [
+              "6"
+            ],
+            "ranges": [
+              "3",
+              "5"
+            ]
+          },
+          "live": null,
+          "media": [],
+          "output": "Marked 2 tags to keep.\nSkipped: 2 tags.",
+          "reads": null,
+          "record": {
+            "action": "keep",
+            "count": 2,
+            "durationMs": 12,
+            "effect": "applied",
+            "notFound": 1,
+            "outcome": "partial",
+            "overLimit": 1,
+            "ranges": [
+              "3",
+              "5"
+            ]
+          },
+          "start": null
+        }
+      },
+      "legacy": {
+        "call": {
+          "arguments": {
+            "note": "Keep the fictional menu draft.",
+            "tags": "3,5,6,20"
+          },
+          "name": "ctx_keep"
+        },
+        "view": {
+          "call": {
+            "finishedAtMs": null,
+            "isError": false,
+            "outputBytes": 39,
+            "phase": "answered",
+            "startedAtMs": null,
+            "unanswered": null
+          },
+          "completion": null,
+          "detail": null,
+          "live": null,
+          "media": [],
+          "output": "Marked 2 tags to keep.\nSkipped: 2 tags.",
+          "reads": null,
+          "record": null,
+          "start": null
+        }
+      },
+      "manifest": {
+        "reads": [],
+        "record_schema": {
+          "fields": {
+            "action": "code",
+            "count": "integer",
+            "effect": "code",
+            "label": "label",
+            "notFound": "integer",
+            "overLimit": "integer",
+            "ranges": "id"
+          },
+          "name": "mc_ctx_keep",
+          "revision": 1
+        },
+        "summary": [
+          {
+            "kind": "housekeeping",
+            "now": "Checking for changes",
+            "verb": "Made no change",
+            "when": {
+              "field": "effect",
+              "is": "noop"
+            }
+          },
+          {
+            "kind": "housekeeping",
+            "now": "Reusing a result",
+            "verb": "Reused a result",
+            "when": {
+              "field": "effect",
+              "is": "replayed"
+            }
+          },
+          {
+            "kind": "housekeeping",
+            "now": "Keeping context",
+            "verb": "Kept context",
+            "when": {
+              "field": "action",
+              "is": "keep"
+            }
+          },
+          {
+            "kind": "housekeeping",
+            "now": "Requesting context retention",
+            "verb": "Requested context retention"
+          }
+        ],
+        "template": {
+          "row": {
+            "catalog": {
+              "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+              "version": "1.1"
+            },
+            "executionDialect": "1.0",
+            "profile": "tool_row",
+            "reads": [],
+            "schema": "occipital.template/1",
+            "source": "export const failed = view.call.isError == true || view.record.outcome == \"error\"\nexport const count = view.record.count ?? 0\nexport const label = Text((view.record == null ? view.start.label : view.record.label) ?? \"\")\nexport const labelSegment = label == \"\" ? \"\" : \" · \" + label\nexport const verb = failed ? \"Requested context retention\" : view.call.phase == \"running\" ? \"Requesting context retention\" : view.call.phase != \"answered\" ? \"Requested context retention\" : view.record.effect == \"noop\" ? (\"Made no change\") : view.record.effect == \"replayed\" ? (\"Reused a result\") : view.record.action == \"keep\" ? (count == 0 ? \"Kept context\" : \"Kept \" + Text(count) + (count == 1 ? \" item\" : \" items\")) : \"Requested context retention\"\nexport const skipped = (view.record.notFound ?? 0) + (view.record.overLimit ?? 0)\nexport const segments = skipped > 0 ? \" · \" + Text(skipped) + \" skipped\" : \"\"\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"stamp\" title={verb + segments} failed={failed} />\n</Slot>\n"
+          }
+        },
+        "template_revision": 1,
+        "tool": {
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "note": {
+                "description": "A few lines on where you are and what comes next.",
+                "type": "string"
+              },
+              "tags": {
+                "description": "Tag IDs to keep, most important first: \"12,3-5\".",
+                "type": "string"
+              }
+            },
+            "required": [
+              "tags",
+              "note"
+            ],
+            "type": "object"
+          },
+          "name": "ctx_keep",
+          "semantics": 1
+        }
+      },
+      "red": {
+        "call": {
+          "arguments": {
+            "note": "Keep the fictional menu draft.",
+            "tags": "3,5,6,20"
+          },
+          "call_key": "fixture-red",
+          "name": "ctx_keep",
+          "schema_pin": "tp1:ctx_keep:561806892f006137c79069467e315c4c979b416c7e6d0392088039ea809fde70:1"
+        },
+        "view": {
+          "call": {
+            "finishedAtMs": null,
+            "isError": true,
+            "outputBytes": 13,
+            "phase": "answered",
+            "startedAtMs": null,
+            "unanswered": null
+          },
+          "completion": null,
+          "detail": null,
+          "live": null,
+          "media": [],
+          "output": "Invalid tags.",
+          "reads": null,
+          "record": {
+            "durationMs": 12,
+            "effect": "none",
+            "outcome": "error"
+          },
+          "start": null
+        }
+      }
+    }
+  ]
+}

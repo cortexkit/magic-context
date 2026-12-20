@@ -1,0 +1,344 @@
+{
+  "variants": [
+    {
+      "green": {
+        "call": {
+          "arguments": {
+            "limit": 8,
+            "query": "éclair"
+          },
+          "call_key": "fixture-green",
+          "name": "ctx_search",
+          "schema_pin": "tp1:ctx_search:36ed2de214be00f8a0a281dc7e6bb3da815b9da5c2a233b9c9006f148ee11561:1"
+        },
+        "view": {
+          "call": {
+            "finishedAtMs": null,
+            "isError": false,
+            "outputBytes": 37,
+            "phase": "answered",
+            "startedAtMs": null,
+            "unanswered": null
+          },
+          "completion": null,
+          "detail": {
+            "groups": [
+              {
+                "lines": [
+                  {
+                    "how": "words",
+                    "spans": [
+                      {
+                        "end": 7,
+                        "start": 0
+                      }
+                    ],
+                    "text": "éclair and notes"
+                  }
+                ],
+                "title": "Memory 7"
+              },
+              {
+                "lines": [
+                  {
+                    "text": "A brief menu update"
+                  }
+                ],
+                "title": "Note 9"
+              },
+              {
+                "lines": [
+                  {
+                    "how": "both",
+                    "spans": [
+                      {
+                        "end": 7,
+                        "start": 0
+                      }
+                    ],
+                    "text": "éclair and notes"
+                  }
+                ],
+                "title": "Primer 17"
+              },
+              {
+                "lines": [
+                  {
+                    "text": "A brief menu update"
+                  }
+                ],
+                "title": "Message 120"
+              },
+              {
+                "lines": [
+                  {
+                    "how": "meaning",
+                    "text": "A brief menu update"
+                  }
+                ],
+                "title": "Earlier work"
+              },
+              {
+                "lines": [
+                  {
+                    "how": "words",
+                    "spans": [
+                      {
+                        "end": 7,
+                        "start": 0
+                      }
+                    ],
+                    "text": "éclair and notes"
+                  }
+                ],
+                "title": "Draft menu"
+              }
+            ],
+            "hits": [
+              {
+                "date": "2026-03-04",
+                "locator": {
+                  "id": "7"
+                },
+                "score": 0.75,
+                "source": "memory"
+              },
+              {
+                "date": "2026-03-04",
+                "locator": {
+                  "id": "9"
+                },
+                "score": 0.75,
+                "source": "note"
+              },
+              {
+                "date": "2026-03-04",
+                "locator": {
+                  "id": "17"
+                },
+                "score": 0.75,
+                "source": "primer"
+              },
+              {
+                "date": "2026-03-04",
+                "locator": {
+                  "firstMessage": 120,
+                  "lastMessage": 120
+                },
+                "score": 0.75,
+                "source": "message"
+              },
+              {
+                "date": "2026-03-04",
+                "locator": {
+                  "title": "Earlier work"
+                },
+                "score": 0.75,
+                "source": "chunk"
+              },
+              {
+                "date": "2026-03-04",
+                "locator": {
+                  "hash": "0123456789abcdef0123456789abcdef01234567",
+                  "subject": "Draft menu"
+                },
+                "score": 0.75,
+                "source": "commit"
+              }
+            ]
+          },
+          "live": null,
+          "media": [],
+          "output": "éclair and notes\nA brief menu update",
+          "reads": null,
+          "record": {
+            "action": "ctx_search",
+            "count": 6,
+            "durationMs": 12,
+            "effect": "none",
+            "hiddenVisible": 2,
+            "outcome": "success",
+            "shown": 6,
+            "total": 8
+          },
+          "start": null
+        }
+      },
+      "legacy": {
+        "call": {
+          "arguments": {
+            "limit": 8,
+            "query": "éclair"
+          },
+          "name": "ctx_search"
+        },
+        "view": {
+          "call": {
+            "finishedAtMs": null,
+            "isError": false,
+            "outputBytes": 37,
+            "phase": "answered",
+            "startedAtMs": null,
+            "unanswered": null
+          },
+          "completion": null,
+          "detail": null,
+          "live": null,
+          "media": [],
+          "output": "éclair and notes\nA brief menu update",
+          "reads": null,
+          "record": null,
+          "start": null
+        }
+      },
+      "manifest": {
+        "reads": [],
+        "record_schema": {
+          "fields": {
+            "action": "code",
+            "count": "integer",
+            "effect": "code",
+            "hiddenVisible": "integer",
+            "label": "label",
+            "shown": "integer",
+            "total": "integer"
+          },
+          "name": "mc_ctx_search",
+          "revision": 1
+        },
+        "summary": [
+          {
+            "kind": "read",
+            "now": "Checking for changes",
+            "verb": "Made no change",
+            "when": {
+              "field": "effect",
+              "is": "noop"
+            }
+          },
+          {
+            "kind": "read",
+            "now": "Reusing a result",
+            "verb": "Reused a result",
+            "when": {
+              "field": "effect",
+              "is": "replayed"
+            }
+          },
+          {
+            "kind": "read",
+            "now": "Searching the archive",
+            "verb": "Searched the archive",
+            "when": {
+              "field": "action",
+              "is": "ctx_search"
+            }
+          },
+          {
+            "kind": "read",
+            "now": "Requesting an archive search",
+            "verb": "Requested an archive search"
+          }
+        ],
+        "template": {
+          "page": {
+            "catalog": {
+              "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+              "version": "1.1"
+            },
+            "executionDialect": "1.0",
+            "profile": "tool_page",
+            "reads": [],
+            "schema": "occipital.template/1",
+            "source": "export const textBudget = 262144\nexport const failed = view.call.isError == true || view.record.outcome == \"error\"\nexport const groups = view.detail.groups ?? []\nexport const shown = Count(groups)\nexport const total = view.record.total\nexport const size = Sum(Each(groups, \"group\", Len(group.title) + Len(group.subtitle) + Len(group.open) + Sum(Each(group.lines, \"line\", Len(line.text) + Len(line.how)))))\nexport const showMatches = !failed && view.call.phase == \"answered\" && (view.record.shown ?? 0) > 0 && shown > 0 && shown <= 200 && size <= textBudget\n\n{showMatches ? <Matches groups={groups} shown={shown} total={total} /> : null}\n\n{showMatches && view.detail.truncated == true ? <Hint text=\"Only part of the match detail was kept.\" /> : null}\n\n{!showMatches && !failed && (view.record.shown ?? 0) > 0 ? <Hint text=\"Match detail is unavailable. The stored reply is shown when available.\" /> : null}\n\n{!showMatches ? <Facts>\n<Fact label=\"Requested result limit\" value={input.limit} />\n</Facts> : null}\n\n\n{!showMatches ? (view.output == null\n  ? <Hint text=\"No tool reply is available.\" />\n  : <Fold text={view.output} markdown={false} />) : null}\n"
+          },
+          "row": {
+            "catalog": {
+              "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+              "version": "1.1"
+            },
+            "executionDialect": "1.0",
+            "profile": "tool_row",
+            "reads": [],
+            "schema": "occipital.template/1",
+            "source": "export const failed = view.call.isError == true || view.record.outcome == \"error\"\nexport const count = view.record.count ?? 0\nexport const label = Text((view.record == null ? view.start.label : view.record.label) ?? \"\")\nexport const labelSegment = label == \"\" ? \"\" : \" · \" + label\nexport const verb = failed ? \"Requested an archive search\" : view.call.phase == \"running\" ? \"Requesting an archive search\" : view.call.phase != \"answered\" ? \"Requested an archive search\" : view.record.effect == \"noop\" ? (\"Made no change\") : view.record.effect == \"replayed\" ? (\"Reused a result\") : view.record.action == \"ctx_search\" ? (\"Searched the archive\") : \"Requested an archive search\"\nexport const shown = view.record.shown\nexport const segments = labelSegment + (!failed && view.call.phase == \"answered\" && shown != null ? \" · \" + Text(shown) + (shown == 1 ? \" result\" : \" results\") : \"\")\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"search\" title={verb + segments} failed={failed} />\n</Slot>\n"
+          }
+        },
+        "template_revision": 1,
+        "tool": {
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "from": {
+                "description": "Earliest date, YYYY-MM-DD (inclusive).",
+                "type": "string"
+              },
+              "limit": {
+                "description": "Maximum results (default 10).",
+                "type": "number"
+              },
+              "query": {
+                "description": "A natural-language question carrying the exact terms you expect in the answer.",
+                "type": "string"
+              },
+              "sources": {
+                "description": "Restrict to these sources; omitting it or passing [] searches every source.",
+                "items": {
+                  "enum": [
+                    "memory",
+                    "message",
+                    "git_commit",
+                    "primer",
+                    "note"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "to": {
+                "description": "Latest date, YYYY-MM-DD (inclusive; default open).",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "name": "ctx_search",
+          "semantics": 1
+        }
+      },
+      "red": {
+        "call": {
+          "arguments": {
+            "limit": 8,
+            "query": "éclair"
+          },
+          "call_key": "fixture-red",
+          "name": "ctx_search",
+          "schema_pin": "tp1:ctx_search:36ed2de214be00f8a0a281dc7e6bb3da815b9da5c2a233b9c9006f148ee11561:1"
+        },
+        "view": {
+          "call": {
+            "finishedAtMs": null,
+            "isError": true,
+            "outputBytes": 34,
+            "phase": "answered",
+            "startedAtMs": null,
+            "unanswered": null
+          },
+          "completion": null,
+          "detail": null,
+          "live": null,
+          "media": [],
+          "output": "The archive search is unavailable.",
+          "reads": null,
+          "record": {
+            "durationMs": 12,
+            "effect": "none",
+            "outcome": "error"
+          },
+          "start": null
+        }
+      }
+    }
+  ]
+}
