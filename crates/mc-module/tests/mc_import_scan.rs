@@ -689,6 +689,73 @@ async fn recorded_pages_merge_history_at_both_schemas_without_writes() {
 }
 
 #[tokio::test]
+async fn listing_skips_unrelated_pages_but_import_still_checks_the_whole_store() {
+    use mc_module::import::{
+        check, snapshot,
+        wire::{CheckParams, Refusal as ImportRefusal, Source},
+    };
+    use std::io::{Seek, SeekFrom, Write};
+
+    let stores = Stores::new();
+    let conn = stores.legacy(95);
+    populate_legacy(&conn);
+    conn.execute_batch("CREATE TABLE unrelated(n); INSERT INTO unrelated VALUES(1);")
+        .unwrap();
+    let offset: i64 = conn.query_row(
+        "SELECT (rootpage - 1) * page_size FROM sqlite_schema, pragma_page_size WHERE name='unrelated'",
+        [], |row| row.get(0),
+    ).unwrap();
+    drop(conn);
+    assert!(offset > 0);
+    // Break only the unrelated table. A whole-store check will notice this
+    // page, but the queries for listing chats have no reason to visit it.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stores.old)
+        .unwrap();
+    file.seek(SeekFrom::Start(offset as u64)).unwrap();
+    file.write_all(&[0]).unwrap();
+    drop(file);
+    let before = std::fs::read(&stores.old).unwrap();
+    let no_sidecars = || {
+        for suffix in ["db-wal", "db-shm", "db-journal"] {
+            assert!(!stores.old.with_extension(suffix).exists());
+        }
+    };
+    no_sidecars();
+    let listing = Recorded::listings();
+    let first = stores.page(&listing, None, Some(2)).await;
+    assert_eq!(first.store.state, StoreState::Plugin);
+    assert_eq!(sessions(&first), ["oc-new", "omp-chat"]);
+    let second = stores.page(&listing, first.next, Some(2)).await;
+    assert_eq!(
+        chat(&second, "mixed").history.as_ref().unwrap().summaries,
+        2
+    );
+    no_sidecars();
+
+    let params = CheckParams {
+        import_id: "test-import".into(),
+        source: Source {
+            harness: "opencode2".into(),
+            session: "mixed".into(),
+        },
+        project_id: None,
+        agent_id: None,
+    };
+    let refused = check::check(params, &stores.old, stores.module.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "busy");
+    assert!(matches!(
+        snapshot::take(&stores.old, &stores.module),
+        Err(ImportRefusal::Busy { .. })
+    ));
+    assert_eq!(std::fs::read(&stores.old).unwrap(), before);
+    no_sidecars();
+}
+
+#[tokio::test]
 async fn opencode1_chat_proof_is_recomputed_for_each_page() {
     let stores = Stores::new();
     let legacy = stores.legacy(95);

@@ -48,6 +48,28 @@ impl<T> OldStoreRead<T> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Busy;
 
+enum ReadPurpose {
+    Listing,
+    Import,
+}
+
+/// A page of chat names and counts is a preview, not permission to import.
+/// Keep the schema and concurrent-writer checks, but don't walk every page of
+/// the old database for each page of the listing.
+pub(super) fn read_listing<T>(
+    old_store_path: &Path,
+    module_store: &ContextDb,
+    mut read: impl FnMut(&Connection) -> T,
+) -> Result<OldStoreRead<T>, Busy> {
+    read_with(
+        old_store_path,
+        module_store,
+        2,
+        ReadPurpose::Listing,
+        |conn, _| read(conn),
+    )
+}
+
 /// Read from the supplied old-store path, normally selected by
 /// [`crate::storage_paths::old_context_db_path`]. The module's file name is
 /// taken from its open handle; a missing split never opens the old store.
@@ -66,7 +88,13 @@ pub fn read<T>(
     module_store: &ContextDb,
     mut read: impl FnMut(&Connection) -> T,
 ) -> Result<OldStoreRead<T>, Busy> {
-    read_with(old_store_path, module_store, 2, |conn, _| read(conn))
+    read_with(
+        old_store_path,
+        module_store,
+        2,
+        ReadPurpose::Import,
+        |conn, _| read(conn),
+    )
 }
 
 /// A snapshot must not be copied twice just because a writer raced the
@@ -77,15 +105,20 @@ pub(super) fn read_once<T>(
     read: impl FnOnce(&Connection, &Path) -> T,
 ) -> Result<OldStoreRead<T>, Busy> {
     let mut read = Some(read);
-    read_with(old_store_path, module_store, 1, |conn, path| {
-        read.take().expect("only one read attempt")(conn, path)
-    })
+    read_with(
+        old_store_path,
+        module_store,
+        1,
+        ReadPurpose::Import,
+        |conn, path| read.take().expect("only one read attempt")(conn, path),
+    )
 }
 
 fn read_with<T>(
     old_store_path: &Path,
     module_store: &ContextDb,
     attempts: usize,
+    purpose: ReadPurpose,
     mut read: impl FnMut(&Connection, &Path) -> T,
 ) -> Result<OldStoreRead<T>, Busy> {
     let module_path = match module_store.with_connection(|conn| module_path(conn)) {
@@ -103,7 +136,9 @@ fn read_with<T>(
         old_store_path,
         attempts,
         |conn| read_plugin(conn, &mut |conn| read(conn, &module_path)),
-        |result| matches!(result, OldStoreRead::Plugin { .. }),
+        |result| {
+            matches!(purpose, ReadPurpose::Import) && matches!(result, OldStoreRead::Plugin { .. })
+        },
     ) {
         Ok(result) => Ok(result),
         Err(ReadError::Missing) => Ok(OldStoreRead::None),

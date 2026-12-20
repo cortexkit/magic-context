@@ -359,7 +359,7 @@ fn merge(
     // store or named one that read cleanly.
     let opencode_count_proven = opencode.is_some();
     let opencode = opencode.unwrap_or_default();
-    let old = old_store::read(old_store_path, module, |conn| {
+    let old = old_store::read_listing(old_store_path, module, |conn| {
         let subagents = proven_subagents(conn)?;
         let page = select(&providers, &positions, limit, &subagents, &opencode);
         let history = page
