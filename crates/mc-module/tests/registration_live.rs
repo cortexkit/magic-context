@@ -465,7 +465,8 @@ impl Fixture {
         fixture
     }
 
-    /// Wait until the daemon lists ck-mc, then check which path it used.
+    /// Wait for a ready registration, then check which path it used. A
+    /// configured module id alone is not evidence that HELLO has arrived.
     async fn await_registration(&self, registration_channel: bool) {
         let phone_contract: Value = serde_json::from_str(include_str!(
             "../testdata/phone-declaration-magic-context.json"
@@ -475,6 +476,7 @@ impl Fixture {
         let manifest = mc_module::transport::offline_manifest_for(PROVIDER, false);
         expected_declarations["claustrum"] =
             Value::Object(manifest.provider_declarations.unwrap()["claustrum"].clone());
+        let mut last_state = None;
         let entry = timeout(HANG_GUARD, async {
             loop {
                 let mut probe = connect(&self.connection).await;
@@ -486,22 +488,31 @@ impl Fixture {
                     },
                 )
                 .await;
+                assert_eq!(
+                    catalog.header.ty,
+                    FrameType::Response,
+                    "catalog.list failed"
+                );
                 let body: Value = serde_json::from_slice(&catalog.body).unwrap();
                 if let Some(entry) = body["modules"].as_array().and_then(|modules| {
                     modules
                         .iter()
                         .find(|module| module["module_id"] == PROVIDER)
                 }) {
-                    break entry.clone();
+                    if entry["ready"] == true {
+                        break entry.clone();
+                    }
+                    last_state = Some((entry["state"].clone(), entry["not_ready"].clone()));
                 }
                 sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("supervised ck-mc registers");
+        .unwrap_or_else(|_| panic!("ck-mc never became ready; last catalog state: {last_state:?}"));
         assert_eq!(
             entry["hosts_third_party_code"], phone_contract["hosts_third_party_code"],
-            "the daemon recorded the module's third-party-code flag"
+            "the daemon recorded the module's third-party-code flag; state={}, nonce_verified={}, previous={last_state:?}",
+            entry["state"], entry["nonce_verified"]
         );
         for field in ["requested_declarations", "effective_declarations"] {
             assert_eq!(
