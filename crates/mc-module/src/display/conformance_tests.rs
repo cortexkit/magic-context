@@ -208,6 +208,45 @@ fn files_config(dir: &std::path::Path, value: Value) -> Config {
 }
 
 #[tokio::test]
+async fn catalog_negotiated_direct_call_reaches_the_display() {
+    use cortexkit_role_tool_provider::catalog::{session_capabilities::CALL_KEY, CatalogAnswer};
+
+    let Fixture {
+        _dir,
+        handler,
+        mut events,
+        note_id,
+    } = Fixture::new();
+    let mut harness = ModuleHarness::start(|_| handler, []).await;
+    let route = project_direct(&mut harness, &_dir).await;
+    let args = json!({"preset":catalog::Preset::Head.as_str(),"params":{"compacting":true}});
+    let catalog: CatalogAnswer = serde_json::from_value(result(
+        &request(
+            &mut harness,
+            route,
+            named(cortexkit_role_tool_provider::ops::TOOL_CATALOG, args),
+        )
+        .await,
+    ))
+    .unwrap();
+    let note = catalog.tools.iter().find(|t| t.name == "ctx_note").unwrap();
+    let pin = note.schema_pin().encode().unwrap();
+    // Model Runner sends this field only if the catalog requested it when the run started.
+    let key = catalog.declares(CALL_KEY).then_some("catalog-note");
+    let input = json!({"action":"read","content":"","note_ids":[]});
+    let call = pinned(&note.name, input, key, &pin);
+    let reply = request(&mut harness, route, serde_json::to_vec(&call).unwrap()).await;
+    assert!(text(&result(&reply)).contains("A current session note."));
+    let key =
+        key.expect("the note succeeded, but Model Runner had no declaration to send a call key");
+    let body = record(&mut events, key, &pin).await;
+    assert_eq!(body["readIds"], note_id);
+    let detail = write(&mut events, key, &pin, "detail").await;
+    assert_eq!(detail["items"][0]["id"], note_id);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn keeper_merge_acceptance_names_only_the_printed_source_at_the_wire_boundary() {
     use crate::dreamer::tasks::keeper::proposals::accept_call;
 

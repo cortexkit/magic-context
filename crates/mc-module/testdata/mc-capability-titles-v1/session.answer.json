@@ -1,13 +1,16 @@
 {
+  "capabilities": {
+    "call_key": true
+  },
   "capability_guides": {
     "magic-context:context.keep/v1": {
       "summary": "Lets a chat that has run out of room name what it still needs, so the rest can leave.",
       "title": "Choose what to keep"
     }
   },
-  "catalog_digest": "69f73630a10d92be1ce718cc3ebd10e2e9e7316a54e7672b51664f35799d0b23",
+  "catalog_digest": "4c3b198a2b8ea810b5cacc33d980ec82ac236248e8d4edf132844efda8079b6e",
   "composition_digest": "93626f1035e6bd0b835aa43291bcf1ff6bb84e728afe610a6c629b60ab9edb9b",
-  "generation": "69f73630a10d92be1ce718cc3ebd10e2e9e7316a54e7672b51664f35799d0b23",
+  "generation": "4c3b198a2b8ea810b5cacc33d980ec82ac236248e8d4edf132844efda8079b6e",
   "system_text": {
     "composition_digest": "93626f1035e6bd0b835aa43291bcf1ff6bb84e728afe610a6c629b60ab9edb9b",
     "item_digest": "e3a2ce25017096b05a77c075d3182c1f34f4c7f4068baf6daae728bef658cab3",

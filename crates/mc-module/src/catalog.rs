@@ -589,6 +589,15 @@ fn catalog_answer_with_tools(
     if !guides.is_empty() {
         content.insert("capability_guides".into(), json!(guides));
     }
+    // The runner freezes this request when it fetches the catalog. Without
+    // the key, Chat Views cannot join a record to its tool call. Maintenance
+    // tools have no display records, even when the lab supplies definitions.
+    if lab.is_none() && !tools.is_empty() {
+        content.insert(
+            "capabilities".into(),
+            json!({(catalog::session_capabilities::CALL_KEY): true}),
+        );
+    }
     content.insert("tools".to_string(), Value::Array(tools));
     if config.user_commands && compacting && preset == Preset::Head {
         let declared = catalog::CatalogAnswer::new("", "").with_user_commands(vec![

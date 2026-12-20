@@ -27,6 +27,7 @@ fn session_catalog_guidance_matches_the_model_facing_tools() {
         "system_text": {"preset": "session", "params": {}}
     });
     let full = answer(&request);
+    assert_eq!(full["capabilities"], json!({"call_key":true}));
     assert_eq!(
         full["system_text"]["tool_names"],
         json!(["ctx_expand", "ctx_keep", "ctx_reduce"])
@@ -210,7 +211,7 @@ fn tools_and_direct_keep_provider_order_and_the_original_entries() {
         assert!(legacy.get(field).is_some(), "{field}");
         assert_eq!(direct[field], legacy[field], "{field}");
     }
-    assert!(legacy.get("capabilities").is_none());
+    assert_eq!(legacy["capabilities"], json!({"call_key":true}));
     assert_eq!(direct.get("capabilities"), legacy.get("capabilities"));
     request["params"]["tools"] = json!(["ctx_note", "ctx_search"]);
     assert_eq!(answer(&request), direct);
@@ -226,6 +227,7 @@ fn tools_and_direct_keep_provider_order_and_the_original_entries() {
     request["params"]["direct"] = json!([]);
     let empty = answer(&request);
     assert_eq!(empty["tools"], json!([]));
+    assert!(empty.get("capabilities").is_none());
     assert_ne!(empty["catalog_digest"], direct["catalog_digest"]);
 }
 
@@ -601,6 +603,7 @@ fn lab_catalog_keeps_frozen_entries_and_task_text() {
     let bytes = lab_answer_bytes(&arguments, &tools).unwrap();
     let answer: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(answer["tools"], json!(tools));
+    assert!(answer.get("capabilities").is_none());
     assert_eq!(answer["system_text"]["tool_names"], json!(["a", "z"]));
     assert_eq!(answer["system_text"]["text"], "Task text may name a.");
 }

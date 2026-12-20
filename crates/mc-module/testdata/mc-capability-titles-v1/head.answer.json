@@ -1,4 +1,7 @@
 {
+  "capabilities": {
+    "call_key": true
+  },
   "capability_guides": {
     "magic-context:archive.search/v1": {
       "summary": "Finds earlier conversation, memories, notes and commits by meaning and by words.",
@@ -21,9 +24,9 @@
       "title": "Session notes"
     }
   },
-  "catalog_digest": "8c42b03e8b804abfae751098e52a04f96d429c4256b726e076d1e6e27e6b0356",
+  "catalog_digest": "259430f5c8d97017500709d2ab7d5c6bbcb7437a3e942259b73916a6038dc4e4",
   "composition_digest": "c7dd640f65180d13af85feec11f66b90b7a184ef351485c4e68c7b974be5cb1c",
-  "generation": "8c42b03e8b804abfae751098e52a04f96d429c4256b726e076d1e6e27e6b0356",
+  "generation": "259430f5c8d97017500709d2ab7d5c6bbcb7437a3e942259b73916a6038dc4e4",
   "system_text": {
     "composition_digest": "c7dd640f65180d13af85feec11f66b90b7a184ef351485c4e68c7b974be5cb1c",
     "item_digest": "d8f6f5d3884833c00c2c9f219a3b9155884cbb7b174847402821c3022a123428",
