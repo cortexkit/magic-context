@@ -187,9 +187,9 @@ fn every_current_pin_checks_and_keeps_its_row_height() {
     for smart in [true, false] {
         config.smart_notes_enabled = smart;
         for surface in ["full", "concise"] {
-            for preset in ["head", "worker"] {
+            for preset in [catalog::Preset::Head, catalog::Preset::Worker] {
                 let answer = catalog::catalog_answer(
-                    &json!({"preset":preset,"params":{"tool_descs":surface,"compacting":true}}),
+                    &json!({"preset":preset.as_str(),"params":{"tool_descs":surface,"compacting":true}}),
                     &config,
                 )
                 .unwrap();

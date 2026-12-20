@@ -7,13 +7,23 @@ use crate::tool_views::{
 };
 use serde_json::json;
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Icon {
+    Stamp,
+    Reader,
+    Search,
+    Memory,
+    Checklist,
+}
+
 pub(super) fn source(tool: ToolView) -> String {
     let icon = match tool {
-        ToolView::Reduce | ToolView::Keep => "stamp",
-        ToolView::Expand => "reader",
-        ToolView::Search => "search",
-        ToolView::Memory => "memory",
-        ToolView::Note => "checklist",
+        ToolView::Reduce | ToolView::Keep => Icon::Stamp,
+        ToolView::Expand => Icon::Reader,
+        ToolView::Search => Icon::Search,
+        ToolView::Memory => Icon::Memory,
+        ToolView::Note => Icon::Checklist,
     };
     let summary = tool.summary();
     let neutral = summary.cases.last().expect("neutral summary case");
@@ -51,9 +61,10 @@ export const verb = failed ? {requested} : view.call.phase == "running" ? {reque
         source,
         r#"
 <Slot width="fill">
-<ToolHeader icon="{icon}" title={{verb + segments}} failed={{failed}} />
+<ToolHeader icon={icon} title={{verb + segments}} failed={{failed}} />
 </Slot>
 "#,
+        icon = json!(icon),
     )
     .expect("write row header");
     source

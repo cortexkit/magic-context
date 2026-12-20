@@ -209,7 +209,7 @@ impl Fixture {
             .setup(
                 route.clone(),
                 SetupRequest::new(
-                    "head",
+                    crate::catalog::Preset::Head.as_str(),
                     ModelRef::new("test", "model"),
                     100_000,
                     1_000,
@@ -243,14 +243,16 @@ fn request(key: &SessionRef, ids: &[i64]) -> Value {
 
 async fn page(module: &Module<Client>, read: Read, key: &SessionRef, ids: &[i64]) -> Value {
     let body = module
-        .read_authorized_view(read, request(key, ids))
+        .read_authorized_view(read, request(key, ids), async { Ok(|| true) })
         .await
         .unwrap();
     serde_json::from_slice(&body).unwrap()
 }
 
 async fn scope_denied(module: &Module<Client>, read: Read, key: &SessionRef, ids: &[i64]) {
-    let result = module.read_authorized_view(read, request(key, ids)).await;
+    let result = module
+        .read_authorized_view(read, request(key, ids), async { Ok(|| true) })
+        .await;
     assert!(
         matches!(result, Err(ReadError::ScopeUnavailable)),
         "{result:?}"
@@ -276,7 +278,9 @@ async fn stable_nonlocal_residence_refuses_the_whole_view() {
     fixture.client.0.lock().unwrap().agent =
         Some(residence("live", "held_elsewhere", Some("other-box"), 7));
     let result = module
-        .read_authorized_view(Read::Notes, request(key, &[id, 99999]))
+        .read_authorized_view(Read::Notes, request(key, &[id, 99999]), async {
+            Ok(|| true)
+        })
         .await;
     assert!(
         matches!(result, Err(ReadError::ScopeUnavailable)),
@@ -341,7 +345,7 @@ async fn unrecognized_or_inconsistent_residence_and_nonlive_agents_refuse_views(
     ] {
         fixture.client.0.lock().unwrap().agent = Some(residence(agent, status, holder, epoch));
         let result = module
-            .read_authorized_view(Read::Notes, request(key, &[id]))
+            .read_authorized_view(Read::Notes, request(key, &[id]), async { Ok(|| true) })
             .await;
         assert!(
             matches!(result, Err(ReadError::ScopeUnavailable)),
@@ -590,7 +594,11 @@ async fn setup_queued_during_authority_check_invalidates_even_an_identical_scope
     let reading = {
         let module = module.clone();
         let arguments = request(&fixture.route.session, &[id]);
-        tokio::spawn(async move { module.read_authorized_view(Read::Notes, arguments).await })
+        tokio::spawn(async move {
+            module
+                .read_authorized_view(Read::Notes, arguments, async { Ok(|| true) })
+                .await
+        })
     };
     tokio::time::timeout(super::DEADLINE, waiting)
         .await

@@ -6,7 +6,8 @@
     "scope-workdir/v1",
     "stop-session/v1",
     "tool-catalog-tools/v1",
-    "tool-catalog-direct/v1"
+    "tool-catalog-direct/v1",
+    "tool-views/v1"
   ],
   "implementation_version": "ck-mc (normalized)",
   "majors": [
@@ -14,7 +15,8 @@
       "ops": [
         "role.describe",
         "tool.catalog",
-        "tool.stop_session"
+        "tool.stop_session",
+        "tool.views"
       ],
       "stability": "alpha",
       "version": "tool-provider/v1"

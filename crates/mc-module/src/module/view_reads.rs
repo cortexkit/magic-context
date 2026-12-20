@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -76,12 +77,48 @@ impl Registry {
 impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// Only call after verifying the display caller on the provider surface.
     /// The call runner below identifies the subject, not the current caller.
-    pub(crate) async fn read_authorized_view(
+    /// `refresh` rechecks display authority and returns a synchronous fence
+    /// to test once the session has been revalidated.
+    pub(crate) async fn read_authorized_view<F, Live>(
         &self,
         read: Read,
         arguments: Value,
-    ) -> Result<Vec<u8>, ReadError> {
-        let request = Request::parse(arguments)?;
+        refresh: F,
+    ) -> Result<Vec<u8>, ReadError>
+    where
+        F: Future<Output = Result<Live, ReadError>>,
+        Live: FnOnce() -> bool,
+    {
+        let started = tokio::time::Instant::now();
+        let pending =
+            tokio::time::timeout(view_reads::DEADLINE, self.prepare_view(read, arguments))
+                .await
+                .map_err(|_| ReadError::ScopeUnavailable)
+                .and_then(|result| result);
+        let remaining = view_reads::DEADLINE.saturating_sub(started.elapsed());
+
+        // Refresh display authority before rechecking the chat, including
+        // for refusals: a stale display provider must not learn page errors.
+        let display_is_live = refresh.await?;
+        let answer = match pending {
+            Ok(recheck) => tokio::time::timeout(remaining, recheck)
+                .await
+                .map_err(|_| ReadError::ScopeUnavailable)
+                .and_then(|result| result),
+            Err(error) => Err(error),
+        };
+        if !display_is_live() {
+            return Err(ReadError::Denied);
+        }
+        answer
+    }
+
+    async fn prepare_view(
+        &self,
+        read: Read,
+        arguments: Value,
+    ) -> Result<impl Future<Output = Result<Vec<u8>, ReadError>> + '_, ReadError> {
+        let mut request = Request::parse(arguments)?;
         let permit = Arc::new(
             self.inner
                 .view_read_slots
@@ -89,26 +126,33 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .try_acquire_owned()
                 .map_err(|_| ReadError::ScopeUnavailable)?,
         );
-        tokio::time::timeout(view_reads::DEADLINE, self.read_view(read, request, &permit))
-            .await
-            .map_err(|_| ReadError::ScopeUnavailable)?
-    }
-
-    async fn read_view(
-        &self,
-        read: Read,
-        mut request: Request,
-        permit: &Arc<OwnedSemaphorePermit>,
-    ) -> Result<Vec<u8>, ReadError> {
         let (context, store) = self.store_paths().ok_or(ReadError::ScopeUnavailable)?;
         let gate = self.inner.journal.gate();
         let mut moves = gate.subscribe_changes();
-        let keys = self.view_keys(&request.session, &store, permit).await?;
+        let keys = self.view_keys(&request.session, &store, &permit).await?;
         let (registry, lead) = self
-            .view_lead(&request, &keys, read, &store, permit)
+            .view_lead(&request, &keys, read, &store, &permit)
             .await?;
-        let verify = || {
-            view_reads::current_scope(
+        let verified = view_reads::current_scope(
+            &self.inner.client,
+            &self.inner.packs,
+            &registry.key,
+            &lead,
+            &self.inner.config,
+            read,
+        )
+        .await?;
+        let key = registry.key.clone();
+        let owned_scope = verified.clone();
+        let ids = std::mem::take(&mut request.ids);
+        let body = view_reads::on_disk(&permit, move || {
+            view_reads::items(&context, read, &key, &owned_scope, ids)
+        })
+        .await?;
+        Ok(async move {
+            // Text and size refusals are both private until the access and
+            // session fences have been checked after the display refresh.
+            let current_scope = view_reads::current_scope(
                 &self.inner.client,
                 &self.inner.packs,
                 &registry.key,
@@ -116,35 +160,26 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 &self.inner.config,
                 read,
             )
-        };
-        let verified = verify().await?;
-        let key = registry.key.clone();
-        let owned_scope = verified.clone();
-        let ids = std::mem::take(&mut request.ids);
-        let body = view_reads::on_disk(permit, move || {
-            view_reads::items(&context, read, &key, &owned_scope, ids)
-        })
-        .await?;
-        // Do not return text (or its size refusal) if any of the authority,
-        // session key or setup fences changed while the page was being read.
-        if !verified.same_access(&verify().await?) {
-            return Err(ReadError::ScopeUnavailable);
-        }
-        let keys = self.view_keys(&request.session, &store, permit).await?;
-        let (current, current_lead) = self
-            .view_lead(&request, &keys, read, &store, permit)
             .await?;
-        if !registry.agrees(&current) || lead != current_lead {
-            return Err(ReadError::ScopeUnavailable);
-        }
+            if !verified.same_access(&current_scope) {
+                return Err(ReadError::ScopeUnavailable);
+            }
+            let keys = self.view_keys(&request.session, &store, &permit).await?;
+            let (current, current_lead) = self
+                .view_lead(&request, &keys, read, &store, &permit)
+                .await?;
+            if !registry.agrees(&current) || lead != current_lead {
+                return Err(ReadError::ScopeUnavailable);
+            }
 
-        let set_up = self.inner.set_up.lock().expect("setup sessions");
-        let workers = self.inner.workers.lock().expect("worker map");
-        let now = registry_for(&request, &keys, read, gate, &set_up, &workers)?;
-        if !current.agrees(&now) || move_changed(&mut moves, &registry.key.session) {
-            return Err(ReadError::ScopeUnavailable);
-        }
-        body
+            let set_up = self.inner.set_up.lock().expect("setup sessions");
+            let workers = self.inner.workers.lock().expect("worker map");
+            let now = registry_for(&request, &keys, read, gate, &set_up, &workers)?;
+            if !current.agrees(&now) || move_changed(&mut moves, &registry.key.session) {
+                return Err(ReadError::ScopeUnavailable);
+            }
+            body
+        })
     }
 
     async fn view_keys(

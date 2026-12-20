@@ -1,7 +1,7 @@
 //! The published kit runs against real bound Handler dispatch, in-process.
 //! The adapter requires each supported case to pass, including the live
 //! `tool-catalog-tools/v1` and `tool-catalog-direct/v1` probes:
-//! user_commands_catalog; role_describe_{shape,cacheable};
+//! user_commands_catalog; role_describe_{shape,cacheable}; tool_views_valid;
 //! catalog_{schemas_flat,schemas_portable,reply_valid,modes_valid,
 //! emits_events_boolean,schema_digest_stable,digest_only,
 //! unknown_preset_refused,listed_presets_served,notice_templates,
@@ -309,6 +309,7 @@ async fn check(preset: &'static str, compacting: bool) {
         "user_commands_catalog",
         "role_describe_shape",
         "role_describe_cacheable",
+        "tool_views_valid",
         "catalog_schemas_flat",
         "catalog_schemas_portable",
         "catalog_reply_valid",

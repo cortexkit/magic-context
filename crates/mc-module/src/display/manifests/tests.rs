@@ -40,9 +40,9 @@ fn every_structural_schema_in_the_current_catalog_has_a_view_but_earlier_pins_do
             let mut config =
                 crate::config::Config::from(crate::pass::Settings::default()).catalog_config(None);
             config.smart_notes_enabled = smart_notes_enabled;
-            for preset in ["head", "worker"] {
+            for preset in [catalog::Preset::Head, catalog::Preset::Worker] {
                 let catalog = catalog::catalog_answer(
-                    &json!({"preset":preset,"params":{"tool_descs":surface,"compacting":true}}),
+                    &json!({"preset":preset.as_str(),"params":{"tool_descs":surface,"compacting":true}}),
                     &config,
                 )
                 .unwrap();

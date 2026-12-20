@@ -273,7 +273,7 @@ async fn cold_project_view_rechecks_its_catalog_pack_without_persisting() {
     .unwrap();
     let before = fixture.catalog_reads();
     let body = cold
-        .read_authorized_view(Read::Memories, request.clone())
+        .read_authorized_view(Read::Memories, request.clone(), async { Ok(|| true) })
         .await
         .unwrap();
     assert_eq!(
@@ -294,7 +294,7 @@ async fn cold_project_view_rechecks_its_catalog_pack_without_persisting() {
     ] {
         fixture.record(pack);
         let result = cold
-            .read_authorized_view(Read::Memories, request.clone())
+            .read_authorized_view(Read::Memories, request.clone(), async { Ok(|| true) })
             .await;
         assert!(
             matches!(result, Err(ReadError::ScopeUnavailable)),

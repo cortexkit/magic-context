@@ -1188,7 +1188,7 @@ mod context_facts_tests {
             agent_id: None,
         };
         let request = SetupRequest::new(
-            "worker",
+            crate::catalog::Preset::Worker.as_str(),
             ModelRef::new("test", "model"),
             100_000,
             1_000,

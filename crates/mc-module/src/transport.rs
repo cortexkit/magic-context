@@ -3825,6 +3825,10 @@ async fn dreamer_tool<F: std::future::Future<Output = Result<String, String>>>(
             return crate::catalog::lab_answer_bytes(&request.arguments, definitions)
                 .map_err(crate::catalog::CatalogError::into_refusal)
         }
+        ops::TOOL_VIEWS => return tool_views_route::views_answer(&request.arguments),
+        name if tool_views_route::named_read(name).is_some() => {
+            return Err(tool_views_route::read_denied())
+        }
         name if discovery => {
             return Err(Refusal::new(
                 codes::UNKNOWN_ROUTE_ROLE,
@@ -3946,16 +3950,9 @@ impl ModuleHandler for Handler {
         }
     }
 
-    async fn on_connection_end(&self, end: subc_client_rs::ConnectionEnd) {
+    async fn on_connection_end(&self, _: subc_client_rs::ConnectionEnd) {
         if let Some(engine) = self.display.get() {
-            if matches!(
-                end,
-                subc_client_rs::ConnectionEnd::Goodbye | subc_client_rs::ConnectionEnd::Closed
-            ) {
-                engine.shutdown();
-            } else {
-                engine.resumed();
-            }
+            engine.shutdown();
         }
     }
     fn request_pools(&self) -> subc_client_rs::RequestPools {

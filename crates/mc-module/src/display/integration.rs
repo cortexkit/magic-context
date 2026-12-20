@@ -63,6 +63,10 @@ pub(super) fn read_denied() -> Refusal {
     error_refusal(ReadError::Denied.into())
 }
 
+pub(super) fn views_answer(arguments: &Value) -> Result<Vec<u8>, Refusal> {
+    manifests::answer(arguments).map_err(error_refusal)
+}
+
 impl Handler {
     pub(super) async fn provider_read(
         &self,
@@ -106,16 +110,18 @@ impl Handler {
             .await
             .filter(&authorized)
             .ok_or_else(read_denied)?;
-        let answer = self.module.read_authorized_view(read, arguments).await;
-        let after = engine
-            .display_provider()
+        self.module
+            .read_authorized_view(read, arguments, async {
+                let after = engine
+                    .display_provider()
+                    .await
+                    .filter(&authorized)
+                    .filter(|after| before.same_generation(after))
+                    .ok_or(ReadError::Denied)?;
+                Ok(move || authorized(&after) && before.same_generation(&after))
+            })
             .await
-            .filter(&authorized)
-            .ok_or_else(read_denied)?;
-        if !before.same_generation(&after) {
-            return Err(read_denied());
-        }
-        answer.map_err(|error| error_refusal(error.into()))
+            .map_err(|error| error_refusal(error.into()))
     }
 
     fn pending_display(
@@ -168,7 +174,7 @@ impl Handler {
         _handle: Option<&subc_client_rs::ModuleHandle>,
     ) -> Option<Result<Vec<u8>, Refusal>> {
         let answer = match call.name.as_str() {
-            TOOL_VIEWS => return Some(manifests::answer(&call.arguments).map_err(error_refusal)),
+            TOOL_VIEWS => return Some(views_answer(&call.arguments)),
             cortexkit_role_tool_provider::ops::ROLE_DESCRIBE => {
                 crate::catalog::role_describe_bytes()
             }

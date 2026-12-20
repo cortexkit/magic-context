@@ -19,6 +19,151 @@ const HOST: &str = "fixture-host";
 const PROJECT: &str = "served-project";
 const SPAWN: u64 = 12;
 
+#[tokio::test]
+async fn review_late_scope_change() {
+    let Fixture {
+        _dir,
+        handler,
+        mut events,
+        note_id,
+    } = Fixture::new();
+    let gate = handler.module.journal().gate().clone();
+    let large_id = handler
+        .module
+        .store_db()
+        .unwrap()
+        .add_session_note(
+            &NoteScope {
+                harness: HOST.into(),
+                session: CHAT.into(),
+                project: Some(PROJECT.into()),
+            },
+            &"a".repeat(256 * 1024),
+            None,
+            1,
+        )
+        .unwrap()
+        .to_string();
+    let mut harness = ModuleHarness::start(|_| handler, []).await;
+    let reader = harness
+        .bind_route(own(
+            route(38, SERVER, MODULE_LEVEL_HARNESS, "display-views", true),
+            SPAWN,
+        ))
+        .await;
+    for (id, hold, release) in [
+        (&note_id, true, false),
+        (&note_id, true, true),
+        (&note_id, false, false),
+        (&large_id, true, true),
+        (&large_id, false, false),
+    ] {
+        let corr = harness
+            .send_request(reader, named("view.notes", read_args(vec![id.clone()])))
+            .await;
+        catalog(&mut events, vec![provider(SERVER, SPAWN)]).await;
+        let Event::Catalog(second) = next_event(&mut events).await else {
+            panic!("expected final check")
+        };
+        if hold {
+            assert!(gate.try_hold_erasing(CHAT));
+        }
+        if release {
+            gate.release_erasing(CHAT);
+        }
+        second.send(Some(vec![provider(SERVER, SPAWN)])).unwrap();
+        let reply = harness.read_reply(reader, corr).await;
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        if hold {
+            assert_eq!(body["code"], "view_scope_unavailable", "returned {body:?}");
+            assert_eq!(reply.header.ty, FrameType::Error);
+        } else if id == &large_id {
+            assert_eq!(body["code"], "view_read_too_large", "returned {body:?}");
+            assert_eq!(reply.header.ty, FrameType::Error);
+        } else {
+            assert_eq!(reply.header.ty, FrameType::Response);
+            assert_eq!(
+                body,
+                json!({"items":[{"id":note_id,"found":true,"text":"A current session note.","facts":{"status":"active"}}]})
+            );
+        }
+        if hold && !release {
+            gate.release_erasing(CHAT);
+        }
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn every_terminal_connection_end_closes_display() {
+    for end in [
+        subc_client_rs::ConnectionEnd::Goodbye,
+        subc_client_rs::ConnectionEnd::Closed,
+        subc_client_rs::ConnectionEnd::Eof,
+        subc_client_rs::ConnectionEnd::Reset,
+    ] {
+        let Fixture {
+            _dir,
+            handler,
+            mut events,
+            ..
+        } = Fixture::new();
+        let bind = own(
+            route(38, SERVER, MODULE_LEVEL_HARNESS, "display-views", true),
+            SPAWN,
+        );
+        handler.on_bind(&bind).await;
+        handler.on_bound(&bind.handle).await;
+        let engine = handler.display.get().unwrap();
+        let lease = engine.route(bind.handle).unwrap();
+        handler.on_connection_end(end).await;
+        assert!(!lease.is_live());
+        assert!(engine.display_provider().await.is_none());
+        assert!(
+            events.try_recv().is_err(),
+            "terminal {end:?} must not start discovery"
+        );
+    }
+}
+
+#[tokio::test]
+async fn review_helper_discovery() {
+    let pin = pin("ctx_expand", false);
+    for discovery in [true, false] {
+        for pins in [json!([]), json!([pin, "future-pin"])] {
+            let args = json!({"pins":pins});
+            let reply = helper_request(named(TOOL_VIEWS, args.clone()), discovery)
+                .await
+                .unwrap();
+            let expected = crate::display::manifests::answer(&args).unwrap();
+            assert_eq!(reply, expected);
+            if pins.as_array().unwrap().is_empty() {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&reply).unwrap(),
+                    json!({"views":{}})
+                );
+            }
+        }
+        for op in ["view.memories", "view.notes"] {
+            let refused = helper_request(named(op, read_args(vec!["1".into()])), discovery)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, "display_read_denied");
+        }
+    }
+}
+
+async fn helper_request(bytes: Vec<u8>, discovery: bool) -> Result<Vec<u8>, Refusal> {
+    dreamer_tool(
+        &bytes,
+        &[],
+        discovery,
+        || panic!("counted discovery as a tool"),
+        |_, _| async { panic!("executed tool") },
+    )
+    .await
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
     handler: Handler,
