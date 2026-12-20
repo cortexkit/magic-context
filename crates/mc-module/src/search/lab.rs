@@ -1921,7 +1921,6 @@ fn lexical_summaries(
             score,
             match_type: "lexical",
             snippet,
-            #[cfg(test)]
             date: None,
         });
         hits.sort_by(|a, b| {

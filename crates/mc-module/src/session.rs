@@ -919,7 +919,6 @@ fn same(applied: &AppliedView, view: &View) -> bool {
 /// module keeps of the session.
 pub(crate) struct QuietCarry(Box<Session>);
 
-#[cfg(test)]
 impl Session {
     pub(crate) fn view_read_lead(&self) -> Option<crate::view_reads::Lead> {
         let scope = self.setup_scope.as_ref()?;
@@ -942,7 +941,6 @@ impl Session {
 }
 
 impl QuietCarry {
-    #[cfg(test)]
     pub(crate) fn view_read_lead(&self) -> Option<crate::view_reads::Lead> {
         self.0.view_read_lead()
     }

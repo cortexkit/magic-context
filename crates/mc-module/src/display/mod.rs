@@ -3,16 +3,17 @@
 
 mod budget;
 mod discovery;
+pub(crate) mod manifests;
 mod routes;
 mod sender;
 mod wire;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::sync::{
     atomic::{AtomicU8, Ordering},
-    Arc,
+    Arc, OnceLock,
 };
 
 use cortexkit_role_tool_display::{DisplayKind, DisplayWrite};
@@ -86,6 +87,13 @@ impl Engine {
 
     pub(crate) fn resumed(&self) {
         self.routes.invalidate();
+        self.discovery.invalidate();
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.discovery.close();
+        self.routes.invalidate();
+        self.sender.abort();
     }
 
     pub(crate) fn route(&self, handle: RouteHandle) -> Option<RouteLease> {
@@ -105,7 +113,6 @@ impl Engine {
         route: RouteHandle,
         identity: CallIdentity,
         tool: ToolView,
-        start: Option<ExpandSelector>,
         cancelled: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Option<Call> {
         let route = self.route(route)?;
@@ -113,25 +120,15 @@ impl Engine {
         if cancelled() {
             return None;
         }
-        // The only permitted start here is the typed expansion selector.
-        // No empty search start or caller text can enter the queue.
-        let start = (tool == ToolView::Expand)
-            .then_some(start)
-            .flatten()
-            .and_then(object)
-            .filter(|body| !body.is_empty());
         let state = Arc::new(CallState {
             route,
             identity,
             tool,
-            start,
+            start: OnceLock::new(),
             generation,
             phase: AtomicU8::new(Phase::Running as u8),
             cancelled: Box::new(cancelled),
         });
-        if state.start.is_some() {
-            let _ = self.queue.try_send(Work::Start(Arc::clone(&state)));
-        }
         Some(Call {
             queue: self.queue.downgrade(),
             state: Some(state),
@@ -141,9 +138,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.discovery.close();
-        self.routes.invalidate();
-        self.sender.abort();
+        self.shutdown();
     }
 }
 
@@ -179,7 +174,7 @@ struct CallState {
     generation: Generation,
     identity: CallIdentity,
     tool: ToolView,
-    start: Option<Body>,
+    start: OnceLock<Body>,
     phase: AtomicU8,
     cancelled: Box<dyn Fn() -> bool + Send + Sync>,
 }
@@ -214,6 +209,31 @@ pub(crate) struct Call {
 }
 
 impl Call {
+    /// Attempt a start once, at the first history read. The selector comes
+    /// from that execution, not from separately interpreting the input.
+    pub(crate) fn start(&self, selector: ExpandSelector) {
+        let Some(state) = self
+            .state
+            .as_ref()
+            .filter(|state| state.tool == ToolView::Expand && state.live(true))
+        else {
+            return;
+        };
+        if let Some(body) = object(selector).filter(|body| !body.is_empty()) {
+            if state.start.set(body).is_ok() {
+                if let Some(queue) = self.queue.upgrade() {
+                    let _ = queue.try_send(Work::Start(Arc::clone(state)));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn end(&self) {
+        if let Some(state) = &self.state {
+            state.phase.store(Phase::Finished as u8, Ordering::Release);
+        }
+    }
+
     /// End the running phase even when no record can be enqueued. The sender
     /// only receives owned observations, never a session or store handle.
     pub(crate) fn finish(mut self, facts: Option<FinalFacts>) {
@@ -242,6 +262,21 @@ type EncodeFacts = Box<dyn FnOnce() -> Option<(Body, Option<Body>)> + Send>;
 pub(crate) struct FinalFacts(EncodeFacts);
 
 impl FinalFacts {
+    pub(crate) fn from_collector(facts: crate::tool_facts::Collector, ms: i64) -> Option<Self> {
+        use crate::tool_facts::{context::ContextFacts, items::ItemObservation};
+
+        Some(match (facts.context, facts.items) {
+            (Some(ContextFacts::Reduce(observed)), None) => Self::new(observed.facts, ms),
+            (Some(ContextFacts::Keep(facts)), None) => Self::new(facts, ms),
+            (Some(ContextFacts::Expand(facts)), None) => Self::new(facts, ms),
+            (None, Some(ItemObservation::Memory(action, page))) => {
+                Self::new(page.memory(action), ms)
+            }
+            (None, Some(ItemObservation::Note(action, page))) => Self::new(page.note(action), ms),
+            (None, Some(ItemObservation::Search(facts))) => Self::new(facts, ms),
+            _ => return None,
+        })
+    }
     pub(crate) fn new<A, F, D>(facts: Facts<A, F, D>, duration_ms: i64) -> Self
     where
         A: Serialize + Send + 'static,

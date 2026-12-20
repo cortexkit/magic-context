@@ -130,9 +130,8 @@ pub fn get_memory(conn: &Connection, id: i64) -> rusqlite::Result<Option<MemoryR
 fn get_placed_memory(
     conn: &Connection,
     id: i64,
-    #[cfg(test)] visibility: Option<(&crate::memory_profile::visibility::Reader, &mut bool)>,
+    visibility: Option<(&crate::memory_profile::visibility::Reader, &mut bool)>,
 ) -> rusqlite::Result<Option<MemoryRow>> {
-    #[cfg(test)]
     if let Some((reader, visible)) = visibility {
         return conn.query_row(
             &format!("SELECT {ROW_COLUMNS}, CASE WHEN typeof(sensitive) = 'integer'
@@ -509,7 +508,6 @@ pub struct Receipt {
     pub superseded_ids: Vec<i64>,
 }
 
-#[cfg(test)]
 pub(crate) struct Placement {
     pub(crate) id: i64,
     pub(crate) category: String,
@@ -517,7 +515,6 @@ pub(crate) struct Placement {
     pub(crate) readable: bool,
 }
 
-#[cfg(test)]
 impl Placement {
     pub(crate) fn of(row: &MemoryRow, readable: bool) -> Self {
         Self {
@@ -698,7 +695,6 @@ pub(crate) fn insert_memory(
         session,
         source_type,
         importance,
-        #[cfg(test)]
         None,
     )
 }
@@ -713,7 +709,7 @@ fn insert_placed_memory(
     session: &str,
     source_type: &str,
     importance: Option<i64>,
-    #[cfg(test)] visibility: Option<(&crate::memory_profile::visibility::Reader, &mut bool)>,
+    visibility: Option<(&crate::memory_profile::visibility::Reader, &mut bool)>,
 ) -> rusqlite::Result<MemoryRow> {
     let now = now_ms();
     let profile = new_row.origin_profile.as_ref();
@@ -746,13 +742,7 @@ fn insert_placed_memory(
         ],
     )?;
     let id = tx.last_insert_rowid();
-    get_placed_memory(
-        tx,
-        id,
-        #[cfg(test)]
-        visibility,
-    )?
-    .ok_or(rusqlite::Error::QueryReturnedNoRows)
+    get_placed_memory(tx, id, visibility)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
 /// Who writes: the session and the project its memories belong to.
@@ -874,16 +864,7 @@ pub(crate) fn save_at_as(
     content: &str,
     reader: Option<&crate::memory_profile::visibility::Reader>,
 ) -> rusqlite::Result<Receipt> {
-    save_at_observed(
-        conn,
-        who,
-        level,
-        category,
-        content,
-        reader,
-        #[cfg(test)]
-        None,
-    )
+    save_at_observed(conn, who, level, category, content, reader, None)
 }
 
 pub(crate) fn save_at_observed(
@@ -893,7 +874,7 @@ pub(crate) fn save_at_observed(
     category: &str,
     content: &str,
     reader: Option<&crate::memory_profile::visibility::Reader>,
-    #[cfg(test)] placement: Option<&mut Option<Placement>>,
+    placement: Option<&mut Option<Placement>>,
 ) -> rusqlite::Result<Receipt> {
     let key = decision_key();
     let tx = immediate(conn)?;
@@ -967,7 +948,6 @@ pub(crate) fn save_at_observed(
             return Ok(receipt);
         }
     }
-    #[cfg(test)]
     let mut visible = reader.is_some() && matched.is_some();
     let memory = match &matched {
         Some(memory) => {
@@ -993,7 +973,6 @@ pub(crate) fn save_at_observed(
                 who.session,
                 "agent",
                 Some(50),
-                #[cfg(test)]
                 reader
                     .filter(|_| placement.is_some())
                     .map(|reader| (reader, &mut visible)),
@@ -1017,7 +996,6 @@ pub(crate) fn save_at_observed(
         true,
     )?;
     tx.commit()?;
-    #[cfg(test)]
     if let Some(placement) = placement {
         *placement = Some(Placement::of(&memory, visible && who.owns(&memory)));
     }
@@ -1125,14 +1103,7 @@ pub(crate) fn mutate_as(
     change: &Change,
     reader: Option<&crate::memory_profile::visibility::Reader>,
 ) -> Result<Receipt, MutationError> {
-    mutate_observed(
-        conn,
-        who,
-        change,
-        reader,
-        #[cfg(test)]
-        None,
-    )
+    mutate_observed(conn, who, change, reader, None)
 }
 
 pub(crate) fn mutate_observed(
@@ -1140,7 +1111,7 @@ pub(crate) fn mutate_observed(
     who: &Writer,
     change: &Change,
     reader: Option<&crate::memory_profile::visibility::Reader>,
-    #[cfg(test)] placements: Option<&mut Vec<Placement>>,
+    placements: Option<&mut Vec<Placement>>,
 ) -> Result<Receipt, MutationError> {
     let Change {
         operation,
@@ -1274,7 +1245,6 @@ pub(crate) fn mutate_observed(
         }
     }
     let mut canonical: Option<MemoryRow> = None;
-    #[cfg(test)]
     let mut visible = false;
     let mut superseded_ids = Vec::new();
     match operation {
@@ -1293,7 +1263,6 @@ pub(crate) fn mutate_observed(
             canonical = get_placed_memory(
                 &tx,
                 first.id,
-                #[cfg(test)]
                 reader
                     .filter(|_| placements.is_some())
                     .map(|reader| (reader, &mut visible)),
@@ -1396,7 +1365,6 @@ pub(crate) fn mutate_observed(
             canonical = get_placed_memory(
                 &tx,
                 survivor.id,
-                #[cfg(test)]
                 reader
                     .filter(|_| placements.is_some())
                     .map(|reader| (reader, &mut visible)),
@@ -1451,7 +1419,6 @@ pub(crate) fn mutate_observed(
         params![key, history],
     )?;
     tx.commit()?;
-    #[cfg(test)]
     if let Some(placements) = placements {
         if let Some(canonical) = &canonical {
             placements.push(Placement::of(canonical, visible && who.owns(canonical)));

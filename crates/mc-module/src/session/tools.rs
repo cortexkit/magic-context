@@ -3,9 +3,9 @@
 use super::*;
 use crate::config::ToolOptions;
 use crate::dreamer::tasks::keeper::{gate, lines::Lines, proposals};
+use crate::module::tool_calls::ToolObservation;
 use std::fmt::Write as _;
 
-#[cfg(test)]
 use crate::{
     memory_tool::call_observed as memory_call,
     notes::run_observed as note_call,
@@ -14,15 +14,6 @@ use crate::{
         render_observed as search_reply,
     },
 };
-#[cfg(not(test))]
-use crate::{
-    memory_tool::call_with_keeper as memory_call,
-    notes::run as note_call,
-    search::{
-        by_ids as search_by_ids, prepare_stamped as prepare_search, render_reply as search_reply,
-    },
-};
-#[cfg(test)]
 use crate::{
     tool_facts::{
         context,
@@ -34,14 +25,7 @@ use crate::{
 
 struct SearchAnswer<T> {
     body: T,
-    #[cfg(test)]
     facts: Option<items::SearchResult>,
-}
-
-struct ToolObservation<'a> {
-    timing: &'a mut crate::tool_timing::ToolTiming,
-    #[cfg(test)]
-    facts: Option<&'a mut Collector>,
 }
 
 impl Session {
@@ -113,6 +97,7 @@ impl Session {
         options: ToolOptions<'_>,
         timing: &mut crate::tool_timing::ToolTiming,
     ) -> Result<String, String> {
+        self.tool_gate(name)?;
         self.tool_timed_observed(
             client,
             settings,
@@ -121,14 +106,15 @@ impl Session {
             options,
             ToolObservation {
                 timing,
-                #[cfg(test)]
                 facts: None,
+                display: None,
             },
         )
         .await
     }
 
-    async fn tool_timed_observed<C: RunnerClient>(
+    /// Run a session tool after `tool_gate` has admitted it.
+    pub(crate) async fn tool_timed_observed<C: RunnerClient>(
         &mut self,
         client: &C,
         settings: &Settings,
@@ -140,7 +126,6 @@ impl Session {
         let reply = self
             .tool_unbounded(client, settings, name, input, options, &mut observation)
             .await;
-        #[cfg(test)]
         if let Some(facts) = observation.facts {
             let (body, is_error) = match reply {
                 Ok(body) => (body, false),
@@ -154,6 +139,13 @@ impl Session {
                     _ => None,
                 };
             }
+            if is_error && facts.context.is_none() {
+                match name {
+                    "ctx_reduce" => context::reduce_error(Some(facts)),
+                    "ctx_keep" => context::keep_error(facts),
+                    _ => {}
+                }
+            }
             let (body, omitted) = crate::tool_output::bounded_with_cut(body);
             facts.retain_reply(omitted);
             return if is_error { Err(body) } else { Ok(body) };
@@ -161,6 +153,19 @@ impl Session {
         reply
             .map(crate::tool_output::bounded)
             .map_err(crate::tool_output::bounded)
+    }
+
+    pub(crate) fn tool_gate(&self, name: &str) -> Result<(), String> {
+        if !self.tools_only && !self.index_ready && matches!(name, "ctx_reduce" | "ctx_keep") {
+            return Err("transcript catch-up is incomplete; retry after the next notice".into());
+        }
+        if self.tools_only && matches!(name, "ctx_reduce" | "ctx_expand" | "ctx_keep") {
+            // These tools act on the transcript and need a compacted chat.
+            return Err(format!(
+                "{name} works only in a session Magic Context compacts."
+            ));
+        }
+        Ok(())
     }
 
     async fn tool_unbounded<C: RunnerClient>(
@@ -174,32 +179,13 @@ impl Session {
     ) -> Result<String, String> {
         let timing = &mut *observation.timing;
         let fork = options.fork;
-        if !self.tools_only && !self.index_ready && matches!(name, "ctx_reduce" | "ctx_keep") {
-            return Err("transcript catch-up is incomplete; retry after the next notice".into());
-        }
         match name {
-            // The tools that act on the transcript need a session Magic Context
-            // compacts; the catalog never offers them to any other.
-            "ctx_reduce" | "ctx_expand" | "ctx_keep" if self.tools_only => Err(format!(
-                "{name} works only in a session Magic Context compacts."
-            )),
             "ctx_reduce" => {
-                self.ctx_reduce_observed(
-                    client,
-                    input,
-                    #[cfg(test)]
-                    observation.facts.as_deref_mut(),
-                )
-                .await
+                self.ctx_reduce_observed(client, input, observation.facts.as_deref_mut())
+                    .await
             }
             "ctx_keep" if self.features.ctx_keep => {
-                let answer = self.ctx_keep(
-                    settings,
-                    input,
-                    #[cfg(test)]
-                    observation.facts.as_deref_mut(),
-                );
-                #[cfg(test)]
+                let answer = self.ctx_keep(settings, input, observation.facts.as_deref_mut());
                 if let Some(facts) = observation.facts.as_deref_mut().filter(|_| answer.is_err()) {
                     context::keep_error(facts);
                 }
@@ -298,7 +284,6 @@ impl Session {
                         ordinal,
                         &reader,
                         policy.as_ref(),
-                        #[cfg(test)]
                         observation
                             .facts
                             .as_deref_mut()
@@ -329,7 +314,6 @@ impl Session {
                     &self.search_scope(settings, &empty),
                 ));
                 timing.mark("scope");
-                #[cfg(test)]
                 let observe = observation.facts.is_some();
                 let (by_ids, stamps) = {
                     let (db, scope, input) = (Arc::clone(&db), Arc::clone(&scope), input.clone());
@@ -337,20 +321,17 @@ impl Session {
                         db.with_search_reader(|conn, _| {
                             let mut stamps = crate::tool_timing::Stamps::default();
                             stamps.mark("ids_wait");
-                            #[cfg(test)]
                             let mut projected = None;
                             let body = search_by_ids(
                                 conn,
                                 &scope.scope(None),
                                 &input,
-                                #[cfg(test)]
                                 observe.then_some(&mut projected),
                             );
                             stamps.mark("ids");
                             (
                                 SearchAnswer {
                                     body,
-                                    #[cfg(test)]
                                     facts: projected,
                                 },
                                 stamps,
@@ -361,7 +342,6 @@ impl Session {
                 };
                 timing.append(&stamps);
                 if let Some(answer) = by_ids.body {
-                    #[cfg(test)]
                     if let Some(facts) = observation.facts.as_deref_mut() {
                         facts.items = by_ids.facts.map(ItemObservation::Search);
                     }
@@ -412,7 +392,6 @@ impl Session {
                     input,
                     fork,
                     timing,
-                    #[cfg(test)]
                     observation
                         .facts
                         .as_deref_mut()
@@ -437,7 +416,6 @@ impl Session {
                     input,
                     anchor,
                     now,
-                    #[cfg(test)]
                     observation
                         .facts
                         .as_deref_mut()
@@ -479,8 +457,12 @@ impl Session {
                         refused: &mut self.numbers_unknown_tags,
                         summarized,
                     },
-                    #[cfg(test)]
                     observation.facts.as_deref_mut(),
+                    |selector| {
+                        if let Some(call) = observation.display {
+                            call.start(selector);
+                        }
+                    },
                 )
                 .await
                 .map_err(|error| tool_read_failure(error, reader.retry_remaining()))
@@ -507,7 +489,7 @@ impl Session {
         input: &Value,
         fork: bool,
         timing: &mut crate::tool_timing::ToolTiming,
-        #[cfg(test)] observed: Option<&mut Option<ItemObservation>>,
+        observed: Option<&mut Option<ItemObservation>>,
     ) -> Result<String, String> {
         use crate::search::rerank::{self, Reranker, Skipped};
         let query = input
@@ -550,7 +532,6 @@ impl Session {
             (Reranker::Remote(remote), _) if prose => Some(remote.top_n),
             _ => None,
         };
-        #[cfg(test)]
         let observe = observed.is_some();
         let prepare = |embedded: Option<(Vec<f32>, String, String)>, pool| {
             let (db, scope, input) = (Arc::clone(&db), Arc::clone(&scope), input.clone());
@@ -559,16 +540,8 @@ impl Session {
                     let mut stamps = crate::tool_timing::Stamps::default();
                     stamps.mark("read_wait");
                     let scope = scope.scope(embedded.as_ref().map(semantic));
-                    let prepared = prepare_search(
-                        conn,
-                        coverage,
-                        &scope,
-                        &input,
-                        pool,
-                        &mut stamps,
-                        #[cfg(test)]
-                        observe,
-                    );
+                    let prepared =
+                        prepare_search(conn, coverage, &scope, &input, pool, &mut stamps, observe);
                     (prepared, stamps)
                 })
             })
@@ -647,19 +620,16 @@ impl Session {
         // ranking and the dreamer's memory curation; a fork's reply skips it,
         // and so never waits for the shared connection either.
         let render = move |conn: Option<&mut rusqlite::Connection>| {
-            #[cfg(test)]
             let mut projected = None;
             let body = search_reply(
                 conn,
                 &scope.scope(None),
                 prepared,
                 &footer,
-                #[cfg(test)]
                 observe.then_some(&mut projected),
             );
             SearchAnswer {
                 body,
-                #[cfg(test)]
                 facts: projected,
             }
         };
@@ -683,7 +653,6 @@ impl Session {
             .await
         };
         timing.append(&stamps);
-        #[cfg(test)]
         if let Some(observed) = observed {
             *observed = answer.facts.map(ItemObservation::Search);
         }
@@ -827,7 +796,7 @@ impl Session {
         &mut self,
         settings: &Settings,
         input: &Value,
-        #[cfg(test)] facts: Option<&mut Collector>,
+        facts: Option<&mut Collector>,
     ) -> Result<String, String> {
         let spec = input.get("tags").and_then(Value::as_str).ok_or(
             "ctx_keep needs `tags`, the tags to keep, most important first, such as \"12,3-5\"",
@@ -893,7 +862,6 @@ impl Session {
                     .last()
                     .map_or(entry.ordinal, |last| last.ordinal),
             });
-        #[cfg(test)]
         if let Some(facts) = facts {
             context::kept(facts, &kept_tags, &missing, &over);
         }
@@ -913,21 +881,19 @@ impl Session {
         &mut self,
         client: &C,
         input: &Value,
-        #[cfg(test)] facts: Option<&mut Collector>,
+        facts: Option<&mut Collector>,
     ) -> Result<String, String> {
         let Some(spec) = input
             .get("drop")
             .and_then(Value::as_str)
             .filter(|spec| !spec.is_empty())
         else {
-            #[cfg(test)]
             context::reduce_error(facts);
             return Ok("Error: 'drop' must be provided as a string of tag numbers, for example {\"drop\": \"3-5,8\"}.".into());
         };
         let tags = match reduce::parse_tags(spec) {
             Ok(tags) => tags,
             Err(error) => {
-                #[cfg(test)]
                 context::reduce_error(facts);
                 return Ok(format!("Error: Invalid range syntax. {error}"));
             }
@@ -947,7 +913,6 @@ impl Session {
             .filter(|tag| self.numbers_unknown_tags.contains(tag))
             .collect();
         if !refused.is_empty() {
-            #[cfg(test)]
             context::reduce_error(facts);
             // A `session` chat's plan may not carry `ctx_expand`, so its
             // error names no tool the model may not have.
@@ -964,7 +929,6 @@ impl Session {
             match crate::reads::by_tags_placed(&reader, &self.key, missing, self.limits).await {
                 Ok(entries) => entries,
                 Err(crate::reads::TagsRead::NumbersUnknown(refused)) => {
-                    #[cfg(test)]
                     context::reduce_error(facts);
                     self.numbers_unknown_tags.extend(refused.iter().copied());
                     // A `session` chat's plan may not carry `ctx_expand`, so
@@ -976,7 +940,6 @@ impl Session {
                     ));
                 }
                 Err(crate::reads::TagsRead::Failed(error)) => {
-                    #[cfg(test)]
                     context::reduce_error(facts);
                     return Err(tool_read_failure(error, reader.retry_remaining()));
                 }
@@ -997,7 +960,6 @@ impl Session {
             .filter(|tag| find(*tag).is_none())
             .collect();
         if !unknown.is_empty() {
-            #[cfg(test)]
             context::reduce_error(facts);
             return Ok(format!(
                 "Error: Unknown tag(s) {}. Check available tags in conversation.",
@@ -1018,7 +980,6 @@ impl Session {
         let mut skipped = Vec::new();
         let mut summarized = Vec::new();
         let mut selected = Vec::new();
-        #[cfg(test)]
         let mut stamped_tags = Vec::new();
         let requested = tags.len();
         for tag in tags {
@@ -1034,14 +995,12 @@ impl Session {
                 reduce::Stamp::Queue(key) => {
                     selected.push(key);
                     stamped += 1;
-                    #[cfg(test)]
                     if facts.is_some() {
                         stamped_tags.push(tag);
                     }
                 }
                 reduce::Stamp::AcknowledgeOnly => {
                     stamped += 1;
-                    #[cfg(test)]
                     if facts.is_some() {
                         stamped_tags.push(tag);
                     }
@@ -1052,7 +1011,6 @@ impl Session {
             }
         }
         if !summarized.is_empty() && summarized.len() == requested {
-            #[cfg(test)]
             context::reduce_error(facts);
             let conflicts = summarized
                 .iter()
@@ -1075,7 +1033,6 @@ impl Session {
             self.nudges.reduced();
         }
         let mut answer = reduce::reply(stamped, self_stamps);
-        #[cfg(test)]
         let mut skip_spans = Vec::new();
         if !skipped.is_empty() {
             if !answer.is_empty() {
@@ -1086,10 +1043,8 @@ impl Session {
                 if index > 0 {
                     answer.push_str("; ");
                 }
-                #[cfg(test)]
                 let start = answer.len();
                 write!(answer, "§{tag}§ {}", reason.reply()).expect("write to String");
-                #[cfg(test)]
                 if facts.is_some() {
                     skip_spans.push(context::SkippedStamp::new(tag, reason, start..answer.len()));
                 }
@@ -1107,17 +1062,14 @@ impl Session {
                 if index > 0 {
                     answer.push_str(", ");
                 }
-                #[cfg(test)]
                 let start = answer.len();
                 write!(answer, "§{tag}§").expect("write to String");
-                #[cfg(test)]
                 if facts.is_some() {
                     skip_spans.push(context::SkippedStamp::before_cut(tag, start..answer.len()));
                 }
             }
             answer.push('.');
         }
-        #[cfg(test)]
         if let Some(facts) = facts {
             facts.context = Some(context::ContextFacts::Reduce(
                 context::ReduceObservation::accepted(&stamped_tags, self_stamps, added, skip_spans),
@@ -1312,6 +1264,7 @@ mod context_facts_tests {
                 ToolObservation {
                     timing: &mut crate::tool_timing::ToolTiming::new(std::time::Instant::now()),
                     facts: Some(&mut collector),
+                    display: None,
                 },
             )
             .await;
@@ -1666,6 +1619,7 @@ mod context_facts_tests {
                 ToolObservation {
                     timing: &mut crate::tool_timing::ToolTiming::new(std::time::Instant::now()),
                     facts: Some(&mut collector),
+                    display: None,
                 },
             )
             .await

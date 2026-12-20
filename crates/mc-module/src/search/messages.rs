@@ -1053,7 +1053,6 @@ pub struct MessageHit {
     pub role: String,
     pub content: String,
     pub score: f64,
-    #[cfg(test)]
     pub(crate) date: Option<i64>,
 }
 
@@ -1065,7 +1064,6 @@ struct Row {
     message_id: String,
     role: String,
     content: String,
-    #[cfg(test)]
     date: Option<i64>,
 }
 
@@ -1405,14 +1403,11 @@ fn query_raw_after(
     };
     let screen = screen(within.reach, screen_start);
     let role_filter = LabRole::filter(within.lab_role);
-    #[cfg(test)]
     let date_projection = if within.dates.is_some() {
         ", map.message_time_ms"
     } else {
         ", NULL"
     };
-    #[cfg(not(test))]
-    let date_projection = "";
     let sql = format!(
         "SELECT message_history_fts.message_ordinal, message_history_fts.message_id,
                 message_history_fts.role, message_history_fts.content,
@@ -1442,7 +1437,6 @@ fn query_raw_after(
                 content: crate::cjk::restore(content),
                 bm25: row.get(4)?,
                 rowid: row.get(5)?,
-                #[cfg(test)]
                 date: row.get_ref(6)?.as_i64().ok(),
             })
         };
@@ -1749,7 +1743,6 @@ fn hit(row: &Row, query: &str, score: f64) -> MessageHit {
             }
         }),
         score,
-        #[cfg(test)]
         date: row.date,
     }
 }

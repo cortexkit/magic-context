@@ -442,11 +442,12 @@ pub fn role_describe_bytes() -> Result<Vec<u8>, CatalogError> {
         cortexkit_role_tool_provider::STOP_SESSION_V1.to_owned(),
         CATALOG_TOOLS.to_owned(),
         CATALOG_DIRECT.to_owned(),
+        cortexkit_role_tool_provider::TOOL_VIEWS_CAPABILITY.to_owned(),
     ];
     jcs_bytes(&json!({
         "majors": [{
             "version": PROVIDES,
-            "ops": [ops::ROLE_DESCRIBE, ops::TOOL_CATALOG, ops::TOOL_STOP_SESSION],
+            "ops": [ops::ROLE_DESCRIBE, ops::TOOL_CATALOG, ops::TOOL_STOP_SESSION, ops::TOOL_VIEWS],
             "stability": "alpha",
         }],
         "implementation_version": crate::version_line(),
@@ -971,27 +972,28 @@ const HONOURED_EARLIER: &[(&str, &str)] = &[
     ),
 ];
 
-/// The schema digests this build renders for `tool`: on either surface, and
-/// for `ctx_note` with or without the smart-note fields.
-fn current_digests(tool: &ToolDefinition) -> Vec<String> {
-    let mut current = Vec::new();
-    for surface in [Surface::Full, Surface::Light] {
-        let Ok(schema) = input_schema(tool, surface) else {
-            continue;
-        };
-        let mut variants = vec![schema.clone()];
-        if tool.name == "ctx_note" {
-            let mut without = schema;
-            disable_smart_note_schema(&mut without);
-            variants.push(without);
-        }
-        for digest in variants
-            .iter()
-            .filter_map(|schema| catalog::schema_digest(schema).ok())
-        {
-            if !current.contains(&digest) {
-                current.push(digest);
+/// Each structural schema the catalog can render for a tool.
+pub(crate) fn current_schemas(tool: &ToolDefinition) -> impl Iterator<Item = Value> + '_ {
+    [Surface::Full, Surface::Light]
+        .into_iter()
+        .filter_map(|surface| input_schema(tool, surface).ok())
+        .flat_map(|schema| {
+            let mut variants = vec![schema.clone()];
+            if tool.name == "ctx_note" {
+                let mut without = schema;
+                disable_smart_note_schema(&mut without);
+                variants.push(without);
             }
+            variants
+        })
+}
+
+/// The schema digests this build renders, in first occurrence order.
+pub(crate) fn current_digests(tool: &ToolDefinition) -> Vec<String> {
+    let mut current = Vec::new();
+    for digest in current_schemas(tool).filter_map(|schema| catalog::schema_digest(&schema).ok()) {
+        if !current.contains(&digest) {
+            current.push(digest);
         }
     }
     current

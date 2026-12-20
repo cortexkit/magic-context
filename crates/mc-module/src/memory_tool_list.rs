@@ -15,7 +15,6 @@ use serde_json::Value;
 use super::{text, utc_date, Level};
 use crate::memory_writes::{self, Writer};
 
-#[cfg(test)]
 use super::{DisplayRow, ItemObservation, MemoryAction, MemoryRowKind, Page};
 
 /// Rows on one page.
@@ -39,7 +38,6 @@ struct Row {
     importance: Option<i64>,
     created_at: i64,
     content: String,
-    #[cfg(test)]
     category_id: String,
 }
 
@@ -112,7 +110,7 @@ pub(super) fn list(
     who: &Writer,
     input: &Value,
     reader: &crate::memory_profile::visibility::Reader,
-    #[cfg(test)] observed: Option<&mut Option<ItemObservation>>,
+    observed: Option<&mut Option<ItemObservation>>,
 ) -> Result<String, String> {
     let store = |error: rusqlite::Error| error.to_string();
     let level = super::level(input, who)?;
@@ -129,10 +127,7 @@ pub(super) fn list(
             |row| row.get(0),
         )
         .map_err(store)?;
-    #[cfg(test)]
     let category_column = ", category";
-    #[cfg(not(test))]
-    let category_column = "";
     let rows = tx
         .prepare(&format!(
             "SELECT id, origin_category, importance, created_at, content{category_column} {LISTED}
@@ -157,7 +152,6 @@ pub(super) fn list(
                             importance: row.get(2)?,
                             created_at: row.get(3)?,
                             content: row.get(4)?,
-                            #[cfg(test)]
                             category_id: row.get(5)?,
                         })
                     },
@@ -172,7 +166,6 @@ pub(super) fn list(
         category.unwrap_or("all")
     );
     if rows.is_empty() {
-        #[cfg(test)]
         if let Some(observed) = observed {
             *observed = Some(ItemObservation::Memory(MemoryAction::List, Page::read()));
         }
@@ -187,7 +180,6 @@ pub(super) fn list(
         let _lead = format!("{heading} Showing {}–{}.\n", start + 1, start + shown);
         let reply = page(&_lead, &lines[..shown], start, total);
         if shown == 1 || crate::tool_output::fits(&reply) {
-            #[cfg(test)]
             if let Some(observed) = observed {
                 let mut facts = Page::read();
                 let mut start = _lead.len();

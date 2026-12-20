@@ -172,7 +172,6 @@ pub struct MemoryHit {
     pub(super) hint_content: String,
     pub score: f64,
     pub match_type: &'static str,
-    #[cfg(test)]
     pub(super) created_at: i64,
 }
 
@@ -547,7 +546,6 @@ fn search_memories_inner(
                         hint_content: memory.content.clone(),
                         score,
                         match_type,
-                        #[cfg(test)]
                         created_at: memory.created_at,
                     })
                 })
@@ -596,7 +594,6 @@ fn search_memories_inner(
             hint_content: memory.content.clone(),
             score,
             match_type,
-            #[cfg(test)]
             created_at: memory.created_at,
         })
         .collect();
@@ -806,11 +803,9 @@ pub struct CommitHit {
     pub content: String,
     pub score: f64,
     pub match_type: &'static str,
-    #[cfg(test)]
     pub(crate) subject: String,
 }
 
-#[cfg(test)]
 fn commit_excerpt(message: &str) -> (String, String) {
     let excerpt = preview(message);
     let subject = preview(message.lines().next().unwrap_or_default());
@@ -974,10 +969,7 @@ pub(super) fn ranked_commits(
                 .iter()
                 .filter_map(|(sha, (short_sha, message, committed_at))| {
                     let score = scores.get(sha)? * factor;
-                    #[cfg(test)]
                     let (content, subject) = commit_excerpt(message);
-                    #[cfg(not(test))]
-                    let content = preview(message);
                     (score > 0.0).then(|| CommitHit {
                         sha: sha.clone(),
                         short_sha: short_sha.clone(),
@@ -985,7 +977,6 @@ pub(super) fn ranked_commits(
                         content,
                         score,
                         match_type,
-                        #[cfg(test)]
                         subject,
                     })
                 })
@@ -1004,16 +995,12 @@ pub(super) fn ranked_commits(
         .filter_map(|(sha, (short_sha, message, committed_at))| {
             let (score, match_type) =
                 hybrid(meaning.get(&sha).copied(), fts_scores.get(&sha).copied())?;
-            #[cfg(test)]
             let (content, subject) = commit_excerpt(&message);
-            #[cfg(not(test))]
-            let content = preview(&message);
             Some(CommitHit {
                 sha,
                 short_sha,
                 committed_at,
                 content,
-                #[cfg(test)]
                 subject,
                 score,
                 match_type,
@@ -1037,7 +1024,6 @@ pub struct PrimerHit {
     pub content: String,
     pub score: f64,
     pub match_type: &'static str,
-    #[cfg(test)]
     pub(super) created_at: Option<i64>,
 }
 
@@ -1067,12 +1053,11 @@ pub fn search_primers(
         Option<i64>,
     );
     let read_primers = || -> rusqlite::Result<Vec<Row>> {
-        let date_projection = if cfg!(test) { ", created_at" } else { "" };
-        let mut statement = conn.prepare_cached(&format!(
-            "SELECT id, question, answer, total_support, question_embedding, question_embedding_model_id{date_projection}
+        let mut statement = conn.prepare_cached(
+            "SELECT id, question, answer, total_support, question_embedding, question_embedding_model_id, created_at
                FROM primers WHERE project_path = ?1 AND status = 'active'
                 AND created_at BETWEEN ?2 AND ?3",
-        ))?;
+        )?;
         let rows = statement.query_map(params![project, from, to], |row| {
             Ok((
                 row.get(0)?,
@@ -1083,11 +1068,7 @@ pub fn search_primers(
                 row.get(5)?,
                 // SQLite can admit a REAL timestamp through BETWEEN. Only
                 // its optional display date needs an integer value.
-                if cfg!(test) {
-                    row.get_ref(6)?.as_i64().ok()
-                } else {
-                    None
-                },
+                row.get_ref(6)?.as_i64().ok(),
             ))
         })?;
         rows.collect()
@@ -1148,7 +1129,6 @@ pub fn search_primers(
                     content: preview(&text_of(question, answer)),
                     score: linear_decay(rank, words_ranked.len()),
                     match_type: "fts",
-                    #[cfg(test)]
                     created_at: *_created_at,
                 })
             })
@@ -1178,7 +1158,6 @@ pub fn search_primers(
                         content: preview(&text_of(&question, &answer)),
                         score: meaning,
                         match_type: "semantic",
-                        #[cfg(test)]
                         created_at: _created_at,
                     });
                 }
@@ -1198,7 +1177,6 @@ pub fn search_primers(
                     content: preview(&text_of(&question, &answer)),
                     score,
                     match_type,
-                    #[cfg(test)]
                     created_at: _created_at,
                 })
             },
@@ -1244,7 +1222,6 @@ pub struct ChunkHit {
     /// The best message hit in the covered range, or the summary text if
     /// there are no runner messages to recover.
     pub snippet: Option<String>,
-    #[cfg(test)]
     pub(super) date: Option<i64>,
 }
 
@@ -1416,7 +1393,6 @@ fn search_chunks_scoped(
                         score,
                         match_type: "semantic",
                         snippet,
-                        #[cfg(test)]
                         date: end_time,
                     },
                 );

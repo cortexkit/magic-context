@@ -54,7 +54,7 @@ mod stretch_worker;
 #[cfg(test)]
 #[path = "summary/stretch/write/worker_tests.rs"]
 mod stretch_worker_tests;
-#[cfg(test)]
+pub(crate) mod tool_calls;
 mod view_reads;
 #[path = "module/wrapup_timer.rs"]
 mod wrapup_timer;
@@ -124,7 +124,6 @@ struct Inner<C> {
     /// the `statement_order` module). In memory only: after a restart every
     /// session is set up again.
     set_up: Mutex<HashMap<SessionRef, SetUp>>,
-    #[cfg(test)]
     view_read_slots: Arc<tokio::sync::Semaphore>,
     setup_count: AtomicUsize,
     /// The chats in memory whose reads of their transcript from the runner
@@ -222,7 +221,6 @@ enum Dropped {
 struct SetUp {
     epoch: Option<String>,
     preset: crate::catalog::Preset,
-    #[cfg(test)]
     view_generation: Arc<()>,
 }
 
@@ -244,19 +242,7 @@ enum Job {
         RideRequest,
         oneshot::Sender<Result<Option<View>, ModuleError>>,
     ),
-    Tool {
-        route: Route,
-        name: String,
-        input: Value,
-        /// The call carries the tool-provider role's `fork_id`: a quick
-        /// question a runner forked off the session, which must change
-        /// nothing anyone can observe ([`Session::tool_timed`]).
-        fork: bool,
-        reply: oneshot::Sender<Result<String, ModuleError>>,
-        /// The call's stamps from its arrival on, logged when it is slow.
-        /// Boxed: the stamps are much larger than any other job's fields.
-        timing: Box<crate::tool_timing::ToolTiming>,
-    },
+    Tool(tool_calls::Tool),
     PreUser {
         text: String,
         now: u64,
@@ -324,7 +310,6 @@ enum Job {
         until: u64,
         reply: oneshot::Sender<Result<run::lab::SessionInput, String>>,
     },
-    #[cfg(test)]
     ViewScope(view_reads::Probe),
 }
 
@@ -603,7 +588,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 workers: Mutex::new(HashMap::new()),
                 set_up: Mutex::new(HashMap::new()),
                 setup_count: AtomicUsize::new(0),
-                #[cfg(test)]
                 view_read_slots: Arc::new(tokio::sync::Semaphore::new(
                     view_reads::CONCURRENT_READS,
                 )),
@@ -1528,7 +1512,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             SetUp {
                 epoch,
                 preset,
-                #[cfg(test)]
                 view_generation: Arc::new(()),
             },
         );
@@ -1709,80 +1692,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             ),
             None => (crate::catalog::Preset::Head, false),
         }
-    }
-
-    /// A `ctx_*` tool call from a session's model, on the session's tool
-    /// route. A session that never had a Setup is one Magic Context only
-    /// serves tools to ([`Session::tools_only`]); its first call starts its
-    /// worker.
-    pub async fn tool(
-        &self,
-        route: &Route,
-        name: &str,
-        input: Value,
-    ) -> Result<String, ModuleError> {
-        self.tool_at(route, name, input, false, std::time::Instant::now())
-            .await
-    }
-
-    /// [`Module::tool`] for a call the transport received at `arrived`. A
-    /// `ctx_search` or `ctx_memory` call that took
-    /// [`crate::tool_timing::SLOW`] or longer from then is logged with the
-    /// time each of its steps took, the wait for the session's worker
-    /// included ([`crate::tool_timing`]). `fork` marks a call carrying the
-    /// tool-provider role's `fork_id`, which the transport admits only for
-    /// the tools the catalog marks read-only.
-    pub async fn tool_at(
-        &self,
-        route: &Route,
-        name: &str,
-        input: Value,
-        fork: bool,
-        arrived: std::time::Instant,
-    ) -> Result<String, ModuleError> {
-        self.admit(&route.session)?;
-        // Tests stop an admitted call here, before the worker-map lock, to
-        // force a move's hold in between.
-        #[cfg(test)]
-        {
-            let hook = {
-                let mut hook = AFTER_TOOL_ADMIT.lock().unwrap();
-                if hook.as_ref().is_some_and(|(key, ..)| key == &route.session) {
-                    hook.take()
-                } else {
-                    None
-                }
-            };
-            if let Some((_, reached, release)) = hook {
-                let _ = reached.send(());
-                let _ = release.await;
-            }
-        }
-        let (reply, answer) = oneshot::channel();
-        if name == "ctx_memory" {
-            project_packs::remember_folder(&self.inner, route, false);
-        }
-        {
-            let key = &route.session;
-            let mut workers = self.inner.workers.lock().expect("worker map");
-            let slot = self
-                .worker_slot(&mut workers, key)
-                .map_err(ModuleError::Gated)?;
-            let worker = self.running(slot, key).map_err(ModuleError::Gated)?;
-            let mut timing = Box::new(crate::tool_timing::ToolTiming::new(arrived));
-            timing.mark("route");
-            worker
-                .send(Job::Tool {
-                    route: route.clone(),
-                    name: name.to_owned(),
-                    input,
-                    fork,
-                    reply,
-                    timing,
-                })
-                .map_err(|_| ModuleError::Stopped)?;
-        }
-        answer.await.map_err(|_| ModuleError::Stopped)?
     }
 
     /// The `pre_user` hook: what to add to a person's message, within
@@ -3058,7 +2967,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                 };
                 let mut job = match job {
-                    #[cfg(test)]
                     Job::ViewScope(probe) => {
                         probe.answer(
                             &inner,
@@ -3120,8 +3028,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 }
                 let taken = std::time::Instant::now();
                 jobs_run.started(job_kind(&job), taken);
-                if let Job::Tool { timing, .. } = &mut job {
-                    timing.mark_at("queue", taken);
+                if let Job::Tool(tool) = &mut job {
+                    tool.timing.mark_at("queue", taken);
                 }
                 #[cfg(test)]
                 worker_gate_for_test::before_check(&held_key).await;
@@ -3194,7 +3102,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     Job::Setup(..)
                         | Job::Notice(_)
                         | Job::Ride(..)
-                        | Job::Tool { .. }
+                        | Job::Tool(_)
                         | Job::PreUser { .. }
                         | Job::Command { .. }
                         | Job::SwitchWrapup(_)
@@ -3224,8 +3132,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         stretches.request();
                     }
                     session = Some(resumed);
-                    if let Job::Tool { timing, .. } = &mut job {
-                        timing.mark("resume");
+                    if let Job::Tool(tool) = &mut job {
+                        tool.timing.mark("resume");
                     }
                 }
                 // Nothing runs on summaries a resume could not read again:
@@ -3236,7 +3144,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     Job::Setup(..)
                         | Job::Notice(_)
                         | Job::Ride(..)
-                        | Job::Tool { .. }
+                        | Job::Tool(_)
                         | Job::Command { .. }
                         | Job::SwitchWrapup(_)
                         | Job::ResumeWrapup
@@ -3322,7 +3230,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     // The first tool call of a session that has no Setup: only
                     // the project's settings matter to its tools.
-                    (Job::Tool { route, .. }, None) => route_settings(&inner.config, route, "", 0),
+                    (Job::Tool(tool), None) => route_settings(&inner.config, &tool.route, "", 0),
                     // A quiet session answering `pre_user` as it was freed.
                     (_, None) => match &carry {
                         Some(carry) => {
@@ -3373,7 +3281,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 );
                 let refresh_search = matches!(&job, Job::Setup(..) | Job::Notice(..));
                 let app_checkpoint = matches!(&job, Job::Setup(..))
-                    || (session.is_none() && matches!(&job, Job::Tool { .. }));
+                    || (session.is_none() && matches!(&job, Job::Tool(_)));
                 // A quiet session's workspace answer changes nothing the apps
                 // show, so its projection is neither hydrated nor published.
                 if publish_app
@@ -3384,8 +3292,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     // Hydrate before this worker can save a newer checkpoint;
                     // queued reads and deltas then share the same hydrated state.
                     inner.app_read.activate(&held_key).await;
-                    if let Job::Tool { timing, .. } = &mut job {
-                        timing.mark("activate");
+                    if let Job::Tool(tool) = &mut job {
+                        tool.timing.mark("activate");
                     }
                 }
                 if let Job::Setup(_, request, features) = &job {
@@ -3850,76 +3758,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             session.app_view_status(version, "accepted");
                         }
                     }
-                    Job::Tool {
-                        route,
-                        name,
-                        input,
-                        fork,
-                        reply,
-                        mut timing,
-                    } => {
-                        timing.mark("settings");
-                        if session.is_none() {
-                            let mut fresh = Session::tools_only(&route, inner.db.clone());
-                            fresh.set_store(inner.store.clone());
-                            if let Some(durable) = inner
-                                .store
-                                .as_ref()
-                                .and_then(|store| store.load(&route.session))
-                            {
-                                // Summaries first: restoring checks the saved
-                                // state against them.
-                                fresh.load_summaries();
-                                fresh.restore(durable);
-                                fresh.restore_for_tools(inner.client.as_ref()).await;
-                                timing.mark("restore");
-                            }
-                            session = Some(fresh);
-                        }
-                        let session = session.as_mut().expect("tool session");
-                        let (root, model, usable) = session.config_inputs();
-                        let project = session.config_project_id();
-                        let settings = inner
-                            .config
-                            .resolve_for_project(root, project, &model, usable);
-                        let config = inner.config.catalog_for_tool_call(root, project);
-                        timing.mark("config");
-                        let answer = if !session.serves_tool(&name, &config) {
-                            Err(ModuleError::UnknownTool(name.clone()))
-                        } else if name == "ctx_memory" && !settings.memory_enabled {
-                            Err(ModuleError::Tool(
-                                "Cross-session memory is disabled for this project.".into(),
-                            ))
-                        } else {
-                            if name == "ctx_memory" {
-                                project_packs::ensure(&inner, &route, session, None, &own).await;
-                                timing.mark("memory_context");
-                            }
-                            let dreamer = (name == "ctx_memory"
-                                && matches!(input["action"].as_str(), Some("accept" | "keep")))
-                            .then(|| inner.config.keeper_tool_settings());
-                            session
-                                .tool_timed(
-                                    inner.client.as_ref(),
-                                    &settings,
-                                    &name,
-                                    &input,
-                                    crate::config::ToolOptions {
-                                        fork,
-                                        dreamer: dreamer.as_ref(),
-                                    },
-                                    &mut timing,
-                                )
-                                .await
-                                .map_err(ModuleError::Tool)
-                        };
-                        let _ = reply.send(answer);
-                        // After the answer has left, so writing the line
-                        // never delays it.
-                        if matches!(name.as_str(), "ctx_search" | "ctx_memory") {
-                            timing.log(&name, &held_key, &input, &jobs_run);
-                        }
-                    }
+                    Job::Tool(tool) => tool.run(&inner, &mut session, &own, &jobs_run, taken).await,
                     Job::PreUser { text, now, reply } => {
                         let answer = match (&session, &carry) {
                             (Some(session), _) => session.pre_user(settings, &text, now).await,
@@ -3964,7 +3803,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         continue;
                     }
                     Job::SummaryLab { .. } => unreachable!("lab input reads bypass work dispatch"),
-                    #[cfg(test)]
                     Job::ViewScope(_) => unreachable!("view scope reads bypass work dispatch"),
                     Job::Idle(reply) => {
                         if retry_save {
@@ -4363,8 +4201,10 @@ fn hold(
             ));
             None
         }
-        Job::Tool { reply, .. } => {
-            let _ = reply.send(Err(ModuleError::Gated(gated.clone())));
+        Job::Tool(tool) => {
+            let _ = tool
+                .reply
+                .send((Err(ModuleError::Gated(gated.clone())), None));
             None
         }
         Job::PreUser { reply, .. } => {
@@ -4379,7 +4219,6 @@ fn hold(
             let _ = reply.send(Err("the session is being moved".into()));
             None
         }
-        #[cfg(test)]
         Job::ViewScope(_) => None,
         Job::Idle(_)
         | Job::Busy(_)
@@ -4404,7 +4243,7 @@ fn job_kind(job: &Job) -> &'static str {
         Job::Setup(..) => "setup",
         Job::Notice(_) => "notice",
         Job::Ride(..) => "ride",
-        Job::Tool { name, .. } => match name.as_str() {
+        Job::Tool(tool) => match tool.name.as_str() {
             "ctx_search" => "tool:ctx_search",
             "ctx_memory" => "tool:ctx_memory",
             "ctx_note" => "tool:ctx_note",
@@ -4433,7 +4272,6 @@ fn job_kind(job: &Job) -> &'static str {
         Job::ProjectPack(..) => "project_pack",
         Job::Recent { .. } => "recent",
         Job::SummaryLab { .. } => "summary_lab",
-        #[cfg(test)]
         Job::ViewScope(_) => "view_scope",
     }
 }
@@ -4637,11 +4475,14 @@ fn hold_unread(job: Job, unread: &mut VecDeque<Job>) {
         Job::Ride(_, reply) => {
             let _ = reply.send(Ok(None));
         }
-        Job::Tool { reply, .. } => {
-            let _ = reply.send(Err(ModuleError::Tool(
-                "Magic Context can't read this session's history right now; try again shortly."
-                    .into(),
-            )));
+        Job::Tool(tool) => {
+            let _ = tool.reply.send((
+                Err(ModuleError::Tool(
+                    "Magic Context can't read this session's history right now; try again shortly."
+                        .into(),
+                )),
+                None,
+            ));
         }
         Job::Command { reply, .. } => {
             let _ = reply.send(Err(subc_protocol::ErrorBody::new(

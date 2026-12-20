@@ -30,7 +30,7 @@ use super::{
     *,
 };
 
-const SERVER: &str = "display-provider";
+pub(crate) const SERVER: &str = "display-provider";
 const DAEMON: &str = "incarnation-a";
 
 #[test]
@@ -62,7 +62,7 @@ fn guarded_send_rechecks_liveness_before_resuming_a_parked_operation() {
     }
 }
 
-fn provider(name: &str, spawn: u64) -> CatalogEntry {
+pub(crate) fn provider(name: &str, spawn: u64) -> CatalogEntry {
     let mut entry = CatalogEntry::new(name, vec![], vec![]);
     entry.capabilities = Some(CapabilityDeclarations {
         provides: vec![TOOL_DISPLAY_CAPABILITY.into()],
@@ -84,13 +84,13 @@ fn target(spawn: u64) -> Target {
     }
 }
 
-fn principal(module_id: &str) -> Principal {
+pub(crate) fn principal(module_id: &str) -> Principal {
     Principal::Reserved {
         module_id: module_id.into(),
     }
 }
 
-fn attestation(spawn: u64, claim: CallerClaim) -> CallerAttestation {
+pub(crate) fn attestation(spawn: u64, claim: CallerClaim) -> CallerAttestation {
     CallerAttestation::new(
         DAEMON,
         spawn,
@@ -109,20 +109,20 @@ fn limits(start: bool, record: u64, detail: u64) -> DisplayLimits {
     limits
 }
 
-enum Event {
+pub(crate) enum Event {
     Catalog(oneshot::Sender<Option<Vec<CatalogEntry>>>),
     Call(WireCall),
 }
 
-struct WireCall {
+pub(crate) struct WireCall {
     target: Target,
-    json: Value,
+    pub(crate) json: Value,
     reply: oneshot::Sender<Option<Vec<u8>>>,
     admitted: oneshot::Receiver<bool>,
 }
 
 impl WireCall {
-    async fn respond(self, reply: Option<Value>) -> bool {
+    pub(crate) async fn respond(self, reply: Option<Value>) -> bool {
         self.reply
             .send(reply.map(|value| serde_json::to_vec(&value).unwrap()))
             .unwrap();
@@ -131,6 +131,14 @@ impl WireCall {
 }
 
 struct Controlled(mpsc::UnboundedSender<Event>);
+
+pub(crate) fn recording() -> (Arc<Engine>, mpsc::UnboundedReceiver<Event>) {
+    let (tx, events) = mpsc::unbounded_channel();
+    (
+        Arc::new(Engine::with_wire(Arc::new(Controlled(tx)), QUEUE_CAPACITY)),
+        events,
+    )
+}
 
 #[async_trait]
 impl Wire for Controlled {
@@ -182,15 +190,19 @@ impl Fixture {
 
     fn begin(&self, key: &str, tool: ToolView, start: Option<ExpandSelector>) -> Call {
         let cancelled = self.cancelled.clone();
-        self.engine
+        let call = self
+            .engine
             .begin(
                 self.route,
                 CallIdentity::new(principal("runner"), key, "tp1-pin").unwrap(),
                 tool,
-                start,
                 move || cancelled.load(Ordering::Acquire),
             )
-            .unwrap()
+            .unwrap();
+        if let Some(start) = start {
+            call.start(start);
+        }
+        call
     }
 
     async fn event(events: &mut mpsc::UnboundedReceiver<Event>) -> Event {
@@ -265,6 +277,31 @@ impl Fixture {
 
 fn stored() -> Option<Value> {
     Some(json!({"result": "stored"}))
+}
+
+#[tokio::test]
+async fn resume_discards_an_in_flight_catalog_observation() {
+    let (engine, mut events) = recording();
+    let (previous, ()) = tokio::join!(engine.display_provider(), async {
+        let reply = Fixture::catalog_event(&mut events).await;
+        engine.resumed();
+        reply.send(Some(vec![provider(SERVER, 1)])).unwrap();
+    });
+    assert!(
+        previous.is_none(),
+        "a lookup issued before resume published on the new connection"
+    );
+
+    let (current, ()) = tokio::join!(engine.display_provider(), async {
+        Fixture::catalog_event(&mut events)
+            .await
+            .send(Some(vec![provider(SERVER, 2)]))
+            .unwrap();
+    });
+    assert!(current.unwrap().authorizes(
+        Some(&principal(SERVER)),
+        Some(&attestation(2, CallerClaim::Own))
+    ));
 }
 
 fn selector() -> ExpandSelector {

@@ -19,7 +19,6 @@ use crate::reads::{self, EntryReader};
 use crate::summary::chunk;
 use crate::tool_output;
 
-#[cfg(test)]
 use crate::{
     tool_facts::{context, Collector},
     tool_views::record::ExpandPage,
@@ -144,7 +143,6 @@ fn role_label(entry: &Entry) -> String {
 
 struct RecoveredPart {
     text: String,
-    #[cfg(test)]
     unsent: bool,
 }
 
@@ -152,7 +150,6 @@ impl RecoveredPart {
     fn new(text: String, _unsent: bool) -> Self {
         Self {
             text,
-            #[cfg(test)]
             unsent: _unsent,
         }
     }
@@ -161,7 +158,6 @@ impl RecoveredPart {
 #[derive(Default)]
 struct RecoveryText {
     text: String,
-    #[cfg(test)]
     unsent_starts: Vec<usize>,
 }
 
@@ -169,20 +165,17 @@ impl RecoveryText {
     fn new(text: String) -> Self {
         Self {
             text,
-            #[cfg(test)]
             unsent_starts: Vec::new(),
         }
     }
 
     fn push_part(&mut self, part: RecoveredPart) {
-        #[cfg(test)]
         if part.unsent {
             self.unsent_starts.push(self.text.len());
         }
         self.text.push_str(&part.text);
     }
 
-    #[cfg(test)]
     fn has_unsent(&self, retained: std::ops::Range<usize>) -> bool {
         self.unsent_starts.iter().any(|&start| {
             retained.start <= start
@@ -415,8 +408,8 @@ pub async fn run<C: EntryReader>(
             counter,
         },
         numbers_unknown,
-        #[cfg(test)]
         None,
+        |_| {},
     )
     .await
 }
@@ -433,7 +426,8 @@ pub(crate) async fn run_observed<C: EntryReader>(
     limits: reads::Limits,
     request: Request<'_>,
     numbers_unknown: NumbersUnknown<'_>,
-    #[cfg(test)] facts: Option<&mut Collector>,
+    facts: Option<&mut Collector>,
+    start_read: impl FnOnce(crate::tool_views::record::ExpandSelector) + Send,
 ) -> Result<String, String> {
     let Request {
         input,
@@ -441,63 +435,96 @@ pub(crate) async fn run_observed<C: EntryReader>(
         counter,
     } = request;
     let mode = mode(input);
-    #[cfg(test)]
     let selector = mode.as_ref().map(context::selector).unwrap_or_default();
-    #[cfg(test)]
     let mut page = ExpandPage::default();
-    #[cfg(test)]
     let mut observed = facts.is_some().then_some(&mut page);
     let reply = async {
-    let mode = mode?;
-    let offset = match input.get("offset") {
-        None => 0,
-        Some(value) => {
-            if matches!(mode, Mode::Range { .. }) || input["verbose"].as_bool() == Some(true) {
-                return Err("Error: offset requires tag or message without verbose.".into());
+        let mode = mode?;
+        let offset = match input.get("offset") {
+            None => 0,
+            Some(value) => {
+                if matches!(mode, Mode::Range { .. }) || input["verbose"].as_bool() == Some(true) {
+                    return Err("Error: offset requires tag or message without verbose.".into());
+                }
+                value
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or("Error: offset must be a non-negative integer.")?
             }
-            value
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or("Error: offset must be a non-negative integer.")?
+        };
+        if let Some(page) = observed
+            .as_deref_mut()
+            .filter(|_| !matches!(mode, Mode::Range { .. }))
+        {
+            page.offset = i64::try_from(offset).ok();
         }
-    };
-    #[cfg(test)]
-    if let Some(page) = observed.as_deref_mut().filter(|_| !matches!(mode, Mode::Range { .. })) {
-        page.offset = i64::try_from(offset).ok();
-    }
-    match mode {
-        Mode::Tag(tag) => by_tag(client, session, limits, tag, offset, numbers_unknown,
-            #[cfg(test)] observed,
-        ).await,
-        Mode::Message(number) => by_message(client, session, limits, number, offset,
-            #[cfg(test)] observed,
-        ).await,
-        Mode::Range {
-            start,
-            end,
-            verbose,
-        } => {
-            if let Some(last) = last_summarized {
-                if start > last {
-                    return Ok(format!(
-                        "Range {start}-{end} is entirely within the live tail (after the last compacted message {last}); those messages are already visible in context."
+        match mode {
+            Mode::Tag(tag) => {
+                if numbers_unknown.refused.contains(&tag) {
+                    return Err(reads::numbers_unknown_error(
+                        &[tag],
+                        numbers_unknown.summarized,
                     ));
                 }
+                start_read(selector.clone());
+                by_tag(
+                    client,
+                    session,
+                    limits,
+                    tag,
+                    offset,
+                    numbers_unknown,
+                    observed,
+                )
+                .await
             }
-            let end_clamped = last_summarized.map_or(end, |last| end.min(last));
-            if verbose {
-                verbose_range(client, session, limits, start, end_clamped, counter,
-                    #[cfg(test)] observed,
-                ).await
-            } else {
-                range(client, session, limits, start..=end_clamped, end, counter,
-                    #[cfg(test)] observed,
-                ).await
+            Mode::Message(number) => {
+                start_read(selector.clone());
+                by_message(client, session, limits, number, offset, observed).await
+            }
+            Mode::Range {
+                start,
+                end,
+                verbose,
+            } => {
+                if let Some(last) = last_summarized {
+                    if start > last {
+                        return Ok(format!(
+                            "Range {start}-{end} is entirely within the live tail \
+                             (after the last compacted message {last}); those messages are \
+                             already visible in context."
+                        ));
+                    }
+                }
+                let end_clamped = last_summarized.map_or(end, |last| end.min(last));
+                start_read(selector.clone());
+                if verbose {
+                    verbose_range(
+                        client,
+                        session,
+                        limits,
+                        start,
+                        end_clamped,
+                        counter,
+                        observed,
+                    )
+                    .await
+                } else {
+                    range(
+                        client,
+                        session,
+                        limits,
+                        start..=end_clamped,
+                        end,
+                        counter,
+                        observed,
+                    )
+                    .await
+                }
             }
         }
     }
-    }.await;
-    #[cfg(test)]
+    .await;
     if let Some(facts) = facts {
         context::expanded(facts, selector, page, reply.is_ok());
     }
@@ -520,11 +547,8 @@ async fn by_tag<C: EntryReader>(
     tag: u64,
     offset: usize,
     numbers: NumbersUnknown<'_>,
-    #[cfg(test)] page: Option<&mut ExpandPage>,
+    page: Option<&mut ExpandPage>,
 ) -> Result<String, String> {
-    if numbers.refused.contains(&tag) {
-        return Err(reads::numbers_unknown_error(&[tag], numbers.summarized));
-    }
     let entries = match reads::by_tags_placed(client, session, vec![tag], limits).await {
         Ok(entries) => entries,
         Err(reads::TagsRead::NumbersUnknown(refused)) => {
@@ -547,7 +571,7 @@ async fn by_tag<C: EntryReader>(
                 text.push_part(part);
             }
             single_item(&text, offset, &format!("tag={tag}"),
-                #[cfg(test)] page.map(|page| (page, entry.ordinal)),
+                page.map(|page| (page, entry.ordinal)),
             )
         }
     })
@@ -559,7 +583,7 @@ async fn by_message<C: EntryReader>(
     limits: reads::Limits,
     number: u64,
     offset: usize,
-    #[cfg(test)] page: Option<&mut ExpandPage>,
+    page: Option<&mut ExpandPage>,
 ) -> Result<String, String> {
     // Ordinals count from 1, so a message's number is its ordinal.
     let entries = reads::full_range(client, session, number, number + 1, limits, |_| true).await?;
@@ -572,7 +596,6 @@ async fn by_message<C: EntryReader>(
         &full_message(&entry),
         offset,
         &format!("message={number}"),
-        #[cfg(test)]
         page.map(|page| (page, entry.ordinal)),
     ))
 }
@@ -603,10 +626,8 @@ fn full_message(entry: &Entry) -> RecoveryText {
 
 fn display_lines(text: &RecoveryText) -> RecoveryText {
     let mut display = RecoveryText::default();
-    #[cfg(test)]
     let (mut original_offset, mut unsent) = (0, text.unsent_starts.iter().copied().peekable());
     for mut line in text.text.split_inclusive('\n') {
-        #[cfg(test)]
         {
             if unsent.next_if_eq(&original_offset).is_some() {
                 display.unsent_starts.push(display.text.len());
@@ -628,7 +649,7 @@ fn single_item(
     text: &RecoveryText,
     offset: usize,
     selector: &str,
-    #[cfg(test)] observed: Option<(&mut ExpandPage, u64)>,
+    observed: Option<(&mut ExpandPage, u64)>,
 ) -> String {
     use cortexkit_role_tool_provider::result::text_lines;
     let rendered = display_lines(text);
@@ -642,14 +663,12 @@ fn single_item(
     };
     let rest = &display[start..];
     if offset > 0 && rest.is_empty() {
-        #[cfg(test)]
         if let Some((page, _)) = observed {
             context::page_limits(page, false, false, false);
         }
         return format!("No more display lines for {selector} at offset {offset}.");
     }
     if tool_output::fits(rest) {
-        #[cfg(test)]
         if let Some((page, ordinal)) = observed {
             if !rest.is_empty() {
                 context::include_message(page, ordinal);
@@ -667,7 +686,6 @@ fn single_item(
     let end = tool_output::prefix_end("", rest, &footer(text_lines(display)));
     // Even an entirely JSON-escaped display line fits under the byte limit.
     let end = rest[..end].rfind('\n').expect("one display line fits") + 1;
-    #[cfg(test)]
     if let Some((page, ordinal)) = observed {
         context::include_message(page, ordinal);
         context::page_limits(page, true, true, rendered.has_unsent(start..start + end));
@@ -686,7 +704,7 @@ async fn range<C: EntryReader>(
     ordinals: std::ops::RangeInclusive<u64>,
     asked_end: u64,
     counter: crate::count::Counter,
-    #[cfg(test)] page: Option<&mut ExpandPage>,
+    page: Option<&mut ExpandPage>,
 ) -> Result<String, String> {
     let (start, end) = ordinals.into_inner();
     // The chunk stops at the budget; the read stops once it has read more
@@ -708,7 +726,6 @@ async fn range<C: EntryReader>(
             counter,
             false,
             hit_read_budget,
-            #[cfg(test)]
             page,
         ));
     }
@@ -746,12 +763,10 @@ async fn range<C: EntryReader>(
                 counter,
                 false,
                 hit_read_budget,
-                #[cfg(test)]
                 page,
             ));
         }
     }
-    #[cfg(test)]
     if let Some(page) = page {
         for &ordinal in &chunk.validation.present_ordinals {
             if chunk
@@ -799,7 +814,7 @@ async fn verbose_range<C: EntryReader>(
     start: u64,
     end: u64,
     counter: crate::count::Counter,
-    #[cfg(test)] page: Option<&mut ExpandPage>,
+    page: Option<&mut ExpandPage>,
 ) -> Result<String, String> {
     let (entries, hit_read_budget) =
         read_range(client, session, limits, start, end, TOKEN_BUDGET * 8).await?;
@@ -810,7 +825,6 @@ async fn verbose_range<C: EntryReader>(
         counter,
         true,
         hit_read_budget,
-        #[cfg(test)]
         page,
     ))
 }
@@ -839,7 +853,7 @@ fn recovery_blocks(
     counter: crate::count::Counter,
     preview: bool,
     hit_read_budget: bool,
-    #[cfg(test)] mut page: Option<&mut ExpandPage>,
+    mut page: Option<&mut ExpandPage>,
 ) -> String {
     if entries.is_empty() {
         return format!(
@@ -850,7 +864,6 @@ fn recovery_blocks(
     let mut used = 0;
     let mut last = start - 1;
     let mut truncated = false;
-    #[cfg(test)]
     let (mut cut, mut unsent) = (false, false);
     for entry in entries {
         let number = entry.ordinal;
@@ -913,14 +926,12 @@ fn recovery_blocks(
             body.push_str(&notice);
             last = number;
             truncated = number < end;
-            #[cfg(test)]
             {
                 cut = true;
                 unsent = block.has_unsent(0..prefix_end);
             }
             break;
         }
-        #[cfg(test)]
         if let Some(page) = page.as_deref_mut() {
             context::include_message(page, number);
             unsent |= block.has_unsent(0..block.text.len());
@@ -929,7 +940,6 @@ fn recovery_blocks(
         last = number;
     }
     let more = truncated || (hit_read_budget && last < end);
-    #[cfg(test)]
     if let Some(page) = page {
         context::page_limits(page, more, cut || more, unsent);
     }
@@ -1069,9 +1079,20 @@ mod tests {
             input: Value,
             last_summarized: Option<u64>,
         ) -> (Result<String, String>, Value) {
+            let mut refused = Default::default();
+            expand_with(&transcript, input, last_summarized, &mut refused, |_| {}).await
+        }
+
+        async fn expand_with(
+            transcript: &impl EntryReader,
+            input: Value,
+            last_summarized: Option<u64>,
+            refused: &mut std::collections::BTreeSet<u64>,
+            start_read: impl FnOnce(crate::tool_views::record::ExpandSelector) + Send,
+        ) -> (Result<String, String>, Value) {
             let mut collector = Collector::default();
             let answer = run_observed(
-                &transcript,
+                transcript,
                 &SessionRef::new("runner", "mock", "expand-facts"),
                 reads::Limits::default(),
                 Request {
@@ -1080,10 +1101,11 @@ mod tests {
                     counter: crate::count::Counter::for_model(None),
                 },
                 NumbersUnknown {
-                    refused: &mut Default::default(),
+                    refused,
                     summarized: last_summarized.is_some(),
                 },
                 Some(&mut collector),
+                start_read,
             )
             .await;
             let ContextFacts::Expand(facts) = collector.context.unwrap() else {
@@ -1094,6 +1116,133 @@ mod tests {
             let wire = serde_json::to_value(record).unwrap();
             validate_record(wire.as_object().unwrap(), &ToolView::Expand.record_schema()).unwrap();
             (answer, wire)
+        }
+
+        #[tokio::test]
+        async fn expansion_without_a_history_read_never_attempts_start() {
+            for (input, last, expected) in [
+                (json!({"message":4,"offset":-1}), None, "error"),
+                (json!({"tag":"§53§"}), None, "error"),
+                (json!({"start":9,"end":12}), Some(8), "success"),
+            ] {
+                let mut refused = [53].into();
+                let (_, record) =
+                    expand_with(&Transcript(vec![]), input, last, &mut refused, |_| {
+                        panic!("an expansion that does not read history must not start")
+                    })
+                    .await;
+                assert_eq!(record["outcome"], expected);
+                assert!(record.get("action").is_none());
+            }
+        }
+
+        #[tokio::test]
+        async fn suspended_multi_page_expansion_sends_one_start_with_the_requested_range() {
+            use crate::display::{
+                tests::{principal, provider, recording, Event, SERVER},
+                CallIdentity,
+            };
+            use cortexkit_role_tool_display::DisplayLimits;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use tokio::sync::Notify;
+
+            struct Pages {
+                calls: AtomicUsize,
+                after_start: Notify,
+            }
+            impl EntryReader for Pages {
+                async fn read_entries(
+                    &self,
+                    _: &SessionRef,
+                    request: ReadRequest,
+                ) -> Result<ReadPage, crate::client::ClientError> {
+                    let Select::After { after_ordinal, .. } = request.select else {
+                        panic!("expected a range")
+                    };
+                    let mut page = match self.calls.fetch_add(1, Ordering::Relaxed) {
+                        0 => {
+                            assert_eq!(after_ordinal, Some(7));
+                            self.after_start.notified().await;
+                            ReadPage::new(vec![entry(9, "first page", false)], Head::new())
+                        }
+                        1 => {
+                            assert_eq!(after_ordinal, Some(9));
+                            return Ok(ReadPage::new(
+                                vec![entry(10, "second page", false)],
+                                Head::new(),
+                            ));
+                        }
+                        _ => panic!("unexpected third read"),
+                    };
+                    page.next_after = Some(9);
+                    Ok(page)
+                }
+            }
+            let pages = Pages {
+                calls: AtomicUsize::new(0),
+                after_start: Notify::new(),
+            };
+            let (engine, mut wire) = recording();
+            let route = subc_client_rs::RouteHandle::detached(12, 1);
+            engine.rebind(route, true);
+            engine.bound(route);
+            let call = engine
+                .begin(
+                    route,
+                    CallIdentity::new(principal("runner"), "expand-start", "tp1-pin").unwrap(),
+                    ToolView::Expand,
+                    || false,
+                )
+                .unwrap();
+            let mut refused = Default::default();
+            let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                tokio::join!(
+                    expand_with(
+                        &pages,
+                        json!({"start":8,"end":14}),
+                        Some(10),
+                        &mut refused,
+                        |selector| call.start(selector)
+                    ),
+                    async {
+                        let Event::Catalog(catalog) = wire.recv().await.unwrap() else {
+                            panic!("expected catalog")
+                        };
+                        catalog.send(Some(vec![provider(SERVER, 1)])).unwrap();
+                        let Event::Call(describe) = wire.recv().await.unwrap() else {
+                            panic!("expected describe")
+                        };
+                        let mut limits = DisplayLimits::new(4096, 4096, 0, 0);
+                        limits.start = true;
+                        assert!(describe.respond(Some(json!({"tool_display":limits}))).await);
+                        let Event::Catalog(catalog) = wire.recv().await.unwrap() else {
+                            panic!("expected catalog")
+                        };
+                        catalog.send(Some(vec![provider(SERVER, 1)])).unwrap();
+                        let Event::Call(start) = wire.recv().await.unwrap() else {
+                            panic!("expected a start write")
+                        };
+                        assert_eq!(pages.calls.load(Ordering::Relaxed), 1);
+                        assert_eq!(start.json["arguments"]["kind"], "start");
+                        assert_eq!(
+                            start.json["arguments"]["body"],
+                            json!({"fromMessage":8,"toMessage":14})
+                        );
+                        assert!(start.respond(Some(json!({"result":"stored"}))).await);
+                        pages.after_start.notify_one();
+                    },
+                )
+            })
+            .await
+            .unwrap();
+            let (reply, record) = answer;
+            let reply = reply.unwrap();
+            assert!(reply.contains("first page") && reply.contains("second page"));
+            assert_eq!(pages.calls.load(Ordering::Relaxed), 2);
+            assert_eq!(record["fromMessage"], 8);
+            assert_eq!(record["toMessage"], 14);
+            assert_eq!(record["lastMessage"], 10);
+            assert!(wire.try_recv().is_err());
         }
 
         #[tokio::test]

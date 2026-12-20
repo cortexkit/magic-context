@@ -125,7 +125,7 @@ impl Discovery {
             .flatten()
             .and_then(resolve);
         let mut state = self.0.lock().expect("display discovery");
-        if state.closed || ticket < state.published {
+        if state.closed || ticket <= state.published {
             // A slow lookup cannot revive an earlier target or undo a newer
             // lookup's fail-closed result.
             return None;
@@ -142,6 +142,15 @@ impl Discovery {
             target: target?,
             generation: state.generation.clone(),
         })
+    }
+
+    pub(super) fn invalidate(&self) {
+        let mut state = self.0.lock().expect("display discovery");
+        state.generation.revoke();
+        state.generation = Generation::default();
+        state.target = None;
+        // A lookup issued on the old connection cannot publish after resume.
+        state.published = state.issued;
     }
 
     pub(super) fn close(&self) {

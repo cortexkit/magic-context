@@ -493,16 +493,13 @@ async fn a_frozen_worker_holds_setup_and_notices_in_order_and_runs_them_when_let
     f.module
         .send(
             &f.key,
-            Job::Tool {
-                route: f.route.clone(),
-                name: "ctx_note".into(),
-                input: json!({"action": "read"}),
-                fork: false,
-                reply: tool,
-                timing: Box::new(crate::tool_timing::ToolTiming::new(
-                    std::time::Instant::now(),
-                )),
-            },
+            Job::Tool(tool_calls::Tool::with_pending_for_test(
+                f.route.clone(),
+                "ctx_note",
+                json!({"action": "read"}),
+                tool,
+                Box::new(|| panic!("a moving session must not begin display work")),
+            )),
         )
         .unwrap();
     let (pre_user, pre_user_answer) = oneshot::channel();
@@ -521,7 +518,9 @@ async fn a_frozen_worker_holds_setup_and_notices_in_order_and_runs_them_when_let
     // Idle runs while the session is held, so the barrier answers.
     f.module.idle(&f.key).await.unwrap();
     assert!(ride_answer.await.unwrap().unwrap().is_none());
-    assert_eq!(moving(tool_answer.await.unwrap()), SESSION_MOVING);
+    let (answer, display) = tool_answer.await.unwrap();
+    assert_eq!(moving(answer), SESSION_MOVING);
+    assert!(display.is_none());
     assert_eq!(pre_user_answer.await.unwrap(), Addition::default());
     // The Setup and notices are held: no session was built, saved or
     // published.

@@ -18,7 +18,6 @@ pub mod rerank;
 pub mod sources;
 pub mod text;
 
-#[cfg(test)]
 mod display_hits;
 
 #[cfg(test)]
@@ -643,7 +642,6 @@ fn memories_by_id(
             hint_content: memory.content.clone(),
             score: 1.0 - rank as f64 * 0.01,
             match_type: "fts",
-            #[cfg(test)]
             created_at: memory.created_at,
         }));
         if hits.len() >= limit {
@@ -721,20 +719,14 @@ fn visible_memories(conn: &Connection, owners: MemoryOwners<'_>, scope: &Scope) 
 /// The answer to a query made only of memory ids, or `None` when the query
 /// is not one or names no current memory; then the full search runs.
 pub fn by_ids(conn: &Connection, scope: &Scope, input: &Value) -> Option<Result<String, String>> {
-    by_ids_observed(
-        conn,
-        scope,
-        input,
-        #[cfg(test)]
-        None,
-    )
+    by_ids_observed(conn, scope, input, None)
 }
 
 pub(crate) fn by_ids_observed(
     conn: &Connection,
     scope: &Scope,
     input: &Value,
-    #[cfg(test)] observed: Option<&mut Option<crate::tool_facts::items::SearchResult>>,
+    observed: Option<&mut Option<crate::tool_facts::items::SearchResult>>,
 ) -> Option<Result<String, String>> {
     let request = match parse(input) {
         Ok(request) => request,
@@ -760,7 +752,6 @@ pub(crate) fn by_ids_observed(
     (found.is_some() || !diagnostics.suppressed_visible.is_empty()).then(|| {
         let hits = found.unwrap_or_default();
         let (reply, _shown) = format_results(request.query, &hits, scope.session, &diagnostics, "");
-        #[cfg(test)]
         if let Some(observed) = observed {
             *observed = Some(display_hits::observe(
                 request.query,
@@ -1127,9 +1118,7 @@ pub struct Prepared {
     texts: Vec<String>,
     limit: usize,
     diagnostics: Diagnostics,
-    #[cfg(test)]
     matches: Option<std::collections::HashMap<String, crate::tool_views::detail::MatchHow>>,
-    #[cfg(test)]
     reordered: bool,
 }
 
@@ -1150,7 +1139,6 @@ impl Prepared {
     pub fn reorder(&mut self, scores: &[f64]) {
         if !scores.is_empty() && scores.len() <= self.pool.len() {
             self.hits = rerank::order(std::mem::take(&mut self.pool), scores, self.limit);
-            #[cfg(test)]
             {
                 self.reordered = true;
             }
@@ -1194,16 +1182,7 @@ pub fn prepare_stamped(
     pool: Option<usize>,
     stamps: &mut crate::tool_timing::Stamps,
 ) -> Result<Prepared, String> {
-    prepare_observed(
-        conn,
-        coverage,
-        scope,
-        input,
-        pool,
-        stamps,
-        #[cfg(test)]
-        false,
-    )
+    prepare_observed(conn, coverage, scope, input, pool, stamps, false)
 }
 
 pub(crate) fn prepare_observed(
@@ -1213,7 +1192,7 @@ pub(crate) fn prepare_observed(
     input: &Value,
     pool: Option<usize>,
     stamps: &mut crate::tool_timing::Stamps,
-    #[cfg(test)] observe: bool,
+    observe: bool,
 ) -> Result<Prepared, String> {
     let request = parse(input)?;
     let mut diagnostics = Diagnostics::default();
@@ -1228,16 +1207,12 @@ pub(crate) fn prepare_observed(
         lanes.as_mut(),
         stamps,
     )?;
-    #[cfg(test)]
     let mut matches = pool
         .filter(|_| observe)
         .map(|_| std::collections::HashMap::new());
     let mut candidates: Vec<Hit> = match (&lanes, pool) {
         (Some(lanes), Some(size)) => {
-            #[cfg(test)]
             let fused = rerank::fuse_observed(lanes, matches.as_mut());
-            #[cfg(not(test))]
-            let fused = rerank::fuse(lanes);
             fused.into_iter().take(size).collect()
         }
         _ => Vec::new(),
@@ -1267,9 +1242,7 @@ pub(crate) fn prepare_observed(
         texts,
         limit: request.tool_limit.clamp(1, MAX_LIMIT),
         diagnostics,
-        #[cfg(test)]
         matches,
-        #[cfg(test)]
         reordered: false,
     })
 }
@@ -1286,14 +1259,7 @@ pub(crate) fn render_reply(
     prepared: Prepared,
     notices: &str,
 ) -> String {
-    render_observed(
-        conn,
-        scope,
-        prepared,
-        notices,
-        #[cfg(test)]
-        None,
-    )
+    render_observed(conn, scope, prepared, notices, None)
 }
 
 pub(crate) fn render_observed(
@@ -1301,7 +1267,7 @@ pub(crate) fn render_observed(
     scope: &Scope,
     prepared: Prepared,
     notices: &str,
-    #[cfg(test)] observed: Option<&mut Option<crate::tool_facts::items::SearchResult>>,
+    observed: Option<&mut Option<crate::tool_facts::items::SearchResult>>,
 ) -> String {
     let (page, shown) = format_results(
         &prepared.query,
@@ -1310,7 +1276,6 @@ pub(crate) fn render_observed(
         &prepared.diagnostics,
         notices,
     );
-    #[cfg(test)]
     if let Some(observed) = observed {
         *observed = Some(display_hits::observe(
             &prepared.query,

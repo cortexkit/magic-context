@@ -814,6 +814,7 @@ fn role_describe_advertises_compacting_preflight() {
             cortexkit_role_tool_provider::STOP_SESSION_V1,
             "tool-catalog-tools/v1",
             "tool-catalog-direct/v1",
+            "tool-views/v1",
         ])
     );
 }

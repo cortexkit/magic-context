@@ -79,7 +79,7 @@ impl Handler {
         arrived: Instant,
         handle: Option<&subc_client_rs::ModuleHandle>,
     ) -> Result<Vec<u8>, Refusal> {
-        use cortexkit_role_tool_provider::ops::{ROLE_DESCRIBE, TOOL_CATALOG};
+        use cortexkit_role_tool_provider::ops::{ROLE_DESCRIBE, TOOL_CATALOG, TOOL_VIEWS};
 
         let call = tool_call(body);
         tracing::info!(
@@ -93,7 +93,13 @@ impl Handler {
         let mut call = call?;
         // Discovery ops describe the provider; they are not model tools and
         // don't require a per-tool mode or a declared role on the route.
-        let discovery_op = matches!(call.name.as_str(), ROLE_DESCRIBE | TOOL_CATALOG);
+        let discovery_op = matches!(
+            call.name.as_str(),
+            ROLE_DESCRIBE | TOOL_CATALOG | TOOL_VIEWS
+        );
+        if tool_views_route::named_read(&call.name).is_some() {
+            return Err(tool_views_route::read_denied());
+        }
         if !discovery_op && !crate::catalog::serves_codemode(&call.name) {
             return Err(Refusal::new(
                 "call_mode_unsupported",
@@ -142,7 +148,9 @@ impl Handler {
         // the same checks (the chat's preset and plan, memory levels,
         // ownership and visibility). It can read and change exactly what that
         // chat's own direct call could, and nothing more.
-        self.session_tool(&route, call, body, arrived).await
+        self.session_tool(&route, call, body, arrived, None)
+            .await
+            .map(|(reply, _)| reply)
     }
 
     /// Automations asks for a program's catalog on the run's own route with

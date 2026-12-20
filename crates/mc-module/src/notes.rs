@@ -13,7 +13,6 @@ use serde_json::{Map, Value};
 
 use crate::context_db::{ContextDb, NoteScope, StoredNote};
 
-#[cfg(test)]
 use crate::{
     tool_facts::items::{ItemObservation, NoteRow, Page},
     tool_views::summary::NoteAction,
@@ -120,7 +119,7 @@ fn render_glance(
     offset: usize,
     now_ms: i64,
     filter: Option<&str>,
-    #[cfg(test)] facts: Option<&mut Page<NoteRow>>,
+    facts: Option<&mut Page<NoteRow>>,
 ) -> String {
     let ordered = order(notes);
     let total = ordered.len();
@@ -129,7 +128,6 @@ fn render_glance(
         return EMPTY_READ_REPLY.to_owned();
     }
     let rows: Vec<String> = page.iter().map(|note| glance_row(note, now_ms)).collect();
-    #[cfg(test)]
     let observe = |facts: &mut Page<NoteRow>, count: usize, end: usize| {
         let mut start = "## Notes\n\n".len();
         for (note, row) in page.iter().zip(&rows).take(count) {
@@ -159,7 +157,6 @@ fn render_glance(
     };
     let whole = render(page.len());
     if crate::tool_output::fits(&whole) {
-        #[cfg(test)]
         if let Some(facts) = facts {
             observe(facts, page.len(), whole.len());
         }
@@ -174,12 +171,9 @@ fn render_glance(
             read_guidance(&body)
         );
         let (reply, end) = crate::tool_output::read_preview_with_end(body, &guidance);
-        #[cfg(test)]
         if let Some(facts) = facts {
             observe(facts, 1, end);
         }
-        #[cfg(not(test))]
-        let _ = end;
         return reply;
     }
     let mut low = 1;
@@ -193,14 +187,12 @@ fn render_glance(
         }
     }
     let reply = render(low);
-    #[cfg(test)]
     if let Some(facts) = facts {
         observe(facts, low, reply.len());
     }
     reply
 }
 
-#[cfg(test)]
 fn observe_read(
     facts: &mut Page<NoteRow>,
     note: &StoredNote,
@@ -356,15 +348,7 @@ pub fn run(
     anchor: Option<u64>,
     now_ms: i64,
 ) -> Result<String, String> {
-    run_observed(
-        db,
-        scope,
-        input,
-        anchor,
-        now_ms,
-        #[cfg(test)]
-        None,
-    )
+    run_observed(db, scope, input, anchor, now_ms, None)
 }
 
 pub(crate) fn run_observed(
@@ -373,7 +357,7 @@ pub(crate) fn run_observed(
     input: &Value,
     anchor: Option<u64>,
     now_ms: i64,
-    #[cfg(test)] observed: Option<&mut Option<ItemObservation>>,
+    observed: Option<&mut Option<ItemObservation>>,
 ) -> Result<String, String> {
     let empty = Map::new();
     let args = input.as_object().unwrap_or(&empty);
@@ -395,7 +379,6 @@ pub(crate) fn run_observed(
                 || db.session_notes(scope, &["active"]),
                 now_ms,
             )?;
-            #[cfg(test)]
             if let Some(observed) = observed {
                 let mut facts = Page::applied(1, 1);
                 facts.push(0..reply.len(), _id, NoteRow::new(None, None), true);
@@ -409,13 +392,11 @@ pub(crate) fn run_observed(
         }
         "dismiss" => {
             let ids = targeted.expect("checked");
-            #[cfg(test)]
             let mut ownership = Vec::new();
             let outcomes = db.dismiss_notes_observed(
                 &ids,
                 scope,
                 now_ms,
-                #[cfg(test)]
                 observed.as_ref().map(|_| &mut ownership),
             )?;
             if let [(id, done)] = outcomes[..] {
@@ -426,7 +407,6 @@ pub(crate) fn run_observed(
                         "Error: Note #{id} not found in your session/project or already dismissed."
                     )
                 };
-                #[cfg(test)]
                 if let Some(observed) = observed {
                     let mut facts = Page::applied(usize::from(done), 1);
                     if done {
@@ -452,7 +432,6 @@ pub(crate) fn run_observed(
                 })
                 .collect();
             let heading = format!("Dismissed {dismissed} of {} notes.\n", outcomes.len());
-            #[cfg(test)]
             if let Some(observed) = observed {
                 let mut facts = Page::applied(dismissed, outcomes.len());
                 let mut start = heading.len();
@@ -474,7 +453,6 @@ pub(crate) fn run_observed(
                     .note_in_scope(id, scope)?
                     .is_some_and(|note| note.kind == "session")
             {
-                #[cfg(test)]
                 if let Some(observed) = observed {
                     *observed = Some(ItemObservation::Note(NoteAction::Update, Page::error()));
                 }
@@ -485,18 +463,15 @@ pub(crate) fn run_observed(
                     "Error: Provide 'content' and/or 'surface_condition' to update.".into(),
                 );
             };
-            #[cfg(test)]
             let mut local = false;
             if db.update_note_content_observed(
                 id,
                 scope,
                 content,
                 now_ms,
-                #[cfg(test)]
                 observed.as_ref().map(|_| &mut local),
             )? {
                 let body = format!("Updated note #{id}:\nContent: {content}");
-                #[cfg(test)]
                 if let Some(observed) = observed {
                     let mut facts = Page::applied(1, 1);
                     let len = body.len();
@@ -515,7 +490,6 @@ pub(crate) fn run_observed(
             }
         }
         "read" => {
-            #[cfg(test)]
             let mut facts = observed.as_ref().map(|_| Page::read());
             let body = match targeted {
                 Some(ids) => {
@@ -528,24 +502,18 @@ pub(crate) fn run_observed(
                             Some(note) => {
                                 let start = body.len();
                                 body.push_str(&note_body(&note, now_ms));
-                                #[cfg(test)]
                                 if let Some(facts) = &mut facts {
                                     observe_read(facts, &note, now_ms, start..body.len());
                                 }
-                                #[cfg(not(test))]
-                                let _ = start;
                             }
                             None => body.push_str(&format!("- Note #{id}: not_found")),
                         }
                     }
                     let hint = read_guidance(&body);
                     let (reply, end) = crate::tool_output::read_preview_with_end(body, hint);
-                    #[cfg(test)]
                     if let Some(facts) = &mut facts {
                         facts.retain_prefix(end);
                     }
-                    #[cfg(not(test))]
-                    let _ = end;
                     reply
                 }
                 None => {
@@ -584,12 +552,10 @@ pub(crate) fn run_observed(
                         filter.filter(|value| {
                             matches!(*value, "all" | "active" | "pending" | "ready" | "dismissed")
                         }),
-                        #[cfg(test)]
                         facts.as_mut(),
                     )
                 }
             };
-            #[cfg(test)]
             if let (Some(observed), Some(facts)) = (observed, facts) {
                 *observed = Some(ItemObservation::Note(NoteAction::Read, facts));
             }

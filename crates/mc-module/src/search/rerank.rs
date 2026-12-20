@@ -303,16 +303,12 @@ pub fn key(hit: &Hit) -> String {
 /// message inside a summary the summary lane found counts for that summary.
 /// At most [`POOL`] hits, best fused score first, ties in first-seen order.
 pub fn fuse(lanes: &Lanes) -> Vec<Hit> {
-    fuse_observed(
-        lanes,
-        #[cfg(test)]
-        None,
-    )
+    fuse_observed(lanes, None)
 }
 
 pub(super) fn fuse_observed(
     lanes: &Lanes,
-    #[cfg(test)] mut matches: Option<&mut HashMap<String, crate::tool_views::detail::MatchHow>>,
+    mut matches: Option<&mut HashMap<String, crate::tool_views::detail::MatchHow>>,
 ) -> Vec<Hit> {
     let chunks: Vec<&super::sources::ChunkHit> = lanes
         .chunk_vector
@@ -349,7 +345,6 @@ pub(super) fn fuse_observed(
             if !seen.insert(id.clone()) {
                 continue;
             }
-            #[cfg(test)]
             if let Some(matches) = matches.as_mut() {
                 use crate::tool_views::detail::MatchHow::{Both, Meaning, Words};
                 let how = if name.ends_with("_vector") {

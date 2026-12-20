@@ -293,7 +293,6 @@ fn note_row(row: &rusqlite::Row) -> rusqlite::Result<StoredNote> {
 
 /// A by-id view never inherits a project's smart notes. The caller must
 /// first prove which runner owns this harness and session pair.
-#[cfg(test)]
 pub(crate) fn view_session_note(
     conn: &Connection,
     key: &cortexkit_role_compaction::read::SessionRef,
@@ -1157,13 +1156,7 @@ impl ContextDb {
         scope: &NoteScope,
         now_ms: i64,
     ) -> Result<Vec<(i64, bool)>, String> {
-        self.dismiss_notes_observed(
-            ids,
-            scope,
-            now_ms,
-            #[cfg(test)]
-            None,
-        )
+        self.dismiss_notes_observed(ids, scope, now_ms, None)
     }
 
     pub(crate) fn dismiss_notes_observed(
@@ -1171,7 +1164,7 @@ impl ContextDb {
         ids: &[i64],
         scope: &NoteScope,
         now_ms: i64,
-        #[cfg(test)] mut ownership: Option<&mut Vec<bool>>,
+        mut ownership: Option<&mut Vec<bool>>,
     ) -> Result<Vec<(i64, bool)>, String> {
         const UPDATE: &str = "UPDATE notes SET status = 'dismissed', updated_at = ?2
                      WHERE id = ?1 AND status != 'dismissed'
@@ -1180,11 +1173,9 @@ impl ContextDb {
         self.with_connection(|conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut outcomes = Vec::new();
-            #[cfg(test)]
             let mut observed = Vec::new();
             for id in ids {
                 let values = params![id, now_ms, scope.session, scope.harness, scope.project];
-                #[cfg(test)]
                 if ownership.is_some() {
                     let mut statement =
                         tx.prepare_cached(&format!("{UPDATE} RETURNING type = 'session'"))?;
@@ -1199,7 +1190,6 @@ impl ContextDb {
                 outcomes.push((*id, changed == 1));
             }
             tx.commit()?;
-            #[cfg(test)]
             if let Some(ownership) = ownership.take() {
                 *ownership = observed;
             }
@@ -1216,14 +1206,7 @@ impl ContextDb {
         content: &str,
         now_ms: i64,
     ) -> Result<bool, String> {
-        self.update_note_content_observed(
-            id,
-            scope,
-            content,
-            now_ms,
-            #[cfg(test)]
-            None,
-        )
+        self.update_note_content_observed(id, scope, content, now_ms, None)
     }
 
     pub(crate) fn update_note_content_observed(
@@ -1232,13 +1215,12 @@ impl ContextDb {
         scope: &NoteScope,
         content: &str,
         now_ms: i64,
-        #[cfg(test)] ownership: Option<&mut bool>,
+        ownership: Option<&mut bool>,
     ) -> Result<bool, String> {
         const UPDATE: &str = "UPDATE notes SET content = ?2, updated_at = ?3 WHERE id = ?1";
         if self.note_in_scope(id, scope)?.is_none() {
             return Ok(false);
         }
-        #[cfg(test)]
         if let Some(ownership) = ownership {
             let observe = || -> rusqlite::Result<Option<bool>> {
                 let conn = self.lock();

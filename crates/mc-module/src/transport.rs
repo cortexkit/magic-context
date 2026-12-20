@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cortexkit_role_compaction::notice::NoticeRequest;
@@ -54,6 +54,8 @@ mod codemode;
 mod project_removal;
 #[path = "display/consumer.rs"]
 mod runner_consumer;
+#[path = "display/integration.rs"]
+mod tool_views_route;
 use runner_consumer::RunnerConsumer;
 
 /// A `harness_move.list_page` reply as it travels on the chat's
@@ -326,6 +328,7 @@ fn build_manifest(
     });
     let mut claims = vec![
         subc_protocol::peer::OBSERVED_PEER_CAPABILITY.to_owned(),
+        subc_protocol::peer::CALLER_ATTESTATION_CAPABILITY.to_owned(),
         subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_owned(),
         "memory-pack/v1".to_owned(),
         // Entorhinal sends this module every memory-pack install to check
@@ -376,6 +379,7 @@ fn build_manifest(
         // into no plan: no tools, no compaction, no `pre_user` hook.
         cortexkit_role_tool_provider::PROVIDES.to_owned(),
         cortexkit_role_tool_provider::STOP_SESSION_V1.to_owned(),
+        cortexkit_role_tool_provider::TOOL_VIEWS_CAPABILITY.to_owned(),
         subc_protocol::call_mode::CALL_MODES_CAPABILITY.to_owned(),
         step::PROVIDES.to_owned(),
         subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_owned(),
@@ -2252,6 +2256,7 @@ impl Drop for SwitchWatchRegistration<'_> {
 /// Serves the provider ops for the daemon.
 pub struct Handler {
     module: Module<SubcRunnerClient>,
+    display: OnceLock<Arc<crate::display::Engine>>,
     bus: Option<Arc<crate::bus::Bus>>,
     #[cfg(test)]
     removal_inputs: Option<RemovalTestInputs>,
@@ -2902,6 +2907,7 @@ struct Bound {
     route: Route,
     role: RouteRole,
     lab_scope: bool,
+    provider: Option<tool_views_route::ProviderBind>,
 }
 
 /// The roles ck-mc serves, one per route.
@@ -2911,9 +2917,7 @@ enum RouteRole {
     Tools,
     Hooks,
     /// A classic route that declared no role. `tool-provider/v1` lets a consumer
-    /// reach `role.describe` and `tool.catalog` by name on any route (core
-    /// fetches a plan's catalog that way), so such a route gets those two
-    /// ops and nothing else.
+    /// reach discovery ops by name without declaring a role.
     Discovery,
 }
 
@@ -3068,6 +3072,7 @@ impl Handler {
         ));
         Self {
             module,
+            display: OnceLock::new(),
             bus: None,
             #[cfg(test)]
             removal_inputs: None,
@@ -3458,11 +3463,17 @@ impl Handler {
         body: &[u8],
         arrived: Instant,
         handle: Option<&subc_client_rs::ModuleHandle>,
-        request_route: Option<RouteHandle>,
+        request: Option<&RequestCtx>,
         keeper_read: &mut Option<Arc<KeeperReadTiming>>,
     ) -> Result<Vec<u8>, Refusal> {
         if let Some(answer) = self
-            .dispatch_program(channel, body, arrived, handle, request_route)
+            .dispatch_program(
+                channel,
+                body,
+                arrived,
+                handle,
+                request.map(RequestCtx::route_handle),
+            )
             .await
         {
             return answer.map_err(bound_tool_refusal);
@@ -3495,10 +3506,13 @@ impl Handler {
             RouteRole::Tools | RouteRole::Discovery => {
                 let discovery = matches!(bound.role, RouteRole::Discovery);
                 let stop_route = (!discovery).then_some(&bound.route);
+                let call = tool_call(body).map_err(bound_tool_refusal)?;
+                if let Some(answer) = self.provider_read(&bound, request, &call).await {
+                    return answer.map_err(bound_tool_refusal);
+                }
                 if bound.lab_scope {
                     let keeper_miss = match keeper_tools::current(&bound.route) {
                         Ok(keeper) => {
-                            let call = tool_call(body).map_err(bound_tool_refusal)?;
                             if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
                                 return self
                                     .stop_session(stop_route, &call)
@@ -3513,7 +3527,6 @@ impl Handler {
                     };
                     let lab_miss = match self.module.lab_child(&bound.route) {
                         Ok(lab) => {
-                            let call = tool_call(body).map_err(bound_tool_refusal)?;
                             if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
                                 return self
                                     .stop_session(stop_route, &call)
@@ -3540,12 +3553,19 @@ impl Handler {
                 }
                 if discovery {
                     return self
-                        .discovery(&bound.route, body, handle)
+                        .discovery_call(&bound.route, &call, handle)
                         .await
                         .map_err(bound_tool_refusal);
                 }
                 return self
-                    .tool_at(&bound.route, body, arrived, handle)
+                    .provider_tool(
+                        &bound.route,
+                        call,
+                        body,
+                        arrived,
+                        handle,
+                        bound.provider.as_ref().zip(request),
+                    )
                     .await
                     .map_err(bound_tool_refusal);
             }
@@ -3588,180 +3608,6 @@ impl Handler {
             other => return Err(Refusal::unknown_method(other)),
         };
         answer.map_err(refusal)
-    }
-
-    /// `role.describe` or `tool.catalog`, by name in the role's
-    /// `{name, arguments}` envelope; `None` for any other name.
-    async fn role_op(
-        &self,
-        route: &Route,
-        call: &ToolCallRequest,
-        _handle: Option<&subc_client_rs::ModuleHandle>,
-    ) -> Option<Result<Vec<u8>, Refusal>> {
-        let answer = match call.name.as_str() {
-            cortexkit_role_tool_provider::ops::ROLE_DESCRIBE => {
-                crate::catalog::role_describe_bytes()
-            }
-            cortexkit_role_tool_provider::ops::TOOL_CATALOG => {
-                let root = route
-                    .project
-                    .as_ref()
-                    .map(|project| project.root.as_str())
-                    .or(route.workdir.as_deref());
-                let project = route.project.as_ref().map(|project| project.id.as_str());
-                #[cfg(feature = "managed-settings")]
-                if let (Some(handle), Some(id), Some(loader)) =
-                    (_handle, project, self.module.config().loader())
-                {
-                    loader.await_catalog_project_config(handle, id).await;
-                }
-                self.module
-                    .catalog_for_project(root, project, &call.arguments)
-            }
-            _ => return None,
-        };
-        Some(answer.map_err(crate::catalog::CatalogError::into_refusal))
-    }
-
-    /// An op on a route that declared no role: only the two role ops.
-    async fn discovery(
-        &self,
-        route: &Route,
-        body: &[u8],
-        handle: Option<&subc_client_rs::ModuleHandle>,
-    ) -> Result<Vec<u8>, Refusal> {
-        let call = tool_call(body)?;
-        self.discovery_call(route, &call, handle).await
-    }
-
-    async fn discovery_call(
-        &self,
-        route: &Route,
-        call: &ToolCallRequest,
-        handle: Option<&subc_client_rs::ModuleHandle>,
-    ) -> Result<Vec<u8>, Refusal> {
-        if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
-            return self.stop_session(None, call).await;
-        }
-        self.role_op(route, call, handle).await.unwrap_or_else(|| {
-            Err(Refusal::new(
-                codes::UNKNOWN_ROUTE_ROLE,
-                format!("`{}` needs a route opened for tool-provider/v1", call.name),
-                None,
-            ))
-        })
-    }
-
-    async fn stop_session(
-        &self,
-        route: Option<&Route>,
-        call: &ToolCallRequest,
-    ) -> Result<Vec<u8>, Refusal> {
-        use cortexkit_role_tool_provider::stop_session::{check_request, SessionKey};
-
-        let key = route
-            .filter(|route| {
-                route.session.harness != MODULE_LEVEL_HARNESS && !route.session.session.is_empty()
-            })
-            .map(|route| {
-                SessionKey::new(
-                    &route.session.runner,
-                    &route.session.harness,
-                    &route.session.session,
-                )
-            });
-        let args = check_request(call, key.as_ref())
-            .map_err(|error| Refusal::new(&error.code, error.message, error.detail))?;
-        let reply = self
-            .module
-            .stop_session(key.expect("validated session bind"), args.request_id)
-            .await;
-        Ok(serde_json::to_vec(reply.as_ref()).expect("stop replies serialize"))
-    }
-
-    /// [`Handler::tool_at`] for a call received at `Instant::now()`.
-    #[cfg(test)]
-    async fn tool(&self, route: &Route, body: &[u8]) -> Result<Vec<u8>, Refusal> {
-        self.tool_at(route, body, Instant::now(), None).await
-    }
-
-    /// An op on a `tool-provider/v1` route: a role op by name, or a model's
-    /// call to one of the `ctx_*` tools about the session the route is bound
-    /// to, answered with its tool result. `arrived` is when the transport
-    /// received the call.
-    async fn tool_at(
-        &self,
-        route: &Route,
-        body: &[u8],
-        arrived: Instant,
-        handle: Option<&subc_client_rs::ModuleHandle>,
-    ) -> Result<Vec<u8>, Refusal> {
-        let call = tool_call(body)?;
-        if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
-            return self.stop_session(Some(route), &call).await;
-        }
-        if let Some(answer) = self.role_op(route, &call, handle).await {
-            return answer;
-        }
-        self.session_tool(route, call, body, arrived).await
-    }
-
-    async fn session_tool(
-        &self,
-        route: &Route,
-        call: ToolCallRequest,
-        body: &[u8],
-        arrived: Instant,
-    ) -> Result<Vec<u8>, Refusal> {
-        // A tool call acts on the session its route is bound to; a route
-        // bound to no session answers the catalog only.
-        if route.session.harness == MODULE_LEVEL_HARNESS {
-            return Err(Refusal::new(
-                codes::ROUTE_UNBOUND,
-                format!("`{}` needs a route bound to the session", call.name),
-                None,
-            ));
-        }
-        if !call.name.starts_with("ctx_") {
-            let error = cortexkit_role_tool_provider::errors::unknown_tool(&call.name);
-            return Err(Refusal::new(&error.code, error.message, None));
-        }
-        // A malformed call key or pin, or a pin naming another tool, is
-        // refused before anything runs; a pin ck-mc can no longer honour is
-        // refused by name, and the runner records it as the call's result.
-        let pin = cortexkit_role_tool_provider::call::check_call(&call)
-            .map_err(|error| Refusal::new(&error.code, error.message, error.detail))?;
-        if let Some(pin) = pin {
-            if let Err(refused) = crate::catalog::check_pin(&pin) {
-                return Err(Refusal::new(
-                    refused.code,
-                    format!("{} can no longer honour this call's schema pin", pin.tool),
-                    Some(refused.detail),
-                ));
-            }
-        }
-        // A quick question a runner forks off the head carries the role's
-        // `fork_id`. Only a tool the catalog marks read-only runs on a fork,
-        // and it then changes nothing the person, the head or another session
-        // can observe; a malformed marker, or a marker on any other tool, is
-        // refused before anything runs. No ck-mc tool ever asks the person,
-        // so no fork call is refused for needing approval.
-        let fork = fork_call(body, &call.name)?;
-        let (text, is_error) = match self
-            .module
-            .tool_at(route, &call.name, call.arguments, fork, arrived)
-            .await
-        {
-            Ok(output) => (output, false),
-            Err(ModuleError::Tool(output)) => (output, true),
-            Err(other) => return Err(refusal(other)),
-        };
-        let mut result =
-            ToolResult::new(vec![ContentPart::text(crate::tool_output::bounded(text))]);
-        if is_error {
-            result.is_error = Some(true);
-        }
-        Ok(serde_json::to_vec(&result).expect("answers serialize"))
     }
 
     /// A hook op (`step-transform-provider/v2`). A hook concerns the session
@@ -4089,6 +3935,29 @@ fn refusal(error: ModuleError) -> Refusal {
 
 #[async_trait]
 impl ModuleHandler for Handler {
+    async fn on_hello_ack(&self, _: &subc_protocol::ModuleHelloAckBody) {
+        self.display
+            .get_or_init(|| Arc::new(crate::display::Engine::start(self.module.display_client())));
+    }
+
+    async fn on_draining(&self, _: subc_client_rs::RouteCloseReason, _: std::time::SystemTime) {
+        if let Some(engine) = self.display.get() {
+            engine.shutdown();
+        }
+    }
+
+    async fn on_connection_end(&self, end: subc_client_rs::ConnectionEnd) {
+        if let Some(engine) = self.display.get() {
+            if matches!(
+                end,
+                subc_client_rs::ConnectionEnd::Goodbye | subc_client_rs::ConnectionEnd::Closed
+            ) {
+                engine.shutdown();
+            } else {
+                engine.resumed();
+            }
+        }
+    }
     fn request_pools(&self) -> subc_client_rs::RequestPools {
         crate::user_commands::delete_approval::request_pools()
     }
@@ -4181,6 +4050,9 @@ impl ModuleHandler for Handler {
     /// classic session route takes the attested runner and bound session;
     /// a program route takes no chat identity from its opener.
     async fn on_bind(&self, request: &RouteBindRequest) -> BindDecision {
+        if let Some(engine) = self.display.get() {
+            engine.rebind(request.handle, false);
+        }
         let session = (request.call_mode != CallMode::Codemode
             && request.identity.harness != MODULE_LEVEL_HARNESS
             && !request.identity.session.is_empty())
@@ -4373,6 +4245,7 @@ impl ModuleHandler for Handler {
                         },
                         role: RouteRole::Hooks,
                         lab_scope: false,
+                        provider: None,
                     },
                 );
                 return BindDecision::accept();
@@ -4458,6 +4331,7 @@ impl ModuleHandler for Handler {
                             },
                             role: RouteRole::Hooks,
                             lab_scope: false,
+                            provider: None,
                         },
                     );
                     BindDecision::accept()
@@ -4553,18 +4427,31 @@ impl ModuleHandler for Handler {
                 },
             );
         }
+        let provider = tool_views_route::ProviderBind::new(request, role, lab_scope);
+        if let Some(engine) = self.display.get() {
+            if provider
+                .as_ref()
+                .is_some_and(tool_views_route::ProviderBind::eligible)
+            {
+                engine.rebind(request.handle, true);
+            }
+        }
         self.bound.lock().expect("bound routes").insert(
             request.handle.channel,
             Bound {
                 route,
                 role,
                 lab_scope,
+                provider,
             },
         );
         BindDecision::accept()
     }
 
     async fn on_bound(&self, handle: &RouteHandle) {
+        if let Some(engine) = self.display.get() {
+            engine.bound(*handle);
+        }
         if let Some(ProgramBinding {
             kind: ProgramRoute::Head { live, .. },
             ..
@@ -4580,6 +4467,9 @@ impl ModuleHandler for Handler {
     }
 
     async fn on_route_gone(&self, handle: &RouteHandle) {
+        if let Some(engine) = self.display.get() {
+            engine.gone(*handle);
+        }
         let mut routes = self.program_routes.lock().expect("program routes");
         if routes
             .get(&handle.channel)
@@ -4594,6 +4484,9 @@ impl ModuleHandler for Handler {
         _handle: &subc_client_rs::ModuleHandle,
     ) -> Result<(), subc_client_rs::ResumeRefused> {
         // A new daemon connection has no live routes from the old connection.
+        if let Some(engine) = self.display.get() {
+            engine.resumed();
+        }
         self.program_routes.lock().expect("program routes").clear();
         Ok(())
     }
@@ -4826,7 +4719,7 @@ impl Handler {
                 body,
                 arrived,
                 Some(&ctx.module_handle()),
-                Some(ctx.route_handle()),
+                Some(ctx),
                 keeper_read,
             )
             .await

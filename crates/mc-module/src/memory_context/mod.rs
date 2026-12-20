@@ -6,7 +6,6 @@
 pub(crate) mod project_registry;
 mod snapshot;
 mod workspace_head;
-#[cfg(test)]
 pub(crate) use workspace_head::read as read_workspace_head;
 pub(crate) use workspace_head::{FleetPlacement, WorkspaceHead};
 

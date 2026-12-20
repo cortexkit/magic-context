@@ -271,6 +271,7 @@ impl CatalogFixture {
                 },
                 role,
                 lab_scope: false,
+                provider: None,
             },
         );
     }

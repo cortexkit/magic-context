@@ -685,7 +685,12 @@ async fn stop_session_manifest_and_role_describe_declare_the_provider_capability
     let reply: Value = serde_json::from_slice(&handler.dispatch(1, &body).await.unwrap()).unwrap();
     assert_eq!(
         reply["majors"][0]["ops"],
-        json!(["role.describe", "tool.catalog", "tool.stop_session"])
+        json!([
+            "role.describe",
+            "tool.catalog",
+            "tool.stop_session",
+            "tool.views"
+        ])
     );
     assert_eq!(
         reply["capabilities"],
@@ -697,6 +702,7 @@ async fn stop_session_manifest_and_role_describe_declare_the_provider_capability
             "stop-session/v1",
             "tool-catalog-tools/v1",
             "tool-catalog-direct/v1",
+            "tool-views/v1",
         ])
     );
     for enabled in [false, true] {
@@ -706,6 +712,7 @@ async fn stop_session_manifest_and_role_describe_declare_the_provider_capability
         let mut expected = vec![
             peer::OBSERVED_PEER_CAPABILITY,
             peer::OPERATOR_APP_CAPABILITY,
+            peer::CALLER_ATTESTATION_CAPABILITY,
             "memory-pack/v1",
             crate::memory_profile::consumer::CAPABILITY,
             "ck-catalog-consumer-check-replaces/v1",
@@ -728,6 +735,7 @@ async fn stop_session_manifest_and_role_describe_declare_the_provider_capability
             "doctor/v1",
             cortexkit_role_user_commands::PROVIDES,
             cortexkit_role_tool_provider::PROVIDES,
+            "tool-views/v1",
             "call-modes/v1",
             step::PROVIDES,
             scope::BIND_NO_PROJECT_CAPABILITY,

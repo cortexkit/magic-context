@@ -1,0 +1,995 @@
+{
+  "views": {
+    "tp1:ctx_expand:7abd0770dcabf0e5d41e08d389136307b6a61e42a151f52d9a155bbf0bdf96e4:1": {
+      "record_schema": {
+        "name": "mc_ctx_expand",
+        "revision": 1,
+        "fields": {
+          "action": "code",
+          "count": "integer",
+          "cut": "boolean",
+          "effect": "code",
+          "firstMessage": "integer",
+          "fromMessage": "integer",
+          "label": "label",
+          "lastMessage": "integer",
+          "more": "boolean",
+          "offset": "integer",
+          "returned": "integer",
+          "tag": "integer",
+          "toMessage": "integer",
+          "unsent": "boolean"
+        }
+      },
+      "reads": [],
+      "template": {
+        "page": {
+          "catalog": {
+            "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+            "version": "1.1"
+          },
+          "executionDialect": "1.0",
+          "profile": "tool_page",
+          "reads": [],
+          "schema": "occipital.template/1",
+          "source": "export const textBudget = 262144\n\n<Facts>\n<Fact label=\"Requested message\" value={input.message} />\n<Fact label=\"Requested from\" value={input.start} />\n<Fact label=\"Requested to\" value={input.end} />\n<Fact label=\"Requested offset\" value={input.offset} />\n<Fact label=\"Requested tag\" value={Text(view.record.tag ?? view.start.tag ?? \"\")} />\n</Facts>\n\n\n{true ? (view.output == null\n  ? <Hint text=\"No tool reply is available.\" />\n  : <Fold text={view.output} markdown={false} />) : null}\n"
+        },
+        "row": {
+          "catalog": {
+            "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+            "version": "1.1"
+          },
+          "executionDialect": "1.0",
+          "profile": "tool_row",
+          "reads": [],
+          "schema": "occipital.template/1",
+          "source": "export const failed = view.call.isError == true || view.record.outcome == \"error\"\nexport const count = view.record.count ?? 0\nexport const label = Text((view.record == null ? view.start.label : view.record.label) ?? \"\")\nexport const labelSegment = label == \"\" ? \"\" : \" · \" + label\nexport const verb = failed ? \"Requested earlier history\" : view.call.phase == \"running\" ? \"Requesting earlier history\" : view.call.phase != \"answered\" ? \"Requested earlier history\" : view.record.effect == \"noop\" ? (\"Made no change\") : view.record.effect == \"replayed\" ? (\"Reused a result\") : view.record.action == \"ctx_expand\" ? (\"Opened earlier history\") : \"Requested earlier history\"\nexport const first = view.record.firstMessage\nexport const last = view.record.lastMessage\nexport const from = view.record.fromMessage ?? view.start.fromMessage ?? input.message ?? input.start\nexport const to = view.record.toMessage ?? view.start.toMessage ?? input.message ?? input.end\nexport const tag = view.record.tag ?? view.start.tag\nexport const segments = !failed && view.call.phase == \"answered\" && first != null && last != null ? (first == last ? \" · message \" + Text(first) : \" · messages \" + Text(first) + \" to \" + Text(last)) : (tag != null ? \" · tag \" + Text(tag) : from != null && to != null ? (from == to ? \" · message \" + Text(from) : \" · messages \" + Text(from) + \" to \" + Text(to)) : \"\")\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"reader\" title={verb + segments} failed={failed} />\n</Slot>\n"
+        }
+      },
+      "template_revision": 1,
+      "tool": {
+        "name": "ctx_expand",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "end": {
+              "description": "Last message ordinal of the range, inclusive, not a tag number.",
+              "type": "number"
+            },
+            "message": {
+              "description": "Message ordinal from a <session-history> heading or a ctx_search hit, not a tag number. Returns that one message in full. Use alone.",
+              "type": "number"
+            },
+            "offset": {
+              "description": "With tag or message only, skip this many display lines (default 0); display lines include headings and wrap original lines at 8,192 UTF-8 bytes.",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "start": {
+              "description": "First message ordinal of the range (a <session-history> heading's start, or a ctx_search hit), not a tag number.",
+              "type": "number"
+            },
+            "tag": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "description": "Tag number from a §N§ tag or a [dropped §N§] placeholder, not a message ordinal. Returns that one item in full. Use alone."
+            },
+            "verbose": {
+              "description": "With start/end: one entry per message with ordinal and per-part preview instead of the transcript.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "semantics": 1
+      },
+      "summary": [
+        {
+          "when": {
+            "field": "effect",
+            "is": "noop"
+          },
+          "verb": "Made no change",
+          "now": "Checking for changes",
+          "kind": "read"
+        },
+        {
+          "when": {
+            "field": "effect",
+            "is": "replayed"
+          },
+          "verb": "Reused a result",
+          "now": "Reusing a result",
+          "kind": "read"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "ctx_expand"
+          },
+          "verb": "Opened earlier history",
+          "now": "Opening earlier history",
+          "kind": "read"
+        },
+        {
+          "verb": "Requested earlier history",
+          "now": "Requesting earlier history",
+          "kind": "read"
+        }
+      ]
+    },
+    "tp1:ctx_keep:561806892f006137c79069467e315c4c979b416c7e6d0392088039ea809fde70:1": {
+      "record_schema": {
+        "name": "mc_ctx_keep",
+        "revision": 1,
+        "fields": {
+          "action": "code",
+          "count": "integer",
+          "effect": "code",
+          "label": "label",
+          "notFound": "integer",
+          "overLimit": "integer",
+          "ranges": "id"
+        }
+      },
+      "reads": [],
+      "template": {
+        "row": {
+          "catalog": {
+            "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+            "version": "1.1"
+          },
+          "executionDialect": "1.0",
+          "profile": "tool_row",
+          "reads": [],
+          "schema": "occipital.template/1",
+          "source": "export const failed = view.call.isError == true || view.record.outcome == \"error\"\nexport const count = view.record.count ?? 0\nexport const label = Text((view.record == null ? view.start.label : view.record.label) ?? \"\")\nexport const labelSegment = label == \"\" ? \"\" : \" · \" + label\nexport const verb = failed ? \"Requested context retention\" : view.call.phase == \"running\" ? \"Requesting context retention\" : view.call.phase != \"answered\" ? \"Requested context retention\" : view.record.effect == \"noop\" ? (\"Made no change\") : view.record.effect == \"replayed\" ? (\"Reused a result\") : view.record.action == \"keep\" ? (count == 0 ? \"Kept context\" : \"Kept \" + Text(count) + (count == 1 ? \" item\" : \" items\")) : \"Requested context retention\"\nexport const skipped = (view.record.notFound ?? 0) + (view.record.overLimit ?? 0)\nexport const segments = skipped > 0 ? \" · \" + Text(skipped) + \" skipped\" : \"\"\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"stamp\" title={verb + segments} failed={failed} />\n</Slot>\n"
+        }
+      },
+      "template_revision": 1,
+      "tool": {
+        "name": "ctx_keep",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "note": {
+              "description": "A few lines on where you are and what comes next.",
+              "type": "string"
+            },
+            "tags": {
+              "description": "Tag IDs to keep, most important first: \"12,3-5\".",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tags",
+            "note"
+          ],
+          "type": "object"
+        },
+        "semantics": 1
+      },
+      "summary": [
+        {
+          "when": {
+            "field": "effect",
+            "is": "noop"
+          },
+          "verb": "Made no change",
+          "now": "Checking for changes",
+          "kind": "housekeeping"
+        },
+        {
+          "when": {
+            "field": "effect",
+            "is": "replayed"
+          },
+          "verb": "Reused a result",
+          "now": "Reusing a result",
+          "kind": "housekeeping"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "keep"
+          },
+          "verb": "Kept context",
+          "now": "Keeping context",
+          "kind": "housekeeping"
+        },
+        {
+          "verb": "Requested context retention",
+          "now": "Requesting context retention",
+          "kind": "housekeeping"
+        }
+      ]
+    },
+    "tp1:ctx_memory:c1f6d6e614ad645787c4add45d5bca00edd62bfaff5b8ebdca06b34c715435b3:1": {
+      "record_schema": {
+        "name": "mc_ctx_memory",
+        "revision": 1,
+        "fields": {
+          "action": "code",
+          "archiveReason": "label",
+          "categories": "id",
+          "count": "integer",
+          "effect": "code",
+          "ids": "id",
+          "label": "label",
+          "levels": "code",
+          "merged": "id",
+          "readIds": "id",
+          "survivor": "id"
+        }
+      },
+      "reads": [
+        {
+          "op": "view.memories",
+          "name": "memories",
+          "ids": {
+            "from": "record",
+            "field": "readIds"
+          }
+        }
+      ],
+      "template": {
+        "page": {
+          "catalog": {
+            "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+            "version": "1.1"
+          },
+          "executionDialect": "1.0",
+          "profile": "tool_page",
+          "reads": [],
+          "schema": "occipital.template/1",
+          "source": "export const textBudget = 262144\nexport const read = view.reads.memories\nexport const items = read.value.items ?? []\nexport const failed = view.call.isError == true || view.record.outcome == \"error\"\nexport const size = Sum(Each(items, \"item\", Len(item.text) + Len(item.id) + Len(item.facts.category) + Len(item.facts.level) + Len(item.facts.status)))\nexport const showItems = !failed && view.call.phase == \"answered\" && view.record.readIds != null && read.status == \"ready\" && Count(items) > 0 && Count(items) <= 50 && size <= textBudget\nexport const missingItems = Sum(Each(items, \"item\", item.found == true && item.text != null ? 0 : 1)) > 0\n\n{showItems ? Each(items, \"item\", item.found == true && item.text != null\n  ? [<Facts>\n      <Fact label=\"Current text for item\" value={Text(item.id)} />\n      <Fact label=\"Current category\" value={Text(item.facts.category ?? \"\")} />\n      <Fact label=\"Current level\" value={Text(item.facts.level ?? \"\")} />\n    </Facts>, <Fold text={item.text} markdown={false} />]\n  : <Hint text={\"Item \" + Text(item.id) + \" is not available now.\"} />) : null}\n\n{!showItems ? <Hint text=\"Current text is unavailable. The stored reply is shown when available.\" /> : null}\n\n{showItems && missingItems && view.output != null ? <Hint text=\"Stored tool reply\" /> : null}\n\n{!showItems ? <Facts>\n<Fact label=\"Requested action\" value={input.action} />\n<Fact label=\"Requested offset\" value={input.offset} />\n</Facts> : null}\n\n\n{!showItems || missingItems ? (view.output == null\n  ? <Hint text=\"No tool reply is available.\" />\n  : <Fold text={view.output} markdown={false} />) : null}\n"
+        },
+        "row": {
+          "catalog": {
+            "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+            "version": "1.1"
+          },
+          "executionDialect": "1.0",
+          "profile": "tool_row",
+          "reads": [],
+          "schema": "occipital.template/1",
+          "source": "export const failed = view.call.isError == true || view.record.outcome == \"error\"\nexport const count = view.record.count ?? 0\nexport const label = Text((view.record == null ? view.start.label : view.record.label) ?? \"\")\nexport const labelSegment = label == \"\" ? \"\" : \" · \" + label\nexport const verb = failed ? \"Requested a memory operation\" : view.call.phase == \"running\" ? \"Requesting a memory operation\" : view.call.phase != \"answered\" ? \"Requested a memory operation\" : view.record.effect == \"noop\" ? (\"Made no change\") : view.record.effect == \"replayed\" ? (\"Reused a result\") : view.record.action == \"get\" ? (count == 1 ? \"Read a memory\" : \"Read memories\") : view.record.action == \"list\" ? (\"Listed memories\") : view.record.action == \"write\" ? (\"Saved a memory\") : view.record.action == \"review\" ? (\"Sent a fact for review\") : view.record.action == \"update\" ? (\"Updated a memory\") : view.record.action == \"archive\" ? (count == 1 ? \"Archived a memory\" : \"Archived memories\") : view.record.action == \"merge\" ? (\"Merged memories\") : view.record.action == \"restore\" ? (\"Restored a memory\") : view.record.action == \"accept\" ? (\"Accepted a change\") : view.record.action == \"keep\" ? (\"Kept a memory\") : view.record.action == \"match\" ? (\"Recognized a memory\") : \"Requested a memory operation\"\nexport const segments = failed ? \"\" : labelSegment\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"memory\" title={verb + segments} failed={failed} />\n</Slot>\n"
+        }
+      },
+      "template_revision": 1,
+      "tool": {
+        "name": "ctx_memory",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "description": "write | update | archive | merge | get | list: read the memories you can see, 100 at a time (level, optional category; offset for the next page) | restore | accept (apply a keeper proposal) | keep (decline one or confirm a memory)",
+              "enum": [
+                "write",
+                "update",
+                "archive",
+                "merge",
+                "get",
+                "list",
+                "restore",
+                "accept",
+                "keep"
+              ],
+              "type": "string"
+            },
+            "category": {
+              "description": "Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it. Pass an empty string for archive, get, restore, accept and keep. For list, a category to show, or an empty string for all.",
+              "type": "string"
+            },
+            "content": {
+              "description": "Send on every call. Write, update and merge take memory text. For accept, pass an empty string to use the proposal as written, or edited text for a proposal that changes text. Archive, get, list, restore and keep take an empty string.",
+              "type": "string"
+            },
+            "ids": {
+              "description": "One memory id for update, one or more for archive, two or more for merge, 1–20 for get. Restore takes the memory id and optional archived revision. Accept and decline take the memory id followed by its keeper proposal number. To keep a memory with no open proposal, pass only the memory id. Write takes an empty list. List takes an empty list.",
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "level": {
+              "description": "Where a write goes: project (the default) for this project; workspace for a fact that clearly holds for every project in this project's workspace, since it then appears in all their sessions; global for a fact about the person, which is passed to the review that keeps the user profile instead of being saved directly. When unsure, use project.",
+              "enum": [
+                "project",
+                "workspace",
+                "global"
+              ],
+              "type": "string"
+            },
+            "offset": {
+              "description": "List only: the row to start from. The reply names the next page's offset.",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reason": {
+              "description": "Why it is being archived (optional).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "content",
+            "category",
+            "ids"
+          ],
+          "type": "object"
+        },
+        "semantics": 1
+      },
+      "summary": [
+        {
+          "when": {
+            "field": "effect",
+            "is": "noop"
+          },
+          "verb": "Made no change",
+          "now": "Checking for changes",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "effect",
+            "is": "replayed"
+          },
+          "verb": "Reused a result",
+          "now": "Reusing a result",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "get"
+          },
+          "verb": "Read memories",
+          "now": "Reading memories",
+          "kind": "read"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "list"
+          },
+          "verb": "Listed memories",
+          "now": "Listing memories",
+          "kind": "read"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "write"
+          },
+          "verb": "Saved a memory",
+          "now": "Saving a memory",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "review"
+          },
+          "verb": "Sent a fact for review",
+          "now": "Sending a fact for review",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "update"
+          },
+          "verb": "Updated a memory",
+          "now": "Updating a memory",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "archive"
+          },
+          "verb": "Archived memories",
+          "now": "Archiving memories",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "merge"
+          },
+          "verb": "Merged memories",
+          "now": "Merging memories",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "restore"
+          },
+          "verb": "Restored a memory",
+          "now": "Restoring a memory",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "accept"
+          },
+          "verb": "Accepted a change",
+          "now": "Accepting a change",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "keep"
+          },
+          "verb": "Kept a memory",
+          "now": "Keeping a memory",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "match"
+          },
+          "verb": "Recognized a memory",
+          "now": "Checking a memory",
+          "kind": "edit"
+        },
+        {
+          "verb": "Requested a memory operation",
+          "now": "Requesting a memory operation",
+          "kind": "other"
+        }
+      ]
+    },
+    "tp1:ctx_note:06bd9499eff0b5ecb34d618f923ec327e10c9d5490d610d9989b451cba5e1923:1": {
+      "record_schema": {
+        "name": "mc_ctx_note",
+        "revision": 1,
+        "fields": {
+          "action": "code",
+          "count": "integer",
+          "effect": "code",
+          "ids": "id",
+          "label": "label",
+          "readIds": "id",
+          "status": "code"
+        }
+      },
+      "reads": [
+        {
+          "op": "view.notes",
+          "name": "notes",
+          "ids": {
+            "from": "record",
+            "field": "readIds"
+          }
+        }
+      ],
+      "template": {
+        "page": {
+          "catalog": {
+            "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+            "version": "1.1"
+          },
+          "executionDialect": "1.0",
+          "profile": "tool_page",
+          "reads": [],
+          "schema": "occipital.template/1",
+          "source": "export const textBudget = 262144\nexport const read = view.reads.notes\nexport const items = read.value.items ?? []\nexport const failed = view.call.isError == true || view.record.outcome == \"error\"\nexport const size = Sum(Each(items, \"item\", Len(item.text) + Len(item.id) + Len(item.facts.category) + Len(item.facts.level) + Len(item.facts.status)))\nexport const showItems = !failed && view.call.phase == \"answered\" && view.record.readIds != null && read.status == \"ready\" && Count(items) > 0 && Count(items) <= 50 && size <= textBudget\nexport const missingItems = Sum(Each(items, \"item\", item.found == true && item.text != null ? 0 : 1)) > 0\n\n{showItems ? Each(items, \"item\", item.found == true && item.text != null\n  ? [<Facts>\n      <Fact label=\"Current text for item\" value={Text(item.id)} />\n      <Fact label=\"Current status\" value={Text(item.facts.status ?? \"\")} />\n    </Facts>, <Fold text={item.text} markdown={false} />]\n  : <Hint text={\"Item \" + Text(item.id) + \" is not available now.\"} />) : null}\n\n{!showItems ? <Hint text=\"Current text is unavailable. The stored reply is shown when available.\" /> : null}\n\n{showItems && missingItems && view.output != null ? <Hint text=\"Stored tool reply\" /> : null}\n\n{!showItems ? <Facts>\n<Fact label=\"Requested action\" value={input.action} />\n<Fact label=\"Requested offset\" value={input.offset} />\n</Facts> : null}\n\n\n{!showItems || missingItems ? (view.output == null\n  ? <Hint text=\"No tool reply is available.\" />\n  : <Fold text={view.output} markdown={false} />) : null}\n"
+        },
+        "row": {
+          "catalog": {
+            "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+            "version": "1.1"
+          },
+          "executionDialect": "1.0",
+          "profile": "tool_row",
+          "reads": [],
+          "schema": "occipital.template/1",
+          "source": "export const failed = view.call.isError == true || view.record.outcome == \"error\"\nexport const count = view.record.count ?? 0\nexport const label = Text((view.record == null ? view.start.label : view.record.label) ?? \"\")\nexport const labelSegment = label == \"\" ? \"\" : \" · \" + label\nexport const verb = failed ? \"Requested a note operation\" : view.call.phase == \"running\" ? \"Requesting a note operation\" : view.call.phase != \"answered\" ? \"Requested a note operation\" : view.record.effect == \"noop\" ? (\"Made no change\") : view.record.effect == \"replayed\" ? (\"Reused a result\") : view.record.action == \"read\" ? (count == 1 ? \"Read a note\" : \"Read notes\") : view.record.action == \"write\" ? (\"Noted\") : view.record.action == \"update\" ? (\"Updated a note\") : view.record.action == \"dismiss\" ? (count == 1 ? \"Dismissed a note\" : \"Dismissed notes\") : \"Requested a note operation\"\nexport const segments = failed ? \"\" : labelSegment\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"checklist\" title={verb + segments} failed={failed} />\n</Slot>\n"
+        }
+      },
+      "template_revision": 1,
+      "tool": {
+        "name": "ctx_note",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "description": "write | read | update | dismiss.",
+              "enum": [
+                "write",
+                "read",
+                "dismiss",
+                "update"
+              ],
+              "type": "string"
+            },
+            "content": {
+              "description": "Send on every call: read and dismiss take an empty string. For write and update, the note text: first line is the title (under 80 chars), then the detail.",
+              "type": "string"
+            },
+            "filter": {
+              "description": "Read filter: all, active, pending, ready, dismissed. Omitted: active session notes plus every current project note; active shows only active-status notes.",
+              "enum": [
+                "all",
+                "active",
+                "pending",
+                "ready",
+                "dismissed"
+              ],
+              "type": "string"
+            },
+            "limit": {
+              "description": "Rows per read (default 25).",
+              "type": "number"
+            },
+            "note_ids": {
+              "description": "Note ids: one for update, 1–50 for dismiss, or 1–50 to read those notes in full. Write and a plain read take an empty list.",
+              "items": {
+                "maximum": 9007199254740991,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "maxItems": 50,
+              "type": "array"
+            },
+            "offset": {
+              "description": "Skip this many newest rows (default 0).",
+              "type": "number"
+            }
+          },
+          "required": [
+            "action",
+            "content",
+            "note_ids"
+          ],
+          "type": "object"
+        },
+        "semantics": 1
+      },
+      "summary": [
+        {
+          "when": {
+            "field": "effect",
+            "is": "noop"
+          },
+          "verb": "Made no change",
+          "now": "Checking for changes",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "effect",
+            "is": "replayed"
+          },
+          "verb": "Reused a result",
+          "now": "Reusing a result",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "read"
+          },
+          "verb": "Read notes",
+          "now": "Reading notes",
+          "kind": "read"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "write"
+          },
+          "verb": "Saved a note",
+          "now": "Saving a note",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "update"
+          },
+          "verb": "Updated a note",
+          "now": "Updating a note",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "dismiss"
+          },
+          "verb": "Dismissed notes",
+          "now": "Dismissing notes",
+          "kind": "edit"
+        },
+        {
+          "verb": "Requested a note operation",
+          "now": "Requesting a note operation",
+          "kind": "other"
+        }
+      ]
+    },
+    "tp1:ctx_note:cf84d0fffd0c46b40b50c6297d8d02f73ef5e0527f66cd14e24718ce1e3ef4f4:1": {
+      "record_schema": {
+        "name": "mc_ctx_note",
+        "revision": 1,
+        "fields": {
+          "action": "code",
+          "count": "integer",
+          "effect": "code",
+          "ids": "id",
+          "label": "label",
+          "readIds": "id",
+          "status": "code"
+        }
+      },
+      "reads": [
+        {
+          "op": "view.notes",
+          "name": "notes",
+          "ids": {
+            "from": "record",
+            "field": "readIds"
+          }
+        }
+      ],
+      "template": {
+        "page": {
+          "catalog": {
+            "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+            "version": "1.1"
+          },
+          "executionDialect": "1.0",
+          "profile": "tool_page",
+          "reads": [],
+          "schema": "occipital.template/1",
+          "source": "export const textBudget = 262144\nexport const read = view.reads.notes\nexport const items = read.value.items ?? []\nexport const failed = view.call.isError == true || view.record.outcome == \"error\"\nexport const size = Sum(Each(items, \"item\", Len(item.text) + Len(item.id) + Len(item.facts.category) + Len(item.facts.level) + Len(item.facts.status)))\nexport const showItems = !failed && view.call.phase == \"answered\" && view.record.readIds != null && read.status == \"ready\" && Count(items) > 0 && Count(items) <= 50 && size <= textBudget\nexport const missingItems = Sum(Each(items, \"item\", item.found == true && item.text != null ? 0 : 1)) > 0\n\n{showItems ? Each(items, \"item\", item.found == true && item.text != null\n  ? [<Facts>\n      <Fact label=\"Current text for item\" value={Text(item.id)} />\n      <Fact label=\"Current status\" value={Text(item.facts.status ?? \"\")} />\n    </Facts>, <Fold text={item.text} markdown={false} />]\n  : <Hint text={\"Item \" + Text(item.id) + \" is not available now.\"} />) : null}\n\n{!showItems ? <Hint text=\"Current text is unavailable. The stored reply is shown when available.\" /> : null}\n\n{showItems && missingItems && view.output != null ? <Hint text=\"Stored tool reply\" /> : null}\n\n{!showItems ? <Facts>\n<Fact label=\"Requested action\" value={input.action} />\n<Fact label=\"Requested offset\" value={input.offset} />\n</Facts> : null}\n\n\n{!showItems || missingItems ? (view.output == null\n  ? <Hint text=\"No tool reply is available.\" />\n  : <Fold text={view.output} markdown={false} />) : null}\n"
+        },
+        "row": {
+          "catalog": {
+            "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+            "version": "1.1"
+          },
+          "executionDialect": "1.0",
+          "profile": "tool_row",
+          "reads": [],
+          "schema": "occipital.template/1",
+          "source": "export const failed = view.call.isError == true || view.record.outcome == \"error\"\nexport const count = view.record.count ?? 0\nexport const label = Text((view.record == null ? view.start.label : view.record.label) ?? \"\")\nexport const labelSegment = label == \"\" ? \"\" : \" · \" + label\nexport const verb = failed ? \"Requested a note operation\" : view.call.phase == \"running\" ? \"Requesting a note operation\" : view.call.phase != \"answered\" ? \"Requested a note operation\" : view.record.effect == \"noop\" ? (\"Made no change\") : view.record.effect == \"replayed\" ? (\"Reused a result\") : view.record.action == \"read\" ? (count == 1 ? \"Read a note\" : \"Read notes\") : view.record.action == \"write\" ? (\"Noted\") : view.record.action == \"update\" ? (\"Updated a note\") : view.record.action == \"dismiss\" ? (count == 1 ? \"Dismissed a note\" : \"Dismissed notes\") : \"Requested a note operation\"\nexport const segments = failed ? \"\" : labelSegment\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"checklist\" title={verb + segments} failed={failed} />\n</Slot>\n"
+        }
+      },
+      "template_revision": 1,
+      "tool": {
+        "name": "ctx_note",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "description": "write | read | update | dismiss.",
+              "enum": [
+                "write",
+                "read",
+                "dismiss",
+                "update"
+              ],
+              "type": "string"
+            },
+            "content": {
+              "description": "Send on every call: read and dismiss take an empty string. For write and update, the note text: first line is the title (under 80 chars), then the detail.",
+              "type": "string"
+            },
+            "filter": {
+              "description": "Read filter: all, active, pending (unsurfaced smart notes), ready, dismissed. Omitted, it shows active session notes plus every current smart note (pending included); active shows only notes whose stored status is active.",
+              "enum": [
+                "all",
+                "active",
+                "pending",
+                "ready",
+                "dismissed"
+              ],
+              "type": "string"
+            },
+            "limit": {
+              "description": "Rows per read (default 25).",
+              "type": "number"
+            },
+            "note_ids": {
+              "description": "Note ids: one for update, 1–50 for dismiss, or 1–50 to read those notes in full. Write and a plain read take an empty list.",
+              "items": {
+                "maximum": 9007199254740991,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "maxItems": 50,
+              "type": "array"
+            },
+            "offset": {
+              "description": "Skip this many newest rows (default 0).",
+              "type": "number"
+            },
+            "surface_condition": {
+              "description": "Makes this a smart note: a condition an outside checker can verify on its own, periodically — repository state, releases, web pages, anything it can look up — never something only this conversation knows. The note is parked until the condition holds.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "content",
+            "note_ids"
+          ],
+          "type": "object"
+        },
+        "semantics": 1
+      },
+      "summary": [
+        {
+          "when": {
+            "field": "effect",
+            "is": "noop"
+          },
+          "verb": "Made no change",
+          "now": "Checking for changes",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "effect",
+            "is": "replayed"
+          },
+          "verb": "Reused a result",
+          "now": "Reusing a result",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "read"
+          },
+          "verb": "Read notes",
+          "now": "Reading notes",
+          "kind": "read"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "write"
+          },
+          "verb": "Saved a note",
+          "now": "Saving a note",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "update"
+          },
+          "verb": "Updated a note",
+          "now": "Updating a note",
+          "kind": "edit"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "dismiss"
+          },
+          "verb": "Dismissed notes",
+          "now": "Dismissing notes",
+          "kind": "edit"
+        },
+        {
+          "verb": "Requested a note operation",
+          "now": "Requesting a note operation",
+          "kind": "other"
+        }
+      ]
+    },
+    "tp1:ctx_reduce:69c7dd3393dc8af19386eb80f849df7a1943126bfe1a14769bfff1182b88abf6:1": {
+      "record_schema": {
+        "name": "mc_ctx_reduce",
+        "revision": 1,
+        "fields": {
+          "action": "code",
+          "count": "integer",
+          "effect": "code",
+          "label": "label",
+          "ranges": "id",
+          "selfCount": "integer",
+          "skipReasons": "code",
+          "skipped": "integer"
+        }
+      },
+      "reads": [],
+      "template": {
+        "row": {
+          "catalog": {
+            "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+            "version": "1.1"
+          },
+          "executionDialect": "1.0",
+          "profile": "tool_row",
+          "reads": [],
+          "schema": "occipital.template/1",
+          "source": "export const failed = view.call.isError == true || view.record.outcome == \"error\"\nexport const count = view.record.count ?? 0\nexport const label = Text((view.record == null ? view.start.label : view.record.label) ?? \"\")\nexport const labelSegment = label == \"\" ? \"\" : \" · \" + label\nexport const verb = failed ? \"Requested stamping\" : view.call.phase == \"running\" ? \"Requesting stamping\" : view.call.phase != \"answered\" ? \"Requested stamping\" : view.record.effect == \"noop\" ? (\"Made no change\") : view.record.effect == \"replayed\" ? (\"Reused a result\") : view.record.action == \"drop\" ? (count == 0 ? \"Requested stamping\" : \"Stamped \" + Text(count) + (count == 1 ? \" item\" : \" items\")) : \"Requested stamping\"\nexport const noop = view.record.effect == \"noop\"\nexport const skipped = view.record.skipped ?? 0\nexport const own = view.record.selfCount ?? 0\nexport const acknowledged = !failed && view.call.phase == \"answered\" && noop && count > 0 ? \" · \" + Text(count) + (count == 1 ? \" item acknowledged\" : \" items acknowledged\") : \"\"\nexport const segments = acknowledged + (own > 0 ? \" · \" + Text(own) + \" from this call\" : \"\") + (skipped > 0 ? \" · \" + Text(skipped) + \" skipped\" : \"\")\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"stamp\" title={verb + segments} failed={failed} />\n</Slot>\n"
+        }
+      },
+      "template_revision": 1,
+      "tool": {
+        "name": "ctx_reduce",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "drop": {
+              "description": "Tag IDs to drop: \"3-5\", \"1,2,9\", \"1-5,8,12-15\".",
+              "type": "string"
+            }
+          },
+          "required": [
+            "drop"
+          ],
+          "type": "object"
+        },
+        "semantics": 1
+      },
+      "summary": [
+        {
+          "when": {
+            "field": "effect",
+            "is": "noop"
+          },
+          "verb": "Made no change",
+          "now": "Checking for changes",
+          "kind": "housekeeping"
+        },
+        {
+          "when": {
+            "field": "effect",
+            "is": "replayed"
+          },
+          "verb": "Reused a result",
+          "now": "Reusing a result",
+          "kind": "housekeeping"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "drop"
+          },
+          "verb": "Stamped items",
+          "now": "Stamping items",
+          "kind": "housekeeping"
+        },
+        {
+          "verb": "Requested stamping",
+          "now": "Requesting stamping",
+          "kind": "housekeeping"
+        }
+      ]
+    },
+    "tp1:ctx_search:36ed2de214be00f8a0a281dc7e6bb3da815b9da5c2a233b9c9006f148ee11561:1": {
+      "record_schema": {
+        "name": "mc_ctx_search",
+        "revision": 1,
+        "fields": {
+          "action": "code",
+          "count": "integer",
+          "effect": "code",
+          "hiddenVisible": "integer",
+          "label": "label",
+          "shown": "integer",
+          "total": "integer"
+        }
+      },
+      "reads": [],
+      "template": {
+        "page": {
+          "catalog": {
+            "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+            "version": "1.1"
+          },
+          "executionDialect": "1.0",
+          "profile": "tool_page",
+          "reads": [],
+          "schema": "occipital.template/1",
+          "source": "export const textBudget = 262144\nexport const failed = view.call.isError == true || view.record.outcome == \"error\"\nexport const groups = view.detail.groups ?? []\nexport const shown = Count(groups)\nexport const total = view.record.total\nexport const size = Sum(Each(groups, \"group\", Len(group.title) + Len(group.subtitle) + Len(group.open) + Sum(Each(group.lines, \"line\", Len(line.text) + Len(line.how)))))\nexport const showMatches = !failed && view.call.phase == \"answered\" && (view.record.shown ?? 0) > 0 && shown > 0 && shown <= 200 && size <= textBudget\n\n{showMatches ? <Matches groups={groups} shown={shown} total={total} /> : null}\n\n{showMatches && view.detail.truncated == true ? <Hint text=\"Only part of the match detail was kept.\" /> : null}\n\n{!showMatches && !failed && (view.record.shown ?? 0) > 0 ? <Hint text=\"Match detail is unavailable. The stored reply is shown when available.\" /> : null}\n\n{!showMatches ? <Facts>\n<Fact label=\"Requested result limit\" value={input.limit} />\n</Facts> : null}\n\n\n{!showMatches ? (view.output == null\n  ? <Hint text=\"No tool reply is available.\" />\n  : <Fold text={view.output} markdown={false} />) : null}\n"
+        },
+        "row": {
+          "catalog": {
+            "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+            "version": "1.1"
+          },
+          "executionDialect": "1.0",
+          "profile": "tool_row",
+          "reads": [],
+          "schema": "occipital.template/1",
+          "source": "export const failed = view.call.isError == true || view.record.outcome == \"error\"\nexport const count = view.record.count ?? 0\nexport const label = Text((view.record == null ? view.start.label : view.record.label) ?? \"\")\nexport const labelSegment = label == \"\" ? \"\" : \" · \" + label\nexport const verb = failed ? \"Requested an archive search\" : view.call.phase == \"running\" ? \"Requesting an archive search\" : view.call.phase != \"answered\" ? \"Requested an archive search\" : view.record.effect == \"noop\" ? (\"Made no change\") : view.record.effect == \"replayed\" ? (\"Reused a result\") : view.record.action == \"ctx_search\" ? (\"Searched the archive\") : \"Requested an archive search\"\nexport const shown = view.record.shown\nexport const segments = labelSegment + (!failed && view.call.phase == \"answered\" && shown != null ? \" · \" + Text(shown) + (shown == 1 ? \" result\" : \" results\") : \"\")\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"search\" title={verb + segments} failed={failed} />\n</Slot>\n"
+        }
+      },
+      "template_revision": 1,
+      "tool": {
+        "name": "ctx_search",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "description": "Earliest date, YYYY-MM-DD (inclusive).",
+              "type": "string"
+            },
+            "limit": {
+              "description": "Maximum results (default 10).",
+              "type": "number"
+            },
+            "query": {
+              "description": "A natural-language question carrying the exact terms you expect in the answer.",
+              "type": "string"
+            },
+            "sources": {
+              "description": "Restrict to these sources; omitting it or passing [] searches every source.",
+              "items": {
+                "enum": [
+                  "memory",
+                  "message",
+                  "git_commit",
+                  "primer",
+                  "note"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "to": {
+              "description": "Latest date, YYYY-MM-DD (inclusive; default open).",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "semantics": 1
+      },
+      "summary": [
+        {
+          "when": {
+            "field": "effect",
+            "is": "noop"
+          },
+          "verb": "Made no change",
+          "now": "Checking for changes",
+          "kind": "read"
+        },
+        {
+          "when": {
+            "field": "effect",
+            "is": "replayed"
+          },
+          "verb": "Reused a result",
+          "now": "Reusing a result",
+          "kind": "read"
+        },
+        {
+          "when": {
+            "field": "action",
+            "is": "ctx_search"
+          },
+          "verb": "Searched the archive",
+          "now": "Searching the archive",
+          "kind": "read"
+        },
+        {
+          "verb": "Requested an archive search",
+          "now": "Requesting an archive search",
+          "kind": "read"
+        }
+      ]
+    }
+  }
+}

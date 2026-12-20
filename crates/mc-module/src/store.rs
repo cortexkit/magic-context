@@ -1031,7 +1031,6 @@ impl Store {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn view_read_keys(path: &Path, session: &str) -> rusqlite::Result<Vec<SessionRef>> {
         let conn = crate::view_reads::open_read_only(path)?;
         let mut stmt = conn.prepare(
@@ -1054,7 +1053,6 @@ impl Store {
     }
 
     /// Only the exact Setup identity and expected pack, not a restored session.
-    #[cfg(test)]
     pub(crate) fn view_read_lead(
         path: &Path,
         key: &SessionRef,

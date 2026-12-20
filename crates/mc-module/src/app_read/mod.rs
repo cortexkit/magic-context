@@ -32,7 +32,6 @@ pub(crate) mod sessions;
 mod states;
 pub(crate) mod summaries;
 pub(crate) mod summarizer;
-#[cfg(test)]
 mod view_keys;
 mod watch;
 pub(crate) use watch::Change;
@@ -446,7 +445,6 @@ enum Command {
     /// [`Replica::release`].
     Release(SessionRef),
     Read(String, Value, oneshot::Sender<Result<Value, Refusal>>),
-    #[cfg(test)]
     ViewKeys(view_keys::Query),
     Fit(Value, fit::Reply),
     PackChangePreview(Value, oneshot::Sender<Result<Value, Refusal>>),
@@ -677,7 +675,6 @@ impl AppRead {
                         Command::Read(method, params, reply) => {
                             let _ = reply.send(replica.read(&method, &params));
                         }
-                        #[cfg(test)]
                         Command::ViewKeys(query) => query.answer(&replica),
                         Command::Fit(params, reply) => replica.fit(&params, &fit_lane, reply),
                         Command::PackChangePreview(params, reply) => {

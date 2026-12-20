@@ -72,7 +72,6 @@ pub(crate) mod context_migrations;
 pub mod context_read;
 pub mod context_store_startup;
 pub mod count;
-#[cfg(test)]
 mod display;
 pub(crate) mod docs_proposals;
 pub mod doctor;
@@ -176,20 +175,16 @@ pub mod thread_protection;
 mod thread_protection_tests;
 mod tls;
 pub mod tokens;
-#[cfg(test)]
 mod tool_facts;
 mod tool_output;
 pub mod tool_timing;
-#[cfg(test)]
 pub(crate) mod tool_views;
 pub mod transport;
 pub mod upkeep;
 mod user_commands;
 pub mod vault;
 pub mod view_builder;
-#[cfg(test)]
 pub(crate) mod view_reads;
-#[cfg(test)]
 pub(crate) mod view_templates;
 #[cfg(windows)]
 mod windows_file;

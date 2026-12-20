@@ -47,7 +47,7 @@ impl TestEntorhinal {
         }
     }
 
-    fn answer(&self, method: &str, reply: Value) {
+    pub(super) fn answer(&self, method: &str, reply: Value) {
         self.answers
             .lock()
             .unwrap()

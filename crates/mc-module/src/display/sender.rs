@@ -44,7 +44,8 @@ impl Sender {
             Work::Start(_) => {
                 let Some(body) = call
                     .start
-                    .clone()
+                    .get()
+                    .cloned()
                     .filter(|body| schema::validate_start(body, &schema).is_ok())
                 else {
                     return;
@@ -60,7 +61,7 @@ impl Sender {
                 };
                 // A start may have reached the server even when its reply was
                 // lost. A final record must preserve every possible start fact.
-                if !preserve_start(call.start.as_ref(), &mut record)
+                if !preserve_start(call.start.get(), &mut record)
                     || schema::validate_record(&record, &schema).is_err()
                 {
                     return;
