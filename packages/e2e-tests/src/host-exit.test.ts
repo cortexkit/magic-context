@@ -29,6 +29,25 @@ test("recognizes the recorded Bun panic and extracts its report link", () => {
 	expect(bunReportLink(crash)).toStartWith("https://bun.report/1.3.14/");
 });
 
+test("recognizes Bun's unlabelled segmentation fault only with the native signal and report", () => {
+	const exit: HostExit = {
+		...crash,
+		version: "1.19.6",
+		signal: "SIGSEGV",
+		stderr: RECORDED_BUN_REPORT.replaceAll("1.3.14", "1.4.4").replace(
+			"panic(main thread): Segmentation fault at address 0x0",
+			"panic: Segmentation fault at address 0x20",
+		),
+	};
+	expect(isHostRuntimeCrash(exit)).toBe(true);
+	expect(isHostRuntimeCrash({ ...exit, signal: null, code: 1 })).toBe(false);
+	expect(isHostRuntimeCrash({ ...exit, signalledByHarness: true })).toBe(false);
+	expect(isHostRuntimeCrash({ ...exit, teardownStarted: true })).toBe(false);
+	for (const missing of ["panic:", "Segmentation fault", "oh no:", "https://bun.report/"]) {
+		expect(isHostRuntimeCrash({ ...exit, stderr: exit.stderr.replace(missing, "") })).toBe(false);
+	}
+});
+
 test("recognizes a crash report with a different Bun version and nonzero exit code", () => {
 	expect(isHostRuntimeCrash({ ...crash, code: 126, signal: null, stderr: crash.stderr.replaceAll("1.3.14", "2.0.0") })).toBe(true);
 });
