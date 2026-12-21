@@ -50,6 +50,8 @@ mod keeper;
 mod pack_round;
 #[path = "engine/roots.rs"]
 mod roots;
+#[path = "engine/route_retry.rs"]
+mod route_retry;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -342,6 +344,7 @@ pub struct Engine {
     running: Mutex<HashSet<OwnerKey>>,
     /// Consecutive routing readiness refusals for each owner's scheduled task.
     routing_refusals: Mutex<HashMap<(OwnerKey, String), u8>>,
+    route_retries: Mutex<route_retry::RouteRetries>,
     /// (owner, task) pairs whose skip this process already logged, so a
     /// nightly schedule does not log the same skip again every slot. A pair
     /// is forgotten when its task runs again for its owner.
@@ -407,6 +410,7 @@ impl Engine {
             refused: Mutex::default(),
             running: Mutex::default(),
             routing_refusals: Mutex::default(),
+            route_retries: Mutex::default(),
             reported_skips: Mutex::default(),
             checking: Mutex::default(),
             embedding: None,
@@ -1141,19 +1145,37 @@ impl Engine {
                 .1
                 .push(due);
         };
-        for due in due {
+        let mut retries = self.route_retry_candidates(db, now, true);
+        retries.sort_by(|a, b| {
+            (&a.slot.owner.level, &a.slot.owner.owner_id, &a.slot.task).cmp(&(
+                &b.slot.owner.level,
+                &b.slot.owner.owner_id,
+                &b.slot.task,
+            ))
+        });
+        let due = due.into_iter().map(|slot| (slot, None)).chain(
+            retries
+                .into_iter()
+                .map(|wait| (wait.slot.clone(), Some(wait))),
+        );
+        for (due, retry) in due {
             if due.owner.level == "project" {
                 if let Some(reason) = refused.get(&due.owner.owner_id) {
-                    skip(due, &|| {
-                        format!(
-                            "{reason}; the project runs no nightly task without its memory pack"
-                        )
-                    });
+                    if retry.is_none() {
+                        skip(due, &|| {
+                            format!(
+                                "{reason}; the project runs no nightly task without its memory pack"
+                            )
+                        });
+                    }
                     continue;
                 }
             }
             let carrier = self.carrier_for(&due);
             let Some((carrier, Project { root, profile, .. })) = carrier else {
+                if retry.is_some() {
+                    continue;
+                }
                 // The person's tasks have no project to run with when every
                 // project seen has its pack refused, and a workspace's have
                 // none when every project of it seen has: the slot is
@@ -1195,7 +1217,9 @@ impl Engine {
             self.spawn(async move {
                 let owner = due.owner.clone();
                 engine
-                    .run_due(&db, &*client, &settings, due, &carrier, &root, &profile)
+                    .run_due(
+                        &db, &*client, &settings, due, &carrier, &root, &profile, retry,
+                    )
                     .await;
                 engine.running.lock().expect("dreamer runs").remove(&owner);
             });
@@ -1708,15 +1732,19 @@ impl Engine {
         db: &Arc<ContextDb>,
         client: &C,
         settings: &Settings,
-        due: store::Due,
+        mut due: store::Due,
         carrier: &str,
         root: &str,
         profile: &Profile,
+        retry: Option<route_retry::Wait>,
     ) {
         // The slot is settled once: if it was settled since this run was
         // queued (skipped by a later round, or by another process), that
         // result stands.
         let settle = |settled: Settled| {
+            if retry.is_some() {
+                return;
+            }
             match db
                 .with_connection(|conn| store::settle_slot(conn, &due, &settled, None, now_ms()))
             {
@@ -1755,6 +1783,9 @@ impl Engine {
             settle(Settled::Skipped { reason });
             return;
         };
+        if retry.is_some() && (!settings.runs_for(carrier) || self.is_once(&declaration)) {
+            return;
+        }
         let kind = declaration["kind"].as_str().unwrap_or_default().to_owned();
         if kind == keeper::KIND && !self.keeper_listed(carrier, settings) {
             let reason = "the keeper is not enabled for this project".to_owned();
@@ -1850,7 +1881,36 @@ impl Engine {
             close(leases).await;
             return;
         }
-        let (run, end) = match begin_run(db, &due, &kind, profile, Some((&self.holder, self.pid))) {
+        let run = if let Some(retry) = retry {
+            // A pack or its carrier can change while admission awaits leases.
+            // Unlike a now-due cron slot, an early retry can leave its timer alone.
+            let current = self.carrier_for(&due).is_some_and(|(id, seen)| {
+                id == carrier
+                    && seen.root == root
+                    && seen.profile.digest == profile.digest
+                    && seen.settings.runs_for(carrier)
+                    && seen.settings.schedule(&kind) == due.schedule
+            }) && (kind != keeper::KIND || self.keeper_listed(carrier, settings));
+            let admitted = if current {
+                self.begin_route_retry(db, &mut due, &retry, &kind, profile)
+            } else {
+                Ok(None)
+            };
+            match admitted {
+                Ok(Some(run)) => Ok(run),
+                result => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "ck-mc: dreamer: preparing route retries failed");
+                    }
+                    self.unlock_owner(db, &due.owner);
+                    close(leases).await;
+                    return;
+                }
+            }
+        } else {
+            begin_run(db, &due, &kind, profile, Some((&self.holder, self.pid)))
+        };
+        let (run, end) = match run {
             Ok(run_id) => {
                 let end = self
                     .run_for_roots(
@@ -1882,7 +1942,18 @@ impl Engine {
             ),
         };
         close(leases).await;
-        self.finish_due(db, &due, run, &end);
+        let next_due = self.finish_due(db, &due, run, &end);
+        if end.pre_admission_route_wait
+            && end.outcome == "waiting"
+            && end.error.as_deref() == Some(run::NO_AVAILABLE_MODEL)
+        {
+            if let (Some(run), Some(next_due)) = (run, next_due) {
+                self.route_retries
+                    .lock()
+                    .expect("dreamer route waits")
+                    .settled(&due, run, next_due, now_ms());
+            }
+        }
     }
 
     /// The workspace and its projects a run of `kind` for `owner` is given
@@ -1963,7 +2034,17 @@ impl Engine {
     }
 
     /// Record the run and its schedule together, then release the owner's lock.
-    fn finish_due(&self, db: &ContextDb, due: &store::Due, run: Option<i64>, end: &RunEnd) {
+    fn finish_due(
+        &self,
+        db: &ContextDb,
+        due: &store::Due,
+        run: Option<i64>,
+        end: &RunEnd,
+    ) -> Option<i64> {
+        self.route_retries
+            .lock()
+            .expect("dreamer route waits")
+            .forget(due);
         // The task ran again for its owner: forget its reported skip, so
         // the next skip logs again.
         self.clear_reported_skip(due);
@@ -2013,19 +2094,24 @@ impl Engine {
         // pack meanwhile, or settled by another process) leaves that result
         // as it is.
         let now = now_ms();
-        if let Err(error) = db.with_connection(|conn| match run {
+        let next_due = match db.with_connection(|conn| match run {
             Some(run) => store::finish_slot(conn, due, run, end, &settled, now, &self.holder),
-            None => store::settle_slot(conn, due, &settled, None, now).map(drop),
+            None => store::settle_slot(conn, due, &settled, None, now).map(|_| None),
         }) {
-            tracing::warn!(
-                task = %due.task,
-                owner_id = %due.owner.owner_id,
-                %error,
-                "ck-mc: dreamer: settling a task for its owner failed"
-            );
-        }
+            Ok(next_due) => next_due,
+            Err(error) => {
+                tracing::warn!(
+                    task = %due.task,
+                    owner_id = %due.owner.owner_id,
+                    %error,
+                    "ck-mc: dreamer: settling a task for its owner failed"
+                );
+                None
+            }
+        };
         self.unlock_owner(db, &due.owner);
         tell(db, &due.owner);
+        next_due
     }
 
     fn unlock_owner(&self, db: &ContextDb, owner: &OwnerKey) {
@@ -2683,7 +2769,7 @@ impl Engine {
             let usage = match &result {
                 Ok(reply) => reply.usage.as_ref(),
                 Err(TaskError::Skipped(skipped)) => skipped.reply.usage.as_ref(),
-                Err(TaskError::AccountWait(_, usage)) => usage.as_deref(),
+                Err(TaskError::AccountWait { usage, .. }) => usage.as_deref(),
                 Err(
                     TaskError::BudgetStopped(usage)
                     | TaskError::PackChanged(usage)
@@ -2800,7 +2886,12 @@ impl Engine {
                     );
                     write(None)
                 }
-                Err(TaskError::AccountWait(wait, usage)) => {
+                Err(TaskError::AccountWait {
+                    wait,
+                    usage,
+                    pre_admission_no_model,
+                }) => {
+                    end.pre_admission_route_wait = pre_admission_no_model;
                     if wait.code == ROUTING_NOT_READY && self.routing_refusal_limit_reached(due) {
                         end.outcome = "failed".into();
                         end.failure_class = Some("model".into());

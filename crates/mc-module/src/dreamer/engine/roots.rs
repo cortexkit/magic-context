@@ -257,6 +257,7 @@ fn record_folder_end(
     end.proposed += folder.proposed;
     end.applied += folder.applied;
     end.dropped.append(&mut folder.dropped);
+    end.pre_admission_route_wait |= folder.pre_admission_route_wait;
     // A folder's failure must not hide an account wait or a lost lock.
     // Ordinary successes still count even when another folder had no work.
     let priority = |outcome: &str| match outcome {

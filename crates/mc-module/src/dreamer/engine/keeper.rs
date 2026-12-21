@@ -353,7 +353,12 @@ impl Engine {
                     end.outcome = "applied".into();
                 }
             }
-            Err(TaskError::AccountWait(wait, usage)) => {
+            Err(TaskError::AccountWait {
+                wait,
+                usage,
+                pre_admission_no_model,
+            }) => {
+                end.pre_admission_route_wait = pre_admission_no_model;
                 let (input, output) = record_usage(end, usage.as_deref());
                 end.batches
                     .push(json!({"input_tokens": input, "output_tokens": output,
@@ -569,6 +574,79 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )).unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn route_retry_reopens_the_keeper_pass_only_on_a_normal_round() {
+        use chrono::Timelike;
+
+        let mut fixture = KeeperFixture::new(240);
+        let now = now_ms();
+        let reset = now + 30 * 60_000;
+        let hour = (Local::now().hour() + 4) % 24;
+        fixture
+            .settings
+            .schedules
+            .insert(KIND.into(), format!("0 {hour} * * *"));
+        fixture
+            .engine
+            .due_packs(&fixture.db, &fixture.settings, now)
+            .unwrap();
+        fixture.db.with_connection(|conn| conn.execute(
+            "UPDATE dream_schedules SET next_due_at=CASE WHEN task LIKE '%:keeper' THEN ?1 ELSE ?2 END
+               WHERE next_due_at IS NOT NULL",
+            params![now, reset + 60_000],
+        )).unwrap();
+        let mut client = Client::new(&[], &[]);
+        client.catalog = Ok(vec![("read", &["code.read/v1"])]);
+        client.refuse = Some(crate::routing::RouteError {
+            code: "no_route".into(),
+            message: "no available model".into(),
+            detail: Some(json!({"reason": "no_available_model", "reset_at_ms": reset})),
+        });
+        let client = Arc::new(client);
+        DispatchFence::tick(
+            &fixture.engine,
+            &fixture.db,
+            &client,
+            &fixture.settings,
+            now,
+        )
+        .settled(&fixture.engine)
+        .await;
+        let observed = || {
+            fixture
+                .db
+                .with_connection(|conn| {
+                    let passes =
+                        conn.query_row("SELECT count(*) FROM keeper_passes", [], |row| {
+                            row.get::<_, i64>(0)
+                        })?;
+                    let mut query = conn
+                        .prepare("SELECT outcome FROM dream_task_runs WHERE kind=?1 ORDER BY id")?;
+                    let runs = query
+                        .query_map([KIND], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok::<_, rusqlite::Error>((passes, runs))
+                })
+                .unwrap()
+        };
+        assert_eq!(observed(), (1, vec!["waiting".into()]));
+        let receipt = now_ms() + 1;
+        fixture.engine.retry_routes(&fixture.db, receipt);
+        assert_eq!(client.selects.lock().unwrap().len(), 1);
+        DispatchFence::tick(
+            &fixture.engine,
+            &fixture.db,
+            &client,
+            &fixture.settings,
+            receipt + 60_000,
+        )
+        .settled(&fixture.engine)
+        .await;
+        assert_eq!(observed(), (1, vec!["waiting".into(), "waiting".into()]));
+        assert_eq!(client.selects.lock().unwrap().len(), 2);
+        assert!(client.sends.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

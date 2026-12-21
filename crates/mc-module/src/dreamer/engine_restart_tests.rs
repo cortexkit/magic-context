@@ -221,8 +221,17 @@ async fn restart_carries_checkpointed_spend_and_stops_at_the_unbroken_budget() {
                 .with_connection(|conn| store::due(conn, now_ms()))
                 .unwrap()
                 .remove(0);
-            old.run_due(&db, &*cut, &settings, due, PROJECT, FOLDER, &profile())
-                .await;
+            old.run_due(
+                &db,
+                &*cut,
+                &settings,
+                due,
+                PROJECT,
+                FOLDER,
+                &profile(),
+                None,
+            )
+            .await;
         })
     };
     tokio::select! {

@@ -727,7 +727,7 @@ async fn account_wait_releases_an_unsent_plan_but_leaves_a_paid_submit_for_final
     assert!(!result.started);
     assert!(matches!(
         result.result,
-        Some(Err(TaskError::AccountWait(..)))
+        Some(Err(TaskError::AccountWait { .. }))
     ));
     assert!(recover_started(&db).unwrap().is_empty());
     let retry = reserve(&db, "wait", &pass.project, &pass.folder, day(10), [1, 2])
@@ -756,7 +756,7 @@ async fn account_wait_releases_an_unsent_plan_but_leaves_a_paid_submit_for_final
     assert!(result.started);
     assert!(matches!(
         result.result,
-        Some(Err(TaskError::AccountWait(..)))
+        Some(Err(TaskError::AccountWait { .. }))
     ));
     assert_eq!(recover_started(&db).unwrap()[0].key, retry.key);
     assert_eq!(
@@ -804,7 +804,10 @@ async fn keeper_refund_retains_a_charge_detached_by_hard_deletion() {
         .await
         .unwrap();
     assert!(!end.started);
-    assert!(matches!(end.result, Some(Err(TaskError::AccountWait(..)))));
+    assert!(matches!(
+        end.result,
+        Some(Err(TaskError::AccountWait { .. }))
+    ));
     let counts = db.with_connection(|conn| {
         conn.query_row(
             "SELECT (SELECT count(*) FROM keeper_daily_slots),

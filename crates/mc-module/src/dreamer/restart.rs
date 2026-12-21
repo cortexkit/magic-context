@@ -85,10 +85,24 @@ pub(super) fn start_run(
     // The owner lock is already held. Use one transaction so the predecessor
     // and the new row describe the same schedule snapshot.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let predecessor = store::resume_predecessor(&tx, due, None, true)?.map(Predecessor::id);
-    let id = insert_journaled(&tx, due, kind, profile, now, (holder, pid), predecessor)?;
+    let id = start_run_in(&tx, due, kind, profile, now, (holder, pid))?;
     tx.commit()?;
     Ok(id)
+}
+
+pub(super) fn start_run_in(
+    conn: &Connection,
+    due: &Due,
+    kind: &str,
+    profile: &str,
+    now: i64,
+    writer: (&str, u32),
+) -> rusqlite::Result<i64> {
+    if !eligible(kind) {
+        return store::start_run(conn, &due.owner, &due.task, kind, profile, now);
+    }
+    let predecessor = store::resume_predecessor(conn, due, None, true)?.map(Predecessor::id);
+    insert_journaled(conn, due, kind, profile, now, writer, predecessor)
 }
 
 pub(super) fn pending_retry(

@@ -56,7 +56,13 @@ impl Engine {
             .collect();
         let running = self.running.lock().expect("dreamer runs").clone();
         let mut projects = BTreeSet::new();
-        for slot in due {
+        // A retry needs its carrier's pack checked just like a cron slot.
+        // Preview it without moving the timer before the pack has answered.
+        let retries = self.route_retry_candidates(db, now, false);
+        for slot in due
+            .into_iter()
+            .chain(retries.into_iter().map(|wait| wait.slot))
+        {
             if running.contains(&slot.owner) {
                 continue;
             }

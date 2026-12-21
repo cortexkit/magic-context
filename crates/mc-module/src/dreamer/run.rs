@@ -56,6 +56,7 @@ mod tool_evidence;
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// After the first model routing picks fails, this many others are tried.
 const MAX_FALLBACKS: usize = 2;
+pub(super) const NO_AVAILABLE_MODEL: &str = "no_route:no_available_model";
 /// What a dreamer child's session id starts with. The engine's run id
 /// follows, then the attempt, so each attempt has a child of its own and a
 /// runner's owner can find the run in their records.
@@ -166,7 +167,12 @@ pub struct TaskReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaskError {
     /// Routing or the runner named a time to ask again. Not a failure.
-    AccountWait(AccountWait, Option<Box<StepUsage>>),
+    AccountWait {
+        wait: AccountWait,
+        usage: Option<Box<StepUsage>>,
+        /// The first unpinned route selection found no available model.
+        pre_admission_no_model: bool,
+    },
     /// A send spent the balance, leaving none for a retry, fallback or finalize.
     BudgetStopped(Option<StepUsage>),
     PackChanged(Option<StepUsage>),
@@ -185,6 +191,16 @@ pub enum TaskError {
     Skipped(Box<Skipped>),
 }
 
+impl TaskError {
+    fn account_wait(wait: AccountWait, usage: Option<Box<StepUsage>>) -> Self {
+        Self::AccountWait {
+            wait,
+            usage,
+            pre_admission_no_model: false,
+        }
+    }
+}
+
 /// A batch whose child reached its step cap without an answer the task can
 /// use.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,7 +215,7 @@ pub struct Skipped {
 impl std::fmt::Display for TaskError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::AccountWait(wait, _) => match wait.person_ending.as_deref() {
+            Self::AccountWait { wait, .. } => match wait.person_ending.as_deref() {
                 Some(message) if !message.is_empty() => {
                     write!(f, "waiting for a person ({}): {message}", wait.code)
                 }
@@ -315,7 +331,7 @@ pub(super) async fn run_lab<C: RunnerClient + Router>(
         return Err(LabEnd::StepCap);
     }
     result.map(|_| ()).map_err(|error| {
-        if matches!(error, TaskError::AccountWait(..)) {
+        if matches!(error, TaskError::AccountWait { .. }) {
             lab.observed
                 .account_limit_detail
                 .get_or_insert("refused_before_accept");
@@ -408,7 +424,15 @@ async fn run_inner<C: RunnerClient + Router>(
                                 None => AccountWait::of_routing(&error, SendKind::Dream, now),
                             };
                         if let Some(wait) = wait {
-                            return Err(TaskError::AccountWait(wait, total.map(Box::new)));
+                            let pre_admission_no_model = decisions == 0
+                                && lab.is_none()
+                                && select.pin.is_none()
+                                && wait.code == NO_AVAILABLE_MODEL;
+                            return Err(TaskError::AccountWait {
+                                wait,
+                                usage: total.map(Box::new),
+                                pre_admission_no_model,
+                            });
                         }
                     }
                     return Err(TaskError::Failed {
@@ -662,7 +686,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 }
                 Ok(Err(SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait))) => {
                     report(Outcome::Cancelled, &reports).await;
-                    return Err(TaskError::AccountWait(wait, total.map(Box::new)));
+                    return Err(TaskError::account_wait(wait, total.map(Box::new)));
                 }
                 Err(_) => {
                     report(Outcome::Cancelled, &reports).await;
@@ -891,7 +915,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     };
                     lab.observed.account_limit_detail = Some(detail);
                     if !known_idle || wait.refusal.is_none() {
-                        return Err(TaskError::AccountWait(wait, used.map(Box::new)));
+                        return Err(TaskError::account_wait(wait, used.map(Box::new)));
                     }
                     match reselect
                         .after_refusal(client, select, &answer, wait, deadline)
@@ -901,7 +925,7 @@ async fn run_inner<C: RunnerClient + Router>(
                             next = Some(answer);
                             continue;
                         }
-                        Err(wait) => return Err(TaskError::AccountWait(wait, used.map(Box::new))),
+                        Err(wait) => return Err(TaskError::account_wait(wait, used.map(Box::new))),
                     }
                 }
                 Err(error) => {
@@ -1320,7 +1344,7 @@ fn waiting(
     unusable_reply: bool,
 ) -> TaskError {
     failed.map_or_else(
-        || TaskError::AccountWait(wait, usage.map(Box::new)),
+        || TaskError::account_wait(wait, usage.map(Box::new)),
         |error| TaskError::Failed {
             error,
             usage,

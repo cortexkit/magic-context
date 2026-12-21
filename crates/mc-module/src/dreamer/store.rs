@@ -266,7 +266,22 @@ pub fn settle_slot(
     watermark: Option<&Value>,
     now: i64,
 ) -> rusqlite::Result<bool> {
-    let settlement = Settlement::of(&due.schedule, settled, now);
+    settle_slot_with(
+        conn,
+        due,
+        Settlement::of(&due.schedule, settled, now),
+        watermark,
+        now,
+    )
+}
+
+fn settle_slot_with(
+    conn: &Connection,
+    due: &Due,
+    settlement: Settlement<'_>,
+    watermark: Option<&Value>,
+    now: i64,
+) -> rusqlite::Result<bool> {
     let changed = conn.execute(
         &format!(
             "UPDATE dream_schedules
@@ -296,7 +311,8 @@ pub fn settle_slot(
 
 /// A finished row and its next due time must become visible together. When
 /// a task stopped because its model account hit a limit, the run that goes
-/// on with it reads both to carry forward the tokens already used.
+/// on with it reads both to carry forward the tokens already used. Return
+/// the next due time only if this run settled the slot.
 pub fn finish_slot(
     conn: &mut Connection,
     due: &Due,
@@ -305,14 +321,17 @@ pub fn finish_slot(
     settled: &Settled,
     now: i64,
     holder: &str,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Option<i64>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(due) = restart::finish_claim(&tx, due, run, holder, now)? else {
-        return Ok(());
+        return Ok(None);
     };
     finish_run(&tx, run, end, now)?;
-    settle_slot(&tx, &due, settled, None, now)?;
-    tx.commit()
+    let settlement = Settlement::of(&due.schedule, settled, now);
+    let next_due = settlement.next_due;
+    let changed = settle_slot_with(&tx, &due, settlement, None, now)?;
+    tx.commit()?;
+    Ok(changed.then_some(next_due).flatten())
 }
 
 /// Take `owner`'s lock for `holder` until `expires_at`. Free, lapsed, or
@@ -658,6 +677,9 @@ pub struct RunEnd {
     pub dropped: Vec<super::dropped::Dropped>,
     /// One entry per message sent: model, runner, child session and tokens.
     pub batches: Vec<Value>,
+    /// An initial unpinned route selection stopped the run before admission.
+    /// Kept only in memory; the journal does not distinguish routing phases.
+    pub(crate) pre_admission_route_wait: bool,
 }
 
 pub fn finish_run(conn: &Connection, id: i64, end: &RunEnd, now: i64) -> rusqlite::Result<()> {
