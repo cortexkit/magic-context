@@ -92,6 +92,7 @@ type FixtureTeardown = {
     stop?: () => Promise<void>;
     closeRaw?: () => void;
     removeRoot?: () => void;
+    resetHarness?: boolean;
 };
 let lastFixtureGeneration = 0;
 let liveFixtures = 0;
@@ -127,7 +128,7 @@ async function drainFixtureTeardowns() {
 
         const teardowns = pendingTeardowns.splice(0);
         restoreFixtureSpies();
-        _resetHarnessForTesting();
+        if (teardowns.some((teardown) => teardown.resetHarness)) _resetHarnessForTesting();
         _resetDreamTimerForTests();
         const storesClosed = closeDatabase();
         for (const teardown of teardowns) teardown.closeRaw?.();
@@ -221,8 +222,8 @@ async function createOc2ContextFixture(
             (async function* () {})(),
     } = {},
 ) {
-    _resetHarnessForTesting();
     setHarness("opencode2");
+    teardown.resetHarness = true;
     const base = join(tmpdir(), "magic-context", area);
     mkdirSync(base, { recursive: true });
     const root = createTestTempDirFromPath(join(base, `seed-${seed}-`));
