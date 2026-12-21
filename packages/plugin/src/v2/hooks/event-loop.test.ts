@@ -26,6 +26,7 @@ import {
 import { autoSearchTestSnapshot } from "../../hooks/magic-context/auto-search-snapshot.fixture";
 import { queueAutoSearchBackfill } from "../../hooks/magic-context/auto-search-worker-client";
 import { resetCtxReduceRegisteredGloballyForTest } from "../../hooks/magic-context/ctx-reduce-availability";
+import { captureSlot, dropSlot, getInMemorySlot } from "../../hooks/magic-context/lkg-slot";
 import * as transformModule from "../../hooks/magic-context/transform";
 import { _resetDreamTimerForTests } from "../../plugin/dream-timer";
 import * as logger from "../../shared/logger";
@@ -40,6 +41,7 @@ import * as forkInheritance from "../fork-inheritance";
 import { HiddenModelActivity } from "../hidden-model-activity";
 import { V2MessageTimesCache } from "../message-times";
 import { registerContext, USAGE_EVENT_TYPES } from "./context";
+import { V2LkgSystemReplay } from "./lkg-system";
 import * as storageGate from "./storage-gate";
 import type { SessionContext, V2Context } from "./types";
 
@@ -391,6 +393,109 @@ test("v2 session.deleted removes summaries, raw history, tag revisions and every
             expect(rows, `${table} retained deleted session data`).toEqual([]);
         }
     } finally {
+        ready.resolve();
+        await f.cleanup();
+    }
+});
+
+test("v2 session.deleted drops the in-memory LKG slot", async () => {
+    const forget = spyOn(V2LkgSystemReplay.prototype, "forget");
+    const ready = Promise.withResolvers<void>();
+    const handled = Promise.withResolvers<void>();
+    const f = await fixture(async function* (signal) {
+        await ready.promise;
+        yield deleted;
+        handled.resolve();
+        await aborted(signal);
+    });
+    const id = deleted.data.sessionID;
+    try {
+        await f.start();
+        expect(
+            captureSlot(id, {
+                jsonPrefix: "[]",
+                inputIdSeq: [],
+                inputContentDigests: [],
+                lastInputMessageId: "u",
+                modelKey: "p/m",
+                providerKey: "p",
+                capturedAt: 1,
+            }),
+        ).toBe(true);
+        expect(getInMemorySlot(id)).toBeDefined();
+        ready.resolve();
+        await handled.promise;
+        await until(() => getInMemorySlot(id) === undefined);
+        expect(getInMemorySlot(id)).toBeUndefined();
+        expect(forget).toHaveBeenCalledWith(id);
+    } finally {
+        forget.mockRestore();
+        ready.resolve();
+        dropSlot(id, "test_cleanup");
+        await f.cleanup();
+    }
+});
+
+test("v2 session.deleted drops the in-memory LKG slot when native fold forget fails", async () => {
+    const lkgForget = spyOn(V2LkgSystemReplay.prototype, "forget");
+    const forget = spyOn(NativeFoldReplay.prototype, "forget").mockRejectedValue(
+        new Error("injected native fold forget failure"),
+    );
+    const ready = Promise.withResolvers<void>();
+    const handled = Promise.withResolvers<void>();
+    const f = await fixture(async function* (signal) {
+        await ready.promise;
+        yield deleted;
+        handled.resolve();
+        await aborted(signal);
+    });
+    const id = deleted.data.sessionID;
+    try {
+        await f.start();
+        expect(
+            captureSlot(id, {
+                jsonPrefix: "[]",
+                inputIdSeq: [],
+                inputContentDigests: [],
+                lastInputMessageId: "u",
+                modelKey: "p/m",
+                providerKey: "p",
+                capturedAt: 1,
+            }),
+        ).toBe(true);
+        ready.resolve();
+        await handled.promise;
+        await until(() => getInMemorySlot(id) === undefined);
+        expect(getInMemorySlot(id)).toBeUndefined();
+        expect(forget).toHaveBeenCalledWith(id);
+        expect(lkgForget).toHaveBeenCalledWith(id);
+    } finally {
+        lkgForget.mockRestore();
+        forget.mockRestore();
+        ready.resolve();
+        dropSlot(id, "test_cleanup");
+        await f.cleanup();
+    }
+});
+
+test("v2 revert forgets the LKG system replay", async () => {
+    const forget = spyOn(V2LkgSystemReplay.prototype, "forget");
+    const ready = Promise.withResolvers<void>();
+    const handled = Promise.withResolvers<void>();
+    const f = await fixture(async function* (signal) {
+        await ready.promise;
+        yield { type: "session.revert.committed", data: { sessionID } };
+        handled.resolve();
+        await aborted(signal);
+    });
+    try {
+        await f.start();
+        ready.resolve();
+        await handled.promise;
+        await until(() => forget.mock.calls.some(([id]) => id === sessionID));
+        expect(forget).toHaveBeenCalledWith(sessionID);
+    } finally {
+        forget.mockRestore();
         ready.resolve();
         await f.cleanup();
     }

@@ -2837,6 +2837,7 @@ async function setupContext(
                             restoredRows.forget(sessionID);
                             messageTimesCache.delete(sessionID);
                             generateReplay.forget(sessionID);
+                            lkgSystems.forget(sessionID);
                         }
                         if (
                             event.type === "session.step.started" ||
@@ -2926,13 +2927,15 @@ async function setupContext(
                                 );
                                 lastHeuristicsTurnId.delete(sessionID);
                                 restoredRows.forget(sessionID);
-                                if (nativeFoldReplay) await nativeFoldReplay.forget(sessionID);
-                                else await forgetNativeFoldProvenance(context.storage, sessionID);
-                                if (usageController.signal.aborted) break;
                                 generateReplay.forget(sessionID);
+                                lkgSystems.forget(sessionID);
+                                dropSlot(sessionID, "session_deleted");
                                 systemPromptRefreshSessions.delete(sessionID);
                                 systemPrompt?.clearSession(sessionID);
                                 tagger.cleanup(sessionID);
+                                if (nativeFoldReplay) await nativeFoldReplay.forget(sessionID);
+                                else await forgetNativeFoldProvenance(context.storage, sessionID);
+                                if (usageController.signal.aborted) break;
                             } catch (error) {
                                 failures.push(error);
                             }
@@ -3226,6 +3229,7 @@ async function setupContext(
                         if (manualHistory) {
                             dropSlot(draft.sessionID, "manual host compaction");
                             generateReplay.forget(draft.sessionID);
+                            lkgSystems.forget(draft.sessionID);
                             restoredRows.forget(draft.sessionID);
                             historyRefreshSessions.add(draft.sessionID);
                             // The next pass rides only on proof that this

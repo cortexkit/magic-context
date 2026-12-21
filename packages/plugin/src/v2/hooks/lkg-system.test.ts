@@ -80,3 +80,192 @@ test("LKG system replay pairs the checkpoint head with the checkpoint the host s
         replay.restore("session", captured, { system, checkpoint: checkpoint("new") }, target),
     ).toBeUndefined();
 });
+
+test("LKG system replay shares identical served systems across sessions", () => {
+    const replay = new V2LkgSystemReplay({
+        maxEntries: 1000,
+        totalMaxBytes: 8 * 1024 * 1024,
+    });
+    const captured = slot();
+    const system = [{ type: "text", text: "host" }];
+    const served = [{ type: "text", text: "A".repeat(64 * 1024) }];
+    for (let index = 0; index < 64; index++) {
+        replay.capture(`s${index}`, captured, { system, checkpoint: null }, served, null);
+    }
+    const stats = replay.stats();
+    expect(stats.entries).toBe(64);
+    expect(stats.servedEntries).toBe(1);
+    // One shared copy plus small entry overhead, not 64 copies.
+    expect(stats.totalBytes).toBeLessThan(1024 * 1024);
+    const target: typeof system = [];
+    expect(replay.restore("s0", captured, { system, checkpoint: null }, target)).toEqual({
+        head: null,
+    });
+    expect(target).toEqual(served);
+});
+
+test("LKG system replay keeps its byte estimate under the total cap and evicts LRU", () => {
+    const captured = slot();
+    const system = [{ type: "text", text: "host" }];
+    const served = (label: string) => [{ type: "text", text: label.repeat(10_000) }];
+    const probe = new V2LkgSystemReplay({ maxEntries: 16, totalMaxBytes: 1024 * 1024 });
+    probe.capture("probe", captured, { system, checkpoint: null }, served("p"), null);
+    const one = probe.stats().totalBytes;
+    const totalMaxBytes = Math.floor(one * 2.5);
+    const replay = new V2LkgSystemReplay({ maxEntries: 16, totalMaxBytes });
+    for (const id of ["a", "b", "c"]) {
+        replay.capture(id, captured, { system, checkpoint: null }, served(id), null);
+        expect(replay.stats().totalBytes).toBeLessThanOrEqual(totalMaxBytes);
+    }
+    expect(replay.stats().sessions.map((entry) => entry.sessionId)).toEqual(["b", "c"]);
+    const target: typeof system = [];
+    expect(replay.restore("b", captured, { system, checkpoint: null }, target)).toBeDefined();
+    replay.capture("d", captured, { system, checkpoint: null }, served("d"), null);
+    expect(replay.stats().sessions.map((entry) => entry.sessionId)).toEqual(["b", "d"]);
+    expect(replay.restore("c", captured, { system, checkpoint: null }, target)).toBeUndefined();
+    expect(replay.restore("b", captured, { system, checkpoint: null }, target)).toBeDefined();
+    expect(replay.restore("d", captured, { system, checkpoint: null }, target)).toBeDefined();
+});
+
+test("LKG system replay forget releases session and shared served bytes", () => {
+    const replay = new V2LkgSystemReplay();
+    const captured = slot();
+    const system = [{ type: "text", text: "host" }];
+    const served = [{ type: "text", text: "served" }];
+    replay.capture("a", captured, { system, checkpoint: null }, served, null);
+    replay.capture("b", captured, { system, checkpoint: null }, served, null);
+    expect(replay.stats()).toMatchObject({ entries: 2, servedEntries: 1 });
+    replay.forget("a");
+    expect(replay.stats()).toMatchObject({ entries: 1, servedEntries: 1 });
+    expect(replay.restore("a", captured, { system, checkpoint: null }, [])).toBeUndefined();
+    replay.forget("b");
+    expect(replay.stats()).toEqual({
+        entries: 0,
+        servedEntries: 0,
+        totalBytes: 0,
+        sessions: [],
+    });
+});
+
+test("LKG system replay skips a capture that cannot fit the byte budget", () => {
+    const replay = new V2LkgSystemReplay({ maxEntries: 10, totalMaxBytes: 1024 });
+    const captured = slot();
+    const big = [{ type: "text", text: "x".repeat(10_000) }];
+    replay.capture("a", captured, { system: big, checkpoint: null }, big, null);
+    expect(replay.stats().entries).toBe(0);
+    expect(replay.restore("a", captured, { system: big, checkpoint: null }, [])).toBeUndefined();
+});
+
+test("LKG system replay rejects an oversized shared capture without evicting valid entries", () => {
+    const captured = slot();
+    const system = [{ type: "text", text: "host" }];
+    const served = [{ type: "text", text: "shared served" }];
+    const head = { checkpoint: checkpoint("head"), submitted: "head" };
+    const probe = new V2LkgSystemReplay({ maxEntries: 16, totalMaxBytes: 1024 * 1024 });
+    probe.capture("probe", captured, { system, checkpoint: null }, served, head);
+    const totalMaxBytes = probe.stats().totalBytes - 1;
+    const replay = new V2LkgSystemReplay({ maxEntries: 16, totalMaxBytes });
+    replay.capture("a", captured, { system, checkpoint: null }, served, null);
+    expect(replay.stats().entries).toBe(1);
+    replay.capture("b", captured, { system, checkpoint: null }, served, head);
+    expect(replay.stats().entries).toBe(1);
+    expect(replay.restore("a", captured, { system, checkpoint: null }, [])).toBeDefined();
+    expect(replay.restore("b", captured, { system, checkpoint: null }, [])).toBeUndefined();
+});
+
+test("LKG system replay does not refresh LRU on a failed restore", () => {
+    const captured = slot();
+    const system = [{ type: "text", text: "host" }];
+    const served = (label: string) => [{ type: "text", text: label.repeat(10_000) }];
+    const probe = new V2LkgSystemReplay({ maxEntries: 16, totalMaxBytes: 1024 * 1024 });
+    probe.capture("probe", captured, { system, checkpoint: null }, served("p"), null);
+    const totalMaxBytes = Math.floor(probe.stats().totalBytes * 2.5);
+    const replay = new V2LkgSystemReplay({ maxEntries: 16, totalMaxBytes });
+    replay.capture("a", captured, { system, checkpoint: null }, served("a"), null);
+    replay.capture("b", captured, { system, checkpoint: null }, served("b"), null);
+    expect(replay.stats().sessions.map((entry) => entry.sessionId)).toEqual(["a", "b"]);
+    expect(
+        replay.restore("a", { ...captured, capturedAt: 2 }, { system, checkpoint: null }, []),
+    ).toBeUndefined();
+    replay.capture("c", captured, { system, checkpoint: null }, served("c"), null);
+    expect(replay.stats().sessions.map((entry) => entry.sessionId)).toEqual(["b", "c"]);
+});
+
+test("LKG system replay evicts by maxEntries and keeps shared served bytes until last ref", () => {
+    const captured = slot();
+    const system = [{ type: "text", text: "host" }];
+    const served = [{ type: "text", text: "shared" }];
+    const replay = new V2LkgSystemReplay({ maxEntries: 2, totalMaxBytes: 1024 * 1024 });
+    replay.capture("a", captured, { system, checkpoint: null }, served, null);
+    replay.capture("b", captured, { system, checkpoint: null }, served, null);
+    expect(replay.stats()).toMatchObject({ entries: 2, servedEntries: 1 });
+    replay.capture("c", captured, { system, checkpoint: null }, served, null);
+    expect(replay.stats()).toMatchObject({ entries: 2, servedEntries: 1 });
+    expect(replay.restore("a", captured, { system, checkpoint: null }, [])).toBeUndefined();
+    expect(replay.restore("b", captured, { system, checkpoint: null }, [])).toBeDefined();
+    replay.forget("b");
+    replay.forget("c");
+    expect(replay.stats()).toEqual({
+        entries: 0,
+        servedEntries: 0,
+        totalBytes: 0,
+        sessions: [],
+    });
+});
+
+test("LKG system replay refuses an oversized capture without leaking served bytes", () => {
+    const captured = slot();
+    const system = [{ type: "text", text: "host" }];
+    const small = [{ type: "text", text: "small" }];
+    const big = [{ type: "text", text: "x".repeat(10_000) }];
+    const replay = new V2LkgSystemReplay({ maxEntries: 10, totalMaxBytes: 1024 });
+    replay.capture("a", captured, { system, checkpoint: null }, small, null);
+    expect(replay.stats().entries).toBe(1);
+    replay.capture("a", captured, { system, checkpoint: null }, big, null);
+    expect(replay.stats()).toEqual({
+        entries: 0,
+        servedEntries: 0,
+        totalBytes: 0,
+        sessions: [],
+    });
+    expect(replay.restore("a", captured, { system, checkpoint: null }, [])).toBeUndefined();
+});
+
+test("LKG system replay distinguishes distinct host instances with equal JSON", () => {
+    class HostAsset {
+        constructor(readonly id: string) {}
+        toJSON() {
+            return { id: this.id };
+        }
+    }
+    const captured = slot();
+    const system = [{ type: "text", text: "host" }];
+    const first = new HostAsset("same");
+    const second = new HostAsset("same");
+    const replay = new V2LkgSystemReplay();
+    replay.capture(
+        "a",
+        captured,
+        { system, checkpoint: null },
+        [{ type: "text", text: "served" }, first] as never,
+        null,
+    );
+    replay.capture(
+        "b",
+        captured,
+        { system, checkpoint: null },
+        [{ type: "text", text: "served" }, second] as never,
+        null,
+    );
+    expect(replay.stats().servedEntries).toBe(2);
+    const targetA: unknown[] = [];
+    const targetB: unknown[] = [];
+    expect(
+        replay.restore("a", captured, { system, checkpoint: null }, targetA as never),
+    ).toBeDefined();
+    expect(
+        replay.restore("b", captured, { system, checkpoint: null }, targetB as never),
+    ).toBeDefined();
+    expect(targetA[1]).toBe(first);
+    expect(targetB[1]).toBe(second);
+});
