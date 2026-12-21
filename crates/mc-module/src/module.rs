@@ -49,6 +49,7 @@ mod project_packs;
 #[cfg(test)]
 mod project_packs_tests;
 mod project_removal;
+mod routing_changes;
 #[path = "summary/stretch/write/worker.rs"]
 mod stretch_worker;
 #[cfg(test)]

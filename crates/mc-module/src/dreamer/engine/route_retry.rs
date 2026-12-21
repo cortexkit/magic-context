@@ -153,7 +153,6 @@ impl Engine {
     }
 
     /// Let the next normal round reconsider waits already in place at receipt.
-    #[allow(dead_code)] // Called by the module's routing subscription.
     pub(crate) fn retry_routes(&self, db: &ContextDb, observed_at_ms: i64) {
         let running = self.running.lock().expect("dreamer runs").clone();
         let candidates = {

@@ -814,6 +814,7 @@ async fn serve(
     let replica = module.spawn_replica(replica_consumer.clone(), Arc::clone(&bus));
     mc_module::bus::spawn_run_end_reader(Arc::clone(&bus), run_end_waits);
     module.spawn_dreamer(dreamer).await?;
+    let routing_changes = module.spawn_routing_changes(Arc::clone(&bus));
     module.spawn_legacy_projects(replica_consumer);
     let pack_activation = module.spawn_memory_pack_activation(Arc::clone(&bus));
     let registry_watch = module.spawn_entorhinal_follow(Arc::clone(&bus));
@@ -827,6 +828,8 @@ async fn serve(
     let retire_watch = module.spawn_retire(Arc::clone(&bus));
     let project_removal = module.spawn_project_removal(Arc::clone(&bus));
     let result = serve.await;
+    routing_changes.abort();
+    let _ = routing_changes.await;
     drop(registry_watch);
     drop(pack_activation);
     drop(retire_watch);

@@ -40,7 +40,6 @@ pub(super) struct Hint {
 impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// Queue a fresh look only on sessions waiting for a route when the
     /// preference change arrived. The session worker checks the wait again.
-    #[allow(dead_code)] // Called by the routing preference watch.
     pub(crate) fn retry_summary_routes(&self, observed_at_ms: i64) {
         let now = now_ms();
         let now_instant = Instant::now();
