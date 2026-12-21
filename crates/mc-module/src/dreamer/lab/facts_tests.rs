@@ -61,7 +61,7 @@ async fn facts_refusals_keep_valid_verdicts_and_other_facts() {
     );
     let second = verdict(2, "Also true.");
     assert_eq!(send(&lab, json!({"verdicts":[second],"facts":[refused]})).await.unwrap(),
-        "recorded 1; 0 of 2 still open; facts recorded: 0; refused: facts[0] (Flag): ref must not be blank. Send only the refused facts again.");
+        "recorded 1; 0 of 2 still open; facts recorded: 0; refused: facts[0] (Flag): ref must not be blank. Send only the refused facts again.\nEvery verdict is recorded. Answer with the single word done.");
 }
 
 #[tokio::test]

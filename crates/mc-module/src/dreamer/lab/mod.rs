@@ -1118,11 +1118,18 @@ impl Lab {
                 |id| lab.active_merge(&conn, id),
                 &|reference| {
                     let reference = match reference {
-                        verdicts::HistoryRef::Citation(citation) => Some(
-                            lab.history
-                                .scope
-                                .citation(&conn, &lab.spec.project, citation)?,
-                        ),
+                        verdicts::HistoryRef::Citation(citation) => {
+                            Some(lab.history.scope.verdict_citation(
+                                &conn,
+                                &lab.spec.project,
+                                citation,
+                            )?)
+                        }
+                        verdicts::HistoryRef::Fact(citation) => Some(lab.history.scope.citation(
+                            &conn,
+                            &lab.spec.project,
+                            citation,
+                        )?),
                         verdicts::HistoryRef::Origin(id) => {
                             lab.memories.origins.get(&id).map(|(session, origin)| {
                                 origin.reference(&lab.history.scope, session)

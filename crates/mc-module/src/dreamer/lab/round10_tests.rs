@@ -50,7 +50,7 @@ fn removal_for(id: i64, action: &str, proof: &str) -> Value {
 }
 
 #[tokio::test]
-async fn round10_keep_checked_required_bounded_and_saved() {
+async fn round10_keep_checked_is_required() {
     let (fixture, lab) = fixture_with_history(false).await;
     let mut missing = verdict(7, "Unsubstantiated");
     missing.as_object_mut().unwrap().remove("checked");
@@ -58,28 +58,103 @@ async fn round10_keep_checked_required_bounded_and_saved() {
         save(&lab, missing).await.unwrap_err(),
         "verdicts[0] (id 7): checked must not be blank for keep"
     );
-    for (text, error) in [
-        (" \t".to_owned(), "checked must not be blank for keep"),
+    let mut entry = keep();
+    entry["checked"] = json!(" \t");
+    assert_eq!(
+        save(&lab, entry).await.unwrap_err(),
+        "verdicts[0] (id 7): checked must not be blank for keep"
+    );
+    assert_eq!(fixture.output("verdicts.json"), json!([]));
+}
+
+#[tokio::test]
+async fn submit_normalization_checked_is_one_line_and_at_most_600_characters() {
+    let (fixture, lab) = fixture_with_history(false).await;
+    let at_limit = format!("{} é", "a".repeat(598));
+    for (input, expected) in [
         (
-            "one\ntwo".to_owned(),
-            "checked must be one line of at most 300 characters",
+            "one\r\ntwo\nthree\rfour".to_owned(),
+            "one two three four".to_owned(),
         ),
+        (at_limit.clone(), at_limit),
         (
-            "é".repeat(301),
-            "checked must be one line of at most 300 characters",
+            format!("{} été", "a".repeat(598)),
+            format!("{}…", "a".repeat(598)),
         ),
+        ("é".repeat(601), format!("{}…", "é".repeat(599))),
     ] {
         let mut entry = keep();
-        entry["checked"] = json!(text);
-        assert_eq!(
-            save(&lab, entry).await.unwrap_err(),
-            format!("verdicts[0] (id 7): {error}")
-        );
+        entry["checked"] = json!(input);
+        save(&lab, entry.clone()).await.unwrap();
+        entry["checked"] = json!(expected);
+        assert_eq!(fixture.output("verdicts.json"), json!([entry]));
     }
-    let mut accepted = keep();
-    accepted["checked"] = json!("é".repeat(300));
-    save(&lab, accepted.clone()).await.unwrap();
-    assert_eq!(fixture.output("verdicts.json"), json!([accepted]));
+}
+
+#[tokio::test]
+async fn submit_normalization_accepts_history_refs_in_the_lab() {
+    for labelled in [false, true] {
+        let fixture = Fixture::new();
+        let mut spec = fixture.spec_value();
+        spec["history_sessions"] = if labelled {
+            json!(["session-p", "session-p2"])
+        } else {
+            json!(["session-p"])
+        };
+        spec["tools"] = json!(["submit", "history_read"]);
+        let lab = Arc::new(Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap());
+        let label = if labelled { "s1:" } else { "" };
+        let range = format!("{label}1-4");
+        let person = format!("{label}12");
+        let cite = |reference: &str| {
+            let mut entry = keep();
+            entry["evidence"] = json!([{"kind":"history","ref":reference,"shows":"A decision."}]);
+            entry
+        };
+        let error = save(&lab, cite(&range)).await.unwrap_err();
+        assert!(
+            error.contains(&format!(
+                "you cited history ref {range} but did not open it"
+            )),
+            "{error}"
+        );
+        let error = save(&lab, cite(&format!("{label}bad-range")))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("history evidence ref")
+                && error.contains("<start>-<end>")
+                && error.contains("<number>")
+                && !error.contains("history_read"),
+            "{error}"
+        );
+        for reference in [&range, &person] {
+            call(&lab, "history_read", json!({"ref":reference}))
+                .await
+                .unwrap();
+            let canonical = format!("history:{reference}");
+            for input in [reference, &canonical] {
+                save(&lab, cite(input)).await.unwrap();
+                assert_eq!(fixture.output("verdicts.json"), json!([cite(&canonical)]));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn submit_normalization_lab_says_done_only_after_the_last_verdict() {
+    let (_fixture, lab) = fixture_with_history(false).await;
+    let done = "Every verdict is recorded. Answer with the single word done.";
+    let first = save(&lab, keep()).await.unwrap();
+    assert!(
+        first.contains("1 of 2 still open") && !first.contains(done),
+        "{first}"
+    );
+    let last = save(&lab, verdict(2, "Also current")).await.unwrap();
+    assert!(
+        last.contains("0 of 2 still open") && last.ends_with(done),
+        "{last}"
+    );
 }
 
 #[tokio::test]

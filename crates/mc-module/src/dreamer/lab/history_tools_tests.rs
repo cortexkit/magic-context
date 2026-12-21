@@ -755,7 +755,7 @@ async fn submit_confirmation_off_preserves_the_reply_and_file_shape() {
         .await;
     assert_eq!(
         answer(&client.lab_tool_results.lock().unwrap(), 0),
-        "recorded 2; 0 of 2 still open"
+        "recorded 2; 0 of 2 still open\nEvery verdict is recorded. Answer with the single word done."
     );
     let expected = serde_json::to_string_pretty(&[retire, keep]).unwrap() + "\n";
     assert_eq!(

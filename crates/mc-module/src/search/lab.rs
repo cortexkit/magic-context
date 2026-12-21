@@ -1499,7 +1499,34 @@ impl HistoryScope {
     ) -> Result<String, String> {
         let invalid = || self.ref_error(reference);
         let bare = reference.strip_prefix("history:").ok_or_else(invalid)?;
-        let (session, position) = self.parse_ref(bare).ok_or_else(invalid)?;
+        self.resolve_citation(conn, project, bare, invalid)
+    }
+
+    pub(crate) fn verdict_citation(
+        &self,
+        conn: &Connection,
+        project: &str,
+        reference: &str,
+    ) -> Result<String, String> {
+        let invalid = || {
+            let label = if self.labelled { "<label>:" } else { "" };
+            format!(
+                "history evidence ref must name an existing summary ({label}<start>-<end>) or person's message ({label}<number>), with an optional history: prefix{}; got {reference:?}",
+                self.label_error()
+            )
+        };
+        let bare = reference.strip_prefix("history:").unwrap_or(reference);
+        self.resolve_citation(conn, project, bare, invalid)
+    }
+
+    fn resolve_citation(
+        &self,
+        conn: &Connection,
+        project: &str,
+        reference: &str,
+        invalid: impl Fn() -> String,
+    ) -> Result<String, String> {
+        let (session, position) = self.parse_ref(reference).ok_or_else(&invalid)?;
         let (start, end) = match position {
             Position::Summary(start, end) => (start, end),
             Position::Person(number) => {

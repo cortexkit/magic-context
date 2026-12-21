@@ -10,6 +10,9 @@ use super::facts::{self, Fact};
 
 pub(super) type Verdicts = BTreeMap<i64, Recorded>;
 
+pub(crate) const SUBMIT_DONE: &str = "Every verdict is recorded. Answer with the single word done.";
+const CHECKED_CHARS: usize = 600;
+
 #[derive(Default)]
 pub(super) struct State {
     pub verdicts: Verdicts,
@@ -20,6 +23,7 @@ pub(super) struct State {
 pub(crate) enum HistoryRef<'a> {
     Origin(i64),
     Citation(&'a str),
+    Fact(&'a str),
 }
 
 #[derive(Clone)]
@@ -74,6 +78,7 @@ pub(super) fn submit(
     let mut problems = Vec::new();
     let mut replaced = BTreeSet::new();
     for (index, item) in verdicts.iter().enumerate() {
+        let mut recorded = item.clone();
         let checked = serde_json::from_value::<Entry>(item.clone())
             .map_err(|e| e.to_string())
             .and_then(|entry| {
@@ -91,7 +96,7 @@ pub(super) fn submit(
                     }
                 }
                 entry.check(ids, item.get("new_text").is_some())?;
-                entry.check_evidence(confirm_record_removals, history)?;
+                entry.check_evidence(&mut recorded, confirm_record_removals, history)?;
                 if let Some(target) = entry.into {
                     if !active(target)? {
                         return Err(format!(
@@ -103,17 +108,18 @@ pub(super) fn submit(
             });
         match checked {
             Ok(entry) => {
+                entry.normalize_checked(&mut recorded);
                 let id = entry.id;
                 let previous = current.verdicts.get(&id);
                 if previous.is_some() {
                     replaced.insert(id);
                 }
                 let (record, challenge) = if confirm_record_removals {
-                    record_removal(previous, item.clone(), &entry)
+                    record_removal(previous, recorded, &entry)
                 } else {
                     (
                         Recorded {
-                            value: item.clone(),
+                            value: recorded,
                             repeated_once: false,
                         },
                         None,
@@ -142,7 +148,7 @@ pub(super) fn submit(
         let checked = Fact::parse(item).and_then(|fact| {
             fact.check(current.newest_message)?;
             if fact.reference.starts_with("history:") {
-                opened_citation(history, &fact.reference)?;
+                opened_citation(history, HistoryRef::Fact(&fact.reference))?;
             }
             Ok(fact)
         });
@@ -203,6 +209,10 @@ pub(super) fn submit(
             .collect::<Vec<_>>()
             .join(", ");
         reply.push_str(&format!("\nreplaced: {ids}"));
+    }
+    if missing.is_empty() {
+        reply.push('\n');
+        reply.push_str(SUBMIT_DONE);
     }
     Ok(Submission { reply, challenges })
 }
@@ -358,13 +368,6 @@ impl Entry {
         {
             return Err("checked must not be blank for keep".into());
         }
-        if self
-            .checked
-            .as_ref()
-            .is_some_and(|s| s.contains(['\n', '\r']) || s.chars().count() > 300)
-        {
-            return Err("checked must be one line of at most 300 characters".into());
-        }
         if !matches!(self.verdict, Verdict::Keep)
             && self
                 .reasoning
@@ -383,14 +386,34 @@ impl Entry {
         Ok(())
     }
 
+    fn normalize_checked(&self, item: &mut Value) {
+        let Some(text) = &self.checked else {
+            return;
+        };
+        let mut text = text.replace("\r\n", " ").replace(['\n', '\r'], " ");
+        if text.chars().count() > CHECKED_CHARS {
+            let (limit, next) = text.char_indices().nth(CHECKED_CHARS - 1).unwrap();
+            let prefix = &text[..limit];
+            // An unbroken word can exceed the whole budget; cut it at a character boundary.
+            let end = if next.is_whitespace() || prefix.ends_with(char::is_whitespace) {
+                limit
+            } else {
+                prefix.rfind(char::is_whitespace).unwrap_or(limit)
+            };
+            text = format!("{}…", text[..end].trim_end());
+        }
+        item["checked"] = json!(text);
+    }
+
     fn check_evidence(
         &self,
+        item: &mut Value,
         confirm: bool,
         history: &impl Fn(HistoryRef<'_>) -> Result<(Option<String>, bool), String>,
     ) -> Result<(), String> {
         let (origin, origin_opened) = history(HistoryRef::Origin(self.id))?;
         let mut only_origin = !self.evidence.is_empty();
-        for evidence in &self.evidence {
+        for (index, evidence) in self.evidence.iter().enumerate() {
             match (evidence.kind, &evidence.scope) {
                 (Kind::NotFound, Some(Value::String(scope))) if repository_scope(scope) => {}
                 (Kind::NotFound, _) => return Err(
@@ -401,7 +424,9 @@ impl Entry {
                 _ => {}
             }
             if matches!(evidence.kind, Kind::History) {
-                let canonical = opened_citation(history, &evidence.reference)?;
+                let canonical =
+                    opened_citation(history, HistoryRef::Citation(&evidence.reference))?;
+                item["evidence"][index]["ref"] = json!(format!("history:{canonical}"));
                 only_origin &= Some(canonical) == origin;
             } else {
                 only_origin = false;
@@ -433,9 +458,9 @@ impl Entry {
 
 fn opened_citation(
     history: &impl Fn(HistoryRef<'_>) -> Result<(Option<String>, bool), String>,
-    citation: &str,
+    citation: HistoryRef<'_>,
 ) -> Result<String, String> {
-    let (reference, opened) = history(HistoryRef::Citation(citation))?;
+    let (reference, opened) = history(citation)?;
     let reference = reference.expect("resolved history citation");
     if !opened {
         return Err(format!("you cited history ref {reference} but did not open it; read it with history_read and send this verdict again, or remove the citation"));
@@ -540,7 +565,7 @@ pub(super) fn schema(confirm_record_removals: bool, labelled_history: bool) -> V
                 }},
                 "note":{"type":"string","description":"One-line note summarizing the decision."},
                 "reasoning":{"type":"string","maxLength":1200,"description":"What you checked, what you found, and what would make this verdict wrong."},
-                "checked":{"type":"string","maxLength":300,"description":"For keep: one line saying what you looked at for this memory in this session, or `nothing:` and why nothing needed looking at."}
+                "checked":{"type":"string","description":format!("For keep: say what you looked at for this memory in this session, or `nothing:` and why nothing needed looking at. Recorded on one line, up to {CHECKED_CHARS} characters.")}
             }
         }}}
     });
@@ -569,7 +594,7 @@ pub(crate) fn keeper_schema(labelled_history: bool) -> Value {
 /// Share the lab's verdict and evidence checks, replacing its lifetime field
 /// with the keeper's end condition and optional date.
 pub(crate) fn check_keeper(
-    item: &Value,
+    item: &mut Value,
     ids: &[i64],
     today: chrono::NaiveDate,
     history: &impl Fn(HistoryRef<'_>) -> Result<(Option<String>, bool), String>,
@@ -608,5 +633,7 @@ pub(crate) fn check_keeper(
     } else if until.is_some() || date.is_some() {
         return Err("until and until_date are only allowed for end".into());
     }
-    entry.check_evidence(false, history)
+    entry.check_evidence(item, false, history)?;
+    entry.normalize_checked(item);
+    Ok(())
 }
