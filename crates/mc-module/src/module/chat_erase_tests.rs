@@ -115,7 +115,7 @@ async fn chat_erase_times_out_without_deleting_under_a_running_worker() {
         .workers
         .lock()
         .unwrap()
-        .insert(key.clone(), Slot::Running(send));
+        .insert(key.clone(), Slot::Running(send.into()));
     let request = Request {
         harness: key.harness.clone(),
         session: key.session.clone(),

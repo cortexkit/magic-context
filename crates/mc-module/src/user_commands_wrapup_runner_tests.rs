@@ -202,13 +202,8 @@ impl crate::routing::Router for SummaryClient {
         &self,
         request: SelectRequest,
     ) -> Result<SelectAnswer, crate::routing::RouteError> {
-        if let Some(script) = self
-            .0
-            .retry
-            .as_ref()
-            .filter(|script| script.mode() == retry::Mode::Account)
-        {
-            return Err(script.refuse_account());
+        if let Some(wait) = self.0.retry.as_ref().and_then(|script| script.route_wait()) {
+            return Err(wait);
         }
         let mut selects = self.0.selects.lock().unwrap();
         let number = selects.len() + 1;

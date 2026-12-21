@@ -1405,6 +1405,7 @@ pub(crate) mod render_failed;
 pub(crate) mod stand_in;
 mod summaries;
 mod summarizer;
+pub(crate) mod summary_route_retry;
 mod tools;
 mod user_commands;
 mod views;

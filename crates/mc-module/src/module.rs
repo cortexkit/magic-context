@@ -54,6 +54,7 @@ mod stretch_worker;
 #[cfg(test)]
 #[path = "summary/stretch/write/worker_tests.rs"]
 mod stretch_worker_tests;
+mod summary_route_retry;
 #[path = "module/wrapup_timer.rs"]
 mod wrapup_timer;
 
@@ -283,6 +284,7 @@ enum Job {
         flush: Option<oneshot::Sender<()>>,
     },
     WrapupRetry(crate::session::wrapup_retry::Deadline),
+    RetrySummaryRoutes(summary_route_retry::Hint),
     ResumeWrapup,
     WrapupStop(crate::stop_session::WrapupStop, Option<oneshot::Sender<()>>),
     /// Boxed: a summary result is much larger than any other job. The guard
@@ -354,7 +356,7 @@ const QUIET_CARRY_SWEEP: Duration = Duration::from_secs(30);
 /// A session's place in the module.
 enum Slot {
     /// A worker runs the session's jobs.
-    Running(mpsc::UnboundedSender<Job>),
+    Running(summary_route_retry::WorkerSlot),
     /// The session went quiet and its worker stopped; the next job starts a
     /// worker again with what it kept.
     Quiet(Box<Quiet>),
@@ -968,7 +970,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             if named(key)
                                 && !held.iter().any(|(_, parked, _)| parked.same_channel(jobs)) =>
                         {
-                            Some((key.clone(), jobs.clone()))
+                            Some((key.clone(), jobs.jobs.clone()))
                         }
                         _ => None,
                     })
@@ -2566,7 +2568,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         key: &SessionRef,
     ) -> Result<mpsc::UnboundedSender<Job>, crate::agent_data::Gated> {
         if let Slot::Running(worker) = slot {
-            return Ok(worker.clone());
+            return Ok(worker.jobs.clone());
         }
         // A quiet slot is not a live worker at claim time. Do not wake it
         // behind an import that now owns its rows.
@@ -2575,7 +2577,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             gate.check(key)?;
         }
         let (jobs, receiver) = mpsc::unbounded_channel();
-        let Slot::Quiet(quiet) = std::mem::replace(slot, Slot::Running(jobs.clone())) else {
+        let Slot::Quiet(quiet) = std::mem::replace(slot, Slot::Running(jobs.clone().into())) else {
             unreachable!("a running slot returned above");
         };
         self.run_worker(key.clone(), &jobs, receiver, Some(*quiet));
@@ -2893,7 +2895,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     fn spawn_worker(&self, key: SessionRef) -> Slot {
         let (jobs, receiver) = mpsc::unbounded_channel::<Job>();
         self.run_worker(key, &jobs, receiver, None);
-        Slot::Running(jobs)
+        Slot::Running(jobs.into())
     }
 
     /// Run `key`'s jobs from `receiver` on a task of their own, picking the
@@ -2952,6 +2954,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             // moves the quiet time.
             let mut quiet_from = None;
             let mut wrapup_timer = wrapup_timer::Timer::default();
+            let mut route_wait = None;
+            let mut summary_stopped = false;
             loop {
                 #[cfg(test)]
                 inner.worker_passes.fetch_add(1, Ordering::Relaxed);
@@ -2960,6 +2964,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 }
                 let retry = session.as_ref().and_then(Session::wrapup_retry_deadline);
                 wrapup_timer.set(retry);
+                summary_route_retry::mirror(
+                    &inner,
+                    &held_key,
+                    &own,
+                    &session,
+                    &carry,
+                    &mut route_wait,
+                );
                 let job = match ready.pop_front() {
                     Some(job) => job,
                     None => {
@@ -3067,6 +3079,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     job,
                     Job::Stretch(_)
                         | Job::WrapupRetry(..)
+                        | Job::RetrySummaryRoutes(_)
                         | Job::ProjectPack(..)
                         | Job::RetractIdleSends(_)
                 ) && (!matches!(job, Job::RunEnded) || subagent)
@@ -3083,6 +3096,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::StretchOrdinaryEnded
                         | Job::Stretch(_)
                         | Job::WrapupRetry(..)
+                        | Job::RetrySummaryRoutes(_)
                         | Job::ProjectPack(..)
                 ) {
                     idle_since = None;
@@ -3124,6 +3138,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     Ok(()) => job,
                 };
+                if let Job::RetrySummaryRoutes(hint) = &job {
+                    if !hint.can_dispatch(&inner, &held_key, &session, &carry) {
+                        continue;
+                    }
+                }
                 // A pack answer changes only which memory categories the chat may
                 // save and what apps show about its pack.
                 // Leave the runner's current request edits alone. Pending
@@ -3189,7 +3208,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 );
                 if let Some(quiet) = carry.take_if(|_| needs_session) {
                     let resumed = resume(&inner, &held_key, quiet).await;
-                    if resumed.supports_stretch_writes() {
+                    if !matches!(&job, Job::RetrySummaryRoutes(_))
+                        && resumed.supports_stretch_writes()
+                    {
                         stretches.request();
                     }
                     session = Some(resumed);
@@ -3209,6 +3230,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::Command { .. }
                         | Job::SwitchWrapup(_)
                         | Job::ResumeWrapup
+                        | Job::RetrySummaryRoutes(_)
                         | Job::SummaryFinished(..)
                         | Job::AccountWait(_)
                 );
@@ -3308,7 +3330,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 let mut wrapup_stop_reply = None;
                 let mut wrapup_launch = None;
                 let mut publication_settled = false;
-                if on_summaries && !matches!(&job, Job::SummaryFinished(..)) {
+                if on_summaries
+                    && !matches!(&job, Job::SummaryFinished(..) | Job::RetrySummaryRoutes(_))
+                {
                     if let Some(session) = session.as_mut().filter(|s| s.has_pending_publication())
                     {
                         if let Some(continuation) = session
@@ -3622,8 +3646,18 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             }
                         }
                     }
+                    Job::RetrySummaryRoutes(hint) => {
+                        let Some(launch) = session
+                            .as_mut()
+                            .and_then(|session| hint.prepare(&inner, &held_key, session, settings))
+                        else {
+                            continue;
+                        };
+                        wrapup_launch = launch;
+                    }
                     Job::WrapupStop(mark, reply) => {
                         if let Some(session) = &mut session {
+                            summary_stopped = session.stop_summary_route_retry();
                             session.stop_wrapup_retry();
                         } else if let Some(store) = &inner.store {
                             stop_saved_wrapup(store, &held_key);
@@ -3730,6 +3764,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                     crate::summary::account_wait::now_ms(),
                                 )
                                 .await;
+                            if std::mem::take(&mut summary_stopped) {
+                                // The stop job can precede the in-flight summary's refusal.
+                                session.stop_summary_route_retry();
+                            }
                             if let Some(job) = continuation.and_then(|continuation| {
                                 session.turn_two_job(settings, continuation)
                             }) {
@@ -4047,8 +4085,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     break;
                 }
                 if let Some((request, work)) = wrapup_launch {
-                    // Save the consumed step before handing the attempt to the
-                    // runner so Setup can resume the remaining budget.
+                    // Save the retry state before handing the attempt to the runner.
                     start_registered_summary(&inner, own.clone(), request, &held_key, Some(work));
                 }
             }
@@ -4293,7 +4330,7 @@ fn hold(
         }
     }
     match job {
-        Job::RetractIdleSends(_) => None,
+        Job::RetractIdleSends(_) | Job::RetrySummaryRoutes(_) => None,
         Job::Setup(..)
         | Job::Notice(_)
         | Job::RunEnded
@@ -4388,6 +4425,7 @@ fn job_kind(job: &Job) -> &'static str {
         Job::Discard { .. } => "discard",
         Job::AppCheckpoint { .. } => "app_checkpoint",
         Job::WrapupRetry(..) => "wrapup_retry",
+        Job::RetrySummaryRoutes(_) => "summary_route_retry",
         Job::ResumeWrapup => "resume_wrapup",
         Job::WrapupStop(..) => "wrapup_stop",
         Job::SummaryFinished(..) => "summary_finished",
@@ -4594,6 +4632,7 @@ async fn resume<C: RunnerClient + Router + Send + Sync + 'static>(
 /// tool call or a person's command is refused for now.
 fn hold_unread(job: Job, unread: &mut VecDeque<Job>) {
     match job {
+        Job::RetrySummaryRoutes(_) => {}
         Job::Setup(..) | Job::Notice(_) | Job::SummaryFinished(..) | Job::AccountWait(_) => {
             unread.push_back(job);
         }
@@ -4803,113 +4842,7 @@ mod memory_context_retry_tests;
 mod memory_context_recording;
 
 #[cfg(test)]
-mod config_tests {
-    use super::*;
-    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
-    use cortexkit_role_compaction::setup::ModelRef;
-
-    #[cfg(feature = "managed-settings")]
-    #[test]
-    fn managed_setup_in_an_unregistered_folder_uses_only_the_user_view() {
-        use subc_client_rs::config::{ConfigLayer, ConfigLayerSnapshot, ConfigStatus, ConfigView};
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir(root.join(".cortexkit")).unwrap();
-        std::fs::write(
-            root.join(".cortexkit/magic-context.jsonc"),
-            r#"{"execute_threshold_percentage":90}"#,
-        )
-        .unwrap();
-        let loader =
-            crate::config::Loader::with_user_path(root.join("user.jsonc")).managed_offline(root);
-        let user = serde_json::json!({"execute_threshold_percentage":{"default":70}});
-        loader
-            .config_apply(&ConfigView::new(
-                1,
-                user.clone(),
-                Default::default(),
-                vec![],
-                ConfigStatus::Active,
-            ))
-            .unwrap();
-        let mut project = ConfigView::new(
-            0,
-            user,
-            Default::default(),
-            vec![ConfigLayerSnapshot::file(
-                crate::MODULE_ID,
-                ConfigLayer::Project,
-                root.join(".cortexkit/magic-context.jsonc")
-                    .to_string_lossy(),
-                Some(br#"{"execute_threshold_percentage":{"default":85}}"#.to_vec()),
-            )],
-            ConfigStatus::Unstamped,
-        );
-        project.project_id = Some("pj-registered".to_owned());
-        loader.config_apply(&project).unwrap();
-        let config = Config::Files(loader);
-        let mut route = Route {
-            session: SessionRef::new("runner", "test", "folder-config"),
-            project: None,
-            workdir: Some(root.to_string_lossy().into_owned()),
-            agent_id: None,
-        };
-        assert_eq!(
-            route_settings(&config, &route, "test/model", 100_000).execute_threshold_percentage,
-            70.0
-        );
-        route.project = Some(crate::route::Project {
-            id: "pj-registered".to_owned(),
-            root: root.to_string_lossy().into_owned(),
-        });
-        assert_eq!(
-            route_settings(&config, &route, "test/model", 100_000).execute_threshold_percentage,
-            85.0
-        );
-    }
-
-    #[test]
-    fn folder_only_setup_and_first_tool_match_later_passes() {
-        let root = std::env::temp_dir().join(format!("ck-mc-folder-config-{}", std::process::id()));
-        std::fs::create_dir_all(root.join(".cortexkit")).unwrap();
-        std::fs::write(root.join("user.jsonc"), "{}").unwrap();
-        std::fs::write(root.join(".cortexkit/magic-context.jsonc"), r#"{"execute_threshold_percentage":85,"history_budget_percentage":0.2,"memory":{"injection_budget_tokens":5000}}"#).unwrap();
-        let config = Config::Files(crate::config::Loader::with_user_path(
-            root.join("user.jsonc"),
-        ));
-        let route = Route {
-            session: SessionRef::new("runner", "test", "folder-config"),
-            project: None,
-            workdir: Some(root.to_string_lossy().into_owned()),
-            agent_id: None,
-        };
-        let request = SetupRequest::new(
-            "config-test",
-            ModelRef::new("test", "model"),
-            200_000,
-            32_000,
-            ProviderRules::new(SignedParts::None, EditCost::Suffix),
-            Vec::new(),
-            0,
-        );
-        let session = Session::new(&route, &request, preset::Features::NONE, None);
-        let (folder, model, usable) = session.config_inputs();
-        let later = config.resolve_for_project(folder, session.config_project_id(), &model, usable);
-        let setup = route_settings(&config, &route, &model, usable);
-        let first_tool = route_settings(&config, &route, "", 0);
-        assert_eq!(later.execute_threshold_percentage, 85.0);
-        assert_eq!(
-            setup.execute_threshold_percentage,
-            later.execute_threshold_percentage
-        );
-        assert_eq!(
-            setup.history_budget_percentage,
-            later.history_budget_percentage
-        );
-        assert_eq!(first_tool.memory_budget_tokens, later.memory_budget_tokens);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}
+mod config_tests;
 
 #[cfg(test)]
 #[path = "quiet_session_tests.rs"]

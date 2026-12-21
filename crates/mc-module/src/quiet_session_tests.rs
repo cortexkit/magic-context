@@ -37,6 +37,8 @@ struct Client {
     /// Transcript reads fail, as when the runner went away.
     fail_reads: Mutex<bool>,
     notes: Mutex<Notes>,
+    route_reset_ms: Mutex<Option<i64>>,
+    route_selects: Mutex<usize>,
 }
 
 fn cursor(entry: &Entry) -> Cursor {
@@ -120,7 +122,17 @@ impl Router for Client {
         &self,
         _: cortexkit_role_routing::select::SelectRequest,
     ) -> Result<cortexkit_role_routing::select::SelectAnswer, crate::routing::RouteError> {
-        unreachable!()
+        let reset_at_ms = self
+            .route_reset_ms
+            .lock()
+            .unwrap()
+            .expect("unexpected select");
+        *self.route_selects.lock().unwrap() += 1;
+        Err(crate::routing::RouteError {
+            code: "no_route".into(),
+            message: "fixture route unavailable".into(),
+            detail: Some(json!({"reason": "no_available_model", "reset_at_ms": reset_at_ms})),
+        })
     }
     async fn report(&self, _: cortexkit_role_routing::report::ReportRequest) {
         unreachable!()
@@ -232,7 +244,7 @@ impl Fixture {
 
     fn running_worker(&self) -> Option<mpsc::UnboundedSender<Job>> {
         match self.module.inner.workers.lock().unwrap().get(self.key()) {
-            Some(Slot::Running(worker)) => Some(worker.clone()),
+            Some(Slot::Running(worker)) => Some(worker.jobs.clone()),
             _ => None,
         }
     }
@@ -240,6 +252,11 @@ impl Fixture {
     /// Notice `seq`, stamped `seq + 1`, reporting the runner's applied view
     /// and `tokens` as the newest prompt size, with `entry` new if given.
     async fn notice(&self, seq: u64, entry: Option<Entry>, tokens: Option<u64>) {
+        self.enqueue_notice(seq, entry, tokens);
+        self.module.idle_foreground(self.key()).await.unwrap();
+    }
+
+    fn enqueue_notice(&self, seq: u64, entry: Option<Entry>, tokens: Option<u64>) {
         if let Some(entry) = &entry {
             self.client().entries.lock().unwrap().push(entry.clone());
         }
@@ -260,7 +277,6 @@ impl Fixture {
             self.module.notice(self.key(), notice),
             Ok(NoticeAnswer::Received)
         );
-        self.module.idle_foreground(self.key()).await.unwrap();
     }
 
     /// The model drops `tag`, and a notice at the execute threshold, the
@@ -343,6 +359,99 @@ impl Fixture {
             stamp.as_array_mut().unwrap().truncate(1);
         }
         saved
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn summary_route_retry_resumes_only_the_quiet_route_wait() {
+    use crate::summary::account_wait::{now_ms, TEST_CLOCK};
+
+    const EPOCH: i64 = 1_800_000_000_000;
+    // Keep virtual time at the chosen stamps even while reading from test
+    // stores on other threads. The blocking task also bounds a failed exchange.
+    let (_hold, release) = std::sync::mpsc::channel::<()>();
+    let watchdog =
+        tokio::task::spawn_blocking(move || release.recv_timeout(Duration::from_secs(20)));
+    let scenario = TEST_CLOCK.scope((EPOCH, tokio::time::Instant::now()), async {
+        let f = Fixture::new("head", false).await;
+        let initial_view = f.client().offered.lock().unwrap().last().cloned();
+        *f.client().applied.lock().unwrap() = initial_view;
+        f.notice(1, None, Some(10_000)).await;
+        let idle = Route {
+            session: SessionRef::new("runner", "mock", "idle-route-retry-control"),
+            ..f.route.clone()
+        };
+        f.module.setup(idle.clone(), f.setup.clone()).unwrap();
+        f.module.idle_foreground(&idle.session).await.unwrap();
+        *f.client().route_reset_ms.lock().unwrap() = Some(EPOCH + 45 * 60_000);
+        f.client()
+            .entries
+            .lock()
+            .unwrap()
+            .extend((5..=28).map(|ord| {
+                Entry::new(
+                    ord,
+                    format!("route-{ord}"),
+                    if ord % 2 == 0 {
+                        Role::Assistant
+                    } else {
+                        Role::User
+                    },
+                    ord,
+                    vec![Part::new(
+                        "p",
+                        PartBody::Text {
+                            text: "history ".repeat(4_000).into(),
+                        },
+                    )
+                    .with_tag(ord)],
+                )
+            }));
+        f.enqueue_notice(2, None, Some(75_000));
+        while f.module.retry_test_barrier(f.key()).await {}
+        assert_eq!(*f.client().route_selects.lock().unwrap(), 1);
+
+        let offered = f.client().offered.lock().unwrap().last().cloned();
+        if offered.is_some() {
+            *f.client().applied.lock().unwrap() = offered;
+            f.enqueue_notice(3, None, Some(75_000));
+            while f.module.retry_test_barrier(f.key()).await {}
+        }
+        f.module.search_idle(&idle.session).await.unwrap();
+        f.drain_quiet_work().await;
+        let worker = f.running_worker().unwrap();
+        let idle_worker = match f.module.inner.workers.lock().unwrap().get(&idle.session) {
+            Some(Slot::Running(worker)) => worker.jobs.clone(),
+            _ => panic!("the clock has not advanced to the quiet deadline"),
+        };
+        tokio::task::yield_now().await;
+        tokio::time::advance(QUIET_AFTER + Duration::from_secs(1)).await;
+        worker.closed().await;
+        idle_worker.closed().await;
+        assert!(f.quiet(), "route wait must have reached a quiet carry");
+        let slot_is_quiet = |key| {
+            matches!(
+                f.module.inner.workers.lock().unwrap().get(key),
+                Some(Slot::Quiet(_)),
+            )
+        };
+        assert!(slot_is_quiet(&idle.session));
+        let observed_at_ms = now_ms();
+        assert!(
+            matches!(f.module.inner.workers.lock().unwrap().get(f.key()),
+                Some(Slot::Quiet(quiet)) if quiet.carry.summary_route_wait(observed_at_ms)
+                    .is_some_and(|wait| wait.matches_hint(observed_at_ms, observed_at_ms))),
+            "the route wait must still be held at {observed_at_ms}"
+        );
+        f.module.retry_summary_routes(observed_at_ms);
+        f.module.retry_summary_routes(observed_at_ms);
+        while f.module.retry_test_barrier(f.key()).await {}
+        assert_eq!(*f.client().route_selects.lock().unwrap(), 2);
+        assert!(slot_is_quiet(&idle.session), "unrelated carry was resumed");
+    });
+    tokio::select! {
+        _ = watchdog => panic!("the quiet route retry did not settle"),
+        () = scenario => {}
     }
 }
 
@@ -569,7 +678,7 @@ async fn quiet_a_notice_sent_as_the_quiet_time_ends_runs_once_on_the_worker() {
         .workers
         .lock()
         .unwrap()
-        .insert(f.key().clone(), Slot::Running(jobs.clone()));
+        .insert(f.key().clone(), Slot::Running(jobs.clone().into()));
     let (reply, _answer) = oneshot::channel();
     jobs.send(Job::Idle(reply)).unwrap();
     let mut carry = Some(quiet.carry);

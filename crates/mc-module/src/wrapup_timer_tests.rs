@@ -15,6 +15,7 @@ pub(super) enum Mode {
     Failed,
     Empty,
     Account,
+    RouteUnavailable,
     Publish,
     BlockedResult,
     HoldPublication,
@@ -76,15 +77,18 @@ impl Script {
         true
     }
 
-    pub(super) fn refuse_account(&self) -> crate::routing::RouteError {
+    pub(super) fn route_wait(&self) -> Option<crate::routing::RouteError> {
+        let reason = match self.mode() {
+            Mode::Account => "quota_or_cooldown",
+            Mode::RouteUnavailable => "no_available_model",
+            _ => return None,
+        };
         self.waits.lock().unwrap().push(self.at_ms());
-        crate::routing::RouteError {
+        Some(crate::routing::RouteError {
             code: "no_route".into(),
             message: "fixture wait".into(),
-            detail: Some(
-                json!({"reason":"quota_or_cooldown", "reset_at_ms":EPOCH + 12 * MS_PER_MINUTE}),
-            ),
-        }
+            detail: Some(json!({"reason": reason, "reset_at_ms": EPOCH + 12 * MS_PER_MINUTE})),
+        })
     }
 }
 
@@ -282,7 +286,7 @@ async fn retry_hold(mode: Mode, delay: i64) {
     match mode {
         Mode::Failed => assert!(!before.is_empty()),
         Mode::Empty => assert_eq!(*f.script.empty_reads.lock().unwrap(), [0]),
-        Mode::Account => assert_eq!(*f.script.waits.lock().unwrap(), [0]),
+        Mode::Account | Mode::RouteUnavailable => assert_eq!(*f.script.waits.lock().unwrap(), [0]),
         Mode::Publish | Mode::BlockedResult | Mode::HoldPublication => unreachable!(),
     }
     assert!(before.iter().all(|at| *at == 0));
@@ -360,6 +364,34 @@ async fn quiet_wrapup_retries_empty_result_without_new_history() {
 #[tokio::test(start_paused = true)]
 async fn quiet_wrapup_retries_account_wait_at_reset_without_being_freed() {
     retry_hold(Mode::Account, 12 * MS_PER_MINUTE).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn summary_route_retry_keeps_wrapup_backoff_and_expiry() {
+    let f = Fixture::new(Mode::RouteUnavailable).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let before = f.saved().wrapup_retry.unwrap();
+    assert_eq!(before.next().unwrap().at_ms, EPOCH + 12 * MS_PER_MINUTE);
+    f.mode(Mode::Publish);
+    f.at(&module, 1_000).await;
+    TEST_CLOCK
+        .scope((EPOCH, f.script.at), async {
+            module.retry_summary_routes(EPOCH + 1_000);
+        })
+        .await;
+    f.idle(&module).await;
+    let after = f.saved().wrapup_retry.unwrap();
+    assert_eq!(after.next().unwrap().at_ms, EPOCH + MS_PER_MINUTE);
+    let before = before.pause_details(EPOCH).unwrap();
+    let after = after.pause_details(EPOCH).unwrap();
+    assert_eq!(after.expires_ms, before.expires_ms);
+    assert_eq!(after.tries, before.tries);
+    f.at(&module, MS_PER_MINUTE - 1).await;
+    assert!(f.sends().is_empty());
+    f.at(&module, MS_PER_MINUTE).await;
+    assert_eq!(f.sends(), [MS_PER_MINUTE]);
+    assert_eq!(f.status(&module).await["wrapup"]["ended"], "finished");
 }
 
 #[tokio::test(start_paused = true)]

@@ -116,6 +116,7 @@ pub(crate) enum Cause {
     RunnerCapacity,
     RoutingNotReady,
     NoRoute,
+    InitialRouteUnavailable,
     RetryFloor,
 }
 
@@ -178,9 +179,26 @@ impl AccountWait {
         match self.cause {
             Cause::AccountLimit => Party::Account,
             Cause::SignIn => Party::Person,
-            Cause::RunnerCapacity | Cause::RoutingNotReady | Cause::NoRoute | Cause::RetryFloor => {
-                Party::Capacity
-            }
+            Cause::RunnerCapacity
+            | Cause::RoutingNotReady
+            | Cause::NoRoute
+            | Cause::InitialRouteUnavailable
+            | Cause::RetryFloor => Party::Capacity,
+        }
+    }
+
+    /// Only the initial historian select can prove this wait preceded any
+    /// attempt to send. A later selection can report the same refusal code.
+    pub(super) fn with_initial_select(mut self) -> Self {
+        if self.code == "no_route:no_available_model" {
+            self.cause = Cause::InitialRouteUnavailable;
+        }
+        self
+    }
+
+    pub(crate) fn disable_route_change_retry(&mut self) {
+        if self.cause == Cause::InitialRouteUnavailable {
+            self.cause = Cause::NoRoute;
         }
     }
 

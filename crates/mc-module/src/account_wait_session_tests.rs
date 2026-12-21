@@ -199,6 +199,151 @@ async fn routing_account_wait_releases_quota_preserves_views_and_stops_repeat_no
     assert!(session.decide_notice(&settings).summary.is_none());
 }
 
+const ROUTE_REFUSED_AT: i64 = 1_800_000_000_000;
+const ROUTE_RESET_AT: i64 = ROUTE_REFUSED_AT + 12 * 60_000;
+
+async fn unavailable_route(after: usize) -> Result<Option<run::Summarized>, run::SummaryError> {
+    use crate::summary::account_wait::TEST_NOW_MS;
+    use crate::summary::run::account_wait_send_tests::{job, Answer, Client as SendClient};
+
+    let sender = SendClient::new(Answer::LongAccountLimit).with_route_refusal_after(
+        after,
+        crate::routing::RouteError {
+            code: "no_route".into(),
+            message: "fixture route unavailable".into(),
+            detail: Some(json!({"reason": "no_available_model", "reset_at_ms": ROUTE_RESET_AT})),
+        },
+    );
+    TEST_NOW_MS
+        .scope(ROUTE_REFUSED_AT, run::run(&sender, None, &job()))
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn summary_route_retry_only_lifts_the_initial_pre_admission_wait() {
+    use crate::summary::account_wait::TEST_NOW_MS;
+
+    let now = ROUTE_REFUSED_AT + 1_000;
+    TEST_NOW_MS
+        .scope(now, async {
+            for after in [0, 1] {
+                let (mut session, client, settings) = ready();
+                let original = session.decide_notice(&settings).summary.unwrap();
+                let result = unavailable_route(after).await;
+                assert!(matches!(&result, Err(run::SummaryError::AccountWait(wait))
+                if wait.code == "no_route:no_available_model"));
+                session
+                    .summary_finished(&client, &settings, result, now)
+                    .await;
+                assert!(session.decide_notice(&settings).summary.is_none());
+
+                let wait = session.summary_route_wait(now);
+                if after == 1 {
+                    assert!(
+                        wait.is_none(),
+                        "a reselect after a runner wait is not initial admission"
+                    );
+                    assert_eq!(
+                        session.account_wait.unwrap().refusal.until_ms,
+                        ROUTE_RESET_AT
+                    );
+                    continue;
+                }
+                let wait = wait.expect("an initial routing refusal is eligible");
+                for observed in [ROUTE_REFUSED_AT - 1, ROUTE_REFUSED_AT, now + 1] {
+                    assert!(session
+                        .retry_summary_route(&settings, wait, observed, now)
+                        .is_none());
+                }
+                assert!(session
+                    .retry_summary_route(&settings, wait, now, ROUTE_RESET_AT)
+                    .is_none());
+                session.summarizing = true;
+                assert!(session
+                    .retry_summary_route(&settings, wait, now, now)
+                    .is_none());
+                session.summarizing = false;
+                let request = session
+                    .retry_summary_route(&settings, wait, now, now)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    (request.from, request.until),
+                    (original.from, original.until)
+                );
+                assert!(session
+                    .retry_summary_route(&settings, wait, now, now)
+                    .is_none());
+                assert!(session.account_wait.is_none());
+            }
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn summary_route_retry_leaves_stopped_wait_for_ordinary_retry() {
+    use crate::summary::account_wait::TEST_NOW_MS;
+
+    let (mut session, client, settings) = ready();
+    let now = ROUTE_REFUSED_AT + 1_000;
+    TEST_NOW_MS
+        .scope(now, async {
+            assert!(session.decide_notice(&settings).summary.is_some());
+            let result = unavailable_route(0).await;
+            session
+                .summary_finished(&client, &settings, result, now)
+                .await;
+            let wait = session.summary_route_wait(now).unwrap();
+            session.stop_summary_route_retry();
+            assert!(session
+                .retry_summary_route(&settings, wait, now, now)
+                .is_none());
+            assert!(session.decide_notice(&settings).summary.is_none());
+        })
+        .await;
+    TEST_NOW_MS
+        .scope(ROUTE_RESET_AT, async {
+            assert!(session.decide_notice(&settings).summary.is_some());
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn summary_route_retry_does_not_promote_a_wait_after_a_failed_or_stopped_run() {
+    use crate::summary::account_wait::TEST_NOW_MS;
+
+    let now = ROUTE_REFUSED_AT + 1_000;
+    TEST_NOW_MS
+        .scope(now, async {
+            for stopped in [false, true] {
+                let (mut session, client, settings) = ready();
+                assert!(session.decide_notice(&settings).summary.is_some());
+                let Err(run::SummaryError::AccountWait(wait)) = unavailable_route(0).await else {
+                    panic!("expected a timed route refusal");
+                };
+                let error = if stopped {
+                    run::SummaryError::SessionStopped(Box::new(run::SummaryError::AccountWait(
+                        wait,
+                    )))
+                } else {
+                    run::SummaryError::PaidThenWait {
+                        error: "earlier route used the model".into(),
+                        wait,
+                    }
+                };
+                session
+                    .summary_finished(&client, &settings, Err(error), now)
+                    .await;
+                assert!(session.summary_route_wait(now).is_none());
+                assert_eq!(
+                    session.account_wait.unwrap().refusal.until_ms,
+                    ROUTE_RESET_AT
+                );
+            }
+        })
+        .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn account_reroute_routing_reset_allows_one_emergency_probe_per_history() {
     use crate::summary::run::account_wait_send_tests::{Answer, Client as SendClient};

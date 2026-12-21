@@ -451,6 +451,13 @@ async fn run_inner<C: RunnerClient + Router>(
                         if let Some(wait) =
                             AccountWait::of_routing(&error, SendKind::TurnOne, now_ms())
                         {
+                            let wait = if selections_left == MAX_FALLBACKS
+                                && !crate::stop_session::stopping()
+                            {
+                                wait.with_initial_select()
+                            } else {
+                                wait
+                            };
                             return Err(SummaryError::AccountWait(wait));
                         }
                     }
