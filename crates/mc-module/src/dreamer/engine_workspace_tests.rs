@@ -571,9 +571,12 @@ async fn the_lift_takes_the_workspace_lock_before_the_projects_or_neither() {
 
     // In this process, a run of the workspace's memories keeps the lift
     // from starting as well.
-    assert!(engine.claim(std::slice::from_ref(&workspace_key)));
-    assert!(!engine.claim(&[workspace_key.clone(), project_key.clone()]));
-    assert!(!engine.running.lock().unwrap().contains(&project_key));
+    assert!(engine.claim(std::slice::from_ref(&workspace_key), "swe:curate-workspace"));
+    assert!(!engine.claim(
+        &[workspace_key.clone(), project_key.clone()],
+        "swe:lift-workspace"
+    ));
+    assert!(!engine.running.lock().unwrap().contains_key(&project_key));
     engine.release(std::slice::from_ref(&workspace_key));
 }
 

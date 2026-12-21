@@ -1201,7 +1201,7 @@ async fn a_routing_refusal_with_a_reset_time_is_a_wait_not_a_failure() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, TaskError::AccountWait(wait, _) if wait.send == SendKind::Dream),
+        matches!(&error, TaskError::AccountWait { wait, .. } if wait.send == SendKind::Dream),
         "{error:?}"
     );
     assert!(client.sends.lock().unwrap().is_empty());
@@ -1233,7 +1233,7 @@ async fn a_full_capacity_refusal_is_a_wait_until_routing_s_reset() {
         let error = run(&client, &job(), &Task { fits: true })
             .await
             .unwrap_err();
-        let TaskError::AccountWait(wait, _) = error else {
+        let TaskError::AccountWait { wait, .. } = error else {
             panic!("full capacity failed the run: {error:?}");
         };
         assert_eq!(wait.code, "no_route:concurrency_full");
@@ -1256,7 +1256,7 @@ async fn a_run_ended_for_full_capacity_is_a_wait_not_a_failed_model() {
     let error = run(&client, &job(), &Task { fits: true })
         .await
         .unwrap_err();
-    let TaskError::AccountWait(wait, _) = error else {
+    let TaskError::AccountWait { wait, .. } = error else {
         panic!("full capacity failed the run: {error:?}");
     };
     assert_eq!(wait.code, "concurrency_full");

@@ -246,6 +246,10 @@ fn record_folder_end(
         reason = %folder.error.as_deref().unwrap_or_default(),
         "ck-mc: dreamer: docs maintenance ended for a registered folder"
     );
+    let has_wait_time = folder
+        .batches
+        .iter()
+        .any(|batch| batch["wait_until"].is_i64());
     end.batches.append(&mut folder.batches);
     end.batches.push(json!({
         "root": root,
@@ -267,9 +271,76 @@ fn record_folder_end(
         "failed" => 4,
         _ => 5,
     };
-    if priority(&folder.outcome) > priority(&end.outcome) {
+    let folder_priority = priority(&folder.outcome);
+    let run_priority = priority(&end.outcome);
+    if folder_priority > run_priority {
+        end.pre_admission_route_wait =
+            folder.outcome == "waiting" && folder.pre_admission_route_wait;
         end.outcome = folder.outcome;
         end.failure_class = folder.failure_class;
         end.error = folder.error;
+    } else if folder_priority == run_priority || has_wait_time {
+        // The retry time comes from the last wait in the journal. Do not use
+        // the winning outcome's provenance if another folder supplied the time.
+        end.pre_admission_route_wait = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_retry_provenance_requires_an_unambiguous_winning_folder() {
+        let due = store::Due {
+            owner: OwnerKey::project("test"),
+            task: "test:maintain-docs".into(),
+            schedule: "0 12 * * *".into(),
+            next_due_at: 1,
+            failures: 0,
+            watermark: None,
+        };
+        let wait = |pre_admission_route_wait| RunEnd {
+            outcome: "waiting".into(),
+            error: Some(run::NO_AVAILABLE_MODEL.into()),
+            pre_admission_route_wait,
+            ..RunEnd::default()
+        };
+        let mut end = RunEnd::default();
+        record_folder_end(&mut end, wait(true), &due, 1, "/first");
+        record_folder_end(
+            &mut end,
+            RunEnd {
+                outcome: "skipped".into(),
+                ..RunEnd::default()
+            },
+            &due,
+            1,
+            "/skipped",
+        );
+        assert!(end.pre_admission_route_wait);
+        record_folder_end(
+            &mut end,
+            RunEnd {
+                outcome: "failed".into(),
+                batches: vec![json!({"wait_until": 100})],
+                ..RunEnd::default()
+            },
+            &due,
+            1,
+            "/failed",
+        );
+        assert!(!end.pre_admission_route_wait);
+        for (first, second) in [(false, true), (true, false), (true, true)] {
+            let mut end = RunEnd::default();
+            record_folder_end(&mut end, wait(first), &due, 1, "/first");
+            record_folder_end(&mut end, wait(second), &due, 1, "/second");
+            assert_eq!(end.outcome, "waiting");
+            assert_eq!(end.error.as_deref(), Some(run::NO_AVAILABLE_MODEL));
+            assert!(
+                !end.pre_admission_route_wait,
+                "ambiguous waits: {first}, {second}"
+            );
+        }
     }
 }

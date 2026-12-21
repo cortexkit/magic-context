@@ -228,13 +228,21 @@ async fn a_new_person_task_carrier_waits_until_its_pack_is_checked() {
     let client = Arc::new(Client::new(&[], &[]));
     engine.tick_checked(&db, &client, &settings, now, Some(&due.projects));
     assert!(
-        !engine.running.lock().unwrap().contains(&OwnerKey::global()),
+        !engine
+            .running
+            .lock()
+            .unwrap()
+            .contains_key(&OwnerKey::global()),
         "the replacement has not been checked this round"
     );
     let next = engine.due_packs(&db, &settings, now).unwrap();
     assert_eq!(next.projects, BTreeSet::from(["second".into()]));
     engine.tick_checked(&db, &client, &settings, now, Some(&next.projects));
-    assert!(engine.running.lock().unwrap().contains(&OwnerKey::global()));
+    assert!(engine
+        .running
+        .lock()
+        .unwrap()
+        .contains_key(&OwnerKey::global()));
 }
 
 #[tokio::test]
@@ -932,6 +940,195 @@ async fn account_reroute_waits_until_routing_reset_then_selects_again() {
         *client.reports.lock().unwrap(),
         ["decision-a cancelled", "decision-b completed"]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_retry_only_brings_forward_an_initial_no_model_wait() {
+    use chrono::Timelike;
+
+    for (after_send, reason, hint, retired, early) in [
+        (false, "no_available_model", true, false, true),
+        (false, "no_available_model", false, false, false),
+        (true, "no_available_model", true, false, false),
+        (false, "quota_or_cooldown", true, false, false),
+        (false, "no_available_model", true, true, false),
+    ] {
+        let (_dir, db) = store();
+        let engine = engine(1);
+        let hour = (chrono::Local::now().hour() + 4) % 24;
+        let settings = Settings {
+            schedules: [("classify-memories".into(), format!("0 {hour} * * *"))].into(),
+            ..Settings::default()
+        };
+        let now = now_ms();
+        let reset = now + 10 * 60_000;
+        engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, now);
+        make_due(&db);
+        let client = Arc::new(Client::new(&[], &[Ends::Reply("ok")]));
+        let refusal = Err(crate::routing::RouteError {
+            code: "no_route".into(),
+            message: "no adequate route".into(),
+            detail: Some(json!({"reason": reason, "reset_at_ms": reset})),
+        });
+        if after_send {
+            client
+                .send_errors
+                .lock()
+                .unwrap()
+                .push_back(run::tests::long_account_limit());
+            client.route_script.lock().unwrap().push_back(Ok("p/a"));
+        }
+        client
+            .route_script
+            .lock()
+            .unwrap()
+            .extend([refusal, Ok("p/b")]);
+        DispatchFence::tick(&engine, &db, &client, &settings, now)
+            .settled(&engine)
+            .await;
+        assert_eq!(schedule(&db).3, Some(reset));
+        let prior_selects = client.selects.lock().unwrap().len();
+        assert_eq!(prior_selects, if after_send { 2 } else { 1 });
+        let receipt = now_ms() + 1;
+        if hint {
+            engine.retry_routes(&db, receipt);
+            assert_eq!(
+                schedule(&db).3,
+                Some(reset),
+                "the notice alone moved the slot"
+            );
+            assert_eq!(client.selects.lock().unwrap().len(), prior_selects);
+        }
+
+        let cycle = receipt + 60_000;
+        let checked = engine.due_packs(&db, &settings, cycle).unwrap().projects;
+        assert_eq!(checked.contains(PROJECT), early || retired);
+        assert_eq!(
+            schedule(&db).3,
+            Some(reset),
+            "checking the pack moved the timer"
+        );
+        if retired {
+            engine.see_refused_project(PROJECT, "the former carrier no longer has a pack");
+        }
+        let (dispatch, fence) = DispatchFence::observe(&client);
+        engine.tick_checked(&db, &dispatch, &settings, cycle, Some(&checked));
+        drop(dispatch);
+        fence.settled(&engine).await;
+        assert_eq!(
+            client.selects.lock().unwrap().len(),
+            prior_selects + usize::from(early)
+        );
+        if retired {
+            assert_eq!(schedule(&db).3, Some(reset));
+            engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, cycle);
+        }
+
+        DispatchFence::tick(&engine, &db, &client, &settings, reset)
+            .settled(&engine)
+            .await;
+        assert_eq!(client.selects.lock().unwrap().len(), prior_selects + 1);
+        assert_eq!(runs(&db).len(), 2);
+        assert_eq!(runs(&db)[1].1.as_deref(), Some("applied"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_retry_serializes_waits_sharing_an_owner() {
+    use chrono::Timelike;
+
+    let (_dir, db) = store();
+    let kinds = ["classify-memories", "curate"];
+    let engine = Arc::new(
+        Engine::new(
+            "this",
+            kinds
+                .map(|kind| Box::new(Kinded(kind)) as Box<dyn Task>)
+                .into(),
+        )
+        .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+    );
+    let hour = (chrono::Local::now().hour() + 4) % 24;
+    let settings = Settings {
+        schedules: kinds
+            .into_iter()
+            .map(|kind| (kind.into(), format!("0 {hour} * * *")))
+            .collect(),
+        ..Settings::default()
+    };
+    let now = now_ms();
+    let fallback = now + 10 * 60_000;
+    engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, now);
+    make_due(&db);
+    let mut client = Client::new(&[], &[]);
+    client.refuse = Some(crate::routing::RouteError {
+        code: "no_route".into(),
+        message: "no available model".into(),
+        detail: Some(json!({"reason": "no_available_model", "reset_at_ms": fallback})),
+    });
+    let client = Arc::new(client);
+    for _ in 0..2 {
+        DispatchFence::tick(&engine, &db, &client, &settings, now)
+            .settled(&engine)
+            .await;
+    }
+    let tasks = || {
+        runs(&db)
+            .into_iter()
+            .map(|(task, outcome, ..)| {
+                assert_eq!(outcome.as_deref(), Some("waiting"));
+                task
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tasks(), ["swe:classify-memories", "swe:curate"]);
+
+    // Both waits already exist, but a different task holds the owner at receipt.
+    let owner = OwnerKey::project(PROJECT);
+    assert!(engine.claim(std::slice::from_ref(&owner), "swe:other-task"));
+    let receipt = now_ms() + 1;
+    assert!(db
+        .with_connection(|conn| store::lock(
+            conn,
+            &owner,
+            "other",
+            "swe:other-task",
+            receipt - 1,
+            fallback
+        ))
+        .unwrap());
+    engine.retry_routes(&db, receipt);
+    DispatchFence::tick(&engine, &db, &client, &settings, receipt + 60_000)
+        .ended()
+        .await;
+    assert_eq!(client.selects.lock().unwrap().len(), 2);
+    db.with_connection(|conn| store::unlock(conn, &owner, "other"))
+        .unwrap();
+    engine.release(std::slice::from_ref(&owner));
+
+    for (minutes, selects) in [(2, 3), (3, 4), (4, 4)] {
+        let cycle = receipt + minutes * 60_000;
+        let checked = engine.due_packs(&db, &settings, cycle).unwrap().projects;
+        let (dispatch, fence) = DispatchFence::observe(&client);
+        engine.tick_checked(&db, &dispatch, &settings, cycle, Some(&checked));
+        drop(dispatch);
+        fence.settled(&engine).await;
+        assert_eq!(
+            client.selects.lock().unwrap().len(),
+            selects,
+            "round {minutes}"
+        );
+    }
+    assert_eq!(
+        tasks(),
+        [
+            "swe:classify-memories",
+            "swe:curate",
+            "swe:classify-memories",
+            "swe:curate"
+        ]
+    );
+    assert!(client.sends.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
