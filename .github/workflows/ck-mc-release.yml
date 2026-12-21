@@ -93,7 +93,7 @@ jobs:
       RELEASE_HOST: ${{ matrix.host }}
       RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
-      RELEASE_DIR: ${{ startsWith(matrix.target, 'linux-') && format('target/{0}/release', matrix.host) || 'target/release' }}
+      RELEASE_DIR: ${{ startsWith(matrix.target, 'darwin-') && 'target/release' || format('target/{0}/release', matrix.host) }}
       RUSTUP_PERMIT_COPY_RENAME: '1'
     steps:
       - uses: actions/checkout@v5
@@ -240,7 +240,24 @@ jobs:
         if: runner.os != 'macOS'
         run: python scripts/ck-mc-release.py pack "$RELEASE_DIR" target/release-assets "$RELEASE_TARGET"
       - name: Probe the unpacked binary before checksumming the final ZIP
+        if: runner.os != 'Windows'
         run: python scripts/ck-mc-release.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"
+      - name: Check Windows imports and probe the unpacked executable before checksumming the final ZIP
+        if: runner.os == 'Windows'
+        shell: cmd
+        env:
+          VS_ARCH: ${{ matrix.target == 'windows-arm64' && 'arm64' || 'x64' }}
+          VS_COMPONENT: ${{ matrix.target == 'windows-arm64' && 'Microsoft.VisualStudio.Component.VC.Tools.ARM64' || 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' }}
+        run: |
+          set "VSDEVCMD="
+          for /f "usebackq delims=" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires %VS_COMPONENT% -find Common7\Tools\VsDevCmd.bat`) do set "VSDEVCMD=%%I"
+          if not defined VSDEVCMD (
+            echo ::error::Visual Studio was not found with the %VS_COMPONENT% component
+            exit /b 1
+          )
+          call "%VSDEVCMD%" -no_logo -arch=%VS_ARCH% -host_arch=%VS_ARCH% || exit /b 1
+          cd /d "%GITHUB_WORKSPACE%" || exit /b 1
+          python scripts/ck-mc-release.py verify-target target/release-assets "%RELEASE_TARGET%" "%RELEASE_VERSION%" "%RELEASE_REVISION%" || exit /b 1
       - uses: actions/upload-artifact@v4
         with:
           name: ck-mc-build-${{ matrix.target }}

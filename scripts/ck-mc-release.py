@@ -15,8 +15,11 @@ import subprocess
 import tempfile
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
+from check_windows_imports import check_imports, msvc_dumpbin
+
 
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+WINDOWS_MACHINES = {"x64": 0x8664, "arm64": 0xAA64}
 BIN = "ck-mc"
 MANIFEST = "release-manifest.json"
 MODULE_PAGE = "module-magic-context.md"
@@ -142,6 +145,22 @@ def parse_fences(fences):
     return {"mc.db": int(match[1]), "sessions.db": int(match[2])}
 
 
+def check_windows_program(program, arch):
+    # Windows on ARM can run x64 executables, so a successful probe alone does not prove the ZIP's architecture.
+    with program.open("rb") as source:
+        dos_header = source.read(64)
+        pe_offset = int.from_bytes(dos_header[60:64], "little")
+        if dos_header[:2] != b"MZ" or pe_offset < 64:
+            raise ValueError(f"{program}: missing PE header")
+        source.seek(pe_offset)
+        header = source.read(6)
+    if header[:4] != b"PE\0\0" or len(header) != 6:
+        raise ValueError(f"{program}: missing PE header")
+    if int.from_bytes(header[4:], "little") != WINDOWS_MACHINES[arch]:
+        raise ValueError(f"{program}: PE machine does not match {arch}")
+    check_imports(program, msvc_dumpbin(arch))
+
+
 def verify_target(directory, target, version, revision):
     expected = version_line(version, revision)
     path = directory / filename(target)
@@ -159,6 +178,8 @@ def verify_target(directory, target, version, revision):
         program.chmod(0o755)
         if target == "darwin-arm64":
             subprocess.run(["codesign", "--verify", "--strict", str(program)], check=True)
+        elif target.startswith("windows-"):
+            check_windows_program(program, target.removeprefix("windows-"))
         reports = probe_line(program, "--version")
         if reports != expected:
             raise ValueError(f"{path}: --version reported {reports!r}, expected {expected!r}")
