@@ -279,6 +279,25 @@ impl Session {
         }
     }
 
+    /// The route floor can move only on a live wrap-up's wait for that exact
+    /// refusal. Its independent backoff still holds even on an ordinary
+    /// notice, and the retry budget and its expiry are unchanged.
+    pub(super) fn wrapup_route_floor(&self, now: i64, until: i64) -> Option<i64> {
+        let retry = self.wrapup_retry.as_ref()?;
+        let next = retry.next?;
+        let delay_ends = next.delay_ends_ms?;
+        let expires = retry.expires_ms?;
+        let floor = now.max(delay_ends);
+        (self.wrapup_timer_ready
+            && retry.open(now)
+            && !retry.spent()
+            && retry.wait == Some((Party::Capacity, until))
+            && next.cause == Cause::Waiting(Party::Capacity)
+            && floor < next.at_ms
+            && next.at_ms == delay_ends.max(until).min(expires))
+        .then_some(floor)
+    }
+
     fn take_retry(&mut self, deadline: Deadline, now: i64) -> bool {
         let Some(retry) = self.wrapup_retry.as_mut() else {
             return false;

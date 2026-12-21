@@ -932,6 +932,15 @@ impl Session {
             }
             _ => self.routing_not_ready_streak = 0,
         }
+        match &mut result {
+            Err(run::SummaryError::AccountWait(wait)) if session_stopped => {
+                wait.disable_route_change_retry();
+            }
+            Err(run::SummaryError::PaidThenWait { wait, .. }) => {
+                wait.disable_route_change_retry();
+            }
+            _ => {}
+        }
         self.summarizing = false;
         let reservation = self.reservation.take();
         let RunStart { lift, emergency } = self.run_start.take().unwrap_or(RunStart {
