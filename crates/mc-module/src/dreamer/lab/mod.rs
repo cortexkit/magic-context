@@ -505,7 +505,8 @@ impl Lab {
             &spec.project,
             spec.history_sessions.as_deref(),
             searches_history(&spec),
-        )?;
+        )?
+        .with_excerpt_chars(spec.history_excerpt_chars);
         let newest_message = if spec.tools.contains(&Tool::Submit) {
             facts::newest_message(&store)?
         } else {

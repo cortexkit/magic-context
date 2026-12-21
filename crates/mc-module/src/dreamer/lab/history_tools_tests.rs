@@ -148,6 +148,102 @@ fn ordinary_message_lane_and_fused_history_keep_their_fixture_output() {
 }
 
 #[tokio::test]
+async fn history_excerpt_chars_limits_every_group_without_changing_default() {
+    async fn search(cap: Option<usize>) -> (String, String, String) {
+        let fixture = Fixture::new();
+        let conn = fixture.open_frozen();
+        let body = format!("sharedterm {}", "é".repeat(500));
+        conn.execute(
+            "UPDATE compartments SET content=?1 WHERE session_id='session-p'",
+            [&body],
+        )
+        .unwrap();
+        conn.execute("UPDATE memories SET content=?1 WHERE id=7", [&body])
+            .unwrap();
+        conn.execute(
+            "DELETE FROM message_fts_rowid_map WHERE session_id='session-p'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM message_history_fts WHERE session_id='session-p'",
+            [],
+        )
+        .unwrap();
+        index_message(&conn, "session-p", 2, "user", &body, 1000);
+        index_message(&conn, "session-p", 3, "assistant", &body, 1000);
+        conn.execute("INSERT INTO git_commits (sha, project_path, short_sha, message, author, committed_at, indexed_at)
+            VALUES ('abc123', 'p', 'abc123', ?1, 'author', 32503680000000, 1000)", [&body]).unwrap();
+        drop(conn);
+        let mut spec = fixture.spec_value();
+        spec["history_sessions"] = json!(["session-p"]);
+        spec["tools"] = json!(["history_search", "history_read", "memory_search"]);
+        spec["rerank"] = json!(false);
+        if let Some(cap) = cap {
+            spec["history_excerpt_chars"] = json!(cap);
+        }
+        let lab = Arc::new(Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap());
+        let history = lab
+            .clone()
+            .tool(
+                "history_search",
+                json!({"query":"sharedterm","include_agent":true}),
+            )
+            .await
+            .unwrap();
+        let read = lab
+            .clone()
+            .tool("history_read", json!({"ref":"1-4"}))
+            .await
+            .unwrap();
+        let memory = lab
+            .tool("memory_search", json!({"query":"7"}))
+            .await
+            .unwrap();
+        (history, read, memory)
+    }
+
+    let default = search(None).await;
+    let full = search(Some(400)).await;
+    assert_eq!(default, full);
+    let short = search(Some(80)).await;
+    for title in [
+        "Summaries",
+        "The person's messages",
+        "Agent messages",
+        "Commits",
+    ] {
+        let full = group(&default.0, title);
+        let short = group(&short.0, title);
+        let (full_head, full_body) = full.trim_end().split_once('\n').unwrap();
+        let (short_head, short_body) = short.trim_end().split_once('\n').unwrap();
+        let short_body = short_body.strip_prefix("Snippet: ").unwrap_or(short_body);
+        assert_eq!(full_head, short_head, "{title}");
+        assert!(full_body.chars().count() > 80, "{title}: {full_body}");
+        assert_eq!(
+            short_body,
+            format!("sharedterm {}…", "é".repeat(68)),
+            "{title}"
+        );
+    }
+    assert_eq!(default.1, short.1, "history_read");
+    assert_eq!(default.2, short.2, "memory_search");
+
+    for bad_cap in [79, 401] {
+        let fixture = Fixture::new();
+        let mut spec = fixture.spec_value();
+        spec["history_excerpt_chars"] = json!(bad_cap);
+        let Err(error) = fixture.start(&spec).await else {
+            panic!("accepted history_excerpt_chars {bad_cap}");
+        };
+        assert!(
+            error.contains("history_excerpt_chars must be between 80 and 400"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn history_read_round_trips_short_refs_and_dates_in_a_single_session() {
     let fixture = Fixture::new();
     let frozen = fixture.open_frozen();
