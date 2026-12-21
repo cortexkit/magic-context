@@ -17,6 +17,12 @@ pub(super) struct Wait {
     observed_at: Option<i64>,
 }
 
+struct CheckedWait {
+    wait: Wait,
+    current: bool,
+    locked_task: Option<String>,
+}
+
 // Match the schedule and its latest run by owner and task, not by error text
 // alone: a newer run can leave the same status, code, and retry time.
 const CURRENT_WAIT: &str = "level = ?1 AND owner_id = ?2 AND task = ?3
@@ -93,6 +99,19 @@ impl RouteRetries {
     fn prune(&mut self, now: i64) {
         self.0.retain(|_, wait| wait.slot.next_due_at > now);
     }
+
+    fn remove_exact(&mut self, wait: &Wait) -> bool {
+        let key = wait.key();
+        if self
+            .0
+            .get(&key)
+            .is_some_and(|current| current.run == wait.run)
+        {
+            self.0.remove(&key);
+            return true;
+        }
+        false
+    }
 }
 
 impl Engine {
@@ -145,7 +164,8 @@ impl Engine {
                 .0
                 .values()
                 .filter(|wait| {
-                    wait.settled_at < observed_at_ms && !running.contains(&wait.slot.owner)
+                    wait.settled_at < observed_at_ms
+                        && running.get(&wait.slot.owner) != Some(&wait.slot.task)
                 })
                 .cloned()
                 .collect::<Vec<_>>()
@@ -158,56 +178,78 @@ impl Engine {
             }
         };
         let mut retries = self.route_retries.lock().expect("dreamer route waits");
-        for (candidate, current) in checked {
-            let key = candidate.key();
+        for CheckedWait {
+            wait: candidate,
+            current,
+            locked_task,
+        } in checked
+        {
+            if !current {
+                retries.remove_exact(&candidate);
+                continue;
+            }
+            if locked_task.as_ref() == Some(&candidate.slot.task) {
+                continue;
+            }
             let Some(wait) = retries
                 .0
-                .get_mut(&key)
+                .get_mut(&candidate.key())
                 .filter(|wait| wait.run == candidate.run)
             else {
                 continue;
             };
-            if current {
-                wait.observed_at = Some(
-                    wait.observed_at
-                        .map_or(observed_at_ms, |at| at.min(observed_at_ms)),
-                );
-            } else {
-                retries.0.remove(&key);
-            }
+            wait.observed_at = Some(
+                wait.observed_at
+                    .map_or(observed_at_ms, |at| at.min(observed_at_ms)),
+            );
         }
     }
 
-    pub(super) fn route_retry_candidates(
-        &self,
-        db: &ContextDb,
-        now: i64,
-        consume: bool,
-    ) -> Vec<Wait> {
+    pub(super) fn route_retry_candidates(&self, db: &ContextDb, now: i64) -> Vec<Wait> {
         let cutoff = now_ms().max(now);
         let candidates = {
             let mut retries = self.route_retries.lock().expect("dreamer route waits");
             retries.prune(cutoff);
-            let mut candidates = Vec::new();
-            retries.0.retain(|_, wait| {
-                if wait.observed_at.is_none_or(|at| at > now) {
-                    return true;
-                }
-                candidates.push(wait.clone());
-                !consume
-            });
-            candidates
+            retries
+                .0
+                .values()
+                .filter(|wait| wait.observed_at.is_some_and(|at| at <= now))
+                .cloned()
+                .collect()
         };
         match check_waits(db, candidates, cutoff) {
-            Ok(checked) => checked
-                .into_iter()
-                .filter_map(|(wait, current)| current.then_some(wait))
-                .collect(),
+            Ok(checked) => {
+                let mut retries = self.route_retries.lock().expect("dreamer route waits");
+                checked
+                    .into_iter()
+                    .filter_map(
+                        |CheckedWait {
+                             wait,
+                             current,
+                             locked_task,
+                         }| {
+                            if !current {
+                                retries.remove_exact(&wait);
+                                return None;
+                            }
+                            // Another task's lock delays this wait; it does not replace it.
+                            locked_task.is_none().then_some(wait)
+                        },
+                    )
+                    .collect()
+            }
             Err(error) => {
                 tracing::warn!(%error, "ck-mc: dreamer: checking route waits failed");
                 Vec::new()
             }
         }
+    }
+
+    pub(super) fn consume_route_retry(&self, wait: &Wait) -> bool {
+        self.route_retries
+            .lock()
+            .expect("dreamer route waits")
+            .remove_exact(wait)
     }
 }
 
@@ -215,16 +257,16 @@ fn check_waits(
     db: &ContextDb,
     candidates: Vec<Wait>,
     cutoff: i64,
-) -> rusqlite::Result<Vec<(Wait, bool)>> {
+) -> rusqlite::Result<Vec<CheckedWait>> {
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
     db.with_connection(|conn| {
-        let mut current = conn.prepare(&format!("SELECT EXISTS(SELECT 1 FROM dream_schedules WHERE {CURRENT_WAIT}
-            AND NOT EXISTS (SELECT 1 FROM dream_locks l WHERE l.level = ?1 AND l.owner_id = ?2 AND l.expires_at > ?7))"))?;
+        let mut current = conn.prepare(&format!("SELECT EXISTS(SELECT 1 FROM dream_schedules WHERE {CURRENT_WAIT}),
+            (SELECT l.task FROM dream_locks l WHERE l.level = ?1 AND l.owner_id = ?2 AND l.expires_at > ?7)"))?;
         candidates.into_iter().map(|wait| {
-            let matches = current.query_row(wait.params(&cutoff), |row| row.get(0))?;
-            Ok((wait, matches))
+            let (current, locked_task) = current.query_row(wait.params(&cutoff), |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(CheckedWait { wait, current, locked_task })
         }).collect()
     })
 }
@@ -239,6 +281,7 @@ mod tests {
             "stale hint",
             "expired",
             "pending",
+            "same task locked at receipt",
             "lock",
             "new wait",
             "disabled",
@@ -282,7 +325,12 @@ mod tests {
                 .settled(&slot, run, fallback, at);
 
             if control == "pending" {
-                engine.running.lock().unwrap().insert(owner.clone());
+                assert!(engine.claim(std::slice::from_ref(&owner), task));
+            }
+            if control == "same task locked at receipt" {
+                assert!(db
+                    .with_connection(|conn| store::lock(conn, &owner, "other", task, at, fallback))
+                    .unwrap());
             }
             engine.retry_routes(
                 &db,
@@ -292,7 +340,11 @@ mod tests {
                     at + 1
                 },
             );
-            engine.running.lock().unwrap().remove(&owner);
+            engine.release(std::slice::from_ref(&owner));
+            if control == "same task locked at receipt" {
+                db.with_connection(|conn| store::unlock(conn, &owner, "other"))
+                    .unwrap();
+            }
 
             let mut candidates = engine.route_retry_candidates(
                 &db,
@@ -301,7 +353,6 @@ mod tests {
                 } else {
                     at + 60_000
                 },
-                true,
             );
             let mut expected = Some(fallback);
             db.with_connection(|conn| {
@@ -345,7 +396,10 @@ mod tests {
             })
             .unwrap();
 
-            if matches!(control, "expired" | "pending" | "stale hint") {
+            if matches!(
+                control,
+                "expired" | "pending" | "stale hint" | "same task locked at receipt"
+            ) {
                 assert!(candidates.is_empty(), "{control}");
             } else {
                 let wait = candidates.pop().expect(control);
@@ -369,9 +423,7 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(due, expected, "{control}");
-            assert!(engine
-                .route_retry_candidates(&db, fallback, true)
-                .is_empty());
+            assert!(engine.route_retry_candidates(&db, fallback).is_empty());
             assert!(
                 engine.route_retries.lock().unwrap().0.is_empty(),
                 "{control}"

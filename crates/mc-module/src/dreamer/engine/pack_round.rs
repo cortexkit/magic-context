@@ -58,12 +58,12 @@ impl Engine {
         let mut projects = BTreeSet::new();
         // A retry needs its carrier's pack checked just like a cron slot.
         // Preview it without moving the timer before the pack has answered.
-        let retries = self.route_retry_candidates(db, now, false);
+        let retries = self.route_retry_candidates(db, now);
         for slot in due
             .into_iter()
             .chain(retries.into_iter().map(|wait| wait.slot))
         {
-            if running.contains(&slot.owner) {
+            if running.contains_key(&slot.owner) {
                 continue;
             }
             if slot.owner.level == "project" {
@@ -74,8 +74,8 @@ impl Engine {
         }
         for (id, seen, workspace) in self.once_projects() {
             let owner = OwnerKey::project(&id);
-            if running.contains(&owner)
-                || running.contains(&OwnerKey::workspace(&workspace))
+            if running.contains_key(&owner)
+                || running.contains_key(&OwnerKey::workspace(&workspace))
                 || folder_missing(&seen.root).is_some()
             {
                 continue;

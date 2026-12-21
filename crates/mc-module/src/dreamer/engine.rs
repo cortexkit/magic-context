@@ -340,8 +340,8 @@ pub struct Engine {
     /// nightly task, and carries neither the person's tasks nor a
     /// workspace's.
     refused: Mutex<HashMap<String, String>>,
-    /// Owners with a run in progress in this process.
-    running: Mutex<HashSet<OwnerKey>>,
+    /// Owners reserved in this process, and the task holding each reservation.
+    running: Mutex<HashMap<OwnerKey, String>>,
     /// Consecutive routing readiness refusals for each owner's scheduled task.
     routing_refusals: Mutex<HashMap<(OwnerKey, String), u8>>,
     route_retries: Mutex<route_retry::RouteRetries>,
@@ -610,12 +610,12 @@ impl Engine {
     /// Mark every owner in `owners` as having a run in progress in this
     /// process, all or none. `false`, and nothing marked, when one of them
     /// already has one.
-    fn claim(&self, owners: &[OwnerKey]) -> bool {
+    fn claim(&self, owners: &[OwnerKey], task: &str) -> bool {
         let mut running = self.running.lock().expect("dreamer runs");
-        if owners.iter().any(|owner| running.contains(owner)) {
+        if owners.iter().any(|owner| running.contains_key(owner)) {
             return false;
         }
-        running.extend(owners.iter().cloned());
+        running.extend(owners.iter().cloned().map(|owner| (owner, task.to_owned())));
         true
     }
 
@@ -1145,7 +1145,10 @@ impl Engine {
                 .1
                 .push(due);
         };
-        let mut retries = self.route_retry_candidates(db, now, true);
+        let mut retries = self.route_retry_candidates(db, now);
+        // A run can finish on the maintenance pool while the round is still
+        // walking due work. Leave sibling retries for a later round anyway.
+        let mut reserved_this_round = (!retries.is_empty()).then(HashSet::new);
         retries.sort_by(|a, b| {
             (&a.slot.owner.level, &a.slot.owner.owner_id, &a.slot.task).cmp(&(
                 &b.slot.owner.level,
@@ -1204,13 +1207,26 @@ impl Engine {
             if checked.is_some_and(|checked| !checked.contains(&carrier)) {
                 continue;
             }
-            if !self
-                .running
-                .lock()
-                .expect("dreamer runs")
-                .insert(due.owner.clone())
+            let owners = std::slice::from_ref(&due.owner);
+            if retry.is_some()
+                && reserved_this_round
+                    .as_ref()
+                    .is_some_and(|reserved| reserved.contains(&due.owner))
             {
                 continue;
+            }
+            if !self.claim(owners, &due.task) {
+                continue;
+            }
+            if retry
+                .as_ref()
+                .is_some_and(|wait| !self.consume_route_retry(wait))
+            {
+                self.release(owners);
+                continue;
+            }
+            if let Some(reserved) = &mut reserved_this_round {
+                reserved.insert(due.owner.clone());
             }
             let engine = Arc::clone(self);
             let (db, client, settings) = (Arc::clone(db), Arc::clone(client), settings.clone());
@@ -1221,7 +1237,7 @@ impl Engine {
                         &db, &*client, &settings, due, &carrier, &root, &profile, retry,
                     )
                     .await;
-                engine.running.lock().expect("dreamer runs").remove(&owner);
+                engine.release(std::slice::from_ref(&owner));
             });
         }
         self.skip_refused(db, skipped, now);
@@ -1457,7 +1473,9 @@ impl Engine {
                 // The lift writes the project's memories and the
                 // workspace's, so no other run of either may be in progress.
                 let owners = [OwnerKey::workspace(&workspace), owner.clone()];
-                if !self.claim(&owners) {
+                let kind = declaration["kind"].as_str().unwrap_or_default();
+                let task = declaration["id"].as_str().unwrap_or(kind);
+                if !self.claim(&owners, task) {
                     continue;
                 }
                 let engine = Arc::clone(self);
@@ -2191,7 +2209,13 @@ impl Engine {
         let held = db
             .with_connection(|conn| store::lock_holder(conn, &owner, now))
             .map_err(|error| RunNowRefused::Store(error.to_string()))?;
-        if held.is_some() || self.running.lock().expect("dreamer runs").contains(&owner) {
+        if held.is_some()
+            || self
+                .running
+                .lock()
+                .expect("dreamer runs")
+                .contains_key(&owner)
+        {
             return Err(RunNowRefused::Locked);
         }
         Ok(slot)
@@ -2232,21 +2256,10 @@ impl Engine {
         let roots = self
             .task_roots(project, kind, &root, false)
             .map_err(RunNowRefused::Evidence)?;
-        if !self
-            .running
-            .lock()
-            .expect("dreamer runs")
-            .insert(due.owner.clone())
-        {
+        if !self.claim(std::slice::from_ref(&due.owner), &due.task) {
             return Err(RunNowRefused::Locked);
         }
-        let release = |engine: &Self| {
-            engine
-                .running
-                .lock()
-                .expect("dreamer runs")
-                .remove(&due.owner);
-        };
+        let release = |engine: &Self| engine.release(std::slice::from_ref(&due.owner));
         match db.with_connection(|conn| {
             store::lock(
                 conn,
@@ -2363,11 +2376,7 @@ impl Engine {
                 Err(missing) => end_skipped(run_id, &due, missing),
             };
             engine.finish_due(&db, &due, Some(run_id), &end);
-            engine
-                .running
-                .lock()
-                .expect("dreamer runs")
-                .remove(&due.owner);
+            engine.release(std::slice::from_ref(&due.owner));
         });
         Ok((task, run_id))
     }
