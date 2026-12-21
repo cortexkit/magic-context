@@ -339,11 +339,12 @@ export function detectLatestTurnThinkingMismatch(error: unknown): boolean {
 }
 
 // For major 5, require a nonzero, one- or two-digit minor so a native date
-// suffix doesn't look like a version. Major 6 and later qualify on their own,
-// except for eight-digit dates after the family in legacy version-first IDs.
+// suffix doesn't look like a version. Majors 6 to 39 qualify on their own. The
+// limit keeps two things out: dates after the family in legacy version-first IDs
+// (claude-3-5-sonnet-20241022), and short names for 4.x such as claude-sonnet-45.
 // Keep in sync with `is_prefix_bound_thinking_model` in transform.rs.
 const PREFIX_BOUND_THINKING_PATTERN =
-    /(?:^|[-_.:/])(?:fable|mythos|opus|sonnet|haiku)[-_.]?(?:5[-_.](?:[1-9][0-9]?|0[1-9])|[6-9]|[1-9][0-9]{1,6}|[1-9][0-9]{8,})(?:$|[-_.:/@])/i;
+    /(?:^|[-_.:/])(?:fable|mythos|opus|sonnet|haiku)[-_.]?(?:5[-_.](?:[1-9][0-9]?|0[1-9])|[6-9]|[1-3][0-9])(?:$|[-_.:/@])/i;
 
 /**
  * Claude 5.1 and later bind signed thinking to the request prefix on any route.

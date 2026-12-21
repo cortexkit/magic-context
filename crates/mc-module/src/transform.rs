@@ -14889,11 +14889,12 @@ pub(crate) fn is_prefix_bound_thinking_model(model_key: Option<&str>) -> bool {
     let model = key.split_once('/').map_or(key, |(_, model)| model);
     PATTERN
         .get_or_init(|| {
-            // Only a one- or two-digit minor can make major 5 qualify. An eight-digit
-            // token after a family in a legacy ID is a date, not a major version.
+            // Only a one- or two-digit minor can make major 5 qualify. Majors stop at 39
+            // so that neither a date after the family in a legacy ID nor a short name for
+            // 4.x such as claude-sonnet-45 reads as a later version.
             // Restrict case folding to ASCII to match the TypeScript pattern.
             Regex::new(
-                r"(?i-u)(?:^|[-_.:/])(?:fable|mythos|opus|sonnet|haiku)[-_.]?(?:5[-_.](?:[1-9][0-9]?|0[1-9])|[6-9]|[1-9][0-9]{1,6}|[1-9][0-9]{8,})(?:$|[-_.:/@])",
+                r"(?i-u)(?:^|[-_.:/])(?:fable|mythos|opus|sonnet|haiku)[-_.]?(?:5[-_.](?:[1-9][0-9]?|0[1-9])|[6-9]|[1-3][0-9])(?:$|[-_.:/@])",
             )
             .unwrap()
         })

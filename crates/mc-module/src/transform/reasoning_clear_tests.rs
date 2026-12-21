@@ -890,6 +890,8 @@ fn prefix_bound_thinking_model_version_rule() {
         ("claude-3-5-sonnet-20241022", false),
         ("claude-opus-4-5", false),
         ("claude-haiku-4-5", false),
+        ("claude-sonnet-45", false),
+        ("claude-opus-41", false),
         ("notsonnet-5-6", false),
         ("notmythos-5-2", false),
         ("claude-sonnet-5-6fake", false),
