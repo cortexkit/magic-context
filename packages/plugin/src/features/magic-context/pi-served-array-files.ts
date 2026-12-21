@@ -302,6 +302,56 @@ const SWEEP_DIRS = [
     { subDir: PI_SERVED_ARRAY_BODIES_DIR, kind: "body" as const, dirIndex: 1 as const },
 ] as const;
 
+function readBusyTimeoutMs(db: Database): number {
+    try {
+        const row = db.prepare("PRAGMA busy_timeout").get() as Record<string, unknown> | undefined;
+        const val = row ? Object.values(row)[0] : undefined;
+        return typeof val === "number" && Number.isFinite(val) && val >= 0 ? val : 0;
+    } catch {
+        return 0;
+    }
+}
+
+/**
+ * Run `work` inside a short, nonwaiting `BEGIN IMMEDIATE` transaction so the
+ * final `lkg_slots` check and `unlinkSync` cannot interleave with a peer
+ * connection committing a new slot. If the SQLite write lock is held, skips
+ * immediately (`undefined`) without blocking Pi.
+ */
+function runUnderNonWaitingImmediateTx<T>(db: Database, work: () => T): T | undefined {
+    const previousTimeout = readBusyTimeoutMs(db);
+    let begun = false;
+    try {
+        if (previousTimeout !== 0) db.exec("PRAGMA busy_timeout = 0");
+        try {
+            db.exec("BEGIN IMMEDIATE");
+            begun = true;
+        } catch {
+            // Database write lock is busy or unavailable; skip this file safely.
+            return undefined;
+        }
+        const result = work();
+        db.exec("COMMIT");
+        begun = false;
+        return result;
+    } finally {
+        if (begun) {
+            try {
+                db.exec("ROLLBACK");
+            } catch {
+                // Ignore rollback error if transaction already ended.
+            }
+        }
+        if (previousTimeout !== 0) {
+            try {
+                db.exec(`PRAGMA busy_timeout = ${previousTimeout}`);
+            } catch {
+                // Ignore restore error if connection was closed.
+            }
+        }
+    }
+}
+
 /**
  * Sweep stale `pi-served-array-digests` and `pi-served-array-bodies` files older than
  * the LKG retention window (7 days) whose session has no `lkg_slots` row.
@@ -311,9 +361,11 @@ const SWEEP_DIRS = [
  * Loads active `lkg_slots` session stems once per sweep, caches each directory's sorted
  * listing across continuation ticks so large backlogs are not re-read and re-sorted on
  * every slice, caps candidate collection and inspection to `maxFilesPerTick`, yields
- * between bounded batches, re-checks `SELECT 1 FROM lkg_slots WHERE session_id = ?`
- * right before unlink, and serializes digest and body unlink against concurrent appends
- * via `withPiServedLedgerMutex`.
+ * between bounded batches, and protects each ledger unlink by acquiring
+ * `withPiServedLedgerMutex`, resolving the session ID outside the DB lock (leaving files
+ * with unprovable session IDs untouched without extra table scans), and running the
+ * final `SELECT 1 FROM lkg_slots WHERE session_id = ?` check plus unchanged-file unlink
+ * atomically inside a nonwaiting `BEGIN IMMEDIATE` transaction.
  */
 export async function sweepPiServedArrayFiles(
     db: Database,
@@ -333,21 +385,6 @@ export async function sweepPiServedArrayFiles(
     if (!activeFiles) return { removedDigests: 0, removedBodies: 0 };
 
     const checkSlotStmt = db.prepare("SELECT 1 FROM lkg_slots WHERE session_id = ?");
-    const hasLiveSlotNow = (entry: string, filePath: string): boolean => {
-        if (activeFiles.has(entry)) return true;
-        const sessionId = resolveLedgerSessionId(entry, filePath);
-        if (sessionId !== null) {
-            try {
-                return checkSlotStmt.get(sessionId) != null;
-            } catch {
-                // Fail closed if SQLite is busy/unavailable.
-                return true;
-            }
-        }
-        // Fallback only for unreadable/corrupt files with sanitized/long session IDs.
-        const refreshed = loadActiveLkgSessionStems(db);
-        return !refreshed || refreshed.has(entry);
-    };
 
     interface SweepCandidate {
         readonly dirIndex: 0 | 1;
@@ -439,13 +476,21 @@ export async function sweepPiServedArrayFiles(
                         size: initial.size,
                         ino: initial.ino,
                     };
-                    const unlinkIfUnchanged = (): boolean => {
-                        if (isLedgerFile && hasLiveSlotNow(entry, filePath)) return false;
-                        return removeUnchangedStaleFile(filePath, expected, now);
-                    };
                     const deleted = isLedgerFile
-                        ? withPiServedLedgerMutex(filePath, unlinkIfUnchanged)
-                        : unlinkIfUnchanged();
+                        ? withPiServedLedgerMutex(filePath, () => {
+                              // Resolve session ID before taking the SQLite write lock.
+                              // If neither filename nor header proves the session ID,
+                              // leave the file untouched without extra table scans.
+                              const sessionId = resolveLedgerSessionId(entry, filePath);
+                              if (sessionId === null) return false;
+                              return (
+                                  runUnderNonWaitingImmediateTx(db, () => {
+                                      if (checkSlotStmt.get(sessionId) != null) return false;
+                                      return removeUnchangedStaleFile(filePath, expected, now);
+                                  }) ?? false
+                              );
+                          })
+                        : removeUnchangedStaleFile(filePath, expected, now);
                     if (deleted) {
                         if (kind === "digest") removedDigests++;
                         else removedBodies++;

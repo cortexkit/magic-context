@@ -489,6 +489,117 @@ describe("Pi served-array file retention (#1148)", () => {
         });
     });
 
+    test("slot check and unlink run atomically under BEGIN IMMEDIATE, blocking a peer commit at the final stat and skipping when SQLite is busy", async () => {
+        await withStorageFixture(async ({ db, storageDir }) => {
+            const now = Date.parse("2026-12-18T12:00:00Z");
+            const expiredTime = new Date(now - PI_SERVED_ARRAY_RETENTION_MS - 60_000);
+            const atomicFiles = createAllThreePiServedFiles("ses-atomic-stat", storageDir);
+            utimesSync(atomicFiles.digest, expiredTime, expiredTime);
+            utimesSync(atomicFiles.body, new Date(now), new Date(now));
+
+            const peerDb = new Database(join(storageDir, "context.db"));
+            peerDb.exec("PRAGMA busy_timeout = 0");
+            const originalLstat = fs.lstatSync;
+            let digestLstats = 0;
+            let peerInsertBlockedAtFinalStat = false;
+            const lstatSpy = spyOn(fs, "lstatSync").mockImplementation(((
+                ...args: Parameters<typeof fs.lstatSync>
+            ) => {
+                if (String(args[0]) === atomicFiles.digest && ++digestLstats === 2) {
+                    // Attempt to commit a new lkg_slots row on a second connection right
+                    // at the final lstat before unlink. Because the sweep holds
+                    // BEGIN IMMEDIATE across the point check and unlink, the peer write
+                    // must fail with SQLITE_BUSY rather than racing into existence while
+                    // the digest is deleted.
+                    try {
+                        insertLkgSlot(peerDb, "ses-atomic-stat", now);
+                    } catch {
+                        peerInsertBlockedAtFinalStat = true;
+                    }
+                }
+                return originalLstat(...args);
+            }) as typeof fs.lstatSync);
+
+            try {
+                const res = await sweepPiServedArrayFiles(db, now, storageDir, {
+                    yieldFn: () => Promise.resolve(),
+                });
+                expect(digestLstats).toBe(2);
+                expect(peerInsertBlockedAtFinalStat).toBe(true);
+                expect(res.removedDigests).toBe(1);
+                expect(existsSync(atomicFiles.digest)).toBe(false);
+                // Confirm no orphan lkg_slots row exists for the removed digest.
+                expect(
+                    db
+                        .prepare("SELECT 1 FROM lkg_slots WHERE session_id = ?")
+                        .get("ses-atomic-stat"),
+                ).toBeNull();
+            } finally {
+                lstatSpy.mockRestore();
+            }
+
+            // Now verify the opposite direction: when a peer holds the SQLite write lock
+            // (e.g. committing a new slot), the sweep skips immediately without waiting
+            // and leaves the file intact.
+            resetPiServedArraySweepThrottleForTests();
+            const busyFiles = createAllThreePiServedFiles("ses-busy-skip", storageDir);
+            utimesSync(busyFiles.digest, expiredTime, expiredTime);
+            utimesSync(busyFiles.body, new Date(now), new Date(now));
+            db.exec("PRAGMA busy_timeout = 5000");
+
+            peerDb.exec("BEGIN IMMEDIATE");
+            try {
+                const res = await sweepPiServedArrayFiles(db, now, storageDir, {
+                    yieldFn: () => Promise.resolve(),
+                });
+                expect(res.removedDigests).toBe(0);
+                expect(existsSync(busyFiles.digest)).toBe(true);
+                // Caller's busy_timeout must be restored after the nonwaiting attempt.
+                const restored = db.prepare("PRAGMA busy_timeout").get() as Record<string, number>;
+                expect(Object.values(restored)[0]).toBe(5000);
+            } finally {
+                peerDb.exec("ROLLBACK");
+                peerDb.close();
+            }
+        });
+    });
+
+    test("unreadable session IDs are left untouched without per-file lkg_slots table scans", async () => {
+        await withStorageFixture(async ({ db, storageDir }) => {
+            const now = Date.parse("2026-12-18T12:00:00Z");
+            const expiredTime = new Date(now - PI_SERVED_ARRAY_RETENTION_MS - 60_000);
+            const unreadablePaths: string[] = [];
+            for (let i = 0; i < 5; i++) {
+                // Sanitized session IDs whose file body lacks a matching session_id header.
+                const files = createAllThreePiServedFiles(`pi/unreadable:${i}`, storageDir);
+                writeFileSync(files.digest, "not-json-header\n", { mode: 0o600 });
+                utimesSync(files.digest, expiredTime, expiredTime);
+                utimesSync(files.body, new Date(now), new Date(now));
+                unreadablePaths.push(files.digest);
+            }
+
+            let fullTableReads = 0;
+            const originalPrepare = db.prepare.bind(db);
+            const prepareSpy = spyOn(db, "prepare").mockImplementation(((sql: string) => {
+                if (sql.trim() === "SELECT session_id FROM lkg_slots") fullTableReads++;
+                return originalPrepare(sql);
+            }) as typeof db.prepare);
+
+            try {
+                const res = await sweepPiServedArrayFiles(db, now, storageDir, {
+                    yieldFn: () => Promise.resolve(),
+                });
+                expect(res.removedDigests).toBe(0);
+                expect(fullTableReads).toBe(1);
+                for (const p of unreadablePaths) {
+                    expect(existsSync(p)).toBe(true);
+                }
+            } finally {
+                prepareSpy.mockRestore();
+            }
+        });
+    });
+
     test.skipIf(process.platform === "win32")(
         "file operations stay inside the storage directory and refuse symlinked subdirectories",
         async () => {
