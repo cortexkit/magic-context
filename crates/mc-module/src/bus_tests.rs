@@ -1149,6 +1149,82 @@ async fn pull_one_run_end(
     (delivery, server.await.unwrap(), connection)
 }
 
+#[tokio::test]
+async fn routing_changes_follow_the_shared_socket_without_opening_a_session() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    crate::tls::ensure_provider();
+    let fixture = TestBus::new();
+    let bus = fixture.bus();
+    let (wake, mut wakes) = tokio::sync::mpsc::unbounded_channel();
+    let reader = tokio::spawn({
+        let bus = bus.clone();
+        async move { routing_changes::follow(&bus, move |at| wake.send(at).unwrap()).await }
+    });
+    let expected = format!(
+        "ck.{}.live.striatum.preferences_changed.v1",
+        account().account()
+    );
+    let mut peers = Vec::new();
+    for id in 1..=2 {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let subject = expected.clone();
+        peers.push(tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            write.write_all(b"INFO {\"server_id\":\"test\",\"version\":\"2.15.0\",\"proto\":1,\"headers\":true,\"max_payload\":1048576}\r\n").await.unwrap();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                match line.split_ascii_whitespace().collect::<Vec<_>>().as_slice() {
+                    ["PING"] => write.write_all(b"PONG\r\n").await.unwrap(),
+                    ["SUB", name, sid] if *name == subject => {
+                        let data = format!(r#"{{"revision":"{id:032x}"}}"#);
+                        let frame = format!("MSG {subject} {sid} {}\r\n{data}\r\n",data.len());
+                        write.write_all(frame.as_bytes()).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }));
+        let connection = NatsConnection::connect(
+            address.to_string(),
+            async_nats::ConnectOptions::new(),
+            ConnectConfig::new("UTEST").unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut session = BusSession::fixed(account(), Box::new(TestPublisher(fixture.clone())));
+        session.connection = Some(connection);
+        {
+            let mut guard = bus.session.lock().await;
+            if id == 1 {
+                assert!(guard.is_none());
+            }
+            guard.replace(session);
+            bus.generation
+                .store(id, std::sync::atomic::Ordering::SeqCst);
+            bus.current.send_replace(Some(BusGeneration {
+                id,
+                installed: tokio::time::Instant::now(),
+                continuity: 1,
+            }));
+        }
+        assert!(tokio::time::timeout(Duration::from_secs(10), wakes.recv())
+            .await
+            .unwrap()
+            .is_some());
+    }
+    reader.abort();
+    assert!(reader.await.unwrap_err().is_cancelled());
+    for peer in peers {
+        peer.abort();
+    }
+}
+
 /// One message the local peer hands out on a pull: its subject, the durable
 /// its ack reply names, and whether it carries the bus headers (message id
 /// and content digest) the cursor needs to decode it.

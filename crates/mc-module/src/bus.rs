@@ -81,6 +81,7 @@ mod lease;
 mod reachability;
 #[path = "bus_retirement.rs"]
 mod retirement;
+pub(crate) mod routing_changes;
 use lease::{LeaseOwner, LocalLease, SocketStatus};
 
 /// The module ck-bus runs as.
