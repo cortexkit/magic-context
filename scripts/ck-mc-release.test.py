@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("ck_mc_release", Path(__file__).with_name("ck-mc-release.py"))
@@ -34,6 +35,17 @@ NAMES = {
     "release-manifest.json",
     *DOC_NAMES,
 }
+NORMAL = ("  Image has the following dependencies:\n\n"
+          "    KERNEL32.dll\n    msvcrt.dll\n    ucrtbase.dll\n    api-ms-win-crt-runtime-l1-1-0.dll\n")
+DELAY = "  Image has the following delay load dependencies:\n\n    msvcp_win.dll\n"
+IMAGE = "Dump of file ck-mc.exe\n\nFile Type: EXECUTABLE IMAGE\n\n"
+SUMMARY = "\n  Summary\n\n        1000 .text\n"
+
+
+def pe_fixture(arch):
+    # Only the DOS and COFF prefixes are needed; the dumpbin subprocess is simulated.
+    machine = {"x64": 0x8664, "arm64": 0xAA64}[arch]
+    return b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0" + machine.to_bytes(2, "little")
 
 
 class ReleaseTests(unittest.TestCase):
@@ -200,6 +212,150 @@ esac
         for version in ("2.28.1", "2.29", "2.38", "ABI_DT_RELR"):
             with self.assertRaisesRegex(ValueError, "exceeds the GLIBC_2.28 floor"):
                 release.glibc_requirements(defined + needs.replace("2.28", version))
+
+
+class WindowsReleaseTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.assets = self.root / "assets"
+        self.tools = self.root / "MSVC tools"
+
+    def packaged(self, arch, image_arch=None):
+        source = self.root / "ck-mc.exe"
+        image = pe_fixture(image_arch or arch)
+        source.write_bytes(image)
+        release.pack(self.root, self.assets, f"windows-{arch}")
+        source.write_bytes(b"not the bytes that were packaged")
+        return image
+
+    def msvc_environment(self, arch):
+        dumpbin = self.tools / "bin" / f"Host{arch}" / arch / "dumpbin.exe"
+        dumpbin.parent.mkdir(parents=True, exist_ok=True)
+        dumpbin.touch()
+        return dumpbin, {
+            "VSCMD_VER": "18.0",
+            "VSCMD_ARG_HOST_ARCH": arch,
+            "VSCMD_ARG_TGT_ARCH": arch,
+            "VCToolsInstallDir": str(self.tools),
+        }
+
+    def verify(self, arch):
+        release.verify_target(self.assets, f"windows-{arch}", VERSION, SHA)
+
+    def assert_no_probe_records(self, arch):
+        self.assertFalse((self.assets / f"ck-mc-windows-{arch}.zip.sha256").exists())
+        self.assertFalse((self.assets / f"ck-mc-windows-{arch}.probe.json").exists())
+
+    def test_windows_scans_the_final_zip_member_before_probing_both_native_targets(self):
+        for arch in ("x64", "arm64"):
+            with self.subTest(arch=arch):
+                image = self.packaged(arch)
+                dumpbin, env = self.msvc_environment(arch)
+                events = []
+
+                def scan(command, **kwargs):
+                    self.assertEqual(command[:3], [str(dumpbin), "/NOLOGO", "/DEPENDENTS"])
+                    self.assertEqual(Path(command[3]).name, "ck-mc.exe")
+                    self.assertEqual(Path(command[3]).read_bytes(), image)
+                    self.assertFalse(kwargs.get("shell", False))
+                    events.append(("imports", Path(command[3])))
+                    return subprocess.CompletedProcess(command, 0, IMAGE + NORMAL + DELAY + SUMMARY, "")
+
+                def probe(program, flag):
+                    events.append((flag, program))
+                    return {"--version": REPORT, "--print-fences": FENCES}[flag]
+
+                with patch.dict("os.environ", env, clear=True), patch.object(
+                    release.subprocess, "run", side_effect=scan
+                ), patch.object(release, "probe_line", side_effect=probe):
+                    self.verify(arch)
+                self.assertEqual([flag for flag, _ in events], ["imports", "--version", "--print-fences"])
+                self.assertEqual(len({program for _, program in events}), 1)
+                self.assertTrue((self.assets / f"ck-mc-windows-{arch}.zip.sha256").is_file())
+                self.assertTrue((self.assets / f"ck-mc-windows-{arch}.probe.json").is_file())
+
+    def test_windows_zip_rejects_normal_and_delay_runtime_imports(self):
+        arch = "x64"
+        self.packaged(arch)
+        _, env = self.msvc_environment(arch)
+        for section, allowed, forbidden in ((NORMAL, "KERNEL32.dll", "VCRUNTIME140_1.dll"),
+                                            (DELAY, "msvcp_win.dll", "MsVcP140_ATOMIC_WAIT.DLL"),
+                                            (DELAY, "msvcp_win.dll", "ucrtbased.dll")):
+            with self.subTest(forbidden=forbidden):
+                output = (IMAGE + NORMAL + DELAY + SUMMARY).replace(section, section.replace(allowed, forbidden))
+                result = subprocess.CompletedProcess([], 0, output, "")
+                with patch.dict("os.environ", env, clear=True), patch.object(
+                    release.subprocess, "run", return_value=result
+                ), patch.object(release, "probe_line", side_effect=[REPORT, FENCES]) as probe:
+                    with self.assertRaisesRegex(ValueError, rf"non-inbox VC runtime imports: {re.escape(forbidden)}"):
+                        self.verify(arch)
+                    probe.assert_not_called()
+                self.assert_no_probe_records(arch)
+
+    def test_windows_refuses_unreadable_dumpbin_results(self):
+        arch = "arm64"
+        self.packaged(arch)
+        _, env = self.msvc_environment(arch)
+        complete = IMAGE + NORMAL + SUMMARY
+        for stdout, stderr, message in (
+            ("File Type: COFF OBJECT\n" + NORMAL + SUMMARY, "", "did not identify a PE image"),
+            (IMAGE + NORMAL, "", "did not list a complete set"),
+            (IMAGE + NORMAL + "  Image has the following delay load dependencies:\n" + SUMMARY,
+             "", "empty dependency section"),
+            (IMAGE + NORMAL + DELAY.replace("msvcp_win.dll", "unreadable") + SUMMARY,
+             "", "unexpected dumpbin dependency line"),
+            (complete, "could not read input", "reported a diagnostic"),
+            (complete + "LINK : warning LNK9999: unreadable imports\n", "", "reported a diagnostic"),
+        ):
+            with self.subTest(message=message):
+                result = subprocess.CompletedProcess([], 0, stdout, stderr)
+                with patch.dict("os.environ", env, clear=True), patch.object(
+                    release.subprocess, "run", return_value=result
+                ), patch.object(release, "probe_line") as probe:
+                    with self.assertRaisesRegex(ValueError, message):
+                        self.verify(arch)
+                    probe.assert_not_called()
+                self.assert_no_probe_records(arch)
+
+    def test_windows_refuses_missing_or_failed_msvc_tools(self):
+        arch = "arm64"
+        self.packaged(arch)
+        dumpbin, env = self.msvc_environment(arch)
+        with patch.dict("os.environ", dict(env, VSCMD_ARG_HOST_ARCH="x64"), clear=True):
+            with self.assertRaisesRegex(ValueError, "expected the native arm64 MSVC developer environment"):
+                self.verify(arch)
+        with patch.dict("os.environ", env, clear=True), patch.object(
+            release.subprocess, "run", side_effect=subprocess.CalledProcessError(1, [], stderr="tool failed")
+        ):
+            with self.assertRaisesRegex(ValueError, r"dumpbin failed \(exit 1\): tool failed"):
+                self.verify(arch)
+        dumpbin.unlink()
+        with patch.dict("os.environ", env, clear=True):
+            with self.assertRaisesRegex(ValueError, "MSVC dumpbin not found"):
+                self.verify(arch)
+        self.assert_no_probe_records(arch)
+
+    def test_windows_refuses_wrong_architecture_even_if_it_might_run(self):
+        self.packaged("arm64", image_arch="x64")
+        with self.assertRaisesRegex(ValueError, "PE machine does not match arm64"):
+            self.verify("arm64")
+        self.assert_no_probe_records("arm64")
+
+    def test_windows_refuses_extra_members_and_a_malformed_executable(self):
+        self.assets.mkdir()
+        archive = self.assets / "ck-mc-windows-x64.zip"
+        with ZipFile(archive, "w") as output:
+            output.writestr("ck-mc.exe", pe_fixture("x64"))
+            output.writestr("../helper&echo.node", pe_fixture("x64"))
+        with self.assertRaisesRegex(ValueError, "expected only a nonempty ck-mc.exe"):
+            self.verify("x64")
+        with ZipFile(archive, "w") as output:
+            output.writestr("ck-mc.exe", b"MZ invalid")
+        with self.assertRaisesRegex(ValueError, "missing PE header"):
+            self.verify("x64")
+        self.assert_no_probe_records("x64")
 
 
 if __name__ == "__main__":
