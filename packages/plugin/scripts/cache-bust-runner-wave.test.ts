@@ -87,7 +87,7 @@ test("two distinct sessions nine or ten minutes apart open once; eleven minutes 
                 expect(wake.detail).toContain(new Date(member.previousStepAt).toISOString());
             }
             expect(wake.detail).toContain("written=100000");
-            expect(wake.detail).toContain("feed carries no account");
+            expect(wake.detail).toContain("A local retry can use another login without changing the recorded account");
             expect(wake.detail).toContain("not proven");
             expect(wake.detail).toContain("Ask the runner's owner");
             expect(wake.detail).toContain("Two sessions lost their whole cache");

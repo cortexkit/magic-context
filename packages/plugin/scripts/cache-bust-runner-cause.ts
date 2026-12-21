@@ -245,7 +245,7 @@ function decideFeedStep(
             if (changed("signed_floor")) deciding.push(`signed floor ${before.signed_floor}→${after.signed_floor}`);
             break;
         case "unexplained":
-            deciding.push(`no account, model, expiry, tools, system, view or signed-floor change${guess.afterRestart ? "; after a runner restart" : ""}`);
+            deciding.push(`no recorded change in account, model, tools, system, view or signed floor; no proven expiry${guess.afterRestart ? "; after a runner restart" : ""}`);
             break;
     }
     // Astrocyte compares with its own previous row, which can be a step this

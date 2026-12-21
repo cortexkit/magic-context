@@ -20,8 +20,17 @@ import { HEAD_IDS } from "./payload";
 import type { SessionContext, V2Message } from "./types";
 
 test("every pinned OpenCode version using the post-hook image budget has been checked upstream", () => {
-    // 2.5 keeps 2.4.6's rules; 2.6.3 through 2.6.5 keep 2.6.0's media limits.
-    const checkedVersions = ["2.4.6", "2.5.0", "2.5.1", "2.6.0", "2.6.3", "2.6.4", "2.6.5"];
+    // 2.5 keeps 2.4.6's rules; 2.6.3 through 2.6.6 keep 2.6.0's media limits.
+    const checkedVersions = [
+        "2.4.6",
+        "2.5.0",
+        "2.5.1",
+        "2.6.0",
+        "2.6.3",
+        "2.6.4",
+        "2.6.5",
+        "2.6.6",
+    ];
     expect(versions.compatibility.filter(hasPostHookImageBudget)).toEqual(checkedVersions);
     expect(hasPostHookImageBudget("2.4.5")).toBe(false);
     expect(hasPostHookImageBudget("2.4.6-rc.1")).toBe(false);

@@ -677,7 +677,7 @@ export async function scanRunnerFeed(args: {
             const accounts = runnerWaveProvenAccounts(wave.members);
             const proof = accounts
                 ? `The account change is proven by the runner's account facts: every member's account changed (${accounts}).`
-                : "The feed carries no account, so this is not proven. A tool or system change for many sessions looks the same from here.";
+                : "An account change is not proven for every session. A local retry can use another login without changing the recorded account. A tool or system change for many sessions looks the same from here.";
             await emit({
                 ...alert, id: `runner-zero-read-wave:${wave.startedAt}`, class: "zero_read_wave",
                 rewrittenTokens: runnerWaveTotals(wave).written,

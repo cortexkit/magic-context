@@ -215,6 +215,9 @@ def _is_transient_api_error(error):
     if isinstance(error, http.client.IncompleteRead):
         return True
     reason = error.reason if isinstance(error, URLError) else error
+    # Resolver codes use a different number space from ordinary socket errors.
+    if isinstance(reason, socket.gaierror):
+        return reason.errno == socket.EAI_AGAIN
     if isinstance(reason, (TimeoutError, socket.timeout, ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
         return True
     if isinstance(reason, OSError):
@@ -228,9 +231,10 @@ def _is_transient_api_error(error):
 def _api_error_kind(error):
     if isinstance(error, HTTPError):
         return f"HTTP {error.code}"
-    if isinstance(error, URLError):
-        return type(error.reason).__name__ if isinstance(error.reason, Exception) else "transport error"
-    return type(error).__name__
+    reason = error.reason if isinstance(error, URLError) else error
+    if isinstance(reason, socket.gaierror) and isinstance(reason.errno, int):
+        return f"gaierror {reason.errno}"
+    return type(reason).__name__ if isinstance(reason, Exception) else "transport error"
 
 
 def _close_error_response(error):
@@ -447,6 +451,8 @@ class WaitTests(unittest.TestCase):
         failures = [
             HTTPError("https://example.test", 503, "busy", Message(), None),
             URLError(socket.timeout("timed out")),
+            URLError(socket.gaierror(socket.EAI_AGAIN, "temporary lookup failure")),
+            socket.gaierror(socket.EAI_AGAIN, "temporary lookup failure"),
             ConnectionResetError("reset"),
             http.client.IncompleteRead(b"", 176166),
         ]
@@ -465,6 +471,18 @@ class WaitTests(unittest.TestCase):
                 self.assertEqual(result, {"ok": True})
                 self.assertEqual(attempts[0], 2)
                 self.assertEqual(pauses, [1])
+
+    def test_permanent_dns_failure_stops_and_reports_only_the_code(self):
+        problem = URLError(socket.gaierror(socket.EAI_NONAME, "private address"))
+        pauses = []
+
+        def open_url(request, timeout):
+            raise problem
+
+        with self.assertRaises(URLError):
+            _request_json(None, 100, lambda: 0, pauses.append, open_url, max_retries=1)
+        self.assertEqual(pauses, [])
+        self.assertEqual(_api_error_kind(problem), f"gaierror {socket.EAI_NONAME}")
 
     def test_a_long_transient_outage_is_waited_out_until_the_total_cap(self):
         now = [0.0]
