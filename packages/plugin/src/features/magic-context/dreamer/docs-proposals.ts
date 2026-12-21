@@ -61,6 +61,11 @@ function git(
         windowsHide: true,
         cwd: projectDir,
         encoding: "utf8",
+        // Capture stderr instead of inheriting it: a probe such as
+        // `rev-parse --show-toplevel` outside a repository must not print
+        // `fatal: not a git repository` into the terminal/editor. The diagnostic
+        // stays on the thrown error for callers that need it.
+        stdio: "pipe",
         timeout: 10000,
         maxBuffer: 2_000_000,
         ...options,

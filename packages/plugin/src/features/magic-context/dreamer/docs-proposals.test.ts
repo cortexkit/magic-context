@@ -541,6 +541,25 @@ describe("docs proposals", () => {
         expect(() => docsChangeSet(dir, "a".repeat(40))).toThrow(/not a git repository/i);
     });
 
+    test("pipes git stderr so a non-repository probe does not leak fatal output into the editor (#1159)", () => {
+        const dir = fixture();
+        const commands = spyOn(childProcess, "execFileSync");
+        try {
+            expect(docsChangeSet(dir)).toBeNull();
+            const toplevelCalls = commands.mock.calls.filter(
+                ([command, args]) =>
+                    command === "git" &&
+                    args?.[0] === "rev-parse" &&
+                    args?.[1] === "--show-toplevel",
+            );
+            expect(toplevelCalls).toHaveLength(1);
+            const options = toplevelCalls[0]?.[2] as { stdio?: unknown } | undefined;
+            expect(options?.stdio).toBe("pipe");
+        } finally {
+            commands.mockRestore();
+        }
+    });
+
     test("a healthy checkpoint at HEAD still uses the same git commands and result", () => {
         const { dir, anchor } = anchoredRepo("# Architecture\n\nsrc.ts\n");
         const commands = spyOn(childProcess, "execFileSync");
