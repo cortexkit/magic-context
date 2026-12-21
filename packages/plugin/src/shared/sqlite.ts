@@ -1367,18 +1367,31 @@ function acquireShort(db: Database, acquire: () => unknown, site: string): void 
     const lane: WriterLane =
         owner?.lane ?? (transformPassScope.getStore()?.active ? "foreground" : "background");
     let acquiredAt: number | undefined;
+    let changedTimeout = false;
     try {
         // Async admission retries after yielding, so each of its BEGIN attempts
         // stays short. An ordinary BEGIN inside a transform pass cannot yield;
         // give that single attempt enough time for a brief writer to finish.
         const lease = foregroundWaitLease();
+        // Honor an explicitly requested zero busy_timeout (e.g. nonwaiting
+        // background cleanup inside drainBackgroundBatches) rather than raising
+        // it back to SHORT_BUSY_TIMEOUT_MS, while leaving ordinary background
+        // writers (whose caller timeout is > 0) at SHORT_BUSY_TIMEOUT_MS.
+        const baseTimeout = lease
+            ? lease.remainingWaitMs
+            : previous === 0
+              ? 0
+              : SHORT_BUSY_TIMEOUT_MS;
         const timeout = Math.floor(
             Math.min(
-                lease ? lease.remainingWaitMs : SHORT_BUSY_TIMEOUT_MS,
+                baseTimeout,
                 owner?.remainingMs?.() ?? lease?.guard?.remainingMs() ?? Infinity,
             ),
         );
-        db.exec(`PRAGMA busy_timeout=${timeout}`);
+        if (timeout !== previous) {
+            db.exec(`PRAGMA busy_timeout=${timeout}`);
+            changedTimeout = true;
+        }
         acquire();
         acquiredAt = performance.now();
     } catch (error) {
@@ -1389,7 +1402,7 @@ function acquireShort(db: Database, acquire: () => unknown, site: string): void 
         const attemptMs = (acquiredAt ?? performance.now()) - started;
         const lease = foregroundWaitLease();
         if (lease) lease.remainingWaitMs = Math.max(0, lease.remainingWaitMs - attemptMs);
-        if (previous !== null) db.exec(`PRAGMA busy_timeout=${previous}`);
+        if (changedTimeout && previous !== null) db.exec(`PRAGMA busy_timeout=${previous}`);
         if (acquiredAt !== undefined) {
             // Reported when the transaction ends, together with how long it held
             // the lock (see endWriterTransaction).

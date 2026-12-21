@@ -12,6 +12,7 @@ import {
 import { dirname, join } from "node:path";
 import { getMagicContextStorageDir } from "../../shared/data-path";
 import { Database } from "../../shared/sqlite";
+import { observeSqliteBusy } from "../../shared/sqlite-busy-test-support";
 import { createTestTempDir } from "../../shared/test-temp-dir";
 import { runMigrations } from "./migrations";
 import {
@@ -540,25 +541,45 @@ describe("Pi served-array file retention (#1148)", () => {
 
             // Now verify the opposite direction: when a peer holds the SQLite write lock
             // (e.g. committing a new slot), the sweep skips immediately without waiting
-            // and leaves the file intact.
-            resetPiServedArraySweepThrottleForTests();
-            const busyFiles = createAllThreePiServedFiles("ses-busy-skip", storageDir);
-            utimesSync(busyFiles.digest, expiredTime, expiredTime);
-            utimesSync(busyFiles.body, new Date(now), new Date(now));
-            db.exec("PRAGMA busy_timeout = 5000");
-
-            peerDb.exec("BEGIN IMMEDIATE");
+            // (effective busy_timeout at native BEGIN IMMEDIATE is 0, not 25ms) and
+            // restores the caller's busy_timeout afterward.
+            const probe = observeSqliteBusy(
+                (sql, method) => method === "exec" && sql.trim() === "BEGIN IMMEDIATE",
+            );
+            const observedDb = new Database(join(storageDir, "context.db"));
             try {
-                const res = await sweepPiServedArrayFiles(db, now, storageDir, {
-                    yieldFn: () => Promise.resolve(),
-                });
-                expect(res.removedDigests).toBe(0);
-                expect(existsSync(busyFiles.digest)).toBe(true);
-                // Caller's busy_timeout must be restored after the nonwaiting attempt.
-                const restored = db.prepare("PRAGMA busy_timeout").get() as Record<string, number>;
-                expect(Object.values(restored)[0]).toBe(5000);
+                resetPiServedArraySweepThrottleForTests();
+                const busyFiles: Array<{ digest: string; body: string }> = [];
+                for (let i = 0; i < 4; i++) {
+                    const files = createAllThreePiServedFiles(`ses-busy-skip-${i}`, storageDir);
+                    utimesSync(files.digest, expiredTime, expiredTime);
+                    utimesSync(files.body, new Date(now), new Date(now));
+                    busyFiles.push(files);
+                }
+                observedDb.exec("PRAGMA busy_timeout = 5000");
+
+                peerDb.exec("BEGIN IMMEDIATE");
+                try {
+                    const res = await sweepPiServedArrayFiles(observedDb, now, storageDir, {
+                        yieldFn: () => Promise.resolve(),
+                    });
+                    expect(res.removedDigests).toBe(0);
+                    expect(probe.timeouts).toEqual([0, 0, 0, 0]);
+                    for (const files of busyFiles) {
+                        expect(existsSync(files.digest)).toBe(true);
+                    }
+                    // Caller's busy_timeout must be restored after the nonwaiting attempts.
+                    const restored = observedDb.prepare("PRAGMA busy_timeout").get() as Record<
+                        string,
+                        number
+                    >;
+                    expect(Object.values(restored)[0]).toBe(5000);
+                } finally {
+                    peerDb.exec("ROLLBACK");
+                }
             } finally {
-                peerDb.exec("ROLLBACK");
+                observedDb.close();
+                probe.restore();
                 peerDb.close();
             }
         });
