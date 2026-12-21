@@ -1785,7 +1785,7 @@ pub struct TransformResponse {
     /// excluding blocks added only at the end.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub first_divergence: Option<FirstDivergence>,
-    /// True on a prefix-bound OpenCode bust (Fable 5.1, Opus 5.5, Sonnet 5.5) whose only
+    /// True on a prefix-bound OpenCode bust (Claude 5.1 and later) whose only
     /// edit before newer signed thinking is removing reasoning from a contiguous oldest
     /// prefix. Removing thinking from the start of the history leaves every later block
     /// valid, so the host keeps the newer blocks instead of stripping all of them. Omitted
@@ -8784,34 +8784,8 @@ fn render_config_base(render_config: &str) -> &str {
         .unwrap_or(render_config)
 }
 
-/// Provider-cache facts for model identities whose effort can change without invalidating
-/// cached prompt bytes: Fable 5.1 was observed on 2026-09-02, GPT-6 Astra on 2026-09-05, and
-/// Opus 5.5 on 2026-09-23. For Opus 5.5, the first request after `output_config.effort` went
-/// from `high` to absent still read the 1h-TTL message-prefix cache written only by `high`
-/// requests, and the flip back read that same prefix again. The flip itself therefore costs
-/// nothing at the provider, while a HARD on it rewrites every re-rendered message.
-/// The five entries added on 2026-11-23 follow the maintainer's rule for newer Claude
-/// models: per-message effort leaves the cached prefix intact. The third field also matches
-/// native `-YYYYMMDD`, Vertex `@YYYYMMDD` and Bedrock IDs for every Claude entry except
-/// Fable 5.1, which has its own matcher.
-/// Keep the entries and matching in sync with
-/// `VARIANT_CACHE_PRESERVING_MODELS` in the OpenCode plugin's sentinel.ts (shared by Pi).
-const VARIANT_CACHE_PRESERVING_MODELS: [(&str, &str, bool); 8] = [
-    ("anthropic/claude-fable-5-1", "2026-09-02", false),
-    ("openai/gpt-6-astra", "2026-09-05", false),
-    ("anthropic/claude-opus-5-5", "2026-09-23", true),
-    ("anthropic/claude-sonnet-5-5", "2026-11-23", true),
-    ("anthropic/claude-haiku-5-5", "2026-11-23", true),
-    ("anthropic/claude-fable-5-2", "2026-11-23", true),
-    ("anthropic/claude-mythos-5-1", "2026-11-23", true),
-    ("anthropic/claude-mythos-5-2", "2026-11-23", true),
-];
-
-fn variant_cache_matches_dated_and_cloud_ids(identity: &str) -> bool {
-    VARIANT_CACHE_PRESERVING_MODELS
-        .iter()
-        .any(|(model, _, dated_and_cloud_ids)| *dated_and_cloud_ids && *model == identity)
-}
+// GPT-6 Astra kept its cached prefix across effort changes on 2026-09-05.
+const VARIANT_CACHE_PRESERVING_MODEL: &str = "openai/gpt-6-astra";
 
 fn canonical_variant_model_identity(
     provider_id: Option<&str>,
@@ -8823,30 +8797,6 @@ fn canonical_variant_model_identity(
     };
     let provider = provider.to_ascii_lowercase();
     let model = model.to_ascii_lowercase();
-    let anthropic_family = provider == "anthropic"
-        || provider == "google-vertex-anthropic"
-        || provider.contains("bedrock");
-    static FABLE_51: OnceLock<Regex> = OnceLock::new();
-    if anthropic_family
-        && FABLE_51
-            .get_or_init(|| Regex::new(r"(?:^|[-_.])fable[-_.]?5[-_.]1(?:$|[-_.])").unwrap())
-            .is_match(&model)
-    {
-        return Some("anthropic/claude-fable-5-1".to_string());
-    }
-    if anthropic_family {
-        static CLAUDE_VARIANT_ALIAS: OnceLock<Regex> = OnceLock::new();
-        let alias = CLAUDE_VARIANT_ALIAS.get_or_init(|| {
-            Regex::new(r"^(?:(?:[a-z0-9-]+\.)?anthropic\.)?(?:claude-)?([a-z]+)[-_.]?([0-9]+)[-_.]([0-9]+)(?:[-@][0-9]{8})?(?:-v[0-9]+:[0-9]+)?$")
-                .expect("valid Claude variant model aliases")
-        });
-        if let Some(parts) = alias.captures(model.rsplit('/').next().unwrap_or(&model)) {
-            let identity = format!("anthropic/claude-{}-{}-{}", &parts[1], &parts[2], &parts[3]);
-            if variant_cache_matches_dated_and_cloud_ids(&identity) {
-                return Some(identity);
-            }
-        }
-    }
     if model == "gpt-6-astra"
         && matches!(
             provider.as_str(),
@@ -8864,21 +8814,24 @@ fn canonical_variant_model_identity(
     Some(format!("{provider}/{model}"))
 }
 
+fn is_anthropic_variant_route(identity: &str) -> bool {
+    let provider = identity
+        .split_once('/')
+        .map_or("", |(provider, _)| provider);
+    provider == "anthropic" || provider == "google-vertex-anthropic" || provider.contains("bedrock")
+}
+
+/// Per-message effort leaves the cached prefix intact on Claude 5.1 and later, as
+/// observed on Fable 5.1 and Opus 5.5. Only use that rule on the supported provider
+/// routes. Mirrors `variantChangeBustsProviderCache` in sentinel.ts (shared by Pi).
 fn variant_change_busts_provider_cache(provider_id: Option<&str>, model_key: Option<&str>) -> bool {
     let Some(identity) = canonical_variant_model_identity(provider_id, model_key) else {
         return false;
     };
-    if VARIANT_CACHE_PRESERVING_MODELS
-        .iter()
-        .any(|(model, _, _)| *model == identity)
-    {
+    if identity == VARIANT_CACHE_PRESERVING_MODEL {
         return false;
     }
-    let provider = identity
-        .split_once('/')
-        .map(|(provider, _)| provider)
-        .unwrap_or("");
-    provider == "anthropic" || provider == "google-vertex-anthropic" || provider.contains("bedrock")
+    is_anthropic_variant_route(&identity) && !is_prefix_bound_thinking_model(Some(&identity))
 }
 
 /// Keep the host's effort observation only when it represents a natural provider bust.
@@ -8909,13 +8862,16 @@ fn render_config_without_variant(render_config: &str) -> Cow<'_, str> {
     )
 }
 
-// Builds before 0.49.72 saved the effort in the render identity of these models. Ignore
-// that field when comparing against the saved identity, so upgrading doesn't look like
+// Older builds could save effort in the render identity of a Claude model that keeps
+// its cache across effort changes. Ignore that field on upgrade so it doesn't look like
 // a render change and rebuild the whole cached prefix (`m[0]`) for nothing.
 fn comparable_stored_render_config<'a>(req: &TransformRequest, stored: &'a str) -> Cow<'a, str> {
     if stored.contains("variant:")
         && canonical_variant_model_identity(req.provider_id.as_deref(), req.model_key.as_deref())
-            .is_some_and(|identity| variant_cache_matches_dated_and_cloud_ids(&identity))
+            .is_some_and(|identity| {
+                is_anthropic_variant_route(&identity)
+                    && is_prefix_bound_thinking_model(Some(&identity))
+            })
     {
         let base = render_config_base(stored);
         if let Cow::Owned(mut normalized) = render_config_without_variant(base) {
@@ -14923,10 +14879,8 @@ fn new_frozen_strip_units(
     units.into_values().collect()
 }
 
-/// True for Claude models whose signed thinking is bound to the request prefix, on any
-/// route. Mirrors TS `isPrefixBoundThinkingModel` and its `PREFIX_BOUND_THINKING_MODELS`
-/// (Fable 5.1, Fable 5.2, Mythos 5.1, Mythos 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5); the
-/// provider is deliberately ignored.
+/// Claude 5.1 and later bind signed thinking to the request prefix on any route.
+/// Mirrors TS `isPrefixBoundThinkingModel` so new models don't need a list entry.
 pub(crate) fn is_prefix_bound_thinking_model(model_key: Option<&str>) -> bool {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     let Some(key) = model_key else {
@@ -14935,8 +14889,11 @@ pub(crate) fn is_prefix_bound_thinking_model(model_key: Option<&str>) -> bool {
     let model = key.split_once('/').map_or(key, |(_, model)| model);
     PATTERN
         .get_or_init(|| {
+            // Only a one- or two-digit minor can make major 5 qualify. An eight-digit
+            // token after a family in a legacy ID is a date, not a major version.
+            // Restrict case folding to ASCII to match the TypeScript pattern.
             Regex::new(
-                r"(?i)(?:^|[-_.:/])(?:fable[-_.]?5[-_.]1|fable[-_.]?5[-_.]2|mythos[-_.]?5[-_.]1|mythos[-_.]?5[-_.]2|opus[-_.]?5[-_.]5|sonnet[-_.]?5[-_.]5|haiku[-_.]?5[-_.]5)(?:$|[-_.:/@])",
+                r"(?i-u)(?:^|[-_.:/])(?:fable|mythos|opus|sonnet|haiku)[-_.]?(?:5[-_.](?:[1-9][0-9]?|0[1-9])|[6-9]|[1-9][0-9]{1,6}|[1-9][0-9]{8,})(?:$|[-_.:/@])",
             )
             .unwrap()
         })
@@ -14948,7 +14905,7 @@ pub(crate) fn is_prefix_bound_thinking_model(model_key: Option<&str>) -> bool {
 /// block present, not the newest assistant (nor the newest with replayable content), and
 /// some non-reasoning content left after removal.
 ///
-/// On a prefix-bound model (Fable 5.1, Opus 5.5, Sonnet 5.5) only a contiguous oldest
+/// On a prefix-bound model (Claude 5.1 and later) only a contiguous oldest
 /// prefix is selected. Anthropic's preserved-thinking page ("What counts as an edit")
 /// lists "Remove `thinking` blocks from the start of the history, from the end, or all
 /// of them" as valid, and "Remove a `thinking` block from the middle of the history and
@@ -23476,6 +23433,7 @@ pub(crate) mod tests {
     #[test]
     fn effort_change_preserves_rendered_bytes_and_queued_work() {
         for model in [
+            "anthropic/claude-opus-5-6",
             "anthropic/claude-sonnet-5-5",
             "anthropic/claude-haiku-5-5",
             "anthropic/claude-fable-5-2",
@@ -23587,9 +23545,25 @@ pub(crate) mod tests {
         ));
         assert!(variant_change_busts_provider_cache(
             None,
-            Some("anthropic/claude-mythos-5-21")
+            Some("anthropic/claude-opus-5-20270115")
+        ));
+        assert!(variant_change_busts_provider_cache(
+            None,
+            Some("google-vertex-anthropic/claude-sonnet-5@20270101")
+        ));
+        assert!(variant_change_busts_provider_cache(
+            None,
+            Some("amazon-bedrock/amazon.nova-pro-v1:0")
+        ));
+        assert!(!variant_change_busts_provider_cache(
+            None,
+            Some("custom-anthropic/claude-opus-5-20270115")
         ));
         for id in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-mythos-5-21",
+            "claude-opus-6",
             "claude-sonnet-5-5",
             "claude-haiku-5-5",
             "claude-fable-5-2",

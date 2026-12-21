@@ -12293,7 +12293,7 @@ describe("pending-ops and heuristics permission labels", () => {
     });
 });
 
-// Claude Fable 5.1, Opus 5.5 and Sonnet 5.5 bind each signed thinking block to every
+// Claude 5.1 and later bind each signed thinking block to every
 // byte served before it, so a pass that busts the cache removes every thinking
 // block still on the wire (the provider would drop it or reject the request).
 // Every later pass replays the removal byte-identically; a defer pass never

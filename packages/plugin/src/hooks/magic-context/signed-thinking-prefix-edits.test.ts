@@ -1,7 +1,7 @@
 /// <reference types="bun-types" />
-// Regression guards for signed thinking on prefix-bound models (Opus 5.5 and
-// its family, which reject a signed thinking block when any byte in front of
-// it changed): compaction-off folds and first renders, mode switches, forks,
+// Regression guards for signed thinking on Claude 5.1 and later, which may
+// reject a signed thinking block when any byte in front of
+// it changed: compaction-off folds and first renders, mode switches, forks,
 // the durable record of messages a last-good replay served untagged, and the
 // system date across restarts and idle expiry.
 //
@@ -43,6 +43,7 @@ import * as loggerModule from "../../shared/logger";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
 import { forkCloneFilter } from "../../v2/fork-inheritance";
 import { drainLastGoodSaves } from "../../v2/hooks/__tests__/oc2-context.fixture";
+import { createEventHandler } from "./event-handler";
 import { loadPersistedLkgSlot } from "./lkg-persist";
 import { dropSlot, getInMemorySlot, resetLkgSlotsForTest } from "./lkg-slot";
 import { requestPendingMaterialization } from "./pending-materialization";
@@ -144,13 +145,14 @@ const toolHeads = (messages: Message[]) =>
 interface SessionOptions {
     compactionOff?: boolean;
     memory?: boolean;
+    modelID?: string;
     executeThresholdPercentage?: number;
     /** Further transform dependencies, such as host callbacks a case makes fail. */
     transformDeps?: Record<string, unknown>;
 }
 
 /**
- * One OpenCode session on Opus 5.5. `pass()` serves the current source through
+ * One OpenCode session, defaulting to Opus 5.5. `pass()` serves the current source through
  * the production wrapper and, when given a date, the system-prompt hook after
  * it (OpenCode 2's order, both stages bound to one request identity). The
  * oracle also treats the system prompt as part of the prefix: a kept block
@@ -181,7 +183,8 @@ function session(
         ],
     ]);
     const pending = new Set<string>();
-    const liveModels = new Map([[sessionId, MODEL]]);
+    const model = { ...MODEL, modelID: options.modelID ?? MODEL.modelID };
+    const liveModels = new Map([[sessionId, model]]);
     const directories = new Map([[sessionId, directory]]);
     const historyRefreshSessions = new Set<string>();
     const systemPromptRefreshSessions = new Set<string>();
@@ -240,7 +243,7 @@ function session(
         systemHandler = createSystemPromptHashHandler({
             db,
             dreamerEnabled: false,
-            resolveModel: () => MODEL,
+            resolveModel: () => model,
             historyRefreshSessions,
             systemPromptRefreshSessions,
             pendingMaterializationSessions: pending,
@@ -310,7 +313,7 @@ function session(
                     sessionID: sessionId,
                     time: { created: clock++ },
                     finish: "tool-calls",
-                    ...MODEL,
+                    ...model,
                     tokens: { input: 0, output: 300, reasoning },
                 },
                 parts: [
@@ -443,7 +446,7 @@ function session(
             getOrCreateSessionMeta(db, childId);
             updateSessionMeta(db, childId, { cacheTtl: "5m", lastResponseTime: Date.now() });
             usage.set(childId, usage.get(sessionId)!);
-            liveModels.set(childId, MODEL);
+            liveModels.set(childId, model);
             directories.set(childId, directory);
             sessionId = childId;
         },
@@ -547,11 +550,15 @@ const report = (label: string, s: ReturnType<typeof session>, extra: Record<stri
 // on the wire. Anthropic binds every kept block to the whole prefix in front
 // of it, earlier turns included ("Re-render the context you put in the first
 // user message with a changed value: invalid for every thinking block").
-for (const host of HOSTS) {
-    it(`${host}: compaction-off, a dashboard memory edit folds m[0] at the next turn in front of the earlier turn's kept thinking`, async () => {
+const OPUS_CASES = HOSTS.flatMap((host) =>
+    [MODEL.modelID, "claude-opus-5-6"].map((modelID) => [host, modelID] as const),
+);
+for (const [host, modelID] of OPUS_CASES) {
+    it(`${host}: ${modelID} strips kept thinking when a dashboard memory edit folds m[0]`, async () => {
         const s = session(host, `spe-off-oldturn-${host}`, {
             compactionOff: true,
             memory: true,
+            modelID,
         });
         s.editMemory("Prefer small commits");
         s.user("run some bash commands");
@@ -563,7 +570,8 @@ for (const host of HOSTS) {
         // Held through the open turn: the edit waits for the turn to end.
         s.editMemory("Always use Bun");
         s.step(4, 200);
-        await s.pass();
+        const held = await s.pass();
+        expect(signedSignatures(held.messages ?? [])).toContain("sig-4");
         const before = s.cachedM0();
         s.user("next task");
         const out = await s.pass();
@@ -572,6 +580,9 @@ for (const host of HOSTS) {
             kept: signedSignatures(out.messages ?? []),
             logs: s.relevantLogs(),
         });
+        expect(s.cachedM0()).not.toBe(before);
+        expect(out.messages).not.toBeNull();
+        expect(signedSignatures(out.messages ?? [])).toEqual([]);
         expect(s.problems).toEqual([]);
     }, 60_000);
 }
@@ -750,10 +761,10 @@ for (const host of HOSTS)
 // good request while the turn is refused or replaced. The target stays armed;
 // while the clear keeps failing every pass replays the saved strips and is
 // served, and the first pass whose retried clear succeeds clears it.
-for (const host of HOSTS)
-    it(`${host}: a binding recovery whose target cannot be cleared still serves its pass, and the next pass clears it`, async () => {
+for (const [host, modelID] of OPUS_CASES)
+    it(`${host}: ${modelID} recovers from a binding 400 even when clearing the target has to retry`, async () => {
         const sessionId = `spe-recovery-clear-fails-${host}`;
-        const s = session(host, sessionId);
+        const s = session(host, sessionId, { modelID });
         s.user("long task");
         await s.pass();
         for (let n = 1; n <= 2; n++) {
@@ -761,10 +772,37 @@ for (const host of HOSTS)
             await s.pass();
         }
         s.user("next task");
-        await s.pass();
-        // What the event handler does when the provider rejects bound thinking.
-        armThinkingBindingRecovery(s.db, sessionId);
-        dropSlot(sessionId, "thinking_binding_recovery");
+        const before = await s.pass();
+        expect(signedSignatures(before.messages ?? [])).toContain("sig-2");
+        const eventHandler = createEventHandler({
+            db: s.db,
+            tagger: createTagger(),
+            contextUsageMap: new Map(),
+            compactionHandler: { onCompacted: async () => {} },
+            config: { cache_ttl: "5m" },
+        });
+        await eventHandler({
+            event: {
+                type: "message.updated",
+                properties: {
+                    info: {
+                        id: "failed-shell",
+                        role: "assistant",
+                        sessionID: sessionId,
+                        providerID: MODEL.providerID,
+                        modelID,
+                        error: {
+                            status: 400,
+                            message:
+                                "Invalid signature in thinking block. The block is bound to a different conversation.",
+                        },
+                    },
+                },
+            },
+        });
+        expect(getThinkingBindingRecoveryTarget(s.db, sessionId)).toBe(
+            "all_reasoning_bearing_assistants",
+        );
         s.db.exec(
             "CREATE TEMP TRIGGER fail_recovery_clear BEFORE UPDATE OF thinking_binding_recovery_target ON session_meta WHEN NEW.thinking_binding_recovery_target = '' BEGIN SELECT RAISE(ABORT, 'recovery clear failed'); END",
         );

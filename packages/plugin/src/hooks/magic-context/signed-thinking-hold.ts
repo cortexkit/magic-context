@@ -3,8 +3,7 @@ import { latestAssistantTurnStart } from "./latest-assistant-turn";
 import { reasoningStepCost } from "./reasoning-budget";
 
 /**
- * Bounded hold for prefix-bound thinking models (Fable 5.1, Opus 5.5, Sonnet
- * 5.5, Haiku 5.5).
+ * Bounded hold for prefix-bound thinking models (Claude 5.1 and later).
  *
  * On those models a signed thinking block stays valid only while every byte
  * before it is unchanged, so a pass that changes earlier bytes must strip every

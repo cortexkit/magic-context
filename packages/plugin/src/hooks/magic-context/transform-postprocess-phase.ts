@@ -597,7 +597,7 @@ function countAutoSearchHints(db: ContextDatabase, sessionId: string): number {
     ).length;
 }
 
-/** Thinking a busting pass removed on a prefix-bound model (Fable 5.1, Opus 5.5, Sonnet 5.5). */
+/** Thinking a busting pass removed on a prefix-bound model (Claude 5.1 and later). */
 export interface ProactiveThinkingStrip {
     /** Assistants whose reasoning this pass froze into the binding-mismatch strip set. */
     messageIds: string[];
@@ -605,7 +605,7 @@ export interface ProactiveThinkingStrip {
 
 /**
  * Freeze the reasoning of every assistant still sending it, on a busting pass
- * of a prefix-bound model (Fable 5.1, Opus 5.5, Sonnet 5.5).
+ * of a prefix-bound model (Claude 5.1 and later).
  *
  * On those models a signed thinking block is valid only while every byte
  * before it is unchanged, and a busting pass is the pass that changes those
@@ -1979,8 +1979,8 @@ interface RunPostTransformPhaseArgs {
     resolvedModelID?: string;
     /**
      * True only when the live request uses a model whose signed thinking is
-     * bound to its prefix (isPrefixBoundThinkingModel: Anthropic Fable 5.1 or
-     * Opus 5.5). Gates both the reactive binding recovery and the proactive
+     * bound to its prefix (Claude 5.1 and later). Gates both the reactive
+     * binding recovery and the proactive
      * strip of thinking that a busting pass invalidates.
      */
     thinkingBindingRecoveryEnabledForModel?: boolean;
@@ -3447,7 +3447,7 @@ export async function runPostTransformPhase(
     // An unresolved provider never selects: the session may be canonical
     // Anthropic, whose later passes would not replay the ids. It still replays
     // ids an earlier, resolved pass froze.
-    // Prefix-bound models (Fable 5.1, Opus 5.5, Sonnet 5.5) use this lane on
+    // Prefix-bound models (Claude 5.1 and later) use this lane on
     // canonical Anthropic too: it removes only a contiguous oldest prefix, which
     // leaves every newer signed block valid, while the "[cleared]" watermark
     // lane below skips ineligible messages and could leave a gap.

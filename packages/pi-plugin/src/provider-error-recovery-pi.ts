@@ -433,7 +433,7 @@ export function hasUnfrozenPiThinking(args: {
 /**
  * Persist and replay thinking omissions when a prefix-bound model's prompt changes.
  *
- * Fable 5.1, Opus 5.5 and Sonnet 5.5 signatures bind every preceding byte.
+ * Claude 5.1 and later bind each thinking signature to every preceding byte.
  * Changing those bytes can make the provider discard thinking or reject the
  * request. Held passes keep all blocks and defer edits before them. A caller
  * that authorizes such an edit sets `stripActiveTurn` to omit every block,

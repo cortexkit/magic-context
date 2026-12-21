@@ -46,6 +46,7 @@ async function withSession(
 		bumpMemoryEpoch: () => void;
 		shiftFirstTimestamp: (by: number) => void;
 	}) => Promise<void>,
+	model = MODEL,
 ) {
 	const xdg = createTestTempDirFromPath(join(tmpdir(), "mc-pi-spe-"));
 	const originalXdg = process.env.XDG_DATA_HOME;
@@ -93,7 +94,7 @@ async function withSession(
 				source.push(
 					assistantMessage("", 10 + 2 * n, {
 						provider: "anthropic",
-						model: MODEL,
+						model,
 						api: "anthropic-messages",
 						content: [
 							{
@@ -119,7 +120,7 @@ async function withSession(
 					...fakeContext(sessionId, process.cwd(), [...ids], messages),
 					model: {
 						provider: "anthropic",
-						id: MODEL,
+						id: model,
 						api: "anthropic-messages",
 						contextWindow: 200_000,
 					},
@@ -281,23 +282,26 @@ for (const failStrip of [false, true])
 // yet) re-renders m[0] in front of the earlier turn's signed thinking, which
 // stays on the wire; Anthropic invalidates every kept block behind a changed
 // first user message.
-test("Pi compaction-off: a dashboard memory edit folds m[0] at the next turn in front of the earlier turn's kept thinking", async () => {
-	await withSession("pi-spe-off-oldturn", async (s) => {
-		await s.pass();
-		s.step(1);
-		const first = await s.pass();
-		s.step(2);
-		await s.pass();
-		s.user("next task");
-		s.editMemory("keep functions small");
-		const out = await s.pass();
-		const kept = signatures(out);
-		const changed = head(out) !== head(first);
-		// The edit must reach the head, or the case proves nothing.
-		expect(changed).toBe(true);
-		expect(kept).toEqual([]);
+for (const model of [MODEL, "claude-opus-5-6"]) {
+	test(`Pi compaction-off: ${model} strips kept thinking when a dashboard memory edit folds m[0]`, async () => {
+		await withSession(
+			"pi-spe-off-oldturn",
+			async (s) => {
+				await s.pass();
+				s.step(1);
+				const first = await s.pass();
+				s.step(2);
+				expect(signatures(await s.pass())).toContain("sig-2");
+				s.user("next task");
+				s.editMemory("keep functions small");
+				const out = await s.pass();
+				expect(head(out)).not.toBe(head(first));
+				expect(signatures(out)).toEqual([]);
+			},
+			model,
+		);
 	});
-});
+}
 
 // A first render after a restart whose head is byte-identical to the served
 // one. The kept thinking is still valid, so the case expects it kept; it is red

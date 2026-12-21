@@ -1,4 +1,4 @@
-import { isFable51ThinkingBindingModel } from "../../features/magic-context/overflow-detection";
+import { isPrefixBoundThinkingModel } from "../../features/magic-context/overflow-detection";
 import { canonicalModelIdentity } from "../../shared/harness-provider-map";
 import { isRecord } from "../../shared/record-type-guard";
 
@@ -128,62 +128,19 @@ export function neutralizedReasoningSource(part: unknown): unknown {
     return isRecord(part) ? (NEUTRALIZED_ORIGINALS.get(part) ?? part) : part;
 }
 
-/**
- * Provider-cache facts for model identities whose effort can change without
- * invalidating cached prompt bytes: Anthropic Fable 5.1 was observed on
- * 2026-09-02, OpenAI GPT-6 Astra on 2026-09-05, and Anthropic Opus 5.5 on
- * 2026-09-23 (an effort high -> default -> high round trip kept reading the
- * same cached message prefix). The five entries added on 2026-11-23 follow the
- * maintainer's rule for newer Claude models: per-message effort leaves the
- * cached prefix intact. The second field also matches dated native, Bedrock and
- * Vertex IDs; Fable 5.1 has its own matcher. Keep the entries and ID matching in sync with
- * `VARIANT_CACHE_PRESERVING_MODELS` in crates/mc-module/src/transform.rs.
- */
-const VARIANT_CACHE_PRESERVING_MODELS: Readonly<
-    Record<string, readonly [date: string, datedAndCloudIds?: true]>
-> = {
-    "anthropic/claude-fable-5-1": ["2026-09-02"],
-    "openai/gpt-6-astra": ["2026-09-05"],
-    "anthropic/claude-opus-5-5": ["2026-09-23", true],
-    "anthropic/claude-sonnet-5-5": ["2026-11-23", true],
-    "anthropic/claude-haiku-5-5": ["2026-11-23", true],
-    "anthropic/claude-fable-5-2": ["2026-11-23", true],
-    "anthropic/claude-mythos-5-1": ["2026-11-23", true],
-    "anthropic/claude-mythos-5-2": ["2026-11-23", true],
-};
-
-// Match canonical Claude IDs, native `-YYYYMMDD`, Vertex `@YYYYMMDD` and
-// Bedrock region/provider prefixes with an optional model revision suffix.
-const CLAUDE_VARIANT_ALIAS =
-    /^(?:(?:[a-z0-9-]+\.)?anthropic\.)?(?:claude-)?([a-z]+)[-_.]?([0-9]+)[-_.]([0-9]+)(?:[-@][0-9]{8})?(?:-v[0-9]+:[0-9]+)?$/i;
-
-function canonicalVariantModelIdentity(providerID: string, modelID: string): string {
-    const normalizedProviderID = providerID.toLowerCase();
-    const isAnthropicFamily =
-        normalizedProviderID === "anthropic" ||
-        normalizedProviderID === "google-vertex-anthropic" ||
-        normalizedProviderID.includes("bedrock");
-    if (isAnthropicFamily && isFable51ThinkingBindingModel("anthropic", modelID)) {
-        return "anthropic/claude-fable-5-1";
-    }
-    if (isAnthropicFamily) {
-        const alias = CLAUDE_VARIANT_ALIAS.exec(modelID.split("/").at(-1) ?? "");
-        if (alias) {
-            const identity = `anthropic/claude-${alias[1].toLowerCase()}-${alias[2]}-${alias[3]}`;
-            if (VARIANT_CACHE_PRESERVING_MODELS[identity]?.[1]) return identity;
-        }
-    }
-    return canonicalModelIdentity(`${providerID}/${modelID}`).toLowerCase();
-}
+// GPT-6 Astra kept its cached prefix across effort changes on 2026-09-05.
+const VARIANT_CACHE_PRESERVING_MODEL = "openai/gpt-6-astra";
 
 /**
  * Decide whether a reasoning-variant change busts the provider cache naturally.
  *
  * Older Anthropic-family models serialize thinking configuration into cached
  * message blocks, so an effort/budget change already busts that prefix and
- * pending work can ride the provider's bust. The explicit models above instead
- * carry effort outside the cached prefix; manufacturing our own flush would
- * rewrite an otherwise byte-identical suffix.
+ * pending work can ride the provider's bust. Claude 5.1 and later carry effort
+ * outside the cached prefix, as observed on Fable 5.1 and Opus 5.5. Reuse the
+ * same Claude generation check as signed thinking, but keep the route gate:
+ * another adapter need not serialize effort the same way. Keep this policy in
+ * sync with `variant_change_busts_provider_cache` in transform.rs.
  *
  * Deferring is the safe side of the ambiguity: pending work rides the next
  * natural bust (ARCHITECTURE.md invariant 3), while a false-positive flush
@@ -192,14 +149,15 @@ function canonicalVariantModelIdentity(providerID: string, modelID: string): str
  */
 export function variantChangeBustsProviderCache(providerID?: string, modelID?: string): boolean {
     if (!providerID || !modelID) return false;
-    const identity = canonicalVariantModelIdentity(providerID, modelID);
-    if (Object.hasOwn(VARIANT_CACHE_PRESERVING_MODELS, identity)) return false;
+    const identity = canonicalModelIdentity(`${providerID}/${modelID}`).toLowerCase();
+    if (identity === VARIANT_CACHE_PRESERVING_MODEL) return false;
 
     const normalizedProviderID = providerID.toLowerCase();
     return (
-        normalizedProviderID === "anthropic" ||
-        normalizedProviderID === "google-vertex-anthropic" ||
-        normalizedProviderID.includes("bedrock")
+        (normalizedProviderID === "anthropic" ||
+            normalizedProviderID === "google-vertex-anthropic" ||
+            normalizedProviderID.includes("bedrock")) &&
+        !isPrefixBoundThinkingModel(providerID, modelID)
     );
 }
 

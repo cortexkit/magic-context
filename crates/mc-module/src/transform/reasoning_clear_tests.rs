@@ -825,27 +825,83 @@ fn opencode_removal_stops_at_the_first_ineligible_message_on_prefix_bound_models
         ReasoningBudgetScope::default(),
     );
     assert_eq!(unbound, HashSet::from(["a0", "a1", "a3", "a4"]));
-    assert!(is_prefix_bound_thinking_model(Some(
-        "amazon-bedrock/us.anthropic.claude-fable-5-1-v1:0"
-    )));
-    assert!(is_prefix_bound_thinking_model(Some(
-        "anthropic/claude-sonnet-5-5"
-    )));
-    assert!(!is_prefix_bound_thinking_model(Some(
-        "anthropic/claude-sonnet-5"
-    )));
-    assert!(!is_prefix_bound_thinking_model(Some(
-        "anthropic/claude-sonnet-5-50"
-    )));
-    assert!(is_prefix_bound_thinking_model(Some(
-        "anthropic/claude-haiku-5-5"
-    )));
-    assert!(is_prefix_bound_thinking_model(Some(
-        "amazon-bedrock/us.anthropic.claude-haiku-5-5-v1:0"
-    )));
-    assert!(!is_prefix_bound_thinking_model(Some(
-        "anthropic/claude-haiku-4-5"
-    )));
+}
+
+#[test]
+fn prefix_bound_thinking_model_version_rule() {
+    // Keep this table identical to the isPrefixBoundThinkingModel table in TypeScript.
+    for (model, bound) in [
+        ("claude-opus-5-6", true),
+        ("claude-sonnet-5-6", true),
+        ("claude-opus-5-1", true),
+        ("claude-sonnet-5-2", true),
+        ("claude-haiku-5-1", true),
+        ("claude-fable-5-1", true),
+        ("fable-5-1-20260831", true),
+        ("claude-fable-5.1-latest", true),
+        ("claude-opus-5-5", true),
+        ("claude-opus-5.5", true),
+        ("claude-opus-5-5-20260901", true),
+        ("claude-sonnet-5-5", true),
+        ("SONNET_5_5_latest", true),
+        ("claude-sonnet-5.5-20260930", true),
+        ("anthropic.claude-opus-5-5-v1:0", true),
+        ("us.anthropic.claude-sonnet-5-5-v1:0", true),
+        ("anthropic.claude-fable-5-1-v1:0", true),
+        ("claude-sonnet-5-5@20260930", true),
+        ("claude-haiku-5-5", true),
+        ("claude-haiku-5.5-20261001", true),
+        ("us.anthropic.claude-haiku-5-5-v1:0", true),
+        ("claude-haiku-5-5@20261001", true),
+        ("claude-fable-5-2", true),
+        ("claude-fable-5-2@20261109", true),
+        ("anthropic.claude-fable-5-2", true),
+        ("us.anthropic.claude-fable-5-2-v1:0", true),
+        ("anthropic/claude-fable-5.2", true),
+        ("claude-mythos-5-1", true),
+        ("claude-mythos-5-1@20261001", true),
+        ("us.anthropic.claude-mythos-5-1-v1:0", true),
+        ("anthropic/claude-mythos-5.1", true),
+        ("claude-mythos-5-2", true),
+        ("claude-mythos-5-2@20261109", true),
+        ("us.anthropic.claude-mythos-5-2-v1:0", true),
+        ("anthropic/claude-mythos-5.2", true),
+        ("claude-opus-5-6-fast", true),
+        ("openrouter/anthropic/claude-sonnet-5-6@20270101", true),
+        ("amazon-bedrock/us.anthropic.claude-opus-5-6-20270115-v1:0", true),
+        ("claude-opus5-6", true),
+        ("claude_sonnet_5_6", true),
+        ("claude-opus-5.10", true),
+        ("claude-opus-5-50", true),
+        ("claude-mythos-5-21", true),
+        ("claude-opus-6", true),
+        ("claude-opus-6-0", true),
+        ("claude-sonnet-7.2", true),
+        ("claude-haiku-15-5", true),
+        ("claude-opus-5", false),
+        ("claude-sonnet-5", false),
+        ("claude-fable-5-0", false),
+        ("claude-mythos-5.00", false),
+        ("claude-haiku-5_0", false),
+        ("claude-opus-5-20270115", false),
+        ("claude-sonnet-5@20270101", false),
+        ("us.anthropic.claude-opus-5-20270115-v1:0", false),
+        ("claude-haiku-5-123", false),
+        ("claude-3-5-sonnet-20241022", false),
+        ("claude-opus-4-5", false),
+        ("claude-haiku-4-5", false),
+        ("notsonnet-5-6", false),
+        ("notmythos-5-2", false),
+        ("claude-sonnet-5-6fake", false),
+        ("gpt-6-astra", false),
+        ("gpt-sonnetish-5-6", false),
+        ("", false),
+    ] {
+        assert_eq!(is_prefix_bound_thinking_model(Some(model)), bound, "{model}");
+        let key = format!("custom-route/{model}");
+        assert_eq!(is_prefix_bound_thinking_model(Some(&key)), bound, "{key}");
+    }
+    assert!(!is_prefix_bound_thinking_model(None));
 }
 
 /// Claude Fable 5.2 and Claude Mythos 5.1 and 5.2 run the same prefix check as Fable 5.1
@@ -891,7 +947,7 @@ fn opencode_removal_stops_at_the_first_ineligible_message_on_fable_5_2_and_mytho
         "openrouter/anthropic/claude-mythos-5.2"
     )));
     assert!(!is_prefix_bound_thinking_model(Some(
-        "anthropic/claude-fable-5-20"
+        "anthropic/claude-fable-5-200"
     )));
     assert!(!is_prefix_bound_thinking_model(Some(
         "anthropic/claude-mythos-5"

@@ -161,8 +161,7 @@ export function piReasoningStatusMessages(messages: unknown[]): MessageLike[] {
  * the newest assistant's tag and that message's reasoning is never touched on
  * any later pass.
  *
- * Prefix-bound models (signed thinking bound to the request prefix: Fable 5.1,
- * Opus 5.5, Sonnet 5.5) get a cutoff that clears only a contiguous oldest
+ * Prefix-bound models (Claude 5.1 and later) get a cutoff that clears only a contiguous oldest
  * prefix; see `piPrefixBoundReasoningCutoff`.
  */
 export function piReasoningClearCutoff(args: {

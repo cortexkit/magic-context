@@ -302,8 +302,8 @@ function hasColdRequestCode(error: unknown): boolean {
 }
 
 /**
- * Classify Anthropic's thinking-prefix binding rejection (Claude Fable 5.1 and
- * Claude Opus 5.5). Only the stable phrase is matched; the surrounding prose
+ * Classify Anthropic's thinking-prefix binding rejection (Claude 5.1 and
+ * later). Only the stable phrase is matched; the surrounding prose
  * and SDK wrappers vary. The provider's 400 carries no message id, only
  * provider request-array paths, so the result never names a host message.
  * Source: https://platform.claude.com/docs/en/build-with-claude/preserved-thinking
@@ -338,48 +338,19 @@ export function detectLatestTurnThinkingMismatch(error: unknown): boolean {
     );
 }
 
-/**
- * Claude models whose signed thinking blocks Anthropic binds to the request
- * prefix, as `[family, major, minor]`. The source of truth is Anthropic's
- * preserved-thinking page
- * (https://platform.claude.com/docs/en/build-with-claude/preserved-thinking,
- * "Keeping the prefix unchanged": "On Claude 5.1 and later models, a thinking
- * block stays valid only while everything you sent before it is unchanged"),
- * plus each new model's own "What's new" page; add a row when a new Claude
- * model ships. Claude Fable 5.2 and Claude Mythos 5.2 enforce the check on
- * every account (https://platform.claude.com/docs/en/models/fable-5-2/whats-new-fable-5-2,
- * "Editing earlier turns invalidates thinking blocks on every account"), and
- * Claude Mythos 5.1 returns the 400 on every account on the Claude API.
- * Keep this list in sync with `is_prefix_bound_thinking_model` in
- * crates/mc-module/src/transform.rs.
- */
-export const PREFIX_BOUND_THINKING_MODELS: ReadonlyArray<readonly [string, number, number]> = [
-    ["fable", 5, 1],
-    ["fable", 5, 2],
-    ["mythos", 5, 1],
-    ["mythos", 5, 2],
-    ["opus", 5, 5],
-    ["sonnet", 5, 5],
-    ["haiku", 5, 5],
-];
-
-// One pattern built from the list: the family, then the version with `-`, `_`
-// or `.` between parts, bounded so `sonnet-5-50` or `notsonnet-5-5` never match.
-// The trailing boundary also accepts Vertex `@date` and Bedrock `:0` suffixes.
-const PREFIX_BOUND_THINKING_PATTERN = new RegExp(
-    `(?:^|[-_.:/])(?:${PREFIX_BOUND_THINKING_MODELS.map(
-        ([family, major, minor]) => `${family}[-_.]?${major}[-_.]${minor}`,
-    ).join("|")})(?:$|[-_.:/@])`,
-    "i",
-);
+// For major 5, require a nonzero, one- or two-digit minor so a native date
+// suffix doesn't look like a version. Major 6 and later qualify on their own,
+// except for eight-digit dates after the family in legacy version-first IDs.
+// Keep in sync with `is_prefix_bound_thinking_model` in transform.rs.
+const PREFIX_BOUND_THINKING_PATTERN =
+    /(?:^|[-_.:/])(?:fable|mythos|opus|sonnet|haiku)[-_.]?(?:5[-_.](?:[1-9][0-9]?|0[1-9])|[6-9]|[1-9][0-9]{1,6}|[1-9][0-9]{8,})(?:$|[-_.:/@])/i;
 
 /**
- * True for a model in PREFIX_BOUND_THINKING_MODELS on any route. Accounts
- * created on or after 2026-08-31 enforce the binding on the Claude API, Vertex
- * and Bedrock, and Fable 5.2 and Mythos 5.2 enforce it on every account, so
- * neither the provider nor the account's age is considered. Proactive stripping
- * runs only when a pass already rebuilds the cached prefix: a false positive
- * costs reasoning on those passes, a false negative risks a binding 400.
+ * Claude 5.1 and later bind signed thinking to the request prefix on any route.
+ * Match by version so new Claude releases don't have to wait for a plugin update.
+ * See https://platform.claude.com/docs/en/models/opus-5-6/migration-guide
+ * ("Editing earlier turns returns an error by default"). A false positive costs
+ * reasoning on passes that already rebuild; a false negative risks a binding 400.
  */
 export function isPrefixBoundThinkingModel(
     _providerID: string | null | undefined,
@@ -387,22 +358,6 @@ export function isPrefixBoundThinkingModel(
 ): boolean {
     if (!modelID) return false;
     return PREFIX_BOUND_THINKING_PATTERN.test(modelID);
-}
-
-/**
- * True only for canonical Anthropic Fable 5.1 model identifiers. Binding
- * recovery uses isPrefixBoundThinkingModel instead, which covers every
- * prefix-bound model and cloud route. The variant-cache policy uses this
- * narrower check to recognize Fable 5.1, whose cached prefix was measured to
- * survive effort changes. That is a separate fact from its signed thinking
- * being bound to the bytes before it.
- */
-export function isFable51ThinkingBindingModel(
-    providerID: string | null | undefined,
-    modelID: string | null | undefined,
-): boolean {
-    if (providerID?.toLowerCase() !== "anthropic" || !modelID) return false;
-    return /(?:^|[-_.])fable[-_.]?5[-_.]1(?:$|[-_.])/i.test(modelID);
 }
 
 // The colon in scheme:// belongs to the URL, not a field label.

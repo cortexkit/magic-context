@@ -270,8 +270,8 @@ export function createChatMessageHook(args: {
             input.variant !== undefined &&
             previousVariant !== input.variant
         ) {
-            // Variant changes alter cached thinking blocks on some models. Fable
-            // 5.1, GPT-6 Astra and Opus 5.5 carry effort outside the cached prefix, leaving
+            // Variant changes alter cached thinking blocks on some models. Claude 5.1
+            // and later and GPT-6 Astra carry effort outside the cached prefix, leaving
             // existing prompt bytes unchanged. Use both live IDs to decide; if either
             // is unknown, leave the cache unchanged rather than flushing speculatively.
             const liveModel = args.liveModelBySession.get(sessionId);

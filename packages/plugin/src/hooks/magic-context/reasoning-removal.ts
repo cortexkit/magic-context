@@ -146,7 +146,7 @@ function stripOpenRouterReasoningDetails(message: MessageLike): number {
  * content after removal, and removal actually takes its reasoning payload off
  * the wire on this route.
  *
- * Prefix-bound models (`prefixBound`: Fable 5.1, Opus 5.5, Sonnet 5.5, on any
+ * Prefix-bound models (`prefixBound`: Claude 5.1 and later, on any
  * route) select only a contiguous oldest prefix. Anthropic's preserved-thinking
  * page ("What counts as an edit") lists "Remove `thinking` blocks from the
  * start of the history, from the end, or all of them" as valid, but "Remove a

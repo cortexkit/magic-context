@@ -459,7 +459,7 @@ describe("Pi provider failure recovery", () => {
 	});
 });
 
-// Claude Fable 5.1, Opus 5.5 and Sonnet 5.5 bind each thinking block to every byte
+// Claude 5.1 and later bind each thinking block to every byte
 // served before it, so a busting pass removes every thinking block still on the
 // wire; later passes replay the removal byte-identically, and a defer pass never
 // starts one.
@@ -569,6 +569,7 @@ describe("Pi proactive strip of thinking on busting passes", () => {
 	});
 
 	for (const [provider, model] of [
+		["anthropic", "claude-opus-5-6"],
 		["google-vertex-anthropic", "claude-sonnet-5-5@20260930"],
 		["amazon-bedrock", "anthropic.claude-opus-5-5-v1:0"],
 		// Fable 5.2 and Mythos 5.1/5.2 bind thinking to the prefix like Fable 5.1.

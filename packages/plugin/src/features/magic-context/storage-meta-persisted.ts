@@ -2804,7 +2804,7 @@ export function removeStrippedPlaceholderId(
     return true;
 }
 
-// ── State for recovering from a thinking-prefix binding rejection (Fable 5.1, Opus 5.5) ──
+// ── State for recovering from a thinking-prefix binding rejection (Claude 5.1 and later) ──
 
 /**
  * Armed-flag value: the next live pass strips reasoning from every assistant

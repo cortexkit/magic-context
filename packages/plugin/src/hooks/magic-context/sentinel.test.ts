@@ -21,7 +21,20 @@ describe("variantChangeBustsProviderCache", () => {
             false,
         ],
         ["older Anthropic behavior remains busting", "anthropic", "claude-opus-4-1", true],
-        ["unlisted adjacent version still busts", "anthropic", "claude-mythos-5-21", true],
+        ["bare Opus 5 with a date still busts", "anthropic", "claude-opus-5-20270115", true],
+        [
+            "bare Sonnet 5 with a date still busts",
+            "google-vertex-anthropic",
+            "claude-sonnet-5@20270101",
+            true,
+        ],
+        [
+            "non-Claude Bedrock behavior remains busting",
+            "amazon-bedrock",
+            "amazon.nova-pro-v1:0",
+            true,
+        ],
+        ["custom Claude route still defers", "custom-anthropic", "claude-opus-5-20270115", false],
         ["unrelated OpenAI behavior remains non-busting", "openai", "gpt-5.6-sol", false],
         ["unknown identity remains non-busting", undefined, "gpt-6-astra", false],
     ] as const)("%s", (_label, providerID, modelID, expected) => {
@@ -29,6 +42,10 @@ describe("variantChangeBustsProviderCache", () => {
     });
 
     test.each([
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-mythos-5-21",
+        "claude-opus-6",
         "claude-sonnet-5-5",
         "claude-haiku-5-5",
         "claude-fable-5-2",

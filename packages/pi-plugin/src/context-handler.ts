@@ -10327,7 +10327,7 @@ interface RunPipelineArgs {
 		clearReasoningAge?: number;
 		nativeReasoningMayClear: boolean;
 		preserveReasoningToolArcs: boolean;
-		/** Model binds signed thinking to the request prefix (Fable 5.1, Opus 5.5, Sonnet 5.5). */
+		/** Model binds signed thinking to the request prefix (Claude 5.1 and later). */
 		prefixBound?: boolean;
 	};
 	/** True only when the active provider filters empty sentinel content safely. */
