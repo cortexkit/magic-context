@@ -269,3 +269,44 @@ test("LKG system replay distinguishes distinct host instances with equal JSON", 
     expect(targetA[1]).toBe(first);
     expect(targetB[1]).toBe(second);
 });
+
+test("LKG system replay does not share served systems containing host instances", () => {
+    class HostAsset {
+        constructor(readonly id: string) {}
+    }
+    const captured = slot();
+    const system = [{ type: "text", text: "host" }];
+    const asset = new HostAsset("same");
+    const served = [{ type: "text", text: "served" }, asset] as never;
+    const replay = new V2LkgSystemReplay();
+    replay.capture("a", captured, { system, checkpoint: null }, served, null);
+    replay.capture("b", captured, { system, checkpoint: null }, served, null);
+    expect(replay.stats().servedEntries).toBe(2);
+    const targetA: unknown[] = [];
+    const targetB: unknown[] = [];
+    replay.restore("a", captured, { system, checkpoint: null }, targetA as never);
+    replay.restore("b", captured, { system, checkpoint: null }, targetB as never);
+    expect(targetA[1]).toBe(asset);
+    expect(targetB[1]).toBe(asset);
+});
+
+test("LKG system replay preserves host instances in the checkpoint head", () => {
+    class HostAsset {
+        constructor(readonly id: string) {}
+    }
+    const captured = slot();
+    const system = [{ type: "text", text: "host" }];
+    const asset = new HostAsset("head");
+    const head = {
+        checkpoint: {
+            id: "cut",
+            role: "user",
+            content: [{ type: "text", text: "summary" }, asset],
+        } as never,
+        submitted: "submitted",
+    };
+    const replay = new V2LkgSystemReplay();
+    replay.capture("a", captured, { system, checkpoint: null }, system, head);
+    const restored = replay.restore("a", captured, { system, checkpoint: null }, []);
+    expect((restored?.head?.checkpoint.content as unknown[])[1]).toBe(asset);
+});

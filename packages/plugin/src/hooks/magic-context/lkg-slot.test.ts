@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import {
     beginLkgPass,
     captureSlot,
+    dropSlot,
     getInMemorySlot,
     getSlot,
     incrementalLkgContentDigests,
@@ -17,6 +18,7 @@ import {
     lkgSlotRejection,
     memoizedLkgContentDigestFromFields,
     noteEntry,
+    onSlotDrop,
     registerLkgPersistence,
     resetLkgSlotsForTest,
 } from "./lkg-slot";
@@ -191,5 +193,31 @@ describe("incremental LKG content digests", () => {
             fullOriginal.slice(0, prefix.length),
         );
         expect(incremental.digests[prefix.length]).not.toBe(fullOriginal[prefix.length]);
+    });
+});
+
+describe("LKG slot drop listeners", () => {
+    it("notifies and unregisters listeners", () => {
+        resetLkgSlotsForTest();
+        const seen: Array<{ sessionId: string; reason?: string }> = [];
+        const unregister = onSlotDrop((sessionId, reason) => seen.push({ sessionId, reason }));
+        dropSlot("ses-listener", "test-drop");
+        expect(seen).toEqual([{ sessionId: "ses-listener", reason: "test-drop" }]);
+        unregister();
+        dropSlot("ses-listener", "test-drop-again");
+        expect(seen).toHaveLength(1);
+    });
+
+    it("isolates listener failures and still notifies later listeners", () => {
+        resetLkgSlotsForTest();
+        const seen: string[] = [];
+        const unregisterBroken = onSlotDrop(() => {
+            throw new Error("listener failed");
+        });
+        const unregisterGood = onSlotDrop((sessionId) => seen.push(sessionId));
+        expect(() => dropSlot("ses-listener", "test-drop")).not.toThrow();
+        expect(seen).toEqual(["ses-listener"]);
+        unregisterBroken();
+        unregisterGood();
     });
 });

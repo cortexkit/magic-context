@@ -171,7 +171,7 @@ export function isHostInstance(value: unknown): value is object {
     return prototype !== Object.prototype && prototype !== null;
 }
 
-function containsHostInstance(value: unknown): boolean {
+export function containsHostInstance(value: unknown): boolean {
     if (isHostInstance(value)) return true;
     if (Array.isArray(value)) return value.some(containsHostInstance);
     if (value && typeof value === "object") return Object.values(value).some(containsHostInstance);

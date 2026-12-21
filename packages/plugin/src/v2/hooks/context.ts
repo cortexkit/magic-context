@@ -132,7 +132,7 @@ import {
     noteLkgProviderResponse,
 } from "../../hooks/magic-context/lkg-measured-request";
 import { lkgReplayLimit, measureLkgReplay } from "../../hooks/magic-context/lkg-replay-fit";
-import { dropSlot, getSlot } from "../../hooks/magic-context/lkg-slot";
+import { dropSlot, getSlot, onSlotDrop } from "../../hooks/magic-context/lkg-slot";
 import { createModuleToolBackends } from "../../hooks/magic-context/module-tool-backends";
 import { resolveOpenCodeProtectedTailBoundary } from "../../hooks/magic-context/protected-tail-boundary";
 import {
@@ -1242,6 +1242,7 @@ const contextDisposalOrder = [
     "transform",
     "tools",
     "deletedSessions",
+    "slotDrop",
     "dream",
     "maintenance",
     "embeddings",
@@ -2253,6 +2254,8 @@ async function setupContext(
           })
         : undefined;
     const lkgSystems = new V2LkgSystemReplay();
+    const unregisterSlotDrop = onSlotDrop((sessionID) => lkgSystems.forget(sessionID));
+    cleanup.slotDrop = () => unregisterSlotDrop();
     let transform: ReturnType<typeof createTransform> | undefined;
     cleanup.lastGood = () => transform?.disposeLastGood();
     cleanup.transform = () => transform?.disposeRust();
@@ -2928,7 +2931,6 @@ async function setupContext(
                                 lastHeuristicsTurnId.delete(sessionID);
                                 restoredRows.forget(sessionID);
                                 generateReplay.forget(sessionID);
-                                lkgSystems.forget(sessionID);
                                 dropSlot(sessionID, "session_deleted");
                                 systemPromptRefreshSessions.delete(sessionID);
                                 systemPrompt?.clearSession(sessionID);
@@ -3229,7 +3231,6 @@ async function setupContext(
                         if (manualHistory) {
                             dropSlot(draft.sessionID, "manual host compaction");
                             generateReplay.forget(draft.sessionID);
-                            lkgSystems.forget(draft.sessionID);
                             restoredRows.forget(draft.sessionID);
                             historyRefreshSessions.add(draft.sessionID);
                             // The next pass rides only on proof that this
@@ -5517,7 +5518,10 @@ async function setupContext(
             }
         },
         storageDir,
-        getDebugMemoryHolders: () => ({ generateReplay: generateReplay.stats() }),
+        getDebugMemoryHolders: () => ({
+            generateReplay: generateReplay.stats(),
+            lkgSystemReplay: lkgSystems.stats(),
+        }),
     });
     // The v2 TUI reaches manual dreaming through RPC because this host has no
     // command-template path. The run continues in the background and reports its

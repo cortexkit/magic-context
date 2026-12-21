@@ -1228,6 +1228,12 @@ interface RuntimeDebugMemoryHolders {
         totalBytes: number;
         sessions: Array<{ sessionId: string; bytes: number }>;
     };
+    /** OpenCode 2's LKG system replay entries and shared served systems. */
+    lkgSystemReplay?: {
+        totalBytes: number;
+        servedEntries: number;
+        sessions: Array<{ sessionId: string; bytes: number }>;
+    };
 }
 
 const EMPTY_TAGGER_HEAP_STATS = {
@@ -1260,6 +1266,11 @@ export function buildDebugMemoryUsage(
     const tagger = runtimeHolders.taggerCache ?? EMPTY_TAGGER_HEAP_STATS;
     const wire = runtimeHolders.wireCache ?? EMPTY_WIRE_HEAP_STATS;
     const replay = runtimeHolders.generateReplay ?? { totalBytes: 0, sessions: [] };
+    const lkgReplay = runtimeHolders.lkgSystemReplay ?? {
+        totalBytes: 0,
+        servedEntries: 0,
+        sessions: [],
+    };
 
     const messageIndexQueue = getMessageIndexQueueHeapStats();
     const sessions = new Map<string, DebugMemoryHolders["sessions"][number]>();
@@ -1276,6 +1287,7 @@ export function buildDebugMemoryUsage(
                 wireContentSnapshots: 0,
                 wireEstimatedBytes: 0,
                 generateReplayBytes: 0,
+                lkgSystemReplayBytes: 0,
             };
             sessions.set(sessionId, current);
         }
@@ -1296,6 +1308,8 @@ export function buildDebugMemoryUsage(
     }
     for (const entry of replay.sessions)
         session(entry.sessionId).generateReplayBytes += entry.bytes;
+    for (const entry of lkgReplay.sessions)
+        session(entry.sessionId).lkgSystemReplayBytes += entry.bytes;
 
     return {
         pid: process.pid,
@@ -1333,6 +1347,11 @@ export function buildDebugMemoryUsage(
             generateReplay: {
                 sessionCount: replay.sessions.length,
                 estimatedBytes: replay.totalBytes,
+            },
+            lkgSystemReplay: {
+                sessionCount: lkgReplay.sessions.length,
+                servedEntries: lkgReplay.servedEntries,
+                estimatedBytes: lkgReplay.totalBytes,
             },
             messageIndexQueue,
             sessions: [...sessions.values()].sort((a, b) => a.sessionId.localeCompare(b.sessionId)),

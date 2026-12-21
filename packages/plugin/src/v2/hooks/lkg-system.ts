@@ -3,6 +3,7 @@ import type { LkgSlot } from "../../hooks/magic-context/lkg-slot";
 import {
     clonePreservingInstances,
     clonePreservingInstancesMeasured,
+    containsHostInstance,
     isHostInstance,
 } from "./payload";
 import type { SessionContext, V2Message } from "./types";
@@ -165,6 +166,7 @@ export class V2LkgSystemReplay {
     /** Content-addressed served systems, kept alive by session references. */
     private readonly served = new Map<string, SharedSystem>();
     private totalBytes = 0;
+    private nextPrivateServedKey = 1;
 
     constructor(limits: V2LkgSystemReplayLimits = DEFAULT_LIMITS) {
         if (!Number.isSafeInteger(limits.maxEntries) || limits.maxEntries < 1)
@@ -188,7 +190,9 @@ export class V2LkgSystemReplay {
         this.removeSession(sessionId);
         const slotDigest = identity(slot);
         const inputDigest = hostInputDigest(input);
-        const servedDigest = digestJson(served);
+        const servedDigest = containsHostInstance(served)
+            ? `private:${this.nextPrivateServedKey++}`
+            : digestJson(served);
         const headClone = head ? clonePreservingInstancesMeasured(head) : undefined;
         const entryBytes = (headClone?.bytes ?? 0) + SESSION_ENTRY_BYTES;
         let shared = this.served.get(servedDigest);
@@ -211,11 +215,13 @@ export class V2LkgSystemReplay {
         };
         this.sessions.set(sessionId, entry);
         this.totalBytes += entryBytes;
-        while (
-            this.sessions.size > this.limits.maxEntries ||
-            this.totalBytes > this.limits.totalMaxBytes
-        ) {
-            if (!this.evictOldest()) break;
+        for (const oldest of this.sessions.keys()) {
+            if (
+                this.sessions.size <= this.limits.maxEntries &&
+                this.totalBytes <= this.limits.totalMaxBytes
+            )
+                break;
+            this.removeSession(oldest);
         }
     }
 
@@ -255,7 +261,8 @@ export class V2LkgSystemReplay {
         this.removeSession(sessionId);
     }
 
-    /** Kept sessions and estimated bytes, for tests. */
+    /** Kept sessions and estimated bytes, for tests. Per-session bytes include
+     * referenced shared systems, so they can sum above totalBytes. */
     stats(): {
         entries: number;
         servedEntries: number;
@@ -268,7 +275,7 @@ export class V2LkgSystemReplay {
             totalBytes: this.totalBytes,
             sessions: [...this.sessions].map(([sessionId, entry]) => ({
                 sessionId,
-                bytes: entry.bytes,
+                bytes: entry.bytes + (this.served.get(entry.servedDigest)?.bytes ?? 0),
             })),
         };
     }
@@ -284,13 +291,6 @@ export class V2LkgSystemReplay {
         if (shared.refs > 0) return;
         this.served.delete(entry.servedDigest);
         this.totalBytes -= shared.bytes;
-    }
-
-    private evictOldest(): boolean {
-        const oldest = this.sessions.keys().next().value;
-        if (oldest === undefined) return false;
-        this.removeSession(oldest);
-        return true;
     }
 
     private touch(sessionId: string, entry: SessionReplayEntry): void {
