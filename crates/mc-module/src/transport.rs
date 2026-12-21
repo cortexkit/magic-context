@@ -6233,6 +6233,7 @@ mod manifest_tests {
             consumers[0],
             serde_json::json!({
                 "name": "magic-context.summary",
+                "title": "Chat summaries",
                 "iq": 40,
                 "placement": "caller_runner",
                 "tools": "none",
@@ -6240,8 +6241,12 @@ mod manifest_tests {
                 "priority": "blocking",
             })
         );
+        assert_eq!(
+            consumers[1],
+            serde_json::json!({"name": "magic-context.dream", "title": "Nightly memory"})
+        );
         // One consumer per dreamer task kind, placed wherever routing picks.
-        let dream: Vec<&str> = consumers[1..]
+        let dream: Vec<&str> = consumers[2..]
             .iter()
             .map(|consumer| consumer["name"].as_str().unwrap())
             .collect();
@@ -6254,11 +6259,12 @@ mod manifest_tests {
             .map(|demand| crate::routing::dream_consumer(demand.kind))
             .collect();
         assert_eq!(dream, kinds);
-        assert!(consumers[1..]
+        assert_eq!(consumers.last().unwrap()["title"], "Memory lab");
+        assert!(consumers[2..]
             .iter()
             .all(|consumer| consumer.get("placement").is_none()));
         // Dreamer work yields a free model slot to anything more urgent.
-        assert!(consumers[1..]
+        assert!(consumers[2..]
             .iter()
             .all(|consumer| consumer["priority"] == "background"));
         // No consumer states an output cap (see `routing::consumer_declarations`).
@@ -6273,6 +6279,7 @@ mod manifest_tests {
             verify,
             &serde_json::json!({
                 "name": "magic-context.dream.verify",
+                "title": "Memory verification",
                 "iq": 60,
                 "tools": "required",
                 "context_window": 200000,
@@ -6281,21 +6288,50 @@ mod manifest_tests {
         );
         let parsed: cortexkit_role_routing::declarations::ConsumerDeclarations =
             serde_json::from_value(slot.clone()).unwrap();
-        use cortexkit_role_routing::capabilities::{CONSUMER_DECLARATIONS, CONSUMER_PRIORITY};
+        use cortexkit_role_routing::capabilities::{
+            CONSUMER_DECLARATIONS, CONSUMER_PRIORITY, CONSUMER_TITLES,
+        };
         parsed
-            .validate_serving(&[CONSUMER_DECLARATIONS, CONSUMER_PRIORITY])
+            .validate_serving(&[CONSUMER_DECLARATIONS, CONSUMER_PRIORITY, CONSUMER_TITLES])
             .unwrap();
         // A router that doesn't serve priorities rejects the whole slot by
         // the member's name; this is why ck-mc needs a router advertising
         // `consumer_priority`.
         assert_eq!(
-            parsed.validate_serving(&[CONSUMER_DECLARATIONS]),
+            parsed.validate_serving(&[CONSUMER_DECLARATIONS, CONSUMER_TITLES]),
             Err(
                 cortexkit_role_routing::declarations::DeclarationError::UnknownMember {
                     field: "consumers[0].priority".into()
                 }
             )
         );
+    }
+
+    #[test]
+    fn nightly_routing_titles_match_the_settings_schema() {
+        let schema: serde_json::Value =
+            serde_json::from_str(crate::config::SETTINGS_SCHEMA_JSON).unwrap();
+        let settings = schema
+            .pointer("/properties/dreamer/properties/tasks/properties")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let manifest = serde_json::to_value(super::manifest("magic-context")).unwrap();
+        let consumers = manifest["role_declarations"]["routing/v1"]["consumers"]
+            .as_array()
+            .unwrap();
+        for (kind, task) in settings {
+            let name = format!("magic-context.dream.{kind}");
+            let consumer = consumers
+                .iter()
+                .find(|consumer| consumer["name"] == name)
+                .unwrap_or_else(|| panic!("missing routing declaration for {name}"));
+            assert_eq!(
+                consumer["title"].as_str(),
+                Some(task["title"].as_str().unwrap()),
+                "{name}"
+            );
+        }
     }
 
     /// Core and runners find ck-mc by these claims in the daemon's module
