@@ -1834,15 +1834,22 @@ async fn a_part_named_by_our_own_check_costs_the_pass_only_that_part() {
         value: serde_json::json!("shorter"),
         expect: part.digest.clone(),
     };
+    let drops = queued_refusal_parts()
+        .into_iter()
+        .map(|(mid, part)| EditOp::Drop {
+            mid,
+            part: Some(part),
+        });
+    let ops: Vec<_> = drops.chain([unfit]).collect();
     let covered: Vec<_> = queued_refusal_parts()
         .into_iter()
         .chain([at_fault.clone()])
         .collect();
-    assert!(session.seal(vec![unfit.clone()], &covered).is_none());
+    assert!(session.seal(ops.clone(), &covered).is_none());
     assert_eq!(session.queued, queued_refusal_parts());
     assert_eq!(session.failed_parts, [at_fault].into());
 
-    assert!(session.seal(vec![unfit], &covered).is_none());
+    assert!(session.seal(ops, &covered).is_none());
     assert!(session.queued.is_empty());
     assert_eq!(session.failed_parts, covered.into_iter().collect());
 }
