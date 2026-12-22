@@ -12,6 +12,120 @@ fn stored_summary(
         VALUES (?1,'mock',?2,?2,?3,?4,?5,?6,1)", params![session,start,end,title,tiers.0,tiers.1]).unwrap();
 }
 
+#[tokio::test]
+async fn history_shown_opens_only_the_listed_citations_and_origins() {
+    for sessions in [vec!["session-p"], vec!["session-p2", "session-p"]] {
+        let fixture = Fixture::new();
+        let conn = fixture.open_frozen();
+        stored_summary(
+            &conn,
+            "session-p",
+            5,
+            8,
+            "Later record",
+            ("A different conclusion.", ""),
+        );
+        stored_summary(
+            &conn,
+            "session-p",
+            9,
+            12,
+            "Unread record",
+            ("Not in the supplied text.", ""),
+        );
+        conn.execute("UPDATE memories SET source_session_id='session-p', source_ordinals_json='[[1,4]]' WHERE id=7", []).unwrap();
+        drop(conn);
+
+        let label = if sessions.len() == 1 { "" } else { "s2:" };
+        let listed = format!("{label}5-8");
+        let unlisted = format!("{label}9-12");
+        let mut spec = fixture.spec_value();
+        spec["history_sessions"] = json!(sessions);
+        spec["history_shown"] = json!([format!("{label}01-04"), listed]);
+        spec["tools"] = json!(["submit"]);
+        let lab = Arc::new(Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap());
+
+        let cite = |reference: &str| {
+            let mut item = verdict(2, "Current history supports the memory.");
+            item["evidence"] =
+                json!([{"kind":"history","ref":reference,"shows":"A later decision."}]);
+            json!({"verdicts":[item]})
+        };
+        let error = lab
+            .clone()
+            .tool("submit", cite(&unlisted))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains(&format!(
+                "you cited history ref {unlisted} but did not open it"
+            )),
+            "{error}"
+        );
+        lab.clone().tool("submit", cite(&listed)).await.unwrap();
+        for action in ["rewrite", "retire"] {
+            let mut item = removal(7, action);
+            reasoning(&mut item);
+            if action == "rewrite" {
+                item["new_text"] = json!("What the project does now.");
+            }
+            lab.clone()
+                .tool("submit", json!({"verdicts":[item]}))
+                .await
+                .unwrap();
+            assert_eq!(fixture.output("verdicts.json")[0]["verdict"], action);
+        }
+    }
+}
+
+#[tokio::test]
+async fn history_shown_empty_or_absent_leaves_the_origin_unopened() {
+    for explicit in [false, true] {
+        let fixture = Fixture::new();
+        let conn = fixture.open_frozen();
+        conn.execute("UPDATE memories SET source_session_id='session-p', source_ordinals_json='[[1,4]]' WHERE id=7", []).unwrap();
+        drop(conn);
+        let mut spec = fixture.spec_value();
+        spec["history_sessions"] = json!(["session-p"]);
+        if explicit {
+            spec["history_shown"] = json!([]);
+        }
+        let lab = Arc::new(Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap());
+        let mut item = removal(7, "retire");
+        reasoning(&mut item);
+        let error = lab
+            .tool("submit", json!({"verdicts":[item]}))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("read this memory's origin summary (1-4) with history_read"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn history_shown_rejects_bad_references_when_loading_the_spec() {
+    for reference in ["s1:99-100", "s9:1-4", "s1:12", "1-4", "history:s1:1-4"] {
+        let fixture = Fixture::new();
+        let mut spec = fixture.spec_value();
+        spec["history_sessions"] = json!(["session-p", "session-p2"]);
+        spec["history_shown"] = json!(["s1:1-4", reference]);
+        let Err(error) = fixture.start(&spec).await else {
+            panic!("accepted history_shown reference {reference:?}");
+        };
+        assert!(
+            error.contains("history_shown ref must name a stored summary")
+                && error.contains(reference),
+            "{error}"
+        );
+        assert!(
+            !fixture.out.exists(),
+            "invalid spec reserved an output directory"
+        );
+    }
+}
+
 #[test]
 fn history_search_fuses_words_and_meaning_without_hiding_the_persons_message() {
     use crate::search::{lab::History, sources::Semantic};

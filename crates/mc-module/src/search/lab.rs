@@ -1534,6 +1534,32 @@ impl HistoryScope {
         self.resolve_citation(conn, project, bare, invalid)
     }
 
+    pub(crate) fn shown_summaries(
+        conn: &Connection,
+        project: &str,
+        selected: Option<&[String]>,
+        references: &[String],
+    ) -> Result<BTreeSet<String>, String> {
+        let scope = Self::load(conn, project, selected, false)?;
+        references
+            .iter()
+            .map(|reference| {
+                let invalid = || {
+                    format!(
+                        "history_shown ref must name a stored summary as {}{}; got {reference:?}",
+                        scope.reference_form(),
+                        scope.label_error()
+                    )
+                };
+                let Some((session, Position::Summary(start, end))) = scope.parse_ref(reference)
+                else {
+                    return Err(invalid());
+                };
+                scope.resolve_summary(conn, project, session, (start, end), invalid)
+            })
+            .collect()
+    }
+
     fn resolve_citation(
         &self,
         conn: &Connection,
@@ -1553,6 +1579,17 @@ impl HistoryScope {
                 return self.reference(session, number).ok_or_else(invalid);
             }
         };
+        self.resolve_summary(conn, project, session, (start, end), invalid)
+    }
+
+    fn resolve_summary(
+        &self,
+        conn: &Connection,
+        project: &str,
+        session: &str,
+        (start, end): (i64, i64),
+        invalid: impl Fn() -> String,
+    ) -> Result<String, String> {
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM compartments c
              JOIN session_projects p ON p.session_id=c.session_id AND p.harness=c.harness

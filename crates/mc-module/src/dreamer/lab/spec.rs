@@ -36,6 +36,9 @@ pub(super) struct Spec {
     /// by judged memory id. Requires `twins`, which may be empty.
     pub findings: Option<BTreeMap<i64, Vec<Finding>>>,
     pub history_sessions: Option<Vec<String>>,
+    /// Full summaries already included in the run's documents.
+    #[serde(default)]
+    pub history_shown: Vec<String>,
     #[serde(default = "default_history_excerpt_chars")]
     pub history_excerpt_chars: usize,
     pub persona_dir: PathBuf,

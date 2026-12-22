@@ -262,6 +262,7 @@ pub(crate) struct Start {
     spec: Spec,
     live: PathBuf,
     related: frozen::Related,
+    history_shown: BTreeSet<String>,
     prior_facts: Vec<facts::Fact>,
     earlier: Option<BTreeMap<i64, verdicts::Verdict>>,
     selection: Option<second_look::Selection>,
@@ -289,6 +290,19 @@ impl Start {
                 .map(|look| second_look::load(&look.verdicts_from, &spec.root, &live))
                 .transpose()?;
             let related = frozen::Related::load(&spec, deadline.into())?;
+            let history_shown = if spec.history_shown.is_empty() {
+                BTreeSet::new()
+            } else {
+                let mut store = frozen::open(&spec.store)?;
+                frozen::search_until(&mut store, deadline.into(), VALIDATION_TIMEOUT, |conn| {
+                    HistoryScope::shown_summaries(
+                        conn,
+                        &spec.project,
+                        spec.history_sessions.as_deref(),
+                        &spec.history_shown,
+                    )
+                })?
+            };
             if tokio::time::Instant::now() >= deadline {
                 return Err(VALIDATION_TIMEOUT.into());
             }
@@ -298,6 +312,7 @@ impl Start {
                 spec,
                 live,
                 related,
+                history_shown,
                 prior_facts,
                 earlier,
                 selection: None,
@@ -490,6 +505,7 @@ impl Lab {
             mut spec,
             live,
             related,
+            history_shown,
             prior_facts,
             earlier,
             selection,
@@ -536,7 +552,10 @@ impl Lab {
             persona,
             store: Mutex::new(store),
             history,
-            history_record: Mutex::default(),
+            history_record: Mutex::new(history_record::Record {
+                opened: history_shown,
+                ..history_record::Record::default()
+            }),
             person_snapshot: tokio::sync::OnceCell::new(),
             embedding,
             ranking: ranking::Runtime::default(),
