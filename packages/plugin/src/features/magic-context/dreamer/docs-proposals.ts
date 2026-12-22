@@ -61,6 +61,11 @@ function git(
         windowsHide: true,
         cwd: projectDir,
         encoding: "utf8",
+        // Capture stderr instead of inheriting it: a probe such as
+        // `rev-parse --show-toplevel` outside a repository must not print
+        // `fatal: not a git repository` into the terminal/editor. The diagnostic
+        // stays on the thrown error for callers that need it.
+        stdio: "pipe",
         timeout: 10000,
         maxBuffer: 2_000_000,
         ...options,
@@ -328,7 +333,15 @@ function diff(name: string, before: string, after: string): string {
             return execFileSync(
                 "git",
                 ["diff", "--no-index", "--", join(dir, "before"), join(dir, "after")],
-                { windowsHide: true, encoding: "utf8" },
+                {
+                    windowsHide: true,
+                    encoding: "utf8",
+                    // `git diff --no-index` exits 1 when the files differ (the normal
+                    // case) and may still emit diagnostics to stderr (e.g. a
+                    // line-ending warning on Windows). Capture stderr so it is not
+                    // inherited into the terminal/editor; stdout is read below.
+                    stdio: "pipe",
+                },
             );
         } catch (error) {
             return (
