@@ -120,11 +120,12 @@ function toolResultText(content: readonly unknown[]): string {
  * Tool-call id prefixes Oh My Pi gives the calls a script makes (eval JS and
  * Python cells, the browser and computer tools). Source: `callSessionTool` in
  * Oh My Pi's `eval/js/tool-bridge.ts`, which names registry calls
- * `js-<tool>-<uuid>` and prelude calls `prelude-<name>-<uuid>`. Oh My Pi's
- * `tool_result` event carries no parent id, so the prefix is the only signal.
- * If a later Oh My Pi renames them, nested results are treated as model-facing
- * again (the reminder lands in the script's data), which never silences a
- * reminder. `nested-tool-result-pi.test.ts` checks every pinned version.
+ * `js-<tool>-<uuid>` and prelude calls `prelude-<name>-<uuid>`. Up to 18.22.0
+ * its `tool_result` event carries no parent id, so the prefix is the only
+ * signal; 19.8.8 also sends `parentToolCallId`. If a version without the parent
+ * id used other names, nested results would be treated as model-facing again
+ * (the reminder lands in the script's data), which never silences a reminder.
+ * `nested-tool-result-pi.test.ts` checks every pinned version.
  */
 export const OMP_NESTED_TOOL_CALL_ID_PREFIXES = ["js-", "prelude-"] as const;
 
@@ -134,7 +135,8 @@ export const OMP_NESTED_TOOL_CALL_ID_PREFIXES = ["js-", "prelude-"] as const;
  * issued. Such a result goes back to the script, never to the model, so a
  * reminder appended to it would be used up without reaching the model and
  * would change what the script receives. Pi marks these calls with
- * `parentToolCallId`; Oh My Pi only with the id prefixes above.
+ * `parentToolCallId`, and so does Oh My Pi 19.8.8; older Oh My Pi versions have
+ * only the id prefixes above.
  */
 export function isNestedPiToolResult(
 	event: { toolCallId?: unknown; parentToolCallId?: unknown },

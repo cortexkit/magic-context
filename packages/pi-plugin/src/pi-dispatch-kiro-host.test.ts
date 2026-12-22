@@ -58,6 +58,24 @@ const png = {
 	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
 };
 
+const video = {
+	type: "video",
+	videoId: "clip",
+	preview: png,
+};
+const audio = { type: "audio", mimeType: "audio/wav", data: "UklGRg==" };
+const CONTINUATION = "Please proceed with the task.";
+const IMAGE_FILLER = "(image omitted from history)";
+const shell = (timestamp: number, extra: Message = {}): Message => ({
+	role: "bashExecution",
+	command: "ls",
+	output: "a",
+	exitCode: 0,
+	cancelled: false,
+	timestamp,
+	...extra,
+});
+
 const HEAD =
 	"<session-history>\n## 1-4 Earlier work\nBuilt the parser.\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n</session-history>";
 const DELTA =
@@ -78,6 +96,23 @@ const parallel = () => [
 	result("call_c", "body c", 7),
 	result("call_a", "body a", 8),
 	result("call_b", "body b", 9, { isError: true }),
+];
+/** History entry 4 holds only a tool result and a message that is an image. */
+const imageBesideResult = () => [
+	...second(),
+	assistant([call("call_a")], 6),
+	result("call_a", "body", 7),
+	user([png], 8),
+	assistant([text("Seen.")], 9),
+	user("§5§ go on", 10),
+];
+/** History entry 4 holds only a tool result, which is an image. */
+const imageInResult = () => [
+	...second(),
+	assistant([call("call_a")], 6),
+	result("call_a", [png], 7),
+	assistant([text("Seen.")], 8),
+	user("§5§ go on", 9),
 ];
 const tools = [
 	{
@@ -103,6 +138,18 @@ const history = (payload: KiroPayload) =>
 	payload.conversationState.history ?? [];
 const current = (payload: KiroPayload) =>
 	payload.conversationState.currentMessage.userInputMessage;
+/** The converted messages with every image as the note `value`. */
+const imagesAs = (value: string) => (messages: Message[]) =>
+	messages.map((message) =>
+		Array.isArray(message.content)
+			? {
+					...message,
+					content: (message.content as Message[]).map((part) =>
+						part.type === "image" ? text(value) : part,
+					),
+				}
+			: message,
+	);
 
 for (const host of kiroHosts) {
 	const accepts = (
@@ -240,6 +287,101 @@ for (const host of kiroHosts) {
 						),
 					})),
 			},
+		);
+		accepts(
+			"a tool-result image the host replaced with a note in that result",
+			() => [
+				...second(),
+				assistant([call("call_a")], 6),
+				result("call_a", [text("shot:"), png], 7),
+				user("§3§ and now?", 8),
+			],
+			(payload) => {
+				expect(current(payload).images).toBeUndefined();
+				expect(current(payload).content).not.toContain("omitted");
+				expect(
+					JSON.stringify(current(payload).userInputMessageContext.toolResults),
+				).toContain("[image omitted: ");
+			},
+			{ converted: imagesAs("[image omitted: provider image limit]") },
+		);
+		accepts(
+			"the filler of a current message that is only an image",
+			() => [...second(), assistant([text("Where?")], 6), user([png], 7)],
+			(payload) => {
+				expect(current(payload).content).toBe(CONTINUATION);
+				expect(current(payload).images).toHaveLength(1);
+			},
+		);
+		accepts(
+			"the filler of a request that ends with an answer",
+			() => [...second(), assistant([text("Done.")], 6)],
+			(payload) => expect(current(payload).content).toBe(CONTINUATION),
+		);
+		accepts(
+			"the image filler beside a tool result",
+			imageBesideResult,
+			(payload) =>
+				expect(history(payload)[4].userInputMessage.content).toBe(IMAGE_FILLER),
+		);
+		accepts(
+			"a historical tool-result image, which has its filler in the result",
+			imageInResult,
+			(payload) => {
+				expect(history(payload)[4].userInputMessage.content).toBe("");
+				expect(JSON.stringify(history(payload)[4])).toContain(IMAGE_FILLER);
+			},
+		);
+		accepts(
+			"a historical image next to text that is only whitespace",
+			() => {
+				const messages = imageBesideResult();
+				messages[7] = user([text(" "), png], 8);
+				return messages;
+			},
+			(payload) =>
+				expect(history(payload)[4].userInputMessage.content.trim()).toBe(""),
+		);
+		accepts(
+			"video previews and audio in a message and in a tool result",
+			() => [
+				...second(),
+				assistant([call("call_a")], 6),
+				result("call_a", [text("clip"), video], 7),
+				user([text("§3§ compare"), video, audio], 8),
+			],
+			(payload) => {
+				const sent = host.version !== "18.22.2";
+				expect(current(payload).images?.length).toBe(sent ? 2 : undefined);
+				expect(current(payload).content.includes("[audio omitted: ")).toBe(
+					sent,
+				);
+			},
+		);
+		accepts(
+			"shell rows with their notes, in front of a dropped message",
+			() => [
+				...first(),
+				shell(4, { exitCode: 3 }),
+				user("[dropped §2§]", 5),
+				shell(6, { exitCode: undefined, cancelled: true }),
+				user("[dropped §3§]", 7),
+				shell(8, {
+					meta: { artifactError: "write" },
+				}),
+				user("[dropped §4§]", 9),
+				{
+					role: "pythonExecution",
+					code: "1/0",
+					output: "",
+					exitCode: 1,
+					cancelled: false,
+					timestamp: 10,
+				},
+				user("[dropped §5§]", 11),
+			],
+			(payload) =>
+				expect(current(payload).content).toContain("[Full output was not"),
 		);
 		accepts(
 			"two user messages in a row",
@@ -703,6 +845,199 @@ for (const host of kiroHosts) {
 			},
 			"comparison=images; Kiro images: expected=0 actual=1",
 		);
+		refuses(
+			"an image that disappeared without a note",
+			() => [...second(), user([text("§3§ look"), png], 6)],
+			{
+				payload: (payload) => {
+					expect(current(payload).images).toHaveLength(1);
+					delete current(payload).images;
+				},
+			},
+			"comparison=images; Kiro images: expected=1 actual=0",
+		);
+		refuses(
+			"one of two images that disappeared without a note",
+			() => [
+				...second(),
+				assistant([call("call_a")], 6),
+				result("call_a", [png], 7),
+				user([text("§3§ look"), png], 8),
+			],
+			{ payload: (payload) => current(payload).images.pop() },
+			"comparison=images; Kiro images: expected=2 actual=1",
+		);
+		const appended =
+			(entry: (payload: KiroPayload) => { content: string }, value: string) =>
+			(payload: KiroPayload) => {
+				const target = entry(payload);
+				target.content = target.content
+					? `${target.content}\n\n${value}`
+					: value;
+			};
+		const entry4 = (payload: KiroPayload) =>
+			history(payload)[4].userInputMessage;
+		refuses(
+			"the converter's filler behind a prepared text",
+			second,
+			{ payload: appended(current, CONTINUATION) },
+			"comparison=content; Kiro user text: unexplained text",
+		);
+		refuses(
+			"the filler behind a prepared text beside tool results",
+			() => [...parallel(), user("§6§ and now?", 10)],
+			{ payload: appended(current, CONTINUATION) },
+			"comparison=content; Kiro user text: unexplained text",
+		);
+		refuses(
+			"the filler in an entry that has only tool results",
+			parallel,
+			{ payload: appended(current, CONTINUATION) },
+			"comparison=content; Kiro user text: unexplained text",
+		);
+		refuses(
+			"the image filler behind a prepared text",
+			() => {
+				const messages = imageBesideResult();
+				messages[7] = user([text("§4§ look"), png], 8);
+				return messages;
+			},
+			{ payload: appended(entry4, IMAGE_FILLER) },
+			"comparison=content; Kiro user text: unexplained text",
+		);
+		refuses(
+			"the image filler where only a tool result had an image",
+			imageInResult,
+			{ payload: appended(entry4, IMAGE_FILLER) },
+			"comparison=content; Kiro user text: unexplained text",
+		);
+		refuses(
+			"a historical message that is an image, lost beside a tool result",
+			imageBesideResult,
+			{ messages: (messages) => messages.filter((m) => m.timestamp !== 8) },
+			"comparison=content; Kiro user text: missing host row",
+		);
+		refuses(
+			"a foreign message in brackets behind a shell row",
+			() => [...second(), shell(6), user("§4§ go on", 8)],
+			{
+				messages: (messages) => [
+					...messages.slice(0, -1),
+					user("[an intruder paragraph]", 7),
+					...messages.slice(-1),
+				],
+			},
+			"comparison=content; Kiro user text: unexplained text",
+		);
+		const reminder = {
+			role: "developer",
+			content: "<system-reminder>\nIt is Friday.\n</system-reminder>",
+			timestamp: 5,
+		};
+		refuses(
+			"a foreign message between two host reminders",
+			() => [...second(), user("§3§ also the docs", 6)],
+			{
+				converted: (messages) => [
+					...messages.slice(0, -1),
+					reminder,
+					user("an intruder paragraph", 5),
+					reminder,
+					...messages.slice(-1),
+				],
+			},
+			"comparison=content; Kiro user text",
+		);
+		for (const [name, message] of [
+			["branch summary", { role: "branchSummary", summary: "x", fromId: "a" }],
+			["compaction summary", { role: "compactionSummary", summary: "x" }],
+			[
+				"file mention",
+				{ role: "fileMention", files: [{ path: "a.md", content: "x" }] },
+			],
+			["stale result", result("call_gone", "late output", 6)],
+			["shell row", shell(6)],
+		] as const)
+			refuses(
+				`a lost ${name}`,
+				() => [...second(), { ...message, timestamp: 6 }, user("§4§ go on", 7)],
+				{ messages: (messages) => messages.filter((m) => m.timestamp !== 6) },
+				"comparison=content; Kiro user text: missing",
+			);
+		if (host.version !== "18.22.2")
+			refuses(
+				"a lost message that is only audio",
+				() => [...second(), user([audio], 6), user("§4§ go on", 7)],
+				{ messages: (messages) => messages.filter((m) => m.timestamp !== 6) },
+				"comparison=content; Kiro user text: missing host row",
+			);
+		refuses(
+			"a removed user entry",
+			() => [...parallel(), assistant([text("Read.")], 10), user("§7§ ok", 11)],
+			{ payload: (payload) => history(payload).splice(2, 1) },
+			"comparison=role; Kiro entry: user expected",
+		);
+		refuses(
+			"a stand-in for the result of a cancelled turn",
+			() => [
+				...second(),
+				assistant([call("call_a")], 6, { ...own, stopReason: "aborted" }),
+				result("call_a", "partial output", 7, { isError: true }),
+			],
+			{ messages: (messages) => messages.slice(0, -1) },
+			"was replaced by the host's stand-in for a missing result",
+		);
+		refuses(
+			"a part of our text replaced by an attachment reference",
+			() => [...second(), user("§3§ keep the parser and the tests", 6)],
+			{
+				payload: (payload) => {
+					current(payload).content = current(payload).content.replace(
+						"the parser and",
+						"$$$$IMG1$$$$",
+					);
+					expect(current(payload).content).toContain("keep $$IMG1$$ the");
+				},
+			},
+			"comparison=content; Kiro user text",
+		);
+		for (const [name, change, reason] of [
+			[
+				"a history entry with two messages",
+				(payload: KiroPayload) => {
+					history(payload)[1].userInputMessage = {
+						content: "an intruder",
+						modelId: kiroModel.id,
+						origin: "KIRO_CLI",
+					};
+				},
+				"history[1] is not exactly one message",
+			],
+			[
+				"a second part in a tool result",
+				(payload: KiroPayload) => {
+					current(payload).userInputMessageContext.toolResults[0].content.push({
+						text: "an intruder",
+					});
+				},
+				"toolResults[0].content has not exactly one part",
+			],
+			[
+				"an image in a history entry",
+				(payload: KiroPayload) => {
+					history(payload)[2].userInputMessage.images = [
+						{ format: "png", source: { bytes: png.data } },
+					];
+				},
+				"history[2].userInputMessage has an unknown field",
+			],
+		] as const)
+			refuses(
+				name,
+				parallel,
+				{ payload: change },
+				`unreadable Kiro request: ${reason.startsWith("tool") ? "currentMessage.userInputMessage." : ""}${reason}`,
+			);
 		for (const [place, change, reason] of [
 			[
 				"the conversation",

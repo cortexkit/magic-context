@@ -204,12 +204,13 @@ export function matchPiKiroText(
 		close: string,
 		at: number,
 		done: (end: number) => boolean,
+		closers = MAX_CLOSERS,
 	): boolean => {
 		const opening = layout(open);
 		const closing = layout(close);
 		if (!wire.startsWith(opening, at)) return false;
 		let search = at + opening.length;
-		for (let tried = 0; tried < MAX_CLOSERS; tried++) {
+		for (let tried = 0; tried < closers; tried++) {
 			const end = wire.indexOf(closing, search);
 			if (end < 0) return false;
 			if (done(end + closing.length)) return true;
@@ -235,8 +236,10 @@ export function matchPiKiroText(
 		if ("hostRows" in token)
 			return (
 				matchKiroRest(at) ||
+				// Such a row ends at its first closing tag. Reading on to a later
+				// one would take in a foreign message between two of these rows.
 				HOST_ROWS.some(({ open, close }) =>
-					matchKiroFrame(open, close, at, (end) => matchKiroNode(node, end)),
+					matchKiroFrame(open, close, at, (end) => matchKiroNode(node, end), 1),
 				)
 			);
 		if ("literal" in token) {

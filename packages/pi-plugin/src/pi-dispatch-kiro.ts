@@ -264,9 +264,13 @@ interface Uncertain {
 interface PlannedUser extends Uncertain {
 	role: "user";
 	tokens: PiKiroToken[];
+	/** Images of the user messages; results count their own. */
 	images: number;
+	/** Whether a user message has text that is only whitespace. */
+	blank: boolean;
 	results: {
 		id: string | undefined;
+		images: number;
 		status?: string;
 		/** Set for a result that must not have become the host's stand-in. */
 		real: boolean;
@@ -308,7 +312,10 @@ const IMAGE_NOTE =
 	/\[\s*(?:\d+\s*)?images?\s*omitted\s*:[^\]]*\]|Image\s*reading\s*is\s*disabled\s*\./y;
 const IMAGE_NOTE_ANYWHERE =
 	/\[(?:\d+ )?images? omitted: |Image reading is disabled\.|<image path="/;
+// vision-guard.ts flattenFallbackMediaBlocks, used by the converter from 19.6.0
+// on. Before that it sends nothing for audio and video.
 const MEDIA_NOTE = /\[\s*(?:audio|video)\s*omitted\s*:[^\]]*\]/y;
+const MEDIA_FALLBACK_SINCE = [19, 6, 0] as const;
 const IMAGE_SLOT: PiKiroToken = {
 	any: [
 		[],
@@ -316,11 +323,9 @@ const IMAGE_SLOT: PiKiroToken = {
 		[{ open: "<image path=", close: "</image>" }],
 	],
 };
-// bashExecutionToText and pythonExecutionToText (session/messages.ts) close a
-// run with a cancel note, an exit code in the wording of the version, and a
-// bracketed note about shortened output.
-const EXECUTION_NOTES =
-	/(?:\s*(?:\((?:command|execution)\s*cancelled\)|(?:Command\s*exited|Execution\s*failed)\s*with\s*code\s*-?\d+|\[[^\]]*\]))*/y;
+// formatOutputNotice (tools/output-meta-format.ts) starts its parts like this.
+const OUTPUT_NOTICE =
+	/\[(?:Showing|Full\s*output\s*was|\d+\s*(?:matches|results)\s*limit|Some\s*lines\s*truncated)[^\]]*\]/y;
 const HIDDEN_SECRET_REFERENCE =
 	/\$\$(?:[A-Z0-9]+_)?[A-Z0-9]{4,}(?::[ULCM])?\$\$/y;
 
@@ -333,31 +338,49 @@ const kiroOwnTokens = (value: string): PiKiroToken[] => {
 	return wellFormed.trim() ? [{ own: wellFormed }] : [];
 };
 
-/** The text and media blocks of one message. */
-function contentTokens(content: unknown): {
+/** How many images the converter finds in `content` (its imagesOf). */
+function imageCount(
+	content: readonly unknown[],
+	ompHostVersion: string | undefined,
+): number {
+	const previews = !ompVersionBefore(ompHostVersion, MEDIA_FALLBACK_SINCE);
+	return content.map(object).filter(
+		(block) =>
+			block?.type === "image" ||
+			// A video travels as its preview image.
+			(previews && block?.type === "video" && object(block.preview)),
+	).length;
+}
+
+interface UserContent {
 	tokens: PiKiroToken[];
 	images: number;
-} {
+	blank?: boolean;
+}
+
+/** The text and media blocks of one message. */
+function contentTokens(
+	content: unknown,
+	ompHostVersion: string | undefined,
+): UserContent {
 	if (typeof content === "string")
-		return { tokens: kiroOwnTokens(content), images: 0 };
+		return contentTokens([{ type: "text", text: content }], ompHostVersion);
 	if (!Array.isArray(content)) throw new Unmodeled("message content");
+	const fallback = !ompVersionBefore(ompHostVersion, MEDIA_FALLBACK_SINCE);
 	const tokens: PiKiroToken[] = [];
-	let images = 0;
+	let blank = false;
 	for (const value of content) {
 		const block = object(value);
-		if (block?.type === "text" && typeof block.text === "string")
+		if (block?.type === "text" && typeof block.text === "string") {
+			blank ||= block.text !== "" && !block.text.trim();
 			tokens.push(...kiroOwnTokens(block.text));
-		else if (
-			block?.type === "image" ||
-			(block?.type === "video" && object(block.preview))
-		) {
-			images++;
-			tokens.push(IMAGE_SLOT);
-		} else if (block?.type === "audio" || block?.type === "video")
-			tokens.push({ any: [[], [{ pattern: MEDIA_NOTE }]] });
-		else throw new Unmodeled("content block");
+		} else if (block?.type === "image") tokens.push(IMAGE_SLOT);
+		else if (block?.type === "audio" || block?.type === "video") {
+			if (!fallback) continue;
+			tokens.push(object(block.preview) ? IMAGE_SLOT : { pattern: MEDIA_NOTE });
+		} else throw new Unmodeled("content block");
 	}
-	return { tokens, images };
+	return { tokens, images: imageCount(content, ompHostVersion), blank };
 }
 
 /** richTextToLlmText (pi-coding-agent src/atoms/format.ts), from 19.4.2 on. */
@@ -427,6 +450,7 @@ function summaryTokens(message: Fields): PiKiroToken[] {
 		: [{ open: "Prior model work/tool state available.", close: "</summary>" }];
 }
 
+/** bashExecutionToText and pythonExecutionToText (session/messages.ts). */
 function executionTokens(message: Fields): PiKiroToken[] {
 	const output = typeof message.output === "string" ? message.output : "";
 	const python = message.role === "pythonExecution";
@@ -436,7 +460,27 @@ function executionTokens(message: Fields): PiKiroToken[] {
 	const body = output
 		? `${python ? "Output:\n" : ""}\`\`\`\n${output}\n\`\`\``
 		: "(no output)";
-	return [...kiroOwnTokens(head + body), { pattern: EXECUTION_NOTES }];
+	const tokens = kiroOwnTokens(head + body);
+	const code = message.exitCode;
+	if (message.cancelled)
+		tokens.push({
+			literal: python ? "(execution cancelled)" : "(command cancelled)",
+		});
+	else if (code !== null && code !== undefined && code !== 0)
+		tokens.push(
+			python
+				? { literal: `Execution failed with code ${code}` }
+				: {
+						// 18.22.2 and 19.8.8 word it differently.
+						any: [
+							[{ literal: `Command exited with code ${code}` }],
+							[{ literal: `[exit code ${code}]` }],
+						],
+					},
+		);
+	if (object(message.meta))
+		tokens.push({ any: [[{ pattern: OUTPUT_NOTICE }], []] });
+	return tokens;
 }
 
 /** One prepared non-assistant message as the host's convertToLlm sends it. */
@@ -444,7 +488,7 @@ function userTokens(
 	message: Fields,
 	staleResult: boolean,
 	ompHostVersion: string | undefined,
-): { tokens: PiKiroToken[]; images: number } {
+): UserContent {
 	const origin = object(Reflect.get(message, PI_HISTORY_ORIGIN)) ?? message;
 	if (staleResult) {
 		// transformMessages turns a result without its call into this user row.
@@ -475,15 +519,19 @@ function userTokens(
 	}
 	if (origin.role === "compactionSummary" || origin.role === "branchSummary") {
 		if (origin.blocks !== undefined || origin.retainedPrompts !== undefined)
-			return contentTokens([
-				{ type: "text", text: origin.summary },
-				...(Array.isArray(origin.retainedPrompts)
-					? origin.retainedPrompts
-					: []),
-				...(Array.isArray(origin.blocks) ? origin.blocks : []),
-			]);
+			return contentTokens(
+				[
+					{ type: "text", text: origin.summary },
+					...(Array.isArray(origin.retainedPrompts)
+						? origin.retainedPrompts
+						: []),
+					...(Array.isArray(origin.blocks) ? origin.blocks : []),
+				],
+				ompHostVersion,
+			);
 		const images = contentTokens(
 			Array.isArray(origin.images) ? origin.images : [],
+			ompHostVersion,
 		);
 		return {
 			tokens: [...summaryTokens(origin), ...images.tokens],
@@ -493,6 +541,7 @@ function userTokens(
 	if (origin.role === "bashExecution" || origin.role === "pythonExecution") {
 		const images = contentTokens(
 			Array.isArray(origin.images) ? origin.images : [],
+			ompHostVersion,
 		);
 		return {
 			tokens: [...executionTokens(origin), ...images.tokens],
@@ -506,6 +555,7 @@ function userTokens(
 			Array.isArray(content)
 				? content.filter((value) => object(value)?.type !== "text")
 				: [],
+			ompHostVersion,
 		);
 	// piOmpUserHistory already wrapped a steered text in the notice.
 	const steered = typeof first === "string" && first.startsWith(STEERING_HEAD);
@@ -550,13 +600,17 @@ function userTokens(
 	// piAgentHistory turned the role of these messages into "user" already.
 	const userCustom =
 		typeof origin.customType === "string" && origin.attribution === "user";
-	const body = contentTokens(userCustom ? origin.content : content);
+	const body = contentTokens(
+		userCustom ? origin.content : content,
+		ompHostVersion,
+	);
 	return {
 		// The host wraps some of these in a notice when they interrupt work.
 		tokens: userCustom
 			? [{ any: [[], [SYSTEM_NOTICE]] }, ...body.tokens]
 			: body.tokens,
 		images: body.images,
+		blank: body.blank,
 	};
 }
 
@@ -641,11 +695,12 @@ export function piKiroPlan(
 				entries.push({
 					role: "user",
 					tokens: [],
-					images: content.filter((part) => object(part)?.type === "image")
-						.length,
+					images: 0,
+					blank: false,
 					results: [
 						{
 							id: ids(index)?.result,
+							images: imageCount(content, ompHostVersion),
 							...(kept
 								? { status: message.isError ? "error" : "success" }
 								: {}),
@@ -666,6 +721,7 @@ export function piKiroPlan(
 					throw new Unmodeled("message role");
 				entries.push({
 					role: "user",
+					blank: false,
 					...userTokens(message, isStaleResult(message), ompHostVersion),
 					results: [],
 					// session/messages.ts convertMessageAt, from 19.2.0: a quote of
@@ -754,6 +810,7 @@ function alternating(
 		role: "user",
 		tokens: [{ hostRows: true }],
 		images: 0,
+		blank: false,
 		results: [],
 	});
 	// The converter always opens and closes on a user entry.
@@ -775,6 +832,7 @@ function alternating(
 			if (entry.tokens.length)
 				last.tokens.push(...entry.tokens, { hostRows: true });
 			(last as PlannedUser).images += entry.images;
+			(last as PlannedUser).blank ||= entry.blank;
 			(last as PlannedUser).results.push(...entry.results);
 		}
 	}
@@ -806,6 +864,31 @@ function mismatch(
 
 function textDetail(failure: PiKiroTextFailure): string {
 	return `${failure.kind} at=${failure.at} length=${failure.length}`;
+}
+
+/**
+ * Whether `content` is what the converter writes for a user entry without any
+ * text (userContent, :262): a note when a historical message had an image,
+ * nothing when the entry has tool results, and otherwise a request to go on.
+ * It writes them alone, never next to a text or a host row. The first entry is
+ * not judged here, because the system prompt stands in front of its text.
+ */
+function fillsKiroEntry(
+	content: string,
+	expected: PlannedUser,
+	last: boolean,
+): boolean {
+	const texts = expected.tokens.some(
+		(token) => !("any" in token || "hostRows" in token),
+	);
+	if (texts) return false;
+	const filler =
+		!last && expected.images && !expected.blank
+			? HISTORICAL_IMAGE
+			: expected.results.length
+				? ""
+				: CONTINUATION;
+	return content.trim() === filler;
 }
 
 function compareKiroEntries(
@@ -880,34 +963,27 @@ function compareKiroEntries(
 				);
 		}
 		const last = index === planned.length - 1;
-		const failure = matchPiKiroText(
-			entry.content,
-			// Only an entry without any text of its own gets a filler.
-			expected.tokens.some(
-				(token) => "own" in token || "literal" in token || "open" in token,
-			)
-				? expected.tokens
-				: [
-						...expected.tokens,
-						{
-							any: [
-								[],
-								...(expected.results.length
-									? []
-									: [[{ literal: CONTINUATION }]]),
-								...(!last && expected.images
-									? [[{ literal: HISTORICAL_IMAGE }]]
-									: []),
-							],
-						},
-					],
-			{ hostArea: index === 0, layoutFree, secrets },
-		);
+		const filled = index > 0 && fillsKiroEntry(entry.content, expected, last);
+		const failure: PiKiroTextFailure | undefined = filled
+			? undefined
+			: (matchPiKiroText(entry.content, expected.tokens, {
+					hostArea: index === 0,
+					layoutFree,
+					secrets,
+				}) ??
+				// Every token can be optional, but then the filler is missing.
+				(index > 0 && !entry.content.trim()
+					? { kind: "missing host row", at: 0, length: 0 }
+					: undefined));
 		if (failure)
 			return refuse(index, "content", "user text", textDetail(failure));
 		if (!last) continue;
 		// The host may drop an image after the context hook, but leaves a note.
-		const missing = expected.images - entry.images;
+		const images = expected.results.reduce(
+			(count, result) => count + result.images,
+			expected.images,
+		);
+		const missing = images - entry.images;
 		if (
 			missing < 0 ||
 			(missing > 0 &&
@@ -919,7 +995,7 @@ function compareKiroEntries(
 				index,
 				"images",
 				"images",
-				`expected=${expected.images} actual=${entry.images}`,
+				`expected=${images} actual=${entry.images}`,
 			);
 	}
 	return planned.length === actual.length
