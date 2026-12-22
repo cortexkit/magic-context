@@ -299,6 +299,7 @@ fn limit(input: &Value, default: usize, max: usize) -> usize {
 pub(crate) struct History {
     excerpt_chars: usize,
     project: String,
+    /// The chats a search reads. `scope` can hold more: it resolves references.
     sessions: Vec<HistorySession>,
     pub(crate) scope: HistoryScope,
     coverage: Mutex<messages::Coverage>,
@@ -578,9 +579,15 @@ impl History {
             // its message index cannot change. One coverage scan serves
             // every query of the run.
             coverage.for_snapshot(0);
+            let workers = if scope.whole_project {
+                worker_sessions(conn, project)?
+            } else {
+                BTreeSet::new()
+            };
             scope
                 .sessions
                 .keys()
+                .filter(|id| !workers.contains(*id))
                 .cloned()
                 .map(|id| HistorySession::load(conn, project, id))
                 .collect::<Result<_, _>>()?
@@ -1107,6 +1114,29 @@ impl Group {
                 .chain(candidates),
         );
     }
+}
+
+/// The project's worker chats. What stands in one as the user's message is the
+/// task an agent wrote, not the person's words. A project can have thousands
+/// of them, each search query runs once per chat, and ties between chats go to
+/// the lower message number, so their first messages would hide the person's.
+fn worker_sessions(conn: &Connection, project: &str) -> Result<BTreeSet<String>, String> {
+    conn.prepare(
+        "SELECT p.session_id FROM session_projects p
+           JOIN session_meta m ON m.session_id = p.session_id AND m.harness = p.harness
+          WHERE p.project_path = ?1 AND m.is_subagent = ?2",
+    )
+    .map_err(show)?
+    .query_map(
+        params![
+            project,
+            crate::preset::HistorySource::Subagent.column_value()
+        ],
+        |row| row.get(0),
+    )
+    .map_err(show)?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(show)
 }
 
 fn raw_is_ambiguous(conn: &Connection, project: &str, session: &str) -> Result<bool, String> {
@@ -2242,6 +2272,45 @@ mod tests {
         assert!(Timeline::load_mapped(&conn, "p", "quick-chat", true)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn keeper_search_reads_the_person_and_not_the_tasks_agents_gave_to_workers() {
+        let conn = crate::context_db::ContextDb::fresh_in_memory();
+        for (session, kind) in [
+            ("main", crate::preset::HistorySource::Primary),
+            ("worker", crate::preset::HistorySource::Subagent),
+        ] {
+            conn.execute("INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES (?1,'mock','p',1)", [session]).unwrap();
+            conn.execute(
+                "INSERT INTO session_meta(session_id,harness,is_subagent) VALUES (?1,'mock',?2)",
+                params![session, kind.column_value()],
+            )
+            .unwrap();
+        }
+        for (session, number, role, content) in [
+            ("main", 900, "user", "The release gate stays strict."),
+            ("main", 901, "assistant", "The release gate is strict now."),
+            ("worker", 1, "user", "Check the release gate and report."),
+            ("worker", 2, "assistant", "The release gate has two holes."),
+        ] {
+            conn.execute("INSERT INTO message_history_fts(session_id,message_ordinal,message_id,role,content) VALUES (?1,?2,?3,?4,?5)", params![session, number, format!("{session}-{number}"), role, content]).unwrap();
+            conn.execute("INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid,message_time_ms) VALUES (?1,?2,?3,1000)", params![session, number, conn.last_insert_rowid()]).unwrap();
+        }
+        let history = History::for_keeper(&conn, "p").unwrap();
+        let found = history
+            .search(
+                &conn,
+                &serde_json::json!({"query":"release gate","include_agent":true}),
+                None,
+            )
+            .unwrap();
+        assert!(found.contains("The release gate stays strict."), "{found}");
+        assert!(found.contains("The release gate is strict now."), "{found}");
+        assert!(!found.contains("Check the release gate"), "{found}");
+        assert!(!found.contains("has two holes"), "{found}");
+        // A stored reference into a worker's chat still resolves.
+        assert!(history.scope.contains("worker"));
     }
 
     #[test]
