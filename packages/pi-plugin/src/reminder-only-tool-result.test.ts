@@ -368,6 +368,24 @@ for (const omp of [false, true]) {
 			expect(getEmergencyInputSample(f.db, session)).toBe(0);
 		});
 
+		test("a result that was always sent whole is no change in front of signed thinking", async () => {
+			const session = `reminder-unchanged-${key}`;
+			const history = [
+				user("read it"),
+				...toolArc(opus, "only", REMINDER),
+				signedReply(),
+				user("go on"),
+			];
+			const f = fixture(session, history, opus, {}, omp);
+			await f.pass(0, history.slice(0, 3));
+			const sent = await f.pass(0);
+			expect(textsOf(sent, "only")).toEqual(whole(f, "only"));
+			const rebuilt = await f.pass(90);
+			expect(permitted(f)).toBe(true);
+			expect(textsOf(rebuilt, "only")).toEqual(whole(f, "only"));
+			expect(JSON.stringify(rebuilt)).toContain(SIGNED);
+		});
+
 		test("signed thinking that is still held keeps the sent bytes in front of it", async () => {
 			const session = `reminder-held-${key}`;
 			const step = signedReply();
