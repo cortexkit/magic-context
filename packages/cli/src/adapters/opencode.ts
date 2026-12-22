@@ -1,13 +1,19 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, parse as parsePath, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { removeJsoncArrayEntries } from "@magic-context/core/shared/jsonc-edit";
+import { setJsoncValue } from "@magic-context/core/shared/jsonc-edit";
 import {
     type OpenCodeHostGeneration,
     openCodeHostGenerationFromVersion,
     resolveOpenCodeDbPath,
 } from "@magic-context/core/shared/opencode-db-path";
-import { parse as parseJsonc, stringify as stringifyJsonc } from "comment-json";
+import {
+    applyPluginDuplicatePlan,
+    listMagicContextPluginEntries,
+    planPluginDuplicates,
+    removePluginEntries,
+    spansConfigFiles,
+} from "../commands/doctor-opencode-plugin-duplicates";
 import {
     type HostUseProbe,
     type HostUseProbeTargets,
@@ -16,7 +22,15 @@ import {
 } from "../commands/doctor-opencode2-cache";
 import { writeFileAtomic } from "../lib/atomic-write";
 import { checkCacheClearPath } from "../lib/cache-clear-path";
-import { readJsoncTextForEdit } from "../lib/jsonc-config";
+import {
+    appendPluginEntry,
+    configsByPrecedence,
+    defaultOpenCodeConfigFile,
+    editOpenCodeConfigFileAt,
+    readOpenCodeConfigFiles,
+    readOpenCodeConfigFilesForUpdate,
+    writeChangedOpenCodeConfigFiles,
+} from "../lib/opencode-config-files";
 import { detectOpenCode } from "../lib/opencode-detect";
 import { getOpenCodeVersion } from "../lib/opencode-helpers";
 import {
@@ -101,41 +115,38 @@ export class OpenCodeAdapter implements HarnessAdapter {
     }
 
     hasPluginEntry(): boolean {
-        const paths = detectConfigPaths();
-        if (paths.opencodeConfigFormat === "none") return false;
-        try {
-            const raw = readFileSync(paths.opencodeConfig, "utf-8");
-            const cfg = parseJsonc(raw) as Record<string, unknown> | null;
-            return readPluginEntries(cfg).some(({ entry }) =>
-                matchesPluginEntry(entry, PLUGIN_NAME),
-            );
-        } catch {
-            return false;
-        }
+        return readPluginEntries(this.readConfigs()).some(({ entry }) =>
+            matchesPluginEntry(entry, PLUGIN_NAME),
+        );
+    }
+
+    /** The settings files that can be read; an unreadable one holds nothing we can see. */
+    private readConfigs(): Array<Record<string, unknown>> {
+        return configsByPrecedence(readOpenCodeConfigFiles().files);
     }
 
     getConfigPaths(): HarnessConfigPaths {
         const paths = detectConfigPaths();
+        const holder = listMagicContextPluginEntries(readOpenCodeConfigFiles().files).at(-1);
         return {
             configDir: paths.configDir,
-            pluginConfigPath: paths.opencodeConfig,
+            pluginConfigPath: holder?.path ?? paths.opencodeConfig,
             magicContextConfigPath: paths.magicContextConfig,
             secondaryConfigPath: paths.tuiConfig,
         };
     }
 
     async ensurePluginEntry(): Promise<PluginEntryResult> {
-        const paths = detectConfigPaths();
-        const target = paths.opencodeConfig;
+        let target = detectConfigPaths().opencodeConfig;
         try {
-            const exists = paths.opencodeConfigFormat !== "none";
-            if (!exists) {
+            const files = readOpenCodeConfigFilesForUpdate();
+            const fallback = defaultOpenCodeConfigFile(files);
+            if (!fallback) {
                 // Brand-new opencode.jsonc with our plugin entry.
                 const initial = {
                     $schema: "https://opencode.ai/config.json",
                     [this.writeKey]: [PLUGIN_ENTRY],
                 };
-                ensureDir(target);
                 writeFileAtomic(target, `${JSON.stringify(initial, null, 4)}\n`);
                 return {
                     ok: true,
@@ -145,37 +156,36 @@ export class OpenCodeAdapter implements HarnessAdapter {
                 };
             }
 
-            const raw = readFileSync(target, "utf-8");
-            const cfg = parseJsonc(raw) as Record<string, unknown> | null;
-            if (cfg === null || typeof cfg !== "object") {
-                return {
-                    ok: false,
-                    action: "error",
-                    message: `Could not parse ${target}.`,
-                    configPath: target,
-                };
-            }
-
-            // Both keys are read: OpenCode 2 loads `plugin` and `plugins` together,
-            // so an entry under either is a live registration.
-            const entries = readPluginEntries(cfg);
-            const existing = entries.find(({ entry }) => matchesPluginEntry(entry, PLUGIN_NAME));
-            const existingDev = entries.find(({ entry }) =>
-                isDevPathPluginEntry(entry, dirname(target)),
-            );
-
+            // Both keys in both files are read: OpenCode loads them together, so
+            // an entry in any of them is a live registration.
+            const plan = planPluginDuplicates(files);
+            const deduped =
+                plan.action === "dedupe" && spansConfigFiles(plan.entries)
+                    ? applyPluginDuplicatePlan(files, plan)
+                    : files;
+            const entries = listMagicContextPluginEntries(deduped);
             // Local dev-path entries are recognized so we don't double-add
             // an @latest entry on top, but they are NEVER replaced by setup.
             // Replacing a developer worktree path with the npm package would
             // silently swap their local plugin instance for the published
             // one — a surprising behavior change setup must avoid.
-            if (!existing && !existingDev) {
-                const list = Array.isArray(cfg[this.writeKey])
-                    ? (cfg[this.writeKey] as unknown[])
-                    : [];
-                list.push(PLUGIN_ENTRY);
-                cfg[this.writeKey] = list;
-                writeFileAtomic(target, `${stringifyJsonc(cfg, null, 4)}\n`);
+            const dev = entries.find((entry) => entry.kind === "dev-path");
+            if (dev) {
+                target = dev.path;
+                return {
+                    ok: true,
+                    action: "already_present",
+                    message: `Plugin already present (dev path: ${dev.specifier}) in ${target}.`,
+                    configPath: target,
+                };
+            }
+
+            const lastPath = entries.at(-1)?.path;
+            const found = entries.find((entry) => entry.path === lastPath);
+            if (!found) {
+                target = fallback.path;
+                const added = appendPluginEntry(fallback, this.writeKey, PLUGIN_ENTRY);
+                writeChangedOpenCodeConfigFiles([fallback], [added]);
                 return {
                     ok: true,
                     action: "added",
@@ -184,35 +194,34 @@ export class OpenCodeAdapter implements HarnessAdapter {
                 };
             }
 
-            if (existingDev) {
-                const devEntry = String(existingDev.entry);
+            // Already present as an npm entry — check whether it's pinned to an old version.
+            // The upgrade rewrites the entry in place, in the file and under the key it was found in.
+            target = found.path;
+            const upgrade = typeof found.entry === "string" && found.entry !== PLUGIN_ENTRY;
+            const next = upgrade
+                ? editOpenCodeConfigFileAt(deduped, found.path, (text) =>
+                      setJsoncValue(text, [found.key, found.index], PLUGIN_ENTRY),
+                  )
+                : deduped;
+            const written = writeChangedOpenCodeConfigFiles(files, next);
+            if (written.length === 0) {
                 return {
                     ok: true,
                     action: "already_present",
-                    message: `Plugin already present (dev path: ${devEntry}) in ${target}.`,
+                    message: `Plugin entry already present in ${target}.`,
                     configPath: target,
                 };
             }
-
-            // Already present as an npm entry — check whether it's pinned to an old version.
-            // The upgrade rewrites the entry in place, under the key it was found in.
-            const found = existing as NonNullable<typeof existing>;
-            const current = found.entry;
-            if (typeof current === "string" && current !== PLUGIN_ENTRY) {
-                (cfg[found.key] as unknown[])[found.index] = PLUGIN_ENTRY;
-                writeFileAtomic(target, `${stringifyJsonc(cfg, null, 4)}\n`);
-                return {
-                    ok: true,
-                    action: "updated",
-                    message: `Updated plugin entry to ${PLUGIN_ENTRY} in ${target}.`,
-                    configPath: target,
-                };
-            }
-
+            const removedFrom = written.filter((path) => path !== target);
             return {
                 ok: true,
-                action: "already_present",
-                message: `Plugin entry already present in ${target}.`,
+                action: "updated",
+                message: [
+                    upgrade
+                        ? `Updated plugin entry to ${PLUGIN_ENTRY} in ${target}.`
+                        : `Kept the plugin entry in ${target}.`,
+                    ...removedFrom.map((path) => `Removed the duplicate entry from ${path}.`),
+                ].join(" "),
                 configPath: target,
             };
         } catch (err) {
@@ -226,62 +235,44 @@ export class OpenCodeAdapter implements HarnessAdapter {
     }
 
     async removePluginEntry(): Promise<PluginEntryResult> {
-        const paths = detectConfigPaths();
-        const target = paths.opencodeConfig;
-        if (paths.opencodeConfigFormat === "none") {
-            return {
-                ok: true,
-                action: "already_present",
-                message: `No ${target} to remove from.`,
-                configPath: target,
-            };
-        }
+        const target = detectConfigPaths().opencodeConfig;
         try {
-            const raw = readFileSync(target, "utf-8");
-            const cfg = parseJsonc(raw) as Record<string, unknown> | null;
-            if (cfg === null || typeof cfg !== "object") {
+            const files = readOpenCodeConfigFilesForUpdate();
+            if (files.length === 0) {
                 return {
                     ok: true,
                     action: "already_present",
-                    message: `No plugin array in ${target}.`,
+                    message: `No ${target} to remove from.`,
                     configPath: target,
                 };
             }
-            // Edit the text rather than re-serializing the parsed config, so
-            // comments inside the plugin arrays survive the removal.
-            const document = readJsoncTextForEdit(target);
-            let text = document.text;
-            let removed = false;
-            for (const key of ["plugin", "plugins"] as const) {
-                if (!Array.isArray(cfg[key])) continue;
-                const result = removeJsoncArrayEntries(text, [key], (entry) =>
-                    matchesPluginEntry(entry, PLUGIN_NAME),
-                );
-                if (result.removed) {
-                    text = result.text;
-                    removed = true;
-                }
-            }
-            if (!removed) {
+            const npmEntries = listMagicContextPluginEntries(files).filter(
+                (entry) => entry.kind === "npm",
+            );
+            const written = writeChangedOpenCodeConfigFiles(
+                files,
+                removePluginEntries(files, npmEntries),
+            );
+            const [first] = written;
+            if (first === undefined) {
                 return {
                     ok: true,
                     action: "already_present",
-                    message: `Plugin entry not present in ${target}.`,
+                    message: `Plugin entry not present in ${files.map((file) => file.path).join(" or ")}.`,
                     configPath: target,
                 };
             }
-            writeFileAtomic(target, document.bom + text);
             return {
                 ok: true,
                 action: "updated",
-                message: `Removed ${PLUGIN_NAME} from ${target}.`,
-                configPath: target,
+                message: `Removed ${PLUGIN_NAME} from ${written.join(" and ")}.`,
+                configPath: first,
             };
         } catch (err) {
             return {
                 ok: false,
                 action: "error",
-                message: `Failed to update ${target}: ${(err as Error).message}`,
+                message: `Failed to remove the plugin entry: ${(err as Error).message}`,
                 configPath: target,
             };
         }
@@ -378,17 +369,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
     /** The spec the config registers Magic Context under; `latest` when unreadable. */
     private configuredPluginSpec(): string {
-        const paths = detectConfigPaths();
-        if (paths.opencodeConfigFormat === "none") return "latest";
-        try {
-            const cfg = parseJsonc(readFileSync(paths.opencodeConfig, "utf-8")) as Record<
-                string,
-                unknown
-            > | null;
-            return readConfiguredOpenCodePluginSpec(cfg);
-        } catch {
-            return "latest";
-        }
+        return readConfiguredOpenCodePluginSpec(this.readConfigs());
     }
 
     getInstalledPluginVersion(): string | null {
@@ -502,12 +483,4 @@ export function matchesPluginEntry(entry: unknown, pkgName: string): boolean {
     const at = candidate.lastIndexOf("@");
     const head = at > 0 ? candidate.slice(0, at) : candidate;
     return head === pkgName;
-}
-
-function ensureDir(filePath: string): void {
-    const dir = dirname(filePath);
-    if (!existsSync(dir)) {
-        const { mkdirSync } = require("node:fs") as typeof import("node:fs");
-        mkdirSync(dir, { recursive: true });
-    }
 }

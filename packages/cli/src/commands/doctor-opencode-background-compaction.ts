@@ -3,6 +3,12 @@ import { projectOpenCodeConfigPaths } from "@magic-context/core/shared/conflict-
 import { setJsoncValue } from "@magic-context/core/shared/jsonc-edit";
 import { writeFileAtomic } from "../lib/atomic-write";
 import { readJsoncConfig, readJsoncTextForEdit } from "../lib/jsonc-config";
+import {
+    disableCompactionSettings,
+    openCodeConfigFilePaths,
+    readOpenCodeConfigFiles,
+    writeChangedOpenCodeConfigFiles,
+} from "../lib/opencode-config-files";
 import { detectConfigPaths } from "../lib/paths";
 import { compareSemverPrecedence } from "./doctor-opencode2-cache";
 
@@ -29,31 +35,46 @@ export function checkOpenCodeBackgroundCompaction(
     );
     if (!options.fix) return;
 
-    const userPath = detectConfigPaths().opencodeConfig;
-    for (const path of new Set([userPath, ...projectOpenCodeConfigPaths(directory)])) {
+    const wrote = (path: string) => sink.wrote(`Set compaction.background: false in ${path}`);
+    const failed = (path: string, error: unknown) =>
+        sink.warn(`Could not set compaction.background in ${path}: ${String(error)}`);
+
+    const { configDir, opencodeConfig } = detectConfigPaths();
+    const { files, unreadable } = readOpenCodeConfigFiles(openCodeConfigFilePaths(configDir));
+    if (unreadable.length > 0) {
+        for (const { path, error } of unreadable) failed(path, error);
+    } else {
+        try {
+            if (files.length === 0) {
+                writeFileAtomic(
+                    opencodeConfig,
+                    '{\n  "compaction": {\n    "background": false\n  }\n}\n',
+                );
+                wrote(opencodeConfig);
+            } else {
+                const next = disableCompactionSettings(files, ["background"]);
+                for (const path of writeChangedOpenCodeConfigFiles(files, next)) wrote(path);
+            }
+        } catch (error) {
+            failed(opencodeConfig, error);
+        }
+    }
+
+    // Project files only lose a setting of their own; one without it inherits the
+    // global value.
+    for (const path of projectOpenCodeConfigPaths(directory)) {
         try {
             const config = readJsoncConfig(path);
             if (config.kind === "parse-error") throw config.error;
-            if (config.kind === "missing") {
-                if (path !== userPath) continue;
-                writeFileAtomic(path, '{\n  "compaction": {\n    "background": false\n  }\n}\n');
-            } else {
-                const block = config.value.compaction;
-                const fields =
-                    block && typeof block === "object" && !Array.isArray(block)
-                        ? (block as Record<string, unknown>)
-                        : undefined;
-                if (fields?.background === false) continue;
-                if (path !== userPath && fields?.background === undefined) continue;
-                const { bom, text } = readJsoncTextForEdit(path);
-                const next = fields
-                    ? setJsoncValue(text, ["compaction", "background"], false)
-                    : setJsoncValue(text, ["compaction"], { background: false });
-                writeFileAtomic(path, bom + next);
-            }
-            sink.wrote(`Set compaction.background: false in ${path}`);
+            if (config.kind === "missing") continue;
+            const block = config.value.compaction as { background?: unknown } | null | undefined;
+            const background = typeof block === "object" ? block?.background : undefined;
+            if (background === undefined || background === false) continue;
+            const { bom, text } = readJsoncTextForEdit(path);
+            writeFileAtomic(path, bom + setJsoncValue(text, ["compaction", "background"], false));
+            wrote(path);
         } catch (error) {
-            sink.warn(`Could not set compaction.background in ${path}: ${String(error)}`);
+            failed(path, error);
         }
     }
 

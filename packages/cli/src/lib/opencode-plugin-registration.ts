@@ -21,15 +21,30 @@ export function pluginConfigKeyFor(
     return hostGeneration === "v2" ? "plugins" : "plugin";
 }
 
+/**
+ * One parsed config, or the parsed `opencode.jsonc` and `opencode.json` with the
+ * file OpenCode reads last first (see `configsByPrecedence`).
+ */
+export type OpenCodePluginConfigs =
+    | Record<string, unknown>
+    | ReadonlyArray<Record<string, unknown>>
+    | null
+    | undefined;
+
 /** Every plugin entry the host would load, across both keys, with the key each came from. */
 export function readPluginEntries(
-    config: Record<string, unknown> | null | undefined,
+    configs: OpenCodePluginConfigs,
 ): Array<{ key: OpenCodePluginConfigKey; index: number; entry: unknown }> {
     const out: Array<{ key: OpenCodePluginConfigKey; index: number; entry: unknown }> = [];
-    for (const key of OPENCODE_PLUGIN_CONFIG_KEYS) {
-        const list = config?.[key];
-        if (!Array.isArray(list)) continue;
-        for (const [index, entry] of list.entries()) out.push({ key, index, entry });
+    const all = (Array.isArray(configs) ? configs : [configs]) as Array<
+        Record<string, unknown> | null | undefined
+    >;
+    for (const config of all) {
+        for (const key of OPENCODE_PLUGIN_CONFIG_KEYS) {
+            const list = config?.[key];
+            if (!Array.isArray(list)) continue;
+            for (const [index, entry] of list.entries()) out.push({ key, index, entry });
+        }
     }
     return out;
 }

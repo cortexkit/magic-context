@@ -122,6 +122,82 @@ describe("OpenCodeAdapter registration keys across host generations", () => {
         expect(text).not.toContain("opencode-magic-context");
     });
 
+    const LATEST = "@cortexkit/opencode-magic-context@latest";
+    const jsoncPath = () => join(root, "opencode", "opencode.jsonc");
+    const writeBoth = (json: string, jsonc: string) => {
+        mkdirSync(join(root, "opencode"), { recursive: true });
+        writeFileSync(configPath, json);
+        writeFileSync(jsoncPath(), jsonc);
+    };
+
+    test("an entry in opencode.json counts as registered next to an opencode.jsonc without one", async () => {
+        const json = JSON.stringify({ plugin: [LATEST] });
+        const jsonc = '{\n  // mine\n  "model": "a/b"\n}\n';
+        writeBoth(json, jsonc);
+        const adapter = new OpenCodeAdapter({ hostGeneration: "v1" });
+        expect(adapter.hasPluginEntry()).toBe(true);
+        expect(adapter.getConfigPaths().pluginConfigPath).toBe(configPath);
+        const result = await adapter.ensurePluginEntry();
+        expect(result).toMatchObject({ action: "already_present", configPath });
+        expect(readFileSync(configPath, "utf-8")).toBe(json);
+        expect(readFileSync(jsoncPath(), "utf-8")).toBe(jsonc);
+    });
+
+    test("an old entry in opencode.json is updated there, not added to opencode.jsonc", async () => {
+        const jsonc = '{ "model": "a/b" }\n';
+        writeBoth('{ "plugins": ["other", "@cortexkit/opencode-magic-context@0.42.6"] }\n', jsonc);
+        const result = await new OpenCodeAdapter({ hostGeneration: "v2" }).ensurePluginEntry();
+        expect(result).toMatchObject({ action: "updated", configPath });
+        expect(readFileSync(configPath, "utf-8")).toBe(`{ "plugins": ["other", "${LATEST}"] }\n`);
+        expect(readFileSync(jsoncPath(), "utf-8")).toBe(jsonc);
+    });
+
+    test("with an entry in neither file a fresh one goes to opencode.jsonc", async () => {
+        writeBoth('{ "plugin": ["other"] }', '{ "model": "a/b" }');
+        await new OpenCodeAdapter({ hostGeneration: "v1" }).ensurePluginEntry();
+        expect(read()).toEqual({ plugin: ["other"] });
+        expect(JSON.parse(readFileSync(jsoncPath(), "utf-8")).plugin).toEqual([LATEST]);
+    });
+
+    test("with an entry in both files the one in opencode.jsonc is kept", async () => {
+        writeBoth(JSON.stringify({ plugin: ["other", LATEST] }), `{ "plugin": ["${LATEST}"] }`);
+        const result = await new OpenCodeAdapter({ hostGeneration: "v1" }).ensurePluginEntry();
+        expect(result).toMatchObject({ action: "updated", configPath: jsoncPath() });
+        expect(result.message).toContain(configPath);
+        expect(read()).toEqual({ plugin: ["other"] });
+        expect(readFileSync(jsoncPath(), "utf-8")).toBe(`{ "plugin": ["${LATEST}"] }`);
+    });
+
+    test("removal drops the entry from both files and keeps comments", async () => {
+        writeBoth(
+            JSON.stringify({ plugin: ["other", LATEST] }),
+            `{\n  "plugins": [\n    "third", // keep me\n    "${LATEST}"\n  ]\n}\n`,
+        );
+        const result = await new OpenCodeAdapter({ hostGeneration: "v1" }).removePluginEntry();
+        expect(result.action).toBe("updated");
+        expect(result.message).toContain(configPath);
+        expect(result.message).toContain(jsoncPath());
+        expect(read()).toEqual({ plugin: ["other"] });
+        expect(readFileSync(jsoncPath(), "utf-8")).toBe(
+            '{\n  "plugins": [\n    "third" // keep me\n  ]\n}\n',
+        );
+    });
+
+    test("an unparseable file stops adding and removing, and is named", async () => {
+        const jsonc = `{ "plugin": ["${LATEST}"] }`;
+        writeBoth("{broken", jsonc);
+        const adapter = new OpenCodeAdapter({ hostGeneration: "v1" });
+        for (const result of [
+            await adapter.ensurePluginEntry(),
+            await adapter.removePluginEntry(),
+        ]) {
+            expect(result.ok).toBe(false);
+            expect(result.message).toContain(`unparseable config ${configPath}`);
+        }
+        expect(readFileSync(configPath, "utf-8")).toBe("{broken");
+        expect(readFileSync(jsoncPath(), "utf-8")).toBe(jsonc);
+    });
+
     test("removal drops the entry from whichever key holds it", async () => {
         write({ plugins: ["other", "@cortexkit/opencode-magic-context@latest"] });
         const adapter = new OpenCodeAdapter({ hostGeneration: "v2" });
@@ -202,6 +278,19 @@ describe("OpenCodeAdapter plugin cache readers across cache layouts", () => {
         writeConfig({ plugins: ["@cortexkit/opencode-magic-context@beta"] });
         const adapter = new OpenCodeAdapter({ hostGeneration: "v2" });
         expect(adapter.getInstalledPluginVersion()).toBe("0.44.0-beta.2");
+    });
+
+    test("an OpenCode 2 host reads the slot for the entry in opencode.json next to an opencode.jsonc", () => {
+        writeV2("latest", "1790000000000", "0.43.1");
+        writeV2("beta", "1790000000000", "0.44.0-beta.2");
+        writeConfig({ plugins: ["@cortexkit/opencode-magic-context@beta"] });
+        const jsonc = join(root, "config", "opencode", "opencode.jsonc");
+        writeFileSync(jsonc, "{}");
+        const adapter = new OpenCodeAdapter({ hostGeneration: "v2" });
+        expect(adapter.getInstalledPluginVersion()).toBe("0.44.0-beta.2");
+        // With an entry in both files, the one read last is the one that is kept.
+        writeFileSync(jsonc, '{ "plugin": ["@cortexkit/opencode-magic-context"] }');
+        expect(adapter.getInstalledPluginVersion()).toBe("0.43.1");
     });
 
     test("an OpenCode 1 host keeps reading the packages tree", () => {

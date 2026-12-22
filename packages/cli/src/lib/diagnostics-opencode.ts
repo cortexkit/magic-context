@@ -31,6 +31,11 @@ import {
     scanHistorianSessionDumpDirs,
 } from "./historian-dump-dirs";
 import { inspectMagicContextLogs, type LogFileInspection, type LogPathOptions } from "./log-lines";
+import {
+    configsByPrecedence,
+    openCodeConfigFilePaths,
+    readOpenCodeConfigFiles,
+} from "./opencode-config-files";
 import { detectOpenCodeInstallations } from "./opencode-detect";
 import {
     chooseOpenCodeHostGeneration,
@@ -49,7 +54,7 @@ import {
     readConfiguredOpenCodePluginSpec,
     readOpenCodeV2CachedPluginVersion,
 } from "./opencode-plugin-cache";
-import { readPluginEntries } from "./opencode-plugin-registration";
+import { type OpenCodePluginConfigs, readPluginEntries } from "./opencode-plugin-registration";
 import {
     type ConfigPaths,
     detectConfigPaths,
@@ -334,7 +339,7 @@ function readLegacyCachedVersion(root: string): string | undefined {
  */
 export function collectOpenCodePluginCacheReport(
     hostGeneration: OpenCodeHostGeneration,
-    opencodeConfig: Record<string, unknown> | null,
+    opencodeConfig: OpenCodePluginConfigs,
     npmVersions: NpmPluginVersions = {},
 ): DiagnosticReport["pluginCache"] {
     const installs: PluginCacheInstall[] = [];
@@ -435,7 +440,7 @@ function readConfig(path: string): { value: Record<string, unknown> | null; erro
     }
 }
 
-export function configHasPluginEntry(config: Record<string, unknown> | null): boolean {
+export function configHasPluginEntry(config: OpenCodePluginConfigs): boolean {
     // Both keys: OpenCode 2 loads `plugin` and `plugins` together.
     // Tuple and OpenCode 2 `{ package, options }` entries register the plugin too.
     const plugins = readPluginEntries(config).map(({ entry }) => pluginEntryPackage(entry));
@@ -914,7 +919,9 @@ export async function collectDiagnostics(
 ): Promise<DiagnosticReport> {
     const pluginVersion = getSelfVersion();
     const configPaths = detectConfigPaths();
-    const opencodeConfig = readConfig(configPaths.opencodeConfig);
+    const opencodeConfigs = configsByPrecedence(
+        readOpenCodeConfigFiles(openCodeConfigFilePaths(configPaths.configDir)).files,
+    );
     const tuiConfig = readConfig(configPaths.tuiConfig);
     const magicContextConfig = readConfig(configPaths.magicContextConfig);
     const storageResolution = getStorageResolution();
@@ -974,7 +981,7 @@ export async function collectDiagnostics(
             noVersion: hostChoice.noVersion,
         },
         configPaths,
-        opencodeConfigHasPlugin: configHasPluginEntry(opencodeConfig.value),
+        opencodeConfigHasPlugin: configHasPluginEntry(opencodeConfigs),
         tuiConfigHasPlugin: configHasPluginEntry(tuiConfig.value),
         magicContextConfig: {
             exists: existsSync(configPaths.magicContextConfig),
@@ -983,7 +990,7 @@ export async function collectDiagnostics(
         },
         pluginCache: collectOpenCodePluginCacheReport(
             hostGeneration,
-            opencodeConfig.value,
+            opencodeConfigs,
             options.npmVersions,
         ),
         storageDir: {

@@ -195,3 +195,23 @@ test("reports malformed files and leaves them alone rather than claiming the set
     expect(result.warnings.at(-1)).toContain("OPENCODE_CONFIG_CONTENT");
     expect(result.info.join(" ")).not.toContain("is disabled");
 });
+
+test("turns background off in opencode.json when that is the file that sets it", () => {
+    const json = user.slice(0, -1);
+    put(json, '{ "compaction": { "background": true } }');
+    put(user, '{ "model": "a/b" } // mine');
+    const result = check({ fix: true });
+    expect(result.writes).toEqual([`Set compaction.background: false in ${json}`]);
+    expect(readFileSync(json, "utf-8")).toBe('{ "compaction": { "background": false } }');
+    expect(readFileSync(user, "utf-8")).toBe('{ "model": "a/b" } // mine');
+});
+
+test("a malformed opencode.json stops the write to opencode.jsonc", () => {
+    const json = user.slice(0, -1);
+    put(json, "{broken");
+    put(user, "{}");
+    const result = check({ fix: true });
+    expect(result.writes).toEqual([]);
+    expect(result.warnings.join("\n")).toContain(`Could not set compaction.background in ${json}:`);
+    expect(readFileSync(user, "utf-8")).toBe("{}");
+});

@@ -18,6 +18,7 @@ import {
 } from "../lib/opencode-plugin-cache";
 import {
     type OpenCodePluginConfigKey,
+    type OpenCodePluginConfigs,
     readPluginEntries,
 } from "../lib/opencode-plugin-registration";
 
@@ -55,7 +56,7 @@ export interface PluginEntryCheckReporter {
 }
 
 export function isOpenCodePluginRegistered(
-    config: Record<string, unknown>,
+    config: OpenCodePluginConfigs,
     configDir: string,
 ): boolean {
     return readPluginEntries(config).some(

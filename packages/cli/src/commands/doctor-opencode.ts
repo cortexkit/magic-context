@@ -95,6 +95,14 @@ import { formatLogFileInspection, inspectMagicContextLogs } from "../lib/log-lin
 import { bundleIssueReport } from "../lib/logs-opencode";
 import { migrateDreamerV2ForDoctor } from "../lib/migrate-dreamer-v2-doctor";
 import { migrateExperimentalPinKeyFilesForDoctor } from "../lib/migrate-experimental-doctor";
+import {
+    configsByPrecedence,
+    disableCompactionSettings,
+    type OpenCodeConfigFiles,
+    openCodeConfigFilePaths,
+    readOpenCodeConfigFiles,
+    writeChangedOpenCodeConfigFiles,
+} from "../lib/opencode-config-files";
 import { detectOpenCodeInstallations } from "../lib/opencode-detect";
 import {
     chooseOpenCodeHostGeneration,
@@ -150,7 +158,10 @@ import {
     type OpenCodePluginConfigUse,
     readOpenCodePluginConfigUse,
 } from "./doctor-opencode-cache";
-import { checkPluginDuplicates } from "./doctor-opencode-plugin-duplicates";
+import {
+    checkPluginDuplicates,
+    listMagicContextPluginEntries,
+} from "./doctor-opencode-plugin-duplicates";
 import {
     checkOpenCodePluginEntry,
     isOpenCodePluginRegistered,
@@ -699,6 +710,24 @@ function openBrowser(url: string): void {
     }
 }
 
+/** What the global OpenCode settings files say about Magic Context right now. */
+function readOpenCodePluginRegistration(configDir: string): OpenCodeConfigFiles & {
+    /** The parsed configs, the one OpenCode reads last first. */
+    configs: Array<Record<string, unknown>>;
+    /** False when a file could not be read, so it may hold an entry nobody can see. */
+    complete: boolean;
+    registered: boolean;
+} {
+    const result = readOpenCodeConfigFiles(openCodeConfigFilePaths(configDir));
+    const configs = configsByPrecedence(result.files);
+    return {
+        ...result,
+        configs,
+        complete: result.unreadable.length === 0,
+        registered: isOpenCodePluginRegistered(configs, configDir),
+    };
+}
+
 export interface IssuePluginFreshness {
     /** Newest published plugin version per dist-tag that was fetched (`latest`, `beta`, ...). */
     npmVersions: Record<string, string>;
@@ -724,19 +753,14 @@ export async function checkPluginFreshnessForIssue(
     const fetchLatest = deps.fetchNpmLatest ?? fetchNpmLatest;
     const paths = detectConfigPaths();
     if (paths.opencodeConfigFormat === "none") return { npmVersions: {} };
-    let config: Record<string, unknown> | undefined;
-    try {
-        config = parse(readFileSync(paths.opencodeConfig, "utf-8")) as Record<string, unknown>;
-    } catch {
-        // An unreadable config cannot show the plugin is absent; check as plain doctor does.
-    }
-    const configDir = dirname(paths.opencodeConfig);
-    if (config && !isOpenCodePluginRegistered(config, configDir)) return { npmVersions: {} };
+    const { configs, complete, registered } = readOpenCodePluginRegistration(paths.configDir);
+    // An unreadable config cannot show the plugin is absent; check as plain doctor does.
+    if (complete && !registered) return { npmVersions: {} };
 
     const npmVersions: Record<string, string> = {};
     const latest = await fetchLatest(PLUGIN_NAME);
     if (latest) npmVersions.latest = latest;
-    const distTag = configuredOpenCodeV2DistTag(config);
+    const distTag = configuredOpenCodeV2DistTag(configs);
     if (distTag) {
         const tagged = await fetchLatest(PLUGIN_NAME, distTag);
         if (tagged) npmVersions[distTag] = tagged;
@@ -745,8 +769,8 @@ export async function checkPluginFreshnessForIssue(
         latestVersion: npmVersions[distTag ?? "latest"] ?? null,
         distTag,
         hostFiles: [],
-        referencedSpecs: config
-            ? readOpenCodePluginConfigUse(config, configDir).referencedSpecs.opencode2
+        referencedSpecs: complete
+            ? readOpenCodePluginConfigUse(configs, paths.configDir).referencedSpecs.opencode2
             : undefined,
     });
     return { npmVersions, openCode2 };
@@ -1398,20 +1422,11 @@ export async function runDoctor(
     let magicContextInstalled = false;
     let magicContextStatusKnown = paths.opencodeConfigFormat === "none";
     if (!magicContextStatusKnown) {
-        try {
-            const config = parse(readFileSync(paths.opencodeConfig, "utf-8")) as Record<
-                string,
-                unknown
-            >;
-            magicContextInstalled = isOpenCodePluginRegistered(
-                config,
-                dirname(paths.opencodeConfig),
-            );
-            magicContextStatusKnown = true;
-        } catch {
-            // An unreadable config cannot establish that the plugin is absent.
-            // Keep store failures visible until registration can be determined.
-        }
+        const { registered, complete } = readOpenCodePluginRegistration(paths.configDir);
+        magicContextInstalled = registered;
+        // An unreadable config cannot establish that the plugin is absent.
+        // Keep store failures visible until registration can be determined.
+        magicContextStatusKnown = registered || complete;
     }
     // Plugin registration follows the active (PATH) install; store checks follow the
     // OpenCode 2 CLI when one is installed beside an OpenCode 1 that PATH resolves
@@ -1632,7 +1647,10 @@ export async function runDoctor(
     if (paths.opencodeConfigFormat === "none") {
         magicContextStatusKnown = true;
     } else {
-        pass(`OpenCode config: ${paths.opencodeConfig}`);
+        const existing = openCodeConfigFilePaths(paths.configDir).filter((path) =>
+            existsSync(path),
+        );
+        pass(`OpenCode config: ${existing.join(", ")}`);
     }
 
     // 3. Check magic-context.jsonc exists + parses + loads through schema
@@ -1936,58 +1954,62 @@ export async function runDoctor(
         warn(message);
     };
     if (paths.opencodeConfigFormat !== "none") {
-        try {
-            const raw = readFileSync(paths.opencodeConfig, "utf-8");
-            const config = parse(raw) as Record<string, unknown>;
-            const configName =
-                paths.opencodeConfigFormat === "jsonc" ? "opencode.jsonc" : "opencode.json";
-            // Relative checkout paths resolve against the config file's directory.
-            const configDir = dirname(paths.opencodeConfig);
-            magicContextInstalled = isOpenCodePluginRegistered(config, configDir);
-            magicContextStatusKnown = true;
-            if (magicContextInstalled) {
+        const registration = readOpenCodePluginRegistration(paths.configDir);
+        magicContextInstalled = registration.registered;
+        magicContextStatusKnown = registration.registered || registration.complete;
+        // One broken file stops every change to both: what it holds is unknown.
+        for (const { path, error } of registration.unreadable) {
+            warn(`Could not read ${path} to verify the plugin entry: ${error.message}`);
+        }
+        if (magicContextInstalled && !registration.complete) {
+            const names = new Set(
+                listMagicContextPluginEntries(registration.files).map((entry) => entry.fileName),
+            );
+            pass(`Plugin registered in ${[...names].join(" and ")}`);
+        } else if (magicContextInstalled) {
+            try {
                 // Duplicates first, so the single-entry checks below see the
                 // deduplicated config when --fix removed the extra entries.
-                if (
-                    checkPluginDuplicates(
-                        config,
-                        configName,
-                        { fix: options.fix, configDir },
-                        {
-                            warn,
-                            pass: (message) => {
-                                pass(message);
-                                fixed++;
-                            },
-                            info: (message) => log.info(message),
+                const files = checkPluginDuplicates(
+                    registration.files,
+                    { fix: options.fix },
+                    {
+                        warn,
+                        pass: (message) => {
+                            pass(message);
+                            fixed++;
                         },
-                    )
-                ) {
-                    writeFileAtomic(paths.opencodeConfig, `${stringify(config, null, 2)}\n`);
-                }
-                // OpenCode 2 loads both plugin arrays. A registration in either is
-                // present, and repairs preserve the existing entry shape/options.
-                const allEntries = readPluginEntries(config);
+                        info: (message) => log.info(message),
+                    },
+                );
+                writeChangedOpenCodeConfigFiles(registration.files, files);
+                // OpenCode loads both plugin arrays of both files. A registration in
+                // any is present, and repairs preserve the existing entry shape/options.
                 if (
-                    allEntries.some(
-                        ({ entry }) =>
-                            isLocalPathPluginEntry(entry) &&
-                            String(entry).includes("magic-context") &&
-                            !isDevPathPluginEntry(entry, configDir),
+                    files.some(({ config, configDir }) =>
+                        readPluginEntries(config).some(
+                            ({ entry }) =>
+                                isLocalPathPluginEntry(entry) &&
+                                String(entry).includes("magic-context") &&
+                                !isDevPathPluginEntry(entry, configDir),
+                        ),
                     )
                 ) {
                     warn(
                         "An unverifiable local OpenCode plugin path was ignored because its package name is not Magic Context",
                     );
                 }
+                const holderPath = listMagicContextPluginEntries(files).at(-1)?.path;
+                const holder = files.find((file) => file.path === holderPath);
                 if (
+                    holder &&
                     checkOpenCodePluginEntry(
-                        config,
-                        configName,
+                        holder.config,
+                        holder.name,
                         {
                             force: options.force,
                             registrationKey: pluginConfigKeyFor(hostGeneration),
-                            configDir,
+                            configDir: holder.configDir,
                         },
                         {
                             pass,
@@ -2000,11 +2022,16 @@ export async function runDoctor(
                         },
                     )
                 ) {
-                    writeFileAtomic(paths.opencodeConfig, `${stringify(config, null, 2)}\n`);
+                    writeFileAtomic(
+                        holder.path,
+                        `${holder.bom}${stringify(holder.config, null, 2)}\n`,
+                    );
                 }
+            } catch (error) {
+                warn(
+                    `Could not update the plugin entry: ${error instanceof Error ? error.message : String(error)}`,
+                );
             }
-        } catch {
-            warn("Could not parse opencode config to verify plugin entry");
         }
     } else {
         magicContextStatusKnown = true;
@@ -2064,11 +2091,47 @@ export async function runDoctor(
             for (const reason of conflictResult.reasons) {
                 fail(`Conflict: ${reason}`);
             }
+            let conflictsToFix = conflictResult.conflicts;
+            const compactionKeys = (["auto", "prune"] as const).filter((key) =>
+                key === "auto" ? conflictsToFix.compactionAuto : conflictsToFix.compactionPrune,
+            );
+            if (compactionKeys.length > 0 || conflictsToFix.dcpPlugin) {
+                const { files, unreadable } = readOpenCodeConfigFiles(
+                    openCodeConfigFilePaths(paths.configDir),
+                );
+                if (unreadable.length > 0) {
+                    warn(
+                        `OpenCode settings were not changed: ${unreadable.map(({ error }) => error.message).join("; ")}`,
+                    );
+                    conflictsToFix = {
+                        ...conflictsToFix,
+                        compactionAuto: false,
+                        compactionPrune: false,
+                        dcpPlugin: false,
+                    };
+                } else if (compactionEnabled && compactionKeys.length > 0 && files.length > 0) {
+                    // Turned off here, in the file that holds the setting: the fixer
+                    // below changes only one global file (opencode.jsonc when it exists).
+                    const next = disableCompactionSettings(files, ["auto", "prune"]);
+                    const written = writeChangedOpenCodeConfigFiles(files, next);
+                    if (written.length > 0) {
+                        pass(`Fixed: Disabled auto-compaction in ${written.join(" and ")}`);
+                        fixed++;
+                        warn("Restart OpenCode for conflict fixes to take effect");
+                    }
+                    const left = detectConflicts(cwd, { compactionEnabled, hostGeneration });
+                    conflictsToFix = {
+                        ...conflictsToFix,
+                        compactionAuto: left.conflicts.compactionAuto,
+                        compactionPrune: left.conflicts.compactionPrune,
+                    };
+                }
+            }
             // Auto-fix conflicts. In compaction-off mode the fixer skips native
             // compaction fields (compaction.auto/prune) — it may report, never
             // repair, native compaction fields in that mode. DCP and OMO hook
             // fixes keep their existing policy in BOTH modes.
-            const actions = fixConflicts(cwd, conflictResult.conflicts, { compactionEnabled });
+            const actions = fixConflicts(cwd, conflictsToFix, { compactionEnabled });
             for (const action of actions) {
                 pass(`Fixed: ${action}`);
                 fixed++;
@@ -2202,21 +2265,13 @@ export async function runDoctor(
     // wrong provider issues before relying on semantic memory search. The local
     // runtime is looked for where the active host installs plugins: OpenCode 2
     // installs into its own `npm/` cache, not OpenCode 1's `packages/`.
-    let embeddingHostConfig: Record<string, unknown> | null = null;
-    try {
-        if (paths.opencodeConfigFormat !== "none")
-            embeddingHostConfig = parse(readFileSync(paths.opencodeConfig, "utf-8")) as Record<
-                string,
-                unknown
-            >;
-    } catch {
-        // Unreadable config: the host loads the `latest` slot.
-    }
+    // A config that can't be read counts as following the `latest` slot.
+    const embeddingHostConfigs = readOpenCodePluginRegistration(paths.configDir).configs;
     // Only the copy the host loads can break local embeddings, so only that
     // copy is checked; a healthy copy elsewhere must not hide a broken one.
     const embeddingInstalls = getOpenCodeLoadedPluginInstallRoots(
         hostGeneration,
-        embeddingHostConfig,
+        embeddingHostConfigs,
     );
     const unusedInstalls = embeddingInstalls.others.filter((root) => existsSync(root));
     if (unusedInstalls.length > 0)
@@ -2360,15 +2415,10 @@ export async function runDoctor(
     // rewritten it; an unreadable config leaves every copy counted.
     if (magicContextInstalled) {
         let pluginConfigUse: OpenCodePluginConfigUse | undefined;
-        if (paths.opencodeConfigFormat !== "none") {
-            try {
-                pluginConfigUse = readOpenCodePluginConfigUse(
-                    parse(readFileSync(paths.opencodeConfig, "utf-8")) as Record<string, unknown>,
-                    dirname(paths.opencodeConfig),
-                );
-            } catch {
-                // An unreadable config was already reported above.
-            }
+        const registration = readOpenCodePluginRegistration(paths.configDir);
+        // An unreadable config was already reported above; it may reference any copy.
+        if (registration.complete) {
+            pluginConfigUse = readOpenCodePluginConfigUse(registration.configs, paths.configDir);
         }
         const cacheResult = await clearPluginCache({
             force: options.force,
@@ -2435,18 +2485,8 @@ export async function runDoctor(
         // 8b. OpenCode 2 caches plugins under `npm/<name>@<spec>/<generation>/` and
         // never replaces an `@latest` install on its own. An entry that follows
         // another dist-tag (`@beta`, `@next`) loads from that tag's slot, which is
-        // stale against the tag's current version, not against `latest`. The config
-        // is read again here because the entry check above may have rewritten it.
-        let v2DistTag: string | undefined;
-        if (paths.opencodeConfigFormat !== "none") {
-            try {
-                v2DistTag = configuredOpenCodeV2DistTag(
-                    parse(readFileSync(paths.opencodeConfig, "utf-8")) as Record<string, unknown>,
-                );
-            } catch {
-                // An unreadable config was already reported; check the `@latest` slot.
-            }
-        }
+        // stale against the tag's current version, not against `latest`.
+        const v2DistTag = configuredOpenCodeV2DistTag(registration.configs);
         const v2Cache = reportOpenCodeV2PluginCache(
             checkOpenCodeV2PluginCache({
                 fix: options.fix,

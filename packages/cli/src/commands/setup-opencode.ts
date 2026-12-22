@@ -34,6 +34,19 @@ import {
     readMagicContextConfigForSetup,
 } from "../lib/jsonc-config";
 import { pickModel } from "../lib/model-picker";
+import {
+    appendPluginEntry,
+    type CompactionKey,
+    defaultOpenCodeConfigFile,
+    disableCompactionSettings,
+    editOpenCodeConfigFile,
+    type OpenCodeConfigFile,
+    openCodeConfigFilePaths,
+    readOpenCodeConfigFiles,
+    readOpenCodeConfigFilesForUpdate,
+    siblingOpenCodeConfigPaths,
+    writeChangedOpenCodeConfigFiles,
+} from "../lib/opencode-config-files";
 import { detectOpenCode } from "../lib/opencode-detect";
 import { getAvailableModels, getOpenCodeVersion } from "../lib/opencode-helpers";
 import {
@@ -47,6 +60,13 @@ import {
 } from "../lib/opencode-plugin-registration";
 import { detectConfigPaths } from "../lib/paths";
 import { confirm, intro, log, note, outro, promptIO, spinner } from "../lib/prompts";
+import {
+    applyPluginDuplicatePlan,
+    listMagicContextPluginEntries,
+    PLUGIN_DUPLICATES_LEFT,
+    planPluginDuplicates,
+    spansConfigFiles,
+} from "./doctor-opencode-plugin-duplicates";
 
 const DCP_PLUGIN_NAME = "@tarquinen/opencode-dcp";
 
@@ -80,17 +100,27 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 // ─── Config Manipulators ──────────────────────────────────
 
+interface OpenCodeConfigPlan {
+    /** The file the plugin is registered in once `write` has run. */
+    pluginPath: string;
+    /** Where a duplicate entry was removed from, if the other file held one. */
+    removedDuplicateFrom: string[];
+    write(): void;
+}
+
 /**
- * The new contents of opencode.jsonc with the plugin registered, or null when
- * the file already has everything setup would write. Nothing is written here,
- * so setup can prepare every config before changing any of them.
+ * Prepare the OpenCode settings with the plugin registered. Nothing is written
+ * until `write` is called, so setup can prepare every config before changing any
+ * of them. `opencode.json` and `opencode.jsonc` are both live, so an entry or a
+ * compaction setting is changed in the file that already holds it; `configPath`
+ * is only the file to create when neither exists.
  */
 function planOpenCodeConfigUpdate(
     configPath: string,
     removeDcp = false,
     /**
      * The resolved MC compaction mode. When `false` (compaction-off mode), the
-     * writer must not change the host's compaction settings in opencode.jsonc:
+     * writer must not change the host's compaction settings:
      * native compaction (or nothing) is the user's chosen
      * window manager, so pre-existing native compaction fields are left
      * byte-for-byte as found. Default `true` (mode-on) preserves today's write
@@ -103,41 +133,49 @@ function planOpenCodeConfigUpdate(
      * entry must go under the host's own key or the plugin loads twice.
      */
     hostGeneration: OpenCodeHostGeneration = "v1",
-): string | null {
+): OpenCodeConfigPlan {
     const registrationKey = pluginConfigKeyFor(hostGeneration);
-    const compactionDefaults = {
-        auto: false,
-        prune: false,
-        ...(hostGeneration === "v2" ? { background: false } : {}),
-    };
+    const compactionKeys: CompactionKey[] =
+        hostGeneration === "v2" ? ["auto", "prune", "background"] : ["auto", "prune"];
     // The detection result predates interactive prompts. Re-read at commit time so
     // a config created while the wizard was open is merged instead of overwritten.
-    const existsAtCommit = existsSync(configPath);
-    const existing = existsAtCommit ? readJsoncConfigForUpdate(configPath) : {};
-    if (!existsAtCommit) {
+    const before = readOpenCodeConfigFilesForUpdate(siblingOpenCodeConfigPaths(configPath));
+    const fallback = defaultOpenCodeConfigFile(before);
+    if (!fallback) {
         const created: Record<string, unknown> = { [registrationKey]: [PLUGIN_ENTRY] };
         if (compactionEnabled) {
-            created.compaction = compactionDefaults;
+            created.compaction = Object.fromEntries(compactionKeys.map((key) => [key, false]));
         }
-        return `${stringifyJsonc(created, null, 2)}\n`;
+        return {
+            pluginPath: configPath,
+            removedDuplicateFrom: [],
+            write: () => writeFileAtomic(configPath, `${stringifyJsonc(created, null, 2)}\n`),
+        };
     }
 
-    const document = readJsoncTextForEdit(configPath);
-    let text = document.text;
-    let changed = false;
-    // Both keys are live registrations on OpenCode 2; read them together so a
-    // checkout registered under `plugins` is never doubled by an npm entry.
-    const rawPlugins: unknown[] = readPluginEntries(existing).map(({ entry }) => entry);
-    const retainedPlugins = removeDcp
-        ? rawPlugins.filter((plugin) => !matchesPluginEntry(plugin, DCP_PLUGIN_NAME))
-        : rawPlugins;
+    let files = before;
+    if (removeDcp) {
+        files = files.map((file) =>
+            editOpenCodeConfigFile(file, (text) =>
+                OPENCODE_PLUGIN_CONFIG_KEYS.reduce(
+                    (next, key) =>
+                        removeJsoncArrayEntries(next, [key], (plugin) =>
+                            matchesPluginEntry(plugin, DCP_PLUGIN_NAME),
+                        ).text,
+                    text,
+                ),
+            ),
+        );
+    }
 
     if (
-        retainedPlugins.some(
-            (plugin) =>
-                isLocalPathPluginEntry(plugin) &&
-                String(plugin).includes("magic-context") &&
-                !isDevPathPluginEntry(plugin, dirname(configPath)),
+        files.some(({ config, configDir }) =>
+            readPluginEntries(config).some(
+                ({ entry }) =>
+                    isLocalPathPluginEntry(entry) &&
+                    String(entry).includes("magic-context") &&
+                    !isDevPathPluginEntry(entry, configDir),
+            ),
         )
     ) {
         log.warn(
@@ -145,50 +183,45 @@ function planOpenCodeConfigUpdate(
         );
     }
 
-    if (removeDcp) {
-        for (const key of OPENCODE_PLUGIN_CONFIG_KEYS) {
-            if (!Array.isArray(existing[key])) continue;
-            const result = removeJsoncArrayEntries(text, [key], (plugin) =>
-                matchesPluginEntry(plugin, DCP_PLUGIN_NAME),
+    // Both files and both keys hold live registrations; read them together so an
+    // entry in one place is never doubled in another.
+    const duplicates = planPluginDuplicates(files);
+    let removedDuplicateFrom: string[] = [];
+    if (duplicates.action !== "none" && spansConfigFiles(duplicates.entries)) {
+        if (duplicates.action === "dedupe") {
+            files = applyPluginDuplicatePlan(files, duplicates);
+            const { keep, remove } = duplicates;
+            removedDuplicateFrom = [
+                ...new Set(remove.map((entry) => entry.path).filter((path) => path !== keep.path)),
+            ];
+        } else {
+            log.warn(
+                `Magic Context is registered in both ${files.map((file) => file.path).join(" and ")}. ${PLUGIN_DUPLICATES_LEFT[duplicates.reason]}`,
             );
-            if (result.removed) {
-                text = result.text;
-                changed = true;
-            }
         }
     }
 
-    const hasNpmEntry = retainedPlugins.some((plugin) => matchesPluginEntry(plugin, PLUGIN_NAME));
-    const hasDevEntry = retainedPlugins.some((plugin) =>
-        isDevPathPluginEntry(plugin, dirname(configPath)),
-    );
-    if (!hasNpmEntry && !hasDevEntry) {
-        text = Array.isArray(existing[registrationKey])
-            ? appendJsoncArrayValues(text, [registrationKey], [PLUGIN_ENTRY])
-            : setJsoncValue(text, [registrationKey], [PLUGIN_ENTRY]);
-        changed = true;
+    let pluginPath = listMagicContextPluginEntries(files).at(-1)?.path;
+    if (pluginPath === undefined) {
+        pluginPath = fallback.path;
+        files = files.map((file) =>
+            file.path === fallback.path
+                ? appendPluginEntry(file, registrationKey, PLUGIN_ENTRY)
+                : file,
+        );
     }
 
     // In compaction-off mode native fields are never changed. In mode-on, update
     // existing booleans in place so comments and the rest of the file stay intact.
-    if (compactionEnabled) {
-        const compaction = existing.compaction;
-        const hasCompactionObject =
-            typeof compaction === "object" && compaction !== null && !Array.isArray(compaction);
-        if (!hasCompactionObject) {
-            text = setJsoncValue(text, ["compaction"], compactionDefaults);
-            changed = true;
-        } else {
-            const fields = compaction as Record<string, unknown>;
-            for (const key of Object.keys(compactionDefaults)) {
-                if (fields[key] === false) continue;
-                text = setJsoncValue(text, ["compaction", key], false);
-                changed = true;
-            }
-        }
-    }
+    if (compactionEnabled) files = disableCompactionSettings(files, compactionKeys);
 
-    return changed ? document.bom + text : null;
+    return {
+        pluginPath,
+        removedDuplicateFrom,
+        write: () => {
+            writeChangedOpenCodeConfigFiles(before, files);
+        },
+    };
 }
 
 export function addPluginToOpenCodeConfig(
@@ -198,8 +231,7 @@ export function addPluginToOpenCodeConfig(
     compactionEnabled = true,
     hostGeneration: OpenCodeHostGeneration = "v1",
 ): void {
-    const text = planOpenCodeConfigUpdate(configPath, removeDcp, compactionEnabled, hostGeneration);
-    if (text !== null) writeFileAtomic(configPath, text);
+    planOpenCodeConfigUpdate(configPath, removeDcp, compactionEnabled, hostGeneration).write();
 }
 
 /**
@@ -264,11 +296,9 @@ function pluginEntryName(entry: unknown): string {
 }
 
 async function resolveDcpConflictBeforeSetup(
-    configPath: string,
-    format: "json" | "jsonc" | "none",
+    files: readonly OpenCodeConfigFile[],
 ): Promise<boolean> {
-    if (format === "none") return false;
-    const dcpEntries = findDcpPluginEntries(readJsoncConfigForUpdate(configPath));
+    const dcpEntries = files.flatMap((file) => findDcpPluginEntries(file.config));
     if (dcpEntries.length === 0) return false;
 
     log.warn(`Found conflicting plugin: ${pluginEntryName(dcpEntries[0])}`);
@@ -355,10 +385,10 @@ export function writeMagicContextConfig(
 }
 
 /**
- * Prepare opencode.jsonc, magic-context.jsonc and (on OpenCode 1) tui.jsonc
+ * Prepare the OpenCode settings, magic-context.jsonc and (on OpenCode 1) tui.jsonc
  * first, then write them. Any config that cannot be updated stops setup before
  * the first write, instead of leaving the earlier files changed and the later
- * ones not.
+ * ones not. Returns where the plugin is registered now.
  */
 export function applyOpenCodeSetupConfigs(
     paths: { opencodeConfig: string; magicContextConfig: string; tuiConfig: string },
@@ -368,8 +398,8 @@ export function applyOpenCodeSetupConfigs(
         hostGeneration: OpenCodeHostGeneration;
         magicContext: MagicContextSetupChoices;
     },
-): void {
-    const opencodeText = planOpenCodeConfigUpdate(
+): Pick<OpenCodeConfigPlan, "pluginPath" | "removedDuplicateFrom"> {
+    const opencodePlan = planOpenCodeConfigUpdate(
         paths.opencodeConfig,
         choices.removeDcp,
         choices.compactionEnabled,
@@ -380,10 +410,12 @@ export function applyOpenCodeSetupConfigs(
     // is a 1.x-only surface and registers nothing on a 2.x host.
     const tuiText = choices.hostGeneration === "v1" ? planTuiConfigUpdate(paths.tuiConfig) : null;
 
-    if (opencodeText !== null) writeFileAtomic(paths.opencodeConfig, opencodeText);
+    opencodePlan.write();
     writeFileAtomic(paths.magicContextConfig, magicContextText, { ownerOnly: true });
     if (tuiText !== null) writeFileAtomic(paths.tuiConfig, tuiText);
+    return opencodePlan;
 }
+
 // ─── Main Setup Flow ──────────────────────────────────────
 
 export async function runSetup(dryRun = false): Promise<number> {
@@ -463,7 +495,7 @@ export async function runSetup(dryRun = false): Promise<number> {
         try {
             // Fail before touching any setup target if one existing file is malformed.
             assertJsoncConfigsParseable([
-                paths.opencodeConfig,
+                ...openCodeConfigFilePaths(paths.configDir),
                 paths.magicContextConfig,
                 paths.tuiConfig,
             ]);
@@ -474,10 +506,10 @@ export async function runSetup(dryRun = false): Promise<number> {
         }
     }
 
+    const openCodeConfigs = readOpenCodeConfigFiles(openCodeConfigFilePaths(paths.configDir));
+
     // ─── Step 4: Check for DCP plugin conflict before mutating setup files ────────
-    const removeDcp = dryRun
-        ? false
-        : await resolveDcpConflictBeforeSetup(paths.opencodeConfig, paths.opencodeConfigFormat);
+    const removeDcp = dryRun ? false : await resolveDcpConflictBeforeSetup(openCodeConfigs.files);
 
     // Resolve the MC compaction mode once for all writer/fixer/summary calls.
     // CLI writers load user-tier config through the same loader the plugin uses
@@ -489,10 +521,14 @@ export async function runSetup(dryRun = false): Promise<number> {
     // Collect every interactive choice before applying setup writes. A cancelled
     // wizard can then unwind without leaving only some target files updated.
     if (dryRun) {
+        const registeredIn = listMagicContextPluginEntries(openCodeConfigs.files).at(-1)?.path;
+        const plugin = registeredIn
+            ? `keep the plugin entry in ${registeredIn}`
+            : `add the plugin to ${paths.opencodeConfig}`;
         log.message(
             compactionEnabled
-                ? `[dry-run] would add the plugin to ${paths.opencodeConfig} and disable compaction`
-                : `[dry-run] would add the plugin to ${paths.opencodeConfig} (compaction-off mode — native compaction fields left untouched)`,
+                ? `[dry-run] would ${plugin} and disable compaction`
+                : `[dry-run] would ${plugin} (compaction-off mode — native compaction fields left untouched)`,
         );
     }
 
@@ -593,8 +629,9 @@ export async function runSetup(dryRun = false): Promise<number> {
     }
 
     if (!dryRun) {
+        let registration: ReturnType<typeof applyOpenCodeSetupConfigs>;
         try {
-            applyOpenCodeSetupConfigs(paths, {
+            registration = applyOpenCodeSetupConfigs(paths, {
                 removeDcp,
                 compactionEnabled,
                 hostGeneration,
@@ -611,7 +648,10 @@ export async function runSetup(dryRun = false): Promise<number> {
             outro("Setup stopped — fix the problem above and rerun setup.");
             return 1;
         }
-        log.success(`Plugin added to ${paths.opencodeConfig}`);
+        log.success(`Plugin added to ${registration.pluginPath}`);
+        for (const path of registration.removedDuplicateFrom) {
+            log.success(`Removed the duplicate plugin entry from ${path}`);
+        }
         if (removeDcp) log.success("Removed opencode-dcp from plugin list");
         if (compactionEnabled) {
             log.info("Disabled built-in compaction (auto=false, prune=false)");
@@ -631,9 +671,20 @@ export async function runSetup(dryRun = false): Promise<number> {
         // The conflict fixers edit other OpenCode and oh-my-opencode configs on
         // disk; they run after Magic Context's own configs are in place.
         if (conflictFix) {
-            const actions = fixConflicts(process.cwd(), conflictFix, {
-                compactionEnabled,
-            });
+            // The global compaction settings were turned off above, in the file that
+            // holds them. The fixer changes only one global file (opencode.jsonc when it
+            // exists), so it gets the compaction conflict only when one is still left,
+            // for example in a project file.
+            const remaining = detectConflicts(process.cwd(), { compactionEnabled }).conflicts;
+            const actions = fixConflicts(
+                process.cwd(),
+                {
+                    ...conflictFix,
+                    compactionAuto: conflictFix.compactionAuto && remaining.compactionAuto,
+                    compactionPrune: conflictFix.compactionPrune && remaining.compactionPrune,
+                },
+                { compactionEnabled },
+            );
             if (actions.length > 0) {
                 for (const action of actions) log.success(action);
             } else {

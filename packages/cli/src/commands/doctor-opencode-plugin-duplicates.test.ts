@@ -2,8 +2,12 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parse, stringify } from "comment-json";
+import { parse } from "comment-json";
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
+import {
+    readOpenCodeConfigFiles,
+    writeChangedOpenCodeConfigFiles,
+} from "../lib/opencode-config-files";
 import { checkPluginDuplicates } from "./doctor-opencode-plugin-duplicates";
 
 const FIXTURES = join(import.meta.dir, "fixtures/plugin-duplicates");
@@ -27,9 +31,8 @@ function makeDevCheckout(): string {
 }
 
 /**
- * Runs the doctor step the way runDoctor does: parse the config file with
- * comment-json, run the check, and write the config back only when it reports
- * a change.
+ * Runs the doctor step the way runDoctor does: read the settings files, run the
+ * check, and write back only the files it changed.
  */
 function runCheck(fixture: string, options: { fix?: boolean; devPath?: string } = {}) {
     const dir = createTestTempDirFromPath(join(tmpdir(), "mc-dup-cfg-"));
@@ -42,18 +45,17 @@ function runCheck(fixture: string, options: { fix?: boolean; devPath?: string } 
     const warns: string[] = [];
     const passes: string[] = [];
     const infos: string[] = [];
-    const config = parse(readFileSync(path, "utf-8")) as Record<string, unknown>;
-    const changed = checkPluginDuplicates(
-        config,
-        "opencode.jsonc",
-        { fix: options.fix, configDir: dir },
+    const { files } = readOpenCodeConfigFiles([path]);
+    const next = checkPluginDuplicates(
+        files,
+        { fix: options.fix },
         {
             warn: (m) => warns.push(m),
             pass: (m) => passes.push(m),
             info: (m) => infos.push(m),
         },
     );
-    if (changed) writeFileSync(path, `${stringify(config, null, 2)}\n`);
+    const changed = writeChangedOpenCodeConfigFiles(files, next).length > 0;
     const after = readFileSync(path, "utf-8");
     return {
         before: text,

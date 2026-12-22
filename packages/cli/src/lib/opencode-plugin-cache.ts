@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { readPluginEntries } from "./opencode-plugin-registration";
+import { type OpenCodePluginConfigs, readPluginEntries } from "./opencode-plugin-registration";
 import { getOpenCodePluginCacheDir, getOpenCodeV2NpmCacheDir } from "./paths";
 
 export const OPENCODE_PLUGIN_NAME = "@cortexkit/opencode-magic-context";
@@ -70,9 +70,7 @@ export function isOpenCodePluginDistTag(spec: string): boolean {
  * keys. Falls back to `latest` when the config has no registry entry for the
  * package, which is what setup writes.
  */
-export function readConfiguredOpenCodePluginSpec(
-    config: Record<string, unknown> | null | undefined,
-): string {
+export function readConfiguredOpenCodePluginSpec(config: OpenCodePluginConfigs): string {
     for (const { entry } of readPluginEntries(config)) {
         const specifier = pluginEntrySpecifier(entry);
         const spec = specifier === undefined ? undefined : openCodeV2PluginSpecOf(specifier);
@@ -93,7 +91,7 @@ export type OpenCodePluginCacheHost = "opencode1" | "opencode2";
  * therefore means no cached copy of the package is loaded by that host.
  */
 export function readReferencedOpenCodePluginSpecs(
-    config: Record<string, unknown> | null | undefined,
+    config: OpenCodePluginConfigs,
     host: OpenCodePluginCacheHost,
 ): Set<string> {
     const specs = new Set<string>();
@@ -219,7 +217,7 @@ export function openCodeV2SlotSpec(spec: string, platform: NodeJS.Platform = pro
  */
 export function getOpenCodePluginInstallRoots(
     hostGeneration: OpenCodeHostGeneration,
-    config?: Record<string, unknown> | null,
+    config?: OpenCodePluginConfigs,
     npmCacheDir = getOpenCodeV2NpmCacheDir(),
     platform: NodeJS.Platform = process.platform,
 ): string[] {
@@ -244,7 +242,7 @@ export function getOpenCodePluginInstallRoots(
  */
 export function getOpenCodeLoadedPluginInstallRoots(
     hostGeneration: OpenCodeHostGeneration,
-    config?: Record<string, unknown> | null,
+    config?: OpenCodePluginConfigs,
     npmCacheDir = getOpenCodeV2NpmCacheDir(),
     platform: NodeJS.Platform = process.platform,
 ): { loaded: string[]; others: string[] } {

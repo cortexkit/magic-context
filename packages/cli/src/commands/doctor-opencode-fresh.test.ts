@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
@@ -8,7 +8,12 @@ const root = createTestTempDirFromPath(join(tmpdir(), "doctor-opencode-fresh-"))
 const cli = resolve(import.meta.dir, "../index.ts");
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
-async function doctor(name: string, config: string, version = "1.18.31") {
+async function doctor(
+    name: string,
+    config: string,
+    version = "1.18.31",
+    options: { jsonc?: string; args?: string[]; cached?: string } = {},
+) {
     const home = join(root, name);
     const bin = join(home, "bin");
     const configDir = join(home, "config");
@@ -19,10 +24,29 @@ async function doctor(name: string, config: string, version = "1.18.31") {
     mkdirSync(bin, { recursive: true });
     mkdirSync(tempDir, { recursive: true });
     mkdirSync(join(configDir, "opencode"), { recursive: true });
-    writeFileSync(join(configDir, "opencode", "opencode.json"), config);
+    const jsonPath = join(configDir, "opencode", "opencode.json");
+    const jsoncPath = join(configDir, "opencode", "opencode.jsonc");
+    writeFileSync(jsonPath, config);
+    if (options.jsonc !== undefined) writeFileSync(jsoncPath, options.jsonc);
+    if (options.cached !== undefined) {
+        const plugin = "@cortexkit/opencode-magic-context";
+        const packageDir = join(
+            home,
+            "cache/opencode/packages",
+            `${plugin}@latest`,
+            "node_modules",
+            plugin,
+        );
+        mkdirSync(packageDir, { recursive: true });
+        writeFileSync(
+            join(packageDir, "package.json"),
+            JSON.stringify({ name: plugin, version: options.cached }),
+        );
+    }
     // Only installation discovery needs this executable; no host or provider starts.
     writeFileSync(join(bin, "opencode"), `#!/bin/sh\necho ${version}\n`, { mode: 0o755 });
-    const child = Bun.spawn([process.execPath, cli, "doctor", "--harness", "opencode", "--force"], {
+    const args = options.args ?? ["--force"];
+    const child = Bun.spawn([process.execPath, cli, "doctor", "--harness", "opencode", ...args], {
         windowsHide: true,
         env: {
             PATH: `${bin}:${process.env.PATH}`,
@@ -50,7 +74,15 @@ async function doctor(name: string, config: string, version = "1.18.31") {
         new Response(child.stderr).text(),
         child.exited,
     ]);
-    return { output: stdout + stderr, exitCode };
+    return {
+        output: stdout + stderr,
+        exitCode,
+        home,
+        jsonPath,
+        jsoncPath,
+        json: readFileSync(jsonPath, "utf-8"),
+        jsonc: options.jsonc === undefined ? null : readFileSync(jsoncPath, "utf-8"),
+    };
 }
 
 test("fresh unregistered OpenCode needs neither registration nor a first-session database", async () => {
@@ -107,4 +139,94 @@ test("doctor reports the same DCP conflict for a plugins object and a legacy plu
         "2.0.22",
     );
     expect(legacy.output).toContain(DCP_CONFLICT);
+});
+
+const PLUGIN = "@cortexkit/opencode-magic-context";
+const NO_COMPACTION = '"compaction": { "auto": false, "prune": false }';
+
+test("doctor finds an entry in opencode.json next to an opencode.jsonc without one", async () => {
+    const json = `{ "plugin": ["${PLUGIN}@latest"] }`;
+    const jsonc = `{\n  // mine\n  ${NO_COMPACTION}\n}\n`;
+    const result = await doctor("json-entry", json, undefined, {
+        jsonc,
+        args: [],
+        cached: "0.1.0",
+    });
+    expect(result.output).toContain("Plugin registered in opencode.json\n");
+    expect(result.output).toContain(`OpenCode config: ${result.jsonPath}, ${result.jsoncPath}`);
+    expect(result.output).not.toContain("is not installed there");
+    // The cached copy is the one the opencode.json entry loads.
+    expect(result.output).toContain("Plugin cache version check unavailable");
+    expect(result.output).not.toContain("unused cached copy");
+    expect([result.json, result.jsonc]).toEqual([json, jsonc]);
+});
+
+test("the issue report sees an entry in opencode.json next to an opencode.jsonc", async () => {
+    const result = await doctor(
+        "json-entry-report",
+        `{ "plugin": ["${PLUGIN}@latest"] }`,
+        undefined,
+        {
+            jsonc: "{}",
+            args: ["--issue", "--report", "report.md"],
+        },
+    );
+    expect(readFileSync(join(result.home, "report.md"), "utf-8")).toContain(
+        "Plugin registered in opencode config: true",
+    );
+});
+
+test("doctor --force upgrades the entry in the file that holds it", async () => {
+    const jsonc = `{ ${NO_COMPACTION} }`;
+    const result = await doctor(
+        "json-entry-force",
+        `{ "plugin": ["${PLUGIN}@0.42.6"] }`,
+        undefined,
+        {
+            jsonc,
+        },
+    );
+    expect(JSON.parse(result.json)).toEqual({ plugin: [`${PLUGIN}@latest`] });
+    expect(result.jsonc).toBe(jsonc);
+});
+
+test("doctor names both files holding an entry, and --fix keeps the one in opencode.jsonc", async () => {
+    const json = `{ "plugin": ["other", "${PLUGIN}@latest"] }`;
+    const jsonc = `{\n  // mine\n  "plugin": ["${PLUGIN}@latest"],\n  ${NO_COMPACTION}\n}\n`;
+    const plain = await doctor("both-plain", json, undefined, { jsonc, args: [] });
+    expect(plain.output).toContain(
+        "Magic Context is registered 2 times in opencode.json and opencode.jsonc",
+    );
+    expect([plain.json, plain.jsonc]).toEqual([json, jsonc]);
+
+    const fixed = await doctor("both-fix", json, undefined, { jsonc, args: ["--fix"] });
+    expect(fixed.output).toContain(
+        `Removed 1 duplicate Magic Context entry from opencode.json; kept ${PLUGIN}@latest under "plugin" in opencode.jsonc`,
+    );
+    expect([fixed.json, fixed.jsonc]).toEqual(['{ "plugin": ["other"] }', jsonc]);
+});
+
+test("doctor turns compaction off in opencode.json when that is where it is on", async () => {
+    const jsonc = `{ "plugin": ["${PLUGIN}@latest"] }`;
+    const result = await doctor(
+        "json-compaction",
+        '{ "compaction": { "auto": true, "prune": false } }',
+        undefined,
+        { jsonc, args: [] },
+    );
+    expect(result.output).toContain(`Fixed: Disabled auto-compaction in ${result.jsonPath}`);
+    expect(result.json).toBe('{ "compaction": { "auto": false, "prune": false } }');
+    expect(result.jsonc).toBe(jsonc);
+});
+
+test("an unparseable opencode.json stops every change to opencode.jsonc and is named", async () => {
+    const jsonc = `{ "plugin": ["${PLUGIN}@0.42.6"], "compaction": { "auto": true } }`;
+    const result = await doctor("broken-json", "{broken", undefined, {
+        jsonc,
+        args: ["--force", "--fix"],
+    });
+    expect(result.output).toContain("Plugin registered in opencode.jsonc");
+    expect(result.output).toContain(`Could not read ${result.jsonPath}`);
+    expect(result.output).toContain("OpenCode settings were not changed");
+    expect([result.json, result.jsonc]).toEqual(["{broken", jsonc]);
 });

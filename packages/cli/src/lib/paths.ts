@@ -15,7 +15,11 @@ import type { HarnessId } from "@magic-context/core/shared/harness";
 
 export interface ConfigPaths {
     configDir: string;
-    /** opencode.json or opencode.jsonc */
+    /**
+     * The file a setting found in neither opencode.json nor opencode.jsonc is
+     * written to. Both files are live when both exist, so to find out what the
+     * settings say, read them through `readOpenCodeConfigFiles`.
+     */
     opencodeConfig: string;
     opencodeConfigFormat: "json" | "jsonc" | "none";
     magicContextConfig: string;

@@ -620,3 +620,117 @@ describe("setup-opencode inserts follow the file's layout", () => {
         });
     });
 });
+
+describe("setup-opencode with both opencode.json and opencode.jsonc", () => {
+    const LATEST = "@cortexkit/opencode-magic-context@latest";
+    const OFF = '"compaction": { "auto": false, "prune": false }';
+
+    function run(
+        json: string,
+        jsonc: string,
+        options: { removeDcp?: boolean; host?: "v1" | "v2" } = {},
+    ) {
+        const dir = tempDir();
+        const jsonPath = join(dir, "opencode.json");
+        const jsoncPath = join(dir, "opencode.jsonc");
+        writeFileSync(jsonPath, json);
+        writeFileSync(jsoncPath, jsonc);
+        const add = () =>
+            addPluginToOpenCodeConfig(
+                jsoncPath,
+                "jsonc",
+                options.removeDcp,
+                true,
+                options.host ?? "v1",
+            );
+        const read = () => ({
+            json: readFileSync(jsonPath, "utf-8"),
+            jsonc: readFileSync(jsoncPath, "utf-8"),
+        });
+        return { add, read, jsonPath, jsoncPath };
+    }
+
+    it("leaves an entry in opencode.json where it is and adds no second one", () => {
+        const json = `{ "plugin": ["${LATEST}"] }\n`;
+        const jsonc = `{\n  // mine\n  ${OFF}\n}\n`;
+        const { add, read } = run(json, jsonc);
+        add();
+        expect(read()).toEqual({ json, jsonc });
+    });
+
+    it("keeps the opencode.jsonc entry when both files hold one, with the removed entry's options", () => {
+        const { add, read } = run(
+            `{\n  "plugin": [\n    "other", // keep\n    ["${LATEST}", { "a": 1 }]\n  ]\n}\n`,
+            `{\n  // mine\n  "plugin": ["@cortexkit/opencode-magic-context@0.42.6"],\n  ${OFF}\n}\n`,
+        );
+        add();
+        expect(read()).toEqual({
+            json: '{\n  "plugin": [\n    "other" // keep\n  ]\n}\n',
+            jsonc: `{\n  // mine\n  "plugin": [["@cortexkit/opencode-magic-context@0.42.6",{"a":1}]],\n  ${OFF}\n}\n`,
+        });
+    });
+
+    it("turns compaction off in opencode.json when that is where it is set", () => {
+        const { add, read } = run(
+            '{ "compaction": { "auto": true, "prune": false } }',
+            `{ "plugin": ["${LATEST}"] }`,
+        );
+        add();
+        expect(read()).toEqual({
+            json: '{ "compaction": { "auto": false, "prune": false } }',
+            jsonc: `{ "plugin": ["${LATEST}"] }`,
+        });
+    });
+
+    it("turns compaction off in opencode.jsonc when its value overrides opencode.json", () => {
+        const { add, read } = run(
+            `{ "plugin": ["${LATEST}"], ${OFF} }`,
+            '{ "compaction": { "auto": true } }',
+        );
+        add();
+        expect(read()).toEqual({
+            json: `{ "plugin": ["${LATEST}"], ${OFF} }`,
+            jsonc: '{ "compaction": { "auto": false } }',
+        });
+    });
+
+    it("writes nothing when opencode.json cannot be parsed, and names it", () => {
+        const { add, read, jsonPath } = run("{broken", "{}");
+        expect(add).toThrow(`Refusing to overwrite unparseable config ${jsonPath}`);
+        expect(read()).toEqual({ json: "{broken", jsonc: "{}" });
+    });
+
+    it("removes opencode-dcp from both files", () => {
+        const { add, read } = run(
+            `{ "plugin": ["@tarquinen/opencode-dcp", "${LATEST}"] }`,
+            `{ "plugin": ["@tarquinen/opencode-dcp@latest"], ${OFF} }`,
+            { removeDcp: true },
+        );
+        add();
+        expect(`${read().json}${read().jsonc}`).not.toContain("opencode-dcp");
+    });
+
+    it("reports the file that holds the plugin", () => {
+        const { jsonPath, jsoncPath } = run(`{ "plugin": ["${LATEST}"] }`, `{ ${OFF} }`);
+        const dir = tempDir();
+        const result = applyOpenCodeSetupConfigs(
+            {
+                opencodeConfig: jsoncPath,
+                magicContextConfig: join(dir, "magic-context.jsonc"),
+                tuiConfig: join(dir, "tui.jsonc"),
+            },
+            {
+                removeDcp: false,
+                compactionEnabled: true,
+                hostGeneration: "v1",
+                magicContext: {
+                    historianModel: null,
+                    dreamerEnabled: false,
+                    dreamerModel: null,
+                    claudeMax: false,
+                },
+            },
+        );
+        expect(result.pluginPath).toBe(jsonPath);
+    });
+});

@@ -331,6 +331,19 @@ describe("OpenCode doctor --issue on an outdated plugin", () => {
         expect(lookups).toEqual(["latest"]);
     });
 
+    it("finds the plugin entry in opencode.json next to an opencode.jsonc without one", async () => {
+        const fixture = installedPlugin();
+        const configDir = join(fixture.root, "config", "opencode");
+        writeFileSync(join(configDir, "opencode.json"), JSON.stringify(fixture.config));
+        writeFileSync(join(configDir, "opencode.jsonc"), "{}");
+        const { deps } = issueDeps(fixture, { newest: NEWEST });
+        const { output } = capturePrompts(false);
+
+        expect(await openCodeDoctor.runIssueFlow({}, deps)).toBe(0);
+
+        expect(output.slice(0, 3)).toEqual([STALE_WARNING, UPDATE_ADVICE, FIX_ADVICE]);
+    });
+
     it("files the issue with the outdated line and npm's newest version when the user continues", async () => {
         const fixture = installedPlugin();
         const { deps, lookups } = issueDeps(fixture, { newest: NEWEST });

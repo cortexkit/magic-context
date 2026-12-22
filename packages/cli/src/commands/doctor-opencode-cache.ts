@@ -7,7 +7,7 @@ import {
     type OpenCodePluginCacheHost,
     readReferencedOpenCodePluginSpecs,
 } from "../lib/opencode-plugin-cache";
-import { readPluginEntries } from "../lib/opencode-plugin-registration";
+import { type OpenCodePluginConfigs, readPluginEntries } from "../lib/opencode-plugin-registration";
 import { getOpenCodeCacheHome } from "../lib/paths";
 import {
     type HostUseProbe,
@@ -70,11 +70,11 @@ export interface OpenCodePluginConfigUse {
 /**
  * Read which Magic Context sources the config gives each host. OpenCode 1
  * reads only the `plugin` array and OpenCode 2 reads `plugin` and `plugins`,
- * so the two hosts can load from different places out of one config file.
- * `configDir` is the config file's directory, which relative paths resolve against.
+ * so the two hosts can load from different places out of one config.
+ * `configDir` is the config files' directory, which relative paths resolve against.
  */
 export function readOpenCodePluginConfigUse(
-    config: Record<string, unknown>,
+    config: OpenCodePluginConfigs,
     configDir: string,
 ): OpenCodePluginConfigUse {
     const use: OpenCodePluginConfigUse = {

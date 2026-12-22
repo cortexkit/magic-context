@@ -43,6 +43,7 @@ import {
     readConfiguredOpenCodePluginSpec,
     readOpenCodeV2CachedPluginVersion,
 } from "../lib/opencode-plugin-cache";
+import type { OpenCodePluginConfigs } from "../lib/opencode-plugin-registration";
 import { getOpenCodeCacheHome } from "../lib/paths";
 import { assertWindowsStoresClosed } from "./doctor-windows-holders";
 
@@ -270,9 +271,7 @@ export function openCodeHostDatabaseFiles(databasePaths: string[]): string[] {
  * follows (`beta` for `@cortexkit/opencode-magic-context@beta`), or undefined
  * for a bare, `@latest` or version-pinned entry.
  */
-export function configuredOpenCodeV2DistTag(
-    config: Record<string, unknown> | null | undefined,
-): string | undefined {
+export function configuredOpenCodeV2DistTag(config: OpenCodePluginConfigs): string | undefined {
     const spec = readConfiguredOpenCodePluginSpec(config);
     return spec !== "latest" && isOpenCodePluginDistTag(spec) ? spec : undefined;
 }
