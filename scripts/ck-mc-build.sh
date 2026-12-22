@@ -16,7 +16,16 @@ case "$#:${1:-build}" in
         if [[ $(uname -s) == Darwin ]]; then
             export CARGO_PROFILE_RELEASE_STRIP=debuginfo
         fi
-        cargo build "${args[@]}" --release --bin ck-mc
+        host=$(rustc --print host-tuple | tr -d '\r')
+        case "$host" in
+            x86_64-pc-windows-msvc|aarch64-pc-windows-msvc)
+                # Target the executable explicitly: host-side proc macros must
+                # still load in rustc, which uses the dynamic runtime.
+                export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+crt-static"
+                cargo build "${args[@]}" --release --bin ck-mc --target "$host"
+                ;;
+            *) cargo build "${args[@]}" --release --bin ck-mc ;;
+        esac
         ;;
     2:build)
         case "$(uname -s):$2:$(rustc --print host-tuple)" in
