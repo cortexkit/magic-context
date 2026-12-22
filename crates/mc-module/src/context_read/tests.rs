@@ -19,6 +19,31 @@ fn params() -> Value {
     json!({"session": {"harness": "opencode", "session": "plugin"}, "purpose": "bias", "budget_tokens": 32768})
 }
 
+#[tokio::test]
+async fn context_read_does_not_wait_for_a_busy_reader() {
+    let fixture = Fixture::new();
+    let reads = ContextRead::new(
+        fixture.reader.context.clone(),
+        fixture.reader.store.clone(),
+        Arc::clone(&fixture.reader.config),
+        Arc::clone(&fixture.reader.projects),
+        Arc::clone(&fixture.reader.gate),
+        Arc::clone(&fixture.reader.packs),
+    );
+    let (entered, entered_rx) = oneshot::channel();
+    let (release, release_rx) = mpsc::channel();
+    assert!(reads.tx.send(Command::Block(entered, release_rx)).is_ok());
+    entered_rx.await.unwrap();
+
+    let body = request("context.memories", params());
+    let result = tokio::time::timeout(Duration::from_secs(5), reads.read(&body)).await;
+    drop(release);
+    let answer = result
+        .expect("the second request waited for a busy reader")
+        .unwrap();
+    assert_eq!(answer["memories"].as_array().unwrap().len(), 3);
+}
+
 #[test]
 fn context_read_describe_lists_the_three_read_ops_without_a_store() {
     let answer = reader().read(&request("role.describe", json!({}))).unwrap();

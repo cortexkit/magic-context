@@ -19,6 +19,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+mod known;
+use known::known;
+
 pub const ROLE: (&str, &str) = ("mc-context-read", "v1");
 pub const OPS: [&str; 3] = ["context.memories", "context.summaries", "context.recent"];
 
@@ -40,6 +43,8 @@ const RECENT_MIN_BUDGET: u64 = 256;
 /// The most summaries `context.summaries` returns with `newest`.
 const NEWEST_MAX: u64 = 16;
 
+const READ_WORKERS: usize = 2;
+
 type Reply = Result<Value, Refusal>;
 enum Command {
     Read(Vec<u8>, oneshot::Sender<Routed>),
@@ -48,6 +53,8 @@ enum Command {
         session: String,
         reply: oneshot::Sender<Result<Vec<String>, Refusal>>,
     },
+    #[cfg(test)]
+    Block(oneshot::Sender<()>, mpsc::Receiver<()>),
 }
 type Projects = Arc<Mutex<HashMap<SessionRef, Project>>>;
 
@@ -55,7 +62,7 @@ type Projects = Arc<Mutex<HashMap<SessionRef, Project>>>;
 pub(crate) type RecentHandler =
     Box<dyn Fn(Recent) -> Pin<Box<dyn Future<Output = Reply> + Send>> + Send + Sync>;
 
-/// What the read thread makes of a request: an answer, or a
+/// What a read worker makes of a request: an answer, or a
 /// `context.recent` request it admitted, which the session's worker answers.
 enum Routed {
     Reply(Reply),
@@ -89,42 +96,54 @@ impl ContextRead {
         packs: Arc<crate::memory_profile::Loader>,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<Command>();
+        let rx = Arc::new(Mutex::new(rx));
+        let reader = Arc::new(Reader {
+            context,
+            store,
+            config,
+            projects,
+            gate,
+            packs,
+        });
         #[cfg(test)]
         let saved_lookups = Arc::<std::sync::atomic::AtomicUsize>::default();
-        #[cfg(test)]
-        let reader_lookups = Arc::clone(&saved_lookups);
-        std::thread::Builder::new()
-            .name("mc-context-read".into())
-            .spawn(move || {
-                // No caller waits on this thread's start, so it has no way to
-                // report a failure.
-                crate::thread_protection::protect_or_abort("context read");
-                let reader = Reader {
-                    context,
-                    store,
-                    config,
-                    projects,
-                    gate,
-                    packs,
-                };
-                while let Ok(command) = rx.recv() {
-                    match command {
-                        Command::Read(body, reply) => {
-                            let _ = reply.send(reader.route(&body));
-                        }
-                        Command::SavedRunners {
-                            harness,
-                            session,
-                            reply,
-                        } => {
+        for _ in 0..READ_WORKERS {
+            let rx = Arc::clone(&rx);
+            let reader = Arc::clone(&reader);
+            #[cfg(test)]
+            let reader_lookups = Arc::clone(&saved_lookups);
+            std::thread::Builder::new()
+                .name("mc-context-read".into())
+                .spawn(move || {
+                    // No caller waits on the worker's start, so it cannot report a failure.
+                    crate::thread_protection::protect_or_abort("context read");
+                    loop {
+                        // Only receiving is serialized. Each request opens its own connections.
+                        let command = rx.lock().expect("context read queue").recv();
+                        let Ok(command) = command else { break };
+                        match command {
+                            Command::Read(body, reply) => {
+                                let _ = reply.send(reader.route(&body));
+                            }
+                            Command::SavedRunners {
+                                harness,
+                                session,
+                                reply,
+                            } => {
+                                #[cfg(test)]
+                                reader_lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let _ = reply.send(reader.saved_runners(&harness, &session));
+                            }
                             #[cfg(test)]
-                            reader_lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            let _ = reply.send(reader.saved_runners(&harness, &session));
+                            Command::Block(entered, release) => {
+                                let _ = entered.send(());
+                                let _ = release.recv();
+                            }
                         }
                     }
-                }
-            })
-            .expect("context read worker");
+                })
+                .expect("context read worker");
+        }
         Self {
             tx,
             recent: Default::default(),
@@ -373,39 +392,6 @@ struct Snapshot {
     memories: Vec<crate::head_memories::Row>,
     summaries: Vec<StoredCompartment>,
     shown_summaries: Option<Vec<head::SummaryItem>>,
-}
-
-fn known(conn: &Connection, harness: &str, session: &str) -> rusqlite::Result<bool> {
-    let tables = conn
-        .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'")?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for table in tables {
-        #[cfg(test)]
-        let started = Instant::now();
-        let columns: i64 = conn.query_row(
-            "SELECT count(*) FROM pragma_table_info(?1) WHERE name IN ('harness','session_id')",
-            [&table],
-            |row| row.get(0),
-        )?;
-        if columns != 2 {
-            continue;
-        }
-        let quoted = table.replace('"', "\"\"");
-        let exists: bool = conn.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM \"{quoted}\" WHERE harness=?1 AND session_id=?2)"
-            ),
-            params![harness, session],
-            |row| row.get(0),
-        )?;
-        #[cfg(test)]
-        measurements::known_table(&table, started);
-        if exists {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// The session's newest `count` summaries that have content, oldest first.

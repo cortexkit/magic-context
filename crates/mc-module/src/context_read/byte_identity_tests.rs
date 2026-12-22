@@ -124,7 +124,11 @@ fn original(
 fn generated_context_read_is_byte_identical() {
     let fixture = Generated::new(72, 96, 42);
     let reader = &fixture.reader;
-    let db = Connection::open(reader.context.as_deref().unwrap()).unwrap();
+    let db = crate::sqlite_checkpoint::open_context(
+        reader.context.as_deref().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
     let store = Connection::open(reader.store.as_deref().unwrap()).unwrap();
     db.execute_batch(
         "UPDATE memories SET authority='policy', safety_critical=1 WHERE id IN (5,8);

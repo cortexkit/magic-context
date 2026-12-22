@@ -27,6 +27,14 @@ pub(super) fn known_table(name: &str, started: Instant) {
     });
 }
 
+pub(super) fn begin_known_tables() {
+    KNOWN_TABLES.with_borrow_mut(|tables| *tables = Some(Vec::new()));
+}
+
+pub(super) fn finish_known_tables() -> Vec<(String, Duration)> {
+    KNOWN_TABLES.with_borrow_mut(|tables| tables.take().unwrap())
+}
+
 #[test]
 #[ignore = "manual read-only timing with explicitly supplied paths"]
 fn live_timing() {
@@ -78,7 +86,7 @@ fn live_timing() {
                 let request =
                     serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
                 begin();
-                KNOWN_TABLES.with_borrow_mut(|tables| *tables = Some(Vec::new()));
+                begin_known_tables();
                 let start = Instant::now();
                 let reply = reader.read(&request);
                 let total = start.elapsed().as_secs_f64() * 1000.0;
@@ -90,7 +98,7 @@ fn live_timing() {
                 for (stage, duration) in finish() {
                     println!("  {stage:<42} {:9.3} ms", duration.as_secs_f64() * 1000.0);
                 }
-                let mut tables = KNOWN_TABLES.with_borrow_mut(|tables| tables.take().unwrap());
+                let mut tables = finish_known_tables();
                 tables.sort_unstable_by_key(|(_, elapsed)| std::cmp::Reverse(*elapsed));
                 for (table, elapsed) in tables.into_iter().take(3) {
                     println!(
