@@ -1112,6 +1112,20 @@ fn catalog_runner_fields_match_legacy_for_every_role_and_switch_combination() {
 #[test]
 fn frozen_legacy_sources_keep_the_original_text_revision() {
     let definition = tool_catalog::definition();
+    let mut descriptions = definition.descriptions.clone();
+    // The historical digest includes the original examples, not the neutral
+    // examples in the live catalog.
+    let legacy_descriptions: Value = serde_json::from_str(include_str!(
+        "../../testdata/tool-catalog-legacy-descriptions.json"
+    ))
+    .unwrap();
+    for (surface, name) in [
+        ("full", "ctx_memory"),
+        ("full", "ctx_search"),
+        ("light", "ctx_search"),
+    ] {
+        descriptions[surface][name] = legacy_descriptions[surface][name].clone();
+    }
     let mut parameters = definition.parameter_descriptions.clone();
     // The legacy hash predates restore. Keep the legacy parameter wording
     // independent of the live tool, just like the legacy guidance texts.
@@ -1149,7 +1163,7 @@ fn frozen_legacy_sources_keep_the_original_text_revision() {
     );
     let before = json!({
         "texts": legacy_texts(),
-        "descriptions": definition.descriptions,
+        "descriptions": descriptions,
         "parameters": parameters,
         "language_names": definition.language_names,
     });

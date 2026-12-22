@@ -166,11 +166,11 @@ fn every_local_level_names_an_unknown_option_and_points_to_help() {
 fn packs_list_prints_the_exact_inventory_in_both_formats() {
     const TEXT: &str = concat!(
         "@cortexkit/memory-base 1.2.2 base 73664eea4721db0cfdd5be7165450392e401456ce7541d68be04766f9d2bbd20 39 66441\n",
-        "@cortexkit/memory-swe 1.3.1 project 9a6b9f7ccc6663a761af355f549933e8b33be6e8e53958cff506a07316f41c24 49 242785\n",
+        "@cortexkit/memory-swe 1.3.2 project f761d5abf435d4e45d14ad417553b5842f55910e8d66db32115f1a8c13f2629f 49 242808\n",
     );
     const JSON: &str = concat!(
         r#"[{"name":"@cortexkit/memory-base","version":"1.2.2","role":"base","manifest_sha256":"73664eea4721db0cfdd5be7165450392e401456ce7541d68be04766f9d2bbd20","file_count":39,"total_bytes":66441},"#,
-        r#"{"name":"@cortexkit/memory-swe","version":"1.3.1","role":"project","manifest_sha256":"9a6b9f7ccc6663a761af355f549933e8b33be6e8e53958cff506a07316f41c24","file_count":49,"total_bytes":242785}]"#,
+        r#"{"name":"@cortexkit/memory-swe","version":"1.3.2","role":"project","manifest_sha256":"f761d5abf435d4e45d14ad417553b5842f55910e8d66db32115f1a8c13f2629f","file_count":49,"total_bytes":242808}]"#,
         "\n",
     );
     for (args, expected) in [(&[][..], TEXT), (&["--json"][..], JSON)] {

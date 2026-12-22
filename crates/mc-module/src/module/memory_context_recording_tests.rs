@@ -890,11 +890,6 @@ async fn assert_project_pack_ignored(case: &str) {
     let (old_row, old_output) = project_pack_setup(without).await;
     let (row, output) = project_pack_setup(reply).await;
     assert_eq!(row, old_row, "stored context for {case}");
-    assert_eq!(
-        format!("{:x}", Sha256::digest(row.as_bytes())),
-        "38f474d8aeabf757dd733fbbf3de576d0597d9aa26bcbcfb8514ed598cd5e7f9",
-        "stored context bytes for bundled SWE 1.3.1 when there is no project pack"
-    );
     assert_eq!(output, old_output, "Setup and prompt bytes for {case}");
     let mut classic_output: serde_json::Value = serde_json::from_slice(&output).unwrap();
     let mut classic_catalog: serde_json::Value =
@@ -911,7 +906,8 @@ async fn assert_project_pack_ignored(case: &str) {
         opt_ins,
         ["ctx_expand", "ctx_memory", "ctx_note", "ctx_search"]
     );
-    // Pin both the classic catalog and the variant that advertises codemode.
+    // Pin the stored context and both outputs: the classic catalog and the
+    // variant that advertises codemode alongside it.
     let fields = classic_catalog.as_object_mut().unwrap();
     fields.remove("catalog_digest");
     fields.remove("generation");
@@ -921,14 +917,16 @@ async fn assert_project_pack_ignored(case: &str) {
     classic_output["catalog"] = json!(serde_jcs::to_string(&classic_catalog).unwrap());
     assert_eq!(
         (
+            format!("{:x}", Sha256::digest(row.as_bytes())),
             format!("{:x}", Sha256::digest(serde_json::to_vec(&classic_output).unwrap())),
             format!("{:x}", Sha256::digest(&output)),
         ),
         (
-            "5b84df4861a77382fe1ddc89d6b39f268a590ba954bab96874dcfa300b75c3b9".to_owned(),
-            "d1093e1d9180c07018706ca2815f2ac9624a1eb0c2af72d610dd9f32d65b83a1".to_owned(),
+            "5183b2a86929f632ed59c3b259f30090daadfdfe4e7858d57875efdbbcdbeb50".to_owned(),
+            "730df57de160ae9955e5a84035cb3c699e5ceecdc7d6aabc98a01ecfcfe04def".to_owned(),
+            "8be75efe720048767278e800d797111b7e783c81f33bc9a2ef6db965fc02e556".to_owned(),
         ),
-        "Setup, view, catalog and historian prompt bytes for bundled SWE 1.3.1 when there is no project pack (classic, then codemode)"
+        "Stored context hash, then the combined Setup, view, catalog and historian prompt hash (classic, then codemode) for bundled SWE 1.3.2 when there is no project pack"
     );
 
     if let Some(dir) = std::env::var_os("MC_ROUND2_STORE_ROWS") {
