@@ -821,6 +821,11 @@ pub(super) async fn run<C: RunnerClient + Router>(
     observed.accepted = true;
     observed.run_id = Some(run_id.clone());
     observed.sent_at = Some(record.started_at);
+    let send_id = if sent.tools_removed {
+        format!("{}:not-delivered:1", record.child)
+    } else {
+        record.child.clone()
+    };
     let result = run::follow_named_run(
         client,
         &child,
@@ -828,6 +833,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
         RunWait {
             deadline,
             send: SendKind::TurnOne,
+            send_id: &send_id,
             reading: reading.as_ref(),
         },
         &mut spent,
@@ -859,6 +865,34 @@ pub(super) async fn run<C: RunnerClient + Router>(
     };
     let reply = match result.and_then(|ended| ended.completed().map_err(CallError::from)) {
         Ok(reply) => reply,
+        Err(CallError::Summary(error)) if error.catalog_hold() => {
+            if supersede(
+                db,
+                session,
+                stage,
+                run::CATALOG_WITHDRAWN,
+                Ending::Follow(&record.run_id),
+            ) {
+                let outcome = if matches!(error.bookkeeping(), SummaryError::NeverRan(_)) {
+                    Outcome::Cancelled
+                } else {
+                    Outcome::Failed
+                };
+                report(
+                    client,
+                    session,
+                    stage,
+                    &decision_id,
+                    deadline,
+                    outcome,
+                    &usage,
+                )
+                .await;
+                return Err(error);
+            }
+            after.stopped(client).await;
+            return Err(error.interrupted_by_stop());
+        }
         Err(error) => {
             return match stopped(error) {
                 Some(error) => {

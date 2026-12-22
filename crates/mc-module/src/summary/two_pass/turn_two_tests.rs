@@ -1765,6 +1765,40 @@ async fn never_ran_turn_two_and_recovery_return_facts_without_spending_attempts(
 }
 
 #[tokio::test(start_paused = true)]
+async fn catalog_withdrawn_turn_two_requeues_facts_for_a_new_summary_child() {
+    use crate::summary::run::{
+        catalog_withdrawn_tests::refusal,
+        never_ran_tests::{active, Client},
+    };
+    let (_dir, db, mut job) = store_with_candidates();
+    let mut client = Client::new(vec![active()], vec![]);
+    client.refuse_first = Some(refusal(0));
+    let outcome = run(&client, &db, &job).await;
+    assert!(matches!(outcome, Outcome::AccountWait(wait) if wait.code == "catalog_withdrawn"));
+    assert_eq!(ledger(&db), (untouched(), vec!["revoked".to_owned()]));
+    assert!(client.selections.lock().unwrap().is_empty());
+
+    let mut first = run::account_wait_send_tests::job();
+    first.project = Some(job.project.clone());
+    first.memory_enabled = true;
+    first.emergency = true;
+    let summary = run::run(&client, Some(&db), &first).await.unwrap().unwrap();
+    job.continuation = summary.continuation.unwrap();
+    run(&client, &db, &job).await;
+    let sent = client.sends.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    assert_ne!(sent[0].0.session, sent[1].0.session);
+    assert_eq!(sent[1].0.session, sent[2].0.session);
+    assert!(sent[2]
+        .1
+        .prompt
+        .as_deref()
+        .unwrap()
+        .contains("Releases need two reviewers."));
+    assert_eq!(client.selections.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn never_ran_fact_check_forgets_its_unrun_ledger_entry() {
     use crate::summary::run::never_ran_tests::{active, handover, not_delivered, Client};
     let mut clients: Vec<_> = not_delivered()

@@ -220,6 +220,9 @@ impl std::fmt::Display for TaskError {
                     write!(f, "waiting for a person ({}): {message}", wait.code)
                 }
                 Some(_) => write!(f, "waiting for a person: {}", wait.code),
+                None if wait.code == crate::summary::run::CATALOG_WITHDRAWN => {
+                    write!(f, "waiting for a trusted model list: {}", wait.code)
+                }
                 None => write!(f, "waiting on an account: {}", wait.code),
             },
             Self::BudgetStopped(_) => f.write_str("the task's token budget is spent"),
@@ -684,7 +687,11 @@ async fn run_inner<C: RunnerClient + Router>(
                         has_tool_result: false,
                     });
                 }
-                Ok(Err(SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait))) => {
+                Ok(Err(
+                    SummaryError::AccountWait(wait)
+                    | SummaryError::NeverRan(wait)
+                    | SummaryError::PaidThenWait { wait, .. },
+                )) => {
                     report(Outcome::Cancelled, &reports).await;
                     return Err(TaskError::account_wait(wait, total.map(Box::new)));
                 }
@@ -892,7 +899,11 @@ async fn run_inner<C: RunnerClient + Router>(
                         has_tool_result: false,
                     });
                 }
-                Err(SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait)) => {
+                Err(
+                    SummaryError::AccountWait(wait)
+                    | SummaryError::NeverRan(wait)
+                    | SummaryError::PaidThenWait { wait, .. },
+                ) => {
                     report(Outcome::Cancelled, &reports).await;
                     let send = &lab.observed.send;
                     let (known_idle, detail) = if lab.lab.called_tool() {
@@ -1115,7 +1126,8 @@ async fn run_inner<C: RunnerClient + Router>(
                                         }
                                         Err(
                                             SummaryError::AccountWait(wait)
-                                            | SummaryError::NeverRan(wait),
+                                            | SummaryError::NeverRan(wait)
+                                            | SummaryError::PaidThenWait { wait, .. },
                                         ) => {
                                             break Err(AttemptError::Wait(wait));
                                         }
@@ -1212,7 +1224,11 @@ async fn run_inner<C: RunnerClient + Router>(
                         }
                     }
                 }
-                Err(SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait)) => {
+                Err(
+                    SummaryError::AccountWait(wait)
+                    | SummaryError::NeverRan(wait)
+                    | SummaryError::PaidThenWait { wait, .. },
+                ) => {
                     break Err(AttemptError::Wait(wait));
                 }
                 Err(SummaryError::PackChanged) => {
@@ -1232,7 +1248,6 @@ async fn run_inner<C: RunnerClient + Router>(
                     error @ (SummaryError::Failed(_)
                     | SummaryError::TranscriptReadWait(_)
                     | SummaryError::RetryableSend { .. }
-                    | SummaryError::PaidThenWait { .. }
                     | SummaryError::StoppedBeforeSend
                     | SummaryError::SessionStopped(_)
                     | SummaryError::RunFailed(_)),
@@ -1274,12 +1289,14 @@ async fn run_inner<C: RunnerClient + Router>(
                 {
                     Ok(answer) => next = Some(answer),
                     Err(wait) => {
+                        let keep_wait =
+                            rerouting || wait.code == crate::summary::run::CATALOG_WITHDRAWN;
                         return Err(waiting(
                             wait,
-                            if rerouting { None } else { paid_failure },
+                            if keep_wait { None } else { paid_failure },
                             total,
                             unusable_reply,
-                        ))
+                        ));
                     }
                 }
             }
@@ -1383,9 +1400,11 @@ async fn finalize<C: RunnerClient>(
             let usable = task.accepts(&reply.text);
             Ok((reply, usable))
         }
-        Err(SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait)) => {
-            Err(AttemptError::Wait(wait))
-        }
+        Err(
+            SummaryError::AccountWait(wait)
+            | SummaryError::NeverRan(wait)
+            | SummaryError::PaidThenWait { wait, .. },
+        ) => Err(AttemptError::Wait(wait)),
         Err(SummaryError::PackChanged) => Err(AttemptError::Failed {
             error: "pack changed".into(),
             request_specific: false,

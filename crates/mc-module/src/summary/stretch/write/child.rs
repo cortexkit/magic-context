@@ -276,53 +276,58 @@ async fn write<C: RunnerClient + Router>(
                 continue;
             }
         };
-        let (forms, over) =
-            match reply::parse(&raw, job.stretch.first_message, job.stretch.last_message) {
-                Err(_) => (Err(Ending::Failed(INVALID_REPLY)), [None; 4]),
-                Ok(initial) => {
-                    let over = initial.over_lengths();
-                    let rewritten = if let Some(over) = initial.over_instruction() {
-                        let instruction = prompts.shorten(&over);
-                        let continuation = ContinuationWindow {
-                            window,
-                            system_tokens: window.counter.count(prompts.system),
-                            history_tokens: window
-                                .counter
-                                .count(&prompt)
-                                .saturating_add(window.counter.count(&raw)),
-                        };
-                        if continuation.admits(first.how.output_tokens, &instruction) {
-                            Some(
-                                shorten(
-                                    client,
-                                    &child,
-                                    &first.how,
-                                    &instruction,
-                                    &mut usage,
-                                    telemetry,
-                                )
-                                .await,
+        let mut catalog_hold = false;
+        let (forms, over) = match reply::parse(
+            &raw,
+            job.stretch.first_message,
+            job.stretch.last_message,
+        ) {
+            Err(_) => (Err(Ending::Failed(INVALID_REPLY)), [None; 4]),
+            Ok(initial) => {
+                let over = initial.over_lengths();
+                let rewritten = if let Some(over) = initial.over_instruction() {
+                    let instruction = prompts.shorten(&over);
+                    let continuation = ContinuationWindow {
+                        window,
+                        system_tokens: window.counter.count(prompts.system),
+                        history_tokens: window
+                            .counter
+                            .count(&prompt)
+                            .saturating_add(window.counter.count(&raw)),
+                    };
+                    if continuation.admits(first.how.output_tokens, &instruction) {
+                        Some(
+                            shorten(
+                                client,
+                                &child,
+                                &first.how,
+                                &instruction,
+                                &mut usage,
+                                telemetry,
                             )
-                        } else {
-                            None
-                        }
+                            .await,
+                        )
                     } else {
                         None
-                    };
-                    let text = rewritten
-                        .as_ref()
-                        .and_then(|result| result.as_ref().ok())
-                        .map(String::as_str);
-                    let forms = initial.finish(text).map_err(|_| {
-                        if matches!(rewritten, Some(Err(ref error)) if error.is_stopped()) {
-                            Ending::Stopped
-                        } else {
-                            Ending::Failed(UNUSABLE_FORMS)
-                        }
-                    });
-                    (forms, over)
-                }
-            };
+                    }
+                } else {
+                    None
+                };
+                let text = rewritten
+                    .as_ref()
+                    .and_then(|result| result.as_ref().ok())
+                    .map(String::as_str);
+                catalog_hold = matches!(&rewritten, Some(Err(CallError::Summary(error))) if error.catalog_hold());
+                let forms = initial.finish(text).map_err(|_| {
+                    if matches!(rewritten, Some(Err(ref error)) if error.is_stopped()) {
+                        Ending::Stopped
+                    } else {
+                        Ending::Failed(UNUSABLE_FORMS)
+                    }
+                });
+                (forms, over)
+            }
+        };
         let reported = if forms.is_ok() {
             Outcome::Completed
         } else if matches!(&forms, Err(Ending::Stopped)) {
@@ -357,6 +362,11 @@ async fn write<C: RunnerClient + Router>(
                     log_failure(job, &route, class, over);
                 }
                 ending = end;
+                // If shortening was required, wait rather than send the
+                // day again to another route while the catalog is withdrawn.
+                if catalog_hold {
+                    break;
+                }
                 tried.push(route);
             }
         }

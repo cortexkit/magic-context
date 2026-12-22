@@ -2263,11 +2263,15 @@ impl<C: RunnerClient> Resolver<'_, C> {
                     Err((SummaryError::StoppedBeforeSend | SummaryError::PackChanged, _)) => {
                         return Ok(Err(Stopped::Session));
                     }
-                    // Nothing reached a model. The ledger row only guards
-                    // against sending the check twice, so it goes; the stage
-                    // that asked for the check is revoked by the caller, and
-                    // a later second turn decides its facts afresh.
-                    Err((SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait), _)) => {
+                    // This check won't be reattached. The caller revokes the
+                    // stage, and a later second turn decides its facts afresh.
+                    // The send has already reported any model usage.
+                    Err((
+                        SummaryError::AccountWait(wait)
+                        | SummaryError::NeverRan(wait)
+                        | SummaryError::PaidThenWait { wait, .. },
+                        _,
+                    )) => {
                         self.db
                             .with_connection(|conn| {
                                 conn.execute(
@@ -3049,7 +3053,12 @@ async fn reattach<C: RunnerClient>(
                     return Ok(None);
                 }
             }
-            Err((SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait), _)) => {
+            Err((
+                SummaryError::AccountWait(wait)
+                | SummaryError::NeverRan(wait)
+                | SummaryError::PaidThenWait { wait, .. },
+                _,
+            )) => {
                 revoke_for_account(db, stage)?;
                 return Ok(Some(wait));
             }
@@ -3601,7 +3610,12 @@ async fn send_claimed<C: RunnerClient>(
         Err((SummaryError::Uncertain(_) | SummaryError::StoppedBeforeSend, _)) => {
             return Ok(Outcome::InFlight)
         }
-        Err((SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait), _)) => {
+        Err((
+            SummaryError::AccountWait(wait)
+            | SummaryError::NeverRan(wait)
+            | SummaryError::PaidThenWait { wait, .. },
+            _,
+        )) => {
             revoke_for_account(db, &reserved.stage)?;
             return Ok(Outcome::after_wait(wait));
         }
