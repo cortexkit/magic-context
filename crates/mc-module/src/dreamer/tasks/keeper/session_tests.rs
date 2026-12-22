@@ -1126,6 +1126,54 @@ async fn submit_normalization_accepts_history_refs_in_the_keeper() {
     }
 }
 
+/// The nightly keeper and the lab share the length rule but save verdicts
+/// through different code, so the lab's tests don't cover what is stored here.
+#[tokio::test]
+async fn keeper_stores_a_long_check_as_one_shortened_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pass = pass(tmp.path(), false).await;
+    let db = store(tmp.path());
+    for id in 1..=2 {
+        memory(&db, id, "project", &pass.project, &format!("Rule {id}."));
+    }
+    let plan = reserve(&db, "checked", &pass.project, &pass.folder, day(10), 1..=2)
+        .unwrap()
+        .remove(0);
+    let keep = |id: i64, checked: &str| {
+        submit(
+            json!({"id":id,"verdict":"keep","confidence":91,"proof":"code","evidence":[],
+            "checked":checked,"note":"Still true."}),
+        )
+    };
+    let client = client(
+        &["p/a"],
+        &[Ends::KeeperTools(
+            vec![
+                keep(1, "Read the first file.\nIt still says so."),
+                keep(2, &"word ".repeat(200)),
+            ],
+            Box::new(Ends::Reply("done")),
+        )],
+    );
+    let end = run_session(&client, db.clone(), pass, plan.key, "aft", options())
+        .await
+        .unwrap();
+    end.result.unwrap().unwrap();
+    let saved = db.with_connection(|conn| {
+        conn.prepare(
+            "SELECT json_extract(verdict_json,'$.checked') FROM keeper_verdicts ORDER BY memory_id",
+        )
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    });
+    assert_eq!(saved[0], "Read the first file. It still says so.");
+    assert!(saved[1].chars().count() <= 600, "{}", saved[1].len());
+    assert!(saved[1].ends_with("word…"), "{}", saved[1]);
+}
+
 async fn history_attempt(scratch: &Path) -> (Arc<ContextDb>, Arc<Attempt>, Child) {
     let db = store(scratch);
     let (attempt, child) = history_attempt_on(scratch, &db).await;
