@@ -26,6 +26,8 @@ const TRAILING_DESCRIPTORS = new Set(["id", "ids", "value", "values", "header", 
 
 function redactionTypeForKey(key: string): string {
     const normalized = key
+        // A key inside JSON-encoded text ends in the backslash of its escaped quote.
+        .replace(/\\/g, "")
         .trim()
         .toLowerCase()
         .replace(/[^a-z0-9_.-]+/g, "_");
@@ -68,8 +70,9 @@ function isNonSecretScalarValue(value: string): boolean {
 
 // Structural delimiters that end a `key=value` value in prose: `count=41555;`,
 // `(chunkTokens=12000)`, `[x=1]`, `a=1, b=2`. They are not part of the value, so
-// they are left in place and excluded from the scalar check.
-const TRAILING_VALUE_DELIMITERS = /[;,)\]]+$/;
+// they are left in place and excluded from the scalar check. A trailing backslash
+// belongs to the escaped quote that follows the value in JSON-encoded text.
+const TRAILING_VALUE_DELIMITERS = /[;,)\]\\]+$/;
 
 const SECRET_QUALIFIERS = new Set([
     "api",
@@ -161,10 +164,74 @@ export function sanitizePathString(value: string): string {
     return sanitized;
 }
 
-const SECRET_TEXT_PATTERNS: Array<{
+type SecretTextPattern = {
     pattern: RegExp;
     replacement: string | ((match: string, ...groups: string[]) => string);
-}> = [
+};
+
+// A value an earlier rule or pass already replaced.
+function isRedactionPlaceholder(value: string): boolean {
+    return /^<[^<>]*REDACTED[^<>]*>$/.test(value.trim());
+}
+
+// A quoted value on one line. A backslash escape does not end it, and a missing
+// closing quote (a cut-off log line) extends it to the end of the line. The second
+// form is the same value inside JSON-encoded text, where its quotes are `\"` and a
+// quote within it is `\\\"`; a bare `"` there ends the enclosing string.
+const QUOTED_VALUE_SOURCES = [
+    String.raw`(?<open>["'])(?<value>(?:\\[^\r\n]?|(?!\k<open>)[^\\\r\n])*)(?<close>\k<open>?)`,
+    String.raw`(?<open>\\")(?<value>(?:\\{4}|\\{3}"|\\(?!")|[^"\\\r\n])*)(?<close>(?:\\")?)`,
+];
+
+/**
+ * Builds the rules for `prefixSource` (which must capture `key`) before a quoted
+ * value. Prefixes find the secret word with a lookahead and take the key in one
+ * piece, so a long run of key characters is scanned once.
+ */
+function quotedValuePatterns(
+    prefixSource: string,
+    typeFor: (key: string, separator: string | undefined) => string | null,
+): SecretTextPattern[] {
+    return QUOTED_VALUE_SOURCES.map((valueSource) => ({
+        pattern: new RegExp(`(?<prefix>${prefixSource})${valueSource}`, "gi"),
+        replacement: (full: string, ...args: unknown[]) => {
+            const { prefix, key, separator, open, value, close } = args.at(-1) as Record<
+                "prefix" | "key" | "open" | "value" | "close",
+                string
+            > & {
+                // Only the unquoted-key prefix captures its separator.
+                separator?: string;
+            };
+            const type = typeFor(key, separator);
+            if (
+                type === null ||
+                value.trim() === "" ||
+                isNonSecretScalarValue(value) ||
+                // Keep the label an earlier rule or pass gave. A quoted key always
+                // sets its own label, which is the same on every pass.
+                (separator !== undefined && isRedactionPlaceholder(value))
+            ) {
+                return full;
+            }
+            return `${prefix}${open}<REDACTED:${type}>${close}`;
+        },
+    }));
+}
+
+// Like the unquoted `key=value` rule, any key that contains a secret word counts,
+// so secrets under unlisted names are caught. Two shapes are not credentials: a
+// bare `key: "x"` (`Unknown key: "embedding"`) and `pwd="/some/dir"`, the working
+// directory. The unquoted rules keep both too.
+function quotedCredentialType(key: string, separator: string | undefined): string | null {
+    if (separator === "=") return /^(?:.*[_.-])?pwd$/i.test(key) ? null : redactionTypeForKey(key);
+    return /^keys?$/i.test(key) ? null : "credential";
+}
+
+// Words after "bearer" in prose ("Bearer authentication failed"). A token has a
+// digit, mixed case or a longer run of letters.
+const BEARER_PROSE = /^(?:[A-Z]?[a-z]{1,14}|[A-Z]{1,14})(?:[-_/.](?:[A-Z]?[a-z]{1,14})?)*$/;
+
+const SECRET_TEXT_PATTERNS: SecretTextPattern[] = [
     {
         pattern: /\bsk-ant-(?:api03-)?[A-Za-z0-9_-]{32,}/g,
         replacement: "<ANTHROPIC_API_KEY_REDACTED>",
@@ -209,6 +276,31 @@ const SECRET_TEXT_PATTERNS: Array<{
         replacement: (_full: string, prefix: string) => `${prefix}<REDACTED:authorization>`,
     },
     {
+        // Digest credentials are a comma-separated `name=value` list.
+        pattern:
+            /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]*authorization\s*=\s*)Digest[ \t]+[\w-]+=(?:\\?"[^"\\\r\n]*\\?"|[^\s,"'\\]+)(?:[ \t]*,[ \t]*[\w-]+=(?:\\?"[^"\\\r\n]*\\?"|[^\s,"'\\]+))*/gi,
+        replacement: (_full: string, prefix: string) => `${prefix}<REDACTED:authorization>`,
+    },
+    {
+        // `authorization=Bearer <token>`: the scheme and its credential are one
+        // value. A following `name=value` pair is a separate field, but `=` before a
+        // delimiter or a closing quote is Base64 padding.
+        pattern:
+            /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]*authorization\s*=\s*)(?:Bearer|Basic|Digest|Token|Negotiate|NTLM)[ \t]+(?![A-Za-z_][\w.-]*=(?:[^\s=.;,)\]}"'<>\\]|["'][^\s.;,)\]}]))([^\s'"`<>\\]+)/gi,
+        replacement: (_full: string, prefix: string, value: string) =>
+            `${prefix}<REDACTED:authorization>${value.match(TRAILING_VALUE_DELIMITERS)?.[0] ?? ""}`,
+    },
+    {
+        // A bearer token without the `Authorization:` prefix. Challenge parameters
+        // (`Bearer resource_metadata="..."`) and `name=value` fields are not tokens.
+        pattern:
+            /\b((?:[Bb]earer|BEARER)[ \t]+)(?![A-Za-z_]+=\w|[a-z]+(?:_[a-z]+)*="[^"\s,\]}])([A-Za-z0-9._~+/-]{6,}=*)/g,
+        replacement: (full: string, prefix: string, value: string) =>
+            BEARER_PROSE.test(value) || isNonSecretScalarValue(value)
+                ? full
+                : `${prefix}<REDACTED:bearer>`,
+    },
+    {
         // API-key style headers (`x-api-key: ...`), which the `name=value`
         // pattern below does not reach because of the colon separator.
         pattern:
@@ -234,8 +326,12 @@ const SECRET_TEXT_PATTERNS: Array<{
         replacement: "<JWT_REDACTED>",
     },
     {
+        // A quoted value that spans lines, such as a PEM key. Its closing quote is
+        // followed by space, punctuation or the end; a quote followed by anything
+        // else opens a string on a later line, so the value was cut off and the next
+        // rules handle it. The end is checked first, so a long value is scanned once.
         pattern:
-            /(["'])([^"']*(?:key|token|secret|password|auth|bearer|credential)[^"']*)\1(\s*:\s*)(["'])([^"']*)\4/gi,
+            /(["'])([^"']*(?:key|token|secret|password|auth|bearer|credential)[^"']*)\1(\s*:\s*)(["'])(?=[^"'\r\n]*[\r\n])(?=(?:\\[\s\S]|[^"'\\])*\4(?:[\s,;.!?)}\]]|$))((?:\\[\s\S]|[^"'\\])*)\4/gi,
         replacement: (
             full: string,
             quote: string,
@@ -244,19 +340,27 @@ const SECRET_TEXT_PATTERNS: Array<{
             valueQuote: string,
             value: string,
         ) =>
-            // A numeric/boolean value matched only because the KEY contains a
-            // secret word (e.g. "max_tokens": "4096") is a count, not a secret.
             isNonSecretScalarValue(value)
                 ? full
                 : `${quote}${key}${quote}${separator}${valueQuote}<REDACTED:${redactionTypeForKey(key)}>${valueQuote}`,
     },
+    // A numeric/boolean value matched only because the KEY contains a secret word
+    // (e.g. "max_tokens": "4096") is a count, not a secret.
+    ...quotedValuePatterns(
+        String.raw`(?<keyQuote>["'])(?=[^"']*(?:key|token|secret|password|auth|bearer|credential))(?<key>[^"']*)\k<keyQuote>\s*:\s*`,
+        (key) => redactionTypeForKey(key),
+    ),
+    ...quotedValuePatterns(
+        String.raw`(?=[A-Za-z0-9_])(?<![A-Za-z0-9_][.-]*)(?=[A-Za-z0-9_.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential))(?<key>[A-Za-z0-9_][A-Za-z0-9_.-]*)\s*(?<separator>[:=])\s*`,
+        quotedCredentialType,
+    ),
     {
         // A JSON object value (`tokens={"input":1}`, `{}`) is structure, not one
         // secret: the quoted-pair rule above already redacts any secret field
         // inside it, so the object is left intact. Only `{"` and `{}` count as an
         // object; any other brace-led value (`password={hunter2}`) is redacted.
         pattern:
-            /\b([A-Za-z0-9_.-]*(?:key|token|secret|password|auth|bearer|credential)[A-Za-z0-9_.-]*)\s*=\s*(?!\{\s*["}])([^\s'"`]+)/gi,
+            /\b([A-Za-z0-9_.-]*(?:key|token|secret|password|auth|bearer|credential)[A-Za-z0-9_.-]*)\s*=\s*(?!\{\s*["}]|\\")([^\s'"`]+)/gi,
         replacement: (full: string, key: string, value: string) => {
             const delimiters = value.match(TRAILING_VALUE_DELIMITERS)?.[0] ?? "";
             const core = value.slice(0, value.length - delimiters.length);
