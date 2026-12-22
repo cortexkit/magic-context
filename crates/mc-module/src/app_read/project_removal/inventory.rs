@@ -695,3 +695,7 @@ fn revision(
     }
     Ok(format!("{:x}", hash.finalize()))
 }
+
+#[cfg(test)]
+#[path = "inventory_tests.rs"]
+mod tests;

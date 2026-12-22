@@ -1,0 +1,110 @@
+use super::*;
+
+const PROJECT: &str = "pj-removal";
+
+/// The chat `chat` on harness `pi` under two runners, one of them known only
+/// from its memory context, among rows of other chats and harnesses.
+fn stores(dir: &std::path::Path) -> (Connection, Connection) {
+    let context_path = dir.join("mc.db");
+    crate::context_db::ContextDb::create_for_tests(&context_path).unwrap();
+    let context = Connection::open(context_path).unwrap();
+    let sessions_path = dir.join("sessions.db");
+    crate::store::Store::open(&sessions_path).unwrap();
+    let sessions = Connection::open(sessions_path).unwrap();
+    for (harness, session) in [("pi", "chat"), ("pi", "one"), ("pi", "unknown")] {
+        context
+            .execute(
+                "INSERT INTO session_projects(session_id, harness, project_path, updated_at)
+                 VALUES (?1, ?2, ?3, 1)",
+                params![session, harness, PROJECT],
+            )
+            .unwrap();
+    }
+    for (runner, harness, session) in [
+        ("b", "pi", "chat"),
+        ("b", "opencode2", "chat"),
+        ("a", "pi", "other"),
+    ] {
+        sessions
+            .execute(
+                "INSERT INTO sessions(runner, harness, session, state) VALUES (?1, ?2, ?3, '{}')",
+                params![runner, harness, session],
+            )
+            .unwrap();
+    }
+    for (runner, harness, session) in [
+        ("a", "pi", "chat"),
+        ("c", "pi", "one"),
+        ("c", "opencode2", "one"),
+    ] {
+        sessions
+            .execute(
+                "INSERT INTO memory_contexts(runner, harness, session, context)
+                 VALUES (?1, ?2, ?3, '{}')",
+                params![runner, harness, session],
+            )
+            .unwrap();
+    }
+    for (runner, harness, session, version) in [
+        ("b", "pi", "chat", 1),
+        ("b", "pi", "chat", 2),
+        ("a", "pi", "chat", 1),
+        ("b", "pi", "other", 1),
+        ("b", "opencode2", "chat", 1),
+    ] {
+        sessions
+            .execute(
+                "INSERT INTO view_decisions(runner, harness, session, view_version, at_ms, record)
+                 VALUES (?1, ?2, ?3, ?4, 1, '{}')",
+                params![runner, harness, session, version],
+            )
+            .unwrap();
+    }
+    (context, sessions)
+}
+
+/// A removal deletes what the inventory lists, so each saved row of the chat
+/// is listed once, whichever runner saved it, and no other chat's.
+#[test]
+fn a_chats_saved_rows_are_listed_for_every_runner_and_no_other_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let (context, sessions) = stores(dir.path());
+    let CurrentChat::Rows(rows) =
+        read_chat(&context, Some(&sessions), PROJECT, "pi", "chat").unwrap()
+    else {
+        panic!("the project owns the chat");
+    };
+    let mut listed: Vec<_> = rows
+        .into_iter()
+        .filter(|item| matches!(item.kind, "sessions" | "memory_contexts" | "view_decisions"))
+        .map(|item| (item.kind, item.id))
+        .collect();
+    listed.sort_by_key(|(kind, id)| (*kind, id.to_string()));
+    assert_eq!(
+        listed,
+        [
+            ("memory_contexts", json!(["a", "pi", "chat"])),
+            ("sessions", json!(["b", "pi", "chat"])),
+            ("view_decisions", json!(["a", "pi", "chat", 1])),
+            ("view_decisions", json!(["b", "pi", "chat", 1])),
+            ("view_decisions", json!(["b", "pi", "chat", 2])),
+        ]
+    );
+}
+
+/// A runner is named only when every saved row of the chat names the same.
+#[test]
+fn a_chat_names_its_runner_only_when_its_saved_rows_agree() {
+    let dir = tempfile::tempdir().unwrap();
+    let (context, sessions) = stores(dir.path());
+    let (chats, excluded) = eligible_chats(&context, Some(&sessions), PROJECT).unwrap();
+    assert!(excluded.is_empty());
+    let runners: Vec<_> = chats
+        .iter()
+        .map(|chat| (chat.session_id.as_str(), chat.runner.as_deref()))
+        .collect();
+    assert_eq!(
+        runners,
+        [("chat", None), ("one", Some("c")), ("unknown", None)]
+    );
+}
