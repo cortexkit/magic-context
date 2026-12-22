@@ -27,7 +27,9 @@ pub(crate) mod tests;
 pub(crate) use budget::{
     malformed_card, Retrieval, Route as BudgetRoute, RouteFailure, NOTICE, SKIPPED,
 };
-pub(crate) use catalog::{Route as CatalogRoute, MODULE as CATALOG_MODULE};
+pub(crate) use catalog::{
+    ReadFailure as CatalogReadFailure, Route as CatalogRoute, MODULE as CATALOG_MODULE,
+};
 
 pub(crate) fn with_notice(mut answer: String, budget_blocked: bool) -> String {
     if budget_blocked {
@@ -117,8 +119,8 @@ impl Reporter {
         );
     }
 
-    pub(crate) async fn refresh_catalog(self, route: impl CatalogRoute) {
-        self.0.catalog.refresh_forever(route).await;
+    pub(crate) async fn refresh_catalog(self, route: impl CatalogRoute, db: std::path::PathBuf) {
+        self.0.catalog.run_db(route, db).await;
     }
 
     fn enqueue(&self, report: Report) {

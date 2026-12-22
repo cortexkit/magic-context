@@ -801,7 +801,7 @@ async fn serve(
     child_scopes.install(handle);
     // Registered, so the connection the vault reads go over can be bound.
     vault.start();
-    replica_consumer.start_spend_reports(spend);
+    replica_consumer.start_spend_reports(spend, context_path);
     module.spawn_upkeep();
     module.spawn_quiet_carry_sweep();
     module.publish_docs_notices_with(mc_module::bus::DocsNotices::over(Arc::clone(&bus)));

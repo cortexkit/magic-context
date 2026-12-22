@@ -6,13 +6,16 @@ use crate::spend::tests::verdicts::{tracker, Answer, ALLOW};
 use crate::spend::{Context, Reporter, Retrieval};
 use crate::vault::{ApiKey, Vault};
 
+mod samples;
+mod transitions;
+
 // The response for “catalog.get — a rate published as zero” from Fusiform's
 // crates/fusiform-module/fixtures/served-payloads.json at commit a09bc6cfe3195faef62f590103d71a234c28c735.
 // The golden has no Voyage row, but uses the same priced input fact shape.
 #[test]
 fn decodes_fusiforms_golden_rate_reply() {
-    let response: CatalogGetResponse = serde_json::from_str(
-        r#"{
+    let response: PriceReply = decode_reply(
+        br#"{
           "catalog_version": 0,
           "models": {
             "greenpt/green-s": {
@@ -106,7 +109,7 @@ impl Script {
 
 #[async_trait::async_trait]
 impl Route for Script {
-    async fn read(&self, body: Vec<u8>, _: Duration) -> Option<Vec<u8>> {
+    async fn read(&self, body: Vec<u8>, _: Duration) -> Result<Vec<u8>, ReadFailure> {
         let (op, reply) = self
             .0
             .lock()
@@ -119,16 +122,24 @@ impl Route for Script {
             _ => panic!("unknown catalog operation"),
         };
         assert_eq!(
-            serde_json::from_slice::<Value>(&body).unwrap(),
-            json!({"name": op, "arguments": arguments})
+            body,
+            serde_json::to_vec(&json!({"name": op, "arguments": arguments})).unwrap()
         );
-        reply.map(|value| serde_json::to_vec(&value).unwrap())
+        reply
+            .map(|value| serde_json::to_vec(&value).unwrap())
+            .ok_or(ReadFailure::Unavailable)
     }
 }
 
-#[tokio::test]
+fn legacy(cache: &Catalog) {
+    cache.0.path.set(None).unwrap();
+    cache.state().loaded = true;
+}
+
+#[tokio::test(start_paused = true)]
 async fn refresh_reads_rates_only_for_a_new_version_and_retries_failed_reads() {
     let cache = Catalog::default();
+    legacy(&cache);
     let route = Script::new([
         ("catalog.status", Some(status(1, 1))),
         ("catalog.get", Some(rates(priced(50_000_000, "USD")))),
@@ -140,20 +151,25 @@ async fn refresh_reads_rates_only_for_a_new_version_and_retries_failed_reads() {
         ("catalog.get", Some(rates(priced(70_000_000, "USD")))),
         ("catalog.status", Some(status(5, 3))),
     ]);
-    for estimate in [150, 150, 150, 150, 210, 210] {
+    // The failed status hides the held copy until status answers again;
+    // this producer has no local trust file to verify it during the outage.
+    for estimate in [Some(150), Some(150), None, Some(150), Some(210), Some(210)] {
         cache.refresh(&route).await;
-        assert_eq!(cache.estimate("voyage", Some("rerank-2.5"), 3), estimate);
+        assert_eq!(
+            cache.estimate("voyage", Some("rerank-2.5"), 3).await,
+            estimate
+        );
     }
     route.assert_finished();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unusable_rates_fall_back_and_log_each_model_only_once() {
     let cache = Catalog::default();
     let capture = crate::test_log::capture();
     let model = Some("rerank-2.5");
     for _ in 0..2 {
-        assert_eq!(cache.estimate("voyage", model, 3), 180);
+        assert_eq!(cache.estimate("voyage", model, 3).await, None);
     }
     assert_eq!(capture.count("reason=\"catalog_unreachable\""), 1);
 
@@ -165,6 +181,7 @@ async fn unusable_rates_fall_back_and_log_each_model_only_once() {
         (priced(50_000_000, "EUR"), "other_currency"),
     ] {
         let cache = Catalog::default();
+        legacy(&cache);
         let route = Script::new([
             ("catalog.status", Some(status(1, 1))),
             ("catalog.get", Some(rates(fact))),
@@ -172,14 +189,28 @@ async fn unusable_rates_fall_back_and_log_each_model_only_once() {
         cache.refresh(&route).await;
         route.assert_finished();
         for _ in 0..2 {
-            assert_eq!(cache.estimate("voyage", model, 3), 180);
+            assert_eq!(cache.estimate("voyage", model, 3).await, None);
         }
-        assert_eq!(cache.estimate("voyage", Some("voyage-4"), 3), 180);
+        assert_eq!(
+            cache.estimate("voyage", Some("voyage-4"), 3).await,
+            Some(180)
+        );
         assert_eq!(capture.count(&format!("reason=\"{reason}\"")), 1);
     }
 }
 
 async fn voyage_rerank(reporter: &Reporter) {
+    voyage_send(
+        reporter,
+        Retrieval::Rerank {
+            query: "query",
+            documents: &["doc".into()],
+        },
+    )
+    .await;
+}
+
+async fn voyage_send(reporter: &Reporter, work: Retrieval<'_>) {
     let endpoint = Endpoint::hanging().await;
     endpoint.respond(200, "{}", false);
     let key = ApiKey::Vault(Vault::none().key("apikey:voyage"));
@@ -190,17 +221,18 @@ async fn voyage_rerank(reporter: &Reporter) {
     let request = crate::embedding::client_for(&endpoint.url)
         .unwrap()
         .post(&endpoint.url);
+    let (attribution, model) = match &work {
+        Retrieval::Embedding { .. } => ("https://api.voyageai.com/v1/embeddings", "voyage-4"),
+        Retrieval::Rerank { .. } => ("https://api.voyageai.com/v1/rerank", "rerank-2.5"),
+    };
     let reply = context
         .send(
             // Attribute the paid call to Voyage while sending the test HTTP
             // request to loopback.
-            "https://api.voyageai.com/v1/rerank",
-            Some("rerank-2.5"),
+            attribution,
+            Some(model),
             Some(&key),
-            Retrieval::Rerank {
-                query: "query",
-                documents: &["doc".into()],
-            },
+            work,
             request,
         )
         .await
@@ -211,6 +243,7 @@ async fn voyage_rerank(reporter: &Reporter) {
 #[tokio::test]
 async fn voyage_rerank_verdict_uses_cached_rate_instead_of_fixed_estimate() {
     let reporter = Reporter::default();
+    legacy(&reporter.0.catalog);
     let route = Script::new([
         ("catalog.status", Some(status(1, 1))),
         ("catalog.get", Some(rates(priced(50_000_000, "USD")))),
@@ -228,7 +261,7 @@ struct Hanging(std::sync::Arc<tokio::sync::Notify>);
 
 #[async_trait::async_trait]
 impl Route for Hanging {
-    async fn read(&self, _: Vec<u8>, _: Duration) -> Option<Vec<u8>> {
+    async fn read(&self, _: Vec<u8>, _: Duration) -> Result<Vec<u8>, ReadFailure> {
         self.0.notify_one();
         std::future::pending().await
     }
@@ -238,7 +271,12 @@ impl Route for Hanging {
 async fn voyage_rerank_does_not_wait_for_a_hanging_catalog() {
     let reporter = Reporter::default();
     let started = std::sync::Arc::new(tokio::sync::Notify::new());
-    let refresh = reporter.clone().refresh_catalog(Hanging(started.clone()));
+    let (dir, store) = transitions::temp_store();
+    let refresh = reporter.0.catalog.run(
+        Hanging(started.clone()),
+        store,
+        Some(fusiform_protocol::catalog_trust_path(dir.path())),
+    );
     tokio::pin!(refresh);
     tokio::select! {
         started = tokio::time::timeout(Duration::from_secs(2), started.notified()) => started.unwrap(),

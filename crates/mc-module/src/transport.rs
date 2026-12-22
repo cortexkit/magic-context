@@ -519,9 +519,9 @@ pub struct SharedConsumer {
 
 impl SharedConsumer {
     #[doc(hidden)]
-    pub fn start_spend_reports(&self, reporter: crate::spend::Reporter) {
+    pub fn start_spend_reports(&self, reporter: crate::spend::Reporter, db: PathBuf) {
         reporter.bind_budget(self.clone());
-        tokio::spawn(reporter.clone().refresh_catalog(self.clone()));
+        tokio::spawn(reporter.clone().refresh_catalog(self.clone(), db));
         tokio::spawn(reporter.drain(self.clone()));
     }
 
