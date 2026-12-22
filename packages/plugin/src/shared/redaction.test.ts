@@ -285,6 +285,13 @@ describe("quoted credential values (issue 1111)", () => {
         expect(redactSecretText('{"private_key":"line one\nline two","n":1}')).toBe(
             '{"private_key":"<REDACTED:private_key>","n":1}',
         );
+        // With a backslash in the value, or prose after the closing quote.
+        expect(redactSecretText('{"secret":"first\\part\nsecond","n":1}')).toBe(
+            '{"secret":"<REDACTED:secret>","n":1}',
+        );
+        expect(redactSecretText('{"secret":"first\nsecond" trailing prose')).toBe(
+            '{"secret":"<REDACTED:secret>" trailing prose',
+        );
     });
 
     test("keeps numbers, booleans, empty and already redacted values", () => {
@@ -322,6 +329,37 @@ describe("bearer tokens without an `Authorization:` header (issue 1111)", () => 
         );
     });
 
+    test("Base64 padding is part of the credential, not the start of a field", () => {
+        for (const [open, close] of [
+            ["(", ")"],
+            ['"', '"'],
+            ['{"m":"', '","n":1}'],
+            ['{"m":"x \\"', '\\" y"}'],
+        ]) {
+            const redacted = redactSecretText(`${open}authorization=Basic bWFkZXVwOng=${close}`);
+            expect(redacted).toBe(`${open}authorization=<REDACTED:authorization>${close}`);
+        }
+        expect(redactSecretText("authorization=Basic bWFkZXVwOng=.")).toBe(
+            "authorization=<REDACTED:authorization>",
+        );
+    });
+
+    test("authorization=Digest hides every parameter", () => {
+        expect(
+            redactSecretText(
+                'authorization=Digest username="alice", realm="r", response="abc123" status=401',
+            ),
+        ).toBe("authorization=<REDACTED:authorization> status=401");
+        expect(
+            redactSecretText(
+                String.raw`{"m":"authorization=Digest username=\"alice\", response=\"abc123\" end"}`,
+            ),
+        ).toBe('{"m":"authorization=<REDACTED:authorization> end"}');
+        expect(redactSecretText("authorization=Digest username=alice, response=abc123")).toBe(
+            "authorization=<REDACTED:authorization>",
+        );
+    });
+
     test("a bare Bearer token is redacted", () => {
         expect(redactSecretText("sent Bearer abcdef1234567890xyz, got 401")).toBe(
             "sent Bearer <REDACTED:bearer>, got 401",
@@ -346,5 +384,21 @@ describe("bearer tokens without an `Authorization:` header (issue 1111)", () => 
         );
         expect(once).not.toMatch(/p4ss|w0rd|abcdef|abc123|x\\/);
         expect(redactSecretText(once)).toBe(once);
+    });
+});
+
+describe("long runs of one character (issue 1111)", () => {
+    // Quadratic matching would take seconds here; there is no tight limit on purpose.
+    test("a line of 40,000 dashes comes back unchanged", () => {
+        const line = "-".repeat(40_000);
+        expect(redactSecretText(line)).toBe(line);
+        expect(redactSecretText(`${line}password="hunter2"`)).toBe(
+            `${line}password="<REDACTED:password>"`,
+        );
+    });
+
+    test("an unclosed quoted value with 40,000 line breaks comes back", () => {
+        const text = `"key":"${"\n".repeat(40_000)}`;
+        expect(redactSecretText(text)).toBe(text);
     });
 });

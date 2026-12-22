@@ -70,8 +70,9 @@ function isNonSecretScalarValue(value: string): boolean {
 
 // Structural delimiters that end a `key=value` value in prose: `count=41555;`,
 // `(chunkTokens=12000)`, `[x=1]`, `a=1, b=2`. They are not part of the value, so
-// they are left in place and excluded from the scalar check.
-const TRAILING_VALUE_DELIMITERS = /[;,)\]]+$/;
+// they are left in place and excluded from the scalar check. A trailing backslash
+// belongs to the escaped quote that follows the value in JSON-encoded text.
+const TRAILING_VALUE_DELIMITERS = /[;,)\]\\]+$/;
 
 const SECRET_QUALIFIERS = new Set([
     "api",
@@ -275,10 +276,17 @@ const SECRET_TEXT_PATTERNS: SecretTextPattern[] = [
         replacement: (_full: string, prefix: string) => `${prefix}<REDACTED:authorization>`,
     },
     {
-        // `authorization=Bearer <token>`: the scheme and its credential are one
-        // value. A following `name=value` pair is a separate field.
+        // Digest credentials are a comma-separated `name=value` list.
         pattern:
-            /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]*authorization\s*=\s*)(?:Bearer|Basic|Digest|Token|Negotiate|NTLM)[ \t]+(?![A-Za-z_][\w.-]*=[^\s=])([^\s'"`<>]+)/gi,
+            /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]*authorization\s*=\s*)Digest[ \t]+[\w-]+=(?:\\?"[^"\\\r\n]*\\?"|[^\s,"'\\]+)(?:[ \t]*,[ \t]*[\w-]+=(?:\\?"[^"\\\r\n]*\\?"|[^\s,"'\\]+))*/gi,
+        replacement: (_full: string, prefix: string) => `${prefix}<REDACTED:authorization>`,
+    },
+    {
+        // `authorization=Bearer <token>`: the scheme and its credential are one
+        // value. A following `name=value` pair is a separate field, but `=` before a
+        // delimiter or a closing quote is Base64 padding.
+        pattern:
+            /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]*authorization\s*=\s*)(?:Bearer|Basic|Digest|Token|Negotiate|NTLM)[ \t]+(?![A-Za-z_][\w.-]*=(?:[^\s=.;,)\]}"'<>\\]|["'][^\s.;,)\]}]))([^\s'"`<>\\]+)/gi,
         replacement: (_full: string, prefix: string, value: string) =>
             `${prefix}<REDACTED:authorization>${value.match(TRAILING_VALUE_DELIMITERS)?.[0] ?? ""}`,
     },
@@ -318,11 +326,12 @@ const SECRET_TEXT_PATTERNS: SecretTextPattern[] = [
         replacement: "<JWT_REDACTED>",
     },
     {
-        // A quoted value that spans lines, such as a PEM key. The closing quote must
-        // end the field; otherwise it is the opening quote of a later line and the
-        // value was cut off, which the next rules handle.
+        // A quoted value that spans lines, such as a PEM key. Its closing quote is
+        // followed by space, punctuation or the end; a quote followed by anything
+        // else opens a string on a later line, so the value was cut off and the next
+        // rules handle it. The end is checked first, so a long value is scanned once.
         pattern:
-            /(["'])([^"']*(?:key|token|secret|password|auth|bearer|credential)[^"']*)\1(\s*:\s*)(["'])([^"'\\]*[\r\n][^"'\\]*)\4(?=\s*(?:[,}\]]|$))/gi,
+            /(["'])([^"']*(?:key|token|secret|password|auth|bearer|credential)[^"']*)\1(\s*:\s*)(["'])(?=[^"'\r\n]*[\r\n])(?=(?:\\[\s\S]|[^"'\\])*\4(?:[\s,;.!?)}\]]|$))((?:\\[\s\S]|[^"'\\])*)\4/gi,
         replacement: (
             full: string,
             quote: string,
@@ -342,7 +351,7 @@ const SECRET_TEXT_PATTERNS: SecretTextPattern[] = [
         (key) => redactionTypeForKey(key),
     ),
     ...quotedValuePatterns(
-        String.raw`(?<![A-Za-z0-9_.-])[.-]*(?=[A-Za-z0-9_.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential))(?<key>[A-Za-z0-9_][A-Za-z0-9_.-]*)\s*(?<separator>[:=])\s*`,
+        String.raw`(?=[A-Za-z0-9_])(?<![A-Za-z0-9_][.-]*)(?=[A-Za-z0-9_.-]*(?:key|token|secret|password|passwd|pwd|auth|bearer|credential))(?<key>[A-Za-z0-9_][A-Za-z0-9_.-]*)\s*(?<separator>[:=])\s*`,
         quotedCredentialType,
     ),
     {
