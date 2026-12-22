@@ -214,6 +214,7 @@ async function createOc2ContextFixture(
         /** Further plugin settings, merged over the fixture's own. */
         configOverrides = {} as Record<string, unknown>,
         listModels = undefined as V2Context["model"]["list"] | undefined,
+        registerContextHook = true,
         mockStorageBoot = true,
         degradedStorageBoot = false,
         eventStream = (_options: { signal: AbortSignal }): AsyncIterable<unknown> =>
@@ -457,7 +458,7 @@ async function createOc2ContextFixture(
         duties = await release(hostContext);
         if (!hooks.has("context")) throw new Error("real context hook missing");
     };
-    await startHook();
+    if (registerContextHook) await startHook();
     if (generation !== lastFixtureGeneration) throw new Error("OC2 fixture setup was superseded");
     const ordinalOf = (id: string) => rows.findIndex((row) => row.id === id) + 1;
     let compartments = 0;

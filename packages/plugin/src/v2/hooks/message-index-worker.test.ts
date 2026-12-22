@@ -609,30 +609,68 @@ async function drainIndex(queued: Array<() => void> = []): Promise<void> {
     }
 }
 
-test("changing a dirty floor above progress rejects the projected page", async () => {
+async function projectedIndexFixture(seed: number) {
     __resetMessageIndexAsyncForTests();
-    const fixture = await oc2ContextFixture(1101, { temporal: false, instructions: false });
+    // Saving a served request for later replay can take context.db's write lock.
+    // Registering the Location also schedules backfill writes. Start reconciliation
+    // directly so the test's mutation and the worker are the only writers.
+    const fixture = await oc2ContextFixture(seed, {
+        temporal: false,
+        instructions: false,
+        registerContextHook: false,
+    });
     bootQuiet.setBootQuietPeriodForTests(null);
+    const hostPath = getSqliteDatabasePath(fixture.raw)!;
+    const reconciler = createMessageIndexReconciler(fixture.db, () => false);
+    fixture.onCleanup(() => reconciler.stop());
+    const source = {
+        ...createV2RawMessageReader(() => new V2StoreReader(hostPath), hostPath),
+        reconciliationWorker: reconciler,
+    };
     const gate = new Int32Array(new SharedArrayBuffer(12));
     const replies: string[] = [];
-    const worker = holdIndexWorker(gate, undefined, (reply) => {
-        if (reply.value?.kind) replies.push(reply.value.kind);
+    const workers = holdIndexWorker(gate, undefined, (reply) => {
+        replies.push(reply.value?.kind ?? reply.error ?? "missing result");
     });
+    const finish = async () => {
+        Atomics.store(gate, 1, 1);
+        Atomics.notify(gate, 1);
+        await drainIndex();
+    };
+    return {
+        db: fixture.db,
+        raw: fixture.raw,
+        session: fixture.session,
+        rows: fixture.rows,
+        replies,
+        async project() {
+            scheduleReconciliation(fixture.db, fixture.session, source);
+            await waitForIndexGate(gate, 2);
+        },
+        finish,
+        async cleanup() {
+            try {
+                await finish();
+            } finally {
+                workers.mockRestore();
+                await fixture.cleanup();
+                __resetMessageIndexAsyncForTests();
+            }
+        },
+    };
+}
+
+test("changing a dirty floor above progress rejects the projected page", async () => {
+    const fixture = await projectedIndexFixture(1101);
     try {
         markMessageIndexDirty(fixture.db, fixture.session, 15);
-        await fixture.pass();
-        await waitForIndexGate(gate, 2);
+        await fixture.project();
         markMessageIndexDirty(fixture.db, fixture.session, 12);
-        Atomics.store(gate, 1, 1);
-        await drainIndex();
-        expect(replies[0]).toBe("stale");
+        await fixture.finish();
+        expect(fixture.replies[0]).toBe("stale");
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(fixture.rows.length);
     } finally {
-        Atomics.store(gate, 1, 1);
-        await drainIndex();
-        worker.mockRestore();
         await fixture.cleanup();
-        __resetMessageIndexAsyncForTests();
     }
 });
 
@@ -972,22 +1010,16 @@ test("a serving pass waits behind an open reconciliation write without replay or
 });
 
 test("a host edit after projection invalidates the page before it writes", async () => {
-    __resetMessageIndexAsyncForTests();
-    const fixture = await oc2ContextFixture(1093, { temporal: false, instructions: false });
-    bootQuiet.setBootQuietPeriodForTests(null);
-    const gate = new Int32Array(new SharedArrayBuffer(12));
-    const workers = holdIndexWorker(gate);
+    const fixture = await projectedIndexFixture(1093);
     try {
-        await fixture.pass();
-        await waitForIndexGate(gate, 2);
+        await fixture.project();
         const id = fixture.rows[0]!.id;
         fixture.raw
             .prepare("UPDATE session_message SET data=? WHERE id=?")
             .run(JSON.stringify({ text: "editedwitness retained in FTS" }), id);
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
-        Atomics.store(gate, 1, 1);
-        Atomics.notify(gate, 1);
-        await drainIndex();
+        await fixture.finish();
+        expect(fixture.replies[0]).toBe("stale");
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(fixture.rows.length);
         expect(
             fixture.db
@@ -997,13 +1029,7 @@ test("a host edit after projection invalidates the page before it writes", async
                 .all(),
         ).toEqual([{ message_id: id }]);
     } finally {
-        Atomics.store(gate, 1, 1);
-        Atomics.notify(gate, 1);
-        await drainIndex();
-        workers.mockRestore();
         await fixture.cleanup();
-        bootQuiet.setBootQuietPeriodForTests(null);
-        __resetMessageIndexAsyncForTests();
     }
 });
 
@@ -1108,46 +1134,24 @@ test.each([
 });
 
 test("another session's write after projection does not invalidate a page", async () => {
-    __resetMessageIndexAsyncForTests();
-    const fixture = await oc2ContextFixture(1097, { temporal: false, instructions: false });
-    bootQuiet.setBootQuietPeriodForTests(null);
-    const gate = new Int32Array(new SharedArrayBuffer(12));
-    const replies: string[] = [];
-    const workers = holdIndexWorker(gate, undefined, (reply) => {
-        if (reply.value?.kind) replies.push(reply.value.kind);
-    });
+    const fixture = await projectedIndexFixture(1097);
     try {
-        await fixture.pass();
-        await waitForIndexGate(gate, 2);
+        await fixture.project();
         fixture.raw
             .prepare(
                 "INSERT INTO session_message (id,session_id,type,seq,time_created,data) VALUES (?,?,?,?,?,?)",
             )
             .run("peer-row", "peer-session", "user", 1, 1, JSON.stringify({ text: "peer write" }));
-        Atomics.store(gate, 1, 1);
-        Atomics.notify(gate, 1);
-        await drainIndex();
-        expect(replies[0]).toBe("committed");
+        await fixture.finish();
+        expect(fixture.replies[0]).toBe("committed");
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(fixture.rows.length);
     } finally {
-        Atomics.store(gate, 1, 1);
-        Atomics.notify(gate, 1);
-        await drainIndex();
-        workers.mockRestore();
         await fixture.cleanup();
-        __resetMessageIndexAsyncForTests();
     }
 });
 
 test("an edit to stored split-part text invalidates the projected page", async () => {
-    __resetMessageIndexAsyncForTests();
-    const fixture = await oc2ContextFixture(1099, { temporal: false, instructions: false });
-    bootQuiet.setBootQuietPeriodForTests(null);
-    const gate = new Int32Array(new SharedArrayBuffer(12));
-    const replies: string[] = [];
-    const workers = holdIndexWorker(gate, undefined, (reply) => {
-        if (reply.value?.kind) replies.push(reply.value.kind);
-    });
+    const fixture = await projectedIndexFixture(1099);
     try {
         fixture.raw.exec("CREATE TABLE session_part (message_id TEXT, ordinal INTEGER, data TEXT)");
         const row = fixture.raw
@@ -1158,23 +1162,15 @@ test("an edit to stored split-part text invalidates the projected page", async (
         fixture.raw
             .prepare("INSERT INTO session_part VALUES (?,1,?)")
             .run(row.id, JSON.stringify({ type: "text", text: "before" }));
-        await fixture.pass();
-        await waitForIndexGate(gate, 2);
+        await fixture.project();
         fixture.raw
             .prepare("UPDATE session_part SET data=? WHERE message_id=?")
             .run(JSON.stringify({ type: "text", text: "edited" }), row.id);
-        Atomics.store(gate, 1, 1);
-        Atomics.notify(gate, 1);
-        await drainIndex();
-        expect(replies[0]).toBe("stale");
-        expect(replies[1]).toBe("committed");
+        await fixture.finish();
+        expect(fixture.replies[0]).toBe("stale");
+        expect(fixture.replies[1]).toBe("committed");
     } finally {
-        Atomics.store(gate, 1, 1);
-        Atomics.notify(gate, 1);
-        await drainIndex();
-        workers.mockRestore();
         await fixture.cleanup();
-        __resetMessageIndexAsyncForTests();
     }
 });
 
