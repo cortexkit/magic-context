@@ -844,7 +844,7 @@ export function registerPiGuardedContext(
 				// longer become one.
 				if (
 					!budget.completed &&
-					(budget.abandoned || budget.elapsed() >= PI_CONTEXT_BUDGET.outcomeMs)
+					(budget.abandoned || budget.charged() >= PI_CONTEXT_BUDGET.outcomeMs)
 				)
 					throw new PiContextDeadlineError(budget.diagnostic());
 				// A context result completed before the preparation deadline remains

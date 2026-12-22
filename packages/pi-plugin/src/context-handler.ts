@@ -6794,7 +6794,14 @@ export function registerPiContextHandler(
 				modelAcceptsImages: piModelAcceptsImages(ctx.model),
 				canUseEmptySentinels,
 				temporalAwareness: options.injection?.temporalAwareness === true,
-				appendCompaction: guardedPiAppendCompaction(ctx, assertCurrentPass),
+				appendCompaction: guardedPiAppendCompaction(
+					ctx,
+					assertCurrentPass,
+					budget,
+				),
+				setStage: (stage) => {
+					budget.stage = stage;
+				},
 				readBranchEntries: resolvePiReadBranchEntries(ctx),
 				isSubagent: sessionMeta.isSubagent,
 				compactionOff: options.compactionOff === true,
@@ -6933,7 +6940,7 @@ export function registerPiContextHandler(
 						budget.assert();
 						maybeFireHistorian({
 							startGuard: budget.assert,
-							startBefore: budget.startedAt + PI_CONTEXT_BUDGET.workMs,
+							startBefore: budget.workDeadline,
 							pi,
 							ctx,
 							sessionId,
@@ -7161,7 +7168,38 @@ export function registerPiContextHandler(
 				!options.compactionOff &&
 				!sessionMeta.isSubagent &&
 				result.prefixMutationAllowed &&
-				budget.remainingWork() > PI_CONTEXT_BUDGET.searchMs
+				!budget.mayWait
+			) {
+				// The host just froze for most of its own time limit; a search would
+				// have to wait for a worker, and the host would drop this request.
+				try {
+					outputMessages = await runAutoSearchHintForPi({
+						sessionId,
+						db: options.db,
+						messages: outputMessages,
+						entryIds: strictEntryIds,
+						entryIdByRef: result.postCommitEntryIdByRef,
+						options: {
+							enabled: true,
+							scoreThreshold: options.autoSearch.scoreThreshold,
+							minPromptChars: options.autoSearch.minPromptChars,
+							projectPath: projectIdentity,
+						},
+						withoutSearch: true,
+					});
+				} catch (err) {
+					assertCurrentPass();
+					sessionLog(
+						sessionId,
+						`auto-search replay failed: ${err instanceof Error ? err.message : String(err)}`,
+					);
+				}
+			} else if (
+				options.autoSearch?.enabled &&
+				!options.compactionOff &&
+				!sessionMeta.isSubagent &&
+				result.prefixMutationAllowed &&
+				budget.remainingWait() > PI_CONTEXT_BUDGET.searchMs
 			) {
 				guardSqliteTransformPass({
 					assert: budget.assert,
@@ -7735,6 +7773,7 @@ export function registerPiContextHandler(
 				}
 				if (
 					inputForThinkingFit &&
+					budget.mayWait &&
 					result.strictThinkingKept &&
 					rawFallbackLimit &&
 					estimate.refusalGrade &&
@@ -7898,22 +7937,25 @@ export function registerPiContextHandler(
 						// An unexpected over-count can prepare a clean input next pass.
 						// Never copy an already-rendered prefix to retry its injection.
 						requestPiFitReclaimInput(sessionId);
-					if (
+					const reclaimWanted =
 						(fitCase !== "fits-or-unknown" || recoverUnknownUsage) &&
 						!reclaimHeld &&
-						!fitReclaimedThisPass &&
-						!inputForFitReclaim
-					)
+						!fitReclaimedThisPass;
+					if (reclaimWanted && !budget.mayWait) {
+						// A second pipeline run and the summarizer wait both let the
+						// host's overdue timer fire. The next pass reclaims instead.
+						requestPiFitReclaimInput(sessionId);
+						sessionLog(
+							sessionId,
+							`outgoing fit: ${fitCase}; reclaim skipped after a long host call`,
+						);
+					}
+					if (reclaimWanted && budget.mayWait && !inputForFitReclaim)
 						inputForFitReclaim = restorePiLkgInputForFit(
 							lkgPassSnapshot,
 							branchEntries,
 						);
-					if (
-						(fitCase !== "fits-or-unknown" || recoverUnknownUsage) &&
-						!reclaimHeld &&
-						!fitReclaimedThisPass &&
-						inputForFitReclaim
-					) {
+					if (reclaimWanted && budget.mayWait && inputForFitReclaim) {
 						const reservation = upperCursor
 							? reservePiUpperEstimateReclaim(options.db, upperCursor)
 							: undefined;
@@ -7940,7 +7982,7 @@ export function registerPiContextHandler(
 										db: options.db,
 										historian,
 										startGuard: budget.assert,
-										startBefore: budget.startedAt + PI_CONTEXT_BUDGET.workMs,
+										startBefore: budget.workDeadline,
 										isFirstContextPassForSession: false,
 										activeTags: result.activeTags,
 										eligiblePendingDropTagIds: result.eligiblePendingDropTagIds,
@@ -9285,7 +9327,7 @@ export function sendPiIgnoredNotification(
 
 function spawnPiHistorianRun(args: {
 	startGuard?: () => void;
-	startBefore?: number;
+	startBefore?: () => number;
 	pi: ExtensionAPI;
 	ctx: ExtensionContext;
 	sessionId: string;
@@ -9342,7 +9384,8 @@ function spawnPiHistorianRun(args: {
 			// person a summary is on its way. So only the start cutoff applies
 			// here, and the turn's abort signal and pass ownership are not
 			// consulted again.
-			if (startBefore !== undefined && performance.now() >= startBefore) return;
+			if (startBefore !== undefined && performance.now() >= startBefore())
+				return;
 			runControl.pendingStart = false;
 			const lease = acquireCompartmentLease(db, sessionId, holderId);
 			if (!lease) {
@@ -9513,12 +9556,13 @@ function resolvePiAppendCompaction(
 function guardedPiAppendCompaction(
 	ctx: ExtensionContext,
 	assertCurrentPass: () => void,
+	budget: PiContextBudget,
 ): PiHistorianDeps["appendCompaction"] {
 	const append = resolvePiAppendCompaction(ctx);
 	return append
 		? (...args) => {
 				assertCurrentPass();
-				return append(...args);
+				return budget.runHostCall(() => append(...args));
 			}
 		: undefined;
 }
@@ -9549,7 +9593,7 @@ function resolvePiReadBranchEntries(
  */
 function maybeFireHistorian(args: {
 	startGuard?: () => void;
-	startBefore?: number;
+	startBefore?: () => number;
 	pi: ExtensionAPI;
 	ctx: ExtensionContext;
 	sessionId: string;
@@ -10122,6 +10166,8 @@ interface RunPipelineArgs {
 	savedChange?: PiSavedChangePass;
 	/** An Oh My Pi side request: it serves a temporary conversation, not the session's request. */
 	sideTurn?: boolean;
+	/** Names the step a refusal reports; absent in compaction-off. */
+	setStage?: (stage: string) => void;
 	providerOverflowRecovery?: boolean;
 	refusedInputTokens?: number;
 	requestModelKey?: string;
@@ -14232,6 +14278,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 						"folding-system-state-unavailable",
 					);
 			} else {
+				args.setStage?.("compaction marker");
 				consumePublicationRender();
 				args.assertCurrentPass?.();
 				const outcome = applyDeferredPiCompactionMarker(
@@ -14326,9 +14373,11 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 						"cas-clear-lost",
 					);
 				}
+				args.setStage?.("pipeline");
 			}
 		} catch (err) {
 			args.assertCurrentPass?.();
+			args.setStage?.("pipeline");
 			if (pendingForDrain)
 				logPiCompactionMarkerDrainGateOnce(
 					args.sessionId,

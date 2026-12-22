@@ -285,6 +285,12 @@ export async function runAutoSearchHintForPi(args: {
 	/** Per-context projection loaded with note anchors so sticky replay reads session_meta once. */
 	decisions?: readonly AutoSearchHintDecision[];
 	passGuard?: { assert(): void; wait<T>(pending: Promise<T>): Promise<T> };
+	/**
+	 * The pass may no longer wait: restore a decision already saved for the
+	 * prompt, and record "no hint" for a prompt that has none, so that a later
+	 * request of the same turn keeps the bytes this one sends. Never searches.
+	 */
+	withoutSearch?: boolean;
 }): Promise<AgentMessage[]> {
 	const startedAt = performance.now();
 	args.passGuard?.assert();
@@ -322,6 +328,21 @@ export async function runAutoSearchHintForPi(args: {
 				options.scoreThreshold ?? DEFAULT_SCORE_THRESHOLD,
 				startedAt,
 			);
+		return messages;
+	}
+	if (args.withoutSearch) {
+		const saved = getAutoSearchHintDecisions(db, sessionId).find(
+			(decision) => decision.messageId === userMsgId,
+		);
+		if (saved?.decision === "hint")
+			appendHintToUserMessage(userMsg, saved.text);
+		else if (
+			!saved &&
+			!strictResolutionFailed &&
+			found.index === messages.length - 1 &&
+			isUsableProjectIdentity(options.projectPath)
+		)
+			void persistAutoSearchSkip(db, sessionId, userMsgId);
 		return messages;
 	}
 	await wait(
