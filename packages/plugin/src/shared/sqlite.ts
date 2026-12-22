@@ -1170,11 +1170,21 @@ const transformPassScope = new AsyncLocalStorage<
 >();
 const admissionScope = new AsyncLocalStorage<boolean>();
 const backgroundWriterScope = new AsyncLocalStorage<boolean>();
+const nonWaitingBackgroundWriterScope = new AsyncLocalStorage<boolean>();
 
 /** Opt in only a writer that can safely defer its work after a busy acquisition. */
 export function withSqliteBackgroundWriter<T>(operation: () => T): T {
     if (!nativeWaitScope?.getStore()) return backgroundWriterScope.run(true, operation);
     return nativeWaitScope.run(undefined, () => backgroundWriterScope.run(true, operation));
+}
+
+/**
+ * Opt in a background cleanup writer whose `BEGIN IMMEDIATE` must never wait
+ * for a contended SQLite write lock (`busy_timeout = 0`), skipping work when
+ * busy rather than borrowing `SHORT_BUSY_TIMEOUT_MS` (25ms).
+ */
+export function withSqliteNonWaitingBackgroundWriter<T>(operation: () => T): T {
+    return withSqliteBackgroundWriter(() => nonWaitingBackgroundWriterScope.run(true, operation));
 }
 
 /** Only an awaited foreground transform may spend the extra acquisition budget.
@@ -1373,13 +1383,13 @@ function acquireShort(db: Database, acquire: () => unknown, site: string): void 
         // stays short. An ordinary BEGIN inside a transform pass cannot yield;
         // give that single attempt enough time for a brief writer to finish.
         const lease = foregroundWaitLease();
-        // Honor an explicitly requested zero busy_timeout (e.g. nonwaiting
-        // background cleanup inside drainBackgroundBatches) rather than raising
-        // it back to SHORT_BUSY_TIMEOUT_MS, while leaving ordinary background
-        // writers (whose caller timeout is > 0) at SHORT_BUSY_TIMEOUT_MS.
+        // Only callers explicitly opted into nonwaiting background cleanup
+        // (via `withSqliteNonWaitingBackgroundWriter`) get a zero busy_timeout.
+        // Ordinary background writers — even if their connection starts at
+        // `busy_timeout = 0` (e.g. the FTS worker) — keep SHORT_BUSY_TIMEOUT_MS.
         const baseTimeout = lease
             ? lease.remainingWaitMs
-            : previous === 0
+            : nonWaitingBackgroundWriterScope.getStore()
               ? 0
               : SHORT_BUSY_TIMEOUT_MS;
         const timeout = Math.floor(

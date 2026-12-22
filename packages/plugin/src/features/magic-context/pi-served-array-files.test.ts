@@ -11,9 +11,10 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { getMagicContextStorageDir } from "../../shared/data-path";
-import { Database } from "../../shared/sqlite";
+import { Database, withSqliteBackgroundWriter } from "../../shared/sqlite";
 import { observeSqliteBusy } from "../../shared/sqlite-busy-test-support";
 import { createTestTempDir } from "../../shared/test-temp-dir";
+import { indexBoundedMessagePage } from "./message-index";
 import { runMigrations } from "./migrations";
 import {
     getPiServedArrayBodiesFilePath,
@@ -577,10 +578,68 @@ describe("Pi served-array file retention (#1148)", () => {
                 } finally {
                     peerDb.exec("ROLLBACK");
                 }
+
+                // Control: ordinary background writers whose connection starts at
+                // busy_timeout=0 (such as the FTS worker's indexBoundedMessagePage)
+                // must still use SHORT_BUSY_TIMEOUT_MS (25ms), not 0.
+                probe.timeouts.length = 0;
+                observedDb.exec("PRAGMA busy_timeout = 0");
+                withSqliteBackgroundWriter(() =>
+                    indexBoundedMessagePage(observedDb, "ses-fts-control", [], 1, {
+                        current: () => false,
+                        start: 0,
+                        dirtyFloor: null,
+                        maxBytes: 256 * 1024,
+                    }),
+                );
+                expect(probe.timeouts).toEqual([25]);
             } finally {
                 observedDb.close();
                 probe.restore();
                 peerDb.close();
+            }
+        });
+    });
+
+    test("maintenance sweep skips a ledger whose file mutex is held without waiting", async () => {
+        await withStorageFixture(async ({ db, storageDir }) => {
+            const now = Date.parse("2026-12-18T12:00:00Z");
+            const expiredTime = new Date(now - PI_SERVED_ARRAY_RETENTION_MS - 60_000);
+            const busyFiles = createAllThreePiServedFiles("ses-mutex-busy", storageDir);
+            const freeFiles = createAllThreePiServedFiles("ses-mutex-free", storageDir);
+            utimesSync(busyFiles.digest, expiredTime, expiredTime);
+            utimesSync(busyFiles.body, new Date(now), new Date(now));
+            utimesSync(freeFiles.digest, expiredTime, expiredTime);
+            utimesSync(freeFiles.body, new Date(now), new Date(now));
+
+            // Simulate a live peer holding a valid lock ticket on `busyFiles.digest`.
+            const lockDir = piServedLedgerLockDir(busyFiles.digest);
+            mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+            const peerTicketName = `${process.pid}-00000000-0000-4000-8000-000000000001.lock`;
+            writeFileSync(
+                join(lockDir, peerTicketName),
+                JSON.stringify({
+                    choosing: true,
+                    number: 0,
+                    birth: null,
+                    checksum: "0".repeat(64),
+                }),
+                { mode: 0o600 },
+            );
+
+            const waitSpy = spyOn(Atomics, "wait");
+            try {
+                resetPiServedArraySweepThrottleForTests();
+                const res = await sweepPiServedArrayFiles(db, now, storageDir, {
+                    yieldFn: () => Promise.resolve(),
+                });
+                // Busy file is left intact without invoking Atomics.wait; free file is removed.
+                expect(waitSpy).not.toHaveBeenCalled();
+                expect(res.removedDigests).toBe(1);
+                expect(existsSync(busyFiles.digest)).toBe(true);
+                expect(existsSync(freeFiles.digest)).toBe(false);
+            } finally {
+                waitSpy.mockRestore();
             }
         });
     });

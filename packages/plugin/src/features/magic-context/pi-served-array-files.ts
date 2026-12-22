@@ -11,7 +11,7 @@ import {
 import * as path from "node:path";
 import { drainBackgroundBatches } from "../../shared/background-batch-drain";
 import { getMagicContextStorageDir } from "../../shared/data-path";
-import type { Database } from "../../shared/sqlite";
+import { type Database, withSqliteNonWaitingBackgroundWriter } from "../../shared/sqlite";
 import { withStorageFileMutex } from "../../shared/storage-file-mutex";
 
 export const PI_SERVED_ARRAY_DIGESTS_DIR = "pi-served-array-digests";
@@ -42,10 +42,10 @@ export function piServedLedgerLockDir(filePath: string): string {
  * Serialize appends, compaction, and sweep removal on a single session's
  * digest or body ledger, removing the empty lock directory afterward.
  */
-export function withPiServedLedgerMutex<T>(filePath: string, work: () => T): T {
+export function withPiServedLedgerMutex<T>(filePath: string, work: () => T, timeoutMs?: number): T {
     const lockDir = piServedLedgerLockDir(filePath);
     try {
-        return withStorageFileMutex(lockDir, work);
+        return withStorageFileMutex(lockDir, work, timeoutMs);
     } finally {
         try {
             rmdirSync(lockDir);
@@ -302,54 +302,31 @@ const SWEEP_DIRS = [
     { subDir: PI_SERVED_ARRAY_BODIES_DIR, kind: "body" as const, dirIndex: 1 as const },
 ] as const;
 
-function readBusyTimeoutMs(db: Database): number {
-    try {
-        const row = db.prepare("PRAGMA busy_timeout").get() as Record<string, unknown> | undefined;
-        const val = row ? Object.values(row)[0] : undefined;
-        return typeof val === "number" && Number.isFinite(val) && val >= 0 ? val : 0;
-    } catch {
-        return 0;
-    }
-}
-
-/**
- * Run `work` inside a short, nonwaiting `BEGIN IMMEDIATE` transaction so the
- * final `lkg_slots` check and `unlinkSync` cannot interleave with a peer
- * connection committing a new slot. If the SQLite write lock is held, skips
- * immediately (`undefined`) without blocking Pi.
- */
 function runUnderNonWaitingImmediateTx<T>(db: Database, work: () => T): T | undefined {
-    const previousTimeout = readBusyTimeoutMs(db);
-    let begun = false;
-    try {
-        if (previousTimeout !== 0) db.exec("PRAGMA busy_timeout = 0");
+    return withSqliteNonWaitingBackgroundWriter(() => {
+        let begun = false;
         try {
-            db.exec("BEGIN IMMEDIATE");
-            begun = true;
-        } catch {
-            // Database write lock is busy or unavailable; skip this file safely.
-            return undefined;
-        }
-        const result = work();
-        db.exec("COMMIT");
-        begun = false;
-        return result;
-    } finally {
-        if (begun) {
             try {
-                db.exec("ROLLBACK");
+                db.exec("BEGIN IMMEDIATE");
+                begun = true;
             } catch {
-                // Ignore rollback error if transaction already ended.
+                // Database write lock is busy or unavailable; skip this file safely.
+                return undefined;
+            }
+            const result = work();
+            db.exec("COMMIT");
+            begun = false;
+            return result;
+        } finally {
+            if (begun) {
+                try {
+                    db.exec("ROLLBACK");
+                } catch {
+                    // Ignore rollback error if transaction already ended.
+                }
             }
         }
-        if (previousTimeout !== 0) {
-            try {
-                db.exec(`PRAGMA busy_timeout = ${previousTimeout}`);
-            } catch {
-                // Ignore restore error if connection was closed.
-            }
-        }
-    }
+    });
 }
 
 /**
@@ -477,19 +454,23 @@ export async function sweepPiServedArrayFiles(
                         ino: initial.ino,
                     };
                     const deleted = isLedgerFile
-                        ? withPiServedLedgerMutex(filePath, () => {
-                              // Resolve session ID before taking the SQLite write lock.
-                              // If neither filename nor header proves the session ID,
-                              // leave the file untouched without extra table scans.
-                              const sessionId = resolveLedgerSessionId(entry, filePath);
-                              if (sessionId === null) return false;
-                              return (
-                                  runUnderNonWaitingImmediateTx(db, () => {
-                                      if (checkSlotStmt.get(sessionId) != null) return false;
-                                      return removeUnchangedStaleFile(filePath, expected, now);
-                                  }) ?? false
-                              );
-                          })
+                        ? withPiServedLedgerMutex(
+                              filePath,
+                              () => {
+                                  // Resolve session ID before taking the SQLite write lock.
+                                  // If neither filename nor header proves the session ID,
+                                  // leave the file untouched without extra table scans.
+                                  const sessionId = resolveLedgerSessionId(entry, filePath);
+                                  if (sessionId === null) return false;
+                                  return (
+                                      runUnderNonWaitingImmediateTx(db, () => {
+                                          if (checkSlotStmt.get(sessionId) != null) return false;
+                                          return removeUnchangedStaleFile(filePath, expected, now);
+                                      }) ?? false
+                                  );
+                              },
+                              0,
+                          )
                         : removeUnchangedStaleFile(filePath, expected, now);
                     if (deleted) {
                         if (kind === "digest") removedDigests++;
