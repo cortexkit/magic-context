@@ -460,6 +460,20 @@ pub fn full(error: &jetstream::Error) -> bool {
     }
 }
 
+/// A request nobody answered, in words that fit its cause. The library prints
+/// "no responders" as "requested JetStream resource does not exist", which
+/// reads like a missing stream, while the usual cause is a link to the hub
+/// that is down for a moment. A stream that is missing has the server's own
+/// words.
+pub(super) fn request_fault(error: impl std::fmt::Display) -> Fault {
+    let unanswered = jetstream::context::RequestErrorKind::NoResponders.to_string();
+    Fault::Failed(
+        error
+            .to_string()
+            .replace(&unanswered, "the hub did not answer (no responders)"),
+    )
+}
+
 fn publish_fault(error: jetstream::context::PublishError) -> Fault {
     let refusal = std::error::Error::source(&error)
         .and_then(|source| source.downcast_ref::<jetstream::Error>())
@@ -512,7 +526,7 @@ impl HubStream for JetStream {
             .context
             .get_stream(STREAM)
             .await
-            .map_err(|error| Fault::Failed(error.to_string()))?;
+            .map_err(request_fault)?;
         let info = stream.cached_info();
         Ok(StreamInfo {
             created: info.created.to_string(),
@@ -526,7 +540,7 @@ impl HubStream for JetStream {
             .context
             .get_stream_no_info(STREAM)
             .await
-            .map_err(|error| Fault::Failed(error.to_string()))?;
+            .map_err(request_fault)?;
         match stream.direct_get(seq).await {
             Ok(message) => Ok(Some(HubMessage {
                 seq: message.sequence,
@@ -538,7 +552,7 @@ impl HubStream for JetStream {
                 payload: message.payload.to_vec(),
             })),
             Err(error) if matches!(error.kind(), DirectGetErrorKind::NotFound) => Ok(None),
-            Err(error) => Err(Fault::Failed(error.to_string())),
+            Err(error) => Err(request_fault(error)),
         }
     }
 
@@ -574,7 +588,7 @@ impl HubStream for JetStream {
                 STREAM,
             )
             .await
-            .map_err(|error| Fault::Failed(error.to_string()))?;
+            .map_err(request_fault)?;
         let info = consumer.cached_info();
         Ok(Following {
             pending: info.num_pending,

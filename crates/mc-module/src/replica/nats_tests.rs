@@ -10,8 +10,8 @@ use tokio::time::Instant;
 
 use super::hub::{Ack, Hub, HubError, HubMessage, StreamInfo};
 use super::nats::{
-    full, next_delivery, Delivered, Delivery, Fault, Following, HubStream, NatsHub, NEXT_WAIT,
-    PENDING_WAIT, QUIET_WAIT, SILENCE, STREAM_FULL,
+    full, next_delivery, request_fault, Delivered, Delivery, Fault, Following, HubStream, NatsHub,
+    NEXT_WAIT, PENDING_WAIT, QUIET_WAIT, SILENCE, STREAM_FULL,
 };
 
 #[tokio::test]
@@ -699,4 +699,18 @@ async fn the_streams_information_carries_its_creation_time() {
     let info = script.hub().info().await.unwrap();
     assert_eq!(info.last_seq, 3);
     assert_eq!(info.created, "2025-11-18 09:00:00.0 +00:00:00");
+}
+
+/// A link that is down for a moment must not read like a missing stream.
+#[test]
+fn a_request_without_an_answer_says_so() {
+    use async_nats::jetstream::context::{RequestError, RequestErrorKind};
+    assert_eq!(
+        request_fault(RequestError::new(RequestErrorKind::NoResponders)),
+        Fault::Failed("the hub did not answer (no responders)".into())
+    );
+    assert_eq!(
+        request_fault("stream not found"),
+        Fault::Failed("stream not found".into())
+    );
 }
