@@ -2,6 +2,48 @@ use super::dreamer::schedule;
 use super::fixture_tests::{Fixture, EMPTY, FORMS, FUTURE, PROJECT, T, ZONE};
 use super::*;
 
+const NEW_SKIP: &str =
+    "Skipped because this project has two folders. Memory keeper works only for projects with one.";
+const OLD_SKIP: &str = "no code-reading tools: no module provides tool-provider/v1";
+
+fn skipped_status_fixture(fixture: &Fixture) -> Value {
+    let conn = fixture.context();
+    for (task, error) in [("swe:keeper", NEW_SKIP), ("swe:verify", OLD_SKIP)] {
+        conn.execute(
+            "INSERT INTO dream_schedules (level, owner_id, task, schedule, last_status, last_error)
+             VALUES ('project', ?1, ?2, '0 6 * * *', 'skipped', ?3)",
+            rusqlite::params![EMPTY, task, error],
+        )
+        .unwrap();
+    }
+    fixture
+        .replica()
+        .read("dreamer.status", &json!({"project": EMPTY}))
+        .unwrap()
+}
+
+#[test]
+fn old_skip_has_only_error_in_dreamer_status() {
+    let status = skipped_status_fixture(&Fixture::new());
+    assert_eq!(
+        status["tasks"][1]["last"],
+        json!({"status":"skipped", "error":OLD_SKIP})
+    );
+}
+
+#[test]
+fn samples_v40_skip_reasons() {
+    let name = "dreamer-status-skipped";
+    let mut result = skipped_status_fixture(&Fixture::new());
+    result["as_of_ms"] = json!(T);
+    let sample = json!({"name":name,"request":{"method":"dreamer.status","params":{"project":EMPTY}},"response":{"result":result}});
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap()).into_bytes();
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut samples = super::tests::tagged_json_samples(&testdata.join("mc-app-read-samples-v39"));
+    assert!(samples.insert(format!("{name}.json"), bytes).is_none());
+    super::tests::check_tagged_samples(&testdata, "v40", samples);
+}
+
 #[test]
 fn a_schedule_takes_a_form_only_when_its_cron_is_exactly_that_form() {
     let zone = Some(ZONE);

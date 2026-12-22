@@ -60,8 +60,11 @@ use serde_json::{json, Value};
 
 use super::lease::{self, Clock, Lease, RoleLeases, Standing};
 use super::run::{self, TaskError, TaskReply, TaskRun};
+use super::skip::{Kind as SkipKind, Reason as SkipReason};
 use super::store::{self, OwnerKey, RunEnd, Settled};
-use super::task::{Batch, Owner, PlanningWrite, ReadStore, RunPlan, Task, TaskContext};
+use super::task::{
+    Batch, Owner, PlanningWrite, ReadStore, RunPlan, Task, TaskContext, WithoutBatch,
+};
 use super::{restart, tasks};
 use crate::client::RunnerClient;
 use crate::context_db::ContextDb;
@@ -345,10 +348,6 @@ pub struct Engine {
     /// Consecutive routing readiness refusals for each owner's scheduled task.
     routing_refusals: Mutex<HashMap<(OwnerKey, String), u8>>,
     route_retries: Mutex<route_retry::RouteRetries>,
-    /// (owner, task) pairs whose skip this process already logged, so a
-    /// nightly schedule does not log the same skip again every slot. A pair
-    /// is forgotten when its task runs again for its owner.
-    reported_skips: Mutex<HashSet<(OwnerKey, String)>>,
     /// Workspaces whose schedules a round is checking with Entorhinal.
     checking: Mutex<HashSet<String>>,
     /// The embedding provider the person's settings configure for a
@@ -411,7 +410,6 @@ impl Engine {
             running: Mutex::default(),
             routing_refusals: Mutex::default(),
             route_retries: Mutex::default(),
-            reported_skips: Mutex::default(),
             checking: Mutex::default(),
             embedding: None,
             keeper_settings: None,
@@ -631,7 +629,7 @@ impl Engine {
     /// of them; every watch opened is closed then. A build without the
     /// `memory-replica` feature takes no lease ([`lease::ENABLED`]): the run
     /// gets none, and opens no watch.
-    async fn take_leases(&self, owners: &[OwnerKey]) -> Result<Vec<Lease>, String> {
+    async fn take_leases(&self, owners: &[OwnerKey]) -> Result<Vec<Lease>, SkipReason> {
         if !lease::ENABLED {
             return Ok(Vec::new());
         }
@@ -648,12 +646,17 @@ impl Engine {
                     )
                     .await
                 }
-                None => Lease::open(&*self.leases, &role, &self.clock).await,
+                None => {
+                    Lease::open_watch(&*self.leases, &role, &self.clock, Default::default()).await
+                }
             };
             match lease {
                 Ok(lease) => held.push(lease),
-                Err(reason) => {
+                Err(mut reason) => {
                     close(held).await;
+                    if reason.kind == SkipKind::RoleElsewhere && owner.level == "project" {
+                        reason.kind = SkipKind::ProjectRoleElsewhere;
+                    }
                     return Err(reason);
                 }
             }
@@ -723,9 +726,9 @@ impl Engine {
         leases: &[Lease],
         write: PlanningWrite,
         failure_class: Option<&'static str>,
-    ) -> Result<usize, (&'static str, Option<&'static str>, String)> {
+    ) -> Result<usize, PlanningStop> {
         if lease::ENABLED && leases.is_empty() {
-            return Err((
+            return Err(PlanningStop::Other(
                 "lease_lost",
                 None,
                 "the run holds no maintenance role".into(),
@@ -734,7 +737,7 @@ impl Engine {
         let gens = self
             .fence(db, run_id, leases)
             .await
-            .map_err(|(outcome, reason)| (outcome, None, reason))?;
+            .map_err(|(outcome, reason)| PlanningStop::Other(outcome, None, reason))?;
         let window = || still_acting(leases, &gens, &self.clock);
         let gate = Gate {
             owner,
@@ -746,14 +749,14 @@ impl Engine {
         };
         match self.commit(db, &gate, write) {
             Gated::Written(recorded) => Ok(recorded),
-            Gated::LockLost => Err((
+            Gated::LockLost => Err(PlanningStop::Other(
                 "lock_lost",
                 None,
                 "the run lost its maintenance lock".into(),
             )),
-            Gated::Failed(error) => Err(("failed", failure_class, error)),
-            Gated::LeaseClosed(reason) => Err(("lease_lost", None, reason)),
-            Gated::Refused(reason) => Err(("skipped", None, reason)),
+            Gated::Failed(error) => Err(PlanningStop::Other("failed", failure_class, error)),
+            Gated::LeaseClosed(reason) => Err(PlanningStop::Other("lease_lost", None, reason)),
+            Gated::Refused(reason) => Err(PlanningStop::Skipped(reason)),
         }
     }
 
@@ -804,7 +807,7 @@ impl Engine {
                 Some(stop) => Some(stop),
                 None => crate::retire::fence::chat_closed_since(tx, gate.run_id)
                     .map_err(|error| error.to_string())?
-                    .map(Gated::Refused),
+                    .map(|why| Gated::Refused(SkipReason::new(SkipKind::ChatDeleted, why))),
             };
             if let Some(stop) = stop {
                 *stopped.borrow_mut() = Some(stop);
@@ -968,26 +971,34 @@ impl Engine {
     /// start or between its batches; such a project runs no nightly task,
     /// and carries neither the person's tasks nor a workspace's, so the run
     /// writes nothing. `None` while the project may run tasks.
-    fn carrier_refused(&self, owner: &OwnerKey, carrier: &str) -> Option<String> {
+    fn carrier_refused(&self, owner: &OwnerKey, carrier: &str) -> Option<SkipReason> {
         let refused = self.refused.lock().expect("dreamer refused projects");
         let reason = refused.get(carrier)?;
-        Some(if owner.level == "project" && owner.owner_id == carrier {
-            format!("{reason}; the project runs no nightly task without its memory pack")
-        } else {
-            format!(
+        Some(SkipReason::new(
+            SkipKind::PackRefused,
+            if owner.level == "project" && owner.owner_id == carrier {
+                format!("{reason}; the project runs no nightly task without its memory pack")
+            } else {
+                format!(
                 "{reason}; {carrier}, the project this task runs with, runs no nightly task without its memory pack"
             )
-        })
+            },
+        ))
     }
 
-    fn carrier_unavailable(&self, owner: &OwnerKey, carrier: &str) -> Option<String> {
+    fn carrier_unavailable(&self, owner: &OwnerKey, carrier: &str) -> Option<SkipReason> {
         self.carrier_refused(owner, carrier).or_else(|| {
             (!self
                 .projects
                 .lock()
                 .expect("dreamer projects")
                 .contains_key(carrier))
-            .then(|| format!("{carrier}, the project this task runs with, is unavailable"))
+            .then(|| {
+                SkipReason::new(
+                    SkipKind::ProjectUnavailable,
+                    format!("{carrier}, the project this task runs with, is unavailable"),
+                )
+            })
         })
     }
 
@@ -1136,9 +1147,8 @@ impl Engine {
         // own; the person's, when every project seen in this process has
         // its pack refused; and a workspace's, when every project of it seen
         // in this process has.
-        let mut skipped: std::collections::BTreeMap<(String, String), (String, Vec<store::Due>)> =
-            std::collections::BTreeMap::new();
-        let mut skip = |due: store::Due, reason: &dyn Fn() -> String| {
+        let mut skipped = RefusedSlots::new();
+        let mut skip = |due: store::Due, reason: &dyn Fn() -> SkipReason| {
             skipped
                 .entry((due.owner.level.clone(), due.owner.owner_id.clone()))
                 .or_insert_with(|| (reason(), Vec::new()))
@@ -1166,8 +1176,11 @@ impl Engine {
                 if let Some(reason) = refused.get(&due.owner.owner_id) {
                     if retry.is_none() {
                         skip(due, &|| {
-                            format!(
+                            SkipReason::new(
+                                SkipKind::PackRefused,
+                                format!(
                                 "{reason}; the project runs no nightly task without its memory pack"
+                            ),
                             )
                         });
                     }
@@ -1190,14 +1203,14 @@ impl Engine {
                     && self.projects.lock().expect("dreamer projects").is_empty()
                 {
                     skip(due, &|| {
-                        "every project on this computer has its memory pack refused; the person's tasks run with a project that has one".to_owned()
+                        SkipReason::new(SkipKind::NoProjectPack, "every project on this computer has its memory pack refused; the person's tasks run with a project that has one")
                     });
                 } else if due.owner.level == "workspace"
                     && self.workspace_refused(&due.owner.owner_id, &refused)
                 {
                     let workspace = due.owner.owner_id.clone();
                     skip(due, &|| {
-                        format!("every project of workspace {workspace} this module has seen has its memory pack refused; the workspace's tasks run with one of its projects that has one")
+                        SkipReason::new(SkipKind::NoWorkspacePack, format!("every project of workspace {workspace} this module has seen has its memory pack refused; the workspace's tasks run with one of its projects that has one"))
                     });
                 }
                 continue;
@@ -1262,18 +1275,14 @@ impl Engine {
     /// the way a run that can't start here is skipped: its schedule records
     /// the reason and moves to its next slot, once ([`store::settle_slot`]).
     /// One line is logged for each owner.
-    fn skip_refused(
-        &self,
-        db: &ContextDb,
-        skipped: std::collections::BTreeMap<(String, String), (String, Vec<store::Due>)>,
-        now: i64,
-    ) {
+    fn skip_refused(&self, db: &ContextDb, skipped: RefusedSlots, now: i64) {
         for ((level, id), (reason, dues)) in skipped {
             let whose = match level.as_str() {
                 "global" => "(the person's)".to_owned(),
                 "workspace" => format!("(workspace {id})"),
                 _ => id,
             };
+            let mut tasks = Vec::new();
             let settled = db.with_connection(|conn| {
                 dues.iter().try_for_each(|due| {
                     store::settle_slot(
@@ -1288,77 +1297,30 @@ impl Engine {
                     .map(|settled| {
                         if settled {
                             self.clear_routing_refusals(due);
+                            tasks.push(due.task.as_str());
                         }
                     })
                 })
             });
-            let tasks: Vec<&str> = dues.iter().map(|due| due.task.as_str()).collect();
-            match settled {
-                Ok(()) => tracing::info!(
+            if !tasks.is_empty() {
+                tracing::info!(
                     project = %whose,
                     tasks = ?tasks,
-                    %reason,
+                    reason = %reason.technical,
                     "ck-mc: dreamer: skipped the due tasks of a project whose memory pack was refused"
-                ),
-                Err(error) => tracing::warn!(
+                );
+            }
+            if let Err(error) = settled {
+                tracing::warn!(
                     project = %whose,
                     %error,
                     "ck-mc: dreamer: recording skipped tasks failed"
-                ),
+                );
             }
             if let Some(due) = dues.first() {
                 tell(db, &due.owner);
             }
         }
-    }
-
-    /// Whether `due`'s skip is reported anew: true the first time this
-    /// process skips (`due.owner`, `due.task`), false while the pair stays
-    /// reported. A nightly schedule would otherwise log the same skip every
-    /// slot until someone notices.
-    fn report_skip(&self, due: &store::Due) -> bool {
-        self.reported_skips
-            .lock()
-            .expect("dreamer reported skips")
-            .insert((due.owner.clone(), due.task.clone()))
-    }
-
-    /// Log skipping `due`'s task with `reason` at WARN, once per (owner,
-    /// task) per process: a configuration problem, such as the profile no
-    /// longer declaring the task or its folder being gone, that stays until
-    /// someone fixes it.
-    fn warn_skip_once(&self, due: &store::Due, reason: &str) {
-        if self.report_skip(due) {
-            tracing::warn!(
-                task = %due.task,
-                owner_id = %due.owner.owner_id,
-                %reason,
-                "ck-mc: dreamer: skipped a task for its owner"
-            );
-        }
-    }
-
-    /// Log skipping `due`'s task with `reason` at INFO, once per (owner,
-    /// task) per process: a normal outcome, such as the keeper being
-    /// switched off for the project, that needs no fixing.
-    fn info_skip_once(&self, due: &store::Due, reason: &str) {
-        if self.report_skip(due) {
-            tracing::info!(
-                task = %due.task,
-                owner_id = %due.owner.owner_id,
-                %reason,
-                "ck-mc: dreamer: skipped a task for its owner"
-            );
-        }
-    }
-
-    /// Forget the reported skip of (`due.owner`, `due.task`), so the next
-    /// skip logs again: the task ran again for its owner meanwhile.
-    fn clear_reported_skip(&self, due: &store::Due) {
-        self.reported_skips
-            .lock()
-            .expect("dreamer reported skips")
-            .remove(&(due.owner.clone(), due.task.clone()));
     }
 
     /// Give each workspace a project seen in this process is in a schedule
@@ -1523,28 +1485,25 @@ impl Engine {
         // A run that can't act is recorded as one that did not complete, so
         // the next try waits out the once-task's retry wait
         // (`once_retry_at`) instead of coming every round.
-        let skip = |reason: String| {
-            tracing::info!(
-                %task,
-                %project,
-                %workspace,
-                %reason,
-                "ck-mc: dreamer: skipped a project task in a workspace"
-            );
-            let end = RunEnd {
-                outcome: "skipped".into(),
-                error: Some(reason),
-                ..RunEnd::default()
-            };
-            if let Err(error) = db.with_connection(|conn| {
+        let skip = |reason: SkipReason| {
+            let mut end = RunEnd::default();
+            end.skip(reason.clone());
+            match db.with_connection(|conn| {
                 store::settle_once(conn, &owner, task, workspace, None, &end, now_ms())
             }) {
-                tracing::warn!(
+                Ok(()) => tracing::info!(
+                    %task,
+                    %project,
+                    %workspace,
+                    reason = %reason.technical,
+                    "ck-mc: dreamer: skipped a project task in a workspace"
+                ),
+                Err(error) => tracing::warn!(
                     %task,
                     %project,
                     %error,
                     "ck-mc: dreamer: recording a task for the project failed"
-                );
+                ),
             }
             tell(db, &owner);
         };
@@ -1660,6 +1619,7 @@ impl Engine {
                         &RootProgress::default(),
                     )
                     .await;
+                log_run_skip(run_id, &due, &end);
                 (Some(run_id), end)
             }
             Err(error) => (
@@ -1759,14 +1719,28 @@ impl Engine {
         // The slot is settled once: if it was settled since this run was
         // queued (skipped by a later round, or by another process), that
         // result stands.
-        let settle = |settled: Settled| {
+        let settle = |settled: Settled, checkout_kind: Option<&str>| {
             if retry.is_some() {
                 return;
             }
             match db
                 .with_connection(|conn| store::settle_slot(conn, &due, &settled, None, now_ms()))
             {
-                Ok(true) => self.clear_routing_refusals(&due),
+                Ok(true) => {
+                    self.clear_routing_refusals(&due);
+                    if let Settled::Skipped { reason } = &settled {
+                        if let Some(kind) = checkout_kind {
+                            tracing::info!(
+                                project = %carrier,
+                                task = %kind,
+                                reason = %reason.technical,
+                                "ck-mc: dreamer: skipped checkout work for a project"
+                            );
+                        } else {
+                            log_slot_skip(&due, reason);
+                        }
+                    }
+                }
                 Ok(false) => {}
                 Err(error) => tracing::warn!(
                     task = %due.task,
@@ -1777,17 +1751,9 @@ impl Engine {
             }
             tell(db, &due.owner);
         };
-        let skip_refused = |reason: String| {
-            tracing::info!(
-                task = %due.task,
-                owner_id = %due.owner.owner_id,
-                %reason,
-                "ck-mc: dreamer: skipped a task for its owner"
-            );
-            settle(Settled::Skipped { reason });
-        };
+        let skip = |reason| settle(Settled::Skipped { reason }, None);
         if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
-            skip_refused(reason);
+            skip(reason);
             return;
         }
         let Some(declaration) = self
@@ -1796,9 +1762,10 @@ impl Engine {
             .find(|declaration| declaration["id"].as_str() == Some(due.task.as_str()))
             .cloned()
         else {
-            let reason = format!("the project's profile no longer declares {}", due.task);
-            self.warn_skip_once(&due, &reason);
-            settle(Settled::Skipped { reason });
+            skip(SkipReason::new(
+                SkipKind::TaskNotDeclared,
+                format!("the project's profile no longer declares {}", due.task),
+            ));
             return;
         };
         if retry.is_some() && (!settings.runs_for(carrier) || self.is_once(&declaration)) {
@@ -1806,15 +1773,16 @@ impl Engine {
         }
         let kind = declaration["kind"].as_str().unwrap_or_default().to_owned();
         if kind == keeper::KIND && !self.keeper_listed(carrier, settings) {
-            let reason = "the keeper is not enabled for this project".to_owned();
-            self.info_skip_once(&due, &reason);
-            settle(Settled::Skipped { reason });
+            skip(SkipReason::new(
+                SkipKind::Disabled,
+                "the keeper is not enabled for this project",
+            ));
             return;
         }
-        let roots = match self.task_roots(carrier, &kind, root, true) {
+        let roots = match self.task_roots(carrier, &kind, root) {
             Ok(roots) => roots,
             Err(reason) => {
-                settle(Settled::Skipped { reason });
+                settle(Settled::Skipped { reason }, Some(&kind));
                 return;
             }
         };
@@ -1823,18 +1791,14 @@ impl Engine {
         let reader = match roots.reader(client, &kind, &declaration).await {
             Ok(reader) => reader,
             Err(missing) => {
-                self.warn_skip_once(&due, &missing);
-                settle(Settled::Skipped { reason: missing });
+                skip(missing);
                 return;
             }
         };
         let members = match self.members_for(client, &due.owner, &kind).await {
             Ok(members) => members,
             Err(settled) => {
-                if let Settled::Skipped { reason } = &settled {
-                    self.info_skip_once(&due, reason);
-                }
-                settle(settled);
+                settle(settled, None);
                 return;
             }
         };
@@ -1843,13 +1807,7 @@ impl Engine {
         let leases = match self.take_leases(std::slice::from_ref(&due.owner)).await {
             Ok(leases) => leases,
             Err(reason) => {
-                tracing::info!(
-                    task = %due.task,
-                    owner_id = %due.owner.owner_id,
-                    %reason,
-                    "ck-mc: dreamer: skipped a task for its owner"
-                );
-                settle(Settled::Skipped { reason });
+                skip(reason);
                 return;
             }
         };
@@ -1867,16 +1825,25 @@ impl Engine {
             Ok(true) => {}
             Ok(false) => {
                 close(leases).await;
-                let reason = format!("another writer holds {} memories", whose(&due.owner));
-                self.info_skip_once(&due, &reason);
-                settle(Settled::Skipped { reason });
+                let kind = if due.owner.level == "project" {
+                    SkipKind::ProjectMemoriesBusy
+                } else {
+                    SkipKind::MemoriesBusy
+                };
+                skip(SkipReason::new(
+                    kind,
+                    format!("another writer holds {} memories", whose(&due.owner)),
+                ));
                 return;
             }
             Err(error) => {
                 close(leases).await;
-                settle(Settled::Failed {
-                    error: format!("locking the project failed: {error}"),
-                });
+                settle(
+                    Settled::Failed {
+                        error: format!("locking the project failed: {error}"),
+                    },
+                    None,
+                );
                 return;
             }
         }
@@ -1894,7 +1861,7 @@ impl Engine {
         // Starting it took time (a reader, the workspace's projects, the
         // roles, the lock): the project may have lost its pack meanwhile.
         if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
-            skip_refused(reason);
+            skip(reason);
             self.unlock_owner(db, &due.owner);
             close(leases).await;
             return;
@@ -1992,9 +1959,12 @@ impl Engine {
                 match crate::workspace_members::workspace_members(client, &owner.owner_id).await {
                     Lookup::Members(members) if members.members.len() >= 2 => Ok(Some(members)),
                     Lookup::Members(_) | Lookup::Unknown => Err(Settled::Skipped {
-                        reason: format!(
-                            "Entorhinal lists fewer than two projects in workspace {}",
-                            owner.owner_id
+                        reason: SkipReason::new(
+                            SkipKind::WorkspaceTooSmall,
+                            format!(
+                                "Entorhinal lists fewer than two projects in workspace {}",
+                                owner.owner_id
+                            ),
                         ),
                     }),
                     Lookup::NotAnswering => Err(Settled::Waiting {
@@ -2063,9 +2033,6 @@ impl Engine {
             .lock()
             .expect("dreamer route waits")
             .forget(due);
-        // The task ran again for its owner: forget its reported skip, so
-        // the next skip logs again.
-        self.clear_reported_skip(due);
         if end.outcome != "waiting" || end.error.as_deref() != Some(ROUTING_NOT_READY) {
             self.clear_routing_refusals(due);
         }
@@ -2075,11 +2042,8 @@ impl Engine {
             "failed" | "lock_lost" | "lease_lost" => Settled::Failed {
                 error: end.error.clone().unwrap_or_default(),
             },
-            // A run the person started that found no tool provider to read
-            // code with, or whose role another computer holds: not a
-            // failure, and not a wait.
             "skipped" => Settled::Skipped {
-                reason: end.error.clone().unwrap_or_default(),
+                reason: end.skip_reason.clone().expect("a skipped run has a reason"),
             },
             "waiting" => Settled::Waiting {
                 until: end
@@ -2203,9 +2167,9 @@ impl Engine {
             })
             .map_err(|error| RunNowRefused::Store(error.to_string()))?
             .ok_or(RunNowRefused::NotScheduled)?;
-        self.task_roots(project, kind, &root, false)
+        self.task_roots(project, kind, &root)
             .and_then(|roots| roots.check_evidence(declaration))
-            .map_err(RunNowRefused::Evidence)?;
+            .map_err(|why| RunNowRefused::Evidence(why.technical))?;
         let held = db
             .with_connection(|conn| store::lock_holder(conn, &owner, now))
             .map_err(|error| RunNowRefused::Store(error.to_string()))?;
@@ -2254,8 +2218,8 @@ impl Engine {
             .cloned()
             .ok_or(RunNowRefused::NotDeclared)?;
         let roots = self
-            .task_roots(project, kind, &root, false)
-            .map_err(RunNowRefused::Evidence)?;
+            .task_roots(project, kind, &root)
+            .map_err(|why| RunNowRefused::Evidence(why.technical))?;
         if !self.claim(std::slice::from_ref(&due.owner), &due.task) {
             return Err(RunNowRefused::Locked);
         }
@@ -2450,8 +2414,7 @@ impl Engine {
         // that the project it runs with lost its pack: it plans nothing. The
         // gate checks again at every write ([`Self::commit`]).
         if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
-            end.outcome = "skipped".into();
-            end.error = Some(reason);
+            end.skip(reason);
             return end;
         }
         let embedding = match (&owner, &self.embedding) {
@@ -2546,23 +2509,23 @@ impl Engine {
                 };
                 written.and_then(|()| {
                     if !mural_off {
-                        batches.extend(
-                            task.plan_after_write(&context)
-                                .map_err(|reason| ("failed", Some("input"), reason))?,
-                        );
+                        batches.extend(task.plan_after_write(&context).map_err(|reason| {
+                            PlanningStop::Other("failed", Some("input"), reason)
+                        })?);
                     }
                     Ok(batches)
                 })
             }
-            Err(reason) => Err(("failed", Some("input"), reason)),
+            Err(reason) => Err(PlanningStop::Other("failed", Some("input"), reason)),
         };
         match batches {
             Ok(batches) if batches.is_empty() => {
                 end.outcome = "nothing_to_do".into();
                 if end.error.is_none() {
-                    if let Some((outcome, reason)) = task.skip_reason(&owner) {
-                        end.outcome = outcome.into();
-                        end.error = Some(reason);
+                    match task.without_batch(&owner) {
+                        Some(WithoutBatch::NoWork(reason)) => end.error = Some(reason),
+                        Some(WithoutBatch::Skipped(reason)) => end.skip(reason),
+                        None => (),
                     }
                 }
             }
@@ -2586,7 +2549,8 @@ impl Engine {
                 )
                 .await
             }
-            Err((outcome, failure_class, reason)) => {
+            Err(PlanningStop::Skipped(reason)) => end.skip(reason),
+            Err(PlanningStop::Other(outcome, failure_class, reason)) => {
                 end.outcome = outcome.into();
                 end.failure_class = failure_class.map(str::to_owned);
                 end.error = Some(reason);
@@ -2706,13 +2670,13 @@ impl Engine {
         for (index, batch) in batches.iter().enumerate() {
             // A later round may have learned that the project the run runs
             // with lost its pack: no further batch is sent.
-            if let Some(reason) = self.carrier_unavailable(&due.owner, carrier) {
-                end.outcome = "skipped".into();
-                end.error = Some(format!(
-                    "{reason}; {} of {} batches left unsent",
+            if let Some(mut reason) = self.carrier_unavailable(&due.owner, carrier) {
+                reason.technical.push_str(&format!(
+                    "; {} of {} batches left unsent",
                     batches.len() - index,
                     batches.len()
                 ));
+                end.skip(reason);
                 return;
             }
             let used = carried
@@ -2811,6 +2775,14 @@ impl Engine {
             }
             // Nor is an answer written once that is learned while the batch
             // ran; what it cost is still counted.
+            let refused = |end: &mut RunEnd, mut reason: SkipReason| {
+                reason.technical.push_str(&format!(
+                    "; the batch's answer was discarded; {} of {} batches left unsent",
+                    batches.len() - index - 1,
+                    batches.len()
+                ));
+                end.skip(reason);
+            };
             if let Some(reason) = self.carrier_unavailable(&due.owner, carrier) {
                 match &result {
                     Ok(reply) => record_batch(end, reply),
@@ -2820,12 +2792,7 @@ impl Engine {
                         end.output_tokens = end.output_tokens.saturating_add(output);
                     }
                 }
-                end.outcome = "skipped".into();
-                end.error = Some(format!(
-                    "{reason}; the batch's answer was discarded; {} of {} batches left unsent",
-                    batches.len() - index - 1,
-                    batches.len()
-                ));
+                refused(end, reason);
                 return;
             }
             let records_unusable = batch.records_unusable_reply();
@@ -2862,15 +2829,6 @@ impl Engine {
             };
             // The project the run runs with may lose its pack between the
             // check above and the write; the gate then discards the answer.
-            let refused = |end: &mut RunEnd, reason: String| {
-                end.outcome = "skipped".into();
-                end.failure_class = None;
-                end.error = Some(format!(
-                    "{reason}; the batch's answer was discarded; {} of {} batches left unsent",
-                    batches.len() - index - 1,
-                    batches.len()
-                ));
-            };
             let written = match result {
                 Ok(reply) => {
                     record_batch(end, &reply);
@@ -3065,6 +3023,13 @@ struct Gate<'a> {
     window: &'a dyn Fn() -> Result<(), String>,
 }
 
+type RefusedSlots = std::collections::BTreeMap<(String, String), (SkipReason, Vec<store::Due>)>;
+
+enum PlanningStop {
+    Skipped(SkipReason),
+    Other(&'static str, Option<&'static str>, String),
+}
+
 /// How a write the gate was asked for ended. Every outcome but `Written`
 /// leaves the store as it was.
 enum Gated<T> {
@@ -3076,7 +3041,7 @@ enum Gated<T> {
     LeaseClosed(String),
     /// The project the run runs with may no longer run nightly tasks, and
     /// why.
-    Refused(String),
+    Refused(SkipReason),
     /// The write itself failed.
     Failed(String),
 }
@@ -3203,20 +3168,46 @@ async fn close(leases: Vec<Lease>) {
 /// End run `run_id`, already recorded, as skipped for `reason`: a run the
 /// person started that can't run on this stack or whose role this computer
 /// doesn't hold. Its schedule settles as a scheduled run's skip does.
-fn end_skipped(run_id: i64, due: &store::Due, reason: String) -> RunEnd {
-    let end = RunEnd {
-        outcome: "skipped".into(),
-        error: Some(reason),
-        ..RunEnd::default()
-    };
-    tracing::info!(
-        %run_id,
-        task = %due.task,
-        owner_id = %due.owner.owner_id,
-        reason = %end.error.as_deref().unwrap_or_default(),
-        "ck-mc: dreamer: a task run was skipped"
-    );
+fn end_skipped(run_id: i64, due: &store::Due, reason: SkipReason) -> RunEnd {
+    let mut end = RunEnd::default();
+    end.skip(reason);
+    log_run_skip(run_id, due, &end);
     end
+}
+
+fn log_run_skip(run_id: i64, due: &store::Due, end: &RunEnd) {
+    if end.outcome != "skipped" {
+        return;
+    }
+    if let Some(reason) = &end.skip_reason {
+        tracing::info!(
+            %run_id,
+            task = %due.task,
+            owner_id = %due.owner.owner_id,
+            reason = %reason.technical,
+            "ck-mc: dreamer: a task run was skipped"
+        );
+    }
+}
+
+fn log_slot_skip(due: &store::Due, reason: &SkipReason) {
+    match reason.kind {
+        SkipKind::TaskNotDeclared
+        | SkipKind::FolderMissing
+        | SkipKind::NoGitHistory
+        | SkipKind::NoCodeReader => tracing::warn!(
+            task = %due.task,
+            owner_id = %due.owner.owner_id,
+            reason = %reason.technical,
+            "ck-mc: dreamer: skipped a task for its owner"
+        ),
+        _ => tracing::info!(
+            task = %due.task,
+            owner_id = %due.owner.owner_id,
+            reason = %reason.technical,
+            "ck-mc: dreamer: skipped a task for its owner"
+        ),
+    }
 }
 
 fn record_batch(end: &mut RunEnd, reply: &TaskReply) {
@@ -3271,46 +3262,51 @@ async fn reader_for<C: RunnerClient>(
     client: &C,
     kind: &str,
     root: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, SkipReason> {
     if kind == keeper::KIND || !demand(kind).is_some_and(|demand| demand.reads_code) {
         return Ok(None);
     }
-    super::plan::select_reader(client, root).await.map(Some)
+    super::plan::select_reader(client, root)
+        .await
+        .map(Some)
+        .map_err(|why| SkipReason::new(SkipKind::NoCodeReader, why))
 }
 
 /// Why no task can run in `root` now: the folder is gone. Every run creates
 /// its child sessions in its project's folder, and a runner refuses a folder
 /// that doesn't exist, so this holds for a task that reads no files too.
-fn folder_missing(root: &str) -> Option<String> {
+fn folder_missing(root: &str) -> Option<SkipReason> {
     let root = Path::new(root);
     (!root.is_dir()).then(|| {
-        format!(
-            "the project folder {} is not on this machine",
-            root.display()
+        SkipReason::new(
+            SkipKind::FolderMissing,
+            format!(
+                "the project folder {} is not on this machine",
+                root.display()
+            ),
         )
     })
 }
 
 /// Why a task can't run on this machine: it reads the project's files and
 /// the folder is gone, or it reads git history and the folder has none.
-fn missing_evidence(declaration: &Value, root: &str) -> Option<String> {
+fn missing_evidence(declaration: &Value, root: &str) -> Option<SkipReason> {
     let reads: Vec<&str> = declaration["reads"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let root = Path::new(root);
-    if reads.contains(&"repo-files") && !root.is_dir() {
-        return Some(format!(
-            "the project folder {} is not on this machine",
-            root.display()
-        ));
+    if reads.contains(&"repo-files") {
+        if let Some(reason) = folder_missing(root) {
+            return Some(reason);
+        }
     }
+    let root = Path::new(root);
     if reads.contains(&"git") && !root.join(".git").exists() {
-        return Some(format!(
-            "the project folder {} has no git history",
-            root.display()
+        return Some(SkipReason::new(
+            SkipKind::NoGitHistory,
+            format!("the project folder {} has no git history", root.display()),
         ));
     }
     None

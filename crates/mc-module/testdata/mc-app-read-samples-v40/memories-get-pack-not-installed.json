@@ -1,0 +1,41 @@
+{
+  "name": "memories-get-pack-not-installed",
+  "request": {
+    "method": "memories.get",
+    "params": {
+      "id": 601
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "memory": {
+        "category": "not-installed-for-app-sample:settings",
+        "content": "A memory shared from another pack.",
+        "created_at": 1700000000000,
+        "embedded": false,
+        "first_seen_at": 1700000000000,
+        "hidden_from_agents": "pack_not_installed",
+        "history": [],
+        "id": 601,
+        "last_seen_at": 1700000000000,
+        "level": "project",
+        "merged_from": [],
+        "owner": "pj-sample",
+        "retrieval_count": 0,
+        "revision": 1,
+        "seen_count": 1,
+        "sensitive": false,
+        "shareable": false,
+        "source": {
+          "type": "historian"
+        },
+        "status": "active",
+        "text_changed_at": null,
+        "updated_at": 1700000000000
+      },
+      "op": "memories.get",
+      "schema": 1
+    }
+  }
+}

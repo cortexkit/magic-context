@@ -60,7 +60,13 @@ fn a_run_whose_chat_was_deleted_since_it_started_has_its_whole_result_discarded(
     db.with_connection(|conn| crate::retire::rows::begin_delete(conn, "ses_retired", "agent-1", 5))
         .unwrap();
     match engine.commit(&db, &gate(1), update) {
-        Gated::Refused(reason) => assert!(reason.contains("being deleted by a retire"), "{reason}"),
+        Gated::Refused(reason) => {
+            assert_eq!(reason.kind, SkipKind::ChatDeleted);
+            assert!(
+                reason.technical.contains("being deleted by a retire"),
+                "{reason:?}"
+            );
+        }
         _ => panic!("the run's write was not discarded"),
     }
     assert_eq!(content(&db), "Prefers concise answers");

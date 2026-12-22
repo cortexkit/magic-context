@@ -237,10 +237,16 @@ pub(crate) trait Task: Send + Sync {
     /// planning ended on a reason worth recording with the run (a gate that
     /// held the model back), with the outcome to record. Taking it clears
     /// it. The default has none.
-    fn skip_reason(&self, owner: &Owner) -> Option<(&'static str, String)> {
+    fn without_batch(&self, owner: &Owner) -> Option<WithoutBatch> {
         let _ = owner;
         None
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WithoutBatch {
+    NoWork(String),
+    Skipped(super::skip::Reason),
 }
 
 /// One message of a run, and how its accepted reply is written.

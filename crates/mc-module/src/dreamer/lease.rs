@@ -385,8 +385,11 @@ impl Lease {
     /// role, the notice leaves less than the margin of its window, or it
     /// asked for the role and the run, with nothing in flight yet, handed
     /// it over. The watch is closed then.
+    #[cfg(test)]
     pub async fn open(leases: &dyn RoleLeases, role: &str, clock: &Clock) -> Result<Lease, String> {
-        Self::open_watch(leases, role, clock, Default::default()).await
+        Self::open_watch(leases, role, clock, Default::default())
+            .await
+            .map_err(|reason| reason.technical)
     }
 
     pub(crate) async fn open_on(
@@ -394,24 +397,33 @@ impl Lease {
         leases: Arc<dyn RoleLeases>,
         role: String,
         clock: Clock,
-    ) -> Result<Lease, String> {
+    ) -> Result<Lease, super::skip::Reason> {
         let reader_runtime = runtime.clone();
         runtime
             .run(async move { Self::open_watch(&*leases, &role, &clock, reader_runtime).await })
             .await
-            .map_err(|error| format!("opening the lease on the module runtime: {error}"))?
+            .map_err(|error| {
+                super::skip::Reason::new(
+                    super::skip::Kind::RoleUnconfirmed,
+                    format!("opening the lease on the module runtime: {error}"),
+                )
+            })?
     }
 
-    async fn open_watch(
+    pub(super) async fn open_watch(
         leases: &dyn RoleLeases,
         role: &str,
         clock: &Clock,
         runtime: super::runtime::OnRuntime,
-    ) -> Result<Lease, String> {
-        let Watch { notices, route } = leases
-            .watch(role)
-            .await
-            .map_err(|error| format!("Entorhinal refused the {role} lease ({error})"))?;
+    ) -> Result<Lease, super::skip::Reason> {
+        use super::skip::{Kind, Reason};
+
+        let Watch { notices, route } = leases.watch(role).await.map_err(|error| {
+            Reason::new(
+                Kind::RoleUnconfirmed,
+                format!("Entorhinal refused the {role} lease ({error})"),
+            )
+        })?;
         let (state_tx, state) = watch::channel(State::default());
         let (settle, settles) = mpsc::unbounded_channel();
         let reader = tokio::spawn(read(
@@ -443,30 +455,37 @@ impl Lease {
             .await,
             Ok(Ok(_))
         );
-        let standing = if !answered {
-            Standing::Lost(format!(
-                "Entorhinal did not answer for {role} within {} seconds",
-                FIRST_NOTICE.as_secs()
-            ))
+        let (kind, standing) = if !answered {
+            (
+                Kind::RoleUnconfirmed,
+                Standing::Lost(format!(
+                    "Entorhinal did not answer for {role} within {} seconds",
+                    FIRST_NOTICE.as_secs()
+                )),
+            )
         } else if !lease.taken().await {
-            Standing::Lost(format!(
-                "this computer was not given {role} within {} seconds of asking",
-                TAKE_DEADLINE.as_secs()
-            ))
+            (
+                Kind::RoleElsewhere,
+                Standing::Lost(format!(
+                    "this computer was not given {role} within {} seconds of asking",
+                    TAKE_DEADLINE.as_secs()
+                )),
+            )
         } else {
-            lease.standing(clock).await
+            (Kind::RoleUnconfirmed, lease.standing(clock).await)
         };
         match standing {
             Standing::Acting { .. } => Ok(lease),
             Standing::HandedBack => {
                 lease.close().await;
-                Err(format!(
-                    "{role} was handed over to another computer that asked for it"
+                Err(Reason::new(
+                    Kind::RoleElsewhere,
+                    format!("{role} was handed over to another computer that asked for it"),
                 ))
             }
             Standing::Lost(reason) => {
                 lease.close().await;
-                Err(reason)
+                Err(Reason::new(kind, reason))
             }
         }
     }

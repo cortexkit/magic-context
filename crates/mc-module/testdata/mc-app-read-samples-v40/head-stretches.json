@@ -1,0 +1,317 @@
+{
+  "name": "head-stretches",
+  "request": {
+    "method": "context.head",
+    "params": {
+      "session": {
+        "harness": "test",
+        "runner": "runner",
+        "session": "incremental"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of": {
+        "applied": true,
+        "view": 2
+      },
+      "managed": true,
+      "messages": [
+        {
+          "bytes": 1370,
+          "sections": [
+            {
+              "bytes": 1370,
+              "index": 0,
+              "items": [
+                {
+                  "first_message": 1,
+                  "form": 2,
+                  "kind": "stretch",
+                  "last_message": 14,
+                  "stretch_index": 1,
+                  "tokens": 20
+                },
+                {
+                  "compartment_id": "96",
+                  "tier": 5,
+                  "tokens": 15
+                },
+                {
+                  "compartment_id": "97",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "98",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "99",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "100",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "101",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "102",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "103",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "104",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "105",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "106",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "107",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "108",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "109",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "110",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "111",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "112",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "113",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "114",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "115",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "116",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "117",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "118",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "119",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "120",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "121",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "122",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "123",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "124",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "125",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "126",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "127",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "128",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "129",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "130",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "131",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "132",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "133",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "134",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "135",
+                  "tier": 5,
+                  "tokens": 5
+                },
+                {
+                  "compartment_id": "136",
+                  "tier": 4,
+                  "tokens": 17
+                },
+                {
+                  "compartment_id": "137",
+                  "tier": 3,
+                  "tokens": 18
+                },
+                {
+                  "compartment_id": "138",
+                  "tier": 3,
+                  "tokens": 18
+                },
+                {
+                  "compartment_id": "139",
+                  "tier": 3,
+                  "tokens": 18
+                },
+                {
+                  "compartment_id": "140",
+                  "tier": 2,
+                  "tokens": 21
+                },
+                {
+                  "compartment_id": "141",
+                  "tier": 2,
+                  "tokens": 21
+                },
+                {
+                  "compartment_id": "142",
+                  "tier": 2,
+                  "tokens": 21
+                },
+                {
+                  "compartment_id": "143",
+                  "tier": 1,
+                  "tokens": 26
+                },
+                {
+                  "compartment_id": "144",
+                  "tier": 1,
+                  "tokens": 26
+                }
+              ],
+              "kind": "history",
+              "tokens": 488
+            }
+          ],
+          "slot": "baseline",
+          "tokens": 488
+        },
+        {
+          "bytes": 141,
+          "empty": false,
+          "sections": [
+            {
+              "bytes": 92,
+              "index": 0,
+              "items": [
+                {
+                  "compartment_id": "145",
+                  "tier": 1,
+                  "tokens": 18
+                }
+              ],
+              "kind": "history",
+              "tokens": 34
+            }
+          ],
+          "slot": "delta",
+          "tokens": 50,
+          "wrapper": {
+            "close": "</session-history-since>",
+            "open": "<session-history-since>"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -162,7 +162,7 @@ pub enum Settled {
     Waiting { until: i64, reason: String },
     /// It couldn't start here (the owner is locked by another writer, or its
     /// evidence is missing on this machine): due at the next slot.
-    Skipped { reason: String },
+    Skipped { reason: super::skip::Reason },
 }
 
 /// Record how a run of `task` for `owner` ended, and when it is due next.
@@ -201,7 +201,7 @@ pub fn settle(
             owner.owner_id,
             task,
             settlement.status,
-            settlement.error,
+            settlement.error.as_deref(),
             settlement.next_due,
             settlement.ran,
             now,
@@ -216,7 +216,7 @@ pub fn settle(
 /// SQL expression over the stored count), and whether it counts as a run.
 struct Settlement<'a> {
     status: &'a str,
-    error: Option<&'a str>,
+    error: Option<std::borrow::Cow<'a, str>>,
     next_due: Option<i64>,
     failures: &'static str,
     ran: bool,
@@ -227,19 +227,25 @@ impl<'a> Settlement<'a> {
         let next_slot = cron::next_due(schedule, now);
         let (status, error, next_due, failures) = match settled {
             Settled::Ran { status } => (*status, None, next_slot, "0"),
-            Settled::Failed { error } => {
-                ("failed", Some(error.as_str()), next_slot, "failures + 1")
-            }
+            Settled::Failed { error } => (
+                "failed",
+                Some(error.as_str().into()),
+                next_slot,
+                "failures + 1",
+            ),
             Settled::Waiting { until, reason } => (
                 "waiting",
-                Some(reason.as_str()),
+                Some(reason.as_str().into()),
                 (!schedule.trim().is_empty())
                     .then(|| next_slot.map_or(*until, |slot| slot.min(*until))),
                 "failures",
             ),
-            Settled::Skipped { reason } => {
-                ("skipped", Some(reason.as_str()), next_slot, "failures")
-            }
+            Settled::Skipped { reason } => (
+                "skipped",
+                Some(reason.person().into()),
+                next_slot,
+                "failures",
+            ),
         };
         Self {
             status,
@@ -297,7 +303,7 @@ fn settle_slot_with(
             due.owner.owner_id,
             due.task,
             settlement.status,
-            settlement.error,
+            settlement.error.as_deref(),
             settlement.next_due,
             settlement.ran,
             now,
@@ -663,13 +669,11 @@ pub struct RunEnd {
     /// `lock_lost`, `lease_lost` (its role's lease lapsed, was withdrawn,
     /// or is older than one the journal has seen, before a batch),
     /// `handed_back` (another computer asked for its role, so it started no
-    /// batch after the one in flight), or `skipped` for a run the person
-    /// started that could not run on this stack (a task that reads code,
-    /// and no tool provider to read it with) or whose role this computer
-    /// does not hold.
+    /// batch after the one in flight), or `skipped` (see [`Self::skip`]).
     pub outcome: String,
     pub failure_class: Option<String>,
     pub error: Option<String>,
+    pub(crate) skip_reason: Option<super::skip::Reason>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub proposed: usize,
@@ -680,6 +684,25 @@ pub struct RunEnd {
     /// An initial unpinned route selection stopped the run before admission.
     /// Kept only in memory; the journal does not distinguish routing phases.
     pub(crate) pre_admission_route_wait: bool,
+}
+
+impl RunEnd {
+    pub(super) fn skip(&mut self, reason: super::skip::Reason) {
+        self.outcome = "skipped".into();
+        self.failure_class = None;
+        self.error = None;
+        self.skip_reason = Some(reason);
+    }
+
+    pub(super) fn recorded_error(&self) -> Option<std::borrow::Cow<'_, str>> {
+        if self.outcome == "skipped" {
+            return self
+                .skip_reason
+                .as_ref()
+                .map(|reason| reason.person().into());
+        }
+        self.error.as_deref().map(Into::into)
+    }
 }
 
 pub fn finish_run(conn: &Connection, id: i64, end: &RunEnd, now: i64) -> rusqlite::Result<()> {
@@ -694,7 +717,7 @@ pub fn finish_run(conn: &Connection, id: i64, end: &RunEnd, now: i64) -> rusqlit
             now,
             end.outcome,
             end.failure_class,
-            end.error,
+            end.recorded_error().as_deref(),
             end.input_tokens as i64,
             end.output_tokens as i64,
             end.proposed as i64,
@@ -855,7 +878,7 @@ pub fn settle_once(
             task,
             now,
             end.outcome,
-            end.error,
+            end.recorded_error().as_deref(),
             done,
             watermark
         ],

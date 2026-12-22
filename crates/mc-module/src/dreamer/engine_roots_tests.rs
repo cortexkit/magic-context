@@ -86,8 +86,8 @@ impl Fixture {
         self.engine.refresh_registry_roots(&client).await;
     }
 
-    fn save_due_only(&self, kind: &str) -> String {
-        let task = self.profile.body["tasks"]
+    fn task_id(&self, kind: &str) -> &str {
+        self.profile.body["tasks"]
             .as_array()
             .unwrap()
             .iter()
@@ -95,12 +95,15 @@ impl Fixture {
             .unwrap()["id"]
             .as_str()
             .unwrap()
-            .to_owned();
+    }
+
+    fn save_due_only(&self, kind: &str) -> String {
+        let task = self.task_id(kind);
         self.db.with_connection(|conn| conn.execute(
             "UPDATE dream_schedules SET next_due_at = CASE WHEN owner_id=?1 AND task=?2 THEN 1 ELSE ?3 END",
             rusqlite::params![PROJECT, task, now_ms() + 60_000],
         )).unwrap();
-        task
+        task.to_owned()
     }
 
     async fn run_due(&self, kind: &str) -> (String, Option<String>) {
@@ -180,6 +183,41 @@ async fn registered_roots_one_root_supplies_checkout_not_the_chat() {
 }
 
 #[tokio::test]
+async fn two_folder_skip_reaches_dreamer_status() {
+    let fixture = Fixture::new();
+    let (_a, a) = repository();
+    let (_b, b) = repository();
+    fixture.registry(1, &[(&a, true), (&b, true)]).await;
+    assert_eq!(fixture.run_due("keeper").await.0, "skipped");
+
+    let app = crate::app_read::AppRead::new(None, Some(fixture._scratch.path().join("context.db")));
+    app.session_seen(
+        &cortexkit_role_compaction::read::SessionRef::new("runner", "test", "session"),
+        &crate::route::Project {
+            id: PROJECT.into(),
+            root: fixture.chat.clone(),
+        },
+        "head",
+    );
+    let response = app
+        .read("dreamer.status", json!({"project": PROJECT}))
+        .await
+        .unwrap();
+    let task = fixture.task_id("keeper");
+    let last = &response["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["task"] == task)
+        .unwrap()["last"];
+    let sentence = "Skipped because this project has two folders. Memory keeper works only for projects with one.";
+    assert_eq!(
+        *last,
+        json!({"status":"skipped", "error":sentence, "reason":sentence})
+    );
+}
+
+#[tokio::test]
 async fn registered_roots_several_run_docs_per_root_but_skip_keeper_and_verify() {
     let fixture = Fixture::new();
     let (_a, a) = repository();
@@ -194,7 +232,12 @@ async fn registered_roots_several_run_docs_per_root_but_skip_keeper_and_verify()
     ] {
         let (status, reason) = fixture.run_due(kind).await;
         assert_eq!(status, "skipped", "{kind}");
-        assert!(reason.unwrap().contains("2 approved folders"), "{kind}");
+        assert!(
+            reason
+                .unwrap()
+                .starts_with("Skipped because this project has two folders."),
+            "{kind}"
+        );
         assert!(
             matches!(fixture.engine.run_now_check(&fixture.db, PROJECT, kind, now_ms()),
             Err(RunNowRefused::Evidence(reason)) if reason.contains("2 approved folders"))
@@ -243,7 +286,7 @@ async fn registered_roots_none_skip_checkout_work() {
         assert_eq!(status, "skipped");
         assert_eq!(
             reason.as_deref(),
-            Some("this project has no approved folders")
+            Some("Skipped because this project has no approved folder.")
         );
     }
 }
@@ -280,9 +323,10 @@ async fn registered_roots_unavailable_discard_the_old_answer_but_keep_no_code_wo
     for kind in ["verify", "maintain-docs"] {
         let (status, reason) = fixture.run_due(kind).await;
         assert_eq!(status, "skipped");
-        assert!(reason
-            .unwrap()
-            .contains("Agents and Projects did not answer"));
+        assert_eq!(
+            reason.as_deref(),
+            Some("Skipped because the list of project folders could not be read.")
+        );
     }
     assert_eq!(
         fixture.run_due("classify-memories").await.0,

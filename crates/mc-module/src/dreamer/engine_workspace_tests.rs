@@ -733,7 +733,7 @@ fn a_due_workspace_slot_whose_projects_are_all_refused_is_skipped_once() {
     assert_eq!(status.as_deref(), Some("skipped"));
     assert_eq!(
         error.as_deref(),
-        Some("every project of workspace ws-refused this module has seen has its memory pack refused; the workspace's tasks run with one of its projects that has one")
+        Some("Skipped because none of this workspace's projects has a usable memory pack.")
     );
     assert!(due.is_some_and(|due| due > now), "{due:?}");
     assert_eq!(

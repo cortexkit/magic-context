@@ -123,7 +123,7 @@ fn refused() -> MemoryContext {
     context
 }
 
-const REASON: &str = "This project's category has no memory pack on this computer; the project runs no nightly task without its memory pack";
+const REASON: &str = "Skipped because the project's memory pack could not be used.";
 
 fn make_due(db: &ContextDb, level: &str) {
     db.with_connection(|conn| {
@@ -328,7 +328,7 @@ async fn the_persons_tasks_move_to_a_project_with_a_pack_and_skip_when_none_has_
         (global.2.as_deref(), global.3.as_deref()),
         (
             Some("skipped"),
-            Some("every project on this computer has its memory pack refused; the person's tasks run with a project that has one")
+            Some("Skipped because none of the projects on this computer has a usable memory pack.")
         )
     );
     assert!(global.4.is_some_and(|due| due > now));
@@ -422,14 +422,8 @@ async fn a_queued_run_of_the_persons_tasks_whose_carrier_is_refused_runs_nothing
         .find(|row| row.0 == "global")
         .unwrap();
     assert_eq!(
-        (global.2.as_deref(), global.3),
-        (
-            Some("skipped"),
-            Some(format!(
-                "{}; {PROJECT}, the project this task runs with, runs no nightly task without its memory pack",
-                refusal()
-            ))
-        )
+        (global.2.as_deref(), global.3.as_deref()),
+        (Some("skipped"), Some(REASON))
     );
 }
 
@@ -580,9 +574,7 @@ async fn a_running_task_whose_project_is_refused_writes_nothing_more() {
         let (outcome, error) = run_end(&db);
         assert_eq!(outcome.as_deref(), Some("skipped"), "{at:?}");
         assert!(
-            error
-                .as_deref()
-                .is_some_and(|error| error.starts_with(REASON)),
+            error.as_deref().is_some_and(|error| error == REASON),
             "{error:?}"
         );
         let [(_, _, status, error, _)] = &schedules(&db)[..] else {
@@ -590,9 +582,7 @@ async fn a_running_task_whose_project_is_refused_writes_nothing_more() {
         };
         assert_eq!(status.as_deref(), Some("skipped"), "{at:?}");
         assert!(
-            error
-                .as_deref()
-                .is_some_and(|error| error.starts_with(REASON)),
+            error.as_deref().is_some_and(|error| error == REASON),
             "{error:?}"
         );
     }
@@ -777,9 +767,7 @@ async fn a_refusal_learned_before_the_commit_discards_the_answer() {
         let (outcome, error) = run_end(&db);
         assert_eq!(outcome.as_deref(), Some("skipped"), "run_now={run_now}");
         assert!(
-            error
-                .as_deref()
-                .is_some_and(|error| error.starts_with(refusal())),
+            error.as_deref().is_some_and(|error| error == REASON),
             "{error:?}"
         );
     }
@@ -876,9 +864,7 @@ async fn a_planning_write_is_not_made_once_the_project_is_refused() {
     let (outcome, error) = run_end(&db);
     assert_eq!(outcome.as_deref(), Some("skipped"));
     assert!(
-        error
-            .as_deref()
-            .is_some_and(|error| error.starts_with(refusal())),
+        error.as_deref().is_some_and(|error| error == REASON),
         "{error:?}"
     );
 }
@@ -1003,9 +989,7 @@ async fn the_docs_and_reflect_planners_write_nothing_once_the_project_is_refused
         let (outcome, error) = run_end(&db);
         assert_eq!(outcome.as_deref(), Some("skipped"), "{kind}");
         assert!(
-            error
-                .as_deref()
-                .is_some_and(|error| error.starts_with(refusal())),
+            error.as_deref().is_some_and(|error| error == REASON),
             "{kind}: {error:?}"
         );
     }

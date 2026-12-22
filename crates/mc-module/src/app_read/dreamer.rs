@@ -100,6 +100,16 @@ fn failure_class(outcome: Option<&str>, recorded: Option<String>) -> Option<Stri
     })
 }
 
+fn put_last_error(last: &mut Value, error: Option<String>) {
+    let Some(error) = error else { return };
+    // Older rows stored a diagnostic. Keep exposing it as `error` without
+    // asking the app to show it as a person-facing reason.
+    if last["status"] == "skipped" && error.starts_with(crate::dreamer::skip::PERSON_PREFIX) {
+        last["reason"] = json!(error);
+    }
+    last["error"] = Value::from(error);
+}
+
 /// What a run's history rows changed: memories written (added or edited),
 /// merged into another, and archived; and every memory it changed.
 struct Changes {
@@ -442,7 +452,7 @@ impl Replica {
                             .unwrap_or_else(|| "store".into());
                         last["failure_class"] = json!(class);
                     }
-                    pages::put(&mut last, "error", last_error.map(Value::from));
+                    put_last_error(&mut last, last_error);
                     Some(last)
                 }
                 None => newest
@@ -458,7 +468,7 @@ impl Replica {
                             failure_class(run.outcome.as_deref(), run.failure_class.clone())
                                 .map(Value::from),
                         );
-                        pages::put(&mut last, "error", run.error.clone().map(Value::from));
+                        put_last_error(&mut last, run.error.clone());
                         last
                     }),
             };

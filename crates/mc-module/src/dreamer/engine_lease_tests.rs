@@ -487,7 +487,7 @@ async fn a_role_another_computer_holds_skips_the_run_and_is_not_asked_again() {
     assert_eq!(status.as_deref(), Some("skipped"));
     assert_eq!(
         error.as_deref(),
-        Some("this computer was not given dreamer.pj-lease within 90 seconds of asking")
+        Some("Skipped because another computer does this project's nightly work.")
     );
     let next = next.unwrap();
     assert!(next > now, "the schedule moved to its next slot");
