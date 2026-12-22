@@ -11,7 +11,7 @@ import { loadPersistedLkgSlot } from "../../../hooks/magic-context/lkg-persist";
 import { getInMemorySlot, resetLkgSlotsForTest } from "../../../hooks/magic-context/lkg-slot";
 import * as transformModule from "../../../hooks/magic-context/transform";
 import { _resetDreamTimerForTests } from "../../../plugin/dream-timer";
-import { setHarness } from "../../../shared/harness";
+import { _resetHarnessForTesting, setHarness } from "../../../shared/harness";
 import * as logger from "../../../shared/logger";
 import { resetOpenCodeDbPathStateForTesting } from "../../../shared/opencode-db-path";
 import * as sqlite from "../../../shared/sqlite";
@@ -92,6 +92,7 @@ type FixtureTeardown = {
     stop?: () => Promise<void>;
     closeRaw?: () => void;
     removeRoot?: () => void;
+    resetHarness?: boolean;
 };
 let lastFixtureGeneration = 0;
 let liveFixtures = 0;
@@ -127,6 +128,7 @@ async function drainFixtureTeardowns() {
 
         const teardowns = pendingTeardowns.splice(0);
         restoreFixtureSpies();
+        if (teardowns.some((teardown) => teardown.resetHarness)) _resetHarnessForTesting();
         _resetDreamTimerForTests();
         const storesClosed = closeDatabase();
         for (const teardown of teardowns) teardown.closeRaw?.();
@@ -222,6 +224,7 @@ async function createOc2ContextFixture(
     } = {},
 ) {
     setHarness("opencode2");
+    teardown.resetHarness = true;
     const base = join(tmpdir(), "magic-context", area);
     mkdirSync(base, { recursive: true });
     const root = createTestTempDirFromPath(join(base, `seed-${seed}-`));
