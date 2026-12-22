@@ -17,6 +17,7 @@ import { homedir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { hostExtractCache } from '../host-extract-cache';
 import { HostExitedError, observeHostExit } from "../host-exit";
+import { withHostTimeZone } from "../host-time-zone";
 import { pinMockAgents } from "../mock-routing";
 import { seedModelsCatalog } from "../models-catalog";
 import { prepareContextDatabase } from "../prepare-context-db";
@@ -580,7 +581,7 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 			],
 			{
 				cwd: fixture.cwd,
-				env: fixture.env,
+				env: withHostTimeZone(fixture.env),
 				detached: true,
 				windowsHide: true,
 				stdio: ["ignore", "pipe", "pipe"],

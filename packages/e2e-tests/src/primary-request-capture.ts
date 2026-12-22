@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { HostExitedError, observeHostExit } from "./host-exit";
+import { withHostTimeZone } from "./host-time-zone";
 import { MockProvider } from "./mock-provider/server";
 import { configureOfflineOpenCode1Boot } from "./opencode-runner/spawn";
 import { awaitPluginActivation, type PluginEntry } from "./opencode2-runner/plugin-activation";
@@ -132,12 +133,13 @@ export async function capturePrimaryRequests(
         }),
     );
 
+    const hostEnv = withHostTimeZone(env);
     const child = spawn(
         options.cli,
         ["serve", "--hostname", "127.0.0.1", "--port", "0", "--print-logs"],
         {
             cwd,
-            env: generation === 1 ? configureOfflineOpenCode1Boot(env) : env,
+            env: generation === 1 ? configureOfflineOpenCode1Boot(hostEnv) : hostEnv,
             windowsHide: true,
             detached: true,
             stdio: ["ignore", "pipe", "pipe"],

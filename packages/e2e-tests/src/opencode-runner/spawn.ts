@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { hostExtractCache } from '../host-extract-cache';
 import { HostExitedError, observeHostExit } from "../host-exit";
+import { hostTimeZone } from "../host-time-zone";
 import { seedModelsCatalog } from "../models-catalog";
 import { prepareContextDatabase } from "../prepare-context-db";
 import type { MockProvider } from "../mock-provider/server";
@@ -803,7 +804,7 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
             if (value === undefined) continue;
             if (key === "OPENCODE_SERVER_PASSWORD") continue;
             if (key === "OPENCODE_SERVER_USERNAME") continue;
-            if (key === "NODE_ENV") continue;
+            if (key === "NODE_ENV" || key === "TZ") continue;
             // Plugin unit-test preload sets this so bare openDatabase() cannot touch
             // the developer's real DB. The OpenCode child must use the harness data
             // dir instead; leaking the preload path makes the plugin look at a
@@ -844,6 +845,7 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
         for (const [key, value] of Object.entries(resolvedOpts.extraEnv ?? {})) {
             childEnv[key] = value;
         }
+        childEnv.TZ ??= hostTimeZone();
         childEnv.MAGIC_CONTEXT_LOG_SYNC = "1";
         childEnv.TMPDIR = hostExtractCache();
         const pluginLogPath =

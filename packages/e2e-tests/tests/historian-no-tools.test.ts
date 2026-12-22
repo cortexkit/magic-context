@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createOpencodeClient } from "@opencode-ai/sdk";
 import { PiSubagentRunner } from "../../pi-plugin/src/subagent-runner";
+import { useInProcessHostTimeZone } from "../src/host-time-zone";
 import { MockProvider } from "../src/mock-provider/server";
 import { createIsolatedEnv, spawnOpencode } from "../src/opencode-runner/spawn";
 import { resolvePiHostInvocation } from "../src/pi-runner/spawn";
@@ -149,6 +150,7 @@ hostTest.skipIf(!enabled)(
 			if (pid) assertIsolatedProcess(pid);
 			return null;
 		});
+		const restoreHostTimeZone = useInProcessHostTimeZone();
 		try {
 			for (const agent of ["magic-context-historian", ...variants]) {
 				const start = mock.requests().length;
@@ -173,6 +175,7 @@ hostTest.skipIf(!enabled)(
 				);
 			}
 		} finally {
+			restoreHostTimeZone();
 			await mock.stop();
 		}
 	},

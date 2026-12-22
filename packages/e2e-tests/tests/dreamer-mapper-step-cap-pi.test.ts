@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { __test, registerPiDreamerProject, runPiDreamForProject } from "../../pi-plugin/src/dreamer";
 import { PiSubagentRunner } from "../../pi-plugin/src/subagent-runner";
+import { useInProcessHostTimeZone } from "../src/host-time-zone";
 import { DreamerConfigSchema } from "../../plugin/src/config/schema/magic-context";
 import { getDreamRuns } from "../../plugin/src/features/magic-context/dreamer/storage-dream-runs";
 import { CANONICAL_DREAM_TASKS } from "../../plugin/src/features/magic-context/dreamer/task-registry";
@@ -133,6 +134,7 @@ export default (pi) => pi.on("tool_call", async (event) => {
             tasks: Object.fromEntries(CANONICAL_DREAM_TASKS.map((task) => [task, { schedule: task === "verify-broad" ? "0 3 * * *" : "" }])),
             pi: { model: "anthropic/claude-haiku-4-5" },
         });
+        const restoreHostTimeZone = useInProcessHostTimeZone();
         try {
             const owner = {};
             registerPiDreamerProject({ db, projectDir: work, projectIdentity: identity, registrationOwner: owner, config, harness: "pi", embeddingConfig: { provider: "off" }, memoryEnabled: true, gitCommitIndexing: { enabled: false, since_days: 30, max_commits: 200 } });
@@ -148,6 +150,7 @@ export default (pi) => pi.on("tool_call", async (event) => {
             expect(ids.filter((id) => (getMemoryVerifications(db, ids).get(id)?.verifiedAt ?? 0) > 1000)).toHaveLength(5);
             expect(JSON.stringify(getDreamRuns(db, identity))).not.toContain("MC-D10");
         } finally {
+            restoreHostTimeZone();
             __test.reset();
             closeDatabase();
             await mock.stop();

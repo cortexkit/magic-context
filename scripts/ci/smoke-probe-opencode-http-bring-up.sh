@@ -21,7 +21,8 @@ unset NODE_ENV
 export ANTHROPIC_API_KEY="test-key-not-real"
 
 # Tee stdout+stderr to files so we can inspect after probing.
-opencode1_offline opencode serve --hostname "$HOSTNAME" --port "$PORT" \
+zone=$(bun "$(dirname -- "${BASH_SOURCE[0]}")/../../packages/e2e-tests/src/host-time-zone.ts")
+TZ="$zone" opencode1_offline opencode serve --hostname "$HOSTNAME" --port "$PORT" \
   > "$WORKDIR/stdout.log" 2> "$WORKDIR/stderr.log" &
 SERVE_PID=$!
 echo "opencode serve pid: $SERVE_PID"

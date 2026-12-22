@@ -18,5 +18,5 @@ docker build \
     -t "$IMAGE" \
     "$REPO_ROOT"
 
-docker run --rm --platform linux/amd64 "$IMAGE"
+bash "$SCRIPT_DIR/../run-lane.sh" "$IMAGE"
 done

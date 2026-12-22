@@ -42,7 +42,7 @@ run_target() {
     echo "════════════════════════════════════════════════════════════"
     echo "  Running $image..."
     echo "════════════════════════════════════════════════════════════"
-    if docker run --rm --platform linux/amd64 "$image"; then
+    if bash "$SCRIPT_DIR/run-lane.sh" "$image"; then
         echo -e "${GREEN}✓ $harness E2E PASSED${NC}"
         return 0
     else

@@ -11,10 +11,18 @@
  * extension, replaces only the provider stream with a scripted one, and reads
  * back the saved session entry and the public `message_end` frame.
  */
-import { afterAll, describe, expect, it } from "bun:test";
+import {
+	afterAll,
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+} from "bun:test";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { stripPersistedAssistantText } from "@magic-context/core/hooks/magic-context/tag-content-primitives";
+import { useInProcessHostTimeZone } from "../../e2e-tests/src/host-time-zone";
 import { createTestTempDir } from "../../plugin/src/shared/test-temp-dir";
 import {
 	exerciseOmpLoggerFiles,
@@ -191,6 +199,11 @@ const DELTAS = ["§12", "3§ ", "Hello ", "§9§ world"];
 const RAW = "§123§ Hello §9§ world";
 
 describe("tag-prefix strip on a real Oh My Pi 18.12.3 session", () => {
+	let restoreHostTimeZone: () => void;
+	beforeEach(() => {
+		restoreHostTimeZone = useInProcessHostTimeZone();
+	});
+	afterEach(() => restoreHostTimeZone());
 	it("assistant_message strips the saved reply with the message_end rule", async () => {
 		const run = await runReply(
 			(api) => registerOmpAssistantMessageStrip(api, () => true),

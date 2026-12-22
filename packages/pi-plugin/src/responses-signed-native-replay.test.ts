@@ -1,10 +1,11 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { updateSessionMeta } from "@magic-context/core/features/magic-context/storage";
 import { readReplayEnvelope } from "@magic-context/core/features/magic-context/storage-replay-document";
 import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
+import { useInProcessHostTimeZone } from "../../e2e-tests/src/host-time-zone";
 import {
 	exerciseOmpLoggerFiles,
 	pinOmpLoggerFiles,
@@ -184,7 +185,14 @@ test.each([
 	}
 });
 
+let restoreHostTimeZone: (() => void) | undefined;
+afterEach(() => {
+	restoreHostTimeZone?.();
+	restoreHostTimeZone = undefined;
+});
+
 test("real Oh My Pi 18.12.6 dispatches renumbered signed history through a mock Responses provider", async () => {
+	restoreHostTimeZone = useInProcessHostTimeZone();
 	globals[harnessKey] = { kind: "omp", via: "test-override" };
 	const settings = omp.Settings.isolated({});
 	const agentDir = environment.PI_CODING_AGENT_DIR;

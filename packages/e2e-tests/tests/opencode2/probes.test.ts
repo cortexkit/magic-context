@@ -6,6 +6,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { inspectHostOpenFiles } from "../../src/host-open-files";
+import { withHostTimeZone } from "../../src/host-time-zone";
 import { MockProvider } from "../../src/mock-provider/server";
 import { configureOfflineOpenCode1Boot } from "../../src/opencode-runner/spawn";
 import { assertIsolation, isolation, spawnOpencode2, waitForPluginActive } from '../../src/opencode2-runner/spawn';
@@ -61,7 +62,7 @@ async function v1Body(): Promise<Record<string, unknown>> {
 		["serve", "--hostname", "127.0.0.1", "--port", "0"],
 		{
 			cwd: fixture.cwd,
-			env: configureOfflineOpenCode1Boot(fixture.env),
+			env: configureOfflineOpenCode1Boot(withHostTimeZone(fixture.env)),
 			detached: true,
 			stdio: ["ignore", "pipe", "pipe"],
 		},
