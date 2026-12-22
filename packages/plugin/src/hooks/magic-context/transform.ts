@@ -24,6 +24,7 @@ import {
     getActiveTagTokenTotalsByMessage,
     getDroppedTagsByNumbers,
     getMaxDroppedTagNumber,
+    getMaxTagNumberBySession,
     getOrCreateSessionMeta,
     updateSessionMeta,
 } from "../../features/magic-context/storage";
@@ -3071,6 +3072,10 @@ export function createTransform(deps: TransformDeps) {
             }
         }
 
+        // The refused request was tagged by the pass that sent it, so every tag
+        // created below belongs to what was added since.
+        const newestRefusedTag =
+            refusedInputTokens === undefined ? undefined : getMaxTagNumberBySession(db, sessionId);
         let targets = new Map<number, TagTarget>();
         // ──────────────────────────────────────────────────────────────────────
 
@@ -3715,6 +3720,7 @@ export function createTransform(deps: TransformDeps) {
         // (a long paste or tool output while the host was down), and waiting for
         // the provider would send a request that may not fit.
         let contextUsageFromEstimate = hostOverWindow;
+        let contextUsageFromSavedReading = false;
         if (contextUsage.inputTokens <= 0 && sizeAsPricedPass) {
             // Overflow recovery sizes the request the provider just rejected, so
             // the saved reading (the last accepted request, which predates it) is
@@ -3965,6 +3971,7 @@ export function createTransform(deps: TransformDeps) {
             const sizedPlan = `sizedPlan=${plan.clearsReasoning ? "clears_reasoning" : "keeps_reasoning"}${plan.editsWholePrefix ? "+covered_rows" : ""}`;
             contextUsage = reading.usage;
             if (reading.source === "saved") {
+                contextUsageFromSavedReading = true;
                 sessionLog(
                     sessionId,
                     `transform: unknown provider usage; using saved provider reading for priced pass inputTokens=${contextUsage.inputTokens} percentage=${contextUsage.percentage.toFixed(1)} countPercentage=${reading.countPercentage.toFixed(1)} ${sizedPlan}`,
@@ -4036,6 +4043,23 @@ export function createTransform(deps: TransformDeps) {
         // Pending operation IDs use tag-number coordinates despite the older "ID" name.
         const protectedTagIds = protectedTagNumbers;
         const protectedCutoff = protectionWindow.cutoff;
+
+        // Whether the provider's own last reading puts this session at the
+        // window. Read from the saved reading and its model, not from
+        // `contextUsage`: recovery flags and local counts raise that number, and
+        // it can hold the size another model's provider refused.
+        const lastProviderReading = persistedUsageBeforeResets;
+        const providerReadingAtWindow =
+            lastProviderReading != null &&
+            lastProviderReading.lastObservedModelKey !== null &&
+            currentModelKeyForBoundary !== undefined &&
+            piModelRefToCanonical(lastProviderReading.lastObservedModelKey) ===
+                piModelRefToCanonical(currentModelKeyForBoundary) &&
+            !usageResetAfterRefusal &&
+            (!isFirstTransformPassForSession || contextUsageFromSavedReading) &&
+            emergencyCeilingLimit > 0 &&
+            (lastProviderReading.usage.inputTokens / emergencyCeilingLimit) * 100 >=
+                BLOCK_UNTIL_DONE_PERCENTAGE;
 
         const tPostProcess = performance.now();
         dropProjectionEmergency = contextUsage.percentage >= 95;
@@ -4151,7 +4175,11 @@ export function createTransform(deps: TransformDeps) {
             protectedCutoff,
             protectedCount: protectionWindow.status.protectedCount,
             emergencyCeilingTokens,
-            ...(refusedInputTokens === undefined ? {} : { refusedInputTokens }),
+            ...(refusedInputTokens === undefined ? {} : { refusedInputTokens, newestRefusedTag }),
+            emergencyWall: {
+                usableWindowTokens: emergencyCeilingLimit,
+                proven: providerReadingAtWindow,
+            },
             projectEmergencyWire: output.projectEmergencyWire
                 ? (canEditWholePrefix) =>
                       output.projectEmergencyWire?.(

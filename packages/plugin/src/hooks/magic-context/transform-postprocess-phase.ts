@@ -144,6 +144,7 @@ import {
 } from "./dropped-token-estimate";
 import {
     type EmergencyServedSnapshot,
+    type EmergencyWall,
     type EmergencyWireProjection,
     snapshotEmergencyServedMass,
     tagsSinceReading,
@@ -1916,6 +1917,10 @@ interface RunPostTransformPhaseArgs {
      */
     emergencyCeilingTokens?: number;
     refusedInputTokens?: number;
+    /** Newest tag that existed when the refused request was sent. */
+    newestRefusedTag?: number;
+    /** The window the emergency drop may fill when its target is out of reach. */
+    emergencyWall?: EmergencyWall;
     projectEmergencyWire?: (canEditWholePrefix: boolean) => EmergencyWireProjection | undefined;
     pendingCompartmentInjection: PreparedCompartmentInjection | null;
     /** Save host-order IDs before tag replay or tool pruning can remove the message that marks the prefix-trimming boundary. */
@@ -3917,7 +3922,18 @@ export async function runPostTransformPhase(
                                   toolTokenDeltas: projectedWire?.toolTokenDeltas,
                                   ...(projectedWire || args.refusedInputTokens === undefined
                                       ? {}
-                                      : { refusedInputTokens: args.refusedInputTokens }),
+                                      : {
+                                            refusedInputTokens: args.refusedInputTokens,
+                                            newestRefusedTag: args.newestRefusedTag,
+                                        }),
+                                  // A projection replaces the refused count, so the
+                                  // planner no longer sees that a refusal came before.
+                                  wall:
+                                      projectedWire &&
+                                      args.emergencyWall &&
+                                      args.refusedInputTokens !== undefined
+                                          ? { ...args.emergencyWall, proven: true }
+                                          : args.emergencyWall,
                               }
                             : undefined,
                     routine: routineCleanupApplied,

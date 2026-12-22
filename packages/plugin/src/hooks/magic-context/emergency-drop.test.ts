@@ -837,6 +837,133 @@ describe("issue 731 impossible fixed overhead", () => {
     });
 });
 
+describe("planEmergencyDrop — a request at the window whose fixed part is above the ceiling", () => {
+    // Measured on Oh My Pi 18.2.6 with a 48,000-token window: about 33,000 fixed
+    // tokens, a usable window of 39,808 and two droppable tool outputs.
+    const USABLE = 39_808;
+    const FIXED = 33_038;
+    const output = (tagNumber: number, toolName: string, tokens = 8_078) =>
+        tag(tagNumber, toolName, 1, { servedTokens: tokens, reclaimableTokens: tokens });
+    const tools = [output(1, "read"), output(2, "bash"), output(3, "ctx_reduce", 40)];
+    const served = FIXED + 8_078 * 2 + 40;
+    const base = {
+        tags: tools,
+        floorTags: tools,
+        maxTag: 3,
+        protectedCutoff: 1,
+        protectedToolTags: new Set([3]),
+        currentTotalInputTokens: served,
+        ceilingTokens: 25_875,
+        usagePercentage: (served / USABLE) * 100,
+        priorInputSample: 0,
+        hasPriorDrop: false,
+        wall: { usableWindowTokens: USABLE, proven: true },
+    };
+
+    it("drops every candidate in the usual order when the request then fits, and says why", () => {
+        const plan = planEmergencyDrop(base);
+        expect(plan.shouldDrop).toBe(true);
+        // Everything but the protected ctx_reduce example, bash before read.
+        expect(plan.tagNumbers).toEqual([2, 1]);
+        expect(plan.reason).toContain("drop at the window: all 2 tags");
+        expect(plan.reason).toContain("fixed floor ≈33038 already exceeds ceiling 25875");
+        expect(plan.reason).toContain("request≈33078 after the drop, usable window 39808");
+    });
+
+    it("drops everything on a pass that follows a size refusal, whatever the reading says", () => {
+        const plan = planEmergencyDrop({
+            ...base,
+            currentTotalInputTokens: 0,
+            usagePercentage: 60,
+            hasPriorDrop: true,
+            priorInputSample: 1,
+            wall: { usableWindowTokens: USABLE, proven: false },
+            refusedInputTokens: served,
+        });
+        expect(plan.tagNumbers).toEqual([2, 1]);
+        expect(plan.reason).toContain("provider size refusal");
+    });
+
+    it("keeps everything when the provider has not shown the request is at the window", () => {
+        for (const wall of [undefined, { usableWindowTokens: USABLE, proven: false }]) {
+            const plan = planEmergencyDrop({ ...base, wall });
+            expect(plan).toMatchObject({ shouldDrop: false, tagNumbers: [] });
+            expect(plan.reason).toBe(planEmergencyDrop({ ...base, wall: undefined }).reason);
+        }
+    });
+
+    it("keeps everything below 95% even when a reading is called proven", () => {
+        const plan = planEmergencyDrop({ ...base, usagePercentage: 94.9 });
+        expect(plan).toMatchObject({ shouldDrop: false, tagNumbers: [] });
+    });
+
+    it("keeps everything when the request would still not fit", () => {
+        // Undroppable tokens equal to the room that is left: not under the window.
+        const fixed = USABLE - 40;
+        const plan = planEmergencyDrop({
+            ...base,
+            currentTotalInputTokens: fixed + 8_078 * 2 + 40,
+        });
+        expect(plan).toMatchObject({ shouldDrop: false, tagNumbers: [] });
+        expect(plan.reason).toContain("would not make it fit");
+        expect(
+            planEmergencyDrop({ ...base, currentTotalInputTokens: fixed - 1 + 8_078 * 2 + 40 })
+                .shouldDrop,
+        ).toBe(true);
+        expect(
+            planEmergencyDrop({ ...base, wall: { usableWindowTokens: 0, proven: true } })
+                .shouldDrop,
+        ).toBe(false);
+    });
+
+    it("counts a message sent after the refusal, which the refused count never saw", () => {
+        const followUp = (tokens: number) => ({
+            ...tag(4, null, 1, { servedTokens: tokens, reclaimableTokens: 0, sinceRefusal: true }),
+            type: "message" as const,
+        });
+        const plan = (tokens: number) =>
+            planEmergencyDrop({
+                ...base,
+                wall: { usableWindowTokens: USABLE, proven: false },
+                floorTags: [...tools, followUp(tokens)],
+                refusedInputTokens: served,
+            });
+        expect(plan(6_000).shouldDrop).toBe(true);
+        expect(plan(7_000).shouldDrop).toBe(false);
+    });
+
+    it("leaves a request that already fits alone for a handful of tokens, not one that does not", () => {
+        const small = [output(1, "bash", 900)];
+        const plan = (current: number) =>
+            planEmergencyDrop({
+                ...base,
+                tags: small,
+                floorTags: small,
+                currentTotalInputTokens: current,
+                usagePercentage: 96,
+            });
+        expect(plan(USABLE - 500).shouldDrop).toBe(false);
+        expect(plan(USABLE + 500).tagNumbers).toEqual([1]);
+    });
+
+    it("changes nothing when the fixed part is below the ceiling", () => {
+        for (const usagePercentage of [86, 96, 130])
+            for (const fixed of [5_000, 20_000, 25_875]) {
+                const input = {
+                    ...base,
+                    currentTotalInputTokens: fixed + 8_078 * 2 + 40,
+                    usagePercentage,
+                };
+                const { wall: _wall, ...without } = input;
+                expect(planEmergencyDrop(input)).toEqual(planEmergencyDrop(without));
+                const refusedInputTokens = input.currentTotalInputTokens;
+                expect(planEmergencyDrop({ ...input, refusedInputTokens })).toEqual(
+                    planEmergencyDrop({ ...without, refusedInputTokens }),
+                );
+            }
+    });
+});
+
 describe("planEmergencyDrop — the request this pass serves", () => {
     // A force-band pass of a subagent on a prefix-bound thinking model: the
     // previous request read 288,351 provider tokens, and the queued drops that

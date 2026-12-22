@@ -1,0 +1,259 @@
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	getOrCreateSessionMeta,
+	updateSessionMeta,
+} from "@magic-context/core/features/magic-context/storage-meta";
+import { getTagsBySession } from "@magic-context/core/features/magic-context/storage-tags";
+import { createTagger } from "@magic-context/core/features/magic-context/tagger";
+import { preloadTokenizer } from "@magic-context/core/hooks/magic-context/read-session-formatting";
+import {
+	_resetHarnessForTesting,
+	setHarness,
+} from "@magic-context/core/shared/harness";
+import * as logger from "@magic-context/core/shared/logger";
+import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
+import { createTestTempDirFromPath } from "@magic-context/core/shared/test-temp-dir";
+import {
+	clearContextHandlerSession,
+	registerPiContextHandler,
+} from "./context-handler";
+import {
+	assistantMessage,
+	createFakePi,
+	createTestDb,
+	fakeContext,
+	type PiMessage,
+	toolResultMessage,
+	userMessage,
+} from "./test-utils.test";
+
+/** Tokens the request may hold; `maxTokens` keeps no more than this for a reply. */
+const WINDOW = 60_000;
+const USABLE = WINDOW - 1_000;
+const model = {
+	provider: "anthropic",
+	id: "claude-fable-5-2",
+	api: "anthropic-messages",
+	contextWindow: WINDOW,
+	maxTokens: 1_000,
+};
+
+let cleanup: (() => void) | undefined;
+afterEach(() => cleanup?.());
+
+/**
+ * A Pi or Oh My Pi session whose system prompt alone is above the execute
+ * threshold, with two old tool outputs of about 7,800 provider tokens each.
+ */
+async function openSession(
+	harness: "pi" | "omp",
+	options: { reading?: number; live?: number; subagent?: boolean } = {},
+) {
+	await preloadTokenizer();
+	const dir = createTestTempDirFromPath(join(tmpdir(), "request-at-window-"));
+	const db = createTestDb();
+	_resetHarnessForTesting();
+	setHarness(harness);
+	const sessionId = `at-window-${harness}`;
+	cleanup = () => {
+		cleanup = undefined;
+		clearContextHandlerSession(sessionId);
+		closeQuietly(db);
+		_resetHarnessForTesting();
+		setHarness("pi");
+	};
+	getOrCreateSessionMeta(db, sessionId);
+	updateSessionMeta(db, sessionId, {
+		piStableIdScheme: 1,
+		isSubagent: options.subagent === true,
+	});
+	const system = " the".repeat(28_000);
+	const { pi, handlers } = createFakePi();
+	Object.assign(pi, {
+		getAllTools: () => [
+			{
+				name: "bash",
+				description: "bash",
+				parameters: { type: "object", properties: {} },
+			},
+		],
+		getActiveTools: () => ["bash"],
+		getSystemPrompt: () => system,
+	});
+	const counts = registerPiContextHandler(pi as never, {
+		db,
+		tagger: createTagger(),
+		heuristics: {},
+	});
+	const step = (index: number, usage?: number): PiMessage[] => [
+		assistantMessage("", index * 10 + 2, {
+			provider: model.provider,
+			model: model.id,
+			api: model.api,
+			...(usage === undefined
+				? {}
+				: { stopReason: "toolUse", usage: { input: usage, output: 1 } }),
+			content: [
+				{
+					type: "toolCall" as const,
+					id: `step-${index}`,
+					name: "bash",
+					arguments: { command: `step-${index}` },
+				},
+			],
+		} as never),
+		{
+			...toolResultMessage(
+				`step-${index}`,
+				`${index}${" the".repeat(5_000)}`,
+				index * 10 + 3,
+			),
+			toolName: "bash",
+		} as PiMessage,
+	];
+	const messages: PiMessage[] = [
+		userMessage("Investigate the build.", 1),
+		...step(0),
+		...step(1, options.reading),
+	];
+	let requestModel = model;
+	const pass = async () => {
+		const input = structuredClone(messages);
+		const ids = input.map((_, i) => `entry-${i}`);
+		const ctx = fakeContext(sessionId, dir, ids, input);
+		const branch = ctx.sessionManager
+			.getBranch()
+			.map((entry, i) => ({ ...entry, parentId: i ? ids[i - 1]! : null }));
+		const live = options.live ?? 10_000;
+		const lines: string[] = [];
+		const spy = spyOn(logger, "sessionLog").mockImplementation(
+			(_id, ...rest) => {
+				lines.push(rest.map(String).join(" "));
+			},
+		);
+		let refused = false;
+		try {
+			await handlers.get("context")!(
+				{ messages: input } as never,
+				{
+					...ctx,
+					sessionManager: {
+						...ctx.sessionManager,
+						getBranch: () => branch,
+						getEntry: (id: string) => branch.find((entry) => entry.id === id),
+						getLeafId: () => branch.at(-1)?.id,
+					},
+					model: requestModel,
+					getSystemPrompt: () => system,
+					getContextUsage: () => ({
+						tokens: live,
+						percent: (live / WINDOW) * 100,
+						contextWindow: WINDOW,
+					}),
+				} as never,
+			);
+		} catch {
+			refused = true;
+		} finally {
+			spy.mockRestore();
+		}
+		return {
+			refused,
+			planner: lines
+				.filter((line) => line.startsWith("emergency tiered drop"))
+				.join("\n"),
+		};
+	};
+	return {
+		pass,
+		refuse: (tokens: number) =>
+			counts.refusal(
+				sessionId,
+				`${model.provider}/${model.id}`,
+				counts.latest(sessionId),
+				tokens,
+			),
+		say: (text: string) =>
+			messages.push(userMessage(text, 100 + messages.length)),
+		switchModel: (id: string) => {
+			requestModel = { ...model, id };
+		},
+		dropped: () =>
+			getTagsBySession(db, sessionId).filter(
+				(tag) => tag.toolName === "bash" && tag.status === "dropped",
+			).length,
+	};
+}
+
+describe.each([
+	"pi",
+	"omp",
+] as const)("%s: a request at the window whose fixed part is above the ceiling", (harness) => {
+	test("drops all old tool output at 95% of the window by the provider's own reading", async () => {
+		// Oh My Pi's live figure is that reading plus its own estimate of the
+		// newest output, so only the reply itself proves the provider's count.
+		for (const live of [57_500, 59_500]) {
+			const s = await openSession(harness, { reading: 57_500, live });
+			const { planner } = await s.pass();
+			expect(planner).toContain("drop at the window: all 2 tags");
+			expect(s.dropped()).toBe(2);
+			cleanup?.();
+		}
+	});
+
+	test("drops nothing when only the host's own estimate is at 95%", async () => {
+		const s = await openSession(harness, { reading: 50_000, live: 58_500 });
+		const { planner } = await s.pass();
+		expect(planner).toContain("already exceeds ceiling");
+		expect(planner).not.toContain("drop at the window");
+		expect(s.dropped()).toBe(0);
+	});
+
+	test("drops nothing between 85% and 95%", async () => {
+		const s = await openSession(harness, { reading: 55_900, live: 55_900 });
+		const { planner } = await s.pass();
+		expect(planner).not.toContain("drop at the window");
+		expect(s.dropped()).toBe(0);
+	});
+
+	test("drops all old tool output right after a size refusal, whatever the reading says", async () => {
+		const s = await openSession(harness, { subagent: harness === "omp" });
+		await s.pass();
+		s.refuse(USABLE + 200);
+		s.say("Continue.");
+		const { planner } = await s.pass();
+		expect(planner).toContain("provider size refusal");
+		expect(planner).toContain("drop at the window: all 2 tags");
+		expect(s.dropped()).toBe(2);
+	});
+
+	test("drops nothing after a refusal when the request would still not fit", async () => {
+		for (const [refusedTokens, next] of [
+			[USABLE + 20_000, "Continue."],
+			// Without the next message the drop would leave 52,000 tokens.
+			[USABLE + 3_000, " the".repeat(10_000)],
+		] as const) {
+			const s = await openSession(harness);
+			await s.pass();
+			s.refuse(refusedTokens);
+			s.say(next);
+			const { planner } = await s.pass();
+			expect(planner).toContain("dropping all 2 tags would not make it fit");
+			expect(s.dropped()).toBe(0);
+			cleanup?.();
+		}
+	});
+
+	test("a refusal on one model does not count after a switch to another", async () => {
+		const s = await openSession(harness);
+		await s.pass();
+		s.refuse(USABLE + 200);
+		s.switchModel("claude-fable-5-3");
+		s.say("Continue.");
+		const { planner } = await s.pass();
+		expect(planner).not.toContain("drop at the window");
+		expect(s.dropped()).toBe(0);
+	});
+});

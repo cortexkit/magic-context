@@ -91,6 +91,7 @@ import {
 	getChannel1NudgeState,
 	getDroppedTagsByNumbers,
 	getMaxDroppedTagNumber,
+	getMaxTagNumberBySession,
 	getOldestActiveUnprotectedToolTags,
 	getPendingOps,
 	getPendingOpsCount,
@@ -210,7 +211,10 @@ import {
 	type DroppedTokenReduction,
 	estimateDroppedTokensFromTagReductions,
 } from "@magic-context/core/hooks/magic-context/dropped-token-estimate";
-import { tagsSinceReading } from "@magic-context/core/hooks/magic-context/emergency-drop";
+import {
+	type EmergencyWall,
+	tagsSinceReading,
+} from "@magic-context/core/hooks/magic-context/emergency-drop";
 import {
 	contextRefusalError,
 	EmergencyFailClosedError,
@@ -560,7 +564,10 @@ import {
 	recordPiPersistedProjection,
 	resolvePiPressureSnapshotWithEstimateGuard,
 } from "./pi-pressure";
-import { resolvePiProvenInputFloor } from "./pi-proven-floor";
+import {
+	lastPiProviderReading,
+	resolvePiProvenInputFloor,
+} from "./pi-proven-floor";
 import {
 	assertPiRawFallbackFits,
 	classifyPiOutgoingFit,
@@ -5880,6 +5887,12 @@ export function registerPiContextHandler(
 				options.compactionOff || sessionId !== passSessionId
 					? undefined
 					: refusalPass?.take(currentModelKey);
+			// The refused request was tagged by the pass that sent it, so every tag
+			// created later in this pass belongs to what was added since.
+			const newestRefusedTag =
+				refusedInputTokens === undefined
+					? undefined
+					: getMaxTagNumberBySession(options.db, sessionId);
 			if (options.cacheTtlConfig !== undefined)
 				sessionMetaForUsage.cacheTtl = resolveSessionCacheTtl(
 					options.db,
@@ -6269,6 +6282,24 @@ export function registerPiContextHandler(
 				);
 				usagePercentage = Math.max(usagePercentage, 95);
 			}
+			// Oh My Pi's usage figures include its own estimate of the messages added
+			// since the last reply, so whether the provider itself puts this session
+			// at the window is read from that reply's own usage.
+			const providerReadingAtWindow = (() => {
+				if (options.compactionOff || usageResetAfterRefusal || modelChanged)
+					return false;
+				const reading = lastPiProviderReading(
+					branchEntries,
+					currentModelKey,
+					providerInputLimit,
+				);
+				return (
+					reading !== undefined &&
+					usageContextLimit !== undefined &&
+					usageContextLimit > 0 &&
+					(reading / usageContextLimit) * 100 >= EMERGENCY_BLOCK_PERCENTAGE
+				);
+			})();
 			let schedulerDecision: "execute" | "defer";
 			const tScheduler = performance.now();
 			try {
@@ -6676,7 +6707,13 @@ export function registerPiContextHandler(
 				sideTurn: budget.sideTurn,
 				ctxReduceCallable,
 				servedCtxReduceCallable,
-				...(refusedInputTokens === undefined ? {} : { refusedInputTokens }),
+				...(refusedInputTokens === undefined
+					? {}
+					: { refusedInputTokens, newestRefusedTag }),
+				emergencyWall: {
+					usableWindowTokens: usageContextLimit ?? 0,
+					proven: providerReadingAtWindow,
+				},
 				providerOverflowRecovery:
 					emergencyRecoveryArmed &&
 					historianStateForPass.emergencyRecoveryOrigin === "provider_overflow",
@@ -10185,6 +10222,10 @@ interface RunPipelineArgs {
 	setStage?: (stage: string) => void;
 	providerOverflowRecovery?: boolean;
 	refusedInputTokens?: number;
+	/** Newest tag that existed when the refused request was sent. */
+	newestRefusedTag?: number;
+	/** The window the emergency drop may fill when its target is out of reach. */
+	emergencyWall?: EmergencyWall;
 	requestModelKey?: string;
 	dropBranchEntries?: readonly unknown[];
 	evaluateHistorianBeforeReclaim?: (
@@ -13366,7 +13407,11 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 										sinceReading: tagsNewerThanReading,
 										...(args.refusedInputTokens === undefined
 											? {}
-											: { refusedInputTokens: args.refusedInputTokens }),
+											: {
+													refusedInputTokens: args.refusedInputTokens,
+													newestRefusedTag: args.newestRefusedTag,
+												}),
+										wall: args.emergencyWall,
 									}
 								: undefined,
 						caveman: args.isSubagent ? undefined : args.heuristics?.caveman,

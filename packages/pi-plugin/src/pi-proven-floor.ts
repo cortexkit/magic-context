@@ -44,6 +44,42 @@ export interface PiProvenFloorRecord {
 	tokens: number;
 }
 
+/** The input one branch entry's reply measured on `modelKey`, if it was accepted there. */
+function acceptedInput(
+	entry: unknown,
+	modelKey: string,
+	providerInputLimit: number,
+): number | undefined {
+	const row = entry as { type?: unknown; message?: unknown } | null | undefined;
+	if (
+		row?.type !== "message" ||
+		!row.message ||
+		typeof row.message !== "object"
+	)
+		return undefined;
+	const message = row.message as {
+		provider?: unknown;
+		model?: unknown;
+		stopReason?: unknown;
+		errorMessage?: unknown;
+	};
+	if (
+		piProvenFloorModelKey({
+			provider: message.provider,
+			id: message.model,
+		}) !== modelKey ||
+		providerResponseFailed({
+			finish: message.stopReason,
+			error: message.errorMessage,
+		})
+	)
+		return undefined;
+	return (
+		computePiPressure(extractAssistantUsage(message), 0, providerInputLimit)
+			?.inputTokens ?? undefined
+	);
+}
+
 /** Only assistant provider usage proves capacity; Pi's live estimates do not. */
 function largestAcceptedInput(
 	entries: readonly unknown[],
@@ -51,40 +87,46 @@ function largestAcceptedInput(
 	providerInputLimit: number,
 ): number {
 	let largest = 0;
-	for (const entry of entries) {
-		if (!entry || typeof entry !== "object") continue;
-		const row = entry as { type?: unknown; message?: unknown };
-		if (
-			row.type !== "message" ||
-			!row.message ||
-			typeof row.message !== "object"
-		)
-			continue;
-		const message = row.message as {
-			provider?: unknown;
-			model?: unknown;
-			stopReason?: unknown;
-			errorMessage?: unknown;
-		};
-		if (
-			piProvenFloorModelKey({
-				provider: message.provider,
-				id: message.model,
-			}) !== modelKey ||
-			providerResponseFailed({
-				finish: message.stopReason,
-				error: message.errorMessage,
-			})
-		)
-			continue;
-		const pressure = computePiPressure(
-			extractAssistantUsage(message),
-			0,
-			providerInputLimit,
+	for (const entry of entries)
+		largest = Math.max(
+			largest,
+			acceptedInput(entry, modelKey, providerInputLimit) ?? 0,
 		);
-		if (pressure) largest = Math.max(largest, pressure.inputTokens);
-	}
 	return largest;
+}
+
+/**
+ * The input the provider reported for the newest accepted reply on
+ * `modelKey`, never one of the host's estimates. Undefined when a compaction
+ * or a reply from another model is newer: the reading then describes a
+ * request the session no longer sends.
+ */
+export function lastPiProviderReading(
+	entries: readonly unknown[] | null | undefined,
+	modelKey: string | undefined,
+	providerInputLimit: number,
+): number | undefined {
+	if (!entries || modelKey === undefined) return undefined;
+	for (let index = entries.length - 1; index >= 0; index -= 1) {
+		const entry = entries[index] as
+			| {
+					type?: unknown;
+					message?: { role?: unknown; stopReason?: unknown };
+			  }
+			| null
+			| undefined;
+		if (entry?.type === "compaction") return undefined;
+		if (entry?.type !== "message" || entry.message?.role !== "assistant")
+			continue;
+		const input = acceptedInput(entry, modelKey, providerInputLimit);
+		if (input !== undefined && input > 0) return input;
+		if (
+			entry.message.stopReason !== "error" &&
+			entry.message.stopReason !== "aborted"
+		)
+			return undefined;
+	}
+	return undefined;
 }
 
 function hasMeasuredBasis(raw: unknown): boolean {

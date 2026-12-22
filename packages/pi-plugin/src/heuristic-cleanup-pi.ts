@@ -56,6 +56,8 @@ import {
 import type { DroppedTokenReduction } from "@magic-context/core/hooks/magic-context/dropped-token-estimate";
 import {
 	type EmergencyDropTag,
+	type EmergencyWall,
+	markNewerThanReadings,
 	measureEmergencyTag,
 	planEmergencyDrop,
 	tagsInEmergencyDropOrder,
@@ -160,6 +162,10 @@ export interface PiHeuristicCleanupConfig {
 		 * reading never measured them, so they do not lower the floor.
 		 */
 		sinceReading?: ReadonlySet<number>;
+		/** Newest tag that existed when the refused request was sent. */
+		newestRefusedTag?: number;
+		/** Lets a request at the window drop everything (see EmergencyWall). */
+		wall?: EmergencyWall;
 	};
 	/**
 	 * Age-tier caveman text compression settings. Caller is responsible
@@ -585,9 +591,7 @@ export function applyPiHeuristicCleanup(
 							recentTags.has(tag.tagNumber) &&
 							hasSmallToolInput(targets.get(tag.tagNumber))),
 				);
-				return emergency.sinceReading?.has(tag.tagNumber)
-					? { ...measured, sinceReading: true }
-					: measured;
+				return markNewerThanReadings(measured, emergency);
 			});
 		const byTag = new Map(activeTags.map((tag) => [tag.tagNumber, tag]));
 		const removedThisPassTokens = emergency.servedBeforePass
@@ -631,6 +635,7 @@ export function applyPiHeuristicCleanup(
 			...(emergency.refusedInputTokens === undefined
 				? {}
 				: { refusedInputTokens: emergency.refusedInputTokens }),
+			...(emergency.wall ? { wall: emergency.wall } : {}),
 		});
 		logStep("planEmergencyDrop", tPlan);
 		if (plan.shouldDrop) {
