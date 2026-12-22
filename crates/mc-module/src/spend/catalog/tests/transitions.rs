@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use fusiform_protocol::{catalog_trust_path, CatalogTrustFormat, CatalogTrustState};
 use tokio::task::JoinHandle;
@@ -413,9 +413,13 @@ async fn withdrawn_file_vanishing_between_reads_cannot_restore_prices_even_after
     );
 }
 
+/// Holds one kind of write until the test releases it: storing a withdrawal,
+/// or removing it after a recovery.
 struct HeldSave {
     db: latch::McDb,
+    hold_removal: bool,
     fail_once: AtomicBool,
+    finished: Arc<AtomicUsize>,
     entered: Arc<Notify>,
     release: Arc<Notify>,
 }
@@ -427,14 +431,16 @@ impl LatchStore for HeldSave {
     }
 
     async fn save(&self, record: Option<Withdrawal>) -> Result<(), ()> {
-        if record.is_some() {
+        if record.is_none() == self.hold_removal {
             if self.fail_once.swap(false, Ordering::Relaxed) {
                 return Err(());
             }
             self.entered.notify_one();
             self.release.notified().await;
         }
-        self.db.save(record).await
+        let saved = self.db.save(record).await;
+        self.finished.fetch_add(1, Ordering::Relaxed);
+        saved
     }
 }
 
@@ -449,7 +455,9 @@ async fn recovery_waits_for_the_save_and_requires_a_new_permitted_id() {
         &path,
         HeldSave {
             db: latch::McDb(db.0.clone()),
+            hold_removal: false,
             fail_once: AtomicBool::new(true),
+            finished: Arc::default(),
             entered: entered.clone(),
             release: release.clone(),
         },
@@ -509,6 +517,73 @@ async fn recovery_waits_for_the_save_and_requires_a_new_permitted_id() {
         1
     );
     stop(persist).await;
+}
+
+#[tokio::test]
+async fn a_withdrawal_during_the_recovery_write_is_stored_again() {
+    let (dir, db) = temp_store();
+    let path = catalog_trust_path(dir.path());
+    db.save(Some(Withdrawal {
+        id: Some(STOP.into()),
+        held_id: Some(OLD.into()),
+        seen_at_ms: 100,
+    }))
+    .await
+    .unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let finished = Arc::new(AtomicUsize::new(0));
+    let (reporter, persist) = start(
+        &path,
+        HeldSave {
+            db: latch::McDb(db.0.clone()),
+            hold_removal: true,
+            fail_once: AtomicBool::new(false),
+            finished: finished.clone(),
+            entered: entered.clone(),
+            release: release.clone(),
+        },
+    )
+    .await;
+    let cache = &reporter.0.catalog;
+    status_only(cache, Some(status_with(1, &verified(NEW)))).await;
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    status_only(cache, Some(json!({"code": CODE_CATALOG_WITHDRAWN}))).await;
+    release.notify_one();
+    // The removal still reaches the database, so the withdrawal that is
+    // active again needs a second write to survive a restart.
+    until(|| finished.load(Ordering::Relaxed) == 2).await;
+    stop(persist).await;
+    drop(reporter);
+
+    let restarted = load(&path, &db).await;
+    let route = probe_legacy(&restarted.0.catalog).await;
+    assert_sends(&restarted, &[180]).await;
+    assert_eq!(
+        route.0.lock().unwrap().len(),
+        1,
+        "withdrawal must suppress catalog.get"
+    );
+}
+
+#[tokio::test]
+async fn a_vanished_file_hides_prices_until_status_answers_again() {
+    let (dir, store) = temp_store();
+    let path = catalog_trust_path(dir.path());
+    write(&path, &verified(OLD));
+    let reporter = load(&path, &store).await;
+    let cache = &reporter.0.catalog;
+    refresh(cache, 1, &verified(OLD), 50_000_000).await;
+    let mut budget = tracker(&reporter, (0..3).map(|_| Answer::Reply(ALLOW)));
+    sends(&reporter, &mut budget, 150).await;
+    std::fs::remove_file(&path).unwrap();
+    expire_check(cache).await;
+    // The status answer from before the file changed must not vouch for it.
+    sends(&reporter, &mut budget, 180).await;
+    status_only(cache, Some(status_with(1, &verified(OLD)))).await;
+    sends(&reporter, &mut budget, 150).await;
 }
 
 #[tokio::test]
