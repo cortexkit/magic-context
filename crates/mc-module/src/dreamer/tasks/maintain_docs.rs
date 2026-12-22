@@ -262,7 +262,7 @@ impl DocsPlan {
 }
 
 /// The task kind. It keeps why each project's last planning sent nothing
-/// until the engine records it ([`Task::skip_reason`]): one owner runs one
+/// until the engine records it ([`Task::without_batch`]): one owner runs one
 /// task at a time, so a project's entry is its own run's.
 #[derive(Default)]
 pub(crate) struct MaintainDocs {
