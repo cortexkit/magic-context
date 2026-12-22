@@ -24,9 +24,7 @@ mod budget;
 mod catalog;
 #[cfg(test)]
 pub(crate) mod tests;
-pub(crate) use budget::{
-    malformed_card, Retrieval, Route as BudgetRoute, RouteFailure, NOTICE, SKIPPED,
-};
+pub(crate) use budget::{too_old, Retrieval, Route as BudgetRoute, RouteFailure, NOTICE, SKIPPED};
 pub(crate) use catalog::{
     ReadFailure as CatalogReadFailure, Route as CatalogRoute, MODULE as CATALOG_MODULE,
 };

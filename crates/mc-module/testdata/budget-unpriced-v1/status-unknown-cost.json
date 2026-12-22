@@ -1,0 +1,43 @@
+{
+  "reply": {
+    "result": {
+      "alfonso": {},
+      "alfonso_default": {},
+      "at_limit": "refuse",
+      "computers": [],
+      "media": [],
+      "mirror_lag_ms": 0,
+      "overall": {
+        "day": {
+          "by_computer": {},
+          "estimated_nanos": 0,
+          "held_nanos": 0,
+          "limit_nanos": 5000000000,
+          "priced_nanos": 0,
+          "reached": false,
+          "resets_at_ms": 1767398400000
+        },
+        "month": {
+          "by_computer": {},
+          "estimated_nanos": 0,
+          "held_nanos": 0,
+          "priced_nanos": 0,
+          "reached": false,
+          "resets_at_ms": 1769904000000
+        }
+      },
+      "project": {},
+      "sign_in": {},
+      "status_revision": 1767342660000,
+      "synced_at_ms": null,
+      "time_zone": "UTC",
+      "unknown_cost_requests": 1,
+      "unresolved_unmatched_metered_calls": 0,
+      "when_unreachable": "keep_going"
+    }
+  },
+  "request": {
+    "method": "spend.limits.status",
+    "params": {}
+  }
+}

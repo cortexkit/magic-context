@@ -1,0 +1,19 @@
+{
+  "reply": {
+    "code": "malformed",
+    "detail": {
+      "field": "hold_id"
+    },
+    "message": "Malformed budget request"
+  },
+  "request": {
+    "method": "budget.verdict",
+    "params": {
+      "hold_id": "example-hold",
+      "kind": "embedding",
+      "project_id": "pj-example",
+      "request_id": "example-invalid"
+    }
+  },
+  "spender_principal": "example-spender"
+}

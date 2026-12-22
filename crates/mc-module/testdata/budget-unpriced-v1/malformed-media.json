@@ -1,0 +1,25 @@
+{
+  "reply": {
+    "code": "malformed",
+    "detail": {
+      "field": "media"
+    },
+    "message": "Malformed budget request"
+  },
+  "request": {
+    "method": "budget.verdict",
+    "params": {
+      "kind": "media",
+      "media": {
+        "kind": "speech",
+        "model": "example-model",
+        "output": "one greeting",
+        "provider": "example-provider",
+        "use": "stack"
+      },
+      "project_id": "pj-example",
+      "request_id": "example-invalid"
+    }
+  },
+  "spender_principal": "example-spender"
+}

@@ -1,0 +1,24 @@
+{
+  "reply": {
+    "result": {
+      "card_id": "example-card",
+      "decision": "pending",
+      "limit": {
+        "limit_nanos": 5000000000,
+        "period": "day",
+        "resets_at_ms": 1767398400000,
+        "scope": "overall",
+        "spent_nanos": 5000000000
+      }
+    }
+  },
+  "request": {
+    "method": "budget.verdict",
+    "params": {
+      "kind": "embedding",
+      "project_id": "pj-example",
+      "request_id": "example-lookup"
+    }
+  },
+  "spender_principal": "example-spender"
+}

@@ -1,0 +1,18 @@
+{
+  "reply": {
+    "result": {
+      "decision": "allow",
+      "hold_expires_at_ms": 1767342600000,
+      "hold_id": "example-hold"
+    }
+  },
+  "request": {
+    "method": "budget.verdict",
+    "params": {
+      "kind": "embedding",
+      "project_id": "pj-example",
+      "request_id": "example-lookup"
+    }
+  },
+  "spender_principal": "example-spender"
+}
