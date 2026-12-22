@@ -36,6 +36,7 @@ const TOOL_BYTES_SHA256 = {
 		["1.9.0", "530a052dd9a562dd31d5f3c50dd1d2755844bfa530bb5dcbbefb2bf2c7dfddf7"],
 		["1.9.1", "530a052dd9a562dd31d5f3c50dd1d2755844bfa530bb5dcbbefb2bf2c7dfddf7"],
 		["1.10.0", "530a052dd9a562dd31d5f3c50dd1d2755844bfa530bb5dcbbefb2bf2c7dfddf7"],
+		["1.11.0", "530a052dd9a562dd31d5f3c50dd1d2755844bfa530bb5dcbbefb2bf2c7dfddf7"],
 	]),
 } as const;
 
