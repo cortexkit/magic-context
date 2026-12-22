@@ -2,21 +2,12 @@ use super::generated_tests::{Generated, HARNESS, SAVED, UNSAVED};
 use super::{json, Reader};
 use crate::config::{Config, Loader};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-type Timings = BTreeMap<&'static str, Vec<Duration>>;
 thread_local! {
-    static TIMINGS: RefCell<Option<Timings>> = const { RefCell::new(None) };
     static KNOWN_TABLES: RefCell<Option<Vec<(String, Duration)>>> = const { RefCell::new(None) };
-}
-
-pub(super) struct Span(Option<(&'static str, Instant)>);
-
-pub(super) fn span(name: &'static str) -> Span {
-    Span(TIMINGS.with_borrow(|timings| timings.as_ref().map(|_| (name, Instant::now()))))
 }
 
 pub(super) fn known_table(name: &str, started: Instant) {
@@ -85,7 +76,6 @@ fn live_timing() {
                 }
                 let request =
                     serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
-                begin();
                 begin_known_tables();
                 let start = Instant::now();
                 let reply = reader.read(&request);
@@ -95,9 +85,6 @@ fn live_timing() {
                     "chat {} pass {pass}: {method} newest={variant:?}: {status}, {total:.3} ms",
                     chat + 1
                 );
-                for (stage, duration) in finish() {
-                    println!("  {stage:<42} {:9.3} ms", duration.as_secs_f64() * 1000.0);
-                }
                 let mut tables = finish_known_tables();
                 tables.sort_unstable_by_key(|(_, elapsed)| std::cmp::Reverse(*elapsed));
                 for (table, elapsed) in tables.into_iter().take(3) {
@@ -107,33 +94,6 @@ fn live_timing() {
                     );
                 }
             }
-        }
-    }
-}
-
-fn begin() {
-    TIMINGS.with_borrow_mut(|timings| *timings = Some(Timings::new()));
-}
-
-fn finish() -> impl Iterator<Item = (&'static str, Duration)> {
-    TIMINGS
-        .with_borrow_mut(|timings| timings.take().unwrap())
-        .into_iter()
-        .map(|(stage, durations)| (stage, durations.into_iter().sum()))
-}
-
-impl Drop for Span {
-    fn drop(&mut self) {
-        if let Some((name, start)) = self.0 {
-            let elapsed = start.elapsed();
-            TIMINGS.with_borrow_mut(|timings| {
-                timings
-                    .as_mut()
-                    .unwrap()
-                    .entry(name)
-                    .or_default()
-                    .push(elapsed);
-            });
         }
     }
 }
@@ -187,21 +147,17 @@ fn generated_context_read_cost() {
         };
         let count = answer[field].as_array().unwrap().len();
         assert!(count > 0);
-        let mut timings = Timings::new();
-        for _ in 0..5 {
-            begin();
-            std::hint::black_box(run());
-            for (stage, duration) in finish() {
-                timings.entry(stage).or_default().push(duration);
-            }
-        }
-        println!("{name} ({count} items): first {first:.3} ms, median of 5 warmed reads");
-        for (stage, mut durations) in timings {
-            durations.sort_unstable();
-            println!(
-                "  {stage:<42} {:9.3} ms",
-                durations[durations.len() / 2].as_secs_f64() * 1000.0
-            );
-        }
+        let mut durations: Vec<Duration> = (0..5)
+            .map(|_| {
+                let start = Instant::now();
+                std::hint::black_box(run());
+                start.elapsed()
+            })
+            .collect();
+        durations.sort_unstable();
+        println!(
+            "{name} ({count} items): first {first:.3} ms, median of 5 warmed reads {:.3} ms",
+            durations[2].as_secs_f64() * 1000.0
+        );
     }
 }
