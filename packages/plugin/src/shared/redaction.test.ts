@@ -397,6 +397,17 @@ describe("long runs of one character (issue 1111)", () => {
         );
     });
 
+    test.each([
+        ["a-", 20_000],
+        ["key-", 10_000],
+        ["key", 20_000],
+        ["a.", 20_000],
+    ])("%s repeated comes back unchanged, also after a quote", (part, count) => {
+        for (const text of [part.repeat(count), `"${part.repeat(count)}`]) {
+            expect(redactSecretText(text)).toBe(text);
+        }
+    });
+
     test("an unclosed quoted value with 40,000 line breaks comes back", () => {
         const text = `"key":"${"\n".repeat(40_000)}`;
         expect(redactSecretText(text)).toBe(text);

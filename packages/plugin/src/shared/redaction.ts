@@ -317,7 +317,7 @@ const SECRET_TEXT_PATTERNS: SecretTextPattern[] = [
     },
     {
         // Credentials embedded in a URL: scheme://user:password@host.
-        pattern: /\b([a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:)([^\s/@]+)(@)/gi,
+        pattern: /\b([a-z][a-z0-9+.-]{0,63}:\/\/[^\s/:@]+:)([^\s/@]+)(@)/gi,
         replacement: (_full: string, prefix: string, _password: string, at: string) =>
             `${prefix}<REDACTED:password>${at}`,
     },
@@ -331,7 +331,7 @@ const SECRET_TEXT_PATTERNS: SecretTextPattern[] = [
         // else opens a string on a later line, so the value was cut off and the next
         // rules handle it. The end is checked first, so a long value is scanned once.
         pattern:
-            /(["'])([^"']*(?:key|token|secret|password|auth|bearer|credential)[^"']*)\1(\s*:\s*)(["'])(?=[^"'\r\n]*[\r\n])(?=(?:\\[\s\S]|[^"'\\])*\4(?:[\s,;.!?)}\]]|$))((?:\\[\s\S]|[^"'\\])*)\4/gi,
+            /(["'])(?=[^"']*(?:key|token|secret|password|auth|bearer|credential))([^"']*)\1(\s*:\s*)(["'])(?=[^"'\r\n]*[\r\n])(?=(?:\\[\s\S]|[^"'\\])*\4(?:[\s,;.!?)}\]]|$))((?:\\[\s\S]|[^"'\\])*)\4/gi,
         replacement: (
             full: string,
             quote: string,
@@ -360,7 +360,7 @@ const SECRET_TEXT_PATTERNS: SecretTextPattern[] = [
         // inside it, so the object is left intact. Only `{"` and `{}` count as an
         // object; any other brace-led value (`password={hunter2}`) is redacted.
         pattern:
-            /\b([A-Za-z0-9_.-]*(?:key|token|secret|password|auth|bearer|credential)[A-Za-z0-9_.-]*)\s*=\s*(?!\{\s*["}]|\\")([^\s'"`]+)/gi,
+            /(?=[A-Za-z0-9_])(?<![A-Za-z0-9_][.-]*)(?=[A-Za-z0-9_.-]*(?:key|token|secret|password|auth|bearer|credential))([A-Za-z0-9_][A-Za-z0-9_.-]*)\s*=\s*(?!\{\s*["}]|\\")([^\s'"`]+)/gi,
         replacement: (full: string, key: string, value: string) => {
             const delimiters = value.match(TRAILING_VALUE_DELIMITERS)?.[0] ?? "";
             const core = value.slice(0, value.length - delimiters.length);
