@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { appendCompartments } from "@magic-context/core/features/magic-context/compartment-storage";
 import {
 	getOrCreateSessionMeta,
 	updateSessionMeta,
@@ -9,6 +10,7 @@ import { recordOverflowDetected } from "@magic-context/core/features/magic-conte
 import { getTagsBySession } from "@magic-context/core/features/magic-context/storage-tags";
 import { createTagger } from "@magic-context/core/features/magic-context/tagger";
 import { preloadTokenizer } from "@magic-context/core/hooks/magic-context/read-session-formatting";
+import { recordUsageRefusal } from "@magic-context/core/hooks/magic-context/transform-context-state";
 import {
 	_resetHarnessForTesting,
 	setHarness,
@@ -21,6 +23,7 @@ import {
 	clearContextHandlerSession,
 	registerPiContextHandler,
 } from "./context-handler";
+import { lastPiProviderReading } from "./pi-proven-floor";
 import {
 	assistantMessage,
 	createFakePi,
@@ -126,13 +129,28 @@ async function openSession(
 		...step(1, options.reading),
 	];
 	let requestModel = model;
+	let compacted = false;
 	const pass = async () => {
 		const input = structuredClone(messages);
 		const ids = input.map((_, i) => `entry-${i}`);
 		const ctx = fakeContext(sessionId, dir, ids, input);
-		const branch = ctx.sessionManager
-			.getBranch()
-			.map((entry, i) => ({ ...entry, parentId: i ? ids[i - 1]! : null }));
+		const branch: Array<{ id: string; parentId: string | null }> =
+			ctx.sessionManager
+				.getBranch()
+				.map((entry, i) => ({ ...entry, parentId: i ? ids[i - 1]! : null }));
+		if (compacted) {
+			// Pi wrote a compaction after the last reply and keeps every message.
+			const at = branch.length - 1;
+			branch.splice(at, 0, {
+				type: "compaction",
+				id: "compaction-1",
+				parentId: ids[at - 1]!,
+				summary: "Earlier work.",
+				firstKeptEntryId: ids[0]!,
+				tokensBefore: 57_500,
+			} as never);
+			branch[at + 1]!.parentId = "compaction-1";
+		}
 		const live = options.live ?? 10_000;
 		const lines: string[] = [];
 		const spy = spyOn(logger, "sessionLog").mockImplementation(
@@ -183,6 +201,31 @@ async function openSession(
 				`${model.provider}/${model.id}`,
 				counts.latest(sessionId),
 				tokens,
+			),
+		/** Overflow recovery is armed, as after a refusal whose size is not known. */
+		refuseUnmeasured: () =>
+			recordOverflowDetected(
+				db,
+				sessionId,
+				undefined,
+				`${model.provider}/${model.id}`,
+				"provider_overflow",
+			),
+		/** Pi compacts the session, and the person sends the next message. */
+		compact: () => {
+			compacted = true;
+			messages.push(userMessage("Continue.", 100 + messages.length));
+		},
+		/** A reply from another model, to a much smaller request. */
+		replyFrom: (id: string) =>
+			messages.push(
+				assistantMessage("Done.", 100 + messages.length, {
+					provider: model.provider,
+					model: id,
+					api: model.api,
+					stopReason: "stop",
+					usage: { input: 12_000, output: 1 },
+				} as never),
 			),
 		say: (text: string) =>
 			messages.push(userMessage(text, 100 + messages.length)),
@@ -244,13 +287,7 @@ describe.each([
 			const s = await openSession(harness, { systemWords });
 			await s.pass();
 			s.refuse(USABLE + 200);
-			recordOverflowDetected(
-				s.db,
-				s.sessionId,
-				undefined,
-				`${model.provider}/${model.id}`,
-				"provider_overflow",
-			);
+			s.refuseUnmeasured();
 			s.say("Continue.");
 			let finish!: () => void;
 			const restore = __test.setInFlightHistorianForTests(
@@ -290,6 +327,59 @@ describe.each([
 		}
 	});
 
+	test("a reading from before another model's reply proves nothing", async () => {
+		const s = await openSession(harness, { reading: 57_500, live: 58_500 });
+		s.replyFrom("claude-fable-5-3");
+		s.say("Continue.");
+		// The first pass sees the switch back; the second only sees the replies.
+		for (let n = 0; n < 2; n++) {
+			const { planner } = await s.pass();
+			expect(planner).toContain("already exceeds ceiling");
+			expect(planner).not.toContain("drop at the window");
+		}
+		expect(s.dropped()).toBe(0);
+	});
+
+	test("a reading from before a switch to another model and back proves nothing", async () => {
+		const s = await openSession(harness, { reading: 57_500, live: 58_500 });
+		s.switchModel("claude-fable-5-3");
+		await s.pass();
+		s.switchModel(model.id);
+		const { planner } = await s.pass();
+		expect(planner).toContain("already exceeds ceiling");
+		expect(planner).not.toContain("drop at the window");
+		expect(s.dropped()).toBe(0);
+	});
+
+	test("a reading from before a refused turn and a newer summary proves nothing", async () => {
+		const s = await openSession(harness, {
+			reading: 57_500,
+			live: 58_500,
+			systemWords: 49_500,
+		});
+		s.refuseUnmeasured();
+		recordUsageRefusal(s.db, s.sessionId, Date.now() - 2_000);
+		appendCompartments(s.db, s.sessionId, [
+			{
+				sequence: 0,
+				startMessage: 1,
+				endMessage: 1,
+				startMessageId: "entry-0",
+				endMessageId: "entry-0",
+				title: "Start",
+				content: "The build is investigated.",
+				p1: "The build is investigated.",
+				p2: "The build is investigated.",
+				p3: "Build investigated.",
+				p4: "Build.",
+			},
+		]);
+		const { planner } = await s.pass();
+		expect(planner).toContain("already exceeds ceiling");
+		expect(planner).not.toContain("drop at the window");
+		expect(s.dropped()).toBe(0);
+	});
+
 	test("a refusal on one model does not count after a switch to another", async () => {
 		const s = await openSession(harness);
 		await s.pass();
@@ -299,5 +389,47 @@ describe.each([
 		const { planner } = await s.pass();
 		expect(planner).not.toContain("drop at the window");
 		expect(s.dropped()).toBe(0);
+	});
+});
+
+test("pi: a reading from before a compaction proves nothing", async () => {
+	// Oh My Pi has no count for a pass after a compaction, so its planner does
+	// not run there.
+	const s = await openSession("pi", {
+		reading: 57_500,
+		live: 58_500,
+		systemWords: 22_000,
+	});
+	s.refuseUnmeasured();
+	s.compact();
+	const { planner } = await s.pass();
+	expect(planner).toContain("already exceeds ceiling");
+	expect(planner).not.toContain("drop at the window");
+	expect(s.dropped()).toBe(0);
+});
+
+describe("lastPiProviderReading", () => {
+	const reply = (input: number, id = model.id, stopReason = "stop") => ({
+		type: "message",
+		message: assistantMessage("Done.", 1, {
+			provider: model.provider,
+			model: id,
+			stopReason,
+			usage: { input, output: 1 },
+		} as never),
+	});
+	const compaction = { type: "compaction", summary: "Earlier work." };
+	const read = (...entries: unknown[]) =>
+		lastPiProviderReading(entries, `${model.provider}/${model.id}`, USABLE);
+
+	test("is the newest accepted reply's own count", () => {
+		expect(read(reply(10_000), reply(20_000))).toBe(20_000);
+		expect(read(reply(10_000), reply(0, model.id, "error"))).toBe(10_000);
+	});
+
+	test("is unknown once a compaction or another model's reply is newer", () => {
+		expect(read(reply(20_000), compaction)).toBeUndefined();
+		expect(read(compaction, reply(20_000))).toBe(20_000);
+		expect(read(reply(20_000), reply(5_000, "other-model"))).toBeUndefined();
 	});
 });

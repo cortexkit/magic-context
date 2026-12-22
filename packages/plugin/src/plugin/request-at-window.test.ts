@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { appendCompartments } from "../features/magic-context/compartment-storage";
 import { runMigrations } from "../features/magic-context/migrations";
 import { createScheduler } from "../features/magic-context/scheduler";
 import { getTagsBySession } from "../features/magic-context/storage";
@@ -14,6 +15,7 @@ import {
 import { preloadTokenizer } from "../hooks/magic-context/read-session-formatting";
 import type { MessageLike } from "../hooks/magic-context/tag-messages";
 import { createTransform, type TransformDeps } from "../hooks/magic-context/transform";
+import { recordUsageRefusal } from "../hooks/magic-context/transform-context-state";
 import * as logger from "../shared/logger";
 import { clearModelsDevCache, refreshModelLimitsFromApi } from "../shared/models-dev-cache";
 import { createTestTempDirFromPath } from "../shared/test-temp-dir";
@@ -42,7 +44,7 @@ afterEach(() => {
     clearModelsDevCache();
 });
 
-async function openSession(options: { system?: string } = {}) {
+async function openSession(options: { system?: string; subagent?: boolean } = {}) {
     await preloadTokenizer();
     const dir = createTestTempDirFromPath(join(tmpdir(), "request-at-window-"));
     const db = openDatabase(join(dir, "context.db"))!;
@@ -69,7 +71,7 @@ async function openSession(options: { system?: string } = {}) {
     const sessionId = "at-window";
     getOrCreateSessionMeta(db, sessionId);
     updateSessionMeta(db, sessionId, {
-        isSubagent: true,
+        isSubagent: options.subagent !== false,
         systemPromptTokens: Math.round(system.length / 4),
     });
     let modelID = MODEL;
@@ -171,19 +173,19 @@ async function openSession(options: { system?: string } = {}) {
                 (tag) => tag.type === "tool" && tag.status === "dropped",
             ).length,
         /** The provider accepted the last request and reported this input. */
-        reading(inputTokens: number, model = MODEL) {
+        reading(inputTokens: number, model = MODEL, at = Date.now()) {
             const percentage = (inputTokens / WINDOW) * 100;
             updateSessionMeta(db, sessionId, {
                 lastContextPercentage: percentage,
                 lastInputTokens: inputTokens,
                 lastUsageContextLimit: WINDOW,
                 lastObservedModelKey: `${PROVIDER}/${model}`,
-                lastResponseTime: Date.now(),
+                lastResponseTime: at,
             });
             contextUsageMap.set(sessionId, {
                 usage: { inputTokens, percentage },
                 hasUsageTokens: true,
-                updatedAt: Date.now(),
+                updatedAt: at,
             });
         },
         /** The provider refused the last request for its size. */
@@ -277,6 +279,34 @@ describe("OpenCode 1: a request at the window whose fixed part is above the ceil
         s.reading(58_000, OTHER_MODEL);
         const { planner } = await s.pass();
         expect(planner.join("\n")).toContain("already exceeds ceiling");
+        expect(s.dropped()).toBe(0);
+    });
+
+    test("a reading from before a refused turn and a newer summary proves nothing", async () => {
+        const s = await openSession({ subagent: false });
+        const now = Date.now();
+        s.reading(58_000, MODEL, now - 3_000);
+        // The turn was refused, but the refused request could not be measured, and
+        // a summary has replaced part of the history the reading described.
+        recordUsageRefusal(s.db, s.sessionId, now - 2_000);
+        appendCompartments(s.db, s.sessionId, [
+            {
+                sequence: 0,
+                startMessage: 1,
+                endMessage: 1,
+                startMessageId: "user-1",
+                endMessageId: "user-1",
+                title: "Start",
+                content: "The build is investigated.",
+                p1: "The build is investigated.",
+                p2: "The build is investigated.",
+                p3: "Build investigated.",
+                p4: "Build.",
+            },
+        ]);
+        const { planner } = await s.pass();
+        expect(planner.join("\n")).toContain("already exceeds ceiling");
+        expect(planner.join("\n")).not.toContain("drop at the window");
         expect(s.dropped()).toBe(0);
     });
 

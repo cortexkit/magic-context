@@ -545,7 +545,7 @@ function planWallDrop(
     for (const tag of candidates) reclaimed += estimateEmergencyDropReclaimTokens(tag);
     let servedTokens = request.servedTokens;
     for (const tag of input.floorTags) {
-        if (tag.sinceRefusal && tag.status === "active")
+        if (tag.sinceRefusal)
             servedTokens += tag.servedTokens ?? estimateEmergencyDropReclaimTokens(tag);
     }
     const afterDrop = Math.round(servedTokens - reclaimed);

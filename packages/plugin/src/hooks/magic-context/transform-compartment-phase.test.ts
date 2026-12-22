@@ -662,6 +662,53 @@ describe("runCompartmentPhase - 95% emergency notification idempotency", () => {
         }
     });
 
+    it("does not put off a join that already timed out", async () => {
+        const sessionId = "ses-put-off-exhausted-join";
+        let finish!: () => void;
+        const run = registerActiveCompartmentRun(
+            sessionId,
+            new Promise<void>((resolve) => {
+                finish = resolve;
+            }),
+        );
+        const pass = () =>
+            runCompartmentPhase({
+                canRunCompartments: true,
+                fullFeatureMode: true,
+                sessionMeta: { compartmentInProgress: true },
+                contextUsage: { percentage: 97 },
+                boundaryContextLimit: 100_000,
+                boundaryExecuteThresholdPercentage: 65,
+                boundaryUsage: { percentage: 97, inputTokens: 97_000 },
+                boundaryUsageSource: "live",
+                db: openDatabase(),
+                sessionId,
+                resolvedSessionId: sessionId,
+                historianChunkTokens: 25_000,
+                compartmentDirectory: "/tmp",
+                messages: [],
+                coveredInstructions: [],
+                pendingCompartmentInjection: null,
+                deferredHistoryRefreshSessions: new Set(),
+                deferJoin: true,
+            });
+        try {
+            const first = await pass();
+            expect(first.deferredJoin).toBe(run);
+            expect(first.historianJoinTimedOut).toBe(false);
+            // An earlier pass has used up this run's wait. There is none left to
+            // put off, so the pass must not be prepared a second time for it.
+            run.inlineJoinTimedOutBudgetMs = 60_000;
+            const second = await pass();
+            expect(second.deferredJoin).toBeUndefined();
+            expect(second.historianJoinTimedOut).toBe(true);
+            expect(second.historianJoinedRun).toBe(run);
+        } finally {
+            finish();
+            await run.promise;
+        }
+    });
+
     it("proceeds only when post-timeout emergency reclaim proves the wire fits", () => {
         const now = new Date(2026, 10, 15, 15, 51, 22).getTime();
         const failures = {

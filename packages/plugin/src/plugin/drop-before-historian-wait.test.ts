@@ -99,6 +99,8 @@ interface Options {
     /** Size of the first prompt, which no drop can remove. */
     promptTokens?: number;
     historianRunnable?: boolean;
+    /** A stored summary whose last message the host no longer has. */
+    lostBoundary?: boolean;
     /** Historian runs that publish a summary; later ones find nothing. */
     publishing?: number;
 }
@@ -324,6 +326,22 @@ async function openSession(options: Options = {}) {
             updatedAt: Date.now(),
         });
     };
+    if (options.lostBoundary)
+        appendCompartments(db, SESSION, [
+            {
+                sequence: 0,
+                startMessage: 1,
+                endMessage: 2,
+                startMessageId: "m0",
+                endMessageId: "deleted-by-the-host",
+                title: "Lost boundary",
+                content: "The first step was run.",
+                p1: "The first step was run.",
+                p2: "The first step was run.",
+                p3: "First step run.",
+                p4: "First step.",
+            },
+        ]);
     // The request the provider will refuse goes out on a stale low reading, as
     // after one long turn of tool calls.
     expect((await start()).first).toBe("sent");
@@ -463,6 +481,38 @@ describe("OpenCode 1: the first message after a provider size refusal", () => {
         }
     });
 
+    test("starts the second attempt from the host's messages, not from the ones it already edited", async () => {
+        // The first attempt takes dropped tool calls out of their messages, which
+        // moves the text after them from part 1 to part 0. Prepared from those
+        // messages, the text would be saved under the wrong part, and the drops
+        // the summary queues for it would find nothing.
+        const s = await openSession({ promptTokens: 36_000, outputs: 6 });
+        try {
+            s.refuse();
+            const pass = await s.start();
+            expect(pass.first).toBe("waiting");
+            expect(s.dropped()).toBeGreaterThan(0);
+            expect(await pass.finish()).toBe("sent");
+            const replies = getTagsBySession(s.db, SESSION).filter(
+                (tag) => tag.type === "message" && /^m(1|3|5|7|9|11):/.test(tag.messageId ?? ""),
+            );
+            expect(replies.map((tag) => tag.messageId)).toEqual(
+                [1, 3, 5, 7, 9, 11].map((n) => `m${n}:p1`),
+            );
+            // The summary covers the first two steps.
+            expect(replies.map((tag) => tag.status)).toEqual([
+                "dropped",
+                "dropped",
+                "active",
+                "active",
+                "active",
+                "active",
+            ]);
+        } finally {
+            s.historian.mockRestore();
+        }
+    });
+
     test("counts a run that ended while the drop was tried, instead of starting another", async () => {
         let phase: { mockRestore(): void } | undefined;
         const s = await openSession({ promptTokens: 36_000 });
@@ -512,6 +562,64 @@ describe("OpenCode 1: the first message after a provider size refusal", () => {
             expect(pass.log()).toContain("drop at the window: all 10 tags");
             expect(s.notices).toEqual([]);
             expect(pass.served()).toContain("## 1-4 · Early steps");
+        } finally {
+            s.historian.mockRestore();
+        }
+    });
+
+    test("counts a message sent after the refusal once when it tries again after the wait", async () => {
+        // About 47,000 fixed tokens and a 7,500-token message: together they fit
+        // once the summary has replaced the 21,000-token prompt, but not if the
+        // message were counted twice.
+        const s = await openSession({
+            systemTokens: 31_300,
+            promptTokens: 13_500,
+            outputs: 5,
+            publishing: 1,
+        });
+        try {
+            s.refuse(words(4_800));
+            const pass = await s.start();
+            expect(pass.first).toBe("waiting");
+            // The first attempt ended with a complete count, which includes it.
+            expect(pass.log()).toMatch(/drop alone is not enough .*trusted=true/);
+            expect(s.dropped()).toBe(0);
+            expect(await pass.finish()).toBe("sent");
+            expect(pass.log()).toContain("drop at the window: all 3 tags");
+        } finally {
+            s.historian.mockRestore();
+        }
+    });
+
+    test("does not drop more after the wait for tokens the first attempt already won", async () => {
+        const s = await openSession({ outputs: 6, publishing: 0 });
+        try {
+            s.refuse();
+            // Without a complete count the second attempt starts from the refused size.
+            __resetToolDefinitionMeasurements();
+            const pass = await s.start();
+            expect(pass.first).toBe("waiting");
+            expect(pass.log()).toMatch(/drop alone is not enough .*trusted=false/);
+            expect(s.dropped()).toBe(5);
+            await pass.finish();
+            expect(s.dropped()).toBe(5);
+        } finally {
+            s.historian.mockRestore();
+        }
+    });
+
+    test("waits when the history could not be cut at its boundary, although the request fits", async () => {
+        // Sent now, it would carry the summary and the messages it covers. The
+        // run the pass waits for can publish a boundary the host still has. The
+        // refused request was under the window by the local count, so it was sent.
+        const s = await openSession({ lostBoundary: true, outputs: 6 });
+        try {
+            s.refuse();
+            const pass = await s.start();
+            expect(pass.log()).toMatch(/emergencyReclaimed=[1-9]/);
+            expect(pass.first).toBe("waiting");
+            expect(await pass.finish()).toBe("sent");
+            expect(s.runs()).toBe(1);
         } finally {
             s.historian.mockRestore();
         }
