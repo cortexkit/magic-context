@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
-use crate::storage_name::{storage_of, StorageName};
+use crate::storage_name::{rows_through, storage_of, StorageName};
 
 mod cache;
 mod cache_why;
@@ -1147,7 +1147,7 @@ impl Replica {
         for (time, (mid, ordinal)) in times.iter_mut().zip(summary.boundaries()) {
             *time = messages.get(mid).map(|message| message.at_ms)
             .or_else(|| self.store.as_ref().and_then(|conn| conn.query_row("SELECT at_ms FROM app_read_message_index WHERE runner=?1 AND harness=?2 AND session=?3 AND message_id=?4",params![key.runner,key.harness,key.session,mid], |row| crate::store::read_unsigned(row, 0)).ok()))
-            .or_else(|| self.stored(key).and_then(|(conn, name)| conn.query_row("SELECT map.message_time_ms FROM message_fts_rowid_map map JOIN message_history_source src USING(session_id,message_ordinal) WHERE map.session_id=?1 AND src.harness=?2 AND src.message_id=?3 AND map.message_ordinal=?4", params![name.id(),name.harness(),mid,(ordinal >= 0).then_some(ordinal)], |row| crate::store::read_optional_unsigned(row, 0)).ok().flatten()));
+            .or_else(|| self.stored(key).and_then(|(conn, name)| conn.query_row("SELECT map.message_time_ms FROM message_fts_rowid_map map JOIN message_history_source src USING(session_id,message_ordinal) WHERE map.session_id=?1 AND src.harness=?2 AND src.message_id=?3 AND map.message_ordinal=?4 AND map.message_ordinal<=?5", params![name.id(),name.harness(),mid,(ordinal >= 0).then_some(ordinal),rows_through(conn, &name).ok()?], |row| crate::store::read_optional_unsigned(row, 0)).ok().flatten()));
         }
         times
     }
@@ -1534,7 +1534,7 @@ impl Replica {
                 let (ordinals, messages): (Vec<u64>, Vec<Value>) = ids.iter().map(|mid| {
                     let ordinal = if snapshot.messages.contains_key(mid) { None } else {
                         self.store.as_ref().and_then(|conn| conn.query_row("SELECT ordinal FROM app_read_message_index WHERE runner=?1 AND harness=?2 AND session=?3 AND message_id=?4",params![key.runner,key.harness,key.session,mid], |row| crate::store::read_unsigned(row, 0)).ok())
-                            .or_else(|| self.stored(&key).and_then(|(conn, name)| conn.query_row("SELECT message_ordinal FROM message_history_source WHERE session_id=?1 AND harness=?2 AND message_id=?3", params![name.id(),name.harness(),mid], |row| crate::store::read_unsigned(row, 0)).ok()))
+                            .or_else(|| self.stored(&key).and_then(|(conn, name)| conn.query_row("SELECT message_ordinal FROM message_history_source WHERE session_id=?1 AND harness=?2 AND message_id=?3 AND message_ordinal<=?4", params![name.id(),name.harness(),mid,rows_through(conn, &name).ok()?], |row| crate::store::read_unsigned(row, 0)).ok()))
                     };
                     states::message_state(snapshot, mid, ordinal)
                 }).unzip();

@@ -5,8 +5,6 @@ pub(crate) const PHASE: &str = "renumber/message_history_fts";
 pub(crate) const REKEY: &str =
     "UPDATE message_history_fts SET session_id=?1, message_ordinal=?2, message_id=?3
                      WHERE rowid=?4 AND session_id=?5 AND message_id=?6 AND message_ordinal=?7";
-pub(crate) const REKEY_CLOSED: &str =
-    "UPDATE message_history_fts SET session_id=?1 WHERE rowid=?2 AND session_id=?3 AND message_ordinal=?4 AND message_id=?5";
 pub(crate) const REKEY_CONTENT: &str =
     "UPDATE message_history_fts SET session_id=?1,message_ordinal=?2,message_id=?3,content=?4
                      WHERE rowid=?5 AND session_id=?6 AND message_id=?7 AND message_ordinal=?8";
@@ -75,12 +73,6 @@ pub(super) fn replay_body_bytes(
         original_sql
     };
     let invalid = || "move_progress_invalid: expected a keyed FTS statement".to_owned();
-    if sql == REKEY_CLOSED {
-        let id = args.get(1).and_then(Value::as_i64).ok_or_else(invalid)?;
-        return body_bytes(conn, id)
-            .map(Some)
-            .map_err(|error| error.to_string());
-    }
     let identity = match sql {
         REKEY => args.get(3..7),
         REKEY_CONTENT => args.get(4..8),

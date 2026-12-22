@@ -18,7 +18,7 @@ use cortexkit_role_compaction::read::{Entry, Role};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::spoken::{self, Format};
-use crate::storage_name::{storage_of, StorageId, StorageName};
+use crate::storage_name::{rows_through, rows_through_id, storage_of, StorageId, StorageName};
 
 use super::text::{
     contains_probe_verbatim, indexable_content, indexable_fragments, matched_snippet, preview,
@@ -1526,6 +1526,14 @@ impl Within<'_> {
     }
 }
 
+/// The cutoff that leaves out the rows the indexer has marked out of date
+/// ([`rows_through`]). Lowering the cutoff keeps the statement, and with it
+/// the query plan and the number of hits. When the mark can't be read, no row
+/// is known to be current.
+fn current_rows(through: rusqlite::Result<i64>) -> i64 {
+    through.unwrap_or(0)
+}
+
 /// Run one sanitized FTS query over the session's indexed messages up to
 /// the cutoff, best first, and return the rows of `page` (a limit and an
 /// offset) before [`Within::admits`] drops any. The cutoff applies before
@@ -1735,7 +1743,7 @@ fn app_rows(
 ) -> Vec<Row> {
     let within = Within {
         id,
-        cutoff: i64::MAX,
+        cutoff: current_rows(rows_through_id(conn, id)),
         dates: None,
         visible: None,
         reach,
@@ -1859,16 +1867,17 @@ pub fn count_live_matches(
     reach: &Reach,
 ) -> u64 {
     let fts = sanitize_fts_query(query.trim());
+    let through = current_rows(rows_through_id(conn, id));
     let eligible = Within {
         id,
-        cutoff,
+        cutoff: cutoff.min(through),
         dates,
         visible,
         reach,
         lab_role: None,
     };
     let everything = Within {
-        cutoff: i64::MAX,
+        cutoff: through,
         visible: None,
         ..eligible
     };
@@ -1956,6 +1965,7 @@ pub(super) fn search_at_with_role(
     if *reach == Reach::Nothing {
         return limits.iter().map(|_| Vec::new()).collect();
     }
+    let cutoff = cutoff.min(current_rows(rows_through(conn, name)));
     let within = Within {
         id: name.id(),
         cutoff,

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::chunk_embedding::{self, FtsRow, Window};
-use crate::storage_name::{storage_of, StorageId};
+use crate::storage_name::{rows_through, storage_of, StorageId};
 
 const SCAN_PAGE: i64 = 64;
 const VECTOR_BATCH: usize = 16;
@@ -78,6 +78,11 @@ fn source(conn: &Connection, id: i64) -> rusqlite::Result<Option<Source>> {
         let Some(name) = storage_of(conn, &source.harness, &source.session)? else {
             return Ok(None);
         };
+        // The indexer has marked rows of this summary out of date. Its vectors
+        // wait until it has read those messages again.
+        if source.end > rows_through(conn, &name)? {
+            return Ok(None);
+        }
         if !mapped(conn, name.id(), source.start, source.end)? {
             return Ok(None);
         }

@@ -193,6 +193,46 @@ pub(crate) fn ids_of_chat(conn: &Connection, session: &str) -> rusqlite::Result<
     Ok(ids)
 }
 
+/// The highest number at which a stored row is one of the chat's messages.
+///
+/// The indexer marks the number from which a chat's rows are out of date
+/// (`message_history_index.dirty_floor_ordinal`, 0 for none), then deletes
+/// the rows from there and reads the messages again. A harness switch sets
+/// the mark for the messages it wrote into the new harness, and until the
+/// indexer has removed the old rows their numbers and ids can belong to other
+/// messages. So whoever shows or dates messages by these rows takes none
+/// above this number.
+pub(crate) fn rows_through(conn: &Connection, name: &StorageName) -> rusqlite::Result<i64> {
+    let dirty: Option<i64> = conn
+        .prepare_cached(
+            "SELECT dirty_floor_ordinal FROM message_history_index WHERE session_id = ?1",
+        )?
+        .query_row([name.chat()], |row| row.get(0))
+        .optional()?;
+    Ok(dirty
+        .filter(|&dirty| dirty > 0)
+        .map_or(i64::MAX, |dirty| dirty - 1))
+}
+
+/// [`rows_through`] for a reader that knows only the stored id. Some of them
+/// also read stores that were never upgraded.
+pub(crate) fn rows_through_id(conn: &Connection, id: &StorageId) -> rusqlite::Result<i64> {
+    let current = if store_has_names(conn)? {
+        chat_stored_at(conn, id)?
+    } else {
+        None
+    };
+    let (harness, chat) = current.unwrap_or_else(|| (String::new(), id.0.clone()));
+    rows_through(
+        conn,
+        &StorageName {
+            id: id.clone(),
+            harness,
+            chat,
+        },
+    )
+}
+
 /// Whether the store has the mapping at all. Commands that read a store
 /// without upgrading it can meet an older one, where every chat is stored
 /// under its own name.

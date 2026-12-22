@@ -179,8 +179,9 @@ const NAMES_THE_TABLES: &[(&str, &str)] = &[
     ("move_batches/fts.rs", "the mover's plans of a chat stored under its own name"),
     ("move_in.rs", "the mover, on a chat stored under its own name"),
     ("move_in/runner.rs", "the mover, on a chat stored under its own name"),
-    ("move_in/runner/closed_plan.rs", "the mover, on a chat stored under its own name"),
+    ("move_in/runner/closed_plan.rs", "a move with closed history, by StorageName"),
     ("move_in/runner/snapshot.rs", "the mover, on a chat stored under its own name"),
+    ("move_in/runner/stored_rows.rs", "a move with closed history, by StorageName"),
     ("move_renumber.rs", "the mover, on a chat stored under its own name"),
     ("move_renumber/search_move.rs", "the mover, on a chat stored under its own name"),
 ];

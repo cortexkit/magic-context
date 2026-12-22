@@ -27,10 +27,9 @@ impl Rewrite<'_> {
     pub(super) fn translated_search(
         &self,
         (harness, session): (&str, &str),
-        mut rows: Vec<SearchRow>,
+        rows: Vec<SearchRow>,
         mapped: SearchMap,
     ) -> Step {
-        let closed_rows = self.rename_closed_search((harness, session), &mut rows)?;
         // Prefer the mapped FTS row for each source message. A leftover with
         // no mapped replacement is still that message's searchable text.
         let mut current = HashMap::<&str, &SearchRow>::new();
@@ -137,7 +136,7 @@ impl Rewrite<'_> {
                 )?;
             }
         }
-        self.stats.borrow_mut()["search_rows"] = (survivors.len() + closed_rows).into();
+        self.stats.borrow_mut()["search_rows"] = survivors.len().into();
 
         self.plan.phase("renumber/message_fts_rowid_map/delete");
         // Delete only the source session's maps. In particular a dangling
@@ -148,9 +147,6 @@ impl Rewrite<'_> {
             .query_map([self.session], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?
             .collect::<Result<_, _>>()?;
         for (id, fts_rowid, ordinal) in ids {
-            if self.numbering.closed_ordinal(ordinal) {
-                continue;
-            }
             // If the source's search indexer replaced a pointer, leave the
             // replacement reachable for the final old-session cleanup.
             self.plan.execute(
@@ -174,70 +170,56 @@ impl Rewrite<'_> {
         self.search_skips(Some((harness, session)))
     }
 
-    fn rename_closed_search(
-        &self,
-        (harness, session): (&str, &str),
-        rows: &mut Vec<SearchRow>,
-    ) -> Result<usize, Failure> {
-        let Some(border) = self.numbering.closed_through() else {
-            return Ok(0);
-        };
-        self.plan.phase(move_batches::FTS_PHASE);
-        let mut count = 0;
-        for row in rows
-            .iter()
-            .filter(|row| self.numbering.closed_ordinal(row.ordinal))
-        {
-            self.plan.execute_search(
-                move_batches::FTS_REKEY_CLOSED,
-                params![session, row.id, self.session, row.ordinal, row.mid],
-                row.body_bytes,
-            )?;
-            count += 1;
-        }
-        rows.retain(|row| !self.numbering.closed_ordinal(row.ordinal));
-        self.plan.phase("renumber/message_fts_rowid_map/closed");
-        let mut maps = self.conn.prepare(
-            "SELECT rowid,fts_rowid,message_ordinal,message_time_ms FROM message_fts_rowid_map
-             WHERE session_id=?1 AND message_ordinal BETWEEN 1 AND ?2 ORDER BY message_ordinal",
-        )?;
-        let maps = maps.query_map(params![self.session, border], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-            ))
-        })?;
-        for row in maps {
-            let (id, fts_rowid, ordinal, time) = row?;
-            self.plan.note_moved_time(ordinal, time);
-            self.plan.execute(
-                "UPDATE message_fts_rowid_map SET session_id=?1 WHERE rowid=?2 AND session_id=?3 AND fts_rowid=?4 AND message_ordinal=?5
-                 AND EXISTS (SELECT 1 FROM message_history_fts WHERE rowid=?4 AND session_id=?1 AND message_ordinal=?5)",
-                params![session, id, self.session, fts_rowid, ordinal],
-            )?;
-        }
-        self.plan.phase("renumber/message_history_source/closed");
+    /// A move with closed history changes none of these rows (the module
+    /// comment of `move_in/runner/stored_rows.rs` has the reason). It reads
+    /// the rows after the border, to refuse a list that is behind the index
+    /// and to date the summaries that end there, and moves the markers of
+    /// messages too large to index.
+    pub(super) fn closed_search(&self, border: i64) -> Step {
+        let stored = crate::move_in::source_name(self.conn, (self.harness, self.session), true)
+            .map_err(Failure)?;
+        let through = crate::storage_name::rows_through(self.conn, &stored)?;
+        let tail = params![stored.id(), stored.harness(), border, through];
         let mut sources = self.conn.prepare(
-            "SELECT rowid,message_ordinal,message_id FROM message_history_source
-             WHERE session_id=?1 AND harness=?2 AND message_ordinal BETWEEN 1 AND ?3 ORDER BY message_ordinal",
+            "SELECT message_ordinal FROM message_history_source
+              WHERE session_id=?1 AND harness=?2 AND message_ordinal>?3 AND message_ordinal<=?4",
         )?;
-        let sources = sources.query_map(params![self.session, self.harness, border], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in sources {
-            let (id, ordinal, mid) = row?;
-            self.plan.execute(
-                "UPDATE message_history_source SET session_id=?1,harness=?2 WHERE rowid=?3 AND session_id=?4 AND harness=?5 AND message_ordinal=?6 AND message_id=?7",
-                params![session, harness, id, self.session, self.harness, ordinal, mid],
-            )?;
+        let mut sources = sources.query(tail)?;
+        while let Some(row) = sources.next()? {
+            self.check_position("message_history_source", row.get(0)?)?;
         }
-        Ok(count)
+        let mut maps = self.conn.prepare(
+            "SELECT m.message_ordinal,m.fts_rowid,m.message_time_ms,s.message_id
+               FROM message_fts_rowid_map m LEFT JOIN message_history_source s
+                 ON s.session_id=m.session_id AND s.message_ordinal=m.message_ordinal AND s.harness=?2
+              WHERE m.session_id=?1 AND m.message_ordinal>?3 AND m.message_ordinal<=?4",
+        )?;
+        let mut maps = maps.query(tail)?;
+        // Several messages can become one. It is dated by the message whose
+        // place it took, else by the first of the merged ones.
+        let mut dated = BTreeMap::<u64, ((bool, i64, i64), Option<i64>)>::new();
+        while let Some(row) = maps.next()? {
+            let ordinal = row.get(0)?;
+            self.check_position("message_fts_rowid_map", ordinal)?;
+            let recorded: Option<String> = row.get(3)?;
+            if recorded.is_some_and(|mid| self.numbering.mid(ordinal) != Some(mid.as_str())) {
+                continue;
+            }
+            let own = self.numbering.at(ordinal).and_then(|message| message.entry);
+            let merged = self.numbering.merged.get(&ordinal).copied();
+            let Some(entry) = own.or(merged) else {
+                continue;
+            };
+            let candidate = ((own.is_none(), ordinal, row.get(1)?), row.get(2)?);
+            let kept = dated.entry(entry).or_insert(candidate);
+            if candidate.0 < kept.0 {
+                *kept = candidate;
+            }
+        }
+        for (entry, (_, time)) in dated {
+            self.plan.note_moved_time(entry as i64, time);
+        }
+        self.search_skips(self.destination)
     }
 
     fn translated_search_source(
@@ -246,13 +228,10 @@ impl Rewrite<'_> {
         survivors: &BTreeMap<u64, i64>,
         mut joined: BTreeMap<u64, (String, String)>,
     ) -> Step {
-        let mut sources = move_batches::search_source_rows(
+        let sources = move_batches::search_source_rows(
             self.conn,
             &StorageName::own(self.harness, self.session),
         )?;
-        let before = sources.len();
-        sources.retain(|row| !self.numbering.closed_ordinal(row.ordinal));
-        let closed_count = before - sources.len();
         let mut kept = BTreeMap::<u64, (bool, i64, &SearchRow)>::new();
         for row in &sources {
             if self.numbering.left_out_by_runner(row.ordinal) {
@@ -329,7 +308,7 @@ impl Rewrite<'_> {
             }
         }
         self.plan.phase("renumber/message_history_source");
-        let mut count = kept.len() + closed_count;
+        let mut count = kept.len();
         for (entry, (merged, _, row)) in kept {
             let mid = self.numbering.destination_mid(entry as i64);
             let fts_rowid = survivors.get(&entry);

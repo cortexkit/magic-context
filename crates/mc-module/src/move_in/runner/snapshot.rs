@@ -1,5 +1,6 @@
 use super::*;
 use crate::context_db::StoredCompartment;
+use crate::summary::dates::{search_time_near, summary_times, utc_day, Near, StoredTimes};
 use crate::summary::stretch::{stretches, HistoryStretch};
 use rusqlite::types::ValueRef;
 use sha2::{Digest, Sha256};
@@ -59,8 +60,9 @@ pub(super) fn clean_late_source(
     (from, source): (&str, &str),
     target: &SessionRef,
     request: &MoveRequest,
-    closed_through: i64,
+    border: Option<i64>,
 ) -> Result<LateSource, String> {
+    let closed_through = border.unwrap_or(0);
     let mut late = LateSource::default();
     let mut mids = HashSet::new();
     let mut ordinals = HashSet::new();
@@ -70,11 +72,16 @@ pub(super) fn clean_late_source(
             ordinals.insert(ordinal as i64);
         }
     }
-    if source != target.session {
+    if let Some(border) = border {
+        late.advanced = stored_rows::advanced(conn, (from, source), border, &mids, &ordinals)?;
+    } else if source != target.session {
         (late.advanced, late.removed_search_rows) =
-            clean_mapped_search(conn, source, &mids, &ordinals, closed_through)?;
+            clean_mapped_search(conn, source, &mids, &ordinals)?;
     }
     for (table, owner, harness) in tables(conn)? {
+        if border.is_some() && stored_rows::left_to_commit(&table) {
+            continue;
+        }
         if matches!(
             table.as_str(),
             "message_history_fts" | "message_fts_rowid_map"
@@ -223,7 +230,6 @@ fn clean_mapped_search(
     source: &str,
     mids: &HashSet<&str>,
     ordinals: &HashSet<i64>,
-    closed_through: i64,
 ) -> Result<(bool, usize), String> {
     let mut statement = conn.prepare("SELECT m.message_ordinal, f.message_id FROM message_fts_rowid_map m
          LEFT JOIN message_history_fts f ON f.rowid=m.fts_rowid AND f.session_id=m.session_id WHERE m.session_id=?1").map_err(sql_error)?;
@@ -235,9 +241,8 @@ fn clean_mapped_search(
     let mut advanced = false;
     for row in rows {
         let (ordinal, mid) = row.map_err(sql_error)?;
-        advanced |= !(1..=closed_through).contains(&ordinal)
-            && (!ordinals.contains(&ordinal)
-                || mid.as_deref().is_some_and(|mid| !mids.contains(mid)));
+        advanced |=
+            !ordinals.contains(&ordinal) || mid.as_deref().is_some_and(|mid| !mids.contains(mid));
     }
     // The map bounds the FTS lookups. A dangling map row does not grant
     // ownership of the physical rowid it points to.
@@ -267,34 +272,66 @@ impl Preview {
         numbering: &Numbering,
         progress: &Value,
         timed: &BTreeMap<i64, u64>,
+        border: Option<i64>,
         queued: Option<closed::QueuedDrops>,
         project: Option<Project>,
     ) -> Result<Self, String> {
         let before = ContextDb::read_compartments(conn, harness, session).map_err(head_error)?;
         let mut summaries = before.clone();
+        // With closed history only the messages after the border are in
+        // `timed`. The closed ones keep their numbers, and the few times the
+        // headings need are looked up where the rows are.
+        let closed = border
+            .map(|border| Ok::<_, String>((source_name(conn, (harness, session), true)?, border)))
+            .transpose()?;
+        // The final renderer sees the mapped search-index times, not the
+        // source ordinals or the destination's still-empty index.
+        let timed_near = |near: Near| {
+            let moved = |low: i64| {
+                if low > near.high {
+                    return None;
+                }
+                let mut range = timed.range(low..=near.high);
+                let entry = if near.newest {
+                    range.next_back()
+                } else {
+                    range.next()
+                };
+                entry.map(|(&ordinal, &time)| (ordinal, time))
+            };
+            let Some((stored, border)) = &closed else {
+                return moved(near.low);
+            };
+            let kept = || {
+                let high = near.high.min(*border);
+                (near.low <= high)
+                    .then(|| search_time_near(conn, stored, Near { high, ..near }))
+                    .flatten()
+            };
+            let after = || moved(near.low.max(border + 1));
+            if near.newest {
+                after().or_else(kept)
+            } else {
+                kept().or_else(after)
+            }
+        };
         for summary in &mut summaries {
             numbering.preview_summary(summary)?;
-            // The final renderer sees the mapped search-index times, not
-            // the source ordinals or the destination's still-empty index.
-            use crate::summary::dates::{summary_times, utc_day, Near, StoredTimes};
             let dates = StoredTimes {
                 saved: |_: Near| None,
-                searched: |near: Near| {
-                    if near.low > near.high {
-                        return None;
-                    }
-                    let mut range = timed.range(near.low..=near.high);
-                    let entry = if near.newest {
-                        range.next_back()
-                    } else {
-                        range.next()
-                    };
-                    entry.map(|(&ordinal, &time)| (ordinal, time))
-                },
+                searched: &timed_near,
             };
             let nearest = summary_times(&dates, summary.start_message, summary.end_message);
-            let day =
-                |ordinal, fallback| timed.get(&ordinal).copied().or(fallback).and_then(utc_day);
+            let day = |ordinal, fallback| {
+                timed_near(Near {
+                    low: ordinal,
+                    high: ordinal,
+                    newest: true,
+                })
+                .map(|(_, time)| time)
+                .or(fallback)
+                .and_then(utc_day)
+            };
             let start = day(summary.start_message, nearest.map(|(first, _)| first));
             let end = day(summary.end_message, nearest.map(|(_, last)| last));
             if start.is_some() && end.is_some() {
@@ -312,7 +349,10 @@ impl Preview {
         Ok(Self {
             summaries,
             stretches,
-            tag_checkpoint: tag_floor(conn, harness, session)?.0,
+            tag_checkpoint: match &closed {
+                Some((stored, _)) => stored_rows::highest_tag(conn, stored)?,
+                None => tag_floor(conn, harness, session)?.0,
+            },
             queued,
             project,
         })
@@ -503,6 +543,7 @@ impl SourceStamp {
         conn: &Connection,
         source: (&str, &str),
         target: (&str, &str),
+        closed: bool,
     ) -> Result<Self, String> {
         let version = data_version(conn)?;
         let mut hash = Sha256::new();
@@ -517,7 +558,8 @@ impl SourceStamp {
                     | "message_fts_rowid_map"
                     | "message_history_source"
                     | "message_history_index"
-            ) {
+            ) || (closed && table == "tags")
+            {
                 continue;
             }
             let name = move_batches::quoted(&table);

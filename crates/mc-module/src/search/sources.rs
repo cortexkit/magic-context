@@ -1326,6 +1326,12 @@ fn search_chunks_scoped(
                 ))
             },
         )?;
+        // A time from a row the indexer has marked out of date can belong to
+        // another message.
+        let through = match session.stored.filter(|_| dates.is_some()) {
+            Some(stored) => crate::storage_name::rows_through_id(conn, stored)?,
+            None => i64::MAX,
+        };
         // A session's vector blobs can total hundreds of megabytes. Score each
         // row as SQLite reads it and keep only the best hit for each summary.
         let mut best: BTreeMap<i64, ChunkHit> = BTreeMap::new();
@@ -1337,7 +1343,7 @@ fn search_chunks_scoped(
             if let Some(dates) = dates {
                 match (start_time, end_time) {
                     (Some(start_time), Some(end_time))
-                        if start_time <= dates.to && end_time >= dates.from => {}
+                        if end <= through && start_time <= dates.to && end_time >= dates.from => {}
                     _ => continue,
                 }
             }

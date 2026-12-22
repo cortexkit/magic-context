@@ -18,7 +18,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::storage_name::StorageName;
+use crate::storage_name::{rows_through, StorageName};
 
 /// A session's timed messages, looked up by message number.
 pub(crate) trait TimedMessages {
@@ -121,13 +121,14 @@ pub(crate) fn search_time_near(
         )
     };
     let sql = sql(if near.newest { "DESC" } else { "ASC" });
+    // Rows the indexer has marked out of date can time other messages.
+    let high = near.high.min(rows_through(conn, name).ok()?);
     conn.prepare_cached(&sql)
         .and_then(|mut statement| {
             statement
-                .query_row(
-                    params![name.id(), near.low, near.high, name.harness()],
-                    |row| Ok((row.get(0)?, row.get::<_, i64>(1)?)),
-                )
+                .query_row(params![name.id(), near.low, high, name.harness()], |row| {
+                    Ok((row.get(0)?, row.get::<_, i64>(1)?))
+                })
                 .optional()
         })
         .ok()
@@ -244,7 +245,14 @@ pub(crate) fn search_times(
     if boundaries.is_empty() {
         return HashMap::new();
     }
-    let numbers: BTreeSet<i64> = boundaries.iter().map(|(number, _)| *number).collect();
+    let Ok(through) = rows_through(conn, name) else {
+        return HashMap::new();
+    };
+    let numbers: BTreeSet<i64> = boundaries
+        .iter()
+        .map(|(number, _)| *number)
+        .filter(|number| *number <= through)
+        .collect();
     let Ok(wanted) = serde_json::to_string(&numbers) else {
         return HashMap::new();
     };

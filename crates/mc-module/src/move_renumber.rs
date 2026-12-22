@@ -2592,7 +2592,9 @@ impl Rewrite<'_> {
             .optional()?;
         if let Some((last, dirty)) = progress {
             self.check_position("search progress", last)?;
-            self.check_position("search dirty floor", dirty)?;
+            if self.numbering.closed_through().is_none() {
+                self.check_position("search dirty floor", dirty)?;
+            }
             if self.numbering.translates_ids() && self.destination.is_some() {
                 // Runner moves either carry progress with its owner or keep
                 // one shared progress row when the search key stays the same.
@@ -2628,6 +2630,9 @@ impl Rewrite<'_> {
     /// the source metadata, rowid-map entries and mapped FTS rows at that
     /// ordinal. Displaced FTS rows on a translated move still move by id.
     fn search_index(&self) -> Step {
+        if let Some(border) = self.numbering.closed_through() {
+            return self.closed_search(border);
+        }
         if self.numbering.source_ordinals.is_some() {
             // Refuse unknown search positions unless the runner omitted them.
             let mut dropped = 0u64;
@@ -2680,7 +2685,7 @@ impl Rewrite<'_> {
                 self.conn,
                 &StorageId::own(self.session),
             )? {
-                if self.numbering.closed_ordinal(row.ordinal) || mapped.contains_key(&row.id) {
+                if mapped.contains_key(&row.id) {
                     continue;
                 }
                 let args = params![self.session, row.ordinal, row.id, row.mid];

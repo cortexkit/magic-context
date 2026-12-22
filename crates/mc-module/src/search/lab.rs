@@ -1281,9 +1281,13 @@ impl IndexedTimes {
                   WHERE session_id = ?1 AND message_time_ms > 0 ORDER BY message_ordinal",
             )
             .map_err(show)?;
+        let through = crate::storage_name::rows_through_id(conn, stored).map_err(show)?;
         let mut rows = statement.query([stored]).map_err(show)?;
         let mut times = Vec::new();
         while let Some(row) = rows.next().map_err(show)? {
+            if row.get::<_, i64>(0).map_err(show)? > through {
+                break;
+            }
             if let Some(time) = DateTime::from_timestamp_millis(row.get(1).map_err(show)?) {
                 times.push((row.get(0).map_err(show)?, time));
             }

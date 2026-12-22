@@ -3,7 +3,7 @@ use std::time::Instant;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
-use super::{messages, show, text, History};
+use super::{show, text, History};
 use crate::storage_name::StorageId;
 
 // MATCH makes FTS5 walk the user-role postings instead of scanning all history.
@@ -45,7 +45,8 @@ impl PersonSnapshot {
                 session_id TEXT NOT NULL, message_ordinal INTEGER NOT NULL,
                 fts_rowid INTEGER NOT NULL, message_time_ms INTEGER,
                 PRIMARY KEY(session_id, message_ordinal, fts_rowid));
-            CREATE TABLE message_history_index (session_id TEXT PRIMARY KEY, last_indexed_ordinal INTEGER);").map_err(show)?;
+            CREATE TABLE message_history_index (session_id TEXT PRIMARY KEY, last_indexed_ordinal INTEGER,
+                dirty_floor_ordinal INTEGER);").map_err(show)?;
         let tx = index.transaction().map_err(show)?;
         // The projection keeps each row's stored id, so one storage name
         // finds a chat's messages here and in the store it was taken from.
@@ -56,10 +57,20 @@ impl PersonSnapshot {
             .filter_map(|s| s.stored.as_ref())
             .collect();
         for session in sessions.iter().map(|name| name.chat()) {
-            let watermark = messages::watermark(source, session).map_err(show)?;
+            let progress: Option<(i64, i64)> = source
+                .query_row(
+                    "SELECT last_indexed_ordinal, dirty_floor_ordinal FROM message_history_index WHERE session_id = ?1",
+                    [session],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(show)?;
+            // The search over this projection leaves out the rows from the
+            // dirty mark on, as it does in the store.
+            let (watermark, dirty) = progress.unwrap_or_default();
             tx.execute(
-                "INSERT INTO message_history_index VALUES (?1, ?2)",
-                params![session, watermark],
+                "INSERT INTO message_history_index VALUES (?1, ?2, ?3)",
+                params![session, watermark, dirty],
             )
             .map_err(show)?;
         }
@@ -161,6 +172,9 @@ pub(super) fn message(
     stored: &StorageId,
     number: i64,
 ) -> Result<Option<(String, Option<i64>)>, String> {
+    if number > crate::storage_name::rows_through_id(conn, stored).map_err(show)? {
+        return Ok(None);
+    }
     let mapped: Option<(String, String, Option<i64>)> = conn
         .query_row(
             "SELECT f.role, f.content, m.message_time_ms FROM message_fts_rowid_map AS m

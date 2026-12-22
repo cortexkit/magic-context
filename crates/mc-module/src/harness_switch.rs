@@ -2074,6 +2074,7 @@ const MOVER_CODES: &[&str] = &[
     "renumber_conflict",
     "renumber_plan_has_left_out_endpoint",
     "renumbering_unsupported",
+    crate::agent_data::snapshot::SEALED_HISTORY,
     "session_already_moved",
     "session_id_kept",
     "session_moved",

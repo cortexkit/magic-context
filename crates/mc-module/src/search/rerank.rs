@@ -531,6 +531,10 @@ fn chunk_text(conn: &Connection, stored: Option<&StorageId>, start: i64, end: i6
         return String::new();
     }
     let read = || -> rusqlite::Result<Vec<(i64, String, String)>> {
+        let end = match stored {
+            Some(stored) => end.min(crate::storage_name::rows_through_id(conn, stored)?),
+            None => end,
+        };
         let mut statement = conn.prepare_cached(
             "SELECT map.message_ordinal, fts.role, fts.content
                FROM message_fts_rowid_map AS map

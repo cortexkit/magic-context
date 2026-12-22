@@ -47,7 +47,7 @@ pub(crate) use fts::ordinal_update;
 pub(crate) use fts::{
     body_bytes as fts_body_bytes, DELETE as FTS_DELETE, PHASE as FTS_PHASE,
     PUBLIC_UPDATE as FTS_PUBLIC_ORDINAL_UPDATE, REKEY as FTS_REKEY,
-    REKEY_CLOSED as FTS_REKEY_CLOSED, REKEY_CONTENT as FTS_REKEY_CONTENT,
+    REKEY_CONTENT as FTS_REKEY_CONTENT,
 };
 
 const BATCH_WRITES: usize = 32;

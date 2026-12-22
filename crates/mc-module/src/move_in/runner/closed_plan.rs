@@ -39,16 +39,21 @@ impl RunnerMove<'_> {
         }
         let ordinal =
             crate::store::bind_unsigned(border.ordinal).map_err(|error| error.to_string())?;
+        // Rows the indexer has yet to clean up can hold other messages at the
+        // border's number.
+        let stored = source_name(conn, (self.source, self.session_id), true)?;
+        let through =
+            crate::storage_name::rows_through(conn, &stored).map_err(|error| error.to_string())?;
         let stored_mismatch: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM compartments WHERE session_id=?1 AND harness=?2 AND
                         ((start_message=?3 AND start_message_id IS NOT ?4) OR
                          (end_message=?3 AND end_message_id IS NOT ?4)))
-                 OR EXISTS(SELECT 1 FROM message_history_source WHERE session_id=?1 AND harness=?2
-                          AND message_ordinal=?3 AND message_id IS NOT ?4)
+                 OR EXISTS(SELECT 1 FROM message_history_source WHERE session_id=?5 AND harness=?6
+                          AND message_ordinal=?3 AND ?3<=?7 AND message_id IS NOT ?4)
                  OR EXISTS(SELECT 1 FROM message_fts_rowid_map m
                            JOIN message_history_fts f ON f.rowid=m.fts_rowid AND f.session_id=m.session_id
-                           WHERE m.session_id=?1 AND m.message_ordinal=?3 AND f.message_id IS NOT ?4)",
-            params![self.session_id, self.source, ordinal, border.mid], |row| row.get(0),
+                           WHERE m.session_id=?5 AND m.message_ordinal=?3 AND ?3<=?7 AND f.message_id IS NOT ?4)",
+            params![self.session_id, self.source, ordinal, border.mid, stored.id(), stored.harness(), through], |row| row.get(0),
         ).map_err(|error| error.to_string())?;
         if stored_mismatch
             || store.move_border_differs(&key, border.ordinal, &border.mid)?
@@ -76,9 +81,10 @@ impl RunnerMove<'_> {
             if seen.insert(mid)
                 && (mid == border.mid
                     || lookup
-                        .query_row(params![self.session_id, self.source, mid, ordinal], |row| {
-                            row.get::<_, bool>(0)
-                        })
+                        .query_row(
+                            params![stored.id(), stored.harness(), mid, ordinal.min(through)],
+                            |row| row.get::<_, bool>(0),
+                        )
                         .map_err(|error| error.to_string())?)
             {
                 return Err(format!(
