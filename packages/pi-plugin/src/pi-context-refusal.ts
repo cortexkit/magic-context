@@ -69,6 +69,7 @@ import {
 	piHasManagedSignature,
 	piManagedSignature,
 } from "./pi-dispatch-identity";
+import { readPiKiroRequest } from "./pi-dispatch-kiro";
 import { piRefusedPayload } from "./pi-dispatch-refused";
 import {
 	type PiPreparedStructure,
@@ -900,11 +901,25 @@ export function registerPiGuardedContext(
 					checked = expanded.payload;
 					chainInput = expanded.input;
 				}
+				if (ctx.model?.api === "kiro-api") {
+					const kiro = readPiKiroRequest(checked);
+					if ("unreadable" in kiro)
+						throw new Error(
+							`provider request does not match this pass's managed dispatch (unreadable Kiro request: ${kiro.unreadable})`,
+						);
+					// Every other check below may be skipped for a history without a
+					// plan. This route has no weaker mode: without a plan it refuses.
+					if (!active.preparedStructure?.kiro)
+						throw new Error(
+							"provider request does not match this pass's managed dispatch (the prepared history has no Kiro plan)",
+						);
+				}
 				if (
 					!piHasManagedSignature(
 						checked,
 						active.managedSignature,
 						active.cursorRoots,
+						ctx.model?.api,
 					)
 				)
 					throw new Error(
@@ -912,7 +927,7 @@ export function registerPiGuardedContext(
 							? "provider request does not match this pass's managed dispatch (Cursor root hash did not match and active message has no current receipt signature)"
 							: "provider request does not match this pass's managed dispatch (missing current receipt signature)",
 					);
-				const fields = conversationFields(payload);
+				const fields = conversationFields(payload, ctx.model?.api);
 				if (!fields)
 					throw new Error(
 						"provider conversation identity could not be established",

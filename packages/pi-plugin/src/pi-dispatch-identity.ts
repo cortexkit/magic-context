@@ -11,6 +11,10 @@ import {
 } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { piCursorConversation } from "./pi-dispatch-cursor";
 import { piGoogleConversation } from "./pi-dispatch-google";
+import {
+	piKiroHasManagedSignature,
+	readPiKiroRequest,
+} from "./pi-dispatch-kiro";
 
 // Limit structure and retained string volume, not just the number of messages.
 // Requests above these limits are refused rather than compared incompletely.
@@ -29,13 +33,18 @@ type Position =
 /** Compare typed conversation fields, allowing only Anthropic cache-only representations. */
 export function piConversationFields(
 	payload: unknown,
+	api?: string,
 ): readonly LkgContentField[] | undefined {
 	try {
 		if (!payload || typeof payload !== "object") return undefined;
 		const body = payload as Record<string, unknown>;
 		let conversation: Record<string, unknown>;
 		let anthropic = false;
-		if (Array.isArray(body.messages) && body.input === undefined) {
+		if (api === "kiro-api") {
+			const kiro = readPiKiroRequest(payload);
+			if ("unreadable" in kiro) return undefined;
+			conversation = kiro.identity;
+		} else if (Array.isArray(body.messages) && body.input === undefined) {
 			conversation = { messages: body.messages, system: body.system };
 			anthropic = typeof body.system === "string" || Array.isArray(body.system);
 		} else if (
@@ -194,8 +203,10 @@ export function piHasManagedSignature(
 	payload: unknown,
 	signature: string | undefined,
 	cursorRoots?: readonly string[],
+	api?: string,
 ): boolean {
 	if (!signature || !payload || typeof payload !== "object") return false;
+	if (api === "kiro-api") return piKiroHasManagedSignature(payload, signature);
 	const body = payload as {
 		messages?: unknown;
 		input?: unknown;

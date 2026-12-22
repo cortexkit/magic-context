@@ -25,6 +25,9 @@ export function piCheckPreparedDispatch(
 	onComparatorRun?.();
 	const mismatch = piPreparedStructureMismatch(payload, prepared, onImageTrim);
 	if (!mismatch) return {};
+	// A Kiro request merges user messages into one string, so another
+	// extension's message is no separate row that could be taken out.
+	if (prepared?.kiro) return { mismatch };
 	const rowCounts = /expectedRows=(\d+) actualRows=(\d+)/u.exec(mismatch);
 	// Reuse an exact count from the original comparator. Variable row plans
 	// need the conservative reader instead; the hint never proves admission.

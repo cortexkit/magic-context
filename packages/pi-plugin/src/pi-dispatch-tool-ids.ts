@@ -95,6 +95,11 @@ export function piToolCallWireId(
 			// google-shared.ts:165-169,251-275,311-319. ID-less function parts
 			// are matched by ordered names in pi-dispatch-structure instead.
 			return same ? id : sanitize(id);
+		case "kiro-api":
+			// kiro/transform.ts:208 passes normalizeToolCallId, which
+			// transformMessages applies to another model's calls only (19.8.6
+			// transform-messages.ts:1542).
+			return same ? id : sanitize(id);
 		case "openai-responses":
 		case "azure-openai-responses": {
 			// openai-shared.ts:1484-1501,2131-2138,2561,2693; utils.ts:44-55.

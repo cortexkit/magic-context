@@ -24,6 +24,7 @@ const CHECKED_FILE_MENTION_APIS = new Set([
 	"google-gemini-cli",
 	"bedrock-converse-stream",
 	"ollama-chat",
+	"kiro-api",
 ]);
 
 /** Preserve custom messages' developer origin even when their wire role is user. */

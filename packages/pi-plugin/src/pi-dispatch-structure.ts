@@ -37,6 +37,11 @@ import {
 	piWireImages,
 } from "./pi-dispatch-image-budget";
 import {
+	type PiKiroPlan,
+	piKiroMismatch,
+	piKiroPlan,
+} from "./pi-dispatch-kiro";
+import {
 	type PiLeadingRowsReport,
 	type PiWireRoleKind,
 	piLeadingSessionRows,
@@ -135,6 +140,8 @@ export interface PiPreparedStructure {
 	 * items; see piLeadingSessionRows. Absent means none.
 	 */
 	leadingSessionRows?: number;
+	/** Set on Oh My Pi's Kiro route, which merges rows; replaces every row comparison. */
+	kiro?: PiKiroPlan;
 }
 
 /** The successful comparator alignment, never a second interpretation of its rules. */
@@ -237,6 +244,7 @@ function isAnthropicContinuePadRow(row: MessageStructure): boolean {
 // - factory-droid-agent: factory-droid.ts streamWire sends every route through
 //   factory-droid/gemini.ts:175/179/190 or the Anthropic, Responses or Chat streams.
 // - apple-foundation-models: apple-foundation-models.ts:194 (all three).
+// - kiro-api (from 18.22.2): kiro/transform.ts:208 in 19.8.6.
 // cursor-agent (providers/cursor.ts) and gitlab-duo-agent
 // (gitlab-duo-workflow.ts:2581, "bypasses transformMessages") do not, and an
 // extension's custom API is unknown. Those use projectUnmodeledToolResults,
@@ -256,6 +264,7 @@ const TRANSFORM_MESSAGES_APIS = new Set([
 	"factory-droid-agent",
 	"devin-agent",
 	"apple-foundation-models",
+	"kiro-api",
 ]);
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -1025,6 +1034,27 @@ function buildPiPreparedStructure(
 		piRecordImages(imageBudget, row, source);
 	}
 	if (!valid) return undefined;
+	if (host === "omp" && model?.api === "kiro-api")
+		return {
+			messages: rows,
+			api: model.api,
+			kiro: piKiroPlan(
+				projectedMessages,
+				model,
+				ompHostVersion,
+				(index) => {
+					const row = byIndex.get(index);
+					return (
+						row && {
+							calls: row.wireCalls ?? [],
+							names: row.callNames ?? [],
+							result: row.wireResults?.[0],
+						}
+					);
+				},
+				(message) => ORPHAN_NOTE in message,
+			),
+		};
 	const leadingSessionRows = piLeadingSessionRows(
 		model?.api,
 		[...byIndex.keys()].map((index) => projectedMessages[index]),
@@ -2101,6 +2131,7 @@ export function piPreparedStructureMismatch(
 	onAlignment?: (rows: readonly PiDispatchAlignedRow[]) => void,
 	onComparedRows?: ComparedRows,
 ): string | undefined {
+	if (prepared?.kiro) return piKiroMismatch(payload, prepared.kiro);
 	const receipt = prepared && preparedSources.get(prepared);
 	const sourceByCalls =
 		onAlignment && receipt
