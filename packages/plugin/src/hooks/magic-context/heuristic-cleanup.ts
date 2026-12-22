@@ -19,8 +19,10 @@ import type { DroppedTokenReduction } from "./dropped-token-estimate";
 import {
     type EmergencyDropTag,
     type EmergencyServedSnapshot,
+    type EmergencyWall,
     emergencyServedMassRemovedSince,
     estimateEmergencyDropReclaimTokens,
+    markNewerThanReadings,
     measureEmergencyTag,
     planEmergencyDrop,
     tagsInEmergencyDropOrder,
@@ -100,6 +102,10 @@ export function applyHeuristicCleanup(
              * the reading never measured them, so they do not lower the floor.
              */
             sinceReading?: ReadonlySet<number>;
+            /** Newest tag that existed when the refused request was sent. */
+            newestRefusedTag?: number;
+            /** Lets a request at the window drop everything (see EmergencyWall). */
+            wall?: EmergencyWall;
             toolTokenDeltas?: ReadonlyMap<unknown, number>;
         };
         /**
@@ -185,9 +191,7 @@ export function applyHeuristicCleanup(
                             hasSmallToolInput(targets.get(tag.tagNumber))),
                     emergency.toolTokenDeltas,
                 );
-                return emergency.sinceReading?.has(tag.tagNumber)
-                    ? { ...measured, sinceReading: true }
-                    : measured;
+                return markNewerThanReadings(measured, emergency);
             });
         const measuredByTag = new Map(activeTags.map((tag) => [tag.tagNumber, tag]));
         const removedThisPassTokens = emergencyServedMassRemovedSince(
@@ -218,6 +222,7 @@ export function applyHeuristicCleanup(
             ...(emergency.refusedInputTokens === undefined
                 ? {}
                 : { refusedInputTokens: emergency.refusedInputTokens }),
+            ...(emergency.wall ? { wall: emergency.wall } : {}),
         });
         if (plan.shouldDrop) {
             const newestEmergencyTags = recentTags;

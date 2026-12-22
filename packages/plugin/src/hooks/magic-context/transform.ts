@@ -24,6 +24,7 @@ import {
     getActiveTagTokenTotalsByMessage,
     getDroppedTagsByNumbers,
     getMaxDroppedTagNumber,
+    getMaxTagNumberBySession,
     getOrCreateSessionMeta,
     updateSessionMeta,
 } from "../../features/magic-context/storage";
@@ -90,7 +91,11 @@ import { canConsumeDeferredOnThisPass } from "./cache-busting-signals";
 import type { CavemanWordRules } from "./caveman";
 import { replayCavemanCompression } from "./caveman-cleanup";
 import { commitCompactionModeRecord, reconcileCompactionMode } from "./compaction-off-transition";
-import { getActiveCompartmentRun, startCompartmentAgent } from "./compartment-runner";
+import {
+    type ActiveCompartmentRun,
+    getActiveCompartmentRun,
+    startCompartmentAgent,
+} from "./compartment-runner";
 import {
     BLOCK_UNTIL_DONE_PERCENTAGE,
     buildTriggerInMemoryTail,
@@ -152,7 +157,10 @@ import {
 import type { LiveModelBySession } from "./hook-handlers";
 import { forgetHostCheckpointPass, revertHostCheckpointPass } from "./host-checkpoint-ride";
 import type { HostRowReclaim } from "./host-served-rows";
-import { takeCoveredInstructionRows } from "./host-served-rows";
+import {
+    cloneKeepingCoveredInstructionMarks,
+    takeCoveredInstructionRows,
+} from "./host-served-rows";
 import {
     capturePrefixTrimSourceOrder,
     findHostCompactionWindow,
@@ -280,7 +288,11 @@ import { prewarmTagOwners, waitForTagOwners } from "./tag-owner-warmup";
 import { collectTemporalCandidates, injectTemporalMarkers } from "./temporal-awareness";
 import { readServedTemporalDecisions } from "./temporal-served-projection";
 import { createPreAdoptionToolSweepResolver, useScopedToolSweep } from "./tool-sweep-policy";
-import { historianJoinFailClosedMessage, runCompartmentPhase } from "./transform-compartment-phase";
+import {
+    historianJoinFailClosedMessage,
+    runCompartmentPhase,
+    trustedFinalRequestFits,
+} from "./transform-compartment-phase";
 import {
     contextUsagePassSnapshot,
     firstPassExecuteReading,
@@ -935,6 +947,18 @@ export function rendersCompartmentHistory(isSubagent: boolean, compactionOff: bo
     return !isSubagent && !compactionOff;
 }
 
+/**
+ * How a pass runs again after its emergency drop alone did not make a refused
+ * request fit: this time it waits for the historian run it already started.
+ */
+export interface JoinRetry {
+    run: ActiveCompartmentRun;
+    /** Size of the request the first attempt ended with, after its drops. */
+    unsentInputTokens: number;
+    /** The newest tag `unsentInputTokens` counted, when it did not count them all. */
+    newestCountedTag?: number;
+}
+
 export function createTransform(deps: TransformDeps) {
     registerSystemDateRefresh(deps.historyRefreshSessions);
     const finalWireUsage = createFinalWireUsageTracker();
@@ -1028,6 +1052,7 @@ export function createTransform(deps: TransformDeps) {
             ) => EmergencyWireProjection | undefined;
         },
         warmFitRetry?: { tokens: number; limit: number },
+        joinRetry?: JoinRetry,
     ): Promise<void> => {
         const startTime = performance.now();
         const historianRun = deps.resolveHistorianRun?.();
@@ -2020,10 +2045,14 @@ export function createTransform(deps: TransformDeps) {
         // the live map. Reusing this value keeps cold/hot output identical and keeps
         // postprocess from making a divergent provider decision later in the pass.
         const resolvedProviderID = modelForBudget?.providerID;
-        const refusedInputTokens = takeProviderRefusedInputTokens(
-            sessionId,
-            modelForBudget ? `${modelForBudget.providerID}/${modelForBudget.modelID}` : undefined,
-        );
+        const refusedInputTokens =
+            joinRetry?.unsentInputTokens ??
+            takeProviderRefusedInputTokens(
+                sessionId,
+                modelForBudget
+                    ? `${modelForBudget.providerID}/${modelForBudget.modelID}`
+                    : undefined,
+            );
         activeThinkingTurn ||= hasActiveAnthropicThinkingTurn(
             messages,
             resolvedProviderID,
@@ -2281,6 +2310,29 @@ export function createTransform(deps: TransformDeps) {
             activeAnthropicThinkingTurn: activeThinkingTurn,
             compactionOff,
         });
+        // The provider refused the last request for its size, so this pass knows
+        // how much has to go. Drop old tool output first and wait for the
+        // historian only if that is not enough. The pass edits the messages in
+        // place, so keep a copy to run it again from in that case; without one it
+        // waits right away.
+        let joinRetryInput: MessageLike[] | undefined;
+        if (
+            refusedInputTokens !== undefined &&
+            !joinRetry &&
+            !warmFitRetry &&
+            canRunCompartments &&
+            !imageBudgetRecovery &&
+            contextUsageEarly.percentage >= BLOCK_UNTIL_DONE_PERCENTAGE
+        ) {
+            try {
+                joinRetryInput = cloneKeepingCoveredInstructionMarks(entryOrderForThinkingFit);
+            } catch (error) {
+                sessionLog(
+                    sessionId,
+                    `transform: could not copy the pass input (${getErrorMessage(error)}); waiting for the historian before the emergency drop`,
+                );
+            }
+        }
         const prefixHoldLogKey = signedThinkingHold
             ? `${currentTurnId}:${signedThinkingHold.reason}:${signedThinkingHold.heavyStepsBack ?? "none"}`
             : freezeM0M1
@@ -2703,6 +2755,7 @@ export function createTransform(deps: TransformDeps) {
             !compactionOff &&
             historianFailureState.failureCount > 0 &&
             emergencyUsagePercentageEarly >= 95 &&
+            !joinRetry &&
             !recoveryNoHeadEscapeActive
         ) {
             const emergencyPercentage = contextUsageEarly.percentage.toFixed(1);
@@ -2909,6 +2962,7 @@ export function createTransform(deps: TransformDeps) {
             fullFeatureMode &&
             !compactionOff &&
             historianRunnable &&
+            !joinRetry &&
             tagOwnersReady &&
             !sessionMeta.compartmentInProgress
         ) {
@@ -3071,6 +3125,12 @@ export function createTransform(deps: TransformDeps) {
             }
         }
 
+        // The refused request was tagged by the pass that sent it, so every tag
+        // created below belongs to what was added since.
+        const newestRefusedTag =
+            refusedInputTokens === undefined
+                ? undefined
+                : (joinRetry?.newestCountedTag ?? getMaxTagNumberBySession(db, sessionId));
         let targets = new Map<number, TagTarget>();
         // ──────────────────────────────────────────────────────────────────────
 
@@ -3506,6 +3566,8 @@ export function createTransform(deps: TransformDeps) {
             boundaryUsageSource,
             preResolvedBoundarySnapshot: triggerBoundarySnapshot,
             projectRecoveryRequest,
+            deferJoin: joinRetryInput !== undefined,
+            resumeJoin: joinRetry?.run,
             resolveRecoveryBoundary: (emergencyTailScale) =>
                 host.hostProtectedTailBoundary({
                     db,
@@ -3715,6 +3777,7 @@ export function createTransform(deps: TransformDeps) {
         // (a long paste or tool output while the host was down), and waiting for
         // the provider would send a request that may not fit.
         let contextUsageFromEstimate = hostOverWindow;
+        let contextUsageFromSavedReading = false;
         if (contextUsage.inputTokens <= 0 && sizeAsPricedPass) {
             // Overflow recovery sizes the request the provider just rejected, so
             // the saved reading (the last accepted request, which predates it) is
@@ -3965,6 +4028,7 @@ export function createTransform(deps: TransformDeps) {
             const sizedPlan = `sizedPlan=${plan.clearsReasoning ? "clears_reasoning" : "keeps_reasoning"}${plan.editsWholePrefix ? "+covered_rows" : ""}`;
             contextUsage = reading.usage;
             if (reading.source === "saved") {
+                contextUsageFromSavedReading = true;
                 sessionLog(
                     sessionId,
                     `transform: unknown provider usage; using saved provider reading for priced pass inputTokens=${contextUsage.inputTokens} percentage=${contextUsage.percentage.toFixed(1)} countPercentage=${reading.countPercentage.toFixed(1)} ${sizedPlan}`,
@@ -4036,6 +4100,23 @@ export function createTransform(deps: TransformDeps) {
         // Pending operation IDs use tag-number coordinates despite the older "ID" name.
         const protectedTagIds = protectedTagNumbers;
         const protectedCutoff = protectionWindow.cutoff;
+
+        // Whether the provider's own last reading puts this session at the
+        // window. Read from the saved reading and its model, not from
+        // `contextUsage`: recovery flags and local counts raise that number, and
+        // it can hold the size another model's provider refused.
+        const lastProviderReading = persistedUsageBeforeResets;
+        const providerReadingAtWindow =
+            lastProviderReading != null &&
+            lastProviderReading.lastObservedModelKey !== null &&
+            currentModelKeyForBoundary !== undefined &&
+            piModelRefToCanonical(lastProviderReading.lastObservedModelKey) ===
+                piModelRefToCanonical(currentModelKeyForBoundary) &&
+            !usageResetAfterRefusal &&
+            (!isFirstTransformPassForSession || contextUsageFromSavedReading) &&
+            emergencyCeilingLimit > 0 &&
+            (lastProviderReading.usage.inputTokens / emergencyCeilingLimit) * 100 >=
+                BLOCK_UNTIL_DONE_PERCENTAGE;
 
         const tPostProcess = performance.now();
         dropProjectionEmergency = contextUsage.percentage >= 95;
@@ -4151,7 +4232,11 @@ export function createTransform(deps: TransformDeps) {
             protectedCutoff,
             protectedCount: protectionWindow.status.protectedCount,
             emergencyCeilingTokens,
-            ...(refusedInputTokens === undefined ? {} : { refusedInputTokens }),
+            ...(refusedInputTokens === undefined ? {} : { refusedInputTokens, newestRefusedTag }),
+            emergencyWall: {
+                usableWindowTokens: emergencyCeilingLimit,
+                proven: providerReadingAtWindow,
+            },
             projectEmergencyWire: output.projectEmergencyWire
                 ? (canEditWholePrefix) =>
                       output.projectEmergencyWire?.(
@@ -4397,6 +4482,55 @@ export function createTransform(deps: TransformDeps) {
                 recoveryAdmissionPass && servedPressureTokens !== undefined
                     ? servedPressureTokens + (hostFitInput ? 0 : recoveryHostAddedTokens)
                     : undefined;
+            const refusedRequestReducedToFit =
+                refusedInputTokens !== undefined &&
+                postTransformResult.emergencyReclaimedTokens > 0 &&
+                trustedFinalRequestFits(finalWireEstimate, boundaryContextLimit);
+            if (compartmentPhase.deferredJoin && joinRetryInput) {
+                // Send now only what the checks after a finished wait would send:
+                // a recovery request also has to stay under its 95% line, because
+                // the historian can still make it smaller.
+                const recoveryWindow = windowGeometry?.usableHard ?? resolvedContextLimit;
+                const recoveryFits =
+                    !recoveryAdmissionPass ||
+                    (recoveryAdmissionTokens !== undefined &&
+                        recoveryWindow !== undefined &&
+                        recoveryAdmissionTokens <= recoveryLineTokens(recoveryWindow));
+                const sendNow =
+                    refusedRequestReducedToFit &&
+                    recoveryFits &&
+                    postTransformResult.prefixTrimStatus !== "refused";
+                const measured = `estimate=${finalWireEstimate?.tokens ?? "unavailable"} trusted=${finalWireEstimate?.trusted ?? false} contextLimit=${boundaryContextLimit} emergencyReclaimed=${postTransformResult.emergencyReclaimedTokens}`;
+                if (!sendNow) {
+                    sessionLog(
+                        sessionId,
+                        `transform: the emergency drop alone is not enough after the size refusal; waiting for the compartment agent (${measured})`,
+                    );
+                    messages.splice(0, messages.length, ...joinRetryInput);
+                    // What the provider refused is no longer what this pass starts
+                    // from: the drops above are saved. Without a complete count of
+                    // the result, take them off the refused size.
+                    const unsent =
+                        finalWireEstimate?.trusted === true
+                            ? finalWireEstimate.pressureTokens
+                            : undefined;
+                    await transform({}, output, undefined, {
+                        run: compartmentPhase.deferredJoin,
+                        unsentInputTokens: Math.max(
+                            1,
+                            unsent ??
+                                (refusedInputTokens ?? 0) -
+                                    postTransformResult.emergencyReclaimedTokens,
+                        ),
+                        newestCountedTag: unsent === undefined ? newestRefusedTag : undefined,
+                    });
+                    return;
+                }
+                sessionLog(
+                    sessionId,
+                    `transform: sending without waiting for the compartment agent: the emergency drop made the refused request fit (${measured}); the agent keeps running in the background`,
+                );
+            }
             localWireReadings.record({
                 sessionId,
                 providerReadingMissing,
@@ -4695,6 +4829,7 @@ export function createTransform(deps: TransformDeps) {
                     resolveDecisionCalibration(modelForBudget?.providerID, modelForBudget?.modelID),
                 ),
                 recoveryServedRequest,
+                refusedRequestReducedToFit,
             });
             if (emergencyFailClosed.disarm) {
                 clearEmergencyRecovery(db, sessionId);

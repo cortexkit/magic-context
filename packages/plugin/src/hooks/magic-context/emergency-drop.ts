@@ -94,6 +94,11 @@ export interface EmergencyDropTag {
      * the request this pass serves but is not subtracted from the reading.
      */
     sinceReading?: boolean;
+    /**
+     * Created after the request the provider refused (the person's next
+     * message), so `refusedInputTokens` never counted it.
+     */
+    sinceRefusal?: boolean;
 }
 
 /**
@@ -191,7 +196,26 @@ type EmergencyDropInput = {
      * achievable reclaim does not apply.
      */
     passAlreadyPriced?: boolean;
+    /**
+     * What the planner needs to drop everything when the target is out of
+     * reach (see `planWallDrop`). Without it, a fixed part above the ceiling
+     * always skips.
+     */
+    wall?: EmergencyWall;
 };
+
+export interface EmergencyWall {
+    /** The model's window minus the room kept for its reply. */
+    usableWindowTokens: number;
+    /**
+     * The provider itself showed the request is at the window: its own last
+     * reading on this model is at 95% or more, or it refused the previous
+     * request for its size. A local count or a percentage raised by a recovery
+     * flag proves nothing: either can be wrong, and the results it would drop
+     * are gone from the request for good. `refusedInputTokens` proves it too.
+     */
+    proven: boolean;
+}
 
 export function planEmergencyDrop(
     input: EmergencyDropInput & { refusedInputTokens?: number },
@@ -215,6 +239,7 @@ export function planEmergencyDrop(
         floorTags: input.floorTags.map((tag) =>
             tag.sinceReading ? { ...tag, sinceReading: false } : tag,
         ),
+        ...(input.wall ? { wall: { ...input.wall, proven: true } } : {}),
     });
     const alreadySelected = new Set(usual.tagNumbers);
     const extra = recovery.tagNumbers.filter((tag) => !alreadySelected.has(tag));
@@ -362,11 +387,17 @@ function planFromReading(input: EmergencyDropInput): EmergencyDropPlan {
             : "";
     // Tool drops cannot repair oversized fixed overhead. Preserve the working
     // results and leave admission to the overflow/refusal path, even on a pass
-    // whose cache rewrite is already priced by another mutation.
+    // whose cache rewrite is already priced by another mutation. The one
+    // exception is a request at the window itself that dropping everything
+    // would make fit (planWallDrop).
     if (fixedFloor > ceilingTokens) {
-        return noop(
-            `fixed floor ≈${Math.round(fixedFloor)} already exceeds ceiling ${Math.round(ceilingTokens)}: tool drops cannot reach the target${servedNote}`,
-        );
+        const outOfReach = `fixed floor ≈${Math.round(fixedFloor)} already exceeds ceiling ${Math.round(ceilingTokens)}: tool drops cannot reach the target${servedNote}`;
+        if (!input.wall?.proven || !absoluteEmergency) return noop(outOfReach);
+        return planWallDrop(input, {
+            usableWindowTokens: input.wall.usableWindowTokens,
+            servedTokens: servedInputTokens,
+            outOfReach,
+        });
     }
 
     // Already at/under target, or reclaim too small to justify a cache bust.
@@ -472,6 +503,74 @@ function planFromReading(input: EmergencyDropInput): EmergencyDropPlan {
     };
 }
 
+/**
+ * The plan for a request at the window whose fixed part is above the ceiling.
+ * The usual target is out of reach, but between the ceiling and the window
+ * there is still room, so the session can go on if its old tool output leaves.
+ *
+ * It drops every candidate, because no smaller target exists here: a partial
+ * drop would be back at the window a step or two later and rewrite the
+ * provider's cache each time. It drops nothing unless the request then fits,
+ * so results are never lost for a request that is refused anyway. The
+ * candidates and their order are those of any plan at 95%: open tool calls
+ * never reach `tags`, and the protected tools stay.
+ */
+function planWallDrop(
+    input: EmergencyDropInput,
+    request: { usableWindowTokens: number; servedTokens: number; outOfReach: string },
+): EmergencyDropPlan {
+    const { usableWindowTokens, outOfReach } = request;
+    const skip = (why: string): EmergencyDropPlan => ({
+        shouldDrop: false,
+        tagNumbers: [],
+        reclaimTokens: 0,
+        reason: `${outOfReach}; ${why}`,
+    });
+    if (!Number.isFinite(usableWindowTokens) || usableWindowTokens <= 0)
+        return skip("usable window unknown");
+    const protectedTags =
+        input.protectedToolTags ?? protectedToolTagNumbers(input.floorTags, input.protectedTools);
+    const candidates = input.tags
+        .filter(
+            (tag) =>
+                tag.status === "active" && tag.type === "tool" && !protectedTags.has(tag.tagNumber),
+        )
+        .sort(
+            (a, b) =>
+                resolveToolTier(b.toolName) - resolveToolTier(a.toolName) ||
+                a.tagNumber - b.tagNumber,
+        );
+    if (candidates.length === 0) return skip("no-candidates");
+    let reclaimed = 0;
+    for (const tag of candidates) reclaimed += estimateEmergencyDropReclaimTokens(tag);
+    let servedTokens = request.servedTokens;
+    for (const tag of input.floorTags) {
+        if (tag.sinceRefusal && tag.status === "active")
+            servedTokens += tag.servedTokens ?? estimateEmergencyDropReclaimTokens(tag);
+    }
+    const afterDrop = Math.round(servedTokens - reclaimed);
+    const numbers = `reclaim≈${Math.round(reclaimed)}, request≈${afterDrop} after the drop, usable window ${Math.round(usableWindowTokens)}`;
+    if (!(afterDrop < usableWindowTokens))
+        return skip(`dropping all ${candidates.length} tags would not make it fit (${numbers})`);
+    // A request that already fits is not worth a cache rewrite for a handful of
+    // tokens (see EMERGENCY_MIN_ACHIEVABLE_RECLAIM_TOKENS). One that does not
+    // fit needs the drop, however small.
+    if (
+        !input.passAlreadyPriced &&
+        servedTokens < usableWindowTokens &&
+        reclaimed < EMERGENCY_MIN_ACHIEVABLE_RECLAIM_TOKENS
+    )
+        return skip(
+            `achievable reclaim below minimum (${candidates.length} tags, reclaim≈${Math.round(reclaimed)} < ${EMERGENCY_MIN_ACHIEVABLE_RECLAIM_TOKENS})`,
+        );
+    return {
+        shouldDrop: true,
+        tagNumbers: candidates.map((tag) => tag.tagNumber),
+        reclaimTokens: Math.round(reclaimed),
+        reason: `drop at the window: all ${candidates.length} tags; ${outOfReach}; ${numbers}`,
+    };
+}
+
 /** Count current content and the planned replacement without mutating either cached representation. */
 export function measureEmergencyTag<T extends EmergencyDropTag>(
     tag: T,
@@ -498,6 +597,22 @@ export function measureEmergencyTag<T extends EmergencyDropTag>(
         : 0;
     // No replacement observation means no reclaim credit; original byte_size may describe unserved content.
     return { ...tag, servedTokens: served, reclaimableTokens: 0 };
+}
+
+/** Mark a tag created after the provider reading or after the refused request. */
+export function markNewerThanReadings<T extends EmergencyDropTag>(
+    tag: T,
+    newer: { sinceReading?: ReadonlySet<number>; newestRefusedTag?: number },
+): T {
+    const sinceReading = newer.sinceReading?.has(tag.tagNumber) === true;
+    const sinceRefusal =
+        newer.newestRefusedTag !== undefined && tag.tagNumber > newer.newestRefusedTag;
+    if (!sinceReading && !sinceRefusal) return tag;
+    return {
+        ...tag,
+        ...(sinceReading ? { sinceReading } : {}),
+        ...(sinceRefusal ? { sinceRefusal } : {}),
+    };
 }
 
 type EmergencyCalibration = { toolsRatio: number; proseRatio: number };
