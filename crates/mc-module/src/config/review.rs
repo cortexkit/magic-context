@@ -22,19 +22,7 @@ use subc_client_rs::config::{
     FieldChange, Layer, LayerValue, RecordedValue, Schema, ValidationContext,
 };
 
-/// Every setting ck-mc knows, with a node under `dreamer.tasks` for every
-/// nightly task kind a memory pack may declare. What ck-mc declares is
-/// [`schema_value`]: this file with only the installed packs' task kinds
-/// named. `rerank_backend` is user-only so an overlay can disable reranking
-/// without changing where the backend sends text or a key.
-pub(crate) const SCHEMA_JSON: &str = include_str!("../../assets/settings-schema.json");
-
-/// [`SCHEMA_JSON`], parsed: the settings of every task kind. The module page
-/// documents this whole set.
-pub(crate) fn catalog_value() -> &'static Value {
-    static VALUE: OnceLock<Value> = OnceLock::new();
-    VALUE.get_or_init(|| serde_json::from_str(SCHEMA_JSON).expect("settings-schema.json parses"))
-}
+pub(crate) use super::settings_catalog as catalog_value;
 
 /// The task kinds the installed memory packs declare, set once at startup
 /// from ck-mc's record of the last install it acknowledged

@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use cortexkit_role_llm_runner::service_tier::{parse_request, ServiceTier};
 use serde::{Deserialize, Deserializer};
 
+use crate::search::lab::DEFAULT_HISTORY_EXCERPT_CHARS;
+
 const MAX_SPEC: usize = 1024 * 1024;
 const MAX_CONTEXT: usize = 2 * 1024 * 1024;
 
@@ -34,6 +36,11 @@ pub(super) struct Spec {
     /// by judged memory id. Requires `twins`, which may be empty.
     pub findings: Option<BTreeMap<i64, Vec<Finding>>>,
     pub history_sessions: Option<Vec<String>>,
+    /// Full summaries already included in the run's documents.
+    #[serde(default)]
+    pub history_shown: Vec<String>,
+    #[serde(default = "default_history_excerpt_chars")]
+    pub history_excerpt_chars: usize,
     pub persona_dir: PathBuf,
     pub context_files: Vec<ContextFile>,
     #[serde(default)]
@@ -76,6 +83,10 @@ fn no_step_limit() -> u64 {
 
 fn rerank_by_default() -> bool {
     true
+}
+
+fn default_history_excerpt_chars() -> usize {
+    DEFAULT_HISTORY_EXCERPT_CHARS
 }
 
 /// The longest a spec may ask for. It ends a session that hangs; it is not
@@ -157,6 +168,11 @@ impl Spec {
         }
         if spec.workspace.as_deref().is_some_and(str::is_empty) {
             return Err("workspace must not be empty".into());
+        }
+        if !(80..=DEFAULT_HISTORY_EXCERPT_CHARS).contains(&spec.history_excerpt_chars) {
+            return Err(format!(
+                "history_excerpt_chars must be between 80 and {DEFAULT_HISTORY_EXCERPT_CHARS}"
+            ));
         }
         if spec.memory_ids.is_empty() || spec.memory_ids.len() > 5000 {
             return Err("memory_ids must contain between 1 and 5000 ids".into());

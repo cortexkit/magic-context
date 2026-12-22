@@ -41,7 +41,7 @@ pub const SUMMARY_CONTEXT_WINDOW: u64 = 64_000;
 /// route there. Each run still asks its runner for at most the chosen
 /// model's own output limit (see `summary::run` and `dreamer::run`).
 ///
-/// Each consumer declares its scheduling priority, which decides who gets a
+/// Each consumer that runs work declares its scheduling priority, which decides who gets a
 /// model slot that frees up when routing's per-account concurrency caps are
 /// full. A summary is `blocking`: while it waits, the person's session can't
 /// shrink. Dreamer tasks are `background` maintenance that can run later.
@@ -62,7 +62,16 @@ pub fn consumer_declarations() -> cortexkit_role_routing::declarations::Consumer
         .with_priority(ConsumerPriority::Blocking);
     summary.tools = Some(ToolsRequirement::None);
     summary.context_window = Some(SUMMARY_CONTEXT_WINDOW);
-    let mut consumers = vec![ConsumerDeclaration::new(SUMMARY_CONSUMER).with_defaults(summary)];
+    // The daemon passes role declarations through unchanged and all deployed
+    // routers read titles, so sending them needs no capability check.
+    let mut consumers = vec![
+        ConsumerDeclaration::new(SUMMARY_CONSUMER)
+            .with_title("Chat summaries")
+            .with_defaults(summary),
+        ConsumerDeclaration::new("magic-context.dream").with_title("Nightly memory"),
+    ];
+    let task_settings = &crate::config::settings_catalog()["properties"]["dreamer"]["properties"]
+        ["tasks"]["properties"];
     for demand in DREAM_DEMANDS.iter().chain(std::iter::once(&LAB_DEMAND)) {
         let mut defaults = DemandDefaults::new()
             .with_iq(demand.iq)
@@ -73,8 +82,18 @@ pub fn consumer_declarations() -> cortexkit_role_routing::declarations::Consumer
             ToolsRequirement::None
         });
         defaults.context_window = Some(demand.context_window);
-        consumers
-            .push(ConsumerDeclaration::new(dream_consumer(demand.kind)).with_defaults(defaults));
+        let title = if demand.kind == LAB_DEMAND.kind {
+            "Memory lab"
+        } else {
+            task_settings[demand.kind]["title"]
+                .as_str()
+                .expect("each nightly task has a title in the settings catalog")
+        };
+        consumers.push(
+            ConsumerDeclaration::new(dream_consumer(demand.kind))
+                .with_title(title)
+                .with_defaults(defaults),
+        );
     }
     ConsumerDeclarations::new().with_consumers(consumers)
 }

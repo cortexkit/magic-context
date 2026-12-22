@@ -9,7 +9,7 @@ description = "Reference llm-runner with mock model providers, used to test a co
 cortexkit-role-compaction = { workspace = true }
 cortexkit-role-llm-runner = { workspace = true }
 # A stand-in routing provider for the wire tests (`route.select`).
-cortexkit-role-routing = "=0.9.1"
+cortexkit-role-routing = "=0.10.0"
 cortexkit-compaction-view = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

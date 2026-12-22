@@ -82,7 +82,7 @@ cortexkit-role-tool-provider = { workspace = true }
 cortexkit-role-step-transform-provider = { workspace = true }
 # Routing picks a summarizer model the session's own runner can run; ck-mc
 # has no model chain of its own and never falls back to the session's model.
-cortexkit-role-routing = "=0.9.1"
+cortexkit-role-routing = "=0.10.0"
 cortexkit-role-budget = "=0.1.8"
 # A session moves between machines through the agent-data/v1 contract.
 cortexkit-role-agent-data = "=0.4.2"

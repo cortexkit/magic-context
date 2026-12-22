@@ -654,19 +654,23 @@ impl Attempt {
             .as_i64()
             .filter(|id| self.ids.contains(id))
             .ok_or_else(|| format!("memory {} is outside the shown set", item["id"]))?;
+        let mut item = item.clone();
         self.read_until(deadline, "submit timed out", None, |conn, _| {
             let opened = self.opened.lock().expect("opened keeper history").clone();
             verdicts::check_keeper(
-                item,
+                &mut item,
                 &self.ids,
                 chrono::Local::now().date_naive(),
                 &|reference| {
                     let reference = match reference {
-                        verdicts::HistoryRef::Citation(citation) => Some(
-                            self.history
-                                .scope
-                                .citation(conn, &self.pass.project, citation)?,
-                        ),
+                        verdicts::HistoryRef::Citation(citation) => {
+                            Some(self.history.scope.verdict_citation(
+                                conn,
+                                &self.pass.project,
+                                citation,
+                            )?)
+                        }
+                        verdicts::HistoryRef::Fact(_) => unreachable!("checking a keeper verdict"),
                         verdicts::HistoryRef::Origin(id) => {
                             self.memories.origins.get(&id).map(|(session, origin)| {
                                 origin.reference(&self.history.scope, session)
@@ -755,7 +759,8 @@ fn submit_reply(
     }
 
     let mut lines = Vec::new();
-    if saved.is_empty() && replaced.is_empty() && facts == 0 {
+    let saved_any = !saved.is_empty() || !replaced.is_empty() || facts > 0;
+    if !saved_any {
         lines.push("Nothing was saved.".to_owned());
     }
     if !saved.is_empty() {
@@ -782,6 +787,9 @@ fn submit_reply(
     }
     if remaining == 0 {
         lines.push("No memories still need a verdict.".to_owned());
+        if saved_any && refused.is_empty() {
+            lines.push(verdicts::SUBMIT_DONE.to_owned());
+        }
     } else {
         let noun = if remaining == 1 { "memory" } else { "memories" };
         lines.push(format!(
@@ -823,11 +831,47 @@ mod submit_reply_tests {
         let eleven: Vec<i64> = (11..=21).collect();
         assert_eq!(
             submit_reply(&ten, &eleven, 0, &[], 0),
-            "Saved 10 verdicts: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10.\nReplaced 11 verdicts.\nNo memories still need a verdict."
+            "Saved 10 verdicts: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10.\nReplaced 11 verdicts.\nNo memories still need a verdict.\nEvery verdict is recorded. Answer with the single word done."
         );
         assert_eq!(
             submit_reply(&eleven, &ten, 0, &[], 0),
-            "Saved 11 verdicts.\nReplaced 10 verdicts: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10.\nNo memories still need a verdict."
+            "Saved 11 verdicts.\nReplaced 10 verdicts: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10.\nNo memories still need a verdict.\nEvery verdict is recorded. Answer with the single word done."
         );
+    }
+
+    #[test]
+    fn submit_normalization_keeper_says_done_only_after_the_last_verdict() {
+        let done = "Every verdict is recorded. Answer with the single word done.";
+        assert!(!submit_reply(&[1], &[], 0, &[], 1).contains(done));
+        assert!(submit_reply(&[2], &[], 0, &[], 0).ends_with(done));
+        assert!(
+            !submit_reply(&[], &[], 0, &[json!({"id":9,"error":"not in set"})], 0).contains(done)
+        );
+    }
+
+    #[test]
+    fn keeper_submit_done_waits_for_refused_replacement_or_fact() {
+        let done = "Every verdict is recorded. Answer with the single word done.";
+        for (refusal, replacements, facts) in [
+            (
+                json!({"id":1,"error":"checked must not be blank for keep"}),
+                vec![1],
+                0,
+            ),
+            (
+                json!({"fact":"Old name","error":"ref must not be blank"}),
+                vec![],
+                1,
+            ),
+        ] {
+            let reply = submit_reply(&[2], &[], 0, &[refusal], 0);
+            assert!(
+                reply.contains("Refused 1:") && reply.contains("No memories still need a verdict."),
+                "{reply}"
+            );
+            assert!(!reply.contains(done), "{reply}");
+            let settled = submit_reply(&[], &replacements, facts, &[], 0);
+            assert!(settled.ends_with(done), "{settled}");
+        }
     }
 }

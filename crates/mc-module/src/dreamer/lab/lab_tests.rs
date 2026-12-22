@@ -608,7 +608,7 @@ async fn lab_without_sidekick_keeps_its_send_and_request_bytes() {
         pins,
         [
             "d783f1e07f770e8c2cadcffddb512a7e81650db0dd661083b80121152caccbce",
-            "e8ce1b660f957bafcf96ed13e6359aa947847d41c5810f6b7ecdd18d5ecd156d",
+            "636c470a58c8c42f5d95ab92f45eda02d1adf65010f45d7586353d5663b2ecd3",
         ]
     );
 }
@@ -2409,7 +2409,7 @@ async fn submit_names_only_accepted_replacements_and_keeps_guards() {
     assert!(text(0).lines().all(|line| !line.starts_with("replaced:")));
     assert!(text(1).contains("verdicts[0] (id 7): checked must not be blank for keep"));
     assert_eq!(text(1).lines().last(), Some("replaced: 2"));
-    assert_eq!(text(2), "recorded 2; 0 of 2 still open\nreplaced: 2, 7");
+    assert_eq!(text(2), "recorded 2; 0 of 2 still open\nreplaced: 2, 7\nEvery verdict is recorded. Answer with the single word done.");
 }
 
 #[tokio::test]

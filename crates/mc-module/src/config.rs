@@ -35,7 +35,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use cortexkit_paths::{EnvSource, SystemEnv};
@@ -60,6 +60,19 @@ use crate::embedding;
 use crate::pass::Settings;
 use crate::vault::{ApiKey, Secret, Vault};
 pub(crate) use user_tier::UserTier;
+
+/// Every setting ck-mc knows. `rerank_backend` is user-only so a project can
+/// turn reranking off without changing where the backend sends text or a key.
+pub(crate) const SETTINGS_SCHEMA_JSON: &str = include_str!("../assets/settings-schema.json");
+
+/// The full settings catalog, including every nightly task a memory pack can
+/// declare. Routing needs the titles even without managed settings.
+pub(crate) fn settings_catalog() -> &'static Value {
+    static VALUE: OnceLock<Value> = OnceLock::new();
+    VALUE.get_or_init(|| {
+        serde_json::from_str(SETTINGS_SCHEMA_JSON).expect("settings-schema.json parses")
+    })
+}
 
 /// The highest execute threshold any setting can reach, as the plugin caps
 /// it: above it too little room is left to act before the window fills.

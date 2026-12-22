@@ -25,7 +25,7 @@ fn visit_embedded_text(mut visit: impl FnMut(&str, &str, &[u8])) {
         "assets/catalog_tools_only_light.txt",
         catalog::TOOLS_ONLY_LIGHT
     );
-    entry!("assets/settings-schema.json", config::review::SCHEMA_JSON);
+    entry!("assets/settings-schema.json", config::SETTINGS_SCHEMA_JSON);
     entry!(
         "../../packages/plugin/src/features/magic-context/storage-db.ts",
         context_db::STORAGE_SOURCE

@@ -304,7 +304,7 @@ async fn wire_fixture(two: bool) {
     assert!(text(6).contains("not in the keeper mirror"));
     assert_eq!(
         text(7),
-        "Saved 1 verdict: 1.\nNo memories still need a verdict."
+        "Saved 1 verdict: 1.\nNo memories still need a verdict.\nEvery verdict is recorded. Answer with the single word done."
     );
     assert_eq!(text(8), "main content");
     let expected = if two {
@@ -1035,6 +1035,95 @@ fn opaque_history_refs_do_not_need_a_separate_session_field() {
         )
         .is_err());
     });
+}
+
+#[tokio::test]
+async fn submit_normalization_accepts_history_refs_in_the_keeper() {
+    for labelled in [false, true] {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = canonicalize_for_git(scratch.path()).unwrap();
+        let pass = pass(&root, false).await;
+        let db = store(&root);
+        for id in 1..=4 {
+            memory(&db, id, "project", &pass.project, &format!("Rule {id}."));
+        }
+        db.with_connection(|conn| -> rusqlite::Result<()> {
+            for session in ["source", "other"].into_iter().take(1 + usize::from(labelled)) {
+                conn.execute("INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES (?1,'mock',?2,1)",params![session,pass.project])?;
+                conn.execute("INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,title,content,created_at)
+                  VALUES (?1,'mock',1,1,4,'Ruling','The change was approved.',?2)",params![session,if session == "source" { 1000 } else { 2000 }])?;
+            }
+            conn.execute("INSERT INTO message_history_fts(session_id,message_ordinal,message_id,role,content)
+              VALUES ('source',12,'source-12','user','This is the new rule.')", [])?;
+            conn.execute("INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid,message_time_ms)
+              VALUES ('source',12,?1,1000)", [conn.last_insert_rowid()])?;
+            Ok(())
+        }).unwrap();
+        let plan = reserve(
+            &db,
+            "history-citations",
+            &pass.project,
+            &pass.folder,
+            day(10),
+            1..=4,
+        )
+        .unwrap()
+        .remove(0);
+        let label = if labelled { "s1:" } else { "" };
+        let range = format!("{label}1-4");
+        let person = format!("{label}12");
+        let canonical_range = format!("history:{range}");
+        let canonical_person = format!("history:{person}");
+        let calls = vec![
+            submit(retire(1, "history", &range)),
+            submit(retire(1, "history", &format!("{label}bad-range"))),
+            json!({"name":"history_read","arguments":{"ref":range}}),
+            json!({"name":"history_read","arguments":{"ref":person}}),
+            submit(retire(1, "history", &range)),
+            submit(retire(2, "history", &canonical_range)),
+            submit(retire(3, "history", &person)),
+            submit(retire(4, "history", &canonical_person)),
+        ];
+        let client = client(
+            &["p/a"],
+            &[Ends::KeeperTools(calls, Box::new(Ends::Reply("done")))],
+        );
+        let end = run_session(&client, db.clone(), pass, plan.key, "aft", options())
+            .await
+            .unwrap();
+        end.result.unwrap().unwrap();
+        let results = client.lab_tool_results.lock().unwrap();
+        let text = |index: usize| results[index]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text(0).contains(&format!(
+                "you cited history ref {range} but did not open it"
+            )),
+            "{}",
+            text(0)
+        );
+        assert!(
+            text(1).contains("history evidence ref")
+                && text(1).contains("<start>-<end>")
+                && text(1).contains("<number>")
+                && !text(1).contains("history_read"),
+            "{}",
+            text(1)
+        );
+        let saved = db.with_connection(|conn| {
+            conn.prepare("SELECT json_extract(verdict_json,'$.evidence[0].ref') FROM keeper_verdicts ORDER BY memory_id")
+                .unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        });
+        assert_eq!(
+            saved,
+            [
+                canonical_range.clone(),
+                canonical_range,
+                canonical_person.clone(),
+                canonical_person
+            ]
+        );
+    }
 }
 
 async fn history_attempt(scratch: &Path) -> (Arc<ContextDb>, Arc<Attempt>, Child) {

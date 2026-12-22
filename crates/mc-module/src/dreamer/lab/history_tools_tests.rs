@@ -12,6 +12,120 @@ fn stored_summary(
         VALUES (?1,'mock',?2,?2,?3,?4,?5,?6,1)", params![session,start,end,title,tiers.0,tiers.1]).unwrap();
 }
 
+#[tokio::test]
+async fn history_shown_opens_only_the_listed_citations_and_origins() {
+    for sessions in [vec!["session-p"], vec!["session-p2", "session-p"]] {
+        let fixture = Fixture::new();
+        let conn = fixture.open_frozen();
+        stored_summary(
+            &conn,
+            "session-p",
+            5,
+            8,
+            "Later record",
+            ("A different conclusion.", ""),
+        );
+        stored_summary(
+            &conn,
+            "session-p",
+            9,
+            12,
+            "Unread record",
+            ("Not in the supplied text.", ""),
+        );
+        conn.execute("UPDATE memories SET source_session_id='session-p', source_ordinals_json='[[1,4]]' WHERE id=7", []).unwrap();
+        drop(conn);
+
+        let label = if sessions.len() == 1 { "" } else { "s2:" };
+        let listed = format!("{label}5-8");
+        let unlisted = format!("{label}9-12");
+        let mut spec = fixture.spec_value();
+        spec["history_sessions"] = json!(sessions);
+        spec["history_shown"] = json!([format!("{label}01-04"), listed]);
+        spec["tools"] = json!(["submit"]);
+        let lab = Arc::new(Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap());
+
+        let cite = |reference: &str| {
+            let mut item = verdict(2, "Current history supports the memory.");
+            item["evidence"] =
+                json!([{"kind":"history","ref":reference,"shows":"A later decision."}]);
+            json!({"verdicts":[item]})
+        };
+        let error = lab
+            .clone()
+            .tool("submit", cite(&unlisted))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains(&format!(
+                "you cited history ref {unlisted} but did not open it"
+            )),
+            "{error}"
+        );
+        lab.clone().tool("submit", cite(&listed)).await.unwrap();
+        for action in ["rewrite", "retire"] {
+            let mut item = removal(7, action);
+            reasoning(&mut item);
+            if action == "rewrite" {
+                item["new_text"] = json!("What the project does now.");
+            }
+            lab.clone()
+                .tool("submit", json!({"verdicts":[item]}))
+                .await
+                .unwrap();
+            assert_eq!(fixture.output("verdicts.json")[0]["verdict"], action);
+        }
+    }
+}
+
+#[tokio::test]
+async fn history_shown_empty_or_absent_leaves_the_origin_unopened() {
+    for explicit in [false, true] {
+        let fixture = Fixture::new();
+        let conn = fixture.open_frozen();
+        conn.execute("UPDATE memories SET source_session_id='session-p', source_ordinals_json='[[1,4]]' WHERE id=7", []).unwrap();
+        drop(conn);
+        let mut spec = fixture.spec_value();
+        spec["history_sessions"] = json!(["session-p"]);
+        if explicit {
+            spec["history_shown"] = json!([]);
+        }
+        let lab = Arc::new(Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap());
+        let mut item = removal(7, "retire");
+        reasoning(&mut item);
+        let error = lab
+            .tool("submit", json!({"verdicts":[item]}))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("read this memory's origin summary (1-4) with history_read"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn history_shown_rejects_bad_references_when_loading_the_spec() {
+    for reference in ["s1:99-100", "s9:1-4", "s1:12", "1-4", "history:s1:1-4"] {
+        let fixture = Fixture::new();
+        let mut spec = fixture.spec_value();
+        spec["history_sessions"] = json!(["session-p", "session-p2"]);
+        spec["history_shown"] = json!(["s1:1-4", reference]);
+        let Err(error) = fixture.start(&spec).await else {
+            panic!("accepted history_shown reference {reference:?}");
+        };
+        assert!(
+            error.contains("history_shown ref must name a stored summary")
+                && error.contains(reference),
+            "{error}"
+        );
+        assert!(
+            !fixture.out.exists(),
+            "invalid spec reserved an output directory"
+        );
+    }
+}
+
 #[test]
 fn history_search_fuses_words_and_meaning_without_hiding_the_persons_message() {
     use crate::search::{lab::History, sources::Semantic};
@@ -145,6 +259,102 @@ fn ordinary_message_lane_and_fused_history_keep_their_fixture_output() {
         "Snippet: sharedterm advice\n\n",
         "Message history: 1 raw-message match is newer than the last compartment boundary (already in your context)."
     ));
+}
+
+#[tokio::test]
+async fn history_excerpt_chars_limits_every_group_without_changing_default() {
+    async fn search(cap: Option<usize>) -> (String, String, String) {
+        let fixture = Fixture::new();
+        let conn = fixture.open_frozen();
+        let body = format!("sharedterm {}", "é".repeat(500));
+        conn.execute(
+            "UPDATE compartments SET content=?1 WHERE session_id='session-p'",
+            [&body],
+        )
+        .unwrap();
+        conn.execute("UPDATE memories SET content=?1 WHERE id=7", [&body])
+            .unwrap();
+        conn.execute(
+            "DELETE FROM message_fts_rowid_map WHERE session_id='session-p'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM message_history_fts WHERE session_id='session-p'",
+            [],
+        )
+        .unwrap();
+        index_message(&conn, "session-p", 2, "user", &body, 1000);
+        index_message(&conn, "session-p", 3, "assistant", &body, 1000);
+        conn.execute("INSERT INTO git_commits (sha, project_path, short_sha, message, author, committed_at, indexed_at)
+            VALUES ('abc123', 'p', 'abc123', ?1, 'author', 32503680000000, 1000)", [&body]).unwrap();
+        drop(conn);
+        let mut spec = fixture.spec_value();
+        spec["history_sessions"] = json!(["session-p"]);
+        spec["tools"] = json!(["history_search", "history_read", "memory_search"]);
+        spec["rerank"] = json!(false);
+        if let Some(cap) = cap {
+            spec["history_excerpt_chars"] = json!(cap);
+        }
+        let lab = Arc::new(Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap());
+        let history = lab
+            .clone()
+            .tool(
+                "history_search",
+                json!({"query":"sharedterm","include_agent":true}),
+            )
+            .await
+            .unwrap();
+        let read = lab
+            .clone()
+            .tool("history_read", json!({"ref":"1-4"}))
+            .await
+            .unwrap();
+        let memory = lab
+            .tool("memory_search", json!({"query":"7"}))
+            .await
+            .unwrap();
+        (history, read, memory)
+    }
+
+    let default = search(None).await;
+    let full = search(Some(400)).await;
+    assert_eq!(default, full);
+    let short = search(Some(80)).await;
+    for title in [
+        "Summaries",
+        "The person's messages",
+        "Agent messages",
+        "Commits",
+    ] {
+        let full = group(&default.0, title);
+        let short = group(&short.0, title);
+        let (full_head, full_body) = full.trim_end().split_once('\n').unwrap();
+        let (short_head, short_body) = short.trim_end().split_once('\n').unwrap();
+        let short_body = short_body.strip_prefix("Snippet: ").unwrap_or(short_body);
+        assert_eq!(full_head, short_head, "{title}");
+        assert!(full_body.chars().count() > 80, "{title}: {full_body}");
+        assert_eq!(
+            short_body,
+            format!("sharedterm {}…", "é".repeat(68)),
+            "{title}"
+        );
+    }
+    assert_eq!(default.1, short.1, "history_read");
+    assert_eq!(default.2, short.2, "memory_search");
+
+    for bad_cap in [79, 401] {
+        let fixture = Fixture::new();
+        let mut spec = fixture.spec_value();
+        spec["history_excerpt_chars"] = json!(bad_cap);
+        let Err(error) = fixture.start(&spec).await else {
+            panic!("accepted history_excerpt_chars {bad_cap}");
+        };
+        assert!(
+            error.contains("history_excerpt_chars must be between 80 and 400"),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -755,7 +965,7 @@ async fn submit_confirmation_off_preserves_the_reply_and_file_shape() {
         .await;
     assert_eq!(
         answer(&client.lab_tool_results.lock().unwrap(), 0),
-        "recorded 2; 0 of 2 still open"
+        "recorded 2; 0 of 2 still open\nEvery verdict is recorded. Answer with the single word done."
     );
     let expected = serde_json::to_string_pretty(&[retire, keep]).unwrap() + "\n";
     assert_eq!(

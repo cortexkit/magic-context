@@ -1,6 +1,7 @@
 //! A project-history scope for frozen lab databases. Ordinary search still
 //! reads only its own session and hides messages already in the model's view.
 
+use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -18,6 +19,7 @@ pub(crate) use people::PersonSnapshot;
 
 // Bound the relevance ranking before sorting by date so newest stays about the subject.
 const NEWEST_RANK_LIMIT: usize = 30;
+pub(crate) const DEFAULT_HISTORY_EXCERPT_CHARS: usize = 400;
 pub(crate) const MEMORY_SEARCH_DEFAULT_LIMIT: usize = 10;
 pub(crate) const ORDER_REMOVED: &str = "order was removed; every result now lists the most relevant hits and, under them, the newest hits that are about the subject";
 
@@ -295,6 +297,7 @@ fn limit(input: &Value, default: usize, max: usize) -> usize {
 }
 
 pub(crate) struct History {
+    excerpt_chars: usize,
     project: String,
     sessions: Vec<HistorySession>,
     pub(crate) scope: HistoryScope,
@@ -558,6 +561,11 @@ impl History {
         Self::with_scope(conn, project, true, scope)
     }
 
+    pub(crate) fn with_excerpt_chars(mut self, excerpt_chars: usize) -> Self {
+        self.excerpt_chars = excerpt_chars;
+        self
+    }
+
     fn with_scope(
         conn: &Connection,
         project: &str,
@@ -580,6 +588,7 @@ impl History {
             Vec::new()
         };
         Ok(Self {
+            excerpt_chars: DEFAULT_HISTORY_EXCERPT_CHARS,
             project: project.to_owned(),
             scope,
             sessions,
@@ -679,6 +688,7 @@ impl History {
             limit: depth,
             dates,
             semantic,
+            excerpt_chars: self.excerpt_chars,
         };
         let include_agent = input["include_agent"].as_bool().unwrap_or(false);
         let project = &self.project;
@@ -771,9 +781,9 @@ impl History {
             if let Hit::Chunk(chunk) = &mut hit.hit {
                 if chunk.snippet.is_none() {
                     let body = summary_body(conn, chunk.compartment_id)?;
-                    let snippet = text::matched_snippet(&body, query, 400);
+                    let snippet = text::matched_snippet(&body, query, self.excerpt_chars);
                     chunk.snippet = Some(if snippet.is_empty() {
-                        char_prefix(&body, 400).0.to_owned()
+                        char_prefix(&body, self.excerpt_chars).0.to_owned()
                     } else {
                         snippet
                     });
@@ -825,11 +835,16 @@ impl History {
                     .collect::<Result<_, String>>()?;
             }
         }
-        Ok(PreparedHistory { skipped, groups })
+        Ok(PreparedHistory {
+            skipped,
+            groups,
+            excerpt_chars: self.excerpt_chars,
+        })
     }
 }
 
 pub(crate) struct PreparedHistory {
+    excerpt_chars: usize,
     skipped: usize,
     pub(crate) groups: Vec<Group>,
 }
@@ -988,7 +1003,7 @@ impl PreparedHistory {
                         {
                             marks.push_str(" (older than the memory)");
                         }
-                        hit.render(index + 1, now, scope, &marks)
+                        hit.render(index + 1, now, scope, &marks, self.excerpt_chars)
                     })
                     .collect::<Vec<_>>()
                     .join("\n\n")
@@ -1499,7 +1514,60 @@ impl HistoryScope {
     ) -> Result<String, String> {
         let invalid = || self.ref_error(reference);
         let bare = reference.strip_prefix("history:").ok_or_else(invalid)?;
-        let (session, position) = self.parse_ref(bare).ok_or_else(invalid)?;
+        self.resolve_citation(conn, project, bare, invalid)
+    }
+
+    pub(crate) fn verdict_citation(
+        &self,
+        conn: &Connection,
+        project: &str,
+        reference: &str,
+    ) -> Result<String, String> {
+        let invalid = || {
+            let label = if self.labelled { "<label>:" } else { "" };
+            format!(
+                "history evidence ref must name an existing summary ({label}<start>-<end>) or person's message ({label}<number>), with an optional history: prefix{}; got {reference:?}",
+                self.label_error()
+            )
+        };
+        let bare = reference.strip_prefix("history:").unwrap_or(reference);
+        self.resolve_citation(conn, project, bare, invalid)
+    }
+
+    pub(crate) fn shown_summaries(
+        conn: &Connection,
+        project: &str,
+        selected: Option<&[String]>,
+        references: &[String],
+    ) -> Result<BTreeSet<String>, String> {
+        let scope = Self::load(conn, project, selected, false)?;
+        references
+            .iter()
+            .map(|reference| {
+                let invalid = || {
+                    format!(
+                        "history_shown ref must name a stored summary as {}{}; got {reference:?}",
+                        scope.reference_form(),
+                        scope.label_error()
+                    )
+                };
+                let Some((session, Position::Summary(start, end))) = scope.parse_ref(reference)
+                else {
+                    return Err(invalid());
+                };
+                scope.resolve_summary(conn, project, session, (start, end), invalid)
+            })
+            .collect()
+    }
+
+    fn resolve_citation(
+        &self,
+        conn: &Connection,
+        project: &str,
+        reference: &str,
+        invalid: impl Fn() -> String,
+    ) -> Result<String, String> {
+        let (session, position) = self.parse_ref(reference).ok_or_else(&invalid)?;
         let (start, end) = match position {
             Position::Summary(start, end) => (start, end),
             Position::Person(number) => {
@@ -1511,6 +1579,17 @@ impl HistoryScope {
                 return self.reference(session, number).ok_or_else(invalid);
             }
         };
+        self.resolve_summary(conn, project, session, (start, end), invalid)
+    }
+
+    fn resolve_summary(
+        &self,
+        conn: &Connection,
+        project: &str,
+        session: &str,
+        (start, end): (i64, i64),
+        invalid: impl Fn() -> String,
+    ) -> Result<String, String> {
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM compartments c
              JOIN session_projects p ON p.session_id=c.session_id AND p.harness=c.harness
@@ -1786,6 +1865,7 @@ struct SummaryQuery<'a> {
     limit: usize,
     dates: Option<messages::DateRange>,
     semantic: Option<sources::Semantic<'a>>,
+    excerpt_chars: usize,
 }
 
 fn summary_hits(
@@ -1796,10 +1876,10 @@ fn summary_hits(
     mut timing: Option<&mut HistorySearchTiming>,
 ) -> Result<Vec<Evidence>, String> {
     let SummaryQuery {
-        query,
         limit,
         dates,
         semantic,
+        ..
     } = *query;
     if dates.is_some() && session.times.0.is_empty() {
         return Ok(Vec::new());
@@ -1807,7 +1887,7 @@ fn summary_hits(
     let (words, excluded) = HistorySearchTiming::measure(
         timing.as_deref_mut(),
         |t| &mut t.fts,
-        || lexical_summaries(conn, project, session, query, limit, dates),
+        || lexical_summaries(conn, project, session, query),
     )?;
     if let Some(timing) = timing.as_ref() {
         timing.check()?;
@@ -1871,10 +1951,15 @@ fn lexical_summaries(
     conn: &Connection,
     project: &str,
     session: &HistorySession,
-    query: &str,
-    limit: usize,
-    dates: Option<messages::DateRange>,
+    wanted: &SummaryQuery<'_>,
 ) -> Result<(Vec<sources::ChunkHit>, usize), String> {
+    let SummaryQuery {
+        query,
+        limit,
+        dates,
+        excerpt_chars,
+        ..
+    } = *wanted;
     // Compartments have an index by session and are much fewer than raw
     // messages. Stream only the selected session's summaries, keeping top hits.
     let mut statement = conn
@@ -1911,7 +1996,7 @@ fn lexical_summaries(
         if score <= 0.0 {
             continue;
         }
-        let snippet = Some(text::matched_snippet(matched, query, 400));
+        let snippet = Some(text::matched_snippet(matched, query, excerpt_chars));
         hits.push(sources::ChunkHit {
             compartment_id: row.get(0).map_err(show)?,
             title,
@@ -2059,24 +2144,42 @@ impl Evidence {
         }
     }
 
-    fn render(&self, index: usize, now: i64, scope: &HistoryScope, marks: &str) -> String {
+    fn render(
+        &self,
+        index: usize,
+        now: i64,
+        scope: &HistoryScope,
+        marks: &str,
+        excerpt_chars: usize,
+    ) -> String {
         let reference = self.reference(scope);
         let date = self.date.render();
         if let Hit::Chunk(hit) = &self.hit {
-            let snippet = hit
-                .snippet
-                .as_deref()
-                .map_or_else(|| text::preview(&hit.title), |s| format!("Snippet: {s}"));
+            let snippet = hit.snippet.as_deref().map_or_else(
+                || shorten_excerpt(&text::preview(&hit.title), excerpt_chars).into_owned(),
+                |s| format!("Snippet: {}", shorten_excerpt(s, excerpt_chars)),
+            );
             return format!("[{index}] [message] score={:.2} match={} title={} date={date} ref={reference}{marks}\n{snippet}",
                 hit.score, hit.match_type, hit.title);
         }
         let block = super::format_hit(&self.hit, index, "", now);
         let (head, text) = block.split_once('\n').unwrap_or((&block, ""));
+        let text = shorten_excerpt(text, excerpt_chars);
         let headline = self
             .headline
             .as_ref()
             .map_or_else(String::new, |title| format!(" title={title}"));
         format!("{head}{headline} date={date} ref={reference}{marks}\n{text}")
+    }
+}
+
+fn shorten_excerpt(text: &str, chars: usize) -> Cow<'_, str> {
+    // At the default size keep each source's original formatting, including
+    // the ellipsis a summary adds outside its matching window.
+    if chars < DEFAULT_HISTORY_EXCERPT_CHARS && char_prefix(text, chars).1 {
+        Cow::Owned(format!("{}…", char_prefix(text, chars - 1).0.trim_end()))
+    } else {
+        Cow::Borrowed(text)
     }
 }
 
@@ -2267,6 +2370,7 @@ mod tests {
             commits.rerank_candidates = commits.hits.clone();
             commits.reorder(&[commit]);
             PreparedHistory {
+                excerpt_chars: DEFAULT_HISTORY_EXCERPT_CHARS,
                 groups: vec![summaries, commits],
                 skipped: 0,
             }
