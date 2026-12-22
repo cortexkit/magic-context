@@ -314,7 +314,13 @@ async fn docs_folder_with_a_pending_suggestion_elsewhere_is_skipped() {
     let suggestion = NewProposal {
         project: PROJECT.into(),
         run_id: None,
-        checkout: suggestion_folder.clone(),
+        // As the task stores it: git's spelling of the folder, which on
+        // Windows isn't the canonical one.
+        checkout: crate::dreamer::branches::main_checkout(Path::new(&suggestion_folder))
+            .unwrap()
+            .into_os_string()
+            .into_string()
+            .unwrap(),
         base_commit: suggestion_repo.git(&["rev-parse", "HEAD"]),
         created_at: now_ms(),
         documents: vec![DocumentResult {
