@@ -178,6 +178,7 @@ describe("copySessionStateForClone", () => {
             "msg_gone",
             `${MERGED_REASONING_PARTS_PREFIX}${JSON.stringify(["msg_gone", [0]])}`,
             encodePiContentDecision("reminder-strip", "msg_a:p0"),
+            encodePiContentDecision("tool-reminder-cutoff", "17"),
             "binding_mismatch:msg_a",
             "binding_mismatch:msg_gone",
         ];
@@ -198,7 +199,7 @@ describe("copySessionStateForClone", () => {
             SOURCE,
             DESTINATION,
             identityFilter({
-                includeMessageId: (id) => id !== "msg_gone",
+                includeMessageId: (id) => id !== "msg_gone" && id !== "17",
                 mapMessageId: (id) => `${id}_clone`,
             }),
         );
@@ -214,6 +215,8 @@ describe("copySessionStateForClone", () => {
             "msg_a_clone",
             `${MERGED_REASONING_PARTS_PREFIX}${JSON.stringify(["msg_a_clone", ["prt_1_clone", 2]])}`,
             encodePiContentDecision("reminder-strip", "msg_a_clone:p0"),
+            // A tag number, not a message id: the clone keeps its tags' numbers.
+            encodePiContentDecision("tool-reminder-cutoff", "17"),
             "binding_mismatch:msg_a_clone",
         ]);
         expect(getTemporalDecisions(db, DESTINATION)).toEqual(

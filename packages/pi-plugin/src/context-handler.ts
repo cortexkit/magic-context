@@ -91,6 +91,7 @@ import {
 	getChannel1NudgeState,
 	getDroppedTagsByNumbers,
 	getMaxDroppedTagNumber,
+	getMaxTagNumberBySession,
 	getOldestActiveUnprotectedToolTags,
 	getPendingOps,
 	getPendingOpsCount,
@@ -11386,7 +11387,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	};
 	// Call ids can repeat across owners; only the matched arc and its paired
 	// results contribute locations, not unrelated turns reusing the same id.
-	const recordStaleReduceEdit = (tag: {
+	const recordToolArcEdit = (tag: {
 		messageId: string;
 		toolOwnerMessageId: string | null;
 	}): void => {
@@ -12317,6 +12318,10 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		tagToolTokenCache = new Map();
 		piTagToolTokenCacheBySession.set(args.sessionId, tagToolTokenCache);
 	}
+	const highestTagBeforePass = getMaxTagNumberBySession(
+		args.db,
+		args.sessionId,
+	);
 	// Without tag targets none of the session's persisted drops can be
 	// replayed, so a tagging failure must not fall through to Pi's raw
 	// messages; see runPersistedReplayStage.
@@ -13345,7 +13350,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 							: undefined,
 						routine: routineCleanupApplied,
 						staleReduceStripEnabled: true,
-						onStaleReduceEdit: recordStaleReduceEdit,
+						onStaleReduceEdit: recordToolArcEdit,
 						// Tiered emergency drop fires only at the derived force band AND when the
 						// ceiling is known. For Pi, forceMaterialization already includes
 						// the derived force-band and emergency conditions.
@@ -13394,7 +13399,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 								: undefined,
 							routine: true,
 							staleReduceStripEnabled: true,
-							onStaleReduceEdit: recordStaleReduceEdit,
+							onStaleReduceEdit: recordToolArcEdit,
 							caveman: args.isSubagent ? undefined : args.heuristics?.caveman,
 							richTextRows: args.richTextRows,
 						},
@@ -13833,6 +13838,8 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		);
 	}
 
+	const restoredToolArcs: Parameters<typeof recordToolArcEdit>[0][] = [];
+	const wholeReminderCalls = new Set<string>();
 	// Compression can restore original text, including system reminders that an
 	// earlier request omitted. Reproduce those omissions after compression even
 	// when new cleanup is disabled. Use the original targets: newTargets blocks
@@ -13853,6 +13860,15 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		),
 		legacyReminderTagNumbers: textIdentityPlan.legacyReminderTagNumbers,
 		cacheBusting: isCacheBustingPass,
+		highestTagBeforePass,
+		// The same bar as a first image strip: kept signed thinking holds every
+		// earlier byte, and a side turn's request is not the session's next one.
+		mayRestoreToolResults:
+			isCacheBustingPass && !protectedSignedPrefix && !args.sideTurn,
+		onReminderResultSentWhole: (tag, restored) => {
+			wholeReminderCalls.add(tag.messageId);
+			if (restored) restoredToolArcs.push(tag);
+		},
 	});
 
 	// 5. Commit tagging mutations back to Pi messages BEFORE injecting
@@ -13897,6 +13913,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				changes: transcript.getToolInputChanges(),
 				canApply: isCacheBustingPass,
 				keptRealArgumentCalls: transcript.getKeptRealArgumentCalls(),
+				wholeReminderCalls,
 			},
 			nativeInputs,
 		);
@@ -13936,6 +13953,9 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			args.contextUsage.inputTokens,
 		);
 	}
+	// Recorded after the reclaim episode above: returning text reclaims nothing,
+	// but it does change bytes in front of any newer kept thinking.
+	for (const tag of restoredToolArcs) recordToolArcEdit(tag);
 	if (toolReclaimApplicationOpportunity) {
 		advanceToolReclaimWatermarkByDistance(
 			args.db,

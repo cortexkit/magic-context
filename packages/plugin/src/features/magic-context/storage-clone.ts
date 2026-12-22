@@ -190,6 +190,11 @@ function clonePiContentDecisions(
         const decision = decodePiContentDecision(entry);
         if (decision) {
             const [kind, id] = decision;
+            // Holds a tag number, and a clone keeps its tags' numbers.
+            if (kind === "tool-reminder-cutoff") {
+                copied.push(entry);
+                continue;
+            }
             const root = kind === "reminder-strip" ? id.replace(/:p\d+$/, "") : id;
             if (!filter.includeMessageId(root)) continue;
             copied.push(

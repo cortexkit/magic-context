@@ -81,6 +81,7 @@ import { hasUserAnswerMetadata } from "@magic-context/core/shared/user-answer";
 import { keptCallArgumentBytes } from "./kept-call-fit-pi";
 import {
 	canRemoveNativeToolCall,
+	REPLACED_TOOL_INPUT_KEY,
 	removeNativeToolCall,
 	rewriteNativeAssistantTexts,
 } from "./native-replay-pi";
@@ -853,7 +854,7 @@ function createPiAssistantPart(
 				return true;
 			}
 			if (p?.type === "toolCall") {
-				const replacementArgs = { __magic_context_replacement__: newText };
+				const replacementArgs = { [REPLACED_TOOL_INPUT_KEY]: newText };
 				try {
 					if (JSON.stringify(p.arguments) === JSON.stringify(replacementArgs)) {
 						return false;

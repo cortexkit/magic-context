@@ -20,6 +20,9 @@ import { isPiSystemEntry } from "./system-entry-pi";
 
 export { isPiDropPlaceholder };
 
+/** The only argument of a call whose arguments were replaced by plain text. */
+export const REPLACED_TOOL_INPUT_KEY = "__magic_context_replacement__";
+
 const TAG_LABEL = /^§\d+§ /u;
 const RESPONSES_APIS = new Set([
 	"openai-responses",

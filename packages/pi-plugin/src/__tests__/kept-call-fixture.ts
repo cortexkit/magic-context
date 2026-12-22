@@ -294,6 +294,15 @@ export function fixture(
 			},
 		});
 	};
+	/** Send another host event to its handler, in the context of the last pass. */
+	const emit = async (name: string, event: unknown): Promise<unknown> => {
+		const handler = fake.handlers.get(name);
+		if (!handler) throw new Error(`Missing ${name} handler`);
+		return (handler as (event: unknown, ctx: unknown) => unknown)(
+			event,
+			lastContext,
+		);
+	};
 	const tag = (call = CALL) => {
 		const row = getTagsBySession(db, sessionId).find(
 			(candidate) => candidate.type === "tool" && candidate.messageId === call,
@@ -316,6 +325,7 @@ export function fixture(
 		flush,
 		restart,
 		check,
+		emit,
 		tag,
 		results,
 		logs,

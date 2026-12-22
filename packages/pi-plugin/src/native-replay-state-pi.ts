@@ -11,9 +11,13 @@ import { isRecord } from "@magic-context/core/shared/record-type-guard";
 import {
 	clearNativeReasoning,
 	NATIVE_TOOL_REMOVAL_MARKER,
+	REPLACED_TOOL_INPUT_KEY,
 	rewriteNativeToolInput,
 } from "./native-replay-pi";
 import { SYNTH_USER_ID_PREFIX } from "./read-session-pi";
+
+const isReplacedToolInput = (input: unknown): boolean =>
+	isRecord(input) && REPLACED_TOOL_INPUT_KEY in input;
 
 type ReplayArgs = {
 	db: ContextDatabase;
@@ -147,6 +151,12 @@ export function applyNativeToolInputReplayPi(
 		 * call its message still carries.
 		 */
 		keptRealArgumentCalls?: ReadonlySet<string>;
+		/**
+		 * Calls whose result is only a reminder and is sent whole. An older
+		 * release sent such a pair emptied and may have saved the replaced
+		 * arguments here; they no longer apply once the call carries its own.
+		 */
+		wholeReminderCalls?: ReadonlySet<string>;
 	},
 	saved: ReadonlyMap<string, string>,
 ): number {
@@ -177,6 +187,12 @@ export function applyNativeToolInputReplayPi(
 			const parsed: unknown = JSON.parse(input);
 			if (!isRecord(parsed))
 				throw new Error("Invalid persisted native tool input");
+			if (
+				args.wholeReminderCalls?.has(call.id as string) &&
+				isReplacedToolInput(parsed) &&
+				!isReplacedToolInput(call.arguments)
+			)
+				continue;
 			const candidate = { ...replay };
 			rewriteNativeToolInput(candidate, call.id as string, parsed);
 			if (candidate.providerPayload !== replay.providerPayload)

@@ -1,6 +1,7 @@
 import {
 	encodePiContentDecision,
 	freezePiContentDecision,
+	readToolReminderCutoff,
 } from "@magic-context/core/features/magic-context/pi-content-decisions";
 import { getSourceContents } from "@magic-context/core/features/magic-context/storage-source";
 import type { TagEntry } from "@magic-context/core/features/magic-context/types";
@@ -26,6 +27,15 @@ export function replayPiReminderStrips(args: {
 	targets: ReadonlyMap<number, ReminderTarget>;
 	legacyReminderTagNumbers: ReadonlySet<number>;
 	cacheBusting: boolean;
+	/** The session's highest tag number before this pass tagged anything. */
+	highestTagBeforePass: number;
+	/** Whether this pass may change tool calls and results that were already sent. */
+	mayRestoreToolResults: boolean;
+	/**
+	 * Called for each tool result that is only injected text and is sent whole.
+	 * `restored` is true when an older release may have sent it without its text.
+	 */
+	onReminderResultSentWhole?: (tag: TagEntry, restored: boolean) => void;
 }): Set<string> {
 	// An unreadable ledger replays nothing and records nothing, so the damaged
 	// field is never overwritten (readPiIdentityDecisions logs it once).
@@ -63,6 +73,31 @@ export function replayPiReminderStrips(args: {
 			sources.set(number, source);
 		}
 	}
+	// Tool results are never stripped, but older releases sent a result that was
+	// only injected text without it, and its call without its arguments (see
+	// readToolReminderCutoff). Setting the content below repeats both. Settle on
+	// first use which tags may have been sent that way, so sessions without such
+	// a result write nothing. Save before changing bytes: when a record cannot be
+	// saved, this pass sends what the next one would also derive.
+	const savedCutoff = readToolReminderCutoff(decisions);
+	let settledCutoff: number | undefined;
+	const sentWithoutTextThrough = (): number => {
+		if (settledCutoff !== undefined) return settledCutoff;
+		const wanted = args.mayRestoreToolResults
+			? 0
+			: (savedCutoff ?? args.highestTagBeforePass);
+		const saved =
+			savedCutoff === wanted ||
+			(stored !== null &&
+				freezePiContentDecision(
+					args.db,
+					args.sessionId,
+					"tool-reminder-cutoff",
+					String(wanted),
+				));
+		settledCutoff = saved ? wanted : (savedCutoff ?? Number.POSITIVE_INFINITY);
+		return settledCutoff;
+	};
 	for (const { tag, target, content, stripped } of candidates) {
 		if (!content) continue;
 		const decision = encodePiContentDecision("reminder-strip", tag.messageId);
@@ -101,6 +136,19 @@ export function replayPiReminderStrips(args: {
 		// survive until a priced pass freezes the normal reminder-strip decision.
 		const legacyStripped =
 			!frozen && stripTagPrefix(source) === stripTagPrefix(stripped);
+		// A tool tag has no stored source, so this match only says that nothing is
+		// left of the result, not that an older release decided to strip it.
+		if (
+			legacyStripped &&
+			tag.type === "tool" &&
+			tag.tagNumber > sentWithoutTextThrough()
+		) {
+			args.onReminderResultSentWhole?.(
+				tag,
+				tag.tagNumber <= (savedCutoff ?? args.highestTagBeforePass),
+			);
+			continue;
+		}
 		if (frozen || legacyStripped) target?.setContent?.(stripped);
 	}
 	return decisions;

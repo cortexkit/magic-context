@@ -12,6 +12,7 @@ export const PI_IDENTITY_RECURRENCE_ALLOWANCE = 64;
 export type PiContentDecisionKind =
     | "reminder-strip"
     | "seam-temporal-strip"
+    | "tool-reminder-cutoff"
     | "tag-identity-repair-once"
     | "tag-identity-repair-pending"
     | "tag-identity-rebuild-failed"
@@ -30,6 +31,7 @@ export function decodePiContentDecision(value: string): [PiContentDecisionKind, 
             pair.length === 2 &&
             (pair[0] === "reminder-strip" ||
                 pair[0] === "seam-temporal-strip" ||
+                pair[0] === "tool-reminder-cutoff" ||
                 pair[0] === "tag-identity-repair-once" ||
                 pair[0] === "tag-identity-repair-pending" ||
                 pair[0] === "tag-identity-rebuild-failed" ||
@@ -66,6 +68,28 @@ export function getPiContentDecisions(db: Database, sessionId: string): Set<stri
     );
 }
 
+/**
+ * Releases up to 0.49.155 sent a Pi tool result that was only injected text (a
+ * `<system-reminder>`) without its text, with the arguments of its call replaced
+ * by the same `§N§` label, and saved no decision to do so. A
+ * `tool-reminder-cutoff` record holds the highest tag number such a release may
+ * have sent that way; its value is a tag number, not a message id. The first
+ * record is the highest tag when the session was first continued by a release
+ * that keeps the text, and "0" is added once a rebuild has let the text back
+ * in. Records are only ever added, so the lowest one is current. Undefined
+ * means the session has no record yet.
+ */
+export function readToolReminderCutoff(decisions: Iterable<string>): number | undefined {
+    let cutoff: number | undefined;
+    for (const entry of decisions) {
+        const decision = decodePiContentDecision(entry);
+        if (decision?.[0] !== "tool-reminder-cutoff") continue;
+        const value = Number(decision[1]);
+        if (Number.isSafeInteger(value) && value >= 0) cutoff = Math.min(cutoff ?? value, value);
+    }
+    return cutoff;
+}
+
 /** Persist before changing bytes. A full ledger declines new cleanup rather than evicting live replay choices. */
 export function freezePiContentDecision(
     db: Database,
@@ -97,6 +121,7 @@ export function freezePiContentDecision(
                         const decision = decodePiContentDecision(value);
                         return (
                             !decision ||
+                            decision[0] === "tool-reminder-cutoff" ||
                             decision[0] === "tag-identity-repair-once" ||
                             decision[0] === "tag-identity-repair-pending" ||
                             decision[0] === "tag-identity-rebuild-failed" ||
@@ -106,10 +131,13 @@ export function freezePiContentDecision(
                                 : ownsTag.get(sessionId, decision[1]))
                         );
                     });
+                    // A session holds at most two cutoffs, so they are never declined.
                     const limit =
-                        kind === "tag-identity-recurring"
-                            ? PI_CONTENT_DECISION_LIMIT + PI_IDENTITY_RECURRENCE_ALLOWANCE
-                            : PI_CONTENT_DECISION_LIMIT;
+                        kind === "tool-reminder-cutoff"
+                            ? Number.POSITIVE_INFINITY
+                            : kind === "tag-identity-recurring"
+                              ? PI_CONTENT_DECISION_LIMIT + PI_IDENTITY_RECURRENCE_ALLOWANCE
+                              : PI_CONTENT_DECISION_LIMIT;
                     if (
                         kept.filter((value) => decodePiContentDecision(value) !== null).length >=
                         limit
