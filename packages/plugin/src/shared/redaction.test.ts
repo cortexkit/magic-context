@@ -218,3 +218,133 @@ describe("public diagnostic credential shapes", () => {
         );
     });
 });
+
+describe("quoted credential values (issue 1111)", () => {
+    test("redacts quoted values after `=` and `:` and keeps the quote style", () => {
+        expect(redactSecretText('password="hunter2secret"')).toBe('password="<REDACTED:password>"');
+        expect(redactSecretText("api_key = 'abcdef123456'")).toBe("api_key = '<REDACTED:api_key>'");
+        expect(redactSecretText('token: "abcdef123456"')).toBe('token: "<REDACTED:credential>"');
+        expect(redactSecretText('--password="two words" --verbose')).toBe(
+            '--password="<REDACTED:password>" --verbose',
+        );
+    });
+
+    test("redacts JS object literals and leaves the other fields readable", () => {
+        expect(
+            redactSecretText(`{ user: 'bob', password: 'hunter2', accessToken: "a b", n: 1 }`),
+        ).toBe(
+            `{ user: 'bob', password: '<REDACTED:credential>', accessToken: "<REDACTED:credential>", n: 1 }`,
+        );
+        // Unlisted key names that contain a secret word are covered too.
+        expect(redactSecretText("{ encryptionKey: 'abc123' }")).toBe(
+            "{ encryptionKey: '<REDACTED:credential>' }",
+        );
+        expect(redactSecretText('Unknown key: "embedding"')).toBe('Unknown key: "embedding"');
+    });
+
+    test("an escaped quote or the other quote character does not end the value", () => {
+        expect(redactSecretText(String.raw`password="ab\"cd ef" next=1`)).toBe(
+            'password="<REDACTED:password>" next=1',
+        );
+        expect(redactSecretText(String.raw`{ secret: 'ab\'cd', n: 1 }`)).toBe(
+            "{ secret: '<REDACTED:credential>', n: 1 }",
+        );
+        expect(redactSecretText(`password="it's-secret"`)).toBe('password="<REDACTED:password>"');
+        expect(redactSecretText(String.raw`{"password":"ab\"cd","n":1}`)).toBe(
+            '{"password":"<REDACTED:password>","n":1}',
+        );
+        // An escaped backslash before the quote does end it.
+        expect(redactSecretText(String.raw`password="ab\\" next="ok"`)).toBe(
+            'password="<REDACTED:password>" next="ok"',
+        );
+    });
+
+    test("a value without a closing quote is redacted to the end of its line", () => {
+        expect(redactSecretText('password="cut off val\nnext line "ok"')).toBe(
+            'password="<REDACTED:password>\nnext line "ok"',
+        );
+        expect(redactSecretText("token: 'cut\\")).toBe("token: '<REDACTED:credential>");
+        expect(redactSecretText('{"password":"cut off\n{"token":"madeUp2x"}')).toBe(
+            '{"password":"<REDACTED:password>\n{"token":"<REDACTED:token>"}',
+        );
+    });
+
+    test("redacts quoted values inside JSON-encoded text", () => {
+        expect(redactSecretText(String.raw`{"message":"bad api_key=\"ab cd\" here"}`)).toBe(
+            String.raw`{"message":"bad api_key=\"<REDACTED:api_key>\" here"}`,
+        );
+        expect(redactSecretText(String.raw`"{\"password\":\"ab\\\"cd\",\"n\":1}"`)).toBe(
+            String.raw`"{\"password\":\"<REDACTED:password>\",\"n\":1}"`,
+        );
+        expect(redactSecretText(String.raw`{"message":"password=\"cut off"}`)).toBe(
+            String.raw`{"message":"password=\"<REDACTED:password>"}`,
+        );
+    });
+
+    test("still redacts a quoted field whose value spans lines", () => {
+        expect(redactSecretText('{"private_key":"line one\nline two","n":1}')).toBe(
+            '{"private_key":"<REDACTED:private_key>","n":1}',
+        );
+    });
+
+    test("keeps numbers, booleans, empty and already redacted values", () => {
+        for (const line of [
+            'max_tokens="4096"',
+            "useToken='true' token: \"false\"",
+            "password=\"\" secret: ''",
+            'password="<REDACTED:password>"',
+            'api_key: "<OPENAI_API_KEY_REDACTED>"',
+            'pwd="/srv/app"',
+        ]) {
+            expect(redactSecretText(line)).toBe(line);
+        }
+        // A quoted key keeps setting its own label.
+        expect(redactSecretText('"api_key":"<OPENAI_API_KEY_REDACTED>"')).toBe(
+            '"api_key":"<REDACTED:api_key>"',
+        );
+    });
+});
+
+describe("bearer tokens without an `Authorization:` header (issue 1111)", () => {
+    test("authorization=Bearer hides the token, not just the word", () => {
+        expect(redactSecretText("authorization=Bearer abcdef1234567890 status=401")).toBe(
+            "authorization=<REDACTED:authorization> status=401",
+        );
+        expect(redactSecretText("(authorization=Bearer madeuptoken)")).toBe(
+            "(authorization=<REDACTED:authorization>)",
+        );
+        expect(redactSecretText('authorization="Bearer abcdef1234567890"')).toBe(
+            'authorization="<REDACTED:authorization>"',
+        );
+        // The next field is not the credential.
+        expect(redactSecretText("authorization=bearer status=401")).toBe(
+            "authorization=<REDACTED:authorization> status=401",
+        );
+    });
+
+    test("a bare Bearer token is redacted", () => {
+        expect(redactSecretText("sent Bearer abcdef1234567890xyz, got 401")).toBe(
+            "sent Bearer <REDACTED:bearer>, got 401",
+        );
+        expect(redactSecretText('["Bearer bWFkZXVwMQ="]')).toBe('["Bearer <REDACTED:bearer>"]');
+        expect(redactSecretText("Bearer abcdefghijklmnopqrst")).toBe("Bearer <REDACTED:bearer>");
+    });
+
+    test("prose and challenge parameters after bearer stay readable", () => {
+        for (const line of [
+            "Bearer authentication failed; bearer token missing",
+            'WWW-Authenticate: Bearer resource_metadata="https://example.test/a", error="invalid_token"',
+            "bearer requestId=12345",
+        ]) {
+            expect(redactSecretText(line)).toBe(line);
+        }
+    });
+
+    test("redacting twice gives the same text", () => {
+        const once = redactSecretText(
+            `DB_PASSWORD="p4ss w0rd" secret: 'abcdef123456' authorization=Bearer abc123def456 Bearer abc123def456 {"token":"x\\"y`,
+        );
+        expect(once).not.toMatch(/p4ss|w0rd|abcdef|abc123|x\\/);
+        expect(redactSecretText(once)).toBe(once);
+    });
+});
