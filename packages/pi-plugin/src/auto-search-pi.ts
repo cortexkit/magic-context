@@ -331,6 +331,11 @@ export async function runAutoSearchHintForPi(args: {
 		return messages;
 	}
 	if (args.withoutSearch) {
+		// This turn may already have been sent without a hint. Adding one now would
+		// change bytes the provider has cached, whatever another process saved.
+		if (retryUnpublishedAutoSearchNoHint(db, sessionId, userMsgId, startedAt))
+			return messages;
+		if (wasAutoSearchSkipped(db, sessionId, userMsgId)) return messages;
 		const saved = getAutoSearchHintDecisions(db, sessionId).find(
 			(decision) => decision.messageId === userMsgId,
 		);

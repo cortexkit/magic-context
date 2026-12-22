@@ -15,6 +15,10 @@ import {
 import { replayHint } from "@magic-context/core/hooks/magic-context/auto-search-replay.fixture";
 import { autoSearchTestSnapshot } from "@magic-context/core/hooks/magic-context/auto-search-snapshot.fixture";
 import * as searchModule from "@magic-context/core/hooks/magic-context/auto-search-worker-client";
+import {
+	clearUnpublishedAutoSearchNoHints,
+	rememberUnpublishedAutoSearchNoHint,
+} from "@magic-context/core/shared/auto-search-lifecycle";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import { startSqliteRetryClock } from "../../plugin/src/shared/sqlite-busy-test-support";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
@@ -86,6 +90,8 @@ interface Options {
 	ownMsAfter?: number;
 	autoSearch?: boolean;
 	savedHint?: string;
+	/** This turn was already sent without a hint; saving that decision failed. */
+	servedWithoutHint?: boolean;
 	/** A headless request that can't fit the window, with a summary running. */
 	overWindow?: boolean;
 }
@@ -118,6 +124,9 @@ async function runPass(kind: "omp" | "pi", options: Options) {
 		});
 		signalPiDeferredHistoryRefresh(sessionId);
 		signalPiPendingMaterialization(sessionId);
+		if (options.servedWithoutHint)
+			rememberUnpublishedAutoSearchNoHint(sessionId, "entry-3", "timeout");
+		restores.push(() => clearUnpublishedAutoSearchNoHints(sessionId));
 		if (options.savedHint)
 			appendAutoSearchHintDecision(db, sessionId, {
 				messageId: "entry-3",
@@ -369,6 +378,20 @@ for (const kind of ["omp", "pi"] as const) {
 		});
 		expect(pass.searches).toBe(0);
 		expect(pass.text).toContain("served before");
+	});
+
+	test(`${kind} adds no hint to a turn already sent without one`, async () => {
+		// Another process saved a hint for the prompt this one had sent plain.
+		for (const hostMs of [1_000, 35_000]) {
+			const pass = await runPass(kind, {
+				hostMs,
+				autoSearch: true,
+				savedHint: "\n\n<ctx-search-hint>from elsewhere</ctx-search-hint>",
+				servedWithoutHint: true,
+			});
+			expect(pass.text).toContain(prompt);
+			expect(pass.text).not.toContain("<ctx-search-hint>");
+		}
 	});
 }
 
