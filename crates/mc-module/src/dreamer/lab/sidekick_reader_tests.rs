@@ -38,7 +38,7 @@ async fn assert_end_cleanup(ends: Ends, expected_end: &str) {
                     let result = match method {
                         LIST => {
                             assert_eq!(params, &json!({"caller_session":session}));
-                            let mut active = task(2, "waiting_for_runner");
+                            let mut active = task(2, "running");
                             active["new_wire_field"] = json!({"ignored":true});
                             json!({"requests":[
                                 request(session, "ours", &[task(1, "answered"), active, task(3, "stopped")]),
@@ -268,4 +268,253 @@ async fn sidekick_reader_records_refusals_except_not_found() {
                 .contains("Prefrontal refused to stop this reader"));
         }
     }
+}
+
+fn one_reader(session: &str, reader: Value) -> Value {
+    json!({"result":{"requests":[request(session, "ours", &[reader])]}})
+}
+
+fn assert_one_stop(client: &Client, methods: &[&str]) {
+    let calls = client.core_calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(method, _)| method.as_str())
+            .collect::<Vec<_>>(),
+        methods,
+    );
+    let (_, params) = calls.iter().find(|(method, _)| method == STOP).unwrap();
+    assert_eq!(params, &json!({"request_id":"ours","tasks":[1]}));
+}
+
+async fn run_with_stop_reply(reply: impl Fn(&str) -> Value + Send + Sync + 'static) -> Value {
+    let fixture = Fixture::new();
+    let client = fixture
+        .run_with(sidekick_spec(&fixture), Ends::Reply("done"), |client| {
+            available_sidekick(client);
+            let session = Mutex::new(String::new());
+            client.core_handler = Some(Box::new(move |method, params| {
+                let mut session = session.lock().unwrap();
+                let value = match method {
+                    LIST => {
+                        *session = params["caller_session"].as_str().unwrap().into();
+                        one_reader(&session, task(1, "running"))
+                    }
+                    STOP => json!({"result":reply(&session)}),
+                    other => panic!("unexpected call {other}"),
+                };
+                Box::pin(async move { Ok(value) })
+            }));
+        })
+        .await;
+    assert_one_stop(&client, &[LIST, STOP]);
+    fixture.output("run.json")
+}
+
+#[tokio::test]
+async fn sidekick_reader_answered_during_stop_is_neither_stopped_nor_an_error() {
+    let run = run_with_stop_reply(|session| request(session, "ours", &[task(1, "answered")])).await;
+    assert_eq!(run["sidekick_readers"], json!({"stopped":[], "errors":[]}));
+}
+
+#[tokio::test]
+async fn sidekick_reader_rejects_stop_replies_for_another_request_or_session() {
+    for (other_request, other_session) in [(true, false), (false, true)] {
+        let run = run_with_stop_reply(move |session| {
+            request(
+                if other_session { "other-chat" } else { session },
+                if other_request {
+                    "another-request"
+                } else {
+                    "ours"
+                },
+                &[task(1, "stopped")],
+            )
+        })
+        .await;
+        let error = format!(
+            "{}, ours: Sidekick stop replied for a different request",
+            run["child_session_id"].as_str().unwrap(),
+        );
+        assert_eq!(
+            run["sidekick_readers"],
+            json!({"stopped":[], "errors":[error]})
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sidekick_reader_reconciles_pending_token_stop_when_review_ends() {
+    let fixture = Fixture::new();
+    let mut spec = sidekick_spec(&fixture);
+    spec["reader_input_tokens_max"] = json!(200);
+    let client = fixture
+        .run_with(spec, Ends::DelayedReply(Duration::from_secs(16)), |client| {
+            available_sidekick(client);
+            let stop_started = Arc::new(AtomicBool::new(false));
+            client.core_handler = Some(Box::new(move |method, params| match method {
+                LIST => {
+                    let session = params["caller_session"].as_str().unwrap();
+                    let reader = if stop_started.load(Ordering::Relaxed) {
+                        task(1, "stopped")
+                    } else {
+                        json!({
+                            "task":1, "kind":"explore", "model":"fixture/model", "state":"running",
+                            "steps":4, "input_tokens":150, "cached_input_tokens":30,
+                            "cache_write_tokens":21, "last_progress_at_ms":14_000,
+                        })
+                    };
+                    let reply = one_reader(session, reader);
+                    Box::pin(async move { Ok(reply) })
+                }
+                STOP => {
+                    let stop_started = stop_started.clone();
+                    Box::pin(async move {
+                        stop_started.store(true, Ordering::Relaxed);
+                        std::future::pending().await
+                    })
+                }
+                other => panic!("unexpected call {other}"),
+            }));
+        })
+        .await;
+    assert_one_stop(&client, &[LIST, STOP, LIST]);
+    let run = fixture.output("run.json");
+    assert_eq!(run["stop"], "model_finished");
+    assert_eq!(
+        run["sidekick_readers"],
+        json!({"errors":[], "stopped":[{
+            "caller_session":run["child_session_id"], "request_id":"ours", "reason":"token_limit",
+            "task":1, "kind":"explore", "model":"fixture/model", "state":"stopped",
+            "steps":4, "input_tokens":150, "cached_input_tokens":30,
+            "cache_write_tokens":21, "last_progress_at_ms":14_000,
+        }]}),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sidekick_reader_does_not_stop_again_when_list_still_says_running() {
+    let fixture = Fixture::new();
+    let mut spec = sidekick_spec(&fixture);
+    spec["reader_input_tokens_max"] = json!(200);
+    let client = fixture
+        .run_with(
+            spec,
+            Ends::DelayedReply(Duration::from_secs(35)),
+            |client| {
+                available_sidekick(client);
+                let session = Mutex::new(String::new());
+                client.core_handler = Some(Box::new(move |method, params| {
+                    let mut session = session.lock().unwrap();
+                    let reply = match method {
+                        LIST => {
+                            *session = params["caller_session"].as_str().unwrap().into();
+                            let mut reader = task(1, "running");
+                            reader["input_tokens"] = json!(201);
+                            one_reader(&session, reader)
+                        }
+                        STOP => json!({"result":request(&session, "ours", &[task(1, "stopped")])}),
+                        other => panic!("unexpected call {other}"),
+                    };
+                    Box::pin(async move { Ok(reply) })
+                }));
+            },
+        )
+        .await;
+    assert_one_stop(&client, &[LIST, STOP, LIST, LIST]);
+    let run = fixture.output("run.json");
+    assert_eq!(
+        run["sidekick_readers"],
+        json!({"errors":[], "stopped":[{
+            "caller_session":run["child_session_id"], "request_id":"ours", "reason":"token_limit",
+            "task":1, "kind":"explore", "model":"fixture/model", "state":"stopped", "input_tokens":201,
+        }]}),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sidekick_reader_cleanup_does_not_consume_the_result_deadline() {
+    let fixture = Fixture::new();
+    let mut spec = sidekick_spec(&fixture);
+    spec["deadline_minutes"] = json!(1);
+    let began = tokio::time::Instant::now();
+    let client = fixture
+        .run_with(
+            spec,
+            Ends::DelayedReply(Duration::from_secs(55)),
+            |client| {
+                available_sidekick(client);
+                let lists = AtomicU64::new(0);
+                let session = Mutex::new(String::new());
+                client.core_handler = Some(Box::new(move |method, params| match method {
+                    LIST => {
+                        let caller = params["caller_session"].as_str().unwrap();
+                        *session.lock().unwrap() = caller.to_owned();
+                        // The polls at 15, 30 and 45 seconds see no readers. The
+                        // review finishes with five seconds until its deadline.
+                        let reply = if lists.fetch_add(1, Ordering::Relaxed) < 3 {
+                            json!({"result":{"requests":[]}})
+                        } else {
+                            one_reader(caller, task(1, "running"))
+                        };
+                        Box::pin(async move { Ok(reply) })
+                    }
+                    STOP => {
+                        let session = session.lock().unwrap().clone();
+                        Box::pin(async move {
+                            tokio::time::sleep(Duration::from_secs(9)).await;
+                            Ok(json!({"result":request(&session, "ours", &[task(1, "stopped")])}))
+                        })
+                    }
+                    other => panic!("unexpected call {other}"),
+                }));
+            },
+        )
+        .await;
+    assert_one_stop(&client, &[LIST, LIST, LIST, LIST, STOP]);
+    assert!(began.elapsed() >= Duration::from_secs(64));
+    let run = fixture.output("run.json");
+    assert_eq!(run["stop"], "model_finished");
+    assert_eq!(run["error"], Value::Null);
+    assert_eq!(
+        run["sidekick_readers"]["stopped"][0]["reason"],
+        "review_ended"
+    );
+    assert_eq!(run["sidekick_readers"]["errors"], json!([]));
+}
+
+#[tokio::test]
+async fn sidekick_reader_stops_queued_but_not_failed_or_unknown_states() {
+    let fixture = Fixture::new();
+    let client = fixture
+        .run_with(sidekick_spec(&fixture), Ends::Reply("done"), |client| {
+            available_sidekick(client);
+            let session = Mutex::new(String::new());
+            client.core_handler = Some(Box::new(move |method, params| {
+                let mut session = session.lock().unwrap();
+                let reply = match method {
+                    LIST => {
+                        *session = params["caller_session"].as_str().unwrap().into();
+                        json!({"result":{"requests":[request(&session, "ours", &[
+                            task(1, "queued"), task(2, "failed"), task(3, "future_terminal_state"),
+                        ])]}})
+                    }
+                    STOP => json!({"result":request(&session, "ours", &[
+                        task(1, "stopped"), task(2, "failed"), task(3, "future_terminal_state"),
+                    ])}),
+                    other => panic!("unexpected call {other}"),
+                };
+                Box::pin(async move { Ok(reply) })
+            }));
+        })
+        .await;
+    assert_one_stop(&client, &[LIST, STOP]);
+    let run = fixture.output("run.json");
+    assert_eq!(
+        run["sidekick_readers"],
+        json!({"errors":[], "stopped":[{
+            "caller_session":run["child_session_id"], "request_id":"ours", "reason":"review_ended",
+            "task":1, "kind":"explore", "model":"fixture/model", "state":"stopped",
+        }]}),
+    );
 }
