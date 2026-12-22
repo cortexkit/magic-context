@@ -9,6 +9,7 @@ Read `ARCHITECTURE.md` and `STRUCTURE.md` at the repository root before changing
 ## Build and test remotely
 
 - Run builds and tests on the build server (`runon: "linux"`, more cores for whole suites). Run on this Mac only what needs macOS, at `nice -n 10`.
+- Compiling is most of a build job's time. Put lint and tests of the same crate into one job, because two jobs from one checkout compile your changes twice. Give a job that may take more than 40 minutes a two-hour limit: a job stopped by its own limit leaves no result. Ask for the memory the last result's memory line shows plus some room, not for a round number.
 - macOS release builds of ck-mc strip debug info through Cargo (`CARGO_PROFILE_RELEASE_STRIP=debuginfo`). Don't use objcopy or strip after signing.
 
 ## Gate before you deliver
