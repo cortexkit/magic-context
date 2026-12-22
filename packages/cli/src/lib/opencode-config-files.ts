@@ -6,7 +6,7 @@
  * changes them, has to look at both files; this module is the one place that
  * reads them.
  */
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { appendJsoncArrayValues, setJsoncValue } from "@magic-context/core/shared/jsonc-edit";
 import {
@@ -61,12 +61,27 @@ export function siblingOpenCodeConfigPaths(path: string): string[] {
         : [path];
 }
 
+/**
+ * The existing files among `paths`. When one name is a symbolic link to the
+ * other, only the later name stays: seen as two files, the single plugin entry
+ * would look like a duplicate, and removing "the other one" would remove both.
+ */
+function existingConfigPaths(paths: readonly string[]): string[] {
+    const existing = paths
+        .filter((path) => existsSync(path))
+        .map((path) => ({ path, target: realpathSync(path) }));
+    return existing
+        .filter(
+            ({ target }, index) => !existing.slice(index + 1).some((later) => later.target === target),
+        )
+        .map(({ path }) => path);
+}
+
 export function readOpenCodeConfigFiles(
     paths: readonly string[] = openCodeConfigFilePaths(),
 ): OpenCodeConfigFiles {
     const result: OpenCodeConfigFiles = { files: [], unreadable: [] };
-    for (const path of paths) {
-        if (!existsSync(path)) continue;
+    for (const path of existingConfigPaths(paths)) {
         const name = basename(path);
         try {
             const { bom, text } = readJsoncTextForEdit(path);
