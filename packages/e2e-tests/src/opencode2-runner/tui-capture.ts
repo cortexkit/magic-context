@@ -15,6 +15,7 @@
  * stdin is under Bun, so stdin is /dev/null.
  */
 import { spawn, spawnSync } from "node:child_process";
+import { withHostTimeZone } from "../host-time-zone";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assertOpenPaths, CLI } from "./spawn";
@@ -227,20 +228,21 @@ export async function captureTui(options: TuiCaptureOptions): Promise<TuiCapture
 		throw new Error("Cannot type into the TUI: expect is not installed");
 	const programPath = join(options.root, "opencode2-tui.exp");
 	if (driven) writeFileSync(programPath, expectProgram(options, logPath, command));
+	const env = withHostTimeZone(options.env);
 	const child = driven
 		? spawn(
 				EXPECT_BINARIES.find((path) => existsSync(path)) as string,
 				["-f", programPath],
 				{
 					cwd: options.cwd,
-					env: options.env,
+					env,
 					detached: true,
 					stdio: ["ignore", "pipe", "pipe"],
 				},
 			)
 		: spawn("script", scriptArguments(command, logPath), {
 				cwd: options.cwd,
-				env: options.env,
+				env,
 				detached: true,
 				stdio: ["ignore", "pipe", "pipe"],
 			});

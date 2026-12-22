@@ -19,6 +19,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import * as pi087 from "pi-coding-agent-087";
 import * as pi130 from "pi-coding-agent-130";
+import { useInProcessHostTimeZone } from "../../e2e-tests/src/host-time-zone";
 import { createTestTempDir } from "../../plugin/src/shared/test-temp-dir";
 import { registerStreamTagPrefixStrip } from "./stream-tag-prefix-strip";
 
@@ -107,6 +108,7 @@ async function runScriptedReply(
 	// given an explicit path; point it at the throwaway root too.
 	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
+	const restoreHostTimeZone = useInProcessHostTimeZone();
 	try {
 		const settingsManager = pi.SettingsManager.inMemory({
 			compaction: { enabled: false },
@@ -175,6 +177,7 @@ async function runScriptedReply(
 			session.dispose();
 		}
 	} finally {
+		restoreHostTimeZone();
 		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
 		cleanup();

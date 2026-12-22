@@ -15,6 +15,7 @@ import {
 	PiSubagentRunner,
 } from "../../pi-plugin/src/subagent-runner";
 import { OMP_CHILD_TOOL_CONFIG } from "../../pi-plugin/src/subagent-tool-boundary";
+import { withHostTimeZone } from "../src/host-time-zone";
 import { MockProvider } from "../src/mock-provider/server";
 import { prepareContextStore } from "../src/prepare-context-db";
 import { forEachHost } from "../src/scenario-hosts";
@@ -251,7 +252,7 @@ export default function(pi) {
 					);
 					const child = Bun.spawn([process.execPath, cli, ...args], {
 						cwd: workdir,
-						env,
+						env: withHostTimeZone(env),
 						stdin: new Blob([userMessage]),
 						stdout: "pipe",
 						stderr: "pipe",
@@ -325,7 +326,7 @@ export default function(pi) {
 												? calibrationProbePath
 												: arg,
 										),
-										{ ...options, env },
+										{ ...options, env: withHostTimeZone(env) },
 									);
 									childClose = once(child, "close");
 									child.stdout?.on("data", (chunk) => {

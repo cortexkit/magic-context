@@ -44,6 +44,7 @@ check e2e-harness-tests bash -c 'cd packages/e2e-tests && bun test \
     src/host-exit.test.ts \
     src/host-open-files.test.ts \
     src/host-test.test.ts \
+    src/host-time-zone.test.ts \
     src/live-providers/calibrate.test.ts \
     src/live-providers/recorder.test.ts \
     src/live-providers/thinking-matrix.test.ts \

@@ -20,6 +20,7 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { withHostTimeZone } from "../host-time-zone";
 import {
 	existsSync,
 	mkdirSync,
@@ -353,7 +354,7 @@ export async function spawnOpencode1(
 	const child: ChildProcess = spawn(
 		cli,
 		["serve", "--port", "0", "--hostname", "127.0.0.1"],
-		{ cwd: fixture.cwd, env: configureOfflineOpenCode1Boot(env), detached: true, stdio: ["ignore", "pipe", "pipe"] },
+		{ cwd: fixture.cwd, env: configureOfflineOpenCode1Boot(withHostTimeZone(env)), detached: true, stdio: ["ignore", "pipe", "pipe"] },
 	);
 	if (child.pid) liveGroups.add(child.pid);
 	const exit = observeHostExit(child, "OpenCode 1", version);

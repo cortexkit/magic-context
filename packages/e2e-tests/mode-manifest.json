@@ -3705,6 +3705,15 @@
             "hosts": []
         },
         {
+            "path": "src/host-time-zone.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Checks host timezone selection and restoration without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
             "path": "src/live-providers/auth.test.ts",
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },

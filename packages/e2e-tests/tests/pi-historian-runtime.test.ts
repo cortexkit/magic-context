@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PiSubagentRunner } from "../../pi-plugin/src/subagent-runner";
+import { useInProcessHostTimeZone } from "../src/host-time-zone";
 import { buildMockHistorianPayload, findHistorianOrdinalRange } from "../src/mock-historian";
 import { PiTestHarness } from "../src/pi-harness";
 import { childEnv, PI_PLUGIN_ROOT, resolvePiHostInvocation } from "../src/pi-runner/spawn";
@@ -99,6 +100,7 @@ export default function(pi) {
                 const keys = ["HOME", "CFFIXED_USER_HOME", "TMPDIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "MAGIC_CONTEXT_STORAGE_DIR", "PI_CODING_AGENT_DIR", "ANTHROPIC_API_KEY", "PI_OFFLINE", "PI_SKIP_VERSION_CHECK"];
                 const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
                 for (const key of keys) process.env[key] = env[key];
+                const restoreHostTimeZone = useInProcessHostTimeZone();
                 let result;
                 try { result = await runner.run({
                     agent: "dreamer-memory-mapper", model: "mock/mock-model",
@@ -107,6 +109,7 @@ export default function(pi) {
                     onProgress: (event) => { if (event.type === "spawned") childPid = event.pid; },
                     // Host subprocesses inherit these isolated settings and models.
                 }); } finally {
+                    restoreHostTimeZone();
                     for (const key of keys) {
                         if (saved[key] === undefined) delete process.env[key];
                         else process.env[key] = saved[key];

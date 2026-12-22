@@ -16,6 +16,7 @@ import { LATEST_SUPPORTED_VERSION } from "../../plugin/src/features/magic-contex
 import { buildArgs } from "../../pi-plugin/src/subagent-runner";
 import { OMP_CHILD_TOOL_CONFIG } from "../../pi-plugin/src/subagent-tool-boundary";
 import { inspectHostOpenFiles } from "../src/host-open-files";
+import { withHostTimeZone } from "../src/host-time-zone";
 import { MockProvider } from "../src/mock-provider/server";
 import { PiTestHarness } from "../src/pi-harness";
 import { forEachHost } from "../src/scenario-hosts";
@@ -185,7 +186,7 @@ export default function(pi) {
             });
             const child = Bun.spawn([process.execPath, join(packageRoot, "src/cli.ts"), ...args], {
                 cwd: workdir,
-                env,
+                env: withHostTimeZone(env),
                 stdin: new Blob([userMessage]),
                 stdout: "pipe",
                 stderr: "pipe",

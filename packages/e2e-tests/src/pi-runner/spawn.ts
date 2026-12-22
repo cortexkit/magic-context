@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { __test as subagentRunnerTest } from "../../../pi-plugin/src/subagent-runner";
 import { hostExtractCache } from '../host-extract-cache';
+import { withHostTimeZone } from "../host-time-zone";
 import { assertMockEndpoint, pinMockAgents } from "../mock-routing";
 import { seedModelsCatalog } from "../models-catalog";
 
@@ -119,6 +120,7 @@ export interface PiIsolatedEnv {
   workdir: string;
   agentDir: string;
   pluginDir: string;
+  timeZone?: string;
 }
 
 export interface PiRunResult {
@@ -373,7 +375,7 @@ export function childEnv(env: PiIsolatedEnv): Record<string, string> {
   const result: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
-    if (key === "NODE_ENV") continue;
+    if (key === "NODE_ENV" || key === "TZ") continue;
     result[key] = value;
   }
   result.TMPDIR = hostExtractCache();
@@ -393,5 +395,5 @@ export function childEnv(env: PiIsolatedEnv): Record<string, string> {
   result.ANTHROPIC_API_KEY = "test-key-not-real";
   result.PI_OFFLINE = "1";
   result.PI_SKIP_VERSION_CHECK = "1";
-  return result;
+  return withHostTimeZone({ ...result, TZ: env.timeZone });
 }
