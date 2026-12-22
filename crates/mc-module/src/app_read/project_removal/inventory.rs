@@ -293,16 +293,14 @@ pub(super) fn eligible_chats(
     let mut excluded_ids = HashSet::new();
     let mut state = sessions
         .map(|sessions| {
-            sessions.prepare(
+            let states = crate::store::chat_rows::Table::Sessions
+                .select("r.runner, json_extract(state, '$.preset') <> 'head' AS non_head");
+            let contexts = crate::store::chat_rows::Table::MemoryContexts.select("r.runner, 0");
+            sessions.prepare(&format!(
                 "SELECT CASE WHEN COUNT(DISTINCT runner) = 1 THEN NULLIF(MIN(runner), '') END,
-                COALESCE(MAX(non_head), 0)
-           FROM (
-               SELECT runner, json_extract(state, '$.preset') <> 'head' AS non_head
-                 FROM sessions WHERE harness = ?1 AND session = ?2
-               UNION ALL
-               SELECT runner, 0 FROM memory_contexts WHERE harness = ?1 AND session = ?2
-           )",
-            )
+                        COALESCE(MAX(non_head), 0)
+                 FROM (SELECT * FROM ({states}) UNION ALL SELECT * FROM ({contexts}))"
+            ))
         })
         .transpose()?;
     while let Some(row) = candidates.next()? {
@@ -354,7 +352,13 @@ fn read_chats(
         })
         .to_string();
         let start = group.items.len();
-        read_chat_rows(context, sessions, &keys, group)?;
+        read_chat_rows(
+            context,
+            sessions,
+            [&chat.harness, &chat.session_id],
+            &keys,
+            group,
+        )?;
         chat.items = group.items[start..].to_vec();
     }
     group.chats = Some(chats);
@@ -364,6 +368,7 @@ fn read_chats(
 fn read_chat_rows(
     context: &Connection,
     sessions: Option<&Connection>,
+    chat: [&str; 2],
     keys: &str,
     group: &mut Group,
 ) -> rusqlite::Result<()> {
@@ -404,6 +409,8 @@ fn read_chat_rows(
     }
 
     if let Some(sessions) = sessions {
+        use crate::store::chat_rows::Table;
+
         let belongs = chat_pair("r.harness", "r.session");
         for &(_, table, _) in tables::DELETED_ELSEWHERE
             .iter()
@@ -415,6 +422,20 @@ fn read_chat_rows(
                      AND r.id NOT IN (SELECT r.id FROM state_text_refs r WHERE NOT ({belongs}))"
                 );
                 scan(sessions, table, &selection, keys, group, None)?;
+            } else if let Some(chat_table) = match table {
+                "sessions" => Some(Table::Sessions),
+                "memory_contexts" => Some(Table::MemoryContexts),
+                "view_decisions" => Some(Table::ViewDecisions),
+                _ => None,
+            } {
+                scan_query(
+                    sessions,
+                    table,
+                    |select| chat_table.select(select),
+                    chat,
+                    group,
+                    None,
+                )?;
             } else {
                 scan(sessions, table, &belongs, keys, group, None)?;
             }
@@ -468,7 +489,7 @@ pub(super) fn read_chat(
     let keys =
         json!({"project": project, "pairs": [[harness, session]], "ids": [session]}).to_string();
     let mut group = Group::new("chats", Scope::ThisComputer, &[]);
-    read_chat_rows(context, sessions, &keys, &mut group)?;
+    read_chat_rows(context, sessions, [harness, session], &keys, &mut group)?;
     let mut evidence = Group::new("chats", Scope::ThisComputer, &[]);
     for (table, condition) in tables::identity_evidence("r.") {
         let (_, selection) = chat_record_tables()
@@ -526,6 +547,24 @@ fn scan(
     group: &mut Group,
     count: Option<&'static str>,
 ) -> rusqlite::Result<()> {
+    scan_query(
+        conn,
+        table,
+        |select| format!("SELECT {select} FROM {table} r WHERE {condition}"),
+        [param],
+        group,
+        count,
+    )
+}
+
+fn scan_query(
+    conn: &Connection,
+    table: &'static str,
+    sql: impl FnOnce(&str) -> String,
+    params: impl rusqlite::Params,
+    group: &mut Group,
+    count: Option<&'static str>,
+) -> rusqlite::Result<()> {
     // The retirement inventory also lists historic tables that may not exist.
     let columns = conn
         .prepare("SELECT cid, pk FROM pragma_table_info(?1) ORDER BY cid")?
@@ -547,10 +586,9 @@ fn scan(
     } else {
         ("r.*", keys.into_iter().map(|(cid, _)| cid).collect(), 0)
     };
-    let mut statement =
-        conn.prepare(&format!("SELECT {select} FROM {table} r WHERE {condition}"))?;
+    let mut statement = conn.prepare(&sql(select))?;
     let columns = stored_revision_columns(table, &statement, row_start);
-    let mut rows = statement.query([param])?;
+    let mut rows = statement.query(params)?;
     while let Some(row) = rows.next()? {
         group.push(
             Item {

@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 use crate::memory_profile::MemoryContext;
 use crate::summary::head::Baseline;
 
+pub(crate) mod chat_rows;
+
 /// A person's run answer, saved with the view decision it reports.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommandAnswer {
@@ -1057,8 +1059,7 @@ impl Store {
         // The offline request has no source runner. If more than one has a
         // recorded cut for the name, accept only gaps hidden under all of them.
         connection.query_row(
-            "SELECT MIN(json_extract(state, '$.cut')) FROM sessions
-             WHERE harness=?1 AND session=?2",
+            &chat_rows::Table::Sessions.select("MIN(json_extract(state, '$.cut'))"),
             params![harness, session],
             read_cut,
         )

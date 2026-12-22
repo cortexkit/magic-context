@@ -119,6 +119,32 @@ impl Generated {
             },
         }
     }
+
+    pub(super) fn fill_sessions_store(&self) {
+        let mut connection = Connection::open(self.reader.store.as_deref().unwrap()).unwrap();
+        let state = json!({"preset": "head", "padding": prose(0, 105)}).to_string();
+        let context: String = connection
+            .query_row(
+                "SELECT json_set(context, '$.padding', ?1) FROM memory_contexts
+             WHERE runner='test' AND harness=?2 AND session=?3",
+                params![prose(0, 95), HARNESS, SAVED],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let tx = connection.transaction().unwrap();
+        for (table, column, payload) in [
+            ("sessions", "state", state),
+            ("memory_contexts", "context", context),
+        ] {
+            tx.execute(&format!(
+                "WITH RECURSIVE filler(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM filler WHERE n<21000)
+                 INSERT INTO {table}(runner,harness,session,{column})
+                 SELECT CASE WHEN n<=20960 THEN 'test' ELSE 'runner-' || (n%4) END,
+                        ?1, 'filler-' || n, ?2 FROM filler"
+            ), params![HARNESS, payload]).unwrap();
+        }
+        tx.commit().unwrap();
+    }
 }
 
 fn prose(seed: i64, sentences: usize) -> String {

@@ -211,3 +211,38 @@ fn generated_context_read_is_byte_identical() {
         assert_refusal(session, purpose, code);
     }
 }
+
+#[test]
+fn runnerless_context_read_refuses_ambiguous_saved_rows() {
+    let fixture = Generated::new(8, 8, 4);
+    let reader = &fixture.reader;
+    let store = Connection::open(reader.store.as_deref().unwrap()).unwrap();
+    store.execute(
+        "INSERT INTO sessions SELECT 'another', harness, session, state FROM sessions WHERE session=?1",
+        [SAVED],
+    ).unwrap();
+    assert_eq!(
+        reader.saved_runners(HARNESS, SAVED).unwrap(),
+        ["another", "test"]
+    );
+    assert_eq!(
+        reader
+            .query(HARNESS, SAVED, None, 4096, None)
+            .unwrap_err()
+            .code,
+        "store_unavailable"
+    );
+
+    store.execute(
+        "INSERT INTO memory_contexts SELECT 'another', harness, session, context FROM memory_contexts WHERE session=?1",
+        [UNSAVED],
+    ).unwrap();
+    assert!(reader.query(HARNESS, UNSAVED, None, 4096, None).is_ok());
+    assert_eq!(
+        reader
+            .query(HARNESS, UNSAVED, Some("bias"), 4096, None)
+            .unwrap_err()
+            .code,
+        "store_unavailable"
+    );
+}

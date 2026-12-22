@@ -142,6 +142,7 @@ impl Drop for Span {
 #[ignore = "manual release-build read-cost measurement"]
 fn generated_context_read_cost() {
     let fixture = Generated::new(4_300, 2_000, 550);
+    fixture.fill_sessions_store();
     let reader = &fixture.reader;
     let context = super::open(reader.context.as_deref().unwrap()).unwrap();
     let bytes: i64 = context.query_row(
@@ -149,17 +150,33 @@ fn generated_context_read_cost() {
         [SAVED], |row| row.get(0),
     ).unwrap();
     let store = super::open(reader.store.as_deref().unwrap()).unwrap();
-    let state: i64 = store
-        .query_row("SELECT length(state) FROM sessions", [], |row| row.get(0))
+    let (states, state_bytes): (i64, i64) = store
+        .query_row(
+            "SELECT count(*),sum(length(state)) FROM sessions",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .unwrap();
-    println!("summary text: {bytes} bytes per session; saved state: {state} bytes");
+    let (contexts, context_bytes): (i64, i64) = store
+        .query_row(
+            "SELECT count(*),sum(length(context)) FROM memory_contexts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    println!("summary text: {bytes} bytes per chat; {states} saved states: {state_bytes} bytes; {contexts} memory contexts: {context_bytes} bytes");
 
-    for (name, session, purpose) in [
-        ("memories", SAVED, Some("bias")),
-        ("summaries saved", SAVED, None),
-        ("summaries unsaved", UNSAVED, None),
+    for (name, session, purpose, newest) in [
+        ("memories", SAVED, Some("bias"), None),
+        ("summaries saved", SAVED, None, None),
+        ("summaries saved newest 16", SAVED, None, Some(16)),
+        ("summaries unsaved", UNSAVED, None, None),
     ] {
-        let run = || reader.query(HARNESS, session, purpose, 4096, None).unwrap();
+        let run = || {
+            reader
+                .query(HARNESS, session, purpose, 4096, newest)
+                .unwrap()
+        };
         let start = Instant::now();
         let answer = run(); // Warm the database page cache and tokenizer before sampling steady state.
         let first = start.elapsed().as_secs_f64() * 1000.0;

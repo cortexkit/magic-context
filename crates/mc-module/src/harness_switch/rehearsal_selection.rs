@@ -219,9 +219,8 @@ fn names(conn: &Connection, sql: &str) -> rusqlite::Result<BTreeSet<Name>> {
 /// A durable runner key and an independently saved app-index tip must agree
 /// with the search coordinates. A newer app checkpoint makes a tip stale.
 fn verified_tip(c: &Connection, s: &Connection, name: &Name, last: u64) -> Result<Option<String>> {
-    let mut query = s.prepare_cached(
-        "SELECT runner FROM sessions WHERE harness=?1 AND session=?2 ORDER BY runner LIMIT 2",
-    )?;
+    let rows = crate::store::chat_rows::Table::Sessions.select("r.runner");
+    let mut query = s.prepare_cached(&(rows + " ORDER BY r.runner LIMIT 2"))?;
     let mut rows = query.query(params![name.harness, name.session])?;
     let Some(first) = rows.next()? else {
         return Ok(None);

@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+use crate::store::chat_rows::Table;
+
 mod known;
 use known::known;
 
@@ -372,7 +374,7 @@ impl Reader {
         };
         let conn = open(path)?;
         let mut statement = conn
-            .prepare("SELECT runner FROM sessions WHERE harness=?1 AND session=?2 ORDER BY runner")
+            .prepare(&(Table::Sessions.select("r.runner") + " ORDER BY r.runner"))
             .map_err(|_| unavailable())?;
         let runners = statement
             .query_map(params![harness, session], |row| row.get::<_, String>(0))
@@ -528,15 +530,17 @@ impl Reader {
             let store_tx = store.transaction().map_err(|_| unavailable())?;
             // Read the attribution saved with the applied head. A pending view
             // has not replaced it, and the writer can change rows between folds.
-            let mut statement = store_tx.prepare(
+            let states = Table::Sessions.select(
+                "state, CASE WHEN json_array_length(state,'$.unconfirmed') > 0
+                             THEN '$.unconfirmed[0].before.baseline'
+                             ELSE '$.baseline' END AS applied",
+            );
+            let mut statement = store_tx.prepare(&format!(
                 "SELECT json_extract(state,'$.compaction[1]'),
                         CASE WHEN ?3 THEN json_extract(state, applied || '.summary_items') END,
                         CASE WHEN ?4 THEN json_extract(state, applied || '.printed_stretches[#-1].last_message') END
-                   FROM (SELECT state, CASE WHEN json_array_length(state,'$.unconfirmed') > 0
-                                             THEN '$.unconfirmed[0].before.baseline'
-                                             ELSE '$.baseline' END AS applied
-                           FROM sessions WHERE harness=?1 AND session=?2)",
-            ).map_err(|_| unavailable())?;
+                   FROM ({states})",
+            )).map_err(|_| unavailable())?;
             let rows = statement
                 .query_map(
                     params![
@@ -590,7 +594,7 @@ impl Reader {
                 #[cfg(test)]
                 let context_stage = measurements::span("memory context query / decode");
                 let contexts = store_tx
-                    .prepare("SELECT context FROM memory_contexts WHERE harness=?1 AND session=?2")
+                    .prepare(&Table::MemoryContexts.select("context"))
                     .and_then(|mut statement| {
                         statement
                             .query_map(params![harness, session], |row| row.get::<_, String>(0))?
