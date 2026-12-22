@@ -5,13 +5,13 @@
       "title": "Choose what to keep"
     }
   },
-  "catalog_digest": "69f73630a10d92be1ce718cc3ebd10e2e9e7316a54e7672b51664f35799d0b23",
+  "catalog_digest": "8bfb02b0bb11d1010ef6a4f007c3f6e901a8e2cee631d349995889d071748fc7",
   "composition_digest": "93626f1035e6bd0b835aa43291bcf1ff6bb84e728afe610a6c629b60ab9edb9b",
-  "generation": "69f73630a10d92be1ce718cc3ebd10e2e9e7316a54e7672b51664f35799d0b23",
+  "generation": "8bfb02b0bb11d1010ef6a4f007c3f6e901a8e2cee631d349995889d071748fc7",
   "system_text": {
     "composition_digest": "93626f1035e6bd0b835aa43291bcf1ff6bb84e728afe610a6c629b60ab9edb9b",
     "item_digest": "e3a2ce25017096b05a77c075d3182c1f34f4c7f4068baf6daae728bef658cab3",
-    "preflight_digest": "58df85442cc43f7a0b48b80a550b711bf214308a6c2062886de8c5cf53a4a7ba",
+    "preflight_digest": "cceb0f04ce0a220e012049ca31d0ac536753abbc7b4a444e4a5669c15982f92a",
     "text": "When a Magic Context reminder asks, call `ctx_keep` with the tags you still need, most important first, and a short note on where the chat stands.",
     "tool_names": [
       "ctx_keep"

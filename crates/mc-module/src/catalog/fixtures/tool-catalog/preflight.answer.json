@@ -1,6 +1,6 @@
 {
-  "generation": "cc2af0eeac992a8b426cdde7e87c345977af0155bc55dec0a2d7f67a1d3a18aa",
-  "catalog_digest": "cc2af0eeac992a8b426cdde7e87c345977af0155bc55dec0a2d7f67a1d3a18aa",
+  "generation": "c01822b5b88e4badf1f2b470e48ade3672229bb76aab17ef359e4dedc4a518fe",
+  "catalog_digest": "c01822b5b88e4badf1f2b470e48ade3672229bb76aab17ef359e4dedc4a518fe",
   "capability_guides": {
     "magic-context:notes/v1": {
       "title": "Session notes",
@@ -98,7 +98,7 @@
       "capabilities": [
         "magic-context:memory.write/v1"
       ],
-      "description": "Durable facts about this project, shared with every agent working on it and kept for the months this work lasts.\n\nYour active memories are already in <project-memory> as `#id: fact` lines. Write one when you learn something that must not have to be found again — a project rule, an architectural fact, a hard-won constraint, a config value, a naming convention — and especially when it cost you turns to find. One standalone fact per memory, phrased to make sense on its own. A pending intention with its evidence (\"do X later, here is what we know\") is ctx_note, not memory.\n\nActions:\n- write: new memory (content + category).\n- update: rewrite one memory whose fact changed (ids: [one], content; category: the current one to keep, a new one to recategorize).\n- archive: retire wrong or obsolete memories (ids: [one or more], optional reason).\n- merge: collapse duplicates into one (ids: [two or more distinct ids of memories in the same category], content).\n- get: fetch by id (ids: 1–20), readable in every status.\nThe call form that works on every host sends action, content, category and ids every time: argument-dropping providers only emit required fields. For get and archive pass content=\"\" and any valid category; for write pass ids=[].\nExamples: category=\"CONFIG_VALUES\", content=\"OpenCode source is at ~/Work/OSS/opencode\" · category=\"CONSTRAINTS\", content=\"Dashboard Tauri build needs RGBA PNGs, not grayscale\"",
+      "description": "Durable facts about this project, shared with every agent working on it and kept for the months this work lasts.\n\nYour active memories are already in <project-memory> as `#id: fact` lines. Write one when you learn something that must not have to be found again — a project rule, an architectural fact, a hard-won constraint, a config value, a naming convention — and especially when it cost you turns to find. One standalone fact per memory, phrased to make sense on its own. A pending intention with its evidence (\"do X later, here is what we know\") is ctx_note, not memory.\n\nActions:\n- write: new memory (content + category).\n- update: rewrite one memory whose fact changed (ids: [one], content; category: the current one to keep, a new one to recategorize).\n- archive: retire wrong or obsolete memories (ids: [one or more], optional reason).\n- merge: collapse duplicates into one (ids: [two or more distinct ids of memories in the same category], content).\n- get: fetch by id (ids: 1–20), readable in every status.\nThe call form that works on every host sends action, content, category and ids every time: argument-dropping providers only emit required fields. For get and archive pass content=\"\" and any valid category; for write pass ids=[].\nExamples: category=\"CONFIG_VALUES\", content=\"The staging API listens on port 8443\" · category=\"CONSTRAINTS\", content=\"The mail provider rejects attachments over 10 MB, so large files go out as links\"",
       "input_schema": {
         "type": "object",
         "properties": {

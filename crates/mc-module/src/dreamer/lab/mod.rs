@@ -14,6 +14,8 @@ mod spec;
 #[cfg(test)]
 #[path = "lab_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::tool_text_variants;
 pub(crate) mod verdicts;
 pub(crate) use spec::UNCAPPED_STEPS;
 

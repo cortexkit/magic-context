@@ -235,12 +235,23 @@ fn turn_two(profile: &Profile, ids: &str) -> String {
     )
 }
 
-/// A frame's own text, expanded as a one-section document, with the runtime
-/// values the comparison with today's extraction needs.
-fn standalone(profile: &Profile, frame: &str) -> String {
+/// A frame expanded as a one-section document with the runtime values from
+/// the original `@cortexkit/memory-swe` 1.2.1 text extraction.
+fn legacy_standalone(profile: &Profile, frame: &str) -> String {
+    // These are the frame bytes `@cortexkit/memory-swe` 1.2.1 was rendered
+    // with, before the module changed its bundled memory examples.
+    const LEGACY_MEMORY_FRAME: (&str, &str) = (
+        "main-agent/ctx_memory.description.full",
+        include_str!("../../testdata/memory_profile/ctx_memory.description.full.1.2.1.md"),
+    );
+    let frames = if frame == LEGACY_MEMORY_FRAME.0 {
+        std::slice::from_ref(&LEGACY_MEMORY_FRAME)
+    } else {
+        FRAMES
+    };
     let mut profile = profile.clone();
     profile.body["prompts"]["test/frame"] = json!({"sections": [{"id": "frame", "mc": frame}]});
-    let text = rendered(&profile, "test/frame");
+    let text = render(&profile, "test/frame", frames).unwrap_or_else(|e| panic!("{frame}: {e:?}"));
     match frame {
         "historian/turn-one.user.two-pass" => {
             let instruction = rendered(&profile, "historian/turn-one");
@@ -361,7 +372,7 @@ fn published_1_2_1_coding_profile_composed_texts_match_its_pin() {
     }
     // Include the standalone instructions used by the callers to assemble prompts.
     for (frame, _) in STANDALONE {
-        texts.insert(format!("mc/{frame}"), standalone(&profile, frame));
+        texts.insert(format!("mc/{frame}"), legacy_standalone(&profile, frame));
     }
     let bytes = serde_jcs::to_vec(&texts).unwrap();
     assert_eq!(
@@ -400,7 +411,7 @@ fn published_1_2_1_coding_profile_renders_the_extracted_texts_except_the_expecte
         );
         compared.push((
             format!("mc/{frame}"),
-            standalone(&profile, frame),
+            legacy_standalone(&profile, frame),
             testdata(path),
         ));
     }
@@ -475,7 +486,7 @@ fn published_1_2_1_coding_profile_renders_the_extracted_texts_except_the_expecte
 }
 
 #[test]
-fn the_keeper_pack_leaves_every_other_shipped_prompt_unchanged() {
+fn current_swe_keeps_the_legacy_prompt_text_except_for_the_known_edits() {
     let previous = super::legacy_swe();
     let current = swe();
     let previous_docs = previous.body["prompts"].as_object().unwrap();
@@ -501,6 +512,22 @@ fn the_keeper_pack_leaves_every_other_shipped_prompt_unchanged() {
                 ),
                 "{doc}"
             );
+        } else if doc == "main-agent/system.memory-guidance.full" {
+            let mut expected = rendered(&previous, doc);
+            for (old, new) in [
+                (
+                    "OpenCode source is at ~/Work/OSS/opencode",
+                    "The staging API listens on port 8443",
+                ),
+                (
+                    "Dashboard Tauri build needs RGBA PNGs, not grayscale",
+                    "The mail provider rejects attachments over 10 MB, so large files go out as links",
+                ),
+            ] {
+                assert_eq!(expected.matches(old).count(), 1, "{doc}: {old}");
+                expected = expected.replacen(old, new, 1);
+            }
+            assert_eq!(rendered(&current, doc), expected, "{doc}");
         } else {
             assert_eq!(rendered(&current, doc), rendered(&previous, doc), "{doc}");
         }
@@ -715,7 +742,7 @@ fn every_generator_renders_from_the_resolved_declarations() {
         ("user-observation-shape-blocks", "<COMMUNICATION>", 21),
         ("event-shape-blocks", "<causal_incident at_compartment=\"N\">", 18),
         ("decay-class-list", "  - `stable`: True until contradicted (a name, a standing boundary, a load-bearing design reason).", 6),
-        ("memory-guidance-categories", "Categories for `ctx_memory`: PROJECT_RULES (a project rule), ARCHITECTURE (an architectural fact), CONSTRAINTS (a hard-won constraint), CONFIG_VALUES (a config value), NAMING (a naming convention). Examples: category=\"CONFIG_VALUES\", content=\"OpenCode source is at ~/Work/OSS/opencode\" · category=\"CONSTRAINTS\", content=\"Dashboard Tauri build needs RGBA PNGs, not grayscale\"", 1),
+        ("memory-guidance-categories", "Categories for `ctx_memory`: PROJECT_RULES (a project rule), ARCHITECTURE (an architectural fact), CONSTRAINTS (a hard-won constraint), CONFIG_VALUES (a config value), NAMING (a naming convention). Examples: category=\"CONFIG_VALUES\", content=\"The staging API listens on port 8443\" · category=\"CONSTRAINTS\", content=\"The mail provider rejects attachments over 10 MB, so large files go out as links\"", 1),
     ];
     for (marker, first, lines) in starts {
         let text = render(marker);

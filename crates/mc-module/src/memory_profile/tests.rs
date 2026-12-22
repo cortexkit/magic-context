@@ -9,7 +9,7 @@ use crate::memory_context::{ContextAnswer, ProjectContext, SessionContext};
 const BASE_MANIFEST_SHA256: &str =
     "73664eea4721db0cfdd5be7165450392e401456ce7541d68be04766f9d2bbd20";
 const SWE_MANIFEST_SHA256: &str =
-    "9a6b9f7ccc6663a761af355f549933e8b33be6e8e53958cff506a07316f41c24";
+    "f761d5abf435d4e45d14ad417553b5842f55910e8d66db32115f1a8c13f2629f";
 
 fn legal_package() -> Package {
     let root =
@@ -273,7 +273,7 @@ fn bundled_folders_hold_publish_members_and_only_the_named_legacy_prompts() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles");
     let identities = [
         ("memory-base", "1.2.2", BASE_MANIFEST_SHA256),
-        ("memory-swe", "1.3.1", SWE_MANIFEST_SHA256),
+        ("memory-swe", "1.3.2", SWE_MANIFEST_SHA256),
     ];
     assert_eq!(bundled::packages().len(), identities.len());
     for (package, (folder, version, manifest_sha256)) in bundled::packages().iter().zip(identities)
@@ -377,7 +377,7 @@ fn bundled_packages_load_and_base_cannot_be_an_agent() {
     let profile = load_chain(packages).unwrap();
     assert_eq!(
         profile.digest,
-        "4bc292d3fb2db5e1293ae04a65f1f596f68dc3489a5c65b3ba6a65a29323ea17"
+        "5d4160fa647eadc2a256fac87272f646366a8bb855a0988084b2fdbe65529a49"
     );
     assert_eq!(list(&profile.body, "categories").len(), 12);
     let mut facts: Vec<_> = list(&profile.body, "categories")
@@ -903,7 +903,7 @@ fn session(pins: Vec<Value>) -> ContextAnswer<SessionContext> {
 }
 
 fn swe_pin() -> Value {
-    json!({"kind":"memory-profile","name":"@cortexkit/memory-swe","version":"1.3.1","manifest_sha256":SWE_MANIFEST_SHA256,"archive_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","publisher_fingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","status":null})
+    json!({"kind":"memory-profile","name":"@cortexkit/memory-swe","version":"1.3.2","manifest_sha256":SWE_MANIFEST_SHA256,"archive_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","publisher_fingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","status":null})
 }
 
 fn outcome(domain: Option<&str>, pins: Vec<Value>, installed: &[Profile]) -> MemoryContext {
@@ -967,7 +967,7 @@ fn matching_raw_ck_manifest_pin_resolves() {
     pin["role"] = json!("project");
     let context = outcome(Some("@cortexkit/domain-software"), vec![pin.clone()], &[]);
     resolved(&context, "agent_pin");
-    assert_eq!(context.profile.version.as_deref(), Some("1.3.1"));
+    assert_eq!(context.profile.version.as_deref(), Some("1.3.2"));
     assert_eq!(context.profile.pin, Some(pin));
 }
 #[test]
@@ -997,11 +997,11 @@ fn stored_swe_1_1_pin_stays_usable_but_a_fresh_old_pin_does_not_match() {
     saved.profile.pin = Some(pin);
     let saved: MemoryContext =
         serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
-    assert_eq!(prompt_profile(Some(&saved)).unwrap().version, "1.3.1");
+    assert_eq!(prompt_profile(Some(&saved)).unwrap().version, "1.3.2");
     let pack = crate::memory_categories::pack_state(Some(&saved));
     assert_eq!(
         (pack.state, pack.version, pack.reason),
-        ("chosen", Some("1.3.1"), None)
+        ("chosen", Some("1.3.2"), None)
     );
     let authority = crate::memory_levels::Authority::from_context(&saved).unwrap();
     assert_eq!(authority.categories.refused(), None);
@@ -1037,7 +1037,7 @@ fn both_bundled_packages_load_at_their_declared_roles() {
     let [base, swe] = bundled::packages() else {
         panic!("expected a base and project pack");
     };
-    for (package, version, role) in [(base, "1.2.2", "base"), (swe, "1.3.1", "project")] {
+    for (package, version, role) in [(base, "1.2.2", "base"), (swe, "1.3.2", "project")] {
         assert_eq!(package.env["version"], version);
         assert_eq!(package.env["body"]["role"], role);
     }

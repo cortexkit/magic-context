@@ -1804,5 +1804,9 @@ pub(crate) fn primary_language_directive(language: Option<&str>) -> String {
 mod tests;
 
 #[cfg(test)]
+#[path = "catalog/neutral_text_tests.rs"]
+mod neutral_text_tests;
+
+#[cfg(test)]
 #[path = "catalog/selection_tests.rs"]
 mod selection_tests;

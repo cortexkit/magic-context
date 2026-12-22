@@ -3,6 +3,7 @@
 bc7992dbb69df2639f79d450a219de83839dd0d29f2690ce2c88bc6ca30ce581  acme-memory-legal/manifest.json
 776703440c2af52d70833ec5d20727e2bc8a2d77e75fcf521ea6c37b849d4f05  acme-memory-legal/prompts/categories/matter-rules.historian.md
 e24586d9d9f82dcb9f9d45dcb738cd34b4d0c7b622163d2f364ec183d22d2425  acme-memory-legal/prompts/historian/persona.md
+545815aa9f0293d2f3162d0452d5c18e86929cced86cdf60690c23a13c4dd2b6  ctx_memory.description.full.1.2.1.md
 1d880978cbeb09793006618f1c6b8bc240ab0b8fdca522ed06405f4b0dbefdeb  expected-differences.json
 80d1bb2daf8727a1405aa4c497a4997ec8dc96aabfd8856603f60841e1dc6f2e  memory-swe-1.2.1.ck.json
 34fcbfda9affc59eda7fcd9b3267750bd1d5e3cd23f76b1fa0c996a19a741b60  memory-swe-1.2.1/prompts/historian/system/tiers-voice-and-cross-tier.md

@@ -453,6 +453,26 @@ fn all_lab_tool_definitions() -> Vec<Value> {
     tool_definitions(&spec, &history.scope).unwrap()
 }
 
+pub(crate) fn tool_text_variants() -> Vec<Vec<Value>> {
+    let db = ContextDb::fresh_in_memory();
+    let sessions = ["session-a".to_owned(), "session-b".to_owned()];
+    for session in &sessions {
+        db.execute(
+            "INSERT INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?1, 'mock', 'p', 1)",
+            [session],
+        )
+        .unwrap();
+    }
+    let unlabelled = History::for_lab(&db, "p", Some(&sessions[..1]), false).unwrap();
+    let labelled = History::for_lab(&db, "p", Some(&sessions), false).unwrap();
+    let keeper = History::for_keeper(&db, "p").unwrap();
+    vec![
+        tool_schema(|_| true, None, &unlabelled.scope, true, false).unwrap(),
+        tool_schema(|_| true, Some(vec!["repo"]), &labelled.scope, true, false).unwrap(),
+        keeper_tools(vec!["repo"], &keeper.scope).unwrap(),
+    ]
+}
+
 #[test]
 fn every_lab_tool_property_has_a_description() {
     fn check_properties(schema: &Value, path: &str) {
