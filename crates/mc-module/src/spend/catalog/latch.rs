@@ -35,7 +35,7 @@ pub(super) trait LatchStore: Send + Sync {
 pub(in crate::spend) struct McDb(pub(in crate::spend) PathBuf);
 
 fn open(path: &Path) -> rusqlite::Result<Connection> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let db = crate::sqlite_checkpoint::open_context(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(crate::context_db::CONTEXT_BUSY_TIMEOUT)?;
     // The catalog's connection must flush withdrawal commits even when the
     // module's other connections use WAL with synchronous=NORMAL.
