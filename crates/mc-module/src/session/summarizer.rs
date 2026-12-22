@@ -781,7 +781,7 @@ impl Session {
                 until_at_ms = %waiting.refusal.until_ms,
                 code = %waiting.refusal.code,
                 operation = %waiting.refusal.send.name(),
-                "ck-mc: session: summary skipped during an account wait; no summary run starts before the wait ends"
+                "ck-mc: session: summary skipped while waiting to send"
             );
         }
         None

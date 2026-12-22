@@ -1355,6 +1355,75 @@ async fn a_failed_model_counts_a_failure_and_releases_the_lock() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn catalog_withdrawn_nightly_refusal_waits_without_spending_an_attempt() {
+    check_catalog_withdrawn_nightly(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn catalog_withdrawn_nightly_paid_run_keeps_usage_then_waits() {
+    check_catalog_withdrawn_nightly(true).await;
+}
+
+async fn check_catalog_withdrawn_nightly(paid: bool) {
+    use crate::summary::run::catalog_withdrawn_tests::{refusal, vectors};
+    let (_dir, db) = store();
+    let engine = engine(1);
+    let mut ends = vec![Ends::Reply("ok")];
+    if paid {
+        ends.insert(
+            0,
+            Ends::Result(Box::new(
+                serde_json::from_value(vectors()["runs"][1]["result"].clone()).unwrap(),
+            )),
+        );
+    }
+    let client = Arc::new(Client::new(&["p/a", "p/b"], &ends));
+    if !paid {
+        client.send_errors.lock().unwrap().push_back(refusal(0));
+    }
+    let settings = Settings::default();
+    engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, 1);
+    make_due(&db);
+    db.with_connection(|conn| conn.execute("UPDATE dream_schedules SET failures = 2", []))
+        .unwrap();
+    let before = now_ms();
+    DispatchFence::tick(&engine, &db, &client, &settings, before)
+        .settled(&engine)
+        .await;
+    let (outcome, failure, input, output, batches): (String, Option<String>, i64, i64, String) = db.with_connection(|conn| {
+        conn.query_row("SELECT outcome, failure_class, input_tokens, output_tokens, batches_json FROM dream_task_runs", [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
+    }).unwrap();
+    assert_eq!(outcome, "waiting");
+    assert_eq!(failure, None);
+    assert_eq!((input, output), if paid { (17_400, 220) } else { (0, 0) });
+    let batches: serde_json::Value = serde_json::from_str(&batches).unwrap();
+    assert_eq!(batches[0]["code"], "catalog_withdrawn");
+    let deadline = batches[0]["wait_until"].as_i64().unwrap();
+    assert!((before + 60_000..=now_ms() + 60_000).contains(&deadline));
+    let (failure_streak, last_run): (i64, Option<i64>) = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT failures, last_run_at FROM dream_schedules",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!((failure_streak, last_run), (2, None));
+    assert_eq!(client.selects.lock().unwrap().len(), 1);
+    assert_eq!(client.sends.lock().unwrap().len(), 1);
+    DispatchFence::tick(&engine, &db, &client, &settings, deadline)
+        .settled(&engine)
+        .await;
+    assert_eq!(runs(&db)[1].1.as_deref(), Some("applied"));
+    let sends = client.sends.lock().unwrap();
+    assert_eq!(sends.len(), 2);
+    assert_ne!(sends[0].0.session, sends[1].0.session);
+    assert_eq!(client.selects.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn routing_not_ready_parks_a_nightly_task_without_spending_an_attempt_or_budget() {
     let (_dir, db) = store();
     let engine = engine(1);

@@ -1,0 +1,436 @@
+{
+  "refused_sends": [
+    {
+      "name": "the list is withdrawn; nothing was recorded and the send_id stays free",
+      "code": "catalog_withdrawn",
+      "retryable": true,
+      "detail": {}
+    },
+    {
+      "name": "neither the trust record nor the catalog answers",
+      "code": "catalog_withdrawn",
+      "retryable": true,
+      "detail": {
+        "cause": "trust_record_unreadable"
+      }
+    },
+    {
+      "name": "the list is trusted again under another id, but it could not be read yet",
+      "code": "catalog_withdrawn",
+      "retryable": true,
+      "detail": {
+        "cause": "model_list_refresh_failed"
+      }
+    }
+  ],
+  "refused_side_questions": [
+    {
+      "name": "the list changed after the base was prepared, so a new base is needed",
+      "code": "catalog_withdrawn",
+      "retryable": true,
+      "detail": {
+        "cause": "model_list_replaced"
+      }
+    }
+  ],
+  "runs": [
+    {
+      "name": "a queued send whose run was due while the list was withdrawn",
+      "send_status": {
+        "state": "not_delivered",
+        "run_id": "run-31",
+        "submission_id": "sub-31",
+        "reason": "catalog_withdrawn"
+      },
+      "status": {
+        "state": "error",
+        "error": {
+          "class": "transient",
+          "message": "The model list was withdrawn. Nothing was sent.",
+          "provider_code": "catalog_withdrawn"
+        },
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      },
+      "head": {
+        "run_id": "run-31",
+        "state": "error",
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      },
+      "last_run_error": {
+        "class": "transient",
+        "provider_code": "catalog_withdrawn"
+      },
+      "subscribe": {
+        "kind": "control",
+        "cursor": {
+          "seq": 31
+        },
+        "run_id": "run-31",
+        "state": "error",
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      },
+      "result": {
+        "run_id": "run-31",
+        "state": "error",
+        "error": {
+          "class": "transient",
+          "message": "The model list was withdrawn. Nothing was sent.",
+          "provider_code": "catalog_withdrawn"
+        },
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      }
+    },
+    {
+      "name": "a run stopped after one finished step; that step keeps its usage",
+      "status": {
+        "state": "error",
+        "usage": {
+          "steps": 1,
+          "unreported_steps": 0,
+          "input_tokens": 400,
+          "cached_input_tokens": 16000,
+          "cache_write_tokens": 1000,
+          "output_tokens": 220,
+          "by_model": [
+            {
+              "provider": "stub",
+              "model": "stub-model",
+              "steps": 1,
+              "unreported_steps": 0,
+              "input_tokens": 400,
+              "cached_input_tokens": 16000,
+              "cache_write_tokens": 1000,
+              "output_tokens": 220
+            }
+          ]
+        },
+        "error": {
+          "class": "transient",
+          "message": "The model list was withdrawn. The next request was not sent.",
+          "provider_code": "catalog_withdrawn"
+        },
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      },
+      "head": {
+        "run_id": "run-32",
+        "state": "error",
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      },
+      "last_run_error": {
+        "class": "transient",
+        "provider_code": "catalog_withdrawn"
+      },
+      "subscribe": {
+        "kind": "control",
+        "cursor": {
+          "seq": 32
+        },
+        "run_id": "run-32",
+        "state": "error",
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      },
+      "result": {
+        "run_id": "run-32",
+        "state": "error",
+        "usage": {
+          "steps": 1,
+          "unreported_steps": 0,
+          "input_tokens": 400,
+          "cached_input_tokens": 16000,
+          "cache_write_tokens": 1000,
+          "output_tokens": 220,
+          "by_model": [
+            {
+              "provider": "stub",
+              "model": "stub-model",
+              "steps": 1,
+              "unreported_steps": 0,
+              "input_tokens": 400,
+              "cached_input_tokens": 16000,
+              "cache_write_tokens": 1000,
+              "output_tokens": 220
+            }
+          ]
+        },
+        "error": {
+          "class": "transient",
+          "message": "The model list was withdrawn. The next request was not sent.",
+          "provider_code": "catalog_withdrawn"
+        },
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      }
+    },
+    {
+      "name": "the list is trusted again under another id, so a new send works at once",
+      "status": {
+        "state": "error",
+        "usage": {
+          "steps": 1,
+          "unreported_steps": 0,
+          "input_tokens": 400,
+          "cached_input_tokens": 16000,
+          "cache_write_tokens": 1000,
+          "output_tokens": 220,
+          "by_model": [
+            {
+              "provider": "stub",
+              "model": "stub-model",
+              "steps": 1,
+              "unreported_steps": 0,
+              "input_tokens": 400,
+              "cached_input_tokens": 16000,
+              "cache_write_tokens": 1000,
+              "output_tokens": 220
+            }
+          ]
+        },
+        "error": {
+          "class": "transient",
+          "message": "The model list changed while this run was active.",
+          "provider_code": "catalog_withdrawn",
+          "cause": "model_list_replaced"
+        },
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      },
+      "head": {
+        "run_id": "run-33",
+        "state": "error",
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      },
+      "last_run_error": {
+        "class": "transient",
+        "provider_code": "catalog_withdrawn"
+      },
+      "subscribe": {
+        "kind": "control",
+        "cursor": {
+          "seq": 33
+        },
+        "run_id": "run-33",
+        "state": "error",
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      },
+      "result": {
+        "run_id": "run-33",
+        "state": "error",
+        "usage": {
+          "steps": 1,
+          "unreported_steps": 0,
+          "input_tokens": 400,
+          "cached_input_tokens": 16000,
+          "cache_write_tokens": 1000,
+          "output_tokens": 220,
+          "by_model": [
+            {
+              "provider": "stub",
+              "model": "stub-model",
+              "steps": 1,
+              "unreported_steps": 0,
+              "input_tokens": 400,
+              "cached_input_tokens": 16000,
+              "cache_write_tokens": 1000,
+              "output_tokens": 220
+            }
+          ]
+        },
+        "error": {
+          "class": "transient",
+          "message": "The model list changed while this run was active.",
+          "provider_code": "catalog_withdrawn",
+          "cause": "model_list_replaced"
+        },
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      }
+    },
+    {
+      "name": "neither the trust record nor the catalog answers during a run",
+      "status": {
+        "state": "error",
+        "usage": {
+          "steps": 1,
+          "unreported_steps": 0,
+          "input_tokens": 400,
+          "cached_input_tokens": 16000,
+          "cache_write_tokens": 1000,
+          "output_tokens": 220,
+          "by_model": [
+            {
+              "provider": "stub",
+              "model": "stub-model",
+              "steps": 1,
+              "unreported_steps": 0,
+              "input_tokens": 400,
+              "cached_input_tokens": 16000,
+              "cache_write_tokens": 1000,
+              "output_tokens": 220
+            }
+          ]
+        },
+        "error": {
+          "class": "transient",
+          "message": "The model list could not be checked.",
+          "provider_code": "catalog_withdrawn",
+          "cause": "trust_record_unreadable"
+        },
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      },
+      "head": {
+        "run_id": "run-34",
+        "state": "error",
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      },
+      "last_run_error": {
+        "class": "transient",
+        "provider_code": "catalog_withdrawn"
+      },
+      "subscribe": {
+        "kind": "control",
+        "cursor": {
+          "seq": 34
+        },
+        "run_id": "run-34",
+        "state": "error",
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      },
+      "result": {
+        "run_id": "run-34",
+        "state": "error",
+        "usage": {
+          "steps": 1,
+          "unreported_steps": 0,
+          "input_tokens": 400,
+          "cached_input_tokens": 16000,
+          "cache_write_tokens": 1000,
+          "output_tokens": 220,
+          "by_model": [
+            {
+              "provider": "stub",
+              "model": "stub-model",
+              "steps": 1,
+              "unreported_steps": 0,
+              "input_tokens": 400,
+              "cached_input_tokens": 16000,
+              "cache_write_tokens": 1000,
+              "output_tokens": 220
+            }
+          ]
+        },
+        "error": {
+          "class": "transient",
+          "message": "The model list could not be checked.",
+          "provider_code": "catalog_withdrawn",
+          "cause": "trust_record_unreadable"
+        },
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      }
+    },
+    {
+      "name": "a queued send that was due while the newly trusted list could not be read",
+      "send_status": {
+        "state": "not_delivered",
+        "run_id": "run-35",
+        "submission_id": "sub-35",
+        "reason": "catalog_withdrawn"
+      },
+      "status": {
+        "state": "error",
+        "error": {
+          "class": "transient",
+          "message": "The new model list could not be read. Nothing was sent.",
+          "provider_code": "catalog_withdrawn",
+          "cause": "model_list_refresh_failed"
+        },
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      },
+      "head": {
+        "run_id": "run-35",
+        "state": "error",
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      },
+      "last_run_error": {
+        "class": "transient",
+        "provider_code": "catalog_withdrawn"
+      },
+      "subscribe": {
+        "kind": "control",
+        "cursor": {
+          "seq": 35
+        },
+        "run_id": "run-35",
+        "state": "error",
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      },
+      "result": {
+        "run_id": "run-35",
+        "state": "error",
+        "error": {
+          "class": "transient",
+          "message": "The new model list could not be read. Nothing was sent.",
+          "provider_code": "catalog_withdrawn",
+          "cause": "model_list_refresh_failed"
+        },
+        "awaits": {
+          "party": "caller",
+          "since_ms": 1790000000000
+        }
+      }
+    }
+  ]
+}

@@ -62,6 +62,7 @@ struct Trace {
     stretch_status_read: AtomicBool,
     over_first: bool,
     host_refused: AtomicBool,
+    catalog_refused: AtomicBool,
     /// The context window every route reports.
     window: std::sync::atomic::AtomicU64,
     cleanup: AtomicUsize,
@@ -89,6 +90,7 @@ impl MockRunner {
             stretch_status_read: AtomicBool::new(false),
             over_first: hold == Some(Turn::Shorten),
             host_refused: AtomicBool::new(false),
+            catalog_refused: AtomicBool::new(false),
             window: std::sync::atomic::AtomicU64::new(400_000),
             cleanup: AtomicUsize::new(0),
         };
@@ -216,6 +218,9 @@ impl RunnerClient for MockRunner {
         if turn == Turn::Stretch && self.0.host_refused.load(Ordering::SeqCst) {
             return Ok(SendReply::new("not_delivered")
                 .with_reason(cortexkit_role_llm_runner::send::REASON_HOST_REFUSED));
+        }
+        if turn == Turn::Stretch && self.0.catalog_refused.swap(false, Ordering::SeqCst) {
+            return Err(crate::summary::run::catalog_withdrawn_tests::refusal(0));
         }
         let mut receipt = SendReply::new("active");
         receipt.run_id = Some(if fallback {
@@ -1188,11 +1193,21 @@ async fn stop_session_module_lists_summary_while_route_selection_is_waiting() {
 
 #[tokio::test(start_paused = true)]
 async fn an_active_refused_write_waits_five_minutes_and_retries_oldest_first() {
+    check_refused_write_retry(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn catalog_withdrawn_day_summary_retries_on_its_normal_schedule() {
+    check_refused_write_retry(true).await;
+}
+
+async fn check_refused_write_retry(catalog: bool) {
     let f = Fixture::new(None);
     let module = f.module();
     let owner = key("runner", "retries");
     seed_history(module.inner.db.as_ref().unwrap(), &owner, 2);
-    f.runner.0.host_refused.store(true, Ordering::SeqCst);
+    f.runner.0.host_refused.store(!catalog, Ordering::SeqCst);
+    f.runner.0.catalog_refused.store(catalog, Ordering::SeqCst);
     setup(&module, &owner);
     f.runner.wait_for(1).await;
     f.runner
@@ -1202,6 +1217,7 @@ async fn an_active_refused_write_waits_five_minutes_and_retries_oldest_first() {
     assert_eq!(saved[0].attempts, 0);
     assert!(saved[0].next_attempt_at.unwrap() >= module.inner.stretch_clock.now() + 299_900);
     assert!(saved[1].next_attempt_at.is_none());
+    assert_eq!(f.runner.0.route_tries.load(Ordering::SeqCst), 1);
     f.runner.0.host_refused.store(false, Ordering::SeqCst);
     tokio::time::advance(Duration::from_secs(299)).await;
     assert_eq!(f.runner.sends().len(), 1);

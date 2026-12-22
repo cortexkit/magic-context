@@ -748,6 +748,7 @@ async fn pause_at_deadline(client: &PausedRunner) -> AccountWait {
         RunWait {
             deadline: tokio::time::Instant::now() + Duration::from_millis(10),
             send: SendKind::TurnOne,
+            send_id: "send",
             reading: None,
         },
         &mut None,

@@ -17,6 +17,7 @@ pub(crate) struct Client {
     base: account_wait_send_tests::Client,
     replies: Mutex<VecDeque<SendReply>>,
     pub(crate) lose_ack_at: Option<usize>,
+    pub(crate) refuse_first: Option<ClientError>,
     pub(crate) confirms_cancel: bool,
     pub(crate) reports_usage: bool,
     results: Mutex<VecDeque<RunResult>>,
@@ -35,7 +36,9 @@ pub(crate) struct Client {
     reports: Mutex<Vec<Outcome>>,
     pub(crate) report_bodies: Mutex<Vec<Value>>,
     pub(crate) recorded_send_status: Option<SendReply>,
+    pub(crate) child_send_status_answer: Option<SendReply>,
     pub(crate) status_ids: Mutex<Vec<String>>,
+    pub(crate) selections: Mutex<Vec<SelectRequest>>,
     pub(crate) retracted: Mutex<Vec<String>>,
 }
 
@@ -54,6 +57,7 @@ impl Client {
             base: account_wait_send_tests::Client::new(account_wait_send_tests::Answer::RefuseSend),
             replies: Mutex::new(replies.into()),
             lose_ack_at: None,
+            refuse_first: None,
             confirms_cancel: false,
             reports_usage: false,
             results: Mutex::new(results.into()),
@@ -72,7 +76,9 @@ impl Client {
             reports: Mutex::new(Vec::new()),
             report_bodies: Mutex::new(Vec::new()),
             recorded_send_status: None,
+            child_send_status_answer: None,
             status_ids: Mutex::new(Vec::new()),
+            selections: Mutex::new(Vec::new()),
             retracted: Mutex::new(Vec::new()),
         }
     }
@@ -101,6 +107,14 @@ impl RunnerClient for Client {
         } else {
             Ok(crate::client::ChildRetract::NotPending)
         }
+    }
+    async fn child_send_status(
+        &self,
+        _: &Child,
+        request: SendStatusRequest,
+    ) -> Option<Result<SendReply, ClientError>> {
+        self.status_ids.lock().unwrap().push(request.send_id);
+        self.child_send_status_answer.clone().map(Ok)
     }
     async fn entorhinal_call(
         &self,
@@ -160,6 +174,11 @@ impl RunnerClient for Client {
             return Err(ClientError::unanswered(
                 "timeout receiving session.send reply",
             ));
+        }
+        if send_number == 1 {
+            if let Some(error) = &self.refuse_first {
+                return Err(error.clone());
+            }
         }
         let mut replies = self.replies.lock().unwrap();
         Ok(if replies.len() == 1 {
@@ -239,6 +258,7 @@ impl RunnerClient for Client {
 
 impl Router for Client {
     async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, routing::RouteError> {
+        self.selections.lock().unwrap().push(request.clone());
         self.base.select(request).await
     }
     async fn report(&self, request: ReportRequest) {
@@ -308,14 +328,14 @@ pub(crate) fn completed(text: impl Into<String>) -> RunResult {
     result
 }
 
-fn child() -> Child {
+pub(super) fn child() -> Child {
     Child {
         session: SessionRef::new("runner", "pi", "summary-child"),
         project_root: None,
     }
 }
 
-fn direct_model(model: &ModelRef, send: SendKind) -> Model<'_> {
+pub(super) fn direct_model(model: &ModelRef, send: SendKind) -> Model<'_> {
     Model {
         model,
         decision_id: "decision",

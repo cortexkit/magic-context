@@ -54,6 +54,14 @@ pub(super) const MAX_OUTPUT_TOKENS: u64 = 65_536;
 pub(crate) const RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const CLEANUP_GRACE: Duration = Duration::from_secs(5);
 const TIMED_OUT: &str = "the run did not finish in time";
+/// The runner did not send a request because its model list is no longer trusted.
+pub(crate) const CATALOG_WITHDRAWN: &str = "catalog_withdrawn";
+/// The runner could not read the newly trusted list yet.
+const MODEL_LIST_REFRESH_FAILED: &str = "model_list_refresh_failed";
+/// The run was prepared under a different list than the currently trusted one.
+const MODEL_LIST_REPLACED: &str = "model_list_replaced";
+/// Neither the trust record nor the catalog could say whether the list is trusted.
+const TRUST_RECORD_UNREADABLE: &str = "trust_record_unreadable";
 /// What a child session's id adds to its parent's: each summarizer attempt
 /// runs in a child of its own, `<parent session>:mc-summary:<attempt>`, so
 /// the summarizer sees exactly its system prompt and one user message, and a
@@ -546,6 +554,12 @@ async fn run_inner<C: RunnerClient + Router>(
                 continue;
             }
             Err(Failure::AccountWait(wait)) => (wait, None),
+            Err(Failure::NeverRan(wait)) if wait.code == CATALOG_WITHDRAWN => {
+                return Err(match paid_failure {
+                    Some(error) => SummaryError::PaidThenWait { error, wait },
+                    None => SummaryError::NeverRan(wait),
+                });
+            }
             Err(Failure::NeverRan(wait)) => {
                 return Err(paid_failure.map_or(SummaryError::NeverRan(wait), |error| {
                     SummaryError::Failed(with_person_ending(error, person_ending.as_ref()))
@@ -766,6 +780,11 @@ impl SummaryError {
             Self::SessionStopped(error) => error,
             error => error,
         }
+    }
+
+    pub(super) fn catalog_hold(&self) -> bool {
+        matches!(self.bookkeeping(), Self::NeverRan(wait) | Self::PaidThenWait { wait, .. }
+            if wait.code == CATALOG_WITHDRAWN)
     }
 
     pub(crate) fn retry_delay(&self, retry: usize) -> Option<Duration> {
@@ -2127,6 +2146,18 @@ impl ObservedSend {
                 self.never_delivered = true;
                 None
             }
+            Retraction::CatalogNotDelivered(run_id) => {
+                self.never_delivered = true;
+                let wait = catalog_not_delivered(
+                    client,
+                    child,
+                    run_id.as_deref(),
+                    SendKind::Dream,
+                    deadline,
+                )
+                .await;
+                Some(Err(SummaryError::NeverRan(wait)))
+            }
             Retraction::Started(run_id) => Some(
                 follow_after_withdrawal(
                     client,
@@ -2135,6 +2166,7 @@ impl ObservedSend {
                     RunWait {
                         deadline,
                         send: SendKind::Dream,
+                        send_id: &request.send_id,
                         reading: None,
                     },
                     usage,
@@ -2462,6 +2494,21 @@ async fn send_and_wait_inner<C: RunnerClient>(
                 observed.not_sent += 1;
                 observed.sent_at = None;
             }
+            if reply.reason.as_deref() == Some(CATALOG_WITHDRAWN) {
+                if let Some(observed) = reported.as_deref_mut() {
+                    observed.never_delivered = true;
+                    observed.queued_request = None;
+                }
+                let wait = catalog_not_delivered(
+                    client,
+                    child,
+                    reply.run_id.as_deref(),
+                    how.send,
+                    how.deadline,
+                )
+                .await;
+                return Err(SummaryError::NeverRan(wait).into());
+            }
             // A host that refused the words themselves (an unreadable
             // attachment, invalid host configuration, an unsupported host
             // version, a managed policy) refuses the same send again on every
@@ -2554,6 +2601,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
     let mut wait = RunWait {
         deadline: how.deadline,
         send: how.send,
+        send_id: &request.send_id,
         reading: reading.as_ref(),
     };
     let (run_id, after_withdrawal) = match named {
@@ -2637,8 +2685,20 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
     usage: &mut Option<StepUsage>,
     mut reported: Option<&mut ObservedSend>,
 ) -> Result<Ended, CallError> {
-    let (deadline, send) = (wait.deadline, wait.send);
-    let result = wait_for(client, child, &run_id, wait, usage, reported.as_deref_mut()).await;
+    let (deadline, send, send_id) = (wait.deadline, wait.send, wait.send_id);
+    let mut run_usage = None;
+    let result = wait_for(
+        client,
+        child,
+        &run_id,
+        wait,
+        &mut run_usage,
+        reported.as_deref_mut(),
+    )
+    .await;
+    if let Some(spent) = run_usage.as_ref() {
+        *usage = Some(add_usage(usage.take(), spent));
+    }
     if let Err(error) = &result {
         observe_withdrawal(reported.as_deref_mut(), error);
     }
@@ -2694,6 +2754,32 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
                 "ck-mc: session: the request never ran: handover_failed"
             );
             return Err(never_ran("handover_failed", send).into());
+        }
+        if let Some(error) = catalog_error(&result) {
+            let wait = catalog_wait(error.cause.as_deref(), send);
+            // An error alone does not prove that the queued words never ran.
+            // Only the matching send receipt can establish non-delivery.
+            if run_usage.is_none()
+                && matches!(
+                    timeout_at(
+                        deadline.min(Instant::now() + CLEANUP_GRACE),
+                        client.child_send_status(child, SendStatusRequest::new(send_id)),
+                    ).await,
+                    Ok(Some(Ok(reply))) if reply.state == send_states::NOT_DELIVERED
+                        && reply.reason.as_deref() == Some(CATALOG_WITHDRAWN)
+                        && reply.run_id.as_deref() == Some(run_id.as_str())
+                )
+            {
+                if let Some(observed) = reported.as_deref_mut() {
+                    observed.never_delivered = true;
+                }
+                return Err(SummaryError::NeverRan(wait).into());
+            }
+            return Err(SummaryError::PaidThenWait {
+                error: "the model catalog was withdrawn before the run could continue".into(),
+                wait,
+            }
+            .into());
         }
         // The stretch writer can reselect refused accounts, but has no
         // person-wait path. Keep its failure ladder for terminal errors.
@@ -2846,6 +2932,22 @@ async fn queued_timeout<C: RunnerClient>(
                 }
                 return Err(error);
             }
+            Retraction::CatalogNotDelivered(run_id) => {
+                let refusal = catalog_not_delivered(
+                    client,
+                    child,
+                    run_id.as_deref(),
+                    wait.send,
+                    stop.unwrap_or(cleanup),
+                )
+                .await;
+                let error = SummaryError::NeverRan(refusal);
+                if let Some(reading) = wait.reading.filter(|_| stop.is_some()) {
+                    reading.completed(Outcome::Finished);
+                    return Err(error.interrupted_by_stop());
+                }
+                return Err(error);
+            }
             Retraction::Started(run_id) => {
                 wait.deadline = follow;
                 return Ok(run_id);
@@ -2871,6 +2973,7 @@ async fn queued_timeout<C: RunnerClient>(
 
 enum Retraction {
     Retracted,
+    CatalogNotDelivered(Option<String>),
     Started(String),
     StartedWithoutId,
     Refused,
@@ -2916,6 +3019,11 @@ async fn retract_queued<C: RunnerClient>(
             })
             .await;
             if let Ok(Ok(reply)) = reply {
+                if reply.state == send_states::NOT_DELIVERED
+                    && reply.reason.as_deref() == Some(CATALOG_WITHDRAWN)
+                {
+                    return Retraction::CatalogNotDelivered(reply.run_id);
+                }
                 if let Some(run_id) = named_send_run(&reply) {
                     return Retraction::Started(run_id.to_owned());
                 }
@@ -3058,16 +3166,66 @@ async fn resolve_permanent_refusal<C: RunnerClient>(
 /// the one-minute minimum delay for account waits. An unavailable host gets bounded
 /// probes at the existing transient backoff, not a retry on every notice.
 fn never_ran(code: &str, send: SendKind) -> SummaryError {
+    SummaryError::NeverRan(runner_wait(code, send, backoff(MAX_RETRIES - 1)))
+}
+
+fn runner_wait(code: &str, send: SendKind, delay: Duration) -> AccountWait {
     let at_ms = now_ms();
-    SummaryError::NeverRan(AccountWait {
+    AccountWait {
         code: code.to_owned(),
         at_ms,
-        until_ms: at_ms.saturating_add(backoff(MAX_RETRIES - 1).as_millis() as i64),
+        until_ms: at_ms.saturating_add(delay.as_millis() as i64),
         send,
         refusal: None,
         cause: crate::summary::account_wait::Cause::RetryFloor,
         person_ending: None,
-    })
+    }
+}
+
+fn catalog_wait(cause: Option<&str>, send: SendKind) -> AccountWait {
+    // A verified replacement may be usable on the next send. An unverified
+    // list can stay untrusted for hours, including for a cause we don't recognize.
+    let delay = match cause.unwrap_or(TRUST_RECORD_UNREADABLE) {
+        MODEL_LIST_REFRESH_FAILED | MODEL_LIST_REPLACED => backoff(MAX_RETRIES - 1),
+        _ => Duration::from_secs(60),
+    };
+    runner_wait(CATALOG_WITHDRAWN, send, delay)
+}
+
+fn catalog_error(result: &RunResult) -> Option<&RunError> {
+    result
+        .error
+        .as_ref()
+        .filter(|error| result.state == states::ERROR && error.provider_code == CATALOG_WITHDRAWN)
+}
+
+async fn catalog_not_delivered<C: RunnerClient>(
+    client: &C,
+    child: &Child,
+    run_id: Option<&str>,
+    send: SendKind,
+    deadline: Instant,
+) -> AccountWait {
+    // The receipt proves these words did not run, but only the paired run
+    // error carries the cause. If that read fails, use the longer wait.
+    let result = if let Some(run_id) = run_id {
+        timeout_at(
+            deadline.min(Instant::now() + CLEANUP_GRACE),
+            client.child_result(child, RunResultRequest::new(run_id)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+    } else {
+        None
+    };
+    catalog_wait(
+        result
+            .as_ref()
+            .and_then(catalog_error)
+            .and_then(|error| error.cause.as_deref()),
+        send,
+    )
 }
 
 #[cfg(test)]
@@ -3091,6 +3249,10 @@ mod run_wake_tests;
 #[cfg(test)]
 #[path = "never_ran_tests.rs"]
 pub(crate) mod never_ran_tests;
+
+#[cfg(test)]
+#[path = "catalog_withdrawn_tests.rs"]
+pub(crate) mod catalog_withdrawn_tests;
 
 #[cfg(test)]
 #[path = "harness_tests.rs"]
@@ -3255,6 +3417,13 @@ fn send_refused(error: &crate::client::ClientError, send: SendKind) -> SummaryEr
         if let Some(code @ ("module_reloading" | "target_unavailable")) = error.code.as_deref() {
             return never_ran(code, send);
         }
+        if error.code.as_deref() == Some(CATALOG_WITHDRAWN) {
+            let cause = error
+                .detail
+                .as_ref()
+                .and_then(|detail| detail["cause"].as_str());
+            return SummaryError::NeverRan(catalog_wait(cause, send));
+        }
     }
     let wait = error.code.as_deref().and_then(|code| {
         AccountWait::of_refusal(
@@ -3341,6 +3510,7 @@ fn still_running(state: &str) -> bool {
 pub(super) struct RunWait<'a> {
     pub(super) deadline: tokio::time::Instant,
     pub(super) send: SendKind,
+    pub(super) send_id: &'a str,
     pub(super) reading: Option<&'a crate::stop_session::Reading>,
 }
 
@@ -3357,6 +3527,7 @@ async fn wait_for<C: RunnerClient>(
         deadline,
         send,
         reading,
+        ..
     }: RunWait<'_>,
     usage: &mut Option<StepUsage>,
     mut observed: Option<&mut ObservedSend>,

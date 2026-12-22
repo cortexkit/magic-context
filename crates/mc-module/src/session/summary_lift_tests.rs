@@ -487,6 +487,86 @@ async fn a_published_summary_keeps_the_lift_spent() {
     assert!(session.floor_pending_for.is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn catalog_withdrawn_chat_summary_waits_without_spending_an_attempt() {
+    use crate::summary::run::{
+        catalog_withdrawn_tests::refusal,
+        never_ran_tests::{active, Client as ChildRunner},
+    };
+    crate::summary::account_wait::TEST_CLOCK
+        .scope((1_000, tokio::time::Instant::now()), async {
+            let (mut session, client, settings) = turn();
+            let dir = tempfile::tempdir().unwrap();
+            let db = Arc::new(
+                crate::context_db::ContextDb::create_for_tests(&dir.path().join("context.db"))
+                    .unwrap(),
+            );
+            session.db = Some(db.clone());
+            let first = start_lift(&mut session, &settings);
+            let mut runner = ChildRunner::new(vec![active()], vec![])
+                .with_entries(session.index.entries().to_vec());
+            runner.refuse_first = Some(refusal(0));
+            let result = run::run(&runner, Some(&db), &first).await;
+            session
+                .summary_finished(&client, &settings, result, now_ms())
+                .await;
+            assert_eq!(
+                (
+                    session.app.failures,
+                    session.drain.spent,
+                    session.drain.failure_at
+                ),
+                (0, 0, 0)
+            );
+            assert_eq!(runner.selections.lock().unwrap().len(), 1);
+            assert_eq!(runner.sends.lock().unwrap().len(), 1);
+            tokio::time::advance(std::time::Duration::from_secs(59)).await;
+            assert!(session.decide_notice(&settings).summary.is_none());
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            let next = session
+                .decide_notice(&settings)
+                .summary
+                .expect("due after the wait");
+            assert_same_range(&first, &next);
+            let result = run::run(&runner, Some(&db), &next).await;
+            session
+                .summary_finished(&client, &settings, result, now_ms())
+                .await;
+            assert!(session.summarized_through().is_some());
+            assert_eq!(session.app.failures, 0);
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn catalog_withdrawn_emergency_chat_probe_still_counts_no_failure() {
+    use crate::summary::run::{
+        catalog_withdrawn_tests::refusal,
+        never_ran_tests::{active, Client as ChildRunner},
+    };
+    let (mut session, client, settings) = head(ready_history());
+    at_usage(&mut session, 95.0);
+    for pass in 0..2 {
+        let job = session
+            .decide_notice(&settings)
+            .summary
+            .expect("emergency try for new history");
+        let mut runner =
+            ChildRunner::new(vec![active()], vec![]).with_entries(session.index.entries().to_vec());
+        runner.refuse_first = Some(refusal(0));
+        let result = run::run(&runner, None, &job).await;
+        session
+            .summary_finished(&client, &settings, result, now_ms())
+            .await;
+        assert_eq!((session.app.failures, session.drain.spent), (0, 0));
+        assert_eq!(runner.selections.lock().unwrap().len(), 1);
+        assert!(session.decide_notice(&settings).summary.is_none());
+        if pass == 0 {
+            add_step(&mut session, 1);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_failing_summarizer_with_a_restored_lift_is_paced_by_the_drain() {
     let (mut session, client, settings) = turn();
