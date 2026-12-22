@@ -1733,3 +1733,88 @@ async fn closed_switch_a_drop_of_a_running_call_waits_in_the_new_chat() {
     assert!(shown().contains(&placeholder(slow)), "{}", shown());
     assert!(!shown().contains("SLOW-OUTPUT"), "{}", shown());
 }
+
+/// Which messages of `host`'s chat the apps' search finds for `words`, by
+/// number and id.
+async fn found(runner: &Runner<InProcess>, words: &str) -> Vec<(u64, String)> {
+    let module = runner.provider().module();
+    let session = runner.host().session();
+    module.idle(&session).await.unwrap();
+    let answer = module
+        .app_request(
+            "context.search",
+            json!({"query": words, "scope": {"session": session}, "sources": ["message"]}),
+        )
+        .await
+        .unwrap();
+    answer["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| {
+            (
+                hit["ordinal"].as_u64().unwrap(),
+                hit["message_id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// To the second harness, to a third and back to the first, with new messages
+/// in each. What was said in any of them is found once in the last chat, at
+/// the message that holds it now, and stays stored under the first name.
+#[tokio::test]
+async fn closed_switch_three_in_a_row_find_the_words_of_every_harness() {
+    let dir = scratch_for("three");
+    let source = source_chat(&dir).await;
+    let first = source.host().session();
+    let mut words = vec!["OLDEST-WORDS".to_owned(), KEPT_TEXT.to_owned()];
+    let mut chats = vec![source];
+    for (index, (harness, session, translate)) in [
+        (
+            SECOND,
+            "chat-moved",
+            translate::split_replies as fn(&[Entry], u64) -> Translated,
+        ),
+        ("third-harness", "chat-third", translate::join_replies),
+        (FIRST, "chat-again", translate::split_replies),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let old = chats.last().unwrap();
+        let border = if index == 0 { BORDER } else { cut(old.host()) };
+        let switch = Switch::new(harness, old, chat(harness, session), border, translate);
+        let moved = switch.run(&old.provider().module()).await;
+        let mut new = switch.start(old, &moved).await;
+        let said = format!("SAID-IN-NUMBER-{index}");
+        new.play(&[user(&format!("{said} of the harnesses.")), answer()])
+            .await;
+        assert_clean(&new);
+        words.push(said);
+        for words in &words {
+            let entries = new.host().entries();
+            let holders: Vec<(u64, String)> = entries
+                .iter()
+                .filter(|entry| {
+                    entry.parts.iter().any(|part| {
+                        matches!(&part.body, PartBody::Text { text } if text.contains(words.as_str()))
+                    })
+                })
+                .map(|entry| (entry.ordinal, entry.mid.clone()))
+                .collect();
+            assert_eq!(holders.len(), 1, "{words}");
+            assert_eq!(found(&new, words).await, holders, "{harness}: {words}");
+        }
+        chats.push(new);
+    }
+    let conn = Connection::open(dir.join(CONTEXT_DB)).unwrap();
+    let names: Vec<(String, String)> = conn
+        .prepare("SELECT DISTINCT session_id,harness FROM message_history_source")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(names, [(first.session, first.harness)]);
+}

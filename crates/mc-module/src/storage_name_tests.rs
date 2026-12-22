@@ -244,3 +244,53 @@ fn only_known_files_name_the_tables_that_keep_a_storage_name() {
         assert!(seen.contains(file), "{file} is not scanned");
     }
 }
+
+/// Two harnesses have a chat under one session id. Whichever of them would
+/// switch, its rows can't be given to another name.
+#[test]
+fn an_id_two_harnesses_use_is_nobodys_storage_name() {
+    use super::chat_tests::entries;
+    use crate::search::messages::index;
+    let new = ("broca", "new");
+    for (first, second) in [(("pi", "a"), ("codex", "a")), (("codex", "a"), ("pi", "a"))] {
+        let mut conn = store();
+        index(&mut conn, first.0, first.1, &entries(1..=5)).unwrap();
+        index(&mut conn, second.0, second.1, &entries(6..=9)).unwrap();
+        for chat in [first, second] {
+            let own = StorageName::own(chat.0, chat.1);
+            let error = set(&conn, new, &own).unwrap_err().to_string();
+            assert!(error.starts_with("storage_name_shared:"), "{error}");
+        }
+    }
+    // Each kind of row is enough.
+    for (what, sql) in [
+        (
+            "progress",
+            "INSERT INTO message_history_index(session_id,harness,updated_at) VALUES ('a','codex',1)",
+        ),
+        (
+            "a tag before the chat's",
+            "INSERT INTO tags(session_id,harness,tag_number,type) VALUES ('a','codex',1,'message'),('a','pi',2,'message')",
+        ),
+        (
+            "a tag after them",
+            "INSERT INTO tags(session_id,harness,tag_number,type) VALUES ('a','pi',1,'message'),('a','codex',2,'message')",
+        ),
+    ] {
+        let conn = store();
+        conn.execute_batch(sql).unwrap();
+        assert!(set(&conn, new, &StorageName::own("pi", "a")).is_err(), "{what}");
+        assert!(
+            set(&conn, ("broca", "a"), &StorageName::own("pi", "a")).is_err(),
+            "{what}, keeping the id"
+        );
+    }
+    // The chat's own progress under its new harness is not another chat's.
+    let conn = store();
+    conn.execute(
+        "INSERT INTO message_history_index(session_id,harness,updated_at) VALUES ('a','broca',1)",
+        [],
+    )
+    .unwrap();
+    set(&conn, ("broca", "a"), &StorageName::own("pi", "a")).unwrap();
+}

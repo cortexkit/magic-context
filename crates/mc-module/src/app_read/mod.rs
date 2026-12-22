@@ -1764,7 +1764,7 @@ pub(crate) fn strings(value: Option<&Value>, limit: usize) -> Result<Vec<String>
 }
 
 #[cfg(test)]
-mod storage_name_tests;
+pub(crate) mod storage_name_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

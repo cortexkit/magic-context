@@ -301,18 +301,20 @@ impl<'a> RunnerMove<'a> {
                 .map_err(|error| error.to_string())?
                 .attach(&mut reply);
         }
-        reply.tag_checkpoint = reply.tag_checkpoint.max(self.tag_checkpoint(conn)?);
+        reply.tag_checkpoint = self.tag_checkpoint(conn, &reply)?;
         Ok(Some(reply))
     }
 
-    /// The highest tag the destination knows of. With closed history the
-    /// chat's tags stay under its storage name, and the prepared reply
-    /// already counts them.
-    fn tag_checkpoint(&self, conn: &Connection) -> Result<u64, String> {
+    /// The number the destination's new tags start above. With closed history
+    /// it is the list's: the runners compute it from the list too, and
+    /// [`stored_rows::check_tag_floor`] refused a list below the chat's tags.
+    fn tag_checkpoint(&self, conn: &Connection, reply: &Moved) -> Result<u64, String> {
         if self.sealed.is_some() {
             return Ok(self.request.list_tag_floor());
         }
-        self.request.runner_tag_checkpoint(conn)
+        Ok(reply
+            .tag_checkpoint
+            .max(self.request.runner_tag_checkpoint(conn)?))
     }
 
     fn moving(&self, conn: &Connection) -> Result<Option<Value>, String> {
@@ -446,6 +448,9 @@ impl<'a> RunnerMove<'a> {
             move_batches::record(conn, progress_key)?.filter(|record| record["state"] != "staging");
         if old_progress.is_none() {
             source_name(conn, (source, session_id), sealed.is_some())?;
+            if sealed.is_some() && report.is_some() {
+                stored_rows::check_all_rows(conn, (source, session_id))?;
+            }
         }
         let closed_source = sealed
             .map(|sealed| self.check_closed(conn, store, sealed))
@@ -898,9 +903,7 @@ fn run(
     };
     // The tags have reached the destination, even when resuming an older
     // prepared view that did not account for numbers on the list.
-    reply.tag_checkpoint = reply
-        .tag_checkpoint
-        .max(db.with_connection(|conn| movement.tag_checkpoint(conn))?);
+    reply.tag_checkpoint = db.with_connection(|conn| movement.tag_checkpoint(conn, &reply))?;
     let cut_mid = reply.view.edits.iter().find_map(|edit| match &edit.op {
         cortexkit_role_compaction::view::EditOp::Cut { through } => Some(through.clone()),
         _ => None,

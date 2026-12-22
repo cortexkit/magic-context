@@ -95,6 +95,28 @@ impl RunnerMove<'_> {
         if closed.kept.is_empty() {
             return Err("first_view_invalid: no destination message after the border".into());
         }
+        stored_rows::check_tag_floor(conn, &stored, self.request.list_tag_floor())?;
+        let edited = closed
+            .view
+            .edits
+            .iter()
+            .filter_map(|edit| match &edit.op {
+                EditOp::Drop { mid, .. } | EditOp::Replace { mid, .. } => Some(mid.as_str()),
+                _ => None,
+            })
+            .chain(queued.iter().map(|(mid, _)| mid.as_str()));
+        stored_rows::check_source_ids(
+            conn,
+            &stored,
+            store.message_numbers_after(&key, border.ordinal)?,
+            (border.ordinal, cut),
+            closed
+                .kept
+                .iter()
+                .flat_map(sources)
+                .map(|message| (message.ordinal, message.mid.as_str())),
+            edited,
+        )?;
         let stated_cut = closed
             .view
             .edits

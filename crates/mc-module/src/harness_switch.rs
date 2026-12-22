@@ -1286,9 +1286,14 @@ fn stored_reply(
             _ => return Ok(Some(StoredMoveReply::NeedsList)),
         },
     };
-    let (stored_floor, _) = crate::move_in::tag_floor(&conn, &target.harness, &target.session)
-        .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error, None))?;
-    reply.tag_checkpoint = reply.tag_checkpoint.max(stored_floor).max(list_tag_floor);
+    // A move with closed history answers the list's own number, which was
+    // checked against the chat's tags. They stay under its storage name, so
+    // nothing under the new name could raise it.
+    if reply.closed.is_none() {
+        let (stored_floor, _) = crate::move_in::tag_floor(&conn, &target.harness, &target.session)
+            .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error, None))?;
+        reply.tag_checkpoint = reply.tag_checkpoint.max(stored_floor).max(list_tag_floor);
+    }
     Ok(Some(StoredMoveReply::Ready(Box::new(reply))))
 }
 
@@ -2056,6 +2061,7 @@ const MOVER_CODES: &[&str] = &[
     "invalid_messages",
     "invalid_request",
     "invalid_search_skip",
+    list::LIST_UNREADABLE,
     "message_id_repeated",
     "move_checkpoint_failed",
     "move_in_progress",

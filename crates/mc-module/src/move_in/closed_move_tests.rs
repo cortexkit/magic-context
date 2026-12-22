@@ -7,6 +7,12 @@ use cortexkit_role_compaction::{
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+#[path = "closed_first_view_tests.rs"]
+mod closed_first_view_tests;
+
+#[path = "closed_rows_tests.rs"]
+mod closed_rows_tests;
+
 const RUNNER: &str = "fixture-source";
 const FROM: &str = "opencode2";
 const TO: &str = "claude-code";
@@ -80,7 +86,9 @@ impl ClosedFixture {
         move_list_from_runner(self.db(), &self.store, &config(), list, runner)
     }
 
-    fn payloads(&self, session: &str, through: u64) -> Vec<Vec<String>> {
+    /// The chat's rows up to message `through`: its messages and tags under
+    /// `stored`, and under its current name `session` what a move renames.
+    fn payloads(&self, stored: &str, session: &str, through: u64) -> Vec<Vec<String>> {
         let conn = self.context();
         [
             "SELECT json_array(rowid,message_id,message_ordinal,role,content) FROM message_history_fts WHERE session_id=?1 AND message_ordinal<=?2 ORDER BY message_ordinal",
@@ -89,8 +97,9 @@ impl ClosedFixture {
             "SELECT json_array(id,message_id,tag_number,type,status,byte_size) FROM tags WHERE session_id=?1 AND tag_number<=?2 ORDER BY tag_number",
             "SELECT json_array(rowid,depth,message_ordinal) FROM compression_depth WHERE session_id=?1 AND message_ordinal<=?2 ORDER BY message_ordinal",
             "SELECT json_array(id,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at) FROM compartments WHERE session_id=?1 AND end_message<=?2 ORDER BY sequence",
-        ].into_iter().map(|sql| {
-            conn.prepare(sql).unwrap().query_map(params![session, through as i64], |row| row.get::<_, String>(0))
+        ].into_iter().enumerate().map(|(index, sql)| {
+            let owner = if index < 4 { stored } else { session };
+            conn.prepare(sql).unwrap().query_map(params![owner, through as i64], |row| row.get::<_, String>(0))
                 .unwrap().collect::<Result<Vec<_>, _>>().unwrap()
         }).collect()
     }
@@ -453,7 +462,10 @@ fn closed_move_run_rechecks_the_applied_view() {
     fixture.store.save(&key, &state).unwrap();
     let refused = fixture.run(&list, RUNNER).unwrap_err();
     assert!(refused.starts_with("view_mismatch:"), "{refused}");
-    assert!(fixture.payloads(TARGET, 6).iter().all(Vec::is_empty));
+    assert!(fixture
+        .payloads(TARGET, TARGET, 6)
+        .iter()
+        .all(Vec::is_empty));
 }
 
 #[test]
@@ -554,9 +566,9 @@ fn closed_move_refuses_a_destination_with_no_live_entry() {
 }
 
 #[test]
-fn closed_move_renames_history_and_moves_back_under_a_fresh_name() {
+fn closed_move_keeps_stored_messages_and_moves_back_under_a_fresh_name() {
     let fixture = ClosedFixture::new(6, 2, 3, 2);
-    let before = fixture.payloads(SOURCE, 2);
+    let before = fixture.payloads(SOURCE, SOURCE, 2);
     let list = parse(&list_json(6, 2, 2));
     let checked = fixture.check(&list, RUNNER);
     assert!(checked.details.is_empty(), "{:?}", checked.details);
@@ -564,7 +576,7 @@ fn closed_move_renames_history_and_moves_back_under_a_fresh_name() {
     assert_eq!(moved.closed, checked.closed);
     assert_eq!(moved.tag_checkpoint, 6);
     assert_eq!(cut(&moved.view), "m3");
-    assert_eq!(fixture.payloads(TARGET, 2), before);
+    assert_eq!(fixture.payloads(SOURCE, TARGET, 2), before);
 
     // At the second freeze the destination runner has reported applying its
     // first view. Until it reports that version the mover cannot accept it.
@@ -585,7 +597,7 @@ fn closed_move_renames_history_and_moves_back_under_a_fresh_name() {
     let back = fixture.run(&parse(&back), &list.session.runner).unwrap();
     assert_eq!(back.tag_checkpoint, moved.tag_checkpoint);
     assert_eq!(back.view.edits, moved.view.edits);
-    assert_eq!(fixture.payloads("fresh-source", 2), before);
+    assert_eq!(fixture.payloads(SOURCE, "fresh-source", 2), before);
 }
 
 #[test]
@@ -654,17 +666,16 @@ fn closed_move_maps_split_and_merged_numbers() {
         )
         .unwrap();
     assert_eq!(anchor, 5);
-    let content = conn
+    // The search rows of the old messages stay until the indexer has read the
+    // new ones; `closed_rows_tests` runs it.
+    let old: i64 = conn
         .query_row(
-            "SELECT content FROM message_history_fts WHERE session_id=?1 AND message_id='d5'",
-            [TARGET],
-            |r| r.get::<_, String>(0),
+            "SELECT count(*) FROM message_history_source WHERE session_id=?1 AND message_ordinal>2",
+            [SOURCE],
+            |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(
-        content,
-        "lookup result with ordinary words 4\nlookup result with ordinary words 5"
-    );
+    assert_eq!(old, 4);
 }
 
 fn split_mixed_cut(with_tool_result: bool) -> (ClosedFixture, Value) {
@@ -801,7 +812,7 @@ fn closed_move_resumes_after_every_commit() {
     let baseline = ClosedFixture::new(6, 2, 3, 2);
     let list = parse(&list_json(6, 2, 2));
     let expected = serde_json::to_vec(&baseline.run(&list, RUNNER).unwrap()).unwrap();
-    let payloads = baseline.payloads(TARGET, 6);
+    let payloads = baseline.payloads(SOURCE, TARGET, 6);
     let mut attempts = 0;
     for number in 0..100 {
         let fixture = ClosedFixture::new(6, 2, 3, 2);
@@ -823,7 +834,7 @@ fn closed_move_resumes_after_every_commit() {
             "after commit {number}"
         );
         assert_eq!(
-            fixture.payloads(TARGET, 6),
+            fixture.payloads(SOURCE, TARGET, 6),
             payloads,
             "after commit {number}"
         );
@@ -922,6 +933,13 @@ fn closed_move_lock_measurement() {
     for total in [2_000, 65_000, 200_000] {
         let border = total - 300;
         let fixture = ClosedFixture::new(total, border, border, border);
+        fixture
+            .context()
+            .execute(
+                "INSERT INTO message_history_index(session_id,harness,last_indexed_ordinal,updated_at) VALUES (?1,?2,?3,1)",
+                params![SOURCE, FROM, total as i64],
+            )
+            .unwrap();
         let list = parse(&list_json(total, border, border));
         let start = Instant::now();
         let checked = fixture.check(&list, RUNNER);
@@ -1011,6 +1029,9 @@ fn list_json(total: u64, border: u64, applied: u64) -> Value {
         "context_window":100_000,"output_reserve":1_000,"now":10,
         "rules":{"signed_parts":"none","history_edit_cost":"suffix"},
         "newest":Cursor::new(total, format!("m{total}"), "digest"),"messages":rows,
+        // The highest tag of the fixture's chat, also where a test merges the
+        // rows that carry it.
+        "tag_floor":total,
     })
 }
 

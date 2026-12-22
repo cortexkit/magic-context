@@ -115,7 +115,8 @@ fn write(old: &[Entry], plans: &[Plan], border: u64, harness: &str) -> Translate
     let mut ids = 0;
     let mut id = |kind: &str| {
         ids += 1;
-        format!("{harness}-{kind}-{ids}")
+        // No id repeats in a chat, also when it comes back to a harness.
+        format!("{harness}{border}-{kind}-{ids}")
     };
     let mut entries = Vec::new();
     let mut rows = Vec::new();

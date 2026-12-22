@@ -644,3 +644,47 @@ async fn project_removal_follows_a_chat_through_its_harness_switch() {
         assert_eq!(left, if removed == NOW { 0 } else { rows }, "{removed:?}");
     }
 }
+
+/// Two harnesses have a chat under one session id, and neither could be given
+/// a storage name. An erase of either is refused, and both keep their words.
+#[tokio::test]
+async fn chat_erase_leaves_two_chats_that_share_an_id_alone() {
+    use crate::storage_name::chat_tests::{entries, rows_of};
+    use crate::storage_name::{set, StorageName};
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        for (harness, numbers) in [("pi", 1..=5), ("codex", 6..=9)] {
+            crate::search::messages::index(conn, harness, "a", &entries(numbers)).unwrap();
+        }
+        for harness in ["pi", "codex"] {
+            let own = StorageName::own(harness, "a");
+            assert!(set(conn, ("broca", "new"), &own).is_err());
+        }
+    });
+    let module = Module::new(
+        crate::transport::SubcRunnerClient::new(
+            dir.path().join("unused.sock"),
+            Arc::new(crate::child_scopes::ChildScopes::new("test")),
+        ),
+        Settings::default(),
+        Some(ContextDb::open(&db.path).unwrap()),
+        None,
+    );
+    let rows = db.with_connection(|conn| rows_of(conn, "a"));
+    for harness in ["pi", "codex"] {
+        let refused = module
+            .erase_chat(Request {
+                harness: harness.into(),
+                session: "a".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "not_a_session", "{harness}");
+        assert_eq!(
+            db.with_connection(|conn| rows_of(conn, "a")),
+            rows,
+            "{harness}"
+        );
+    }
+}

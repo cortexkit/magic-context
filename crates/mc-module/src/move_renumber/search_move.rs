@@ -180,37 +180,43 @@ impl Rewrite<'_> {
             .map_err(Failure)?;
         let through = crate::storage_name::rows_through(self.conn, &stored)?;
         let tail = params![stored.id(), stored.harness(), border, through];
-        let mut sources = self.conn.prepare(
-            "SELECT message_ordinal FROM message_history_source
-              WHERE session_id=?1 AND harness=?2 AND message_ordinal>?3 AND message_ordinal<=?4",
-        )?;
-        let mut sources = sources.query(tail)?;
-        while let Some(row) = sources.next()? {
-            self.check_position("message_history_source", row.get(0)?)?;
-        }
+        let mut messages = BTreeMap::<i64, Option<i64>>::new();
         let mut maps = self.conn.prepare(
-            "SELECT m.message_ordinal,m.fts_rowid,m.message_time_ms,s.message_id
-               FROM message_fts_rowid_map m LEFT JOIN message_history_source s
-                 ON s.session_id=m.session_id AND s.message_ordinal=m.message_ordinal AND s.harness=?2
-              WHERE m.session_id=?1 AND m.message_ordinal>?3 AND m.message_ordinal<=?4",
+            "SELECT message_ordinal,message_time_ms FROM message_fts_rowid_map
+              WHERE session_id=?1 AND ?2 IS NOT NULL AND message_ordinal>?3 AND message_ordinal<=?4",
         )?;
         let mut maps = maps.query(tail)?;
-        // Several messages can become one. It is dated by the message whose
-        // place it took, else by the first of the merged ones.
-        let mut dated = BTreeMap::<u64, ((bool, i64, i64), Option<i64>)>::new();
         while let Some(row) = maps.next()? {
             let ordinal = row.get(0)?;
             self.check_position("message_fts_rowid_map", ordinal)?;
-            let recorded: Option<String> = row.get(3)?;
-            if recorded.is_some_and(|mid| self.numbering.mid(ordinal) != Some(mid.as_str())) {
-                continue;
+            messages.insert(ordinal, row.get(1)?);
+        }
+        let mut sources = self.conn.prepare(
+            "SELECT message_ordinal,message_id,normalized_content_hash FROM message_history_source
+              WHERE session_id=?1 AND harness=?2 AND message_ordinal>?3 AND message_ordinal<=?4",
+        )?;
+        let mut sources = sources.query(tail)?;
+        let no_text = crate::search::messages::content_hash("");
+        while let Some(row) = sources.next()? {
+            let ordinal = row.get(0)?;
+            self.check_position("message_history_source", ordinal)?;
+            if self.numbering.mid(ordinal) != Some(row.get::<_, String>(1)?.as_str()) {
+                messages.remove(&ordinal);
+            } else if row.get::<_, String>(2)? != no_text {
+                // An old plugin's row can have text and no entry in the map.
+                messages.entry(ordinal).or_insert(None);
             }
+        }
+        // Several messages can become one. It is dated by the message whose
+        // place it took, else by the first of the merged ones that has text.
+        let mut dated = BTreeMap::<u64, ((bool, i64), Option<i64>)>::new();
+        for (ordinal, time) in messages {
             let own = self.numbering.at(ordinal).and_then(|message| message.entry);
             let merged = self.numbering.merged.get(&ordinal).copied();
             let Some(entry) = own.or(merged) else {
                 continue;
             };
-            let candidate = ((own.is_none(), ordinal, row.get(1)?), row.get(2)?);
+            let candidate = ((own.is_none(), ordinal), time);
             let kept = dated.entry(entry).or_insert(candidate);
             if candidate.0 < kept.0 {
                 *kept = candidate;

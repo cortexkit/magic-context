@@ -58,6 +58,35 @@ pub(crate) struct Twins {
     pub plain: ContextDb,
 }
 
+/// Store the chat's summaries, each from a message to another by number and
+/// id, with one vector each.
+pub(crate) fn summaries(conn: &Connection, name: (&str, &str), ranges: &[(i64, &str, i64, &str)]) {
+    for (id, (first, first_id, last, last_id)) in (1..).zip(ranges) {
+        conn.execute(
+            "INSERT INTO compartments(id,session_id,harness,sequence,start_message,end_message,
+                 start_message_id,end_message_id,title,content,p1,created_at)
+             VALUES (?1,?2,?3,?1,?4,?5,?6,?7,'Reading the parser','Summary text','Summary detail',?1)",
+            params![id, name.1, name.0, first, last, first_id, last_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO compartment_chunk_embeddings(compartment_id,session_id,project_path,harness,
+                 window_index,start_ordinal,end_ordinal,chunk_hash,model_id,dims,vector,created_at)
+             VALUES (?1,?2,?3,?4,0,?5,?6,'hash','model',2,?7,1)",
+            params![
+                id,
+                name.1,
+                PROJECT,
+                name.0,
+                first,
+                last,
+                crate::embedding::encode(&[1.0, id as f32])
+            ],
+        )
+        .unwrap();
+    }
+}
+
 impl Twins {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -90,23 +119,7 @@ impl Twins {
                     [NOW.1, NOW.0, PROJECT],
                 )
                 .unwrap();
-                for (id, first, last) in [(1, 1, 3), (2, 4, 6)] {
-                    conn.execute(
-                        "INSERT INTO compartments(id,session_id,harness,sequence,start_message,end_message,
-                             start_message_id,end_message_id,title,content,p1,created_at)
-                         VALUES (?1,?2,?3,?1,?4,?5,?6,?7,'Reading the parser','Summary text','Summary detail',?1)",
-                        params![id, NOW.1, NOW.0, first, last, format!("m{first}"), format!("m{last}")],
-                    )
-                    .unwrap();
-                    conn.execute(
-                        "INSERT INTO compartment_chunk_embeddings(compartment_id,session_id,project_path,harness,
-                             window_index,start_ordinal,end_ordinal,chunk_hash,model_id,dims,vector,created_at)
-                         VALUES (?1,?2,?3,?4,0,?5,?6,'hash','model',2,?7,1)",
-                        params![id, NOW.1, PROJECT, NOW.0, first, last,
-                            crate::embedding::encode(&[1.0, id as f32])],
-                    )
-                    .unwrap();
-                }
+                summaries(conn, NOW, &[(1, "m1", 3, "m3"), (4, "m4", 6, "m6")]);
             });
             db
         };
@@ -212,7 +225,7 @@ fn semantic(vector: &[f32]) -> Semantic<'_> {
     }
 }
 
-fn scope<'a>(
+pub(crate) fn scope<'a>(
     name: (&'a str, &'a str),
     seen: &'a BTreeMap<i64, String>,
     cutoff: i64,
@@ -235,7 +248,7 @@ fn scope<'a>(
 }
 
 /// Every form in which the chat's messages are searched or dated.
-fn answers(conn: &mut Connection) -> Vec<String> {
+pub(crate) fn answers(conn: &mut Connection) -> Vec<String> {
     let mut out = Vec::new();
     let seen = BTreeMap::new();
     let day =

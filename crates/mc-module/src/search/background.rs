@@ -831,5 +831,5 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use tests::{
-    exercise_move_marks, index_moved_window, replace_move_test_suffix, truncate,
+    exercise_move_marks, index_moved_window, replace_move_test_suffix, run_indexer, truncate,
 };

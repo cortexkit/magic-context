@@ -1529,3 +1529,33 @@ pub(crate) fn truncate(conn: &mut Connection, key: &SessionRef, from: u64) {
     }
     panic!("the truncation never finished");
 }
+
+/// Bring the chat's index level with `entries`, all its messages, as the
+/// background thread does after a notice. On a thread of its own, so that a
+/// test may call it with or without a runtime.
+pub(crate) fn run_indexer(conn: &mut Connection, key: &SessionRef, entries: &[Entry]) {
+    let client = Fake {
+        entries: Arc::new(Mutex::new(entries.to_vec())),
+        ..Fake::default()
+    };
+    let mut mark = client.mark(None);
+    let index = super::super::messages::IndexGeneration::default();
+    let mut activity = Activity::default();
+    let run = || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for _ in 0..200 {
+            let more = runtime
+                .block_on(batch(&client, conn, &index, key, &mut mark, &mut activity))
+                .unwrap()
+                .indexed();
+            if !more {
+                return;
+            }
+        }
+        panic!("the indexer never finished");
+    };
+    std::thread::scope(|scope| scope.spawn(run).join().unwrap());
+}

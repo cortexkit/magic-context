@@ -1097,6 +1097,34 @@ impl Store {
         ).map_err(|error| error.to_string())
     }
 
+    /// The number and id of each message after `border` this store knows of
+    /// the chat, by number: the saved times of the messages the transcript
+    /// index let go, and the messages it holds. New messages can be missing
+    /// for up to a minute, but an undo is saved at once, so none is of a
+    /// message that is gone.
+    pub(crate) fn message_numbers_after(
+        &self,
+        key: &SessionRef,
+        border: u64,
+    ) -> Result<std::collections::BTreeMap<u64, String>, String> {
+        let connection = self.lock();
+        let read = || -> rusqlite::Result<_> {
+            // Where both name a message, the one the index holds comes last
+            // and counts.
+            let mut rows = connection.prepare(
+                "SELECT ordinal,message_id FROM app_read_message_index WHERE runner=?1 AND harness=?2 AND session=?3 AND ordinal>?4
+                 UNION ALL
+                 SELECT ordinal,message_id FROM app_read_messages WHERE runner=?1 AND harness=?2 AND session=?3 AND ordinal>?4",
+            )?;
+            let rows = rows.query_map(
+                params![key.runner, key.harness, key.session, bind_unsigned(border)?],
+                |row| Ok((read_unsigned(row, 0)?, row.get(1)?)),
+            )?;
+            rows.collect()
+        };
+        read().map_err(|error| error.to_string())
+    }
+
     pub(crate) fn has_saved_wrapup_target(&self, key: &SessionRef) -> bool {
         self.lock()
             .query_row(

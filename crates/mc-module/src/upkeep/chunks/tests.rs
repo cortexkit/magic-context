@@ -713,3 +713,42 @@ async fn a_chat_that_switched_harness_is_embedded_as_its_twin() {
     }
     assert_eq!(saved[0], saved[1]);
 }
+
+/// One upkeep round over the vectors of the chat's `summaries` summaries: how
+/// many it embedded, the texts it embedded them from, and the stored rows
+/// without their row ids.
+pub(crate) async fn embedded(
+    db: &ContextDb,
+    name: (&str, &str),
+    summaries: i64,
+) -> (usize, Vec<Vec<String>>, Vec<String>) {
+    use crate::storage_name::chat_tests::PROJECT;
+    let (provider, inputs) = endpoint(Box::new(|| {})).await;
+    let report = run_project_scoped(
+        db,
+        PROJECT,
+        Path::new("."),
+        &Plan {
+            memory: false,
+            embedding: Some(provider),
+            git: None,
+        },
+        &|| 1234,
+        &|| vec![(name.0.into(), name.1.into())],
+    )
+    .await;
+    let rows = (1..=summaries)
+        .flat_map(|id| row_dump(db, id))
+        .map(|row| {
+            let mut row: Vec<serde_json::Value> = serde_json::from_str(&row).unwrap();
+            row.remove(0);
+            // The test provider's id has its port in it.
+            if row[8].as_str().unwrap().starts_with("embedding-provider") {
+                row[8] = serde_json::Value::Null;
+            }
+            serde_json::to_string(&row).unwrap()
+        })
+        .collect();
+    let texts = inputs.lock().unwrap().clone();
+    (report.chunk_summaries_embedded, texts, rows)
+}

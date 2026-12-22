@@ -208,7 +208,7 @@ pub(crate) async fn run_project_scoped(
     report
 }
 
-mod chunks;
+pub(crate) mod chunks;
 pub(crate) use chunks::move_chunk_cursor;
 
 fn missing_root(project: &str, root: &Path) -> bool {

@@ -3,8 +3,10 @@
 //! The runners keep the closed part of a chat, everything up to the border,
 //! under its old message numbers and ids. Only the messages after the border
 //! are written into the new harness, so only they are in this list. Rows
-//! Magic Context stored up to the border keep their numbers and ids and change
-//! only the chat's name.
+//! Magic Context stored up to the border keep their numbers and ids. In the
+//! large message tables they also keep the name they are stored under
+//! ([`crate::storage_name`]); in every other table only the chat's name
+//! changes.
 //!
 //! The messages in the list stay visible to the model after the switch, with
 //! the reductions that were already applied to them. So the list also carries

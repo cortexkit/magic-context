@@ -1,0 +1,254 @@
+{
+  "merged": {
+    "edits_carried": 0,
+    "originals_restored": 0,
+    "prompt_tokens": 97,
+    "source_state_kept": true,
+    "tag_checkpoint": 9,
+    "view": {
+      "checksum": "9980526ba322b141a67bd360576630ef01c78f3984ce943fc531e598862c5165",
+      "edits": [
+        {
+          "at": "start",
+          "message": {
+            "id": "magic-context:m0",
+            "role": "user",
+            "texts": [
+              "<session-history>\n## 1-1 · 2023-11-15 · Opening\nSaid hello\n\n## 2-3 · 2023-11-16→17 · Closed summary\nRemember old work\n\n## 4-7 · 2023-11-18→21 · New summary\nNew work\n</session-history>"
+            ]
+          },
+          "op": "insert",
+          "since": 1
+        },
+        {
+          "at": "start",
+          "message": {
+            "id": "magic-context:m1",
+            "role": "user",
+            "texts": [
+              "<session-history-since>(no new content since last materialization)</session-history-since>"
+            ]
+          },
+          "op": "insert",
+          "since": 1
+        },
+        {
+          "op": "cut",
+          "since": 1,
+          "through": "d7"
+        }
+      ],
+      "version": 1
+    }
+  },
+  "merged_untimed": {
+    "edits_carried": 0,
+    "originals_restored": 0,
+    "prompt_tokens": 95,
+    "source_state_kept": true,
+    "tag_checkpoint": 9,
+    "view": {
+      "checksum": "dedad6b62d70c0c6bd1639f461680bc761510596b166bbda80a4c31ebfff0018",
+      "edits": [
+        {
+          "at": "start",
+          "message": {
+            "id": "magic-context:m0",
+            "role": "user",
+            "texts": [
+              "<session-history>\n## 1-1 · 2023-11-15 · Opening\nSaid hello\n\n## 2-3 · 2023-11-16→17 · Closed summary\nRemember old work\n\n## 4-7 · 2023-11-20 · New summary\nNew work\n</session-history>"
+            ]
+          },
+          "op": "insert",
+          "since": 1
+        },
+        {
+          "at": "start",
+          "message": {
+            "id": "magic-context:m1",
+            "role": "user",
+            "texts": [
+              "<session-history-since>(no new content since last materialization)</session-history-since>"
+            ]
+          },
+          "op": "insert",
+          "since": 1
+        },
+        {
+          "op": "cut",
+          "since": 1,
+          "through": "d7"
+        }
+      ],
+      "version": 1
+    }
+  },
+  "only_closed_times": {
+    "edits_carried": 0,
+    "originals_restored": 0,
+    "prompt_tokens": 95,
+    "source_state_kept": true,
+    "tag_checkpoint": 8,
+    "view": {
+      "checksum": "a46cae3440c7c3bc6b2f544f9af8d933e77e593e92b4dcd59e7568338723d192",
+      "edits": [
+        {
+          "at": "start",
+          "message": {
+            "id": "magic-context:m0",
+            "role": "user",
+            "texts": [
+              "<session-history>\n## 1-1 · 2023-11-15 · Opening\nSaid hello\n\n## 2-4 · 2023-11-16→18 · Closed summary\nRemember old work\n\n## 5-7 · 2023-11-18 · New summary\nNew work\n</session-history>"
+            ]
+          },
+          "op": "insert",
+          "since": 1
+        },
+        {
+          "at": "start",
+          "message": {
+            "id": "magic-context:m1",
+            "role": "user",
+            "texts": [
+              "<session-history-since>(no new content since last materialization)</session-history-since>"
+            ]
+          },
+          "op": "insert",
+          "since": 1
+        },
+        {
+          "op": "cut",
+          "since": 1,
+          "through": "m7"
+        }
+      ],
+      "version": 1
+    }
+  },
+  "only_late_times": {
+    "edits_carried": 0,
+    "originals_restored": 0,
+    "prompt_tokens": 95,
+    "source_state_kept": true,
+    "tag_checkpoint": 8,
+    "view": {
+      "checksum": "15f55468602cc17e0331029d25aa828d4f4871e48683c7278917f30532a9b36e",
+      "edits": [
+        {
+          "at": "start",
+          "message": {
+            "id": "magic-context:m0",
+            "role": "user",
+            "texts": [
+              "<session-history>\n## 1-1 · 2023-11-19 · Opening\nSaid hello\n\n## 2-4 · 2023-11-19 · Closed summary\nRemember old work\n\n## 5-7 · 2023-11-19→21 · New summary\nNew work\n</session-history>"
+            ]
+          },
+          "op": "insert",
+          "since": 1
+        },
+        {
+          "at": "start",
+          "message": {
+            "id": "magic-context:m1",
+            "role": "user",
+            "texts": [
+              "<session-history-since>(no new content since last materialization)</session-history-since>"
+            ]
+          },
+          "op": "insert",
+          "since": 1
+        },
+        {
+          "op": "cut",
+          "since": 1,
+          "through": "m7"
+        }
+      ],
+      "version": 1
+    }
+  },
+  "same": {
+    "edits_carried": 0,
+    "originals_restored": 0,
+    "prompt_tokens": 103,
+    "source_state_kept": true,
+    "tag_checkpoint": 12,
+    "view": {
+      "checksum": "b10c57a240d6aefc829ef2f46e1929f5dca1e4db1e675b4726ea895c902f6931",
+      "edits": [
+        {
+          "at": "start",
+          "message": {
+            "id": "magic-context:m0",
+            "role": "user",
+            "texts": [
+              "<session-history>\n## 1-1 · 2023-11-15 · Opening\nSaid hello\n\n## 2-4 · 2023-11-16→18 · Closed summary\nRemember old work\n\n## 5-9 · 2023-11-19→23 · New summary\nNew work\n</session-history>"
+            ]
+          },
+          "op": "insert",
+          "since": 1
+        },
+        {
+          "at": "start",
+          "message": {
+            "id": "magic-context:m1",
+            "role": "user",
+            "texts": [
+              "<session-history-since>(no new content since last materialization)</session-history-since>"
+            ]
+          },
+          "op": "insert",
+          "since": 1
+        },
+        {
+          "op": "cut",
+          "since": 1,
+          "through": "m9"
+        }
+      ],
+      "version": 1
+    }
+  },
+  "same_untimed": {
+    "edits_carried": 0,
+    "originals_restored": 0,
+    "prompt_tokens": 101,
+    "source_state_kept": true,
+    "tag_checkpoint": 12,
+    "view": {
+      "checksum": "9cc926f6e68f75222f82302bfcdd5dfdff41bc63c6656fbbb8622d7d3612eba4",
+      "edits": [
+        {
+          "at": "start",
+          "message": {
+            "id": "magic-context:m0",
+            "role": "user",
+            "texts": [
+              "<session-history>\n## 1-1 · 2023-11-17 · Opening\nSaid hello\n\n## 2-4 · 2023-11-17 · Closed summary\nRemember old work\n\n## 5-9 · 2023-11-20→22 · New summary\nNew work\n</session-history>"
+            ]
+          },
+          "op": "insert",
+          "since": 1
+        },
+        {
+          "at": "start",
+          "message": {
+            "id": "magic-context:m1",
+            "role": "user",
+            "texts": [
+              "<session-history-since>(no new content since last materialization)</session-history-since>"
+            ]
+          },
+          "op": "insert",
+          "since": 1
+        },
+        {
+          "op": "cut",
+          "since": 1,
+          "through": "m9"
+        }
+      ],
+      "version": 1
+    }
+  }
+}

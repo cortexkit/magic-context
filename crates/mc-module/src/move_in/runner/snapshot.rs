@@ -349,8 +349,9 @@ impl Preview {
         Ok(Self {
             summaries,
             stretches,
+            // With closed history the list says it.
             tag_checkpoint: match &closed {
-                Some((stored, _)) => stored_rows::highest_tag(conn, stored)?,
+                Some(_) => 0,
                 None => tag_floor(conn, harness, session)?.0,
             },
             queued,
@@ -427,7 +428,11 @@ impl Preview {
         Ok(PreparedView {
             reply: Moved {
                 view,
-                tag_checkpoint: self.tag_checkpoint.max(request.list_tag_floor()),
+                tag_checkpoint: if sealed.is_some() {
+                    request.list_tag_floor()
+                } else {
+                    self.tag_checkpoint.max(request.list_tag_floor())
+                },
                 warnings: Vec::new(),
                 source_state_kept: Some(true),
                 fallback_ranges: progress["fallback_ranges"].as_u64().unwrap_or(0),

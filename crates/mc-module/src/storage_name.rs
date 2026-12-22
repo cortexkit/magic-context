@@ -253,7 +253,8 @@ pub(crate) fn refused(why: String) -> rusqlite::Error {
 /// Record, in the caller's transaction, that the rows of the chat `current`
 /// (`(harness, session)`) are stored under `storage`. Its earlier mapping is
 /// replaced; naming its own name removes it. Fails when another chat is
-/// stored under that session id, or when the name is a chat whose rows are
+/// stored under that session id, when a chat of another harness has rows
+/// there ([`other_harness_at`]), or when the name is a chat whose rows are
 /// themselves stored elsewhere: pass on what [`storage_of`] answered for the
 /// name being left, after [`clear`]ing that name's mapping.
 pub fn set(tx: &Connection, current: (&str, &str), storage: &StorageName) -> rusqlite::Result<()> {
@@ -292,6 +293,12 @@ pub fn set(tx: &Connection, current: (&str, &str), storage: &StorageName) -> rus
             storage.session()
         )));
     }
+    if other_harness_at(tx, current, storage)? {
+        return Err(refused(format!(
+            "storage_name_shared: a chat of another harness has rows under the session id {}",
+            storage.session()
+        )));
+    }
     tx.prepare_cached(
         "INSERT INTO chat_storage_names (session_id, harness, storage_session_id, storage_harness)
          VALUES (?1, ?2, ?3, ?4)
@@ -301,6 +308,66 @@ pub fn set(tx: &Connection, current: (&str, &str), storage: &StorageName) -> rus
     )?
     .execute(params![session, harness, storage.id(), storage.harness()])?;
     Ok(())
+}
+
+/// Whether a chat of another harness has rows under the session id of
+/// `storage`, the storage name of the chat `current`. Sharing the id would
+/// hide that chat's messages and delete them with this one's.
+///
+/// No index leads from a harness to its rows, and this is asked under the
+/// write lock, so it looks at single rows: the indexing progress, one per id,
+/// and the first and last message and tag. Two chats that use one id share
+/// the progress and continue each other's numbers, so a second one shows at
+/// an end. Rows of another harness that lie only in the middle are not seen
+/// here. A harness switch has looked at every row before, in its check
+/// ([`rows_of_another_harness`]). `session_meta` is no evidence: the plugin
+/// can create a chat's row there without saying its harness.
+pub(crate) fn other_harness_at(
+    conn: &Connection,
+    current: (&str, &str),
+    storage: &StorageName,
+) -> rusqlite::Result<bool> {
+    // The progress is kept under the chat's current name.
+    let owner: Option<String> = conn
+        .prepare_cached("SELECT harness FROM message_history_index WHERE session_id = ?1")?
+        .query_row([storage.id()], |row| row.get(0))
+        .optional()?;
+    if owner.is_some_and(|owner| {
+        owner != storage.harness() && (owner.as_str(), storage.session()) != current
+    }) {
+        return Ok(true);
+    }
+    for (table, number) in [
+        ("message_history_source", "message_ordinal"),
+        ("tags", "tag_number"),
+    ] {
+        for order in ["ASC", "DESC"] {
+            let owner: Option<String> = conn
+                .prepare_cached(&format!(
+                    "SELECT harness FROM {table} WHERE session_id = ?1 ORDER BY {number} {order} LIMIT 1"
+                ))?
+                .query_row([storage.id()], |row| row.get(0))
+                .optional()?;
+            if owner.is_some_and(|owner| owner != storage.harness()) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// [`other_harness_at`] by reading every message and tag stored under the
+/// name, for a caller that holds no lock.
+pub(crate) fn rows_of_another_harness(
+    conn: &Connection,
+    storage: &StorageName,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_history_source WHERE session_id = ?1 AND harness <> ?2)
+             OR EXISTS(SELECT 1 FROM tags WHERE session_id = ?1 AND harness <> ?2)",
+        params![storage.id(), storage.harness()],
+        |row| row.get(0),
+    )
 }
 
 /// Remove the mapping of the chat `current` (`(harness, session)`), in the
