@@ -552,7 +552,8 @@ fn run_end(db: &ContextDb) -> (Option<String>, Option<String>) {
 /// A running task checks its project again before each batch and before
 /// each write: once a round learns the project's pack was refused, no
 /// further batch is sent and no further answer is written. The run and its
-/// slot end skipped with the reason.
+/// schedule show the person-facing reason, and the run logs the
+/// technical reason once.
 #[tokio::test]
 async fn a_running_task_whose_project_is_refused_writes_nothing_more() {
     for at in [At::Committed(0), At::Prompt(1)] {
@@ -565,6 +566,7 @@ async fn a_running_task_whose_project_is_refused_writes_nothing_more() {
             &["p/a"],
             &[Ends::Reply("ok"), Ends::Reply("ok")],
         ));
+        let capture = crate::test_log::capture();
         DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
             .settled(&engine)
             .await;
@@ -584,6 +586,17 @@ async fn a_running_task_whose_project_is_refused_writes_nothing_more() {
         assert!(
             error.as_deref().is_some_and(|error| error == REASON),
             "{error:?}"
+        );
+        let diagnostic = format!(
+            "{}; the project runs no nightly task without its memory pack",
+            refusal()
+        );
+        let logs = capture.text();
+        assert_eq!(capture.count(&diagnostic), 1, "{at:?}: {logs}");
+        assert!(
+            logs.lines()
+                .any(|line| line.contains("a task run was skipped") && line.contains(&diagnostic)),
+            "{at:?}: {logs}"
         );
     }
 }

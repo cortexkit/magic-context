@@ -32,6 +32,29 @@ fn old_skip_has_only_error_in_dreamer_status() {
 }
 
 #[test]
+fn failed_task_with_a_skip_prefix_has_no_person_reason() {
+    let fixture = Fixture::new();
+    fixture
+        .context()
+        .execute(
+            "INSERT INTO dream_schedules (level, owner_id, task, schedule, last_status, last_error)
+         VALUES ('project', ?1, 'swe:keeper', '0 6 * * *', 'failed', ?2)",
+            rusqlite::params![EMPTY, NEW_SKIP],
+        )
+        .unwrap();
+    let status = fixture
+        .replica()
+        .read("dreamer.status", &json!({"project": EMPTY}))
+        .unwrap();
+    assert_eq!(
+        status["tasks"][0]["last"],
+        json!({
+            "status": "failed", "failure_class": "store", "error": NEW_SKIP,
+        })
+    );
+}
+
+#[test]
 fn samples_v40_skip_reasons() {
     let name = "dreamer-status-skipped";
     let mut result = skipped_status_fixture(&Fixture::new());

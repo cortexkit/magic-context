@@ -107,13 +107,14 @@ impl Fixture {
     }
 
     async fn run_due(&self, kind: &str) -> (String, Option<String>) {
+        self.run_due_with_client(kind, reading_client(&[], &[]))
+            .await
+    }
+
+    async fn run_due_with_client(&self, kind: &str, client: Client) -> (String, Option<String>) {
         let task = self.save_due_only(kind);
-        self.engine.tick(
-            &self.db,
-            &Arc::new(reading_client(&[], &[])),
-            &self.settings,
-            now_ms(),
-        );
+        self.engine
+            .tick(&self.db, &Arc::new(client), &self.settings, now_ms());
         self.idle().await;
         self.db
             .with_connection(|conn| {
@@ -135,13 +136,25 @@ impl Fixture {
         .expect("maintenance run completed");
     }
 
+    fn last_docs_run(&self) -> (String, Option<String>, Vec<Value>) {
+        let (outcome, error, batches): (String, Option<String>, String) = self
+            .db
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT outcome, error, batches_json FROM dream_task_runs
+             WHERE level='project' AND owner_id=?1 AND task=?2 AND ended_at IS NOT NULL
+             ORDER BY id DESC LIMIT 1",
+                    [PROJECT, self.task_id("maintain-docs")],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+            })
+            .unwrap();
+        (outcome, error, serde_json::from_str(&batches).unwrap())
+    }
+
     fn docs_outcomes(&self) -> Vec<(String, String)> {
-        let raw: String = self.db.with_connection(|conn| conn.query_row(
-            "SELECT batches_json FROM dream_task_runs WHERE kind='maintain-docs' ORDER BY id DESC LIMIT 1",
-            [], |row| row.get(0),
-        )).unwrap();
-        serde_json::from_str::<Vec<Value>>(&raw)
-            .unwrap()
+        self.last_docs_run()
+            .2
             .iter()
             .filter_map(|row| {
                 Some((
@@ -150,6 +163,30 @@ impl Fixture {
                 ))
             })
             .collect()
+    }
+
+    async fn app_last(&self, kind: &str) -> Value {
+        let app =
+            crate::app_read::AppRead::new(None, Some(self._scratch.path().join("context.db")));
+        app.session_seen(
+            &cortexkit_role_compaction::read::SessionRef::new("runner", "test", "session"),
+            &crate::route::Project {
+                id: PROJECT.into(),
+                root: self.chat.clone(),
+            },
+            "head",
+        );
+        let response = app
+            .read("dreamer.status", json!({"project": PROJECT}))
+            .await
+            .unwrap();
+        response["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["task"] == self.task_id(kind))
+            .unwrap()["last"]
+            .clone()
     }
 }
 
@@ -190,31 +227,150 @@ async fn two_folder_skip_reaches_dreamer_status() {
     fixture.registry(1, &[(&a, true), (&b, true)]).await;
     assert_eq!(fixture.run_due("keeper").await.0, "skipped");
 
-    let app = crate::app_read::AppRead::new(None, Some(fixture._scratch.path().join("context.db")));
-    app.session_seen(
-        &cortexkit_role_compaction::read::SessionRef::new("runner", "test", "session"),
-        &crate::route::Project {
-            id: PROJECT.into(),
-            root: fixture.chat.clone(),
-        },
-        "head",
-    );
-    let response = app
-        .read("dreamer.status", json!({"project": PROJECT}))
-        .await
-        .unwrap();
-    let task = fixture.task_id("keeper");
-    let last = &response["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["task"] == task)
-        .unwrap()["last"];
     let sentence = "Skipped because this project has two folders. Memory keeper works only for projects with one.";
     assert_eq!(
-        *last,
+        fixture.app_last("keeper").await,
         json!({"status":"skipped", "error":sentence, "reason":sentence})
     );
+}
+
+#[tokio::test]
+async fn docs_with_all_folders_skipped_settle_with_the_first_folders_reason() {
+    let fixture = Fixture::new();
+    let (_repo, present) = repository();
+    let removed = tempfile::tempdir_in(&present).unwrap();
+    let missing = folder(removed.path());
+    // The registry orders folders by path, so the existing parent comes first.
+    fixture
+        .registry(1, &[(&missing, true), (&present, true)])
+        .await;
+    drop(removed);
+    let mut client = reading_client(&[], &[]);
+    client.providers.clear();
+
+    let capture = crate::test_log::capture();
+    let (scheduled, schedule_reason) = fixture.run_due_with_client("maintain-docs", client).await;
+    let no_reader = "Skipped because this computer could not read the project's code.";
+    let no_folder = "Skipped because the project's folder isn't on this computer.";
+    assert_eq!(
+        (scheduled.as_str(), schedule_reason.as_deref()),
+        ("skipped", Some(no_reader))
+    );
+    let (outcome, run_reason, batches) = fixture.last_docs_run();
+    assert_eq!(
+        (outcome.as_str(), run_reason.as_deref()),
+        ("skipped", Some(no_reader))
+    );
+    assert_eq!(
+        batches,
+        [
+            json!({"root": present, "outcome": "skipped", "error": no_reader}),
+            json!({"root": missing, "outcome": "skipped", "error": no_folder}),
+        ]
+    );
+    assert_eq!(
+        fixture.app_last("maintain-docs").await,
+        json!({"status": "skipped", "error": no_reader, "reason": no_reader})
+    );
+
+    let logs = capture.text();
+    let folder_events: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("docs maintenance ended for a registered folder"))
+        .collect();
+    assert_eq!(folder_events.len(), 2, "{logs}");
+    for (root, diagnostic) in [
+        (
+            &present,
+            "no code-reading tools: no module provides tool-provider/v1".to_owned(),
+        ),
+        (
+            &missing,
+            format!("the project folder {missing} is not on this machine"),
+        ),
+    ] {
+        assert_eq!(capture.count(&diagnostic), 1, "{logs}");
+        assert!(
+            folder_events
+                .iter()
+                .any(|line| line.contains(&format!("root={root}")) && line.contains(&diagnostic)),
+            "{logs}"
+        );
+    }
+    assert!(
+        !logs.contains("a task run was skipped"),
+        "an aggregate skip must not log again: {logs}"
+    );
+}
+
+#[tokio::test]
+async fn docs_folder_with_a_pending_suggestion_elsewhere_is_skipped() {
+    use crate::docs_proposals::{self, DocumentResult, NewProposal, SectionChange};
+
+    let fixture = Fixture::new();
+    let (suggestion_repo, suggestion_folder) = repository();
+    let (_other_repo, other_folder) = repository();
+    let base = std::fs::read_to_string(suggestion_repo.path().join("ARCHITECTURE.md")).unwrap();
+    let suggestion = NewProposal {
+        project: PROJECT.into(),
+        run_id: None,
+        checkout: suggestion_folder.clone(),
+        base_commit: suggestion_repo.git(&["rev-parse", "HEAD"]),
+        created_at: now_ms(),
+        documents: vec![DocumentResult {
+            name: "ARCHITECTURE.md",
+            result: Some(format!(
+                "{base}\n## Design\nThe parser reads source files.\n"
+            )),
+            base: Some(base),
+            diff: String::new(),
+        }],
+        changes: vec![SectionChange {
+            file: "ARCHITECTURE.md".into(),
+            action: "add".into(),
+            heading: "## Design".into(),
+            text: "The parser reads source files.".into(),
+            reason: "Describe how the parser gets its input.".into(),
+        }],
+        dropped: Vec::new(),
+    };
+    let proposal_id = fixture
+        .db
+        .with_connection(|conn| -> rusqlite::Result<_> {
+            let tx = conn.transaction()?;
+            let stored = docs_proposals::insert(&tx, &suggestion)?;
+            tx.commit()?;
+            Ok(stored.id)
+        })
+        .unwrap();
+    fixture
+        .registry(1, &[(&suggestion_folder, true), (&other_folder, true)])
+        .await;
+
+    // The suggestion's own checkout has nothing new to do; only the
+    // other checkout was prevented from running.
+    assert_eq!(fixture.run_due("maintain-docs").await.0, "nothing_to_do");
+    let (outcome, _, batches) = fixture.last_docs_run();
+    assert_eq!(outcome, "nothing_to_do");
+    assert_eq!(batches.len(), 2);
+    let blocked = batches
+        .iter()
+        .find(|row| row["root"] == other_folder)
+        .unwrap();
+    assert_eq!(
+        *blocked,
+        json!({
+            "root": other_folder,
+            "outcome": "skipped",
+            "error": "Skipped because a suggested documentation update for another folder is still pending.",
+        })
+    );
+    let pending = fixture
+        .db
+        .with_connection(|conn| docs_proposals::pending_of(conn, PROJECT))
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.id, proposal_id);
 }
 
 #[tokio::test]
