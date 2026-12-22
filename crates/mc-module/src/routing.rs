@@ -45,12 +45,9 @@ pub const SUMMARY_CONTEXT_WINDOW: u64 = 64_000;
 /// model slot that frees up when routing's per-account concurrency caps are
 /// full. A summary is `blocking`: while it waits, the person's session can't
 /// shrink. Dreamer tasks are `background` maintenance that can run later.
-/// Routing serves the member only under its `consumer_priority` group
-/// (routing 0.7.23 or later); a router without that group rejects the whole
-/// slot by the member's name, which would leave every consumer here
-/// undeclared. The manifest is sent before ck-mc can ask routing what it
-/// serves, so it can't leave the member out for an older router: ck-mc ships
-/// together with a routing that advertises `consumer_priority`.
+/// The manifest is sent before ck-mc can ask routing which optional members it
+/// serves. That is safe: since contract 0.10.4 a router ignores a member it
+/// doesn't serve, where older ones refused every consumer here.
 pub fn consumer_declarations() -> cortexkit_role_routing::declarations::ConsumerDeclarations {
     use cortexkit_role_routing::declarations::{
         ConsumerDeclaration, ConsumerDeclarations, ConsumerPriority, DemandDefaults,
@@ -62,13 +59,14 @@ pub fn consumer_declarations() -> cortexkit_role_routing::declarations::Consumer
         .with_priority(ConsumerPriority::Blocking);
     summary.tools = Some(ToolsRequirement::None);
     summary.context_window = Some(SUMMARY_CONTEXT_WINDOW);
-    // The daemon passes role declarations through unchanged and all deployed
-    // routers read titles, so sending them needs no capability check.
     let mut consumers = vec![
         ConsumerDeclaration::new(SUMMARY_CONSUMER)
             .with_title("Chat summaries")
+            .with_description("Keep long chats short")
             .with_defaults(summary),
-        ConsumerDeclaration::new("magic-context.dream").with_title("Nightly memory"),
+        ConsumerDeclaration::new("magic-context.dream")
+            .with_title("Nightly memory")
+            .with_description("Sorts and checks memories overnight"),
     ];
     let task_settings = &crate::config::settings_catalog()["properties"]["dreamer"]["properties"]
         ["tasks"]["properties"];

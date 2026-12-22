@@ -929,9 +929,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-routing"
-version = "0.10.0"
+version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29e0fa0586ce431c6a8658d8168c2ba8d733db79b741ac6a0177c81ca5a58cf3"
+checksum = "716f5ff89a637b149c4fe0636f46345eb3b30cd3d1c9c0506a3fad31866822f3"
 dependencies = [
  "cortexkit-role-budget",
  "cortexkit-role-media",

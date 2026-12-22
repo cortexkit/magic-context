@@ -6234,6 +6234,7 @@ mod manifest_tests {
             serde_json::json!({
                 "name": "magic-context.summary",
                 "title": "Chat summaries",
+                "description": "Keep long chats short",
                 "iq": 40,
                 "placement": "caller_runner",
                 "tools": "none",
@@ -6243,7 +6244,11 @@ mod manifest_tests {
         );
         assert_eq!(
             consumers[1],
-            serde_json::json!({"name": "magic-context.dream", "title": "Nightly memory"})
+            serde_json::json!({
+                "name": "magic-context.dream",
+                "title": "Nightly memory",
+                "description": "Sorts and checks memories overnight",
+            })
         );
         // One consumer per dreamer task kind, placed wherever routing picks.
         let dream: Vec<&str> = consumers[2..]
@@ -6289,22 +6294,19 @@ mod manifest_tests {
         let parsed: cortexkit_role_routing::declarations::ConsumerDeclarations =
             serde_json::from_value(slot.clone()).unwrap();
         use cortexkit_role_routing::capabilities::{
-            CONSUMER_DECLARATIONS, CONSUMER_PRIORITY, CONSUMER_TITLES,
+            CONSUMER_DECLARATIONS, CONSUMER_DESCRIPTIONS, CONSUMER_PRIORITY, CONSUMER_TITLES,
         };
         parsed
-            .validate_serving(&[CONSUMER_DECLARATIONS, CONSUMER_PRIORITY, CONSUMER_TITLES])
+            .validate_serving(&[
+                CONSUMER_DECLARATIONS,
+                CONSUMER_DESCRIPTIONS,
+                CONSUMER_PRIORITY,
+                CONSUMER_TITLES,
+            ])
             .unwrap();
-        // A router that doesn't serve priorities rejects the whole slot by
-        // the member's name; this is why ck-mc needs a router advertising
-        // `consumer_priority`.
-        assert_eq!(
-            parsed.validate_serving(&[CONSUMER_DECLARATIONS, CONSUMER_TITLES]),
-            Err(
-                cortexkit_role_routing::declarations::DeclarationError::UnknownMember {
-                    field: "consumers[0].priority".into()
-                }
-            )
-        );
+        // A router that doesn't serve one of these members leaves it out and
+        // still takes the consumers.
+        parsed.validate_serving(&[CONSUMER_DECLARATIONS]).unwrap();
     }
 
     #[test]
