@@ -2,6 +2,7 @@ use super::*;
 use crate::client::ClientError;
 use crate::nudges;
 use cortexkit_role_compaction::tokens::PartTokens;
+use cortexkit_role_llm_runner::errors;
 use cortexkit_role_llm_runner::send::{delivered_as, states, Delivered};
 use serde_json::json;
 use std::time::Duration;
@@ -607,6 +608,33 @@ async fn reminder_expiry_keep_hundred_still_sends_every_qualifying_pass() {
     assert_eq!(kind.record(&session)["send_id"], sends[1].send_id);
     assert_eq!(kind.record(&session)["expires_at_ms"], DEADLINE + 1);
     assert!(client.status_calls.lock().unwrap().is_empty());
+}
+
+/// A harness that takes messages only between turns refuses a reminder. It
+/// isn't tried again on every pass; a new Setup allows another try.
+#[tokio::test]
+async fn a_reminder_the_harness_cannot_take_is_tried_once_per_setup() {
+    for kind in Kind::ALL {
+        let (mut session, client, settings, _clock) = session_on(kind, true);
+        let refusal = || ClientError::refused(errors::DELIVERY_UNSUPPORTED, "no mode");
+        client.send_refusals.lock().unwrap().push_back(refusal());
+        let (_, logs) = crate::test_log::logged_async(async {
+            for _ in 0..3 {
+                kind.pass(&mut session, &client, &settings, true).await;
+            }
+        })
+        .await;
+        assert_eq!(kind.sent(&client).len(), 1, "{kind:?}");
+        assert!(kind.record(&session).is_null(), "{kind:?}");
+        assert!(!logs.contains("session.send failed"), "{logs}");
+
+        let (_, _, route, setup, _) = fixture();
+        let features = session.features;
+        session
+            .setup(&client, &settings, &route, &setup, features)
+            .await;
+        assert!(session.undeliverable_reminders.is_empty(), "{kind:?}");
+    }
 }
 
 #[tokio::test]
