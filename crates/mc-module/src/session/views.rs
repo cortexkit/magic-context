@@ -1178,15 +1178,23 @@ impl Session {
                 }
                 None
             }
-            // A lane's bug. Its work is forgotten, queued drops and the parts
-            // automatic lanes chose alike, so the same failure does not repeat
-            // on every pass.
             Err(_) if has_new_cut => return Sealed::RetryWithoutCut,
+            // A lane's bug. When the refusal names the part at fault, only that
+            // part is set aside, and the next pass does the rest of the work.
+            // When it names none, or one that was set aside before, all the
+            // work is forgotten, queued drops and the parts automatic lanes
+            // chose alike, so the same failure does not repeat on every pass.
             Err(refusal) => {
                 self.commit_bookmark();
-                self.forget_queued(&covered);
-                self.failed_parts.extend(covered.iter().cloned());
-                self.failed_parts.extend(riders.parts.iter().cloned());
+                let at_fault =
+                    refusal_part(&refusal).filter(|part| self.failed_parts.insert(part.clone()));
+                if let Some(part) = at_fault {
+                    self.forget_queued(&[part]);
+                } else {
+                    self.forget_queued(&covered);
+                    self.failed_parts.extend(covered.iter().cloned());
+                    self.failed_parts.extend(riders.parts.iter().cloned());
+                }
                 self.next_latch = false;
                 self.next_rearm = false;
                 tracing::warn!(

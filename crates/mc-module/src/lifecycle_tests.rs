@@ -1818,6 +1818,34 @@ async fn lifecycle_boundary_part_refusals_forget_only_the_repeated_culprit() {
     assert!(!session.queued.contains(&("old".into(), "queued-a".into())));
 }
 
+/// When ck-mc's own check refuses a view and names the part at fault, the
+/// queued drops of the same pass stay queued. If the same part is named again,
+/// setting it aside didn't help, and all of the pass's work is given up.
+#[tokio::test]
+async fn a_part_named_by_our_own_check_costs_the_pass_only_that_part() {
+    let (mut session, _, _) = refusal_fixture();
+    let at_fault: lanes::PartKey = ("old".into(), "p".into());
+    let (_, part) = session.index.find(&at_fault.0, &at_fault.1).unwrap();
+    let unfit = EditOp::Replace {
+        mid: at_fault.0.clone(),
+        part: at_fault.1.clone(),
+        field: "attachments".into(),
+        value: serde_json::json!([]),
+        expect: part.digest.clone(),
+    };
+    let covered: Vec<_> = queued_refusal_parts()
+        .into_iter()
+        .chain([at_fault.clone()])
+        .collect();
+    assert!(session.seal(vec![unfit.clone()], &covered).is_none());
+    assert_eq!(session.queued, queued_refusal_parts());
+    assert_eq!(session.failed_parts, [at_fault].into());
+
+    assert!(session.seal(vec![unfit], &covered).is_none());
+    assert!(session.queued.is_empty());
+    assert_eq!(session.failed_parts, covered.into_iter().collect());
+}
+
 fn final_turn_refusal() -> ViewRefusal {
     ViewRefusal::Rule(RuleBreak::FinalTurnRemoved { index: 0 })
 }

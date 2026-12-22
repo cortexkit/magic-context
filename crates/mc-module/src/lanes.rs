@@ -1269,8 +1269,10 @@ pub fn caveman(
             };
             let key = (entry.mid.clone(), part.id.clone());
             // A role or part kind ck-mc doesn't know is carried unchanged
-            // (compaction contract W1.5), as in every other lane.
+            // (compaction contract W1.5), as in every other lane. A signed or
+            // encrypted text (Gemini signs answers) can only go whole (PR5).
             if !is_known(entry, part)
+                || !part.seal.is_none()
                 || in_tail(part, cutoff)
                 || context.edited.covers(&entry.mid, &part.id)
                 || skip.contains(&key)
@@ -2262,6 +2264,35 @@ mod tests {
             texts.iter().map(|(key, _)| key).collect::<Vec<_>>(),
             [&key("m2", "p")]
         );
+        assert_eq!(next.depths, [("m2".into(), "p".into(), 3)]);
+    }
+
+    /// Gemini signs the text of its answers. A signed or encrypted part takes
+    /// no new bytes, and one such edit would cost the whole view.
+    #[test]
+    fn caveman_leaves_signed_text_verbatim() {
+        let mut index = Index::default();
+        let seals = [Seal::Signed, Seal::None, Seal::Encrypted];
+        index.extend(seals.into_iter().enumerate().map(|(i, seal)| {
+            let n = i as u64 + 1;
+            let text = "It is very important to use the stable API.".repeat(10);
+            let body = PartBody::Text { text: text.into() };
+            entry(n, Role::Assistant, vec![part("p", Some(n), seal, body)])
+        }));
+        let edited = Edited::default();
+        let tools = BTreeMap::new();
+        let (texts, next) = caveman(
+            &context(&index, &edited, &tools),
+            &crate::pass::Caveman {
+                min_chars: 1,
+                english_word_rules: true,
+            },
+            &CavemanState::default(),
+            None,
+            &[],
+        );
+        let compressed: Vec<_> = texts.iter().map(|(key, _)| key).collect();
+        assert_eq!(compressed, [&key("m2", "p")]);
         assert_eq!(next.depths, [("m2".into(), "p".into(), 3)]);
     }
 
