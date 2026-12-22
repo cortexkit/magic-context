@@ -7,7 +7,10 @@
  * that reads everything, without touching them.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { insertTag } from "@magic-context/core/features/magic-context/storage";
+import {
+	insertTag,
+	updateTagStatus,
+} from "@magic-context/core/features/magic-context/storage";
 import { prepareCompartmentDrops } from "@magic-context/core/hooks/magic-context/compartment-runner-drop-queue";
 import {
 	getRawSessionTagKeysThrough,
@@ -352,61 +355,65 @@ describe("history cut", () => {
 	});
 });
 
-describe("tags a new summary drops", () => {
-	async function compare(
-		db: ReturnType<typeof createTestDb>,
-		branch: readonly Entry[],
-		addTags: (add: (id: string, owner: string | null) => void) => void,
-		from: number,
-		through: number,
-	) {
-		const session = `tag-keys-${crypto.randomUUID()}`;
-		let number = 0;
-		const added = new Set<string>();
-		addTags((id, owner) => {
-			if (added.has(`${id} ${owner}`)) return;
-			added.add(`${id} ${owner}`);
-			insertTag(
-				db,
-				session,
-				id,
-				owner === null && id.includes(":p") ? "message" : "tool",
-				10,
-				++number,
-				0,
-				null,
-				0,
-				owner,
-			);
-		});
-		const disk = withDiskBodies(branch);
-		const select = async (
-			provider: ReturnType<typeof rawProvider>,
-			read: () => ReturnType<typeof getRawSessionTagKeysThrough>,
-		) =>
-			withRawMessageProvider(session, provider, async () =>
-				prepareCompartmentDrops(
-					db,
-					session,
-					through,
-					await read(),
-				).candidates.map((tag) => tag.tagNumber),
-			);
-		const all = await select(rawProvider(branch), () =>
-			getRawSessionTagKeysThrough(session, through, { db }),
+/** The active tags selected by reading everything and by reading only what is needed. */
+async function compareTagKeys(
+	db: ReturnType<typeof createTestDb>,
+	branch: readonly Entry[],
+	addTags: (
+		add: (id: string, owner: string | null, status?: "dropped") => void,
+	) => void,
+	from: number,
+	through: number,
+) {
+	const session = `tag-keys-${crypto.randomUUID()}`;
+	let number = 0;
+	const added = new Set<string>();
+	addTags((id, owner, status) => {
+		if (added.has(`${id} ${owner}`)) return;
+		added.add(`${id} ${owner}`);
+		insertTag(
+			db,
+			session,
+			id,
+			owner === null && id.includes(":p") ? "message" : "tool",
+			10,
+			++number,
+			0,
+			null,
+			0,
+			owner,
 		);
-		const reduced = await select(rawProvider(disk.entries), () =>
-			readPiCompartmentTagKeys(
+		if (status) updateTagStatus(db, session, number, status);
+	});
+	const disk = withDiskBodies(branch);
+	const select = async (
+		provider: ReturnType<typeof rawProvider>,
+		read: () => ReturnType<typeof getRawSessionTagKeysThrough>,
+	) =>
+		withRawMessageProvider(session, provider, async () =>
+			prepareCompartmentDrops(
 				db,
 				session,
-				outlineEntriesAsRawMessages(disk.entries),
-				from,
 				through,
-			),
+				await read(),
+			).candidates.map((tag) => tag.tagNumber),
 		);
-		return { all, reduced, reads: new Set(disk.reads) };
-	}
+	const all = await select(rawProvider(branch), () =>
+		getRawSessionTagKeysThrough(session, through, { db }),
+	);
+	const reduced = await select(rawProvider(disk.entries), () =>
+		readPiCompartmentTagKeys(
+			db,
+			session,
+			outlineEntriesAsRawMessages(disk.entries),
+			from,
+			through,
+		),
+	);
+	return { all, reduced, reads: new Set(disk.reads) };
+}
 
+describe("tags a new summary drops", () => {
 	test("selects the same tags as reading the whole branch", async () => {
 		const db = createTestDb();
 		let selected = 0;
@@ -416,7 +423,7 @@ describe("tags a new summary drops", () => {
 			const raw = convertEntriesToRawMessages(branch);
 			const through = 5 + next(Math.max(1, raw.length - 5));
 			const from = 1 + next(through);
-			const { all, reduced } = await compare(
+			const { all, reduced } = await compareTagKeys(
 				db,
 				branch,
 				(add) => {
@@ -450,7 +457,7 @@ describe("tags a new summary drops", () => {
 				? assistantMessage(`reply ${index}`, index)
 				: userMessage(`prompt ${index}`, index)) as unknown as Message,
 		}));
-		const { all, reduced, reads } = await compare(
+		const { all, reduced, reads } = await compareTagKeys(
 			db,
 			branch,
 			(add) => {
@@ -465,6 +472,100 @@ describe("tags a new summary drops", () => {
 		expect([...reads].sort()).toEqual(
 			["e12", ...Array.from({ length: 10 }, (_, i) => `e${180 + i}`)].sort(),
 		);
+	});
+});
+
+describe("older tool tags a new summary drops", () => {
+	const text = (index: number): Message => ({
+		role: index % 2 ? "assistant" : "user",
+		content: [{ type: "text", text: `text ${index}` }],
+	});
+	const call = (id: string): Message => ({
+		role: "assistant",
+		stopReason: "toolUse",
+		content: [{ type: "toolCall", id, name: "read", arguments: {} }],
+	});
+	const result = (id: string): Message => ({
+		role: "toolResult",
+		toolCallId: id,
+		toolName: "read",
+		content: [{ type: "text", text: "out" }],
+	});
+
+	/** `older` between plain messages, then a summary of the last two messages. */
+	async function select(
+		older: readonly Message[],
+		addTags: Parameters<typeof compareTagKeys>[2],
+	) {
+		const messages = [
+			...[0, 1, 2, 3].map(text),
+			...older,
+			...[4, 5, 6, 7].map(text),
+		];
+		const branch: Entry[] = messages.map((message, index) => ({
+			type: "message",
+			id: `e${index}`,
+			// Owners of a reused call id are told apart by time.
+			timestamp: new Date(1_700_000_000_000 + index * 1000).toISOString(),
+			message,
+		}));
+		const last = convertEntriesToRawMessages(branch).length;
+		const db = createTestDb();
+		try {
+			const { all, reduced, reads } = await compareTagKeys(
+				db,
+				branch,
+				addTags,
+				last - 1,
+				last,
+			);
+			const summarized = branch.slice(-2).map(({ id }) => id);
+			return {
+				all,
+				reduced,
+				olderReads: [...reads].filter((id) => !summarized.includes(id)).sort(),
+			};
+		} finally {
+			closeQuietly(db);
+		}
+	}
+
+	test("a tag that names no owner is found by its call id", async () => {
+		const run = await select([call("c0"), result("c0")], (add) =>
+			add("c0", null),
+		);
+		expect(run.all).toEqual([1]);
+		expect(run.reduced).toEqual([1]);
+	});
+
+	test("the later call of a reused id is placed by its result alone", async () => {
+		// e4 and e6 make the same call; e5 and e7 answer it. e4 is dropped already.
+		const run = await select(
+			[call("c0"), result("c0"), call("c0"), result("c0")],
+			(add) => {
+				add("c0", "e4", "dropped");
+				add("c0", "e6");
+			},
+		);
+		expect(run.all).toEqual([2]);
+		expect(run.reduced).toEqual([2]);
+		// The result is folded into the next prompt, e8.
+		expect(run.olderReads).toEqual(["e6", "e7", "e8"]);
+	});
+
+	test("a reused call that was never answered is found by reading everything", async () => {
+		// e6 was aborted without a result. Only the next call, e7, points back at
+		// it, and e7 is dropped already, so nothing asks for its content.
+		const run = await select(
+			[call("c0"), result("c0"), call("c0"), call("c0"), result("c0")],
+			(add) => {
+				add("c0", "e4", "dropped");
+				add("c0", "e6");
+				add("c0", "e7", "dropped");
+			},
+		);
+		expect(run.all).toEqual([2]);
+		expect(run.reduced).toEqual([2]);
 	});
 });
 

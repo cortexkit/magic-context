@@ -11,10 +11,12 @@ import {
 	getAutoSearchHintDecisions,
 	getPendingPiCompactionMarkerState,
 	setPendingPiCompactionMarkerState,
+	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage";
 import { replayHint } from "@magic-context/core/hooks/magic-context/auto-search-replay.fixture";
 import { autoSearchTestSnapshot } from "@magic-context/core/hooks/magic-context/auto-search-snapshot.fixture";
 import * as searchModule from "@magic-context/core/hooks/magic-context/auto-search-worker-client";
+import * as noteNudgerModule from "@magic-context/core/hooks/magic-context/note-nudger";
 import {
 	clearUnpublishedAutoSearchNoHints,
 	rememberUnpublishedAutoSearchNoHint,
@@ -35,8 +37,10 @@ import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
 import * as historianWait from "./pi-historian-turn-wait";
 import {
 	assistantMessage,
+	assistantToolCall,
 	createTestDb,
 	fakeContext,
+	toolResultMessage,
 	userMessage,
 } from "./test-utils.test";
 
@@ -92,8 +96,16 @@ interface Options {
 	savedHint?: string;
 	/** This turn was already sent without a hint; saving that decision failed. */
 	servedWithoutHint?: boolean;
+	/** The note reminder step fails, which normally restores saved hints. */
+	notesFail?: boolean;
 	/** A headless request that can't fit the window, with a summary running. */
 	overWindow?: boolean;
+	/**
+	 * A request with tool outputs that may be over the window, because an
+	 * extension's message carries much data the provider may never see. The next
+	 * request of the session follows, with a host that answers at once.
+	 */
+	mayBeOver?: boolean;
 }
 
 async function runPass(kind: "omp" | "pi", options: Options) {
@@ -127,6 +139,15 @@ async function runPass(kind: "omp" | "pi", options: Options) {
 		if (options.servedWithoutHint)
 			rememberUnpublishedAutoSearchNoHint(sessionId, "entry-3", "timeout");
 		restores.push(() => clearUnpublishedAutoSearchNoHints(sessionId));
+		if (options.notesFail) {
+			const notes = spyOn(
+				noteNudgerModule,
+				"observeNoteNudgeServe",
+			).mockImplementation(() => {
+				throw new Error("notes unavailable");
+			});
+			restores.push(() => notes.mockRestore());
+		}
 		if (options.savedHint)
 			appendAutoSearchHintDecision(db, sessionId, {
 				messageId: "entry-3",
@@ -170,6 +191,9 @@ async function runPass(kind: "omp" | "pi", options: Options) {
 							},
 						}
 					: {}),
+				...(options.mayBeOver
+					? { heuristics: {}, protectedTokens: 2_000 }
+					: {}),
 				...(options.overWindow
 					? {
 							historian: {
@@ -211,14 +235,44 @@ async function runPass(kind: "omp" | "pi", options: Options) {
 			assistantMessage("second", 2),
 			userMessage(options.overWindow ? "word ".repeat(100_000) : prompt, 3),
 		];
+		if (options.mayBeOver) {
+			for (let index = 0; index < 6; index++)
+				messages.push(
+					assistantToolCall(`call-${index}`, "Read", { path: `${index}` }, 4),
+					toolResultMessage(
+						`call-${index}`,
+						`output ${index} `.repeat(1_500),
+						5,
+					),
+				);
+			messages.push(
+				{
+					role: "custom",
+					customType: "notice",
+					display: true,
+					timestamp: 6,
+					content: [
+						{ type: "text", text: "a small notice" },
+						{ type: "extension-metadata", details: "x".repeat(1_000_000) },
+					],
+				} as never,
+				userMessage("go on", 7),
+			);
+		}
 		const window = options.overWindow ? 50_000 : 100_000;
 		const base = fakeContext(
 			sessionId,
 			process.cwd(),
-			["entry-1", "entry-2", "entry-3"],
+			messages.map((_, index) => `entry-${index + 1}`),
 			messages,
 		);
-		const branch: unknown[] = base.sessionManager.getBranch();
+		const branch: unknown[] = base.sessionManager
+			.getBranch()
+			.map((entry) =>
+				(entry.message as { role: string }).role === "custom"
+					? { ...entry.message, type: "custom_message", id: entry.id }
+					: entry,
+			);
 		let appends = 0;
 		let ownMsAfter = 0;
 		const append = (firstKeptEntryId: string, details: unknown) => {
@@ -245,8 +299,9 @@ async function runPass(kind: "omp" | "pi", options: Options) {
 			model: { provider: "mock", id: "mock", contextWindow: window },
 			getSystemPrompt: () => "You are helpful.",
 			getContextUsage: () => ({
-				tokens: window * 0.9,
-				percent: 90,
+				// At 70% a rebuild is allowed but nothing forces tool outputs out.
+				tokens: window * (options.mayBeOver ? 0.7 : 0.9),
+				percent: options.mayBeOver ? 70 : 90,
 				contextWindow: window,
 			}),
 			sessionManager: {
@@ -289,26 +344,50 @@ async function runPass(kind: "omp" | "pi", options: Options) {
 		const hostErrors: string[] = [];
 		runner.onError((error: { error: string }) => hostErrors.push(error.error));
 
-		let settled = false;
-		const pass = (runner.emitContext(messages) as Promise<unknown[]>).finally(
-			() => {
-				settled = true;
-			},
-		);
-		void pass.catch(() => {});
-		// Each turn of the real event loop also fires the timers that are due,
-		// which is when a host's overdue timer beats a handler that still waits.
-		for (let turn = 0; !settled && turn < 2_000; turn++) {
-			await new Promise<void>((done) => setImmediate(done));
-			await clock.advance(0);
+		const request = async () => {
+			let settled = false;
+			const pass = (runner.emitContext(messages) as Promise<unknown[]>).finally(
+				() => {
+					settled = true;
+				},
+			);
+			void pass.catch(() => {});
+			// Each turn of the real event loop also fires the timers that are due,
+			// which is when a host's overdue timer beats a handler that still waits.
+			for (let turn = 0; !settled && turn < 2_000; turn++) {
+				await new Promise<void>((done) => setImmediate(done));
+				await clock.advance(0);
+			}
+			return JSON.stringify(await pass);
+		};
+		const text = await request();
+		const firstRuns = pipelineRuns;
+		let next = "";
+		if (options.mayBeOver) {
+			const more = [assistantMessage("done", 8), userMessage("and now?", 9)];
+			for (const message of more) {
+				messages.push(message);
+				branch.push({
+					type: "message",
+					id: `entry-${messages.length}`,
+					message,
+				});
+			}
+			updateSessionMeta(db, sessionId, {
+				lastResponseTime: Date.now(),
+				lastInputTokens: window * 0.7,
+				lastContextPercentage: 70,
+			});
+			next = await request();
 		}
 		return {
-			text: JSON.stringify(await pass),
+			text,
+			next,
 			notices,
 			hostErrors,
 			aborted: controller.signal.aborted,
 			appends,
-			pipelineRuns,
+			pipelineRuns: firstRuns,
 			searches: search.mock.calls.length,
 			historianJoins: historianJoin.mock.calls.length,
 			markerWaiting: getPendingPiCompactionMarkerState(db, sessionId) !== null,
@@ -378,6 +457,16 @@ for (const kind of ["omp", "pi"] as const) {
 		});
 		expect(pass.searches).toBe(0);
 		expect(pass.text).toContain("served before");
+
+		// Saved hints normally come back with the note reminders. When that step
+		// fails, the same bytes must still be sent.
+		const withoutNotes = await runPass(kind, {
+			hostMs: 35_000,
+			autoSearch: true,
+			savedHint: "\n\n<ctx-search-hint>served before</ctx-search-hint>",
+			notesFail: true,
+		});
+		expect(withoutNotes.text).toBe(pass.text);
 	});
 
 	test(`${kind} adds no hint to a turn already sent without one`, async () => {
@@ -408,4 +497,18 @@ test("pi doesn't wait for the summarizer or run the pipeline again after a long 
 	expect(long.appends).toBe(1);
 	expect(long.aborted).toBe(true);
 	expect(long.notices[0]).toContain("this turn was not sent");
+});
+
+test("pi leaves reclaiming to the next request after a long host call", async () => {
+	const short = await runPass("pi", { hostMs: 1_000, mayBeOver: true });
+	expect(short.pipelineRuns).toBe(2);
+	expect(short.text).not.toContain("output 0");
+
+	const long = await runPass("pi", { hostMs: 35_000, mayBeOver: true });
+	expect(long.pipelineRuns).toBe(1);
+	expect(long.aborted).toBe(false);
+	expect(long.text).toContain("output 0");
+	expect(long.next).toContain("and now?");
+	expect(long.next).not.toContain("output 0");
+	expect(long.next.length).toBeLessThan(long.text.length);
 });
