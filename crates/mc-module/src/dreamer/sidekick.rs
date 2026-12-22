@@ -48,9 +48,9 @@ struct ReaderTask {
 
 impl ReaderTask {
     fn unfinished(&self) -> bool {
-        // A state added by Prefrontal may still be active. Exclude only states
-        // known to have ended so an older module does not leave a reader running.
-        !matches!(self.state.as_str(), "answered" | "stopped")
+        // Prefrontal only adds new ways for a reader to end. An unknown
+        // state is therefore terminal and does not need a stop.
+        matches!(self.state.as_str(), "queued" | "running")
     }
 
     fn over_limit(&self, limit: u64) -> bool {
