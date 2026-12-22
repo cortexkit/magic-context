@@ -166,10 +166,13 @@ jobs:
           bash scripts/ck-mc-build.sh test
 
       - name: Generate the third-party notices for this target
-        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
         with:
           manifest-paths: crates/mc-module/Cargo.toml
-          target: ${{ matrix.host }}
+          # As in ck-mc-build.sh: the Linux programs are linked by Zig for
+          # glibc 2.28, so the notices name what Zig adds.
+          target: ${{ runner.os == 'Linux' && format('{0}.2.28', matrix.host) || matrix.host }}
+          linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
           features: agent-data,managed-settings,memory-replica
           program-name: Magic Context
           output: ${{ env.RELEASE_DIR }}/THIRD-PARTY-NOTICES.md
@@ -249,11 +252,12 @@ jobs:
         if: runner.os != 'macOS'
         run: python scripts/ck-mc-release.py pack "$RELEASE_DIR" target/release-assets "$RELEASE_TARGET"
       - name: Check the third-party notices in the final ZIP
-        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
         with:
           mode: check
           manifest-paths: crates/mc-module/Cargo.toml
-          target: ${{ matrix.host }}
+          target: ${{ runner.os == 'Linux' && format('{0}.2.28', matrix.host) || matrix.host }}
+          linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
           features: agent-data,managed-settings,memory-replica
           program-name: Magic Context
           archive: target/release-assets/ck-mc-${{ matrix.target }}.zip

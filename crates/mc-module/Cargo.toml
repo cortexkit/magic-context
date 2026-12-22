@@ -3,6 +3,7 @@ name = "mc-module"
 version = "1.0.0-alpha0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/cortexkit/magic-context"
 publish = false
 default-run = "ck-mc"
 description = "Magic Context as a compaction provider for llm-runners (ck-mc)."
