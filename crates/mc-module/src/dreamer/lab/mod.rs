@@ -1508,14 +1508,14 @@ fn tool_schema(
             "command":{"type":"string","enum":git::commands().collect::<Vec<_>>(),"description":"Git subcommand to run, from the listed choices."},
             "refs":{"type":"array","items":{"type":"string"},"description":"List of local commit refs, such as branch names, tags or commit IDs."},
             "paths":{"type":"array","items":{"type":"string"},"description":"Literal paths relative to the checkout; blame takes one path."},
-            "options":{"type":"array","items":{"type":"string","enum":git::options()},"description":"List of literal Git flags allowed for the chosen subcommand."}
+            "options":{"type":"array","items":{"type":"string","pattern":git::option_pattern()},"description":"Git flags for the chosen subcommand, one per entry. For log, also a commit count such as -3, at most 40."}
         }});
         let description = if let Some(checkouts) = checkouts {
             schema["required"] = json!(["checkout", "command"]);
             schema["properties"]["checkout"] = json!({"type":"string","enum":checkouts,"description":"Name of the lab checkout to read, from the listed choices."});
-            "Read local Git history in a named lab checkout. Omitted refs default to HEAD except diff (two refs) and ls-files (none)."
+            "Read local Git history in a named lab checkout. Omitted refs default to HEAD except diff (two refs) and ls-files (none). log, show and diff take -p, --stat, --name-only and --name-status; log and show also --oneline; log also a commit count such as -3."
         } else {
-            "Read local Git history in the session's project. Omitted refs default to HEAD except diff (two refs) and ls-files (none)."
+            "Read local Git history in the session's project. Omitted refs default to HEAD except diff (two refs) and ls-files (none). log, show and diff take -p, --stat, --name-only and --name-status; log and show also --oneline; log also a commit count such as -3."
         };
         add("git_read", description, schema, true)?;
     }

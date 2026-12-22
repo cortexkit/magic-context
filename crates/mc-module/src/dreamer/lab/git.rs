@@ -10,6 +10,8 @@ use crate::dreamer::git_path::{canonicalize_for_git, git_compatible};
 
 const MAX_OUTPUT: usize = 32 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// The most commits one `log` shows, as its fixed `--max-count` says too.
+const MAX_COMMITS: usize = 40;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,27 +70,34 @@ impl Request {
     }
 
     async fn arguments(&self, root: &Path) -> Result<Vec<String>, String> {
-        let CommandSpec {
-            name,
-            refs,
-            options,
-            fixed,
-        } = COMMANDS
+        let spec = COMMANDS
             .iter()
             .find(|spec| spec.name == self.command)
             .ok_or_else(|| format!("git_read does not allow the {:?} subcommand", self.command))?;
-        if !refs.contains(&self.refs.len()) {
-            return Err(format!("git {} expects {refs:?} refs", self.command));
+        let (mut options, mut refs) = (self.options.clone(), self.refs.clone());
+        let count = match spec.name {
+            "log" => {
+                let in_refs = take_count(&mut refs);
+                take_count(&mut options).or(in_refs)
+            }
+            "show" => take_count(&mut options),
+            _ => None,
+        };
+        if !spec.refs.contains(&refs.len()) {
+            return Err(format!("git {} expects {:?} refs", self.command, spec.refs));
         }
-        if let Some(option) = self
-            .options
+        if let Some(option) = options
             .iter()
-            .find(|option| !options.contains(&option.as_str()))
+            .find(|option| !spec.options.contains(&option.as_str()))
         {
             return Err(format!(
-                "git {} does not allow option {option:?}",
-                self.command
+                "git {} does not allow option {option:?}; {}",
+                self.command,
+                spec.allowed()
             ));
+        }
+        if spec.name == "show" && count.is_some_and(|count| count != 1) {
+            return Err("git show reads one commit; use log with a count for several".into());
         }
         if self.paths.len() > 16 || (self.command == "blame" && self.paths.len() != 1) {
             return Err("git_read takes at most 16 paths (blame requires exactly one)".into());
@@ -96,15 +105,18 @@ impl Request {
         for path in &self.paths {
             validate_path(root, path)?;
         }
-        let mut args = vec![(*name).to_owned()];
-        args.extend(fixed.iter().map(|value| (*value).to_owned()));
-        args.extend(self.options.iter().cloned());
-        let refs: Vec<&str> = if self.refs.is_empty() && self.command != "ls-files" {
-            vec!["HEAD"]
-        } else {
-            self.refs.iter().map(String::as_str).collect()
-        };
-        for reference in refs {
+        let mut args = vec![spec.name.to_owned()];
+        args.extend(spec.fixed.iter().map(|value| (*value).to_owned()));
+        if let Some(count) = count.filter(|_| spec.name == "log") {
+            // Git takes the last count it is given, so this one replaces the
+            // fixed count and must respect the same limit.
+            args.push(format!("--max-count={}", count.min(MAX_COMMITS)));
+        }
+        args.extend(options);
+        if refs.is_empty() && self.command != "ls-files" {
+            refs.push("HEAD".into());
+        }
+        for reference in &refs {
             args.push(resolve_commit(root, reference).await?);
         }
         args.push("--".into());
@@ -120,6 +132,54 @@ struct CommandSpec {
     fixed: &'static [&'static str],
 }
 
+impl CommandSpec {
+    fn allowed(&self) -> String {
+        if self.options.is_empty() {
+            return "it takes no options".into();
+        }
+        let count = if self.name == "log" {
+            format!(", and a count such as -3 (at most {MAX_COMMITS})")
+        } else {
+            String::new()
+        };
+        format!("allowed: {}{count}", self.options.join(", "))
+    }
+}
+
+/// Removes every commit count from `entries` and returns the last one, which
+/// is the one Git would use. Git writes a count of 3 as `-3`, `-n3`,
+/// `--max-count=3`, or `-n` followed by `3`; the last form may arrive as one
+/// entry or as two. A count of 0 is left in place, to be refused.
+fn take_count(entries: &mut Vec<String>) -> Option<usize> {
+    let number = |text: &str| {
+        let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        // More digits than fit in a usize still mean "as many as allowed".
+        digits
+            .then(|| text.parse().unwrap_or(usize::MAX))
+            .filter(|count| *count != 0)
+    };
+    let mut last = None;
+    let mut index = 0;
+    while let Some(entry) = entries.get(index) {
+        let (count, used) = if entry == "-n" {
+            (entries.get(index + 1).and_then(|next| number(next)), 2)
+        } else {
+            let digits = entry
+                .strip_prefix("--max-count=")
+                .or_else(|| entry.strip_prefix("-n").map(str::trim_start))
+                .or_else(|| entry.strip_prefix('-'));
+            (digits.and_then(number), 1)
+        };
+        if count.is_some() {
+            last = count;
+            entries.drain(index..index + used);
+        } else {
+            index += 1;
+        }
+    }
+    last
+}
+
 // Admission and execution use the same table. Git's defaults are not safe:
 // `blame` otherwise honors checkout-configured text conversion, for example.
 // Optional flags shape output only; none can undo a fixed safety flag.
@@ -127,7 +187,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "log",
         refs: 0..=1,
-        options: &["--oneline", "--stat", "-p"],
+        options: &["--oneline", "--stat", "-p", "--name-only", "--name-status"],
         fixed: &[
             "--max-count=40",
             "--no-ext-diff",
@@ -138,13 +198,13 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "show",
         refs: 0..=1,
-        options: &["--stat", "--name-only"],
+        options: &["--oneline", "--stat", "-p", "--name-only", "--name-status"],
         fixed: &["--no-ext-diff", "--no-textconv", "--no-show-signature"],
     },
     CommandSpec {
         name: "diff",
         refs: 2..=2,
-        options: &["--stat", "--name-only", "--name-status"],
+        options: &["--stat", "-p", "--name-only", "--name-status"],
         fixed: &["--no-ext-diff", "--no-textconv", "--ignore-submodules=all"],
     },
     CommandSpec {
@@ -170,6 +230,13 @@ pub(super) fn options() -> std::collections::BTreeSet<&'static str> {
         .iter()
         .flat_map(|spec| spec.options.iter().copied())
         .collect()
+}
+
+/// What one entry of `options` looks like: a flag, a commit count in any
+/// spelling, or the number after a separate `-n`.
+pub(super) fn option_pattern() -> String {
+    let flags = options().into_iter().collect::<Vec<_>>().join("|");
+    format!("^({flags}|-n|(-|-n ?|--max-count=)?[0-9]+)$")
 }
 
 fn validate_path(root: &Path, path: &str) -> Result<(), String> {
@@ -482,6 +549,8 @@ mod review_tests {
             ("blame", vec![], vec![]),
             ("show", vec![], vec![]),
             ("diff", vec!["HEAD~1", "HEAD"], vec![]),
+            ("show", vec![], vec!["-p"]),
+            ("diff", vec!["HEAD~1", "HEAD"], vec!["-p"]),
             ("log", vec![], vec!["-p"]),
             ("ls-files", vec![], vec![]),
         ] {
@@ -499,6 +568,164 @@ mod review_tests {
             assert!(
                 output.contains(expected),
                 "{command} did not return {expected:?}: {output}"
+            );
+        }
+    }
+
+    fn repository(commits: usize) -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        let raw = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        raw(&["init", "-q"]);
+        raw(&["config", "user.email", "lab@example.invalid"]);
+        raw(&["config", "user.name", "Lab test"]);
+        for n in 1..=commits {
+            std::fs::write(repo.path().join("notes.txt"), format!("line {n}\n")).unwrap();
+            raw(&["add", "."]);
+            raw(&["commit", "-qm", &format!("change {n}")]);
+        }
+        repo
+    }
+
+    fn request(command: &str, refs: &[&str], options: &[&str]) -> Request {
+        serde_json::from_value(
+            serde_json::json!({"command":command, "refs":refs, "options":options}),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn git_log_takes_a_count_in_every_spelling_and_place_up_to_the_cap() {
+        let repo = repository(4);
+        let root = repo.path().canonicalize().unwrap();
+        for count in [
+            &["-3"][..],
+            &["-n3"],
+            &["-n 3"],
+            &["-n", "3"],
+            &["--max-count=3"],
+        ] {
+            let options = [&["--oneline"], count].concat();
+            let in_refs = [count, &["HEAD"]].concat();
+            for request in [
+                request("log", &[], &options),
+                request("log", count, &["--oneline"]),
+                request("log", &in_refs, &["--oneline"]),
+            ] {
+                let log = request.read(&root).await.unwrap();
+                assert_eq!(log.lines().count(), 3, "{count:?}: {log}");
+                assert!(log.lines().next().unwrap().ends_with("change 4"), "{log}");
+            }
+        }
+        for (count, cap) in [
+            ("-39", "--max-count=39"),
+            ("-41", "--max-count=40"),
+            ("--max-count=99999999999999999999999", "--max-count=40"),
+        ] {
+            for request in [request("log", &[], &[count]), request("log", &[count], &[])] {
+                let args = request.arguments(&root).await.unwrap();
+                let last = args.iter().rfind(|arg| arg.starts_with("--max-count="));
+                assert_eq!(last.map(String::as_str), Some(cap), "{args:?}");
+                assert!(
+                    !args.iter().any(|arg| arg == count && arg != cap),
+                    "{args:?}"
+                );
+            }
+        }
+        for (count, name) in [
+            (&["-0"][..], "-0"),
+            (&["-n"], "-n"),
+            (&["-n", "x"], "-n"),
+            (&["--max-count=-1"], "--max-count=-1"),
+        ] {
+            let error = request("log", &[], count).read(&root).await.unwrap_err();
+            assert_eq!(error, format!("git log does not allow option {name:?}; allowed: --oneline, --stat, -p, --name-only, --name-status, and a count such as -3 (at most 40)"));
+        }
+    }
+
+    #[tokio::test]
+    async fn git_show_ignores_a_count_of_one_and_points_to_log_for_more() {
+        let repo = repository(2);
+        let root = repo.path().canonicalize().unwrap();
+        for count in [
+            &["-1"][..],
+            &["-n1"],
+            &["-n 1"],
+            &["-n", "1"],
+            &["--max-count=1"],
+        ] {
+            let options = [&["--oneline"], count].concat();
+            let args = request("show", &[], &options)
+                .arguments(&root)
+                .await
+                .unwrap();
+            assert!(
+                !args.iter().any(|arg| count.contains(&arg.as_str())),
+                "{args:?}"
+            );
+            let shown = request("show", &[], &options).read(&root).await.unwrap();
+            assert!(
+                shown.contains("change 2") && !shown.contains("change 1"),
+                "{shown}"
+            );
+        }
+        for count in [&["-3"][..], &["-n", "3"], &["--max-count=3"]] {
+            let error = request("show", &[], count).read(&root).await.unwrap_err();
+            assert!(error.contains("use log with a count"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn git_options_that_only_read_keep_every_fixed_flag() {
+        let repo = repository(2);
+        let root = repo.path().canonicalize().unwrap();
+        for (command, refs, option, expected) in [
+            ("log", &[][..], "--name-only", "\nnotes.txt"),
+            ("log", &[], "--name-status", "M\tnotes.txt"),
+            ("show", &[], "-p", "+line 2"),
+            ("show", &[], "--name-status", "M\tnotes.txt"),
+            ("show", &[], "--oneline", " change 2\n"),
+            ("diff", &["HEAD~1", "HEAD"], "-p", "+line 2"),
+        ] {
+            let args = request(command, refs, &[option])
+                .arguments(&root)
+                .await
+                .unwrap();
+            let spec = COMMANDS.iter().find(|spec| spec.name == command).unwrap();
+            for flag in spec.fixed {
+                assert!(args.iter().any(|arg| arg == flag), "{flag}: {args:?}");
+            }
+            let output = request(command, refs, &[option]).read(&root).await.unwrap();
+            assert!(output.contains(expected), "{command} {option}: {output}");
+        }
+        for (command, refs, option, allowed) in [
+            (
+                "diff",
+                &["HEAD~1", "HEAD"][..],
+                "-3",
+                "allowed: --stat, -p, --name-only, --name-status",
+            ),
+            (
+                "show",
+                &[],
+                "--textconv",
+                "allowed: --oneline, --stat, -p, --name-only, --name-status",
+            ),
+            ("blame", &[], "-w", "it takes no options"),
+        ] {
+            let error = request(command, refs, &[option])
+                .read(&root)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error,
+                format!("git {command} does not allow option {option:?}; {allowed}")
             );
         }
     }

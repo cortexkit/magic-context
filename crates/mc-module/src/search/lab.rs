@@ -316,6 +316,9 @@ pub(crate) struct HistoryScope {
 struct ScopeEntry {
     number: usize,
     harness: String,
+    /// A worker's chat that nobody selected by name. Its own label still
+    /// opens it, but looking for a summary in every chat passes over it.
+    worker: bool,
 }
 
 impl HistoryScope {
@@ -376,6 +379,11 @@ impl HistoryScope {
             summarised.sort_unstable();
             summarised.into_iter().map(|(_, id)| id).collect()
         };
+        let workers = if selected.is_none() {
+            worker_sessions(conn, project)?
+        } else {
+            BTreeSet::new()
+        };
         let mut skipped = 0;
         let mut sessions = BTreeMap::new();
         for (index, id) in ordered.iter().enumerate() {
@@ -396,6 +404,7 @@ impl HistoryScope {
                 ScopeEntry {
                     number,
                     harness: harness.clone(),
+                    worker: workers.contains(*id),
                 },
             );
         }
@@ -589,15 +598,10 @@ impl History {
             // its message index cannot change. One coverage scan serves
             // every query of the run.
             coverage.for_snapshot(0);
-            let workers = if scope.whole_project {
-                worker_sessions(conn, project)?
-            } else {
-                BTreeSet::new()
-            };
             scope
                 .sessions
                 .iter()
-                .filter(|(id, _)| !workers.contains(*id))
+                .filter(|(_, entry)| !(scope.whole_project && entry.worker))
                 .map(|(id, entry)| HistorySession::load(conn, project, &entry.harness, id.clone()))
                 .collect::<Result<_, _>>()?
         } else {
@@ -1548,30 +1552,52 @@ enum Position {
     Person(i64),
 }
 
-impl HistoryScope {
-    fn parse_ref(&self, reference: &str) -> Option<(&str, Position)> {
-        let (label, position) = reference
-            .trim()
-            .split_once(':')
-            .map_or((None, reference.trim()), |(label, range)| {
-                (Some(label), range)
-            });
-        let session = self.lookup(label)?;
-        let number = |s: &str| {
-            s.bytes()
-                .all(|b| b.is_ascii_digit())
-                .then(|| s.parse::<i64>().ok())
-                .flatten()
-        };
-        let position = if let Some((start, end)) = position.split_once('-') {
-            let (start, end) = (number(start)?, number(end)?);
-            (start <= end).then_some(Position::Summary(start, end))?
-        } else {
-            Position::Person(number(position).filter(|n| *n > 0)?)
-        };
-        Some((session, position))
-    }
+/// A reference as written: an optional chat label, then a summary's range or
+/// a message's number. A `history:` prefix is not a label.
+fn parse_ref(reference: &str) -> Option<(Option<&str>, Position)> {
+    let reference = reference.trim();
+    let reference = reference
+        .strip_prefix("history:")
+        .map_or(reference, str::trim_start);
+    let (label, position) = reference
+        .split_once(':')
+        .map_or((None, reference), |(label, position)| {
+            (Some(label), position)
+        });
+    let number = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse::<i64>().ok())
+            .flatten()
+    };
+    let position = if let Some((start, end)) = position.split_once('-') {
+        let (start, end) = (number(start)?, number(end)?);
+        (start <= end).then_some(Position::Summary(start, end))?
+    } else {
+        Position::Person(number(position).filter(|n| *n > 0)?)
+    };
+    Some((label, position))
+}
 
+/// A reference to look up, and how its caller words a refusal.
+struct Asked<'a> {
+    /// What the caller calls the reference, such as `history_read ref`.
+    what: &'static str,
+    reference: &'a str,
+    /// Whether a refusal gives the date and title of each summary it offers.
+    titles: bool,
+    /// The refusal of a reference that is not written as one.
+    invalid: &'a dyn Fn() -> String,
+}
+
+struct StoredRange<'a> {
+    session: &'a str,
+    id: i64,
+    start: i64,
+    end: i64,
+}
+
+impl HistoryScope {
     fn ref_error(&self, reference: &str) -> String {
         format!(
             "history_read ref must name a stored summary as {}{}; got {reference:?}",
@@ -1587,8 +1613,16 @@ impl HistoryScope {
         reference: &str,
     ) -> Result<String, String> {
         let invalid = || self.ref_error(reference);
-        let bare = reference.strip_prefix("history:").ok_or_else(invalid)?;
-        self.resolve_citation(conn, project, bare, invalid)
+        self.resolve_citation(
+            conn,
+            project,
+            &Asked {
+                what: "history ref",
+                reference,
+                titles: false,
+                invalid: &invalid,
+            },
+        )
     }
 
     pub(crate) fn verdict_citation(
@@ -1604,8 +1638,16 @@ impl HistoryScope {
                 self.label_error()
             )
         };
-        let bare = reference.strip_prefix("history:").unwrap_or(reference);
-        self.resolve_citation(conn, project, bare, invalid)
+        self.resolve_citation(
+            conn,
+            project,
+            &Asked {
+                what: "history evidence ref",
+                reference,
+                titles: false,
+                invalid: &invalid,
+            },
+        )
     }
 
     pub(crate) fn shown_summaries(
@@ -1625,59 +1667,221 @@ impl HistoryScope {
                         scope.label_error()
                     )
                 };
-                let Some((session, Position::Summary(start, end))) = scope.parse_ref(reference)
-                else {
+                if !matches!(parse_ref(reference), Some((_, Position::Summary(..)))) {
                     return Err(invalid());
-                };
-                scope.resolve_summary(conn, project, session, (start, end), invalid)
+                }
+                scope.resolve_citation(
+                    conn,
+                    project,
+                    &Asked {
+                        what: "history_shown ref",
+                        reference,
+                        titles: false,
+                        invalid: &invalid,
+                    },
+                )
             })
             .collect()
     }
 
+    /// The proper reference of the summary or message that `asked` names.
     fn resolve_citation(
         &self,
         conn: &Connection,
         project: &str,
-        reference: &str,
-        invalid: impl Fn() -> String,
+        asked: &Asked<'_>,
     ) -> Result<String, String> {
-        let (session, position) = self.parse_ref(reference).ok_or_else(&invalid)?;
-        let (start, end) = match position {
-            Position::Summary(start, end) => (start, end),
+        let (session, position) = self.resolve(conn, project, asked)?;
+        match position {
+            Position::Summary(start, end) => self.reference(session, format_args!("{start}-{end}")),
             Position::Person(number) => {
                 let raw = self.raw(conn, project, session)?;
-                let Some(name) = raw.own() else {
-                    return Err(invalid());
-                };
-                if people::message(conn, name.id(), number)?.is_none() {
-                    return Err(invalid());
-                }
-                return self.reference(session, number).ok_or_else(invalid);
+                let message = raw
+                    .own()
+                    .map(|name| people::message(conn, name.id(), number))
+                    .transpose()?
+                    .flatten();
+                message.and_then(|_| self.reference(session, number))
             }
-        };
-        self.resolve_summary(conn, project, session, (start, end), invalid)
+        }
+        .ok_or_else(asked.invalid)
     }
 
-    fn resolve_summary(
+    /// The chat that `asked` points into. A range is looked up under its label
+    /// first, then in every chat of the scope, where it must be the only one.
+    /// A message number repeats in every chat, so only its label finds it; the
+    /// caller checks that the message exists.
+    fn resolve(
         &self,
         conn: &Connection,
         project: &str,
-        session: &str,
-        (start, end): (i64, i64),
-        invalid: impl Fn() -> String,
-    ) -> Result<String, String> {
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM compartments c
-             JOIN session_projects p ON p.session_id=c.session_id AND p.harness=c.harness
-             WHERE c.session_id=?1 AND p.project_path=?2 AND c.start_message=?3 AND c.end_message=?4",
-            params![session, project, start, end],
-            |row| row.get(0),
-        ).map_err(show)?;
-        if count != 1 {
-            return Err(invalid());
+        asked: &Asked<'_>,
+    ) -> Result<(&str, Position), String> {
+        let Asked {
+            what, reference, ..
+        } = asked;
+        let (label, position) = parse_ref(reference).ok_or_else(asked.invalid)?;
+        let named = self.lookup(label);
+        let (start, end) = match position {
+            Position::Summary(start, end) => (start, end),
+            Position::Person(number) => {
+                return match named {
+                    Some(session) => Ok((session, position)),
+                    None if self.labelled => Err(format!(
+                        "{what} {reference:?} needs the label of its chat, as <label>:{number}, because message numbers repeat in every chat{}",
+                        self.label_error()
+                    )),
+                    None => Err((asked.invalid)()),
+                }
+            }
+        };
+        if let Some(session) = named {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM compartments c
+                 JOIN session_projects p ON p.session_id=c.session_id AND p.harness=c.harness
+                 WHERE c.session_id=?1 AND p.project_path=?2 AND c.start_message=?3 AND c.end_message=?4",
+                params![session, project, start, end],
+                |row| row.get(0),
+            ).map_err(show)?;
+            match count {
+                0 => {}
+                1 => return Ok((session, position)),
+                _ => {
+                    return Err(format!(
+                        "{what} {reference:?} matches multiple stored summaries"
+                    ))
+                }
+            }
         }
-        self.reference(session, format_args!("{start}-{end}"))
-            .ok_or_else(invalid)
+        let overlapping = self.overlapping(conn, project, named, (start, end))?;
+        let exact: Vec<_> = overlapping
+            .iter()
+            .filter(|summary| (summary.start, summary.end) == (start, end))
+            .collect();
+        match exact[..] {
+            [only] => Ok((only.session, position)),
+            [] => Err(self.not_stored(conn, project, asked, &overlapping)?),
+            _ => Err(format!(
+                "{what} {reference:?} matches a stored summary in several chats; use one of these refs: {}",
+                self.references(exact)
+            )),
+        }
+    }
+
+    /// The scope's stored summaries that share a message with `start..=end`,
+    /// those of the chat `first` before the others.
+    fn overlapping(
+        &self,
+        conn: &Connection,
+        project: &str,
+        first: Option<&str>,
+        (start, end): (i64, i64),
+    ) -> Result<Vec<StoredRange<'_>>, String> {
+        let mut statement = conn
+            .prepare_cached(
+                "SELECT c.session_id, c.id, c.start_message, c.end_message
+                   FROM session_projects p
+                   JOIN compartments c ON c.session_id = p.session_id AND c.harness = p.harness
+                  WHERE p.project_path = ?1 AND c.start_message <= ?3 AND c.end_message >= ?2",
+            )
+            .map_err(show)?;
+        let mut rows = statement
+            .query(params![project, start, end])
+            .map_err(show)?;
+        let mut found = Vec::new();
+        while let Some(row) = rows.next().map_err(show)? {
+            let session: String = row.get(0).map_err(show)?;
+            let Some((session, entry)) = self
+                .sessions
+                .get_key_value(&session)
+                .filter(|(_, entry)| !entry.worker)
+            else {
+                continue;
+            };
+            let summary = StoredRange {
+                session,
+                id: row.get(1).map_err(show)?,
+                start: row.get(2).map_err(show)?,
+                end: row.get(3).map_err(show)?,
+            };
+            found.push((entry.number, summary));
+        }
+        found.sort_unstable_by_key(|(number, summary)| {
+            (
+                Some(summary.session) != first,
+                *number,
+                summary.start,
+                summary.end,
+                summary.id,
+            )
+        });
+        Ok(found.into_iter().map(|(_, summary)| summary).collect())
+    }
+
+    fn references<'a>(&self, summaries: impl IntoIterator<Item = &'a StoredRange<'a>>) -> String {
+        summaries
+            .into_iter()
+            .filter_map(|summary| {
+                self.reference(
+                    summary.session,
+                    format_args!("{}-{}", summary.start, summary.end),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The refusal of a range that no single stored summary has.
+    fn not_stored(
+        &self,
+        conn: &Connection,
+        project: &str,
+        asked: &Asked<'_>,
+        overlapping: &[StoredRange<'_>],
+    ) -> Result<String, String> {
+        const MOST: usize = 8;
+        let Asked {
+            what, reference, ..
+        } = asked;
+        if overlapping.is_empty() {
+            return Ok(format!(
+                "{what} {reference:?}: no stored summary covers any of these messages"
+            ));
+        }
+        let shown = &overlapping[..overlapping.len().min(MOST)];
+        let more = match overlapping.len() - shown.len() {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        let mut answer = format!(
+            "{what} {reference:?}: these messages are not stored as one summary. Stored summaries that overlap them:"
+        );
+        if !asked.titles {
+            answer.push_str(&format!(" {}{more}", self.references(shown)));
+            return Ok(answer);
+        }
+        let mut timelines = BTreeMap::new();
+        for summary in shown {
+            if !timelines.contains_key(summary.session) {
+                timelines.insert(
+                    summary.session,
+                    Timeline::load_mapped(conn, project, summary.session, false)?,
+                );
+            }
+            let stored = timelines[summary.session]
+                .iter()
+                .flat_map(|timeline| &timeline.summaries)
+                .find(|stored| stored.id == summary.id);
+            if let Some(stored) = stored {
+                answer.push('\n');
+                answer.push_str(&stored.label(self, summary.session));
+            }
+        }
+        if !more.is_empty() {
+            answer.push('\n');
+            answer.push_str(more.trim_start());
+        }
+        Ok(answer)
     }
 }
 
@@ -1712,10 +1916,16 @@ pub(crate) fn history_read(
         if object.keys().any(|key| key != "ref" && key != "offset") {
             return Err(shape_error());
         }
-        let (session, position) = reference
-            .as_str()
-            .and_then(|r| scope.parse_ref(r))
-            .ok_or_else(ref_error)?;
+        let (session, position) = scope.resolve(
+            conn,
+            project,
+            &Asked {
+                what: "history_read ref",
+                reference: reference.as_str().unwrap_or(""),
+                titles: true,
+                invalid: &ref_error,
+            },
+        )?;
         let offset = match object.get("offset") {
             None => 0,
             Some(value) => value

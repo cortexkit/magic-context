@@ -145,10 +145,11 @@ pub(super) fn submit(
     let saved = verdicts.len() - refused_verdicts;
     let mut next_facts = current.facts.clone();
     for (index, item) in facts.iter().enumerate() {
-        let checked = Fact::parse(item).and_then(|fact| {
+        let checked = Fact::parse(item).and_then(|mut fact| {
             fact.check(current.newest_message)?;
             if fact.reference.starts_with("history:") {
-                opened_citation(history, HistoryRef::Fact(&fact.reference))?;
+                let canonical = opened_citation(history, HistoryRef::Fact(&fact.reference))?;
+                fact.reference = format!("history:{canonical}");
             }
             Ok(fact)
         });

@@ -249,7 +249,8 @@ async fn round10_origin_title_and_search_hits_do_not_open_evidence() {
     entry["evidence"][0] = history("s2:99-100");
     let error = save(&lab, entry).await.unwrap_err();
     assert!(
-        error.contains("s2:99-100") && error.contains("<label>:<start>-<end>"),
+        error.contains("s2:99-100")
+            && error.contains("no stored summary covers any of these messages"),
         "{error}"
     );
 }

@@ -106,7 +106,20 @@ async fn history_shown_empty_or_absent_leaves_the_origin_unopened() {
 
 #[tokio::test]
 async fn history_shown_rejects_bad_references_when_loading_the_spec() {
-    for reference in ["s1:99-100", "s9:1-4", "s1:12", "1-4", "history:s1:1-4"] {
+    let several = "use one of these refs: s1:1-4, s2:1-4";
+    for (reference, reason) in [
+        (
+            "s1:99-100",
+            "no stored summary covers any of these messages",
+        ),
+        ("s9:1-4", several),
+        ("1-4", several),
+        (
+            "s1:12",
+            "must name a stored summary as <label>:<start>-<end>",
+        ),
+        ("12", "must name a stored summary as <label>:<start>-<end>"),
+    ] {
         let fixture = Fixture::new();
         let mut spec = fixture.spec_value();
         spec["history_sessions"] = json!(["session-p", "session-p2"]);
@@ -115,8 +128,9 @@ async fn history_shown_rejects_bad_references_when_loading_the_spec() {
             panic!("accepted history_shown reference {reference:?}");
         };
         assert!(
-            error.contains("history_shown ref must name a stored summary")
-                && error.contains(reference),
+            error.contains("history_shown ref")
+                && error.contains(reason)
+                && error.contains(&format!("{reference:?}")),
             "{error}"
         );
         assert!(
@@ -398,12 +412,18 @@ async fn history_read_round_trips_short_refs_and_dates_in_a_single_session() {
             .unwrap(),
         by_ref
     );
-    for reference in ["s1:1-4", "session-p2:1-4", "session-p:1-4", "81-83"] {
-        assert!(read(json!({"ref":reference}))
-            .await
-            .unwrap_err()
-            .contains("<start>-<end>"));
+    // The scope has one chat, so a label can't change which summary is meant.
+    for reference in ["s1:1-4", "session-p2:1-4", "session-p:1-4", "history:1-4"] {
+        assert_eq!(read(json!({"ref":reference})).await.unwrap(), by_ref);
     }
+    assert!(read(json!({"ref":"81-83"}))
+        .await
+        .unwrap_err()
+        .contains("no stored summary covers any of these messages"));
+    assert!(read(json!({"ref":"first"}))
+        .await
+        .unwrap_err()
+        .contains("<start>-<end>"));
     assert!(
         read(json!({"session":"session-p2","from":"1970-01-01","to":"1970-01-01"}))
             .await
@@ -554,22 +574,26 @@ async fn history_references_stay_short_from_prompt_to_saved_verdict() {
 }
 
 #[tokio::test]
-async fn history_read_rejects_unlabelled_unknown_and_old_refs_in_a_labelled_scope() {
+async fn history_read_rejects_ambiguous_missing_and_malformed_refs_in_a_labelled_scope() {
     let fixture = Fixture::new();
     let mut spec = fixture.spec_value();
     spec["tools"] = json!(["history_read"]);
     spec["history_sessions"] = json!(["session-p2", "session-p"]);
     let lab = Arc::new(Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap());
-    for reference in ["1-4", "s3:1-4", "session-p:1-4", "s2:81-83"] {
+    let several = "use one of these refs: s1:1-4, s2:1-4";
+    for (reference, reason) in [
+        ("1-4", several),
+        ("s3:1-4", several),
+        ("session-p:1-4", several),
+        ("s2:81-83", "no stored summary covers any of these messages"),
+        ("s1:first", "<label>:<start>-<end>; valid labels: s1, s2"),
+    ] {
         let error = lab
             .clone()
             .tool("history_read", json!({"ref":reference}))
             .await
             .unwrap_err();
-        assert!(
-            error.contains("<label>:<start>-<end>; valid labels: s1, s2"),
-            "{error}"
-        );
+        assert!(error.contains(reason), "{error}");
     }
     let error = lab
         .tool(
@@ -1135,4 +1159,323 @@ async fn submit_record_merge_resent_without_text_is_unchanged() {
     let saved = fixture.output("verdicts.json");
     assert_eq!(saved[0]["confirmation"], "confirmed");
     assert!(saved[0].get("new_text").is_none());
+}
+
+/// Two chats a reviewer reads, a worker's chat and another project's chat.
+/// Ranges that only the last two have must never be found or named.
+fn reference_store() -> rusqlite::Connection {
+    let conn = ContextDb::fresh_in_memory();
+    for (session, project, kind, created, ranges) in [
+        (
+            "first",
+            "p",
+            crate::preset::HistorySource::Primary,
+            1000,
+            vec![(1, 4), (5, 8), (100, 109)],
+        ),
+        (
+            "second",
+            "p",
+            crate::preset::HistorySource::Primary,
+            2000,
+            vec![(1, 4), (20, 29), (30, 39)],
+        ),
+        (
+            "worker",
+            "p",
+            crate::preset::HistorySource::Subagent,
+            3000,
+            vec![(20, 29), (50, 59), (100, 109)],
+        ),
+        (
+            "outside",
+            "secret",
+            crate::preset::HistorySource::Primary,
+            500,
+            vec![(20, 29), (60, 69), (100, 109)],
+        ),
+    ] {
+        conn.execute("INSERT INTO session_projects (session_id,harness,project_path,updated_at) VALUES (?1,'mock',?2,1)", [session, project]).unwrap();
+        conn.execute(
+            "INSERT INTO session_meta (session_id,harness,is_subagent) VALUES (?1,'mock',?2)",
+            params![session, kind.column_value()],
+        )
+        .unwrap();
+        for (start, end) in ranges {
+            stored_summary(
+                &conn,
+                session,
+                start,
+                end,
+                &format!("Work in {session}"),
+                (&format!("{session} {start} to {end}"), ""),
+            );
+        }
+        conn.execute(
+            "UPDATE compartments SET created_at=?1 WHERE session_id=?2",
+            params![created, session],
+        )
+        .unwrap();
+        index_message(&conn, session, 12, "user", "A ruling.", 86_401_000);
+    }
+    conn
+}
+
+/// The nightly keeper's scope, a lab with chosen chats, and a lab with none
+/// chosen. The two reading chats are `s1` and `s2` in each.
+fn reference_scopes(conn: &rusqlite::Connection) -> [History; 3] {
+    let chosen = ["first".to_owned(), "second".to_owned()];
+    [
+        History::for_keeper(conn, "p").unwrap(),
+        History::for_lab(conn, "p", Some(&chosen), false).unwrap(),
+        History::for_lab(conn, "p", None, false).unwrap(),
+    ]
+}
+
+/// What `history_read`, a fact and a verdict's evidence say about one reference.
+fn look_up(
+    conn: &rusqlite::Connection,
+    history: &History,
+    reference: &str,
+) -> [Result<String, String>; 3] {
+    let scope = &history.scope;
+    [
+        crate::search::lab::history_read(conn, "p", scope, &json!({"ref":reference})).map(|read| {
+            let mut opened = read.opened;
+            // The person's message comes first: its ref is what was asked for.
+            opened.splice(..0, read.opened_person);
+            assert!(read.text.contains(&opened[0]), "{}", read.text);
+            opened.swap_remove(0)
+        }),
+        scope.citation(conn, "p", reference),
+        scope.verdict_citation(conn, "p", reference),
+    ]
+}
+
+#[test]
+fn a_range_stored_once_in_the_scope_is_found_however_it_is_written() {
+    let conn = reference_store();
+    for history in reference_scopes(&conn) {
+        for reference in [
+            "s2:20-29",
+            "history:s2:20-29",
+            "20-29",
+            "history:20-29",
+            " history: 20-29\n",
+            "s1:20-29",
+            "history:s1:20-29",
+            "s9:20-29",
+            "second:20-29",
+        ] {
+            for found in look_up(&conn, &history, reference) {
+                assert_eq!(found.as_deref(), Ok("s2:20-29"), "{reference:?}");
+            }
+        }
+    }
+    let chosen = ["first".to_owned(), "second".to_owned()];
+    let shown = ["20-29", "history:s1:30-39", "s1:5-8"].map(str::to_owned);
+    assert_eq!(
+        HistoryScope::shown_summaries(&conn, "p", Some(&chosen), &shown).unwrap(),
+        ["s1:5-8", "s2:20-29", "s2:30-39"].map(str::to_owned).into()
+    );
+}
+
+#[test]
+fn a_range_stored_in_several_chats_is_refused_with_every_proper_reference() {
+    let conn = reference_store();
+    for history in reference_scopes(&conn) {
+        for reference in ["1-4", "history:1-4", "s9:1-4", "worker:1-4"] {
+            for refused in look_up(&conn, &history, reference) {
+                let error = refused.unwrap_err();
+                assert!(
+                    error.ends_with("in several chats; use one of these refs: s1:1-4, s2:1-4"),
+                    "{error}"
+                );
+            }
+        }
+        for reference in ["s1:1-4", "s2:1-4"] {
+            for found in look_up(&conn, &history, reference) {
+                assert_eq!(found.as_deref(), Ok(reference));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_message_number_needs_its_label_when_the_scope_has_several_chats() {
+    let conn = reference_store();
+    // Only one chat still has message 12, and the label is asked for all the same.
+    conn.execute(
+        "DELETE FROM message_history_fts WHERE session_id='second'",
+        [],
+    )
+    .unwrap();
+    for history in reference_scopes(&conn) {
+        for reference in ["12", "history:12", "s9:12"] {
+            for refused in look_up(&conn, &history, reference) {
+                let error = refused.unwrap_err();
+                assert!(
+                    error.contains("needs the label of its chat, as <label>:12"),
+                    "{error}"
+                );
+            }
+        }
+        for reference in ["s1:12", "history:s1:12"] {
+            for found in look_up(&conn, &history, reference) {
+                assert_eq!(found.as_deref(), Ok("s1:12"));
+            }
+        }
+        for refused in look_up(&conn, &history, "s2:12") {
+            assert!(refused.unwrap_err().contains("got \"s2:12\""));
+        }
+    }
+    let alone = History::for_lab(&conn, "p", Some(&["first".into()]), false).unwrap();
+    for reference in ["12", "history:12"] {
+        for found in look_up(&conn, &alone, reference) {
+            assert_eq!(found.as_deref(), Ok("12"));
+        }
+    }
+}
+
+#[test]
+fn a_range_not_stored_as_one_summary_names_the_summaries_that_overlap_it() {
+    let conn = reference_store();
+    index_message(&conn, "second", 21, "user", "A dated message.", 86_401_000);
+    for n in 0..10 {
+        let start = 200 + n * 10;
+        stored_summary(&conn, "first", start, start + 9, "Long work", ("Body", ""));
+    }
+    for history in reference_scopes(&conn) {
+        for reference in ["25-34", "s1:25-34", "history:s2:25-34"] {
+            let [read, fact, verdict] = look_up(&conn, &history, reference).map(Result::unwrap_err);
+            assert_eq!(
+                read,
+                format!(
+                    "history_read ref {reference:?}: these messages are not stored as one summary. Stored summaries that overlap them:\n\
+                     ref=s2:20-29 date=1970-01-02 title=Work in second\n\
+                     ref=s2:30-39 date=1970-01-02 title=Work in second"
+                )
+            );
+            for cited in [fact, verdict] {
+                assert!(
+                    cited.ends_with("Stored summaries that overlap them: s2:20-29, s2:30-39"),
+                    "{cited}"
+                );
+            }
+        }
+        // The named chat's summaries come before the other chat's.
+        let [_, _, verdict] = look_up(&conn, &history, "s2:3-21").map(Result::unwrap_err);
+        assert!(
+            verdict.ends_with(" overlap them: s2:1-4, s2:20-29, s1:1-4, s1:5-8"),
+            "{verdict}"
+        );
+
+        let [read, _, verdict] = look_up(&conn, &history, "s1:205-295").map(Result::unwrap_err);
+        assert_eq!(read.matches("\nref=s1:").count(), 8, "{read}");
+        assert!(
+            read.ends_with("ref=s1:270-279 date=1970-01-02 title=Long work\nand 2 more"),
+            "{read}"
+        );
+        assert!(verdict.ends_with(", s1:270-279 and 2 more"), "{verdict}");
+
+        for refused in look_up(&conn, &history, "900-901") {
+            let error = refused.unwrap_err();
+            assert!(
+                error.ends_with("no stored summary covers any of these messages"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_chat_outside_the_scope_is_never_found_or_named_in_a_refusal() {
+    let conn = reference_store();
+    for history in reference_scopes(&conn) {
+        // The worker and the other project store this range too.
+        for found in look_up(&conn, &history, "100-109") {
+            assert_eq!(found.as_deref(), Ok("s1:100-109"));
+        }
+        for reference in ["50-59", "s1:50-59", "60-69", "s2:60-69", "45-75"] {
+            for refused in look_up(&conn, &history, reference) {
+                let error = refused.unwrap_err();
+                assert!(
+                    error.ends_with("no stored summary covers any of these messages"),
+                    "{error}"
+                );
+            }
+        }
+        let [read, ..] = look_up(&conn, &history, "s2:35-105").map(Result::unwrap_err);
+        assert_eq!(read.matches("\nref=").count(), 2, "{read}");
+        for hidden in ["worker", "outside", "s3"] {
+            assert!(!read.contains(hidden), "{read}");
+        }
+    }
+    // A chat of the project that the lab was not given is outside its scope.
+    let chosen = ["first".to_owned(), "worker".to_owned()];
+    let history = History::for_lab(&conn, "p", Some(&chosen), false).unwrap();
+    for refused in look_up(&conn, &history, "30-39") {
+        assert!(refused
+            .unwrap_err()
+            .ends_with("no stored summary covers any of these messages"));
+    }
+    // A worker's chat that the lab was given by name is inside it.
+    for found in look_up(&conn, &history, "50-59") {
+        assert_eq!(found.as_deref(), Ok("s2:50-59"));
+    }
+    // The keeper still opens a worker's summary by its own label.
+    let keeper = History::for_keeper(&conn, "p").unwrap();
+    for found in look_up(&conn, &keeper, "s3:50-59") {
+        assert_eq!(found.as_deref(), Ok("s3:50-59"));
+    }
+}
+
+#[tokio::test]
+async fn submit_counts_a_differently_written_ref_as_the_summary_it_names() {
+    let fixture = Fixture::new();
+    let conn = fixture.open_frozen();
+    stored_summary(&conn, "session-p", 5, 8, "Later record", ("Body", ""));
+    conn.execute("UPDATE memories SET source_session_id='session-p', source_ordinals_json='[[5,8]]' WHERE id=7", []).unwrap();
+    drop(conn);
+    let mut spec = fixture.spec_value();
+    spec["tools"] = json!(["submit", "history_read"]);
+    spec["history_sessions"] = json!(["session-p2", "session-p"]);
+    let lab = Arc::new(Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap());
+    let mut item = removal(7, "retire");
+    reasoning(&mut item);
+    let fact = |reference: &str| json!({"subject":"Queue","change":"stopped","when":"1970-01-01","ref":reference});
+    let send = |input| lab.clone().tool("submit", input);
+
+    let error = send(json!({"verdicts":[item]})).await.unwrap_err();
+    assert!(
+        error.contains("read this memory's origin summary (s2:5-8)"),
+        "{error}"
+    );
+    item["evidence"] = json!([{"kind":"history","ref":"s1:5-8","shows":"It ended."}]);
+    let error = send(json!({"verdicts":[item],"facts":[fact("history:5-8")]}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error
+            .matches("you cited history ref s2:5-8 but did not open it")
+            .count(),
+        2,
+        "{error}"
+    );
+
+    lab.clone()
+        .tool("history_read", json!({"ref":"history:5-8"}))
+        .await
+        .unwrap();
+    send(json!({"verdicts":[item],"facts":[fact("history:5-8")]}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.output("verdicts.json")[0]["evidence"][0]["ref"],
+        "history:s2:5-8"
+    );
+    assert_eq!(
+        fixture.output("facts.json"),
+        json!([fact("history:s2:5-8")])
+    );
 }

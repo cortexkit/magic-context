@@ -629,7 +629,7 @@ async fn lab_without_sidekick_keeps_its_send_and_request_bytes() {
         pins,
         [
             "d783f1e07f770e8c2cadcffddb512a7e81650db0dd661083b80121152caccbce",
-            "636c470a58c8c42f5d95ab92f45eda02d1adf65010f45d7586353d5663b2ecd3",
+            "5cc59821692c88ba7c17e40c46897e947684e59fa32753b8e15bb339b4a3b8cb",
         ]
     );
 }
@@ -1942,13 +1942,36 @@ async fn git_read_refuses_escape_option_ref_sixth_subcommand_and_write_option() 
         (json!({"command":"status"}), "does not allow the"),
         (
             json!({"command":"diff","refs":["HEAD","HEAD"],"options":["--output=other"]}),
-            "does not allow option",
+            "does not allow option \"--output=other\"; allowed: --stat, -p, --name-only, --name-status",
         ),
     ];
     for (input, reason) in cases {
         let request: git::Request = serde_json::from_value(input).unwrap();
         let error = request.read(&fixture.checkout).await.unwrap_err();
         assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn git_read_schema_and_description_name_every_accepted_option() {
+    for tools in tool_text_variants() {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "git_read")
+            .unwrap();
+        let entry = &tool["input_schema"]["properties"]["options"]["items"];
+        let pattern = regex::Regex::new(entry["pattern"].as_str().unwrap()).unwrap();
+        let description = tool["description"].as_str().unwrap();
+        for option in git::options() {
+            assert!(pattern.is_match(option), "{option}");
+            assert!(description.contains(option), "{option}: {description}");
+        }
+        for count in ["-3", "-n3", "-n 3", "-n", "3", "--max-count=3"] {
+            assert!(pattern.is_match(count), "{count}");
+        }
+        for other in ["--output=x", "--textconv", "--max-count=-1", "-S3", "-p x"] {
+            assert!(!pattern.is_match(other), "{other}");
+        }
     }
 }
 

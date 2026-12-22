@@ -180,7 +180,7 @@ async fn old_spec_first_message_and_other_tool_schema_bytes_are_pinned() {
         ],
         [
             "06eb782ef458dcb1a0ccf11b0f4c0b9f0b9d5408bf0e4a78128df30860db7610",
-            "cc93047b8d3f1b378185c1a0696b35f4de9a85979092d450c4c592f51a4b4b3d"
+            "34b27cb03b187a3017f10469be9524666bed22a98a31791f7d182002f3e7cab3"
         ]
     );
     assert_eq!(description, "Record verdicts for some lab memories. Every keep says in `checked` what you looked at; every other verdict gives its reasoning. You can send a verdict again; it replaces the earlier verdict for that id, and the reply lists the ids that were replaced. Use `facts` to report what you found out that other sessions should know.");

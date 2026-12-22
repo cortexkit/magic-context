@@ -1126,6 +1126,86 @@ async fn submit_normalization_accepts_history_refs_in_the_keeper() {
     }
 }
 
+#[tokio::test]
+async fn keeper_counts_a_differently_written_ref_as_the_summary_it_names() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = canonicalize_for_git(scratch.path()).unwrap();
+    let pass = pass(&root, false).await;
+    let db = store(&root);
+    for id in 1..=2 {
+        memory(&db, id, "project", &pass.project, &format!("Rule {id}."));
+    }
+    db.with_connection(|conn| -> rusqlite::Result<()> {
+        for (session, project, ranges) in [
+            ("source", pass.project.as_str(), &[(1, 4), (5, 8)][..]),
+            ("other", &pass.project, &[(1, 4)]),
+            ("outside", "other-project", &[(5, 8), (50, 59)]),
+        ] {
+            conn.execute("INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES (?1,'mock',?2,1)", params![session, project])?;
+            for (start, end) in ranges {
+                conn.execute("INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,title,content,created_at)
+                  VALUES (?1,'mock',?2,?2,?3,'Ruling','The change was approved.',?4)", params![session, start, end, if session == "source" { 1000 } else { 2000 }])?;
+            }
+        }
+        conn.execute("UPDATE memories SET source_session_id='source', source_ordinals_json='[[5,8]]' WHERE id=2", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let plan = reserve(
+        &db,
+        "written-refs",
+        &pass.project,
+        &pass.folder,
+        day(10),
+        1..=2,
+    )
+    .unwrap()
+    .remove(0);
+    let mut on_record = retire(2, "history", "s2:5-8");
+    on_record["proof"] = json!("record");
+    let mut uncited = on_record.clone();
+    uncited["evidence"] = json!([]);
+    let calls = vec![
+        submit(retire(1, "history", "5-8")),
+        submit(uncited),
+        submit(retire(1, "history", "1-4")),
+        submit(retire(1, "history", "3-6")),
+        submit(retire(1, "history", "50-59")),
+        json!({"name":"history_read","arguments":{"ref":"s2:5-8"}}),
+        submit(retire(1, "history", "history:5-8")),
+        submit(on_record),
+    ];
+    let client = client(
+        &["p/a"],
+        &[Ends::KeeperTools(calls, Box::new(Ends::Reply("done")))],
+    );
+    let end = run_session(&client, db.clone(), pass, plan.key, "aft", options())
+        .await
+        .unwrap();
+    end.result.unwrap().unwrap();
+    let results = client.lab_tool_results.lock().unwrap();
+    for (index, reason) in [
+        (0, "you cited history ref s1:5-8 but did not open it"),
+        (1, "read this memory's origin summary (s1:5-8)"),
+        (2, "use one of these refs: s1:1-4, s2:1-4"),
+        (
+            3,
+            "Stored summaries that overlap them: s1:1-4, s1:5-8, s2:1-4",
+        ),
+        (4, "no stored summary covers any of these messages"),
+        (5, "ref=s1:5-8 "),
+    ] {
+        let text = results[index]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(reason), "call {index}: {text}");
+    }
+    let saved = db.with_connection(|conn| {
+        conn.prepare("SELECT json_extract(verdict_json,'$.evidence[0].ref') FROM keeper_verdicts ORDER BY memory_id")
+            .unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    });
+    assert_eq!(saved, ["history:s1:5-8", "history:s1:5-8"]);
+}
+
 /// The nightly keeper and the lab share the length rule but save verdicts
 /// through different code, so the lab's tests don't cover what is stored here.
 #[tokio::test]
