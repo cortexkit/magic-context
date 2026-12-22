@@ -114,6 +114,7 @@ pub(crate) struct Client {
     pub(crate) sends: Mutex<Vec<(Child, SendRequest)>>,
     pub(crate) send_replies: Mutex<VecDeque<SendReply>>,
     pub(crate) send_errors: Mutex<VecDeque<ClientError>>,
+    send_error_at: usize,
     run_reads: Mutex<Vec<String>>,
     pub(crate) tool_calls_available: bool,
     pub(crate) tool_calls_pending: bool,
@@ -188,6 +189,7 @@ impl Client {
             sends: Mutex::default(),
             send_replies: Mutex::default(),
             send_errors: Mutex::default(),
+            send_error_at: 1,
             run_reads: Mutex::default(),
             tool_calls_available: false,
             tool_calls_pending: false,
@@ -457,9 +459,15 @@ impl RunnerClient for Client {
                 .unwrap()
                 .push(lab_worker_project());
         }
-        self.sends.lock().unwrap().push((child.clone(), request));
-        if let Some(error) = self.send_errors.lock().unwrap().pop_front() {
-            return Err(error);
+        let send_number = {
+            let mut sends = self.sends.lock().unwrap();
+            sends.push((child.clone(), request));
+            sends.len()
+        };
+        if send_number >= self.send_error_at {
+            if let Some(error) = self.send_errors.lock().unwrap().pop_front() {
+                return Err(error);
+            }
         }
         if let Some(reply) = self.send_replies.lock().unwrap().pop_front() {
             return Ok(reply);
@@ -1152,6 +1160,40 @@ async fn a_waiting_fallback_preserves_the_failed_dreamer_route() {
             ["decision-a failed", "decision-b cancelled"]
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn catalog_withdrawn_nightly_fallback_waits_after_a_paid_failure() {
+    let mut client = Client::new(
+        &["p/a", "p/b", "p/c"],
+        &[Ends::Spent("bad first reply", 8_000)],
+    );
+    client.send_error_at = 2;
+    client
+        .send_errors
+        .lock()
+        .unwrap()
+        .push_back(crate::summary::run::catalog_withdrawn_tests::refusal(0));
+    let error = run(&client, &job(), &Task { fits: true })
+        .await
+        .unwrap_err();
+    let TaskError::AccountWait {
+        wait,
+        usage: Some(usage),
+        pre_admission_no_model: false,
+    } = error
+    else {
+        panic!("expected a nightly wait carrying the first route's usage, got {error:?}");
+    };
+    assert_eq!(wait.code, "catalog_withdrawn");
+    assert_eq!(wait.until_ms - wait.at_ms, 60_000);
+    assert_eq!(usage.prompt_tokens, Some(8_000));
+    assert_eq!(client.children(), ["mc-dream:17:0.0", "mc-dream:17:1.0"]);
+    assert_eq!(client.selects.lock().unwrap().len(), 2);
+    assert_eq!(
+        *client.reports.lock().unwrap(),
+        ["decision-a failed", "decision-b cancelled"]
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -63,6 +63,7 @@ struct Trace {
     over_first: bool,
     host_refused: AtomicBool,
     catalog_refused: AtomicBool,
+    catalog_withdrawn_during_required_shorten: AtomicBool,
     /// The context window every route reports.
     window: std::sync::atomic::AtomicU64,
     cleanup: AtomicUsize,
@@ -91,6 +92,7 @@ impl MockRunner {
             over_first: hold == Some(Turn::Shorten),
             host_refused: AtomicBool::new(false),
             catalog_refused: AtomicBool::new(false),
+            catalog_withdrawn_during_required_shorten: AtomicBool::new(false),
             window: std::sync::atomic::AtomicU64::new(400_000),
             cleanup: AtomicUsize::new(0),
         };
@@ -242,6 +244,17 @@ impl RunnerClient for MockRunner {
             "Ordinary" => Turn::Ordinary,
             _ => unreachable!(),
         };
+        let withdrawn_during_shorten = self
+            .0
+            .catalog_withdrawn_during_required_shorten
+            .load(Ordering::SeqCst);
+        if turn == Turn::Shorten && withdrawn_during_shorten {
+            let vectors = crate::summary::run::catalog_withdrawn_tests::vectors();
+            let mut result: RunResult =
+                serde_json::from_value(vectors["runs"][1]["result"].clone()).unwrap();
+            result.run_id = request.run_id;
+            return Ok(result);
+        }
         if turn == Turn::Stretch {
             let script = *self.0.stretch_read.lock().unwrap();
             if script != StretchRead::Normal && request.run_id != "StretchFallback" {
@@ -265,6 +278,9 @@ impl RunnerClient for MockRunner {
         }
         let text = match turn {
             Turn::Stretch if self.0.invalid.load(Ordering::SeqCst) => "No valid forms".into(),
+            Turn::Stretch if withdrawn_during_shorten => {
+                VALID.replace("\nWork.", &format!("\n{}", "x".repeat(3_400)))
+            }
             Turn::Stretch if self.0.over_first => {
                 VALID.replace("Earlier changes and follow-up.", &"x".repeat(3_400))
             }
@@ -357,7 +373,13 @@ impl Router for MockRunner {
             .exclude
             .as_ref()
             .is_some_and(|exclude| !exclude.is_empty());
-        if fallback && *self.0.stretch_read.lock().unwrap() != StretchRead::FailedFirstRoute {
+        if fallback
+            && *self.0.stretch_read.lock().unwrap() != StretchRead::FailedFirstRoute
+            && !self
+                .0
+                .catalog_withdrawn_during_required_shorten
+                .load(Ordering::SeqCst)
+        {
             return Err(crate::routing::RouteError {
                 code: "no_route".into(),
                 message: "no fallback".into(),
@@ -686,6 +708,37 @@ async fn ordinary_run_starts_and_publishes_while_the_stretch_is_shortening() {
         Some("Shortened earlier work.")
     );
     assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn catalog_withdrawn_required_day_shorten_does_not_try_another_model() {
+    let f = Fixture::new(None);
+    f.runner
+        .0
+        .catalog_withdrawn_during_required_shorten
+        .store(true, Ordering::SeqCst);
+    let module = f.module();
+    let owner = key("runner", "withdrawal-during-shorten");
+    let db = module.inner.db.as_ref().unwrap();
+    seed_history(db, &owner, 1);
+    setup(&module, &owner);
+    f.runner.wait_for(2).await;
+    f.runner
+        .wait_for_stretch_update(|| {
+            rows(&module, &owner)
+                .first()
+                .is_some_and(|row| row.next_attempt_at.is_some())
+        })
+        .await;
+    assert_eq!(f.runner.sends(), [Turn::Stretch, Turn::Shorten]);
+    assert_eq!(f.runner.0.route_tries.load(Ordering::SeqCst), 1);
+    let row = rows(&module, &owner).remove(0);
+    assert!(!row.has_text(), "the overlong P4 is required");
+    assert_eq!(row.attempts, 1, "the first response used the model");
+    assert_eq!(
+        row.next_attempt_at,
+        Some(module.inner.stretch_clock.now() + 300_000)
+    );
 }
 
 #[tokio::test]

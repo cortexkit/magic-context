@@ -18,6 +18,7 @@ pub(crate) struct Client {
     replies: Mutex<VecDeque<SendReply>>,
     pub(crate) lose_ack_at: Option<usize>,
     pub(crate) refuse_first: Option<ClientError>,
+    refuse_second: Option<ClientError>,
     pub(crate) confirms_cancel: bool,
     pub(crate) reports_usage: bool,
     results: Mutex<VecDeque<RunResult>>,
@@ -58,6 +59,7 @@ impl Client {
             replies: Mutex::new(replies.into()),
             lose_ack_at: None,
             refuse_first: None,
+            refuse_second: None,
             confirms_cancel: false,
             reports_usage: false,
             results: Mutex::new(results.into()),
@@ -175,10 +177,12 @@ impl RunnerClient for Client {
                 "timeout receiving session.send reply",
             ));
         }
-        if send_number == 1 {
-            if let Some(error) = &self.refuse_first {
-                return Err(error.clone());
-            }
+        if let Some(error) = match send_number {
+            1 => &self.refuse_first,
+            2 => &self.refuse_second,
+            _ => &None,
+        } {
+            return Err(error.clone());
         }
         let mut replies = self.replies.lock().unwrap();
         Ok(if replies.len() == 1 {
@@ -802,6 +806,41 @@ async fn audit_fallback_never_ran_cannot_erase_a_paid_failure() {
         matches!(&error, SummaryError::Failed(reason) if reason.contains("first model failed")),
         "{error:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn catalog_withdrawn_summary_fallback_keeps_the_paid_failure_and_wait() {
+    let mut bad = RunResult::new("run", states::ERROR).with_error(RunError::new(
+        "provider",
+        "first model failed",
+        "provider_error",
+    ));
+    let mut usage = cortexkit_role_llm_runner::run::RunUsage::new();
+    usage.steps = 1;
+    usage.input_tokens = Some(640);
+    bad.usage = Some(usage);
+    let mut client = Client::new(vec![active()], vec![bad]);
+    client.refuse_second = Some(super::catalog_withdrawn_tests::refusal(0));
+    let error = run(&client, None, &account_wait_send_tests::job())
+        .await
+        .unwrap_err();
+    let SummaryError::PaidThenWait { error, wait } = error else {
+        panic!("expected a paid failure and a withdrawal wait, got {error:?}");
+    };
+    assert!(error.contains("first model failed"));
+    assert_eq!(wait.code, "catalog_withdrawn");
+    assert_eq!(wait.until_ms - wait.at_ms, 60_000);
+    assert_eq!(
+        *client.reports.lock().unwrap(),
+        [Outcome::Failed, Outcome::Cancelled]
+    );
+    let reports = client.report_bodies.lock().unwrap();
+    assert_eq!(reports[0]["usage"]["input_tokens"], 640);
+    assert!(reports[1]["usage"].is_null());
+    let sent = client.sends.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_ne!(sent[0].1.route_decision_id, sent[1].1.route_decision_id);
+    assert_eq!(client.selections.lock().unwrap().len(), 2);
 }
 
 #[tokio::test(start_paused = true)]
