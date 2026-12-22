@@ -53,7 +53,9 @@ export async function readPiCompartmentTagKeys(
 		db,
 		selection: { outline: rows, ordinals },
 	});
-	// A message left out can still name an older owner in a malformed history.
+	// A message left out can still name an older owner: when a call id is used
+	// three times and the second call never got a result, only the third call
+	// points back at the second.
 	return olderCalls.every(({ callId, owner }) =>
 		keys.toolObservations.get(callId)?.has(owner),
 	)
