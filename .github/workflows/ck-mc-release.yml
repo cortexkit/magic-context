@@ -169,8 +169,9 @@ jobs:
         uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
         with:
           manifest-paths: crates/mc-module/Cargo.toml
-          # As in ck-mc-build.sh: the Linux programs are linked by Zig for
-          # glibc 2.28, so the notices name what Zig adds.
+          # Same target and linker as in ck-mc-build.sh. Zig links parts of its
+          # own runtime libraries and of glibc into the Linux programs, and
+          # their licenses must be in the notices too.
           target: ${{ runner.os == 'Linux' && format('{0}.2.28', matrix.host) || matrix.host }}
           linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
           features: agent-data,managed-settings,memory-replica
