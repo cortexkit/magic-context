@@ -87,6 +87,41 @@ function singleText(value: unknown, type?: string): unknown {
 }
 
 /**
+ * The items a continued Codex request sends, without the one Oh My Pi appends
+ * itself when the date changes while a tool runs. Its DateCwdReminderInjector
+ * works after the context hook, so the prepared tail cannot hold that item. The
+ * host sends it last, as
+ * `{ role: "developer", content: [{ type: "input_text", text }] }`; the
+ * template, the injector's call and the Codex converter's row are the same in
+ * every published release checked from 18.1.11 to 19.8.9.
+ *
+ * At most the last item is left out, and only behind a prepared tail that ends
+ * in a tool output: when the tail holds a new user turn, the host writes the
+ * reminder into that turn instead. The caller compares what remains exactly, so
+ * any other extra or changed item still differs.
+ *
+ * `cwd` is the session folder the extension context reports. The host renders
+ * the same value with `\` turned into `/`, resolving no links and shortening
+ * no home folder, so the two strings are compared as they are.
+ */
+export function piWithoutCodexDateReminder(
+	sent: readonly unknown[],
+	prepared: readonly unknown[],
+	cwd: string | undefined,
+): readonly unknown[] {
+	const type = object(prepared.at(-1))?.type;
+	if (type !== "function_call_output" && type !== "custom_tool_call_output")
+		return sent;
+	const item = object(sent.at(-1));
+	return cwd &&
+		item?.role === "developer" &&
+		Object.keys(item).length === 2 &&
+		piDateReminderText(singleText(item.content, "input_text"), cwd)
+		? sent.slice(0, -1)
+		: sent;
+}
+
+/**
  * pi-ai 17.1.7, 18.8.9, 18.11.3, 18.12.3, 18.12.6, 18.13.0 and
  * 18.13.2 serialize these developer controls as independent rows. Anthropic
  * alone needs a second alignment because the controls change neighbour roles.

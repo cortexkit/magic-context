@@ -1,0 +1,620 @@
+import { afterAll, afterEach, expect, test } from "bun:test";
+import { mkdirSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	cleanupTestTempDir,
+	createTestTempDirFromPath,
+} from "@magic-context/core/shared/test-temp-dir";
+import {
+	clearPiContextReceipt,
+	piBlockedDispatches,
+	registerPiGuardedContext,
+} from "./__tests__/dispatch-probe";
+import {
+	exerciseOmpLoggerFiles,
+	pinOmpLoggerFiles,
+	reportOmpLogDescriptors,
+} from "./__tests__/omp-log-files";
+import {
+	type PiChainAnchor,
+	piChainResponse,
+	piExpandChainedRequest,
+	piPreparedHistory,
+} from "./pi-dispatch-chain";
+import { piWithoutCodexDateReminder } from "./pi-dispatch-date-reminder";
+import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
+import { fakeContext, userMessage } from "./test-utils.test";
+
+// A Codex WebSocket continuation carries only what follows the last response.
+// When the date changes while a tool runs, Oh My Pi appends its own date
+// reminder behind the tool result, after Magic Context prepared the request.
+// These tests build every request with the published host's own date injector,
+// Codex converter and continuation builder.
+
+const parent = join(tmpdir(), "magic-context", "codex-midnight");
+mkdirSync(parent, { recursive: true });
+const root = createTestTempDirFromPath(join(parent, "host-"));
+const environment = Object.fromEntries(
+	[
+		"HOME",
+		"XDG_CONFIG_HOME",
+		"XDG_DATA_HOME",
+		"XDG_CACHE_HOME",
+		"XDG_STATE_HOME",
+		"XDG_RUNTIME_DIR",
+		"MAGIC_CONTEXT_STORAGE_DIR",
+		"PI_CODING_AGENT_DIR",
+	].map((key) => [key, join(root, key)]),
+);
+const previousEnvironment = Object.fromEntries(
+	Object.keys(environment).map((key) => [key, process.env[key]]),
+);
+for (const [key, value] of Object.entries(environment)) {
+	mkdirSync(value, { recursive: true });
+	process.env[key] = value;
+}
+const require = createRequire(import.meta.url);
+const aliases = [
+	"omp-coding-agent-1812",
+	"omp-coding-agent-18126",
+	"omp-coding-agent-18132",
+	"omp-coding-agent-18186",
+	"omp-coding-agent-18190",
+	"omp-coding-agent-18220",
+	"omp-coding-agent-1988",
+];
+await pinOmpLoggerFiles(root, aliases);
+
+interface Host {
+	version: string;
+	DateCwdReminderInjector: new () => {
+		transform(
+			context: { systemPrompt: string[]; messages: unknown[] },
+			date: string,
+			cwd: string,
+		): { messages: unknown[] };
+	};
+	renderDateCwdReminder(date: string, cwd: string): string;
+	normalizePromptPath(path: string): string;
+	convert(target: unknown, context: unknown): unknown[];
+	delta(
+		previous: unknown,
+		responseItems: unknown,
+		current: unknown,
+		exclude: Record<string, boolean>,
+	): unknown[] | null;
+}
+const hosts: Host[] = await Promise.all(
+	aliases.map(async (alias) => {
+		const manifest = require.resolve(`${alias}/package.json`);
+		const agent = manifest.slice(0, -12);
+		// The pi-ai release this coding agent resolves for itself.
+		const ai = createRequire(manifest)
+			.resolve("@oh-my-pi/pi-ai/package.json")
+			.slice(0, -12);
+		return {
+			version: require(manifest).version,
+			...(await import(`${agent}src/session/date-cwd-reminder.ts`)),
+			...(await import(`${agent}src/utils/prompt-path.ts`)),
+			convert: (await import(`${ai}src/providers/openai-codex-responses.ts`))
+				.convertCodexResponsesMessages,
+			delta: (await import(`${ai}src/providers/openai-shared.ts`))
+				.buildResponsesDeltaInput,
+		};
+	}),
+);
+await exerciseOmpLoggerFiles(aliases);
+reportOmpLogDescriptors();
+const newest = hosts[hosts.length - 1] as Host;
+
+const session = "codex-midnight-continuation";
+const cwd = "/work/project";
+const model = {
+	api: "openai-codex-responses",
+	provider: "openai-codex",
+	id: "gpt-6.1-sol",
+	input: ["text"],
+	identity: { class: "gpt" },
+	compat: { supportsDeveloperRole: true, supportsImageDetailOriginal: false },
+};
+
+afterEach(() => {
+	clearPiContextReceipt(session);
+	__setPiHarnessKindForTesting(undefined);
+});
+afterAll(() => {
+	for (const [key, value] of Object.entries(previousEnvironment)) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+	cleanupTestTempDir(root);
+});
+
+/** A completed response that calls a tool, or a final answer without `call`. */
+function answer(id: string, timestamp: number, call?: string) {
+	const text = call ? "checking" : "done";
+	const phase = call ? "commentary" : "final_answer";
+	return {
+		role: "assistant",
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		stopReason: call ? "toolUse" : "stop",
+		responseId: id,
+		timestamp,
+		content: [
+			{
+				type: "text",
+				text,
+				textSignature: JSON.stringify({ v: 1, id: `msg_${id}`, phase }),
+			},
+			...(call
+				? [
+						{
+							type: "toolCall",
+							id: `${call}|fc_${call}`,
+							name: "read",
+							arguments: {},
+						},
+					]
+				: []),
+		],
+		providerPayload: {
+			type: "openaiResponsesHistory",
+			provider: model.provider,
+			dt: true,
+			items: [
+				{
+					type: "message",
+					role: "assistant",
+					id: `msg_${id}`,
+					phase,
+					status: "completed",
+					content: [{ type: "output_text", text, annotations: [] }],
+				},
+				...(call
+					? [
+							{
+								type: "function_call",
+								id: `fc_${call}`,
+								call_id: call,
+								name: "read",
+								arguments: "{}",
+							},
+						]
+					: []),
+			],
+		},
+	};
+}
+const result = (call: string, text: string, timestamp: number) => ({
+	role: "toolResult",
+	toolCallId: `${call}|fc_${call}`,
+	toolName: "read",
+	content: [{ type: "text", text }],
+	timestamp,
+});
+const output = (call: string, text: string) => ({
+	type: "function_call_output",
+	call_id: call,
+	output: text,
+});
+
+type Body = {
+	input: unknown[];
+	previous_response_id?: string;
+	[key: string]: unknown;
+};
+
+/** Oh My Pi's side: date injection, conversion, and continuation of the last response. */
+function hostSide(host: Host) {
+	const injector = new host.DateCwdReminderInjector();
+	let last: Body | undefined;
+	let response: { id: string; items: unknown[] } | undefined;
+	return {
+		request(messages: unknown[], date: string, reconnect = false): Body {
+			// 18.12.x knows a turn by object identity, later releases by its key.
+			const { messages: sent } = injector.transform(
+				{ systemPrompt: ["system"], messages },
+				date,
+				host.normalizePromptPath(cwd),
+			);
+			const body: Body = {
+				type: "response.create",
+				model: model.id,
+				instructions: "system",
+				stream: true,
+				input: host.convert(model, { messages: sent }),
+			};
+			const appended =
+				reconnect || !response
+					? null
+					: host.delta(last, response.items, body, { service_tier: true });
+			last = body;
+			return appended && response
+				? { ...body, input: appended, previous_response_id: response.id }
+				: body;
+		},
+		responded(message: ReturnType<typeof answer>) {
+			response = {
+				id: message.responseId,
+				items: message.providerPayload.items,
+			};
+		},
+	};
+}
+
+/** Magic Context's side: the registered hooks, fed what the host would emit. */
+function guard() {
+	__setPiHarnessKindForTesting("omp");
+	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+	const refusals: string[] = [];
+	let prepared: unknown[] = [];
+	let started = false;
+	const ctx = {
+		...fakeContext(session, cwd),
+		model,
+		abort: () => undefined,
+	};
+	registerPiGuardedContext(
+		{
+			on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) =>
+				handlers.set(name, handler),
+			appendEntry: (_: string, data: { message: string }) =>
+				refusals.push(data.message),
+		} as never,
+		async () => ({ messages: structuredClone(prepared) }) as never,
+	);
+	const emit = (name: string, event: unknown = {}) => {
+		const handler = handlers.get(name);
+		if (!handler) throw new Error(`missing handler ${name}`);
+		return handler(event, ctx);
+	};
+	return {
+		refusals,
+		get stops() {
+			return piBlockedDispatches(ctx);
+		},
+		async pass(messages: unknown[]) {
+			if (!started) emit("agent_start");
+			started = true;
+			prepared = messages;
+			await emit("context", { messages: [userMessage("input", 99)] });
+		},
+		/** Admitted requests must reach the provider as the host built them. */
+		send(body: Body) {
+			const before = JSON.stringify(body);
+			expect(emit("before_provider_request", { payload: body })).toBe(
+				undefined,
+			);
+			expect(JSON.stringify(body)).toBe(before);
+		},
+		respond(message: unknown) {
+			emit("assistant_message", { message: structuredClone(message) });
+		},
+	};
+}
+
+const first = [
+	userMessage("<session-history>managed</session-history>", 1),
+	userMessage("§1§ read the file", 2),
+];
+const call1 = answer("resp_1", 3, "call_1");
+const result1 = result("call_1", "§3§ file body", 4);
+const second = [...first, call1, result1];
+const call2 = answer("resp_2", 5, "call_2");
+const result2 = result("call_2", "§5§ other body", 6);
+const third = [...second, call2, result2];
+const call3 = answer("resp_3", 7, "call_3");
+const result3 = result("call_3", "§7§ last body", 8);
+const fourth = [...third, call3, result3];
+
+const reminder = (date: string, folder = cwd) => ({
+	role: "developer",
+	content: [
+		{
+			type: "input_text",
+			text: `<system-reminder>\nToday: ${date}; current working directory: '${folder}'. Do not repeat this information in your reply.\n</system-reminder>`,
+		},
+	],
+});
+
+/** One session whose first request went out on 2026-01-01. */
+async function started(host: Host = newest) {
+	const omp = hostSide(host);
+	const mc = guard();
+	const step = async (
+		messages: unknown[],
+		date: string,
+		options: { reply?: ReturnType<typeof answer>; reconnect?: boolean } = {},
+	) => {
+		await mc.pass(messages);
+		const body = omp.request(messages, date, options.reconnect);
+		mc.send(body);
+		if (options.reply) {
+			mc.respond(options.reply);
+			omp.responded(options.reply);
+		}
+		return body;
+	};
+	await step(first, "2026-01-01", { reply: call1 });
+	return { omp, mc, step };
+}
+
+for (const host of hosts) {
+	test(`Oh My Pi ${host.version}: a tool result past midnight and the requests after it are admitted`, async () => {
+		const { mc, step } = await started(host);
+		const midnight = await step(second, "2026-01-02", { reply: call2 });
+		expect(midnight.previous_response_id).toBe("resp_1");
+		expect(midnight.input).toEqual([
+			output("call_1", "§3§ file body"),
+			reminder("2026-01-02"),
+		]);
+		expect(mc.refusals).toEqual([]);
+		// The host continues from the response that followed the reminder and
+		// sends only the next result: nothing is resent.
+		const next = await step(third, "2026-01-02", { reply: call3 });
+		expect(next.previous_response_id).toBe("resp_2");
+		expect(next.input).toEqual([output("call_2", "§5§ other body")]);
+		expect(mc.refusals).toEqual([]);
+		// The second midnight adds a second reminder at its own place.
+		const later = await step(fourth, "2026-01-03");
+		expect(later.previous_response_id).toBe("resp_3");
+		expect(later.input).toEqual([
+			output("call_3", "§7§ last body"),
+			reminder("2026-01-03"),
+		]);
+		expect(mc.refusals).toEqual([]);
+		expect(mc.stops).toBe(0);
+	});
+
+	test(`Oh My Pi ${host.version}: every folder spelling the host renders is recognized as this session's`, () => {
+		for (const folder of [
+			"/work/project",
+			"/work/project/",
+			"/home/o'neil/my app",
+			"/home/ü/проект",
+			"/home/user/~backup/{{date}}/$1",
+			"C:\\work\\project",
+			"C:/work/project",
+			"\\\\server\\share\\project",
+		]) {
+			const item = {
+				role: "developer",
+				content: [
+					{
+						type: "input_text",
+						text: host.renderDateCwdReminder(
+							"2026-01-02",
+							host.normalizePromptPath(folder),
+						),
+					},
+				],
+			};
+			for (const tail of [
+				[output("call_1", "body")],
+				[{ ...output("call_1", "body"), type: "custom_tool_call_output" }],
+			]) {
+				const frame = [...tail, item];
+				expect(piWithoutCodexDateReminder(frame, tail, folder)).toEqual(tail);
+				// Without this session's folder, or with another one, nothing is let out.
+				for (const other of ["/elsewhere", "", undefined])
+					expect(piWithoutCodexDateReminder(frame, tail, other)).toBe(frame);
+			}
+		}
+	});
+}
+
+test("a tool result that arrives two days later carries one reminder and is admitted", async () => {
+	const { mc, step } = await started();
+	const midnight = await step(second, "2026-01-03", { reply: call2 });
+	expect(midnight.input.at(-1)).toEqual(reminder("2026-01-03"));
+	expect(midnight.input).toHaveLength(2);
+	expect((await step(third, "2026-01-03")).input).toHaveLength(1);
+	expect(mc.refusals).toEqual([]);
+	expect(mc.stops).toBe(0);
+});
+
+test("a provider retry of the midnight continuation is admitted, a changed one is not", async () => {
+	const { mc, step } = await started();
+	const midnight = await step(second, "2026-01-02");
+	mc.send(midnight);
+	expect(mc.refusals).toEqual([]);
+	mc.send({
+		...midnight,
+		input: [midnight.input[0], reminder("2026-01-03")],
+	});
+	expect(mc.stops).toBe(1);
+});
+
+test("a full resend with the reminder is admitted in the same step and in the next one", async () => {
+	const { omp, mc, step } = await started();
+	await step(second, "2026-01-02");
+	// The connection broke: the same step goes out again as a full request.
+	const full = omp.request(second, "2026-01-02", true);
+	expect(full.previous_response_id).toBeUndefined();
+	expect(full.input.at(-1)).toEqual(reminder("2026-01-02"));
+	mc.send(full);
+	mc.respond(call2);
+	omp.responded(call2);
+	expect(mc.refusals).toEqual([]);
+	// A new connection for the next step resends the reminder in its place.
+	const resent = await step(third, "2026-01-02", {
+		reply: call3,
+		reconnect: true,
+	});
+	expect(resent.previous_response_id).toBeUndefined();
+	expect(resent.input.slice(0, full.input.length)).toEqual(full.input);
+	// And the step after it continues from that full request.
+	const next = await step(fourth, "2026-01-02");
+	expect(next.previous_response_id).toBe("resp_3");
+	expect(next.input).toEqual([output("call_3", "§7§ last body")]);
+	expect(mc.refusals).toEqual([]);
+	expect(mc.stops).toBe(0);
+});
+
+test("the recorded provider history holds the reminder where it was sent", () => {
+	const prepare = (messages: unknown[]) => {
+		const prepared = piPreparedHistory(messages, model);
+		if (!prepared) throw new Error("history was not prepared");
+		return prepared;
+	};
+	const anchorOf = (
+		input: readonly unknown[],
+		messages: unknown[],
+		reply: unknown,
+	): PiChainAnchor => {
+		const response = piChainResponse(reply);
+		if (!response) throw new Error("no completed response");
+		return { input, prepared: prepare(messages), ...response };
+	};
+	const pass = { current: undefined, resend: false, cwd };
+	const opening = [{ role: "user", content: "opening" }];
+	const midnight = piExpandChainedRequest(
+		{ previous_response_id: "resp_1" },
+		{
+			previousResponseId: "resp_1",
+			delta: [output("call_1", "§3§ file body"), reminder("2026-01-02")],
+		},
+		anchorOf(opening, first, call1),
+		prepare(second),
+		pass,
+	);
+	if ("refusal" in midnight) throw new Error(midnight.refusal);
+	const next = piExpandChainedRequest(
+		{ previous_response_id: "resp_2" },
+		{
+			previousResponseId: "resp_2",
+			delta: [output("call_2", "§5§ other body")],
+		},
+		anchorOf(midnight.input, second, call2),
+		prepare(third),
+		pass,
+	);
+	if ("refusal" in next) throw new Error(next.refusal);
+	expect(next.input).toEqual([
+		...opening,
+		...call1.providerPayload.items,
+		output("call_1", "§3§ file body"),
+		reminder("2026-01-02"),
+		...call2.providerPayload.items,
+		output("call_2", "§5§ other body"),
+	]);
+});
+
+const sent = output("call_1", "§3§ file body");
+const day = reminder("2026-01-02");
+const dayText = day.content[0]?.text ?? "";
+const withText = (text: string) => ({
+	role: "developer",
+	content: [{ type: "input_text", text }],
+});
+const refused: Record<string, unknown[]> = {
+	"a changed tool result": [output("call_1", "§3§ edited body"), day],
+	"a result for another call": [output("call_other", "§3§ file body"), day],
+	"a missing tool result": [day],
+	"the same reminder twice": [sent, day, day],
+	"reminders for two days": [sent, day, reminder("2026-01-03")],
+	"an extra row before the reminder": [
+		sent,
+		{ role: "user", content: [{ type: "input_text", text: "unmanaged" }] },
+		day,
+	],
+	"an extra row after the reminder": [
+		sent,
+		day,
+		{ role: "user", content: [{ type: "input_text", text: "unmanaged" }] },
+	],
+	"the reminder before the result": [day, sent],
+	"other developer text": [sent, withText("Continue.")],
+	"text before the reminder": [sent, withText(`note\n${dayText}`)],
+	"text after the reminder": [sent, withText(`${dayText}\nnote`)],
+	"a trailing newline": [sent, withText(`${dayText}\n`)],
+	"text inside the reminder": [
+		sent,
+		withText(dayText.replace("in your reply.", "in your reply. Also note.")),
+	],
+	"another folder": [sent, reminder("2026-01-02", "/work/other")],
+	"a subfolder": [sent, reminder("2026-01-02", `${cwd}/src`)],
+	"a home-shortened folder": [sent, reminder("2026-01-02", "~/project")],
+	"no folder": [sent, reminder("2026-01-02", "")],
+	"February 30": [sent, reminder("2026-02-30")],
+	"month 13": [sent, reminder("2026-13-01")],
+	"a date in another format": [sent, reminder("2026-1-2")],
+	"a type field on the item": [sent, { type: "message", ...day }],
+	"an id on the item": [sent, { ...day, id: "msg_1" }],
+	"another field on the text part": [
+		sent,
+		{
+			role: "developer",
+			content: [{ ...day.content[0], annotations: [] }],
+		},
+	],
+	"a second content part": [
+		sent,
+		{
+			role: "developer",
+			content: [...day.content, { type: "input_text", text: "more" }],
+		},
+	],
+	"string content": [sent, { role: "developer", content: dayText }],
+	"another part type": [
+		sent,
+		{ role: "developer", content: [{ type: "text", text: dayText }] },
+	],
+	"the user role": [sent, { ...day, role: "user" }],
+	"the system role": [sent, { ...day, role: "system" }],
+};
+for (const [name, input] of Object.entries(refused)) {
+	test(`refused behind a tool result: ${name}`, async () => {
+		const { mc } = await started();
+		await mc.pass(second);
+		mc.send({
+			type: "response.create",
+			model: model.id,
+			instructions: "system",
+			stream: true,
+			input: structuredClone(input),
+			previous_response_id: "resp_1",
+		});
+		expect(mc.stops).toBe(1);
+		expect(mc.refusals[0]).toContain(
+			"delta differs from the prepared provider input tail",
+		);
+	});
+}
+
+test("a reminder behind anything but a tool result is refused", async () => {
+	const done = answer("resp_1", 3);
+	for (const [tail, row] of [
+		[
+			userMessage("§3§ next prompt", 4),
+			{
+				role: "user",
+				content: [{ type: "input_text", text: "§3§ next prompt" }],
+			},
+		],
+		[
+			{ role: "developer", content: "Continue.", timestamp: 4 },
+			withText("Continue."),
+		],
+	]) {
+		const omp = hostSide(newest);
+		const mc = guard();
+		await mc.pass(first);
+		mc.send(omp.request(first, "2026-01-01"));
+		mc.respond(done);
+		omp.responded(done);
+		await mc.pass([...first, done, tail]);
+		const frame = omp.request([...first, done, tail], "2026-01-01");
+		expect(frame.input).toEqual([row]);
+		mc.send({ ...frame, input: [...frame.input, day] });
+		expect(mc.stops).toBe(1);
+		expect(mc.refusals[0]).toContain(
+			"delta differs from the prepared provider input tail",
+		);
+		clearPiContextReceipt(session);
+	}
+});

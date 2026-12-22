@@ -972,6 +972,7 @@ export function registerPiGuardedContext(
 						{
 							current: active.pass,
 							resend: active.chainDispatchFields !== undefined,
+							cwd: ctx.cwd,
 						},
 					);
 					if ("refusal" in expanded) {

@@ -6,6 +6,7 @@ import {
 } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { piEncodeChainTail } from "./pi-dispatch-chain-tail";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
+import { piWithoutCodexDateReminder } from "./pi-dispatch-date-reminder";
 import { piOmpVoiceRows } from "./pi-dispatch-omp-voice";
 import {
 	piChainDeltaMismatch,
@@ -313,7 +314,12 @@ export function piExpandChainedRequest(
 	chained: { previousResponseId: string; delta: readonly unknown[] },
 	anchor: PiChainAnchor | undefined,
 	prepared: PiPreparedHistory | undefined,
-	pass: { current: object | undefined; resend: boolean },
+	pass: {
+		current: object | undefined;
+		resend: boolean;
+		/** The session folder Oh My Pi names in its date reminder. */
+		cwd?: string;
+	},
 ):
 	| { payload: Record<string, unknown>; input: unknown[] }
 	| { refusal: string } {
@@ -362,7 +368,13 @@ export function piExpandChainedRequest(
 			refusal:
 				"prepared response or tail encoding cannot continue the recorded response",
 		};
-	const mismatch = piChainDeltaMismatch(continuation.delta, chained.delta);
+	// The date reminder is judged on its own and everything before it exactly.
+	// It stays in `input` below: the provider holds it from now on, so the next
+	// continuation must be expanded with it.
+	const mismatch = piChainDeltaMismatch(
+		continuation.delta,
+		piWithoutCodexDateReminder(chained.delta, continuation.delta, pass.cwd),
+	);
 	if (mismatch) return { refusal: mismatch };
 	const input = [...anchor.input, ...anchor.responseItems, ...chained.delta];
 	const { previous_response_id: _previous, ...rest } = payload;
