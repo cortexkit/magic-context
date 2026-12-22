@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { hostTest } from "../../src/host-test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { createOpencodeClient } from "@opencode-ai/sdk";
@@ -13,6 +13,7 @@ import {
     spawnOpencode2,
     waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
+import { readJsonLines } from "../../src/json-lines";
 
 const config = {
     memory: { enabled: false },
@@ -161,10 +162,7 @@ async function runScenario(converted: boolean, mock: MockProvider) {
         expect(before.get(calls.at(-1)!)).toContain("successful read:");
         const statuses = () =>
             (
-                readFileSync(trace, "utf8")
-                    .trim()
-                    .split("\n")
-                    .map((line) => JSON.parse(line)) as Array<{
+                readJsonLines(trace) as Array<{
                     sessionID: string;
                     results: Array<{ id: string; status: string }>;
                 }>

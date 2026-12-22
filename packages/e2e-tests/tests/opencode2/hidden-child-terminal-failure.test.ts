@@ -12,6 +12,7 @@ import { UPDATE_EVENT_TYPES } from "../../../plugin/src/v2/hooks/update-check";
 import { gaDatabasePath } from "../../../plugin/src/v2/store-reader";
 import { spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
 import { writeJsonAtomically } from "../../src/write-json-atomically";
+import { readJsonLines } from "../../src/json-lines";
 
 async function waitForFile(path: string, timeoutMs = 60_000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
@@ -166,10 +167,7 @@ test("OpenCode 2 hidden historian survives a retried and a terminal provider fai
         const calls = (): ContextCall[] => {
             const path = join(host.cwd, "context-calls.jsonl");
             if (!existsSync(path)) return [];
-            return readFileSync(path, "utf8")
-                .split("\n")
-                .filter(Boolean)
-                .map((line) => JSON.parse(line) as ContextCall);
+            return readJsonLines<ContextCall>(path);
         };
         const logLines = () => `${host.stdout()}\n${host.stderr()}`.split("\n");
         const turns: number[] = [await userTurn("baseline turn")];

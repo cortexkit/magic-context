@@ -8,6 +8,7 @@ import { STORAGE_BUSY_MESSAGE } from "../../../plugin/src/hooks/magic-context/st
 import { startGatedSqliteWriteLocker } from "../../../plugin/src/shared/sqlite-write-locker-test-support";
 import { CLI, assertOpenPaths, inspectOpenFiles, isolation, spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
 import { idleAfter, storageWatchdog, waitForStoragePhase } from "./storage-observations.fixture";
+import { readJsonLines } from "../../src/json-lines";
 
 for (const releaseAfterBusy of [true, false]) {
     test(`OpenCode 2 real write lock ${releaseAfterBusy ? "retries after SQLite reports BUSY and the holder releases" : "refuses visibly while the writer stays held, without a raw provider request"}`, async () => {
@@ -252,7 +253,7 @@ test.each([
             expect(before).toHaveLength(1);
             expect(JSON.stringify(imageParts(busyRequests[0].body))).toBe(JSON.stringify(before));
         }
-        const frames = readFileSync(trace,"utf8").trim().split("\n").map(line=>JSON.parse(line));
+        const frames = readJsonLines(trace);
         expect(frames).toHaveLength(2);
         expect(JSON.stringify(frames[1].messages.slice(0, frames[0].messages.length))).toBe(JSON.stringify(frames[0].messages));
         expect(JSON.stringify(frames[1].system)).toBe(JSON.stringify(frames[0].system));

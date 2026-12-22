@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { MockProvider } from "../../src/mock-provider/server";
 import { isolation, spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
+import { readJsonLines } from "../../src/json-lines";
 
 // The standard lane uses its pinned CLI; exact-version compatibility runs use the
 // CLI/schema overrides documented in src/opencode2-runner/README.md.
@@ -152,17 +153,10 @@ export default { id: 'overflow-error-probe', async setup(context) {
             const rejectedBefore = rejected;
             const outcome = await send("return the exact OpenAI overflow error");
             const failures = () =>
-                readFileSync(events, "utf8")
-                    .trim()
-                    .split("\n")
-                    .filter(Boolean)
-                    .map(
-                        (line) =>
-                            JSON.parse(line) as {
+                readJsonLines<{
                                 type: string;
                                 data?: { sessionID?: string; error?: unknown };
-                            },
-                    )
+                            }>(events)
                     .filter(
                         (event) =>
                             event.type === "session.execution.failed" &&

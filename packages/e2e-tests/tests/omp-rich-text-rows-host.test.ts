@@ -13,6 +13,7 @@ import { dirname, join } from "node:path";
 import { MockProvider } from "../src/mock-provider/server";
 import { PiRpcClient } from "../src/pi-runner/rpc-client";
 import { resolvePiPackageJson } from "../src/pi-runner/spawn";
+import { readJsonLines } from "../src/json-lines";
 
 // Oh My Pi runs one worker daemon per user, and a host started while an
 // earlier test's daemon is still alive attaches to it and gets that test's
@@ -225,11 +226,7 @@ export default function(pi) {
 		};
 		const contexts = () =>
 			existsSync(contextLog)
-				? readFileSync(contextLog, "utf8")
-						.trim()
-						.split("\n")
-						.filter(Boolean)
-						.map((line) => JSON.parse(line))
+				? readJsonLines(contextLog)
 				: [];
 		await run({ rpc, mock, turn, holdNextRead, contexts });
 		isolated();
@@ -264,10 +261,7 @@ export default function(pi) {
 	return {
 		received: mock.requests().map((request) => request.body as Body),
 		proposedImageIds: existsSync(imageChainLog)
-			? readFileSync(imageChainLog, "utf8")
-					.trim()
-					.split("\n")
-					.map((line) => JSON.parse(line))
+			? readJsonLines(imageChainLog)
 			: [],
 		refusals: logs
 			.split("\n")

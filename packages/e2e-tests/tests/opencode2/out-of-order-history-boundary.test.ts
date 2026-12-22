@@ -8,6 +8,7 @@ import { Database } from "../../../plugin/src/shared/sqlite";
 import { RAW_MESSAGE_TYPES } from "../../../plugin/src/v2/store-reader";
 import { inspectHostOpenFiles } from "../../src/host-open-files";
 import { isolation, spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
+import { readJsonLines } from "../../src/json-lines";
 
 // Moving a session or deleting unrelated rows need not hide its summary boundary.
 // An earlier context hook removes the summary's end message from the array handed
@@ -164,7 +165,7 @@ for (const operation of ["session_move", "offline row deletion"] as const) {
                 } finally { db.close(); }
             }
             expect(oversized).toEqual([]);
-            const windows = readFileSync(join(fixture.root, "windows.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+            const windows = readJsonLines(join(fixture.root, "windows.jsonl"));
             expect(windows.some((window) => window.index > 0)).toBe(true);
             recordDatabases(host.pid!, fixture.root);
             console.log(`BOUNDARY operation=${operation} id=${boundary.id} seq=${boundary.seq} first=${before[0]!.id} sizes=${JSON.stringify(sizes)} oversized=${JSON.stringify(oversized)}`);

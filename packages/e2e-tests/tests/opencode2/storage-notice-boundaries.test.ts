@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { OpenCode } from "@opencode/client";
 import {
@@ -24,6 +24,7 @@ import {
 	waitForManagedStorageTurn,
 	waitForStoragePhase,
 } from "./storage-observations.fixture";
+import { readJsonLines } from "../../src/json-lines";
 
 const reply = "An ordinary fixture answer.";
 const refusal = `${STORAGE_NOTICE_PREFIX}This turn was not sent`;
@@ -211,10 +212,7 @@ async function fixture(holdRecovery: boolean) {
 			noticeIdle,
 			dispose,
 			frames: () =>
-				readFileSync(join(host.root, "drafts.jsonl"), "utf8")
-					.trim()
-					.split("\n")
-					.map((line) => JSON.parse(line) as Frame),
+				readJsonLines<Frame>(join(host.root, "drafts.jsonl")),
 			async reopen() {
 				holder.kill();
 				await holder.exited;

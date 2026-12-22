@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
     assertColdRequestRecovery,
@@ -8,6 +8,7 @@ import {
     startColdRequestMock,
 } from "../src/cold-request-overflow-fixture";
 import { createIsolatedEnv, PLUGIN_ENTRY, spawnOpencode } from "../src/opencode-runner/spawn";
+import { readJsonLines } from "../src/json-lines";
 
 let provider: Awaited<ReturnType<typeof startColdRequestMock>>;
 let host: Awaited<ReturnType<typeof spawnOpencode>>;
@@ -88,10 +89,7 @@ test.each(
             hostDb: join(env.dataDir, "opencode", "opencode.db"),
             contextDir: join(env.dataDir, "cortexkit", "magic-context"),
             events: (id) =>
-                readFileSync(events, "utf8")
-                    .split("\n")
-                    .filter((line) => line.includes(id))
-                    .map((line) => JSON.parse(line)),
+                readJsonLines(events).filter((event) => JSON.stringify(event).includes(id)),
             session: {
                 id,
                 send: async (text) => {

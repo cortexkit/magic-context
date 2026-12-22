@@ -1,6 +1,6 @@
 import { openTestDb } from "../../src/test-db";
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
@@ -13,6 +13,7 @@ import {
 	spawnOpencode2,
 	waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
+import { readJsonLines } from "../../src/json-lines";
 
 function decodeCounterObserver() {
 	const root = mkdtempSync(join(tmpdir(), "mc-v2-reader-counter-"));
@@ -38,17 +39,10 @@ export default { id: "bounded-reader-observer", async setup(context) {
 	return {
 		root,
 		frames: () =>
-			readFileSync(trace, "utf8")
-				.trim()
-				.split("\n")
-				.filter(Boolean)
-				.map(
-					(line) =>
-						JSON.parse(line) as {
+			readJsonLines<{
 							sessionID: string;
 							counters: V2StoreReaderDebugCounters;
-						},
-				),
+						}>(trace),
 	};
 }
 

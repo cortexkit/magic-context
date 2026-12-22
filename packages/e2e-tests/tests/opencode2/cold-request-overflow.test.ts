@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import {
@@ -9,6 +9,7 @@ import {
     startColdRequestMock,
 } from "../../src/cold-request-overflow-fixture";
 import { isolation, spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
+import { readJsonLines } from "../../src/json-lines";
 
 let provider: Awaited<ReturnType<typeof startColdRequestMock>>;
 let host: Awaited<ReturnType<typeof spawnOpencode2>>;
@@ -96,10 +97,7 @@ test.each(
             log: fixture.env.MAGIC_CONTEXT_LOG_PATH!,
             provider,
             events: (id) =>
-                readFileSync(events, "utf8")
-                    .split("\n")
-                    .filter((line) => line.includes(id))
-                    .map((line) => JSON.parse(line)),
+                readJsonLines(events).filter((event) => JSON.stringify(event).includes(id)),
             session: await createSession(`Cold request: ${wording}`),
             createOtherSession: () => createSession("Independent session on the same model"),
             switchModel: async (sessionID) => {

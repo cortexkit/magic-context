@@ -1,6 +1,7 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readJsonLines } from "../json-lines";
 
 /**
  * Records the shape of every message part Magic Context hands back to the OpenCode 2 host,
@@ -59,10 +60,7 @@ export default { id: 'mc-outbound-shape-probe', async setup(context) {
 }};`,
     );
     const records = (): OutboundShapeRecord[] =>
-        readFileSync(trace, "utf8")
-            .split("\n")
-            .filter((line) => line.length > 0)
-            .map((line) => JSON.parse(line) as OutboundShapeRecord);
+        readJsonLines<OutboundShapeRecord>(trace);
     return {
         plugin,
         records,

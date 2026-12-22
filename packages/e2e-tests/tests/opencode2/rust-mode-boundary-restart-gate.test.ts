@@ -36,6 +36,7 @@ import {
 	detectRustModePrereqs,
 	HermeticSubcStack,
 } from "../../src/rust-runner/hermetic-subc";
+import { readJsonLines } from "../../src/json-lines";
 
 const prereqs = detectRustModePrereqs();
 const SEEDED_ROWS = Number(process.env.GATE_SEEDED_ROWS ?? 10_000);
@@ -161,19 +162,12 @@ export default { id: "boundary-gate-reader-observer", async setup(context) {
 	return {
 		dir,
 		frames: () =>
-			readFileSync(trace, "utf8")
-				.trim()
-				.split("\n")
-				.filter(Boolean)
-				.map(
-					(line) =>
-						JSON.parse(line) as {
+			readJsonLines<{
 							sessionID: string;
 							at: number;
 							pid: number;
 							counters: V2StoreReaderDebugCounters;
-						},
-				),
+						}>(trace),
 	};
 }
 

@@ -20,6 +20,7 @@ import {
     spawnOpencode2,
     waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
+import { readJsonLines } from "../../src/json-lines";
 
 /**
  * Hidden runs (historian, dreamer) on a real OpenCode 2 host, through the shipped plugin.
@@ -184,10 +185,7 @@ test("hidden runs on OpenCode 2 are removed without touching the user or their h
         const probed = (role: string): ProbedSession[] => {
             const path = join(host.cwd, "native-probe-sessions.jsonl");
             if (!existsSync(path)) return [];
-            return readFileSync(path, "utf8")
-                .split("\n")
-                .filter(Boolean)
-                .map((line) => JSON.parse(line) as ProbedSession)
+            return readJsonLines<ProbedSession>(path)
                 .filter(
                     (entry) =>
                         entry.metadata?.magic_context === "hidden-run" &&

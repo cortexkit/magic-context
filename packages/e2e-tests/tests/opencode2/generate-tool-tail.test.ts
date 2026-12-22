@@ -1,13 +1,7 @@
 import { openTestDb } from "../../src/test-db";
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import {
-	mkdirSync,
-	mkdtempSync,
-	readFileSync,
-	realpathSync,
-	writeFileSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
@@ -19,6 +13,7 @@ import {
 	spawnOpencode2,
 	waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
+import { readJsonLines } from "../../src/json-lines";
 
 function wireField(raw: string, key: string): { bytes: string; end: number } {
 	const marker = `${JSON.stringify(key)}:`;
@@ -153,10 +148,7 @@ test("OpenCode 2 generate replays the last runner wire prefix after an id-less t
 		});
 		await prompt("SEED-QUESTION");
 		const frames = () =>
-			readFileSync(trace, "utf8")
-				.trim()
-				.split("\n")
-				.map((line) => JSON.parse(line));
+			readJsonLines(trace);
 		const start = frames().find((frame) => frame.name === "context").raw
 			.messages[0].id;
 		const db = openTestDb(join(env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"));

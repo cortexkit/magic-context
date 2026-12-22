@@ -9,6 +9,7 @@ import { OpenCode } from "@opencode/client";
 import { TestHarness } from "../../src/harness";
 import { spawnOpencode2, waitForPluginActive } from '../../src/opencode2-runner/spawn';
 import { gaDatabasePath, V2StoreReader } from "../../../plugin/src/v2/store-reader";
+import { readJsonLines } from "../../src/json-lines";
 
 const names = ["applyDeferredCompactionMarker", "reconcileMarkerRepresentation", "setPendingCompactionMarkerState", "updateCompactionMarkerAfterPublication"];
 async function instrument() {
@@ -43,7 +44,7 @@ async function instrument() {
     const markerWorker = await Bun.build({ entrypoints: [join(import.meta.dir, "../../../plugin/src/features/magic-context/compaction-marker-candidates-worker.ts")], outdir: root, naming: "compaction-marker-candidates-worker.js", target: "node", format: "esm", external: ["bun:sqlite", "node:sqlite"] });
     if (!markerWorker.success) throw new Error(markerWorker.logs.join("\n"));
     expect([...found].sort()).toEqual([...names].sort());
-    return { root, calls: (sessionID: string) => readFileSync(trace, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)).filter(call => call.sessionID === sessionID), phases: (sessionId: string) => readFileSync(phaseTrace, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)).filter(row => row.sessionId === sessionId).map(row => row.phase) };
+    return { root, calls: (sessionID: string) => readJsonLines(trace).filter(call => call.sessionID === sessionID), phases: (sessionId: string) => readJsonLines(phaseTrace).filter(row => row.sessionId === sessionId).map(row => row.phase) };
 }
 const usage = { input_tokens: 100, output_tokens: 10 };
 function historian(body: unknown) {

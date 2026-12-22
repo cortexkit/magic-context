@@ -28,6 +28,7 @@ import {
     waitForOpenCode2Observation,
     waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
+import { readJsonLines } from "../../src/json-lines";
 
 function fixture() {
     const base = join(tmpdir(), "magic-context", "issue-592");
@@ -243,10 +244,7 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
         const firstAssistants = await waitForMainReplyPersisted(host, session.id);
         const afterFirst = await index.settled(firstAssistants);
         const frames = () =>
-            readFileSync(trace, "utf8")
-                .trim()
-                .split("\n")
-                .map((line) => JSON.parse(line));
+            readJsonLines(trace);
         const first = frames().filter((frame) => frame.name === "context")[0];
         const start = first.raw.messages[0].id;
         const dbPath = join(f.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db");

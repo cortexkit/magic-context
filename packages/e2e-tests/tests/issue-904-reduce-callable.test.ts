@@ -17,6 +17,7 @@ import { PiTestHarness, type PiTestHarnessOptions } from "../src/pi-harness";
 import { resolvePiHostInvocation } from "../src/pi-runner/spawn";
 import { forEachHost } from "../src/scenario-hosts";
 import { createE2ETempDir } from "../src/temp-dir";
+import { readJsonLines } from "../src/json-lines";
 
 // Issue 904, on real Pi and Oh My Pi hosts. Tag prefixes, the ctx_reduce
 // guidance and the reduce reminders exist only while the session can call
@@ -219,11 +220,7 @@ interface ProbeEvent {
 
 function readEvents(path: string): ProbeEvent[] {
 	if (!existsSync(path)) return [];
-	return readFileSync(path, "utf8")
-		.trim()
-		.split("\n")
-		.filter(Boolean)
-		.map((line) => JSON.parse(line) as ProbeEvent);
+	return readJsonLines<ProbeEvent>(path);
 }
 
 async function setReduceCallable({ h, events }: Run, callable: boolean): Promise<void> {

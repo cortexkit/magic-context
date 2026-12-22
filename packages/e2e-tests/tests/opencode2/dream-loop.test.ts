@@ -19,6 +19,7 @@ import {
 } from "../../src/opencode2-runner/spawn";
 import { providerSystemText } from "../../src/provider-system-text";
 import { writeJsonAtomically } from "../../src/write-json-atomically";
+import { readJsonLines } from "../../src/json-lines";
 
 const hasProbeSystem = (body: Record<string, unknown>, agent: string) =>
 	providerSystemText(body).split("\n").includes(`DREAM_LOOP_${agent}`);
@@ -269,10 +270,7 @@ test("OpenCode 2 tool-loop families execute scoped tools across steps and remove
 		expect(readFileSync(join(host.cwd, "tool-executed"), "utf8")).toBe(
 			beforeDenied,
 		);
-		const frames = readFileSync(join(host.cwd, "hook-steps.jsonl"), "utf8")
-			.trim()
-			.split("\n")
-			.map((line) => JSON.parse(line));
+		const frames = readJsonLines(join(host.cwd, "hook-steps.jsonl"));
 		expect(frames.at(-2).tools).not.toContain("ctx_memory");
 		expect(readFileSync(join(host.cwd, "tool-executed"), "utf8")).toContain(
 			"ctx_memory:curate",

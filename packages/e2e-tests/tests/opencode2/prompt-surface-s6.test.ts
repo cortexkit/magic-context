@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { LIGHT_TOOL_DESCRIPTIONS } from "../../../plugin/src/shared/prompt-surface-runtime";
 import { spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
+import { readJsonLines } from "../../src/json-lines";
 
 const sha = (value: unknown) =>
 	createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -77,11 +78,7 @@ export default { id: "s6-surface", async setup(context) {
 		await turn("pass-1");
 		await turn("pass-2");
 		await turn("pass-3");
-		const frames = readFileSync(trace, "utf8")
-			.trim()
-			.split("\n")
-			.filter(Boolean)
-			.map((line) => JSON.parse(line) as { model: { id: string }; tools: Record<string, { description: string; input: unknown }> });
+		const frames = readJsonLines<{ model: { id: string }; tools: Record<string, { description: string; input: unknown }> }>(trace);
 		const sameModel = frames.filter((frame) => frame.model.id === "mock-model");
 		expect(sameModel.length).toBeGreaterThanOrEqual(3);
 		const hashes = sameModel.slice(0, 3).map((frame) => sha(frame.tools));

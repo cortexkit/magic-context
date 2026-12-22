@@ -8,6 +8,7 @@ import { PiTestHarness } from "../src/pi-harness";
 import { resolvePiHostInvocation } from "../src/pi-runner/spawn";
 import { forEachHost } from "../src/scenario-hosts";
 import { createE2ETempDir } from "../src/temp-dir";
+import { readJsonLines } from "../src/json-lines";
 
 // Issue 948, on real Pi and Oh My Pi hosts. Gemini's stream leaves an empty
 // text block after a function call, so a reply that says something before
@@ -228,10 +229,7 @@ forEachHost(import.meta.url, null, (host) => {
 			const requests = captured.map(({ body }) => body);
 			// What the host handed Magic Context: each finished reply, and the
 			// assistant messages of the session's last context pass.
-			const probed = readFileSync(shapesFile, "utf8")
-				.trim()
-				.split("\n")
-				.map((line) => JSON.parse(line) as { event: string; shapes: string[][] });
+			const probed = readJsonLines<{ event: string; shapes: string[][] }>(shapesFile);
 			const finished = probed
 				.filter((entry) => entry.event === "message_end")
 				.flatMap((entry) => entry.shapes)

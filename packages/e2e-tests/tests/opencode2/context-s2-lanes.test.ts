@@ -1,7 +1,7 @@
 import { openTestDb } from "../../src/test-db";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
@@ -19,6 +19,7 @@ import {
 	V2StoreReader,
 } from "../../../plugin/src/v2/store-reader";
 import { spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
+import { readJsonLines } from "../../src/json-lines";
 
 const sha = (value: unknown) =>
 	createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -70,11 +71,7 @@ export default { id: 's2-observer', async setup(context) {
 	return {
 		plugin,
 		frames: () =>
-			readFileSync(trace, "utf8")
-				.trim()
-				.split("\n")
-				.filter(Boolean)
-				.map((line) => JSON.parse(line)),
+			readJsonLines(trace),
 	};
 }
 

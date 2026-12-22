@@ -19,6 +19,7 @@ import {
 	waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
 import { openTestDb } from "../../src/test-db";
+import { readJsonLines } from "../../src/json-lines";
 
 const probeName = "mc-hidden-run-notifications-probe";
 const model = { providerID: "openai", id: "mock-model" };
@@ -93,11 +94,7 @@ function control(host: Host, directory = host.cwd) {
 		events: (): SessionEvent[] => {
 			const path = file("events");
 			if (!existsSync(path)) return [];
-			// A concurrent append can be in flight; consume only newline-terminated events.
-			return readFileSync(path, "utf8")
-				.split("\n")
-				.slice(0, -1)
-				.map((line) => JSON.parse(line));
+			return readJsonLines(path);
 		},
 	};
 }

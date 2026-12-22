@@ -50,7 +50,7 @@
  */
 
 import { afterAll, beforeAll, expect, it } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PLUGIN_ENTRY } from "../src/opencode-runner/spawn";
 import { createE2ETempDir, cleanupE2ETempDir } from "../src/temp-dir";
@@ -62,6 +62,7 @@ import {
 } from "../src/scenario-hosts";
 import { buildMockHistorianPayload } from "../src/mock-historian";
 import { FOLD_SKIP_REASON } from "../src/rust-scenario-support";
+import { readJsonLines } from "../src/json-lines";
 
 const HISTORIAN_MARKER = "the hippocampus of a long-running coding agent";
 const AUTH_MARKER = "Test provider rejected the API key";
@@ -92,8 +93,7 @@ export default async (ctx) => {
 };`);
     return {
         plugin: [`file://${wrapper}`],
-        events: () => readFileSync(trace, "utf8").split("\n").filter(Boolean)
-            .map((line) => JSON.parse(line) as [string, string]),
+        events: () => readJsonLines<[string, string]>(trace),
     };
 }
 
