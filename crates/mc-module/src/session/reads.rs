@@ -337,11 +337,12 @@ impl Session {
     /// what a view needs to remove them. When a request holds too many, the
     /// runner asks for such a view by a ride, which must be answered at once
     /// and can't read. A chat may never rebuild before that ride: its usage
-    /// is low, or a turn with much signed thinking holds rebuilds back. An
-    /// unanswered ride is expensive: the runner then leaves out only as many
-    /// of the oldest images as it must, and with each new image one more, and
-    /// each time the provider writes everything after them into its cache
-    /// again.
+    /// is low, or a rebuild would cost the model the thinking of its current
+    /// turn, which some providers sign and accept back only unchanged
+    /// ([`Session::signed_thinking_held`]). An unanswered ride is expensive:
+    /// the runner then leaves out only as many of the oldest images as it
+    /// must, and with each new image one more, and each time the provider
+    /// writes everything after them into its cache again.
     pub(super) async fn read_ahead_for_media<C: RunnerClient>(&mut self, client: &C) {
         if !self.index_ready {
             return;
