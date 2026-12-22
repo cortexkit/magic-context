@@ -50,6 +50,51 @@ fn removal_for(id: i64, action: &str, proof: &str) -> Value {
 }
 
 #[tokio::test]
+async fn lab_submit_done_waits_for_a_refused_replacement() {
+    let (fixture, lab) = fixture_with_history(false).await;
+    let original = keep();
+    let replacement = verdict(7, "The note is more specific now.");
+    let last = verdict(2, "Still current.");
+    save(&lab, original.clone()).await.unwrap();
+    let mut invalid = replacement.clone();
+    invalid["checked"] = json!("");
+    let reply = call(&lab, "submit", json!({"verdicts":[last, invalid]}))
+        .await
+        .unwrap();
+    assert_eq!(reply, "recorded 1; 0 of 2 still open; refused: verdicts[1] (id 7): checked must not be blank for keep. Send only the refused verdicts again.");
+    assert_eq!(fixture.output("verdicts.json"), json!([original, last]));
+    assert_eq!(
+        save(&lab, replacement.clone()).await.unwrap(),
+        "recorded 1; 0 of 2 still open\nreplaced: 7\nEvery verdict is recorded. Answer with the single word done."
+    );
+    assert_eq!(fixture.output("verdicts.json"), json!([replacement, last]));
+}
+
+#[tokio::test]
+async fn lab_submit_done_waits_for_last_verdict_confirmation() {
+    let (fixture, lab) = fixture_with_history(true).await;
+    let done = "Every verdict is recorded. Answer with the single word done.";
+    save(&lab, verdict(2, "Still current.")).await.unwrap();
+    let mut removal = removal_for(7, "retire", "record");
+    let challenge = save(&lab, removal.clone()).await.unwrap();
+    assert!(
+        challenge.contains("Memory 7 is unconfirmed."),
+        "{challenge}"
+    );
+    assert!(!challenge.contains(done), "{challenge}");
+    removal["confirmed"] = json!(true);
+    let accepted = save(&lab, removal).await.unwrap();
+    assert!(
+        accepted.contains("0 of 2 still open") && accepted.ends_with(done),
+        "{accepted}"
+    );
+    assert_eq!(
+        fixture.output("verdicts.json")[0]["confirmation"],
+        "confirmed"
+    );
+}
+
+#[tokio::test]
 async fn round10_keep_checked_is_required() {
     let (fixture, lab) = fixture_with_history(false).await;
     let mut missing = verdict(7, "Unsubstantiated");

@@ -210,7 +210,7 @@ pub(super) fn submit(
             .join(", ");
         reply.push_str(&format!("\nreplaced: {ids}"));
     }
-    if missing.is_empty() {
+    if missing.is_empty() && problems.is_empty() && challenges.is_empty() {
         reply.push('\n');
         reply.push_str(SUBMIT_DONE);
     }

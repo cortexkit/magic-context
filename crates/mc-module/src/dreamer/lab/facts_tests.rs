@@ -43,7 +43,7 @@ async fn facts_only_submit_keeps_the_verdict_file_unchanged() {
 }
 
 #[tokio::test]
-async fn facts_refusals_keep_valid_verdicts_and_other_facts() {
+async fn facts_refusals_keep_valid_verdicts_and_other_facts_and_defer_submit_done() {
     let fixture = Fixture::new();
     let lab = submit_lab(&fixture).await;
     let good = verdict(7, "It still holds.");
@@ -61,7 +61,13 @@ async fn facts_refusals_keep_valid_verdicts_and_other_facts() {
     );
     let second = verdict(2, "Also true.");
     assert_eq!(send(&lab, json!({"verdicts":[second],"facts":[refused]})).await.unwrap(),
-        "recorded 1; 0 of 2 still open; facts recorded: 0; refused: facts[0] (Flag): ref must not be blank. Send only the refused facts again.\nEvery verdict is recorded. Answer with the single word done.");
+        "recorded 1; 0 of 2 still open; facts recorded: 0; refused: facts[0] (Flag): ref must not be blank. Send only the refused facts again.");
+    let corrected = fact("Flag", "renamed", "1970-01-01", "def456");
+    assert_eq!(
+        send(&lab, json!({"facts":[corrected]})).await.unwrap(),
+        "recorded 0; 0 of 2 still open; facts recorded: 1\nEvery verdict is recorded. Answer with the single word done."
+    );
+    assert_eq!(fixture.output("facts.json"), json!([sample(), corrected]));
 }
 
 #[tokio::test]

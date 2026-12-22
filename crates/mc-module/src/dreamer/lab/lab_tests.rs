@@ -2408,8 +2408,7 @@ async fn submit_names_only_accepted_replacements_and_keeps_guards() {
     let text = |index: usize| replies[index]["content"][0]["text"].as_str().unwrap();
     assert!(text(0).lines().all(|line| !line.starts_with("replaced:")));
     assert!(text(1).contains("verdicts[0] (id 7): checked must not be blank for keep"));
-    assert!(text(1)
-        .ends_with("\nreplaced: 2\nEvery verdict is recorded. Answer with the single word done."));
+    assert_eq!(text(1).lines().last(), Some("replaced: 2"));
     assert_eq!(text(2), "recorded 2; 0 of 2 still open\nreplaced: 2, 7\nEvery verdict is recorded. Answer with the single word done.");
 }
 

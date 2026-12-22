@@ -787,7 +787,7 @@ fn submit_reply(
     }
     if remaining == 0 {
         lines.push("No memories still need a verdict.".to_owned());
-        if saved_any {
+        if saved_any && refused.is_empty() {
             lines.push(verdicts::SUBMIT_DONE.to_owned());
         }
     } else {
@@ -847,5 +847,31 @@ mod submit_reply_tests {
         assert!(
             !submit_reply(&[], &[], 0, &[json!({"id":9,"error":"not in set"})], 0).contains(done)
         );
+    }
+
+    #[test]
+    fn keeper_submit_done_waits_for_refused_replacement_or_fact() {
+        let done = "Every verdict is recorded. Answer with the single word done.";
+        for (refusal, replacements, facts) in [
+            (
+                json!({"id":1,"error":"checked must not be blank for keep"}),
+                vec![1],
+                0,
+            ),
+            (
+                json!({"fact":"Old name","error":"ref must not be blank"}),
+                vec![],
+                1,
+            ),
+        ] {
+            let reply = submit_reply(&[2], &[], 0, &[refusal], 0);
+            assert!(
+                reply.contains("Refused 1:") && reply.contains("No memories still need a verdict."),
+                "{reply}"
+            );
+            assert!(!reply.contains(done), "{reply}");
+            let settled = submit_reply(&[], &replacements, facts, &[], 0);
+            assert!(settled.ends_with(done), "{settled}");
+        }
     }
 }
