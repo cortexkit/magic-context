@@ -72,7 +72,8 @@ function existingConfigPaths(paths: readonly string[]): string[] {
         .map((path) => ({ path, target: realpathSync(path) }));
     return existing
         .filter(
-            ({ target }, index) => !existing.slice(index + 1).some((later) => later.target === target),
+            ({ target }, index) =>
+                !existing.slice(index + 1).some((later) => later.target === target),
         )
         .map(({ path }) => path);
 }
