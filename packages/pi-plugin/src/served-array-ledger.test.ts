@@ -2,6 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	appendFileSync,
+	existsSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
@@ -13,6 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { piServedLedgerLockDir } from "@magic-context/core/features/magic-context/pi-served-array-files";
 import * as storagePermissions from "@magic-context/core/shared/storage-permissions";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
@@ -20,11 +22,14 @@ import {
 	capturePiServedArray,
 	clearPiServedArraySession,
 	flushPiServedArrayLedger,
+	getPiLastServedDigest,
 	getPiServedArrayBodyPath,
 	getPiServedArrayLedgerPath,
 	getPiServedTagNumbers,
 	getPiServedTagNumbersPath,
 	PI_SERVED_ARRAY_TAIL_MESSAGES,
+	PI_SERVED_DIGEST_MAX_BYTES,
+	PI_SERVED_DIGEST_RETAIN_RECORDS,
 } from "./served-array-ledger";
 
 const temporaryDirectories: string[] = [];
@@ -414,5 +419,142 @@ console.log(JSON.stringify([...getPiServedTagNumbers("restart", ${JSON.stringify
 			}),
 		).toBeUndefined();
 		expect(__test.getDiagnostics().swallowedWriteCount).toBe(1);
+	});
+
+	test("getPiLastServedDigest reads only the tail without parsing earlier records (#1148)", () => {
+		const storageDir = temporaryDirectory();
+		const sessionId = "tail-read-only";
+		const digestPath = getPiServedArrayLedgerPath(sessionId, storageDir);
+		mkdirSync(dirname(digestPath), { recursive: true });
+		const latestSha = "a".repeat(64);
+		const filler = "x".repeat(2048);
+		const lines: string[] = [];
+		// Earlier rows carry corrupt JSON that a full-file scan would fail on;
+		// reading from the tail must return the last valid record without parsing them.
+		for (let i = 1; i <= 40; i++) {
+			lines.push(`{not-valid-json-earlier-row-${i}-${filler}}`);
+		}
+		lines.push(
+			JSON.stringify({
+				version: 1,
+				session_id: sessionId,
+				pass_ts: "2026-12-18T00:00:00.000Z",
+				sequence: 41,
+				message_count: 5,
+				sha256: latestSha,
+				previous_sha256: "b".repeat(64),
+				first_divergence_message_index: 2,
+				block_vector_start: 0,
+				block_vectors: ["user:text(5)"],
+			}),
+		);
+		writeFileSync(digestPath, `${lines.join("\n")}\n`, { mode: 0o600 });
+
+		const parseSpy = spyOn(JSON, "parse");
+		try {
+			expect(getPiLastServedDigest(sessionId, storageDir)).toBe(latestSha);
+			expect(parseSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			parseSpy.mockRestore();
+		}
+	});
+
+	test("digest ledger atomically rewrites to the newest 256 records once it exceeds 1 MiB (#1148)", () => {
+		const storageDir = temporaryDirectory();
+		const sessionId = "oversized-digest-ledger";
+		const digestPath = getPiServedArrayLedgerPath(sessionId, storageDir);
+		mkdirSync(dirname(digestPath), { recursive: true });
+
+		// Pre-populate > 1 MiB with 360 valid records (each ~3.1 KiB so 360 > 1.1 MiB).
+		const vectors = Array.from(
+			{ length: 40 },
+			(_, i) =>
+				`assistant:text(${1000 + i}),toolCall(${500 + i}),thinking(${2000 + i}),toolResult(${1500 + i})`,
+		);
+		const preExisting: string[] = [];
+		for (let seq = 1; seq <= 360; seq++) {
+			const sha = seq.toString(16).padStart(64, "0");
+			preExisting.push(
+				JSON.stringify({
+					version: 1,
+					session_id: sessionId,
+					pass_ts: "2026-12-18T00:00:00.000Z",
+					sequence: seq,
+					message_count: 40,
+					sha256: sha,
+					previous_sha256:
+						seq === 1 ? null : (seq - 1).toString(16).padStart(64, "0"),
+					first_divergence_message_index: seq === 1 ? null : 3,
+					block_vector_start: 0,
+					block_vectors: vectors,
+				}),
+			);
+		}
+		writeFileSync(digestPath, `${preExisting.join("\n")}\n`, { mode: 0o600 });
+		expect(statSync(digestPath).size).toBeGreaterThan(
+			PI_SERVED_DIGEST_MAX_BYTES,
+		);
+
+		const atomicSpy = spyOn(storagePermissions, "writeStorageFileAtomicSync");
+		try {
+			const latest = capturePiServedArray(sessionId, [message(0), message(1)], {
+				storageDir,
+			});
+			flushPiServedArrayLedger();
+
+			const ledgerAtomicCalls = atomicSpy.mock.calls.filter(
+				(call) => call[0] === digestPath,
+			);
+			expect(ledgerAtomicCalls).toHaveLength(1);
+			const remainingLines = readFileSync(digestPath, "utf8")
+				.trim()
+				.split("\n");
+			expect(remainingLines).toHaveLength(PI_SERVED_DIGEST_RETAIN_RECORDS);
+			const parsed = remainingLines.map((line) => JSON.parse(line));
+			// Oldest kept is seq 106 (360 pre-existing + 1 new = 361 total; 361 - 256 + 1 = 106).
+			expect(parsed[0].sequence).toBe(106);
+			expect(parsed[0].first_divergence_message_index).toBe(3);
+			expect(parsed[0].block_vectors).toHaveLength(40);
+			// Newest kept is the just-captured pass.
+			expect(parsed.at(-1).sha256).toBe(latest?.sha256);
+
+			// Clear in-memory cache and confirm tail reader returns the latest digest.
+			clearPiServedArraySession(sessionId);
+			expect(getPiLastServedDigest(sessionId, storageDir)).toBe(latest?.sha256);
+			// No leftover temp files in the digest directory.
+			expect(readdirSync(dirname(digestPath))).toHaveLength(1);
+		} finally {
+			atomicSpy.mockRestore();
+		}
+	});
+
+	test("body capture appends under the shared ledger mutex (#1148)", () => {
+		const storageDir = temporaryDirectory();
+		const sessionId = "body-mutex-capture";
+		const bodyPath = getPiServedArrayBodyPath(sessionId, storageDir);
+		const lockDir = piServedLedgerLockDir(bodyPath);
+		let sawLockDirDuringBodyWrite = false;
+		const originalWrite = storagePermissions.writeStorageFileSync;
+		const writeSpy = spyOn(
+			storagePermissions,
+			"writeStorageFileSync",
+		).mockImplementation((filePath, content, options) => {
+			if (filePath === bodyPath) {
+				sawLockDirDuringBodyWrite = existsSync(lockDir);
+			}
+			return originalWrite(filePath, content, options);
+		});
+		try {
+			capturePiServedArray(sessionId, [message(0)], {
+				storageDir,
+				fullBodyCapture: true,
+			});
+			flushPiServedArrayLedger();
+			expect(sawLockDirDuringBodyWrite).toBe(true);
+			expect(existsSync(bodyPath)).toBe(true);
+			expect(existsSync(lockDir)).toBe(false);
+		} finally {
+			writeSpy.mockRestore();
+		}
 	});
 });

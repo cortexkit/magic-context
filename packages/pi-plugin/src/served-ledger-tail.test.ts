@@ -226,36 +226,45 @@ test("torn delayed digest cannot authorize replay of an older request", async ()
 	});
 });
 
-for (const kind of ["identity", "digest"] as const) {
-	test(`middle ${kind} corruption is a named recoverable refusal even with a committed envelope`, async () => {
-		await fixture(({ db, sessionId }) => {
-			ledger.capturePiServedArray(sessionId, [], { servedTagNumbers: [3] });
-			ledger.flushPiServedArrayLedger();
-			ledger.clearPiServedArraySession(sessionId);
-			publishPiServedNumbers(db, sessionId, [3, 9]);
-			const file =
-				kind === "identity"
-					? ledger.getPiServedTagNumbersPath(sessionId)
-					: ledger.getPiServedArrayLedgerPath(sessionId);
-			const row = readFileSync(file);
-			writeFileSync(
-				file,
-				Buffer.concat([row, Buffer.from("\0invalid\n"), row]),
-			);
-			const read = () =>
-				kind === "identity"
-					? ledger.getPiServedTagNumbers(sessionId, undefined, db)
-					: ledger.getPiLastServedDigest(sessionId);
-			expect(read).toThrow(PiServedEnvelopeUnavailable);
-			expect(read).toThrow("Corrupt Pi served ledger JSON record");
-			try {
-				read();
-			} catch (error) {
-				expect((error as Error).cause).toBeInstanceOf(SyntaxError);
-			}
-		});
+test("middle identity corruption is a named recoverable refusal even with a committed envelope", async () => {
+	await fixture(({ db, sessionId }) => {
+		ledger.capturePiServedArray(sessionId, [], { servedTagNumbers: [3] });
+		ledger.flushPiServedArrayLedger();
+		ledger.clearPiServedArraySession(sessionId);
+		publishPiServedNumbers(db, sessionId, [3, 9]);
+		const file = ledger.getPiServedTagNumbersPath(sessionId);
+		const row = readFileSync(file);
+		writeFileSync(file, Buffer.concat([row, Buffer.from("\0invalid\n"), row]));
+		const read = () => ledger.getPiServedTagNumbers(sessionId, undefined, db);
+		expect(read).toThrow(PiServedEnvelopeUnavailable);
+		expect(read).toThrow("Corrupt Pi served ledger JSON record");
+		try {
+			read();
+		} catch (error) {
+			expect((error as Error).cause).toBeInstanceOf(SyntaxError);
+		}
 	});
-}
+});
+
+test("tail digest corruption is a named recoverable refusal even with a committed envelope", async () => {
+	await fixture(({ db, sessionId }) => {
+		ledger.capturePiServedArray(sessionId, [], { servedTagNumbers: [3] });
+		ledger.flushPiServedArrayLedger();
+		ledger.clearPiServedArraySession(sessionId);
+		publishPiServedNumbers(db, sessionId, [3, 9]);
+		const file = ledger.getPiServedArrayLedgerPath(sessionId);
+		const row = readFileSync(file);
+		writeFileSync(file, Buffer.concat([row, Buffer.from("\0invalid\n")]));
+		const read = () => ledger.getPiLastServedDigest(sessionId);
+		expect(read).toThrow(PiServedEnvelopeUnavailable);
+		expect(read).toThrow("Corrupt Pi served ledger JSON record");
+		try {
+			read();
+		} catch (error) {
+			expect((error as Error).cause).toBeInstanceOf(SyntaxError);
+		}
+	});
+});
 
 test("persistent fallback failure names its cause without busy or resend advice", async () => {
 	await fixture(async ({ turn, notices, failWith, refusals }) => {
@@ -353,6 +362,37 @@ for (const content of ["not a served record\n\0\0\0", "{torn json\n"]) {
 		});
 	});
 }
+
+test("tail digest read refuses when a peer appends a partial newer record after the initial fstat", async () => {
+	await fixture(({ sessionId }) => {
+		ledger.capturePiServedArray(sessionId, [userMessage("first")], {
+			servedTagNumbers: [3],
+		});
+		ledger.flushPiServedArrayLedger();
+		ledger.clearPiServedArraySession(sessionId);
+		const file = ledger.getPiServedArrayLedgerPath(sessionId);
+		const stat = fs.fstatSync;
+		let reached = 0;
+		const racing = spyOn(fs, "fstatSync").mockImplementation((...args) => {
+			const result = stat(...args);
+			// After the first fstatSync snapshot, another process starts appending a
+			// partial (torn, no trailing newline) newer digest record.
+			if (++reached === 1) {
+				appendFileSync(file, '{"version":1,"session_id":"partial');
+			}
+			return result;
+		});
+		try {
+			expect(() => ledger.getPiLastServedDigest(sessionId)).toThrow(
+				"Torn Pi served digest tail; exact-byte replay evidence unavailable",
+			);
+			// Initial fstat + post-read check (detects growth) + re-read fstat + final check.
+			expect(reached).toBe(4);
+		} finally {
+			racing.mockRestore();
+		}
+	});
+});
 
 test("append repair refuses a detected peer size change without removing the peer's bytes", async () => {
 	await fixture(({ sessionId }) => {

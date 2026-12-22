@@ -45,6 +45,7 @@ import {
 } from "../features/magic-context/git-commits";
 import { isUsableProjectIdentity } from "../features/magic-context/memory/project-identity";
 import { pruneMissingProjectIdentities } from "../features/magic-context/memory/project-identity-cache";
+import { sweepPiServedArrayFiles } from "../features/magic-context/pi-served-array-files";
 import {
     drainCommitBacklogForProject,
     drainProjectEmbeddingIdentityMaintenance,
@@ -452,6 +453,7 @@ function persistTickOutcome(db: Database, failure: DreamerTickFailure | null): v
 
 async function runMessageHistoryMaintenance(db: Database): Promise<void> {
     sweepTokenCountSidecars();
+    await sweepPiServedArrayFiles(db);
     const prunedIdentities = await pruneMissingProjectIdentities();
     if (prunedIdentities > 0)
         log(`[magic-context] pruned ${prunedIdentities} missing project identities`);

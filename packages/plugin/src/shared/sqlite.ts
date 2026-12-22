@@ -1170,11 +1170,21 @@ const transformPassScope = new AsyncLocalStorage<
 >();
 const admissionScope = new AsyncLocalStorage<boolean>();
 const backgroundWriterScope = new AsyncLocalStorage<boolean>();
+const nonWaitingBackgroundWriterScope = new AsyncLocalStorage<boolean>();
 
 /** Opt in only a writer that can safely defer its work after a busy acquisition. */
 export function withSqliteBackgroundWriter<T>(operation: () => T): T {
     if (!nativeWaitScope?.getStore()) return backgroundWriterScope.run(true, operation);
     return nativeWaitScope.run(undefined, () => backgroundWriterScope.run(true, operation));
+}
+
+/**
+ * Opt in a background cleanup writer whose `BEGIN IMMEDIATE` must never wait
+ * for a contended SQLite write lock (`busy_timeout = 0`), skipping work when
+ * busy rather than borrowing `SHORT_BUSY_TIMEOUT_MS` (25ms).
+ */
+export function withSqliteNonWaitingBackgroundWriter<T>(operation: () => T): T {
+    return withSqliteBackgroundWriter(() => nonWaitingBackgroundWriterScope.run(true, operation));
 }
 
 /** Only an awaited foreground transform may spend the extra acquisition budget.
@@ -1367,18 +1377,31 @@ function acquireShort(db: Database, acquire: () => unknown, site: string): void 
     const lane: WriterLane =
         owner?.lane ?? (transformPassScope.getStore()?.active ? "foreground" : "background");
     let acquiredAt: number | undefined;
+    let changedTimeout = false;
     try {
         // Async admission retries after yielding, so each of its BEGIN attempts
         // stays short. An ordinary BEGIN inside a transform pass cannot yield;
         // give that single attempt enough time for a brief writer to finish.
         const lease = foregroundWaitLease();
+        // Only callers explicitly opted into nonwaiting background cleanup
+        // (via `withSqliteNonWaitingBackgroundWriter`) get a zero busy_timeout.
+        // Ordinary background writers — even if their connection starts at
+        // `busy_timeout = 0` (e.g. the FTS worker) — keep SHORT_BUSY_TIMEOUT_MS.
+        const baseTimeout = lease
+            ? lease.remainingWaitMs
+            : nonWaitingBackgroundWriterScope.getStore()
+              ? 0
+              : SHORT_BUSY_TIMEOUT_MS;
         const timeout = Math.floor(
             Math.min(
-                lease ? lease.remainingWaitMs : SHORT_BUSY_TIMEOUT_MS,
+                baseTimeout,
                 owner?.remainingMs?.() ?? lease?.guard?.remainingMs() ?? Infinity,
             ),
         );
-        db.exec(`PRAGMA busy_timeout=${timeout}`);
+        if (timeout !== previous) {
+            db.exec(`PRAGMA busy_timeout=${timeout}`);
+            changedTimeout = true;
+        }
         acquire();
         acquiredAt = performance.now();
     } catch (error) {
@@ -1389,7 +1412,7 @@ function acquireShort(db: Database, acquire: () => unknown, site: string): void 
         const attemptMs = (acquiredAt ?? performance.now()) - started;
         const lease = foregroundWaitLease();
         if (lease) lease.remainingWaitMs = Math.max(0, lease.remainingWaitMs - attemptMs);
-        if (previous !== null) db.exec(`PRAGMA busy_timeout=${previous}`);
+        if (changedTimeout && previous !== null) db.exec(`PRAGMA busy_timeout=${previous}`);
         if (acquiredAt !== undefined) {
             // Reported when the transaction ends, together with how long it held
             // the lock (see endWriterTransaction).
