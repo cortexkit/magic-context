@@ -46,8 +46,9 @@ hide_build_folders() { # <rust target>
     export CARGO_ENCODED_RUSTFLAGS="${flags[*]}"
 }
 # aws-lc-sys renames its own C source paths everywhere except on Windows. The
-# crate passes short (8.3) paths to the compiler, and files that those include
-# appear under their long path, so both forms of Cargo's home must go. x64 uses
+# crate passes Windows's short paths (C:\Users\RUNNER~1) to the compiler, and
+# files that those include appear under their long path, so both forms of
+# Cargo's home must go. x64 uses
 # Microsoft's compiler, where -d1trimfile cuts a prefix off; Arm64 uses
 # clang-cl, which knows Clang's option.
 hide_from_c() { # <rust target>
