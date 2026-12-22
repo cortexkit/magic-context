@@ -784,9 +784,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-paths"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57e7ea934b88f1cd195c79fdeb56bda1a4595252a444eba543689fda561ea7a4"
+checksum = "44652b372cd8509552dfe6bbd570dffcc134f018e8bd46853df9fd6db48f2947"
 
 [[package]]
 name = "cortexkit-persona"

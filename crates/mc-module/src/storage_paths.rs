@@ -566,7 +566,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_uses_local_appdata_unless_only_the_roaming_root_exists() {
+    fn windows_uses_local_appdata_unless_only_the_roaming_folder_holds_data() {
         let vars = [
             ("USERPROFILE", r"C:\profile"),
             ("LOCALAPPDATA", r"C:\local"),
@@ -574,12 +574,18 @@ mod tests {
         ];
         for (existing, expected) in [
             (&[][..], r"C:\local\cortexkit\magic-context\mc.db"),
+            // Settings live in the roaming folder too, so the folder alone
+            // is no sign of an older install. Its `run` folder is.
             (
                 &[r"C:\roaming\cortexkit"][..],
+                r"C:\local\cortexkit\magic-context\mc.db",
+            ),
+            (
+                &[r"C:\roaming\cortexkit", r"C:\roaming\cortexkit\run"][..],
                 r"C:\roaming\cortexkit\magic-context\mc.db",
             ),
             (
-                &[r"C:\roaming\cortexkit", r"C:\local\cortexkit"][..],
+                &[r"C:\roaming\cortexkit\run", r"C:\local\cortexkit"][..],
                 r"C:\local\cortexkit\magic-context\mc.db",
             ),
         ] {

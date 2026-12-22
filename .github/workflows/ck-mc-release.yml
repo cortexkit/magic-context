@@ -166,7 +166,7 @@ jobs:
           bash scripts/ck-mc-build.sh test
 
       - name: Generate the third-party notices for this target
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         with:
           manifest-paths: crates/mc-module/Cargo.toml
           # Same target and linker as in ck-mc-build.sh. Zig links parts of its
@@ -253,7 +253,7 @@ jobs:
         if: runner.os != 'macOS'
         run: python scripts/ck-mc-release.py pack "$RELEASE_DIR" target/release-assets "$RELEASE_TARGET"
       - name: Check the third-party notices in the final ZIP
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         with:
           mode: check
           manifest-paths: crates/mc-module/Cargo.toml

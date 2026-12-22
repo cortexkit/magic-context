@@ -45,7 +45,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 iana-time-zone = "0.1.65"
 cortexkit-log = { workspace = true }
 cortexkit-doctor = "=0.4.1"
-cortexkit-paths = "=0.1.2"
+cortexkit-paths = "=0.1.3"
 cortexkit-persona = "=0.3.0"
 tracing = "0.1"
 cortexkit-role-compaction = { workspace = true }
