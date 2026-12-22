@@ -3593,6 +3593,8 @@ const SOURCE_FILE_DATA = [
 "z:diagnostic.ts",
 "z:identity.ts",
 "10:mage-budget.ts",
+"z:kiro-text.ts",
+"13:.ts",
 "z:responses-replay.ts",
 "10:ich-text-row.ts",
 "z:structure.ts",

@@ -143,7 +143,7 @@ export function matchPiKiroText(
 	const nextHidden = (at: number) => hidden.find((entry) => entry.index >= at);
 
 	/** Read `text` from `from` at `at`; a hidden secret stands for a piece of it. */
-	const own = (
+	const matchKiroOwn = (
 		text: string,
 		from: number,
 		at: number,
@@ -175,7 +175,7 @@ export function matchPiKiroText(
 		// The prepared text can hold the same characters itself.
 		if (
 			text.startsWith(token.text, start) &&
-			own(text, start + token.text.length, after, done)
+			matchKiroOwn(text, start + token.text.length, after, done)
 		)
 			return true;
 		const following = nextHidden(after)?.index ?? wire.length;
@@ -188,7 +188,7 @@ export function matchPiKiroText(
 			const bound = token.shared ? undefined : options.secrets.get(token.text);
 			if (bound !== undefined && bound !== piece) continue;
 			if (!token.shared) options.secrets.set(token.text, piece);
-			if (own(text, end, after, done)) return true;
+			if (matchKiroOwn(text, end, after, done)) return true;
 			if (!token.shared && bound === undefined)
 				options.secrets.delete(token.text);
 		}
@@ -199,7 +199,7 @@ export function matchPiKiroText(
 		});
 	};
 
-	const frame = (
+	const matchKiroFrame = (
 		open: string,
 		close: string,
 		at: number,
@@ -218,7 +218,7 @@ export function matchPiKiroText(
 		return false;
 	};
 
-	const read = (node: Node | undefined, from: number): boolean => {
+	const matchKiroNode = (node: Node | undefined, from: number): boolean => {
 		tick();
 		const at = skip(from);
 		if (!node)
@@ -227,25 +227,28 @@ export function matchPiKiroText(
 				fail(at, { kind: "unexplained text", at, length: wire.length - at })
 			);
 		const { token, next } = node;
-		const rest = (end: number) => read(next, end);
-		if ("own" in token) return own(layout(token.own), 0, at, rest);
+		const matchKiroRest = (end: number) => matchKiroNode(next, end);
+		if ("own" in token)
+			return matchKiroOwn(layout(token.own), 0, at, matchKiroRest);
 		if ("any" in token)
-			return token.any.some((option) => read(chain(option, next), at));
+			return token.any.some((option) => matchKiroNode(chain(option, next), at));
 		if ("hostRows" in token)
 			return (
-				rest(at) ||
+				matchKiroRest(at) ||
 				HOST_ROWS.some(({ open, close }) =>
-					frame(open, close, at, (end) => read(node, end)),
+					matchKiroFrame(open, close, at, (end) => matchKiroNode(node, end)),
 				)
 			);
 		if ("literal" in token) {
 			const literal = layout(token.literal);
-			if (wire.startsWith(literal, at)) return rest(at + literal.length);
+			if (wire.startsWith(literal, at))
+				return matchKiroRest(at + literal.length);
 		} else if ("pattern" in token) {
 			token.pattern.lastIndex = at;
 			const match = token.pattern.exec(wire);
-			if (match) return rest(at + match[0].length);
-		} else if (frame(token.open, token.close, at, rest)) return true;
+			if (match) return matchKiroRest(at + match[0].length);
+		} else if (matchKiroFrame(token.open, token.close, at, matchKiroRest))
+			return true;
 		return fail(at, { kind: "missing host row", at, length: 0 });
 	};
 
@@ -259,7 +262,7 @@ export function matchPiKiroText(
 		if (options.hostArea && first < 0) return undefined;
 		const nodes = chain(tokens.slice(first));
 		if (!options.hostArea) {
-			if (read(nodes, 0)) return undefined;
+			if (matchKiroNode(nodes, 0)) return undefined;
 		} else {
 			const token = tokens[first];
 			const anchor =
@@ -268,7 +271,7 @@ export function matchPiKiroText(
 					: layout("literal" in token ? token.literal : anchorOf(token));
 			let at = wire.indexOf(anchor);
 			for (let tried = 0; at >= 0 && tried < MAX_STARTS; tried++) {
-				if (read(nodes, at)) return undefined;
+				if (matchKiroNode(nodes, at)) return undefined;
 				at = wire.indexOf(anchor, at + 1);
 			}
 			if (!failure)
