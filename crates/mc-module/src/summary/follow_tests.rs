@@ -13,6 +13,7 @@ use cortexkit_role_compaction::read::{Entry, Head, ReadPage, ReadRequest, Role, 
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
 use cortexkit_role_llm_runner::run::{states, FinalMessage, RunError, RunResult, RunStatus};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
+use cortexkit_role_llm_runner::send_status::SendStatusRequest;
 use cortexkit_role_routing::report::ReportRequest;
 use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer, SelectRequest};
 use serde_json::json;
@@ -223,6 +224,9 @@ struct Runner {
     /// The usage a run reports, by run id, instead of the usual numbers;
     /// `None` reports none.
     usage_by_run: Mutex<HashMap<String, Option<Value>>>,
+    catalog_result: Mutex<Option<RunResult>>,
+    send_receipt: Mutex<Option<(String, SendReply)>>,
+    receipt_queries: Mutex<Vec<String>>,
     /// Whether the runner declares sampling temperature.
     temperature: Mutex<bool>,
     /// How many times the runner was asked whether it takes a temperature.
@@ -269,6 +273,9 @@ impl Runner {
             retry_end: Mutex::new(End::Completed),
             later_end: Mutex::new(None),
             usage_by_run: Mutex::default(),
+            catalog_result: Mutex::default(),
+            send_receipt: Mutex::default(),
+            receipt_queries: Mutex::default(),
             temperature: Mutex::new(false),
             temperature_reads: Mutex::new(0),
             not_delivered_first: Mutex::new(false),
@@ -441,6 +448,26 @@ impl RunnerClient for Runner {
             None => Err(ClientError::new("run.status unavailable")),
         }
     }
+    async fn child_send_status(
+        &self,
+        _: &Child,
+        request: SendStatusRequest,
+    ) -> Option<Result<SendReply, ClientError>> {
+        let receipt = self.send_receipt.lock().unwrap();
+        let (id, reply) = receipt.as_ref()?;
+        self.receipt_queries
+            .lock()
+            .unwrap()
+            .push(request.send_id.clone());
+        Some(if id == &request.send_id {
+            Ok(reply.clone())
+        } else {
+            Err(ClientError::refused(
+                "unknown_send",
+                "the send was not recorded",
+            ))
+        })
+    }
     async fn child_result(
         &self,
         _: &Child,
@@ -461,6 +488,10 @@ impl RunnerClient for Runner {
                     return Ok(RunResult::new(request.run_id, states::ACTIVE));
                 }
             }
+        }
+        if let Some(result) = self.catalog_result.lock().unwrap().as_ref() {
+            assert_eq!(request.run_id, result.run_id);
+            return Ok(result.clone());
         }
         let index: usize = request.run_id["run-".len()..].parse().unwrap();
         let prompt = self.sends.lock().unwrap()[index - 1]
@@ -2595,6 +2626,88 @@ async fn recheck_not_delivered_resend_is_followed_over_unchanged_store() {
         log.text()
     );
     assert_eq!(runner.sends(), 2, "the follow sends nothing");
+}
+
+#[tokio::test(start_paused = true)]
+async fn catalog_withdrawn_follow_supersedes_proven_non_delivery() {
+    check_catalog_withdrawn_follow(false, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn catalog_withdrawn_follow_reports_paid_usage_once() {
+    check_catalog_withdrawn_follow(true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn catalog_withdrawn_follow_checks_the_send_that_omitted_creation_tools() {
+    check_catalog_withdrawn_follow(false, true).await;
+}
+
+async fn check_catalog_withdrawn_follow(paid: bool, tools_removed: bool) {
+    use run::catalog_withdrawn_tests::vectors;
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    *runner.not_delivered_first.lock().unwrap() = tools_removed;
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    let sends_before = if tools_removed { 2 } else { 1 };
+    assert_eq!(runner.sends(), sends_before);
+    let (child, send_id) = {
+        let sends = runner.sends.lock().unwrap();
+        let (child, send) = sends.last().unwrap();
+        assert_eq!(send.runner_params.get("tools").is_none(), tools_removed);
+        (child.clone(), send.send_id.clone())
+    };
+    assert_eq!(
+        send_id,
+        if tools_removed {
+            format!("{child}:not-delivered:1")
+        } else {
+            child
+        }
+    );
+    let vector = &vectors()["runs"][usize::from(paid)];
+    let mut result: RunResult = serde_json::from_value(vector["result"].clone()).unwrap();
+    result.run_id = format!("run-{sends_before}");
+    if !paid {
+        let mut receipt: SendReply = serde_json::from_value(vector["send_status"].clone()).unwrap();
+        receipt.run_id = Some(result.run_id.clone());
+        *runner.send_receipt.lock().unwrap() = Some((send_id.clone(), receipt));
+    }
+    *runner.catalog_result.lock().unwrap() = Some(result);
+    let request = following(&db, &job).expect("the restarted process follows the persisted run");
+    let capture = crate::test_log::capture();
+    let error = run::run(&runner, Some(&db), &request).await.unwrap_err();
+    let wait = match error {
+        SummaryError::NeverRan(wait) if !paid => wait,
+        SummaryError::PaidThenWait { wait, .. } if paid => wait,
+        error => panic!("expected withdrawal wait, got {error:?}"),
+    };
+    assert_eq!(wait.code, "catalog_withdrawn");
+    assert_eq!(wait.until_ms - wait.at_ms, 60_000);
+    assert_eq!(states_of(&db), ["superseded"]);
+    let log = capture.text();
+    assert!(log.contains("reason=catalog_withdrawn"), "{log}");
+    assert_eq!(runner.sends(), sends_before);
+    assert_eq!(*runner.selects.lock().unwrap(), 1);
+    let reports = runner.bodies("decision-1");
+    assert_eq!(reports.len(), 1);
+    if paid {
+        assert!(runner.receipt_queries.lock().unwrap().is_empty());
+        assert!(matches!(
+            &runner.reports()[..],
+            [(Outcome::Failed, Some(_))]
+        ));
+        assert_eq!(reports[0]["usage"]["input_tokens"], 400);
+        assert_eq!(reports[0]["usage"]["cached_input_tokens"], 16_000);
+        assert_eq!(reports[0]["usage"]["cache_write_tokens"], 1_000);
+        assert_eq!(reports[0]["usage"]["output_tokens"], 220);
+    } else {
+        assert_eq!(*runner.receipt_queries.lock().unwrap(), [send_id]);
+        assert_eq!(runner.reports(), [(Outcome::Cancelled, None)]);
+        assert!(reports[0]["usage"].is_null());
+    }
+    assert!(following(&db, &job).is_none());
 }
 
 /// A follow of an active run reads no capability of the runner, and a stop

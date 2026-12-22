@@ -187,3 +187,24 @@ async fn catalog_withdrawn_run_error_alone_does_not_prove_non_delivery() {
     assert_eq!(client.sends.lock().unwrap().len(), 1);
     assert_eq!(*client.status_ids.lock().unwrap(), ["prompt-id"]);
 }
+
+#[tokio::test]
+async fn catalog_withdrawn_receipt_for_another_run_does_not_prove_non_delivery() {
+    let vectors = vectors();
+    let result: RunResult = serde_json::from_value(vectors["runs"][0]["result"].clone()).unwrap();
+    let receipt: SendReply =
+        serde_json::from_value(vectors["runs"][4]["send_status"].clone()).unwrap();
+    assert_ne!(receipt.run_id.as_deref(), Some(result.run_id.as_str()));
+    let active = SendReply::new(states::ACTIVE).with_run_id(&result.run_id);
+    let mut client = Client::new(vec![active], vec![result]);
+    client.child_send_status_answer = Some(receipt);
+    let mut usage = None;
+    let error = send(&client, &mut usage).await;
+    assert!(
+        matches!(&error, SummaryError::PaidThenWait { wait, .. } if wait.code == "catalog_withdrawn"),
+        "{error:?}"
+    );
+    assert!(usage.is_none());
+    assert_eq!(*client.status_ids.lock().unwrap(), ["prompt-id"]);
+    assert_eq!(client.sends.lock().unwrap().len(), 1);
+}
