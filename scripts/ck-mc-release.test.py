@@ -98,9 +98,13 @@ case "$1" in
 esac
 ''', encoding="utf-8")
         source.chmod(0o755)
+        (self.root / release.NOTICES).write_text("notices\n", encoding="utf-8")
         built = self.root / "built"
         release.pack(self.root, built, "linux-x64")
         archive = built / "ck-mc-linux-x64.zip"
+        with ZipFile(archive) as packed:
+            self.assertEqual(sorted(packed.namelist()), ["THIRD-PARTY-NOTICES.md", "ck-mc"])
+            self.assertEqual(packed.read("THIRD-PARTY-NOTICES.md"), b"notices\n")
         sidecar = archive.with_suffix(".zip.sha256")
         source.unlink()  # The probe can only succeed using the extracted member.
         with self.assertRaisesRegex(ValueError, "--version reported"):
@@ -111,6 +115,21 @@ esac
         self.assertEqual(probe["reports"], REPORT)
         self.assertEqual(probe["fences"], FENCES)
         self.assertTrue(sidecar.is_file())
+
+    def test_pack_and_probe_refuse_an_archive_without_its_notices(self):
+        (self.root / "ck-mc").write_bytes(b"program")
+        with self.assertRaises(FileNotFoundError):
+            release.pack(self.root, self.root / "built", "linux-x64")
+        for notices in (None, b""):
+            with self.subTest(notices=notices):
+                assets = self.root / f"assets-{notices is None}"
+                assets.mkdir()
+                with ZipFile(assets / "ck-mc-linux-x64.zip", "w") as archive:
+                    archive.writestr("ck-mc", b"program")
+                    if notices is not None:
+                        archive.writestr(release.NOTICES, notices)
+                with self.assertRaisesRegex(ValueError, "expected only nonempty ck-mc and THIRD-PARTY-NOTICES.md"):
+                    release.verify_target(assets, "linux-x64", VERSION, SHA)
 
     def probe_records(self):
         built = self.root / "built"
@@ -226,6 +245,7 @@ class WindowsReleaseTests(unittest.TestCase):
         source = self.root / "ck-mc.exe"
         image = pe_fixture(image_arch or arch)
         source.write_bytes(image)
+        (self.root / release.NOTICES).write_text("notices\n", encoding="utf-8")
         release.pack(self.root, self.assets, f"windows-{arch}")
         source.write_bytes(b"not the bytes that were packaged")
         return image
@@ -348,11 +368,13 @@ class WindowsReleaseTests(unittest.TestCase):
         archive = self.assets / "ck-mc-windows-x64.zip"
         with ZipFile(archive, "w") as output:
             output.writestr("ck-mc.exe", pe_fixture("x64"))
+            output.writestr(release.NOTICES, "notices")
             output.writestr("../helper&echo.node", pe_fixture("x64"))
-        with self.assertRaisesRegex(ValueError, "expected only a nonempty ck-mc.exe"):
+        with self.assertRaisesRegex(ValueError, "expected only nonempty ck-mc.exe and THIRD-PARTY-NOTICES.md"):
             self.verify("x64")
         with ZipFile(archive, "w") as output:
             output.writestr("ck-mc.exe", b"MZ invalid")
+            output.writestr(release.NOTICES, "notices")
         with self.assertRaisesRegex(ValueError, "missing PE header"):
             self.verify("x64")
         self.assert_no_probe_records("x64")

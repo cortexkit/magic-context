@@ -1,0 +1,16 @@
+[
+  {
+    "name": "ai-tokenizer (Claude token table)",
+    "version": "1.0.6",
+    "license": "MIT",
+    "source": "https://www.npmjs.com/package/ai-tokenizer/v/1.0.6",
+    "text_file": "ai-tokenizer.txt"
+  },
+  {
+    "name": "Spleen (bitmap font)",
+    "version": "5x8",
+    "license": "BSD-2-Clause",
+    "source": "https://github.com/fcambus/spleen",
+    "text_file": "spleen-font.txt"
+  }
+]

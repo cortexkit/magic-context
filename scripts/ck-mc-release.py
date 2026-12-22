@@ -21,6 +21,7 @@ from check_windows_imports import check_imports, msvc_dumpbin
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 WINDOWS_MACHINES = {"x64": 0x8664, "arm64": 0xAA64}
 BIN = "ck-mc"
+NOTICES = "THIRD-PARTY-NOTICES.md"
 MANIFEST = "release-manifest.json"
 MODULE_PAGE = "module-magic-context.md"
 MODULE_PAGE_CHECKSUM = f"{MODULE_PAGE}.sha256"
@@ -114,9 +115,9 @@ def require_names(actual, expected):
 
 def pack(source, directory, target):
     directory.mkdir(parents=True, exist_ok=True)
-    member = executable_name(target)
     with ZipFile(directory / filename(target), "x", ZIP_DEFLATED) as archive:
-        archive.write(source / member, arcname=member)
+        for member in (executable_name(target), NOTICES):
+            archive.write(source / member, arcname=member)
 
 
 def digest(path):
@@ -166,14 +167,15 @@ def verify_target(directory, target, version, revision):
     path = directory / filename(target)
     with ZipFile(path) as archive, tempfile.TemporaryDirectory() as scratch:
         name = executable_name(target)
-        entries = archive.infolist()
-        if len(entries) != 1 or entries[0].filename != name or not entries[0].file_size:
-            raise ValueError(f"{path}: expected only a nonempty {name} at the ZIP root")
-        mode = entries[0].external_attr >> 16
+        entries = {entry.filename: entry for entry in archive.infolist()}
+        if (sorted(archive.namelist()) != sorted((name, NOTICES))
+                or not all(entry.file_size for entry in entries.values())):
+            raise ValueError(f"{path}: expected only nonempty {name} and {NOTICES} at the ZIP root")
+        mode = entries[name].external_attr >> 16
         if not target.startswith("windows-") and (not stat.S_ISREG(mode) or not mode & stat.S_IXUSR):
             raise ValueError(f"{path}: expected a regular executable")
         program = Path(scratch) / name
-        with archive.open(entries[0]) as source, program.open("xb") as destination:
+        with archive.open(entries[name]) as source, program.open("xb") as destination:
             shutil.copyfileobj(source, destination)
         program.chmod(0o755)
         if target == "darwin-arm64":

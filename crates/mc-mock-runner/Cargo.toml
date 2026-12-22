@@ -2,6 +2,7 @@
 name = "mc-mock-runner"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 publish = false
 description = "Reference llm-runner with mock model providers, used to test a compaction provider end to end."
 

@@ -165,6 +165,15 @@ jobs:
           if [[ "$RELEASE_TARGET" != linux-arm64 ]]; then unset MC_REQUIRE_NATS_SERVER; fi
           bash scripts/ck-mc-build.sh test
 
+      - name: Generate the third-party notices for this target
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          manifest-paths: crates/mc-module/Cargo.toml
+          target: ${{ matrix.host }}
+          features: agent-data,managed-settings,memory-replica
+          program-name: Magic Context
+          output: ${{ env.RELEASE_DIR }}/THIRD-PARTY-NOTICES.md
+
       - name: Import Developer ID certificate
         if: runner.os == 'macOS'
         env:
@@ -239,6 +248,15 @@ jobs:
       - name: Package Linux and Windows ZIPs
         if: runner.os != 'macOS'
         run: python scripts/ck-mc-release.py pack "$RELEASE_DIR" target/release-assets "$RELEASE_TARGET"
+      - name: Check the third-party notices in the final ZIP
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          mode: check
+          manifest-paths: crates/mc-module/Cargo.toml
+          target: ${{ matrix.host }}
+          features: agent-data,managed-settings,memory-replica
+          program-name: Magic Context
+          archive: target/release-assets/ck-mc-${{ matrix.target }}.zip
       - name: Probe the unpacked binary before checksumming the final ZIP
         if: runner.os != 'Windows'
         run: python scripts/ck-mc-release.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"
