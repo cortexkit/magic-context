@@ -106,6 +106,18 @@ const imageBesideResult = () => [
 	assistant([text("Seen.")], 9),
 	user("§5§ go on", 10),
 ];
+/** The host sends or leaves out the quote, depending on version and model. */
+const withQuote = () => [
+	...second(),
+	{
+		role: "custom",
+		customType: "interrupted-thinking",
+		content: "§3§ it was thinking about the parser",
+		display: false,
+		timestamp: 6,
+	},
+	user("§4§ go on", 7),
+];
 /** History entry 4 holds only a tool result, which is an image. */
 const imageInResult = () => [
 	...second(),
@@ -341,6 +353,42 @@ for (const host of kiroHosts) {
 			},
 			(payload) =>
 				expect(history(payload)[4].userInputMessage.content.trim()).toBe(""),
+		);
+		accepts(
+			"a historical image next to an empty text",
+			() => {
+				const messages = imageBesideResult();
+				messages[7] = user([text(""), png], 8);
+				return messages;
+			},
+			(payload) =>
+				expect(history(payload)[4].userInputMessage.content).toBe(IMAGE_FILLER),
+		);
+		accepts("a message whose content is a plain string", () => [
+			...second(),
+			{ ...user("", 6), content: "§3§ and this" },
+		]);
+		accepts(
+			"an answer that is only the model's own thinking",
+			() => [
+				...second(),
+				assistant([{ type: "thinking", thinking: "hm" }], 6),
+				user("§4§ go on", 7),
+			],
+			(payload) => expect(history(payload)).toHaveLength(2),
+		);
+		accepts(
+			"a quote of interrupted thinking the host leaves out for Claude",
+			withQuote,
+			(payload) =>
+				expect(current(payload).content).not.toContain("thinking about"),
+		);
+		accepts(
+			"a quote of interrupted thinking the host sends to another model",
+			withQuote,
+			(payload) => expect(current(payload).content).toContain("thinking about"),
+			undefined,
+			{ ...kiroModel, id: "deepseek-3.2" },
 		);
 		accepts(
 			"video previews and audio in a message and in a tool result",
@@ -846,6 +894,77 @@ for (const host of kiroHosts) {
 			"comparison=images; Kiro images: expected=0 actual=1",
 		);
 		refuses(
+			"a lost last message, for which the converter writes its filler",
+			() => [...second(), assistant([text("Done.")], 6), user("§4§ go", 7)],
+			{
+				messages: (messages) => messages.slice(0, -1),
+				payload: (payload) =>
+					expect(current(payload).content).toBe(CONTINUATION),
+			},
+			"comparison=content; Kiro user text: missing prepared text",
+		);
+		refuses(
+			"a lost message beside one the host may leave out",
+			withQuote,
+			{ messages: (messages) => messages.filter((m) => m.timestamp !== 5) },
+			"comparison=content; Kiro user text: missing prepared text",
+		);
+		const notice = user("<system-notice>\nan intruder\n</system-notice>", 6);
+		for (const [name, message] of [
+			["a user message", { ...user("§4§ go on", 7), attribution: "user" }],
+			[
+				"a custom message",
+				{
+					role: "custom",
+					customType: "job-done",
+					content: "Job 3 finished.",
+					display: true,
+					timestamp: 7,
+				},
+			],
+		] as const)
+			refuses(
+				`a foreign notice in front of ${name}`,
+				() => [...second(), message],
+				{
+					messages: (messages) => [
+						...messages.slice(0, -1),
+						notice,
+						...messages.slice(-1),
+					],
+				},
+				"comparison=content; Kiro user text: unexplained text",
+			);
+		refuses(
+			"a changed exit code of a shell row",
+			() => [...second(), shell(6, { exitCode: 3 })],
+			{
+				payload: (payload) => {
+					const before = current(payload).content;
+					current(payload).content = before.replace(/code 3/, "code 0");
+					expect(current(payload).content).not.toBe(before);
+				},
+			},
+			"comparison=content; Kiro user text: missing host row",
+		);
+		refuses(
+			"a text with so many hidden secrets that the search ends",
+			() => [...second(), user(`§3§ ${"a".repeat(3000)}`, 6)],
+			{
+				payload: (payload) => {
+					const tokens = Array.from(
+						{ length: 12 },
+						(_, n) => `$$SECRET${n}$$a`,
+					);
+					current(payload).content = current(payload).content.replace(
+						/a{3000}/,
+						() => `${tokens.join("")}b`,
+					);
+				},
+			},
+			"comparison=content; Kiro user text: search limit",
+		);
+		refuses(
 			"an image that disappeared without a note",
 			() => [...second(), user([text("§3§ look"), png], 6)],
 			{
@@ -1030,6 +1149,57 @@ for (const host of kiroHosts) {
 					];
 				},
 				"history[2].userInputMessage has an unknown field",
+			],
+			[
+				"tools in a history entry",
+				(payload: KiroPayload) => {
+					history(payload)[2].userInputMessage.userInputMessageContext = {
+						tools: [],
+					};
+				},
+				"history[2].userInputMessage.userInputMessageContext has an unknown field",
+			],
+			[
+				"an unknown trigger",
+				(payload: KiroPayload) => {
+					(payload.conversationState as Message).chatTriggerType = "INTRUDER";
+				},
+				"chatTriggerType has an unknown value",
+			],
+			[
+				"a request without its task type",
+				(payload: KiroPayload) => {
+					delete (payload.conversationState as Message).agentTaskType;
+				},
+				"conversationState has no agentTaskType",
+			],
+			[
+				"a tool result whose text is not text",
+				(payload: KiroPayload) => {
+					current(
+						payload,
+					).userInputMessageContext.toolResults[0].content[0].text = {
+						intruder: 1,
+					};
+				},
+				"toolResults[0].content[0].text is not text",
+			],
+			[
+				"tool results that are not a list",
+				(payload: KiroPayload) => {
+					history(payload)[2].userInputMessage.userInputMessageContext = {
+						toolResults: { intruder: 1 },
+					};
+				},
+				"history[2].userInputMessage.toolResults is not a list",
+			],
+			[
+				"a call whose input is not an object",
+				(payload: KiroPayload) => {
+					history(payload)[3].assistantResponseMessage.toolUses[0].input =
+						"an intruder";
+				},
+				"history[3].assistantResponseMessage.toolUses[0].input is no object",
 			],
 		] as const)
 			refuses(
