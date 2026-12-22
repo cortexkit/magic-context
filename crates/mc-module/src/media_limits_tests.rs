@@ -562,28 +562,35 @@ fn emptied(view: &View) -> usize {
 async fn a_chat_that_never_rebuilt_answers_its_first_media_ride_with_a_batch() {
     let all = screenshots(9);
     let (mut session, client, settings) = session_with(Some(eight_large()), all[..4].to_vec());
-    *client.entries.lock().unwrap() = all.clone();
     let mut seq = 0;
-    // A notice leaves out entries that are too large, and the transcript read
-    // that fetches them counts here too.
+    let text_reads = |client: &Client| {
+        let reads = client.reads.lock().unwrap();
+        reads
+            .iter()
+            .filter(|read| matches!(read.select, Select::Mids { .. }))
+            .count()
+    };
+    // A notice can leave out entries that are too large (`omitted`).
     for (new, omitted, reads) in [
         (4, false, 0),
         (5, false, 1),
         (6, false, 2),
-        (7, true, 4),
-        (8, false, 5),
+        (7, true, 3),
+        (8, false, 4),
     ] {
         seq += 1;
+        *client.entries.lock().unwrap() = all[..=new].to_vec();
         let entry = all[new].clone();
         let mut report = notice(&session, seq, None);
         report.newest = Some(cursor(&entry));
         report.entries = if omitted { vec![] } else { vec![entry] };
         session.notice(&client, &settings, report).await;
-        assert_eq!(client.reads.lock().unwrap().len(), reads, "result {new}");
+        assert_eq!(text_reads(&client), reads, "result {new}");
     }
     assert!(client.offered.lock().unwrap().is_empty(), "nothing rebuilt");
 
     // A quiet notice and one without media read nothing more.
+    *client.entries.lock().unwrap() = all;
     for entries in [vec![], vec![answer(10)]] {
         seq += 1;
         let mut report = notice(&session, seq, session.index.cursor());
@@ -593,7 +600,7 @@ async fn a_chat_that_never_rebuilt_answers_its_first_media_ride_with_a_batch() {
         report.entries = entries;
         session.notice(&client, &settings, report).await;
     }
-    assert_eq!(client.reads.lock().unwrap().len(), 5);
+    assert_eq!(text_reads(&client), 4);
 
     let ask = media_ride(
         &session,
@@ -619,6 +626,30 @@ async fn setup_reads_the_texts_a_media_ride_may_need() {
             .await;
         assert_eq!(!session.image_outputs.is_empty(), reads, "{count} images");
     }
+}
+
+/// Documents count toward the same limit, so their results are read ahead,
+/// too. A rebuild without a limit removes only images.
+#[tokio::test]
+async fn documents_a_tool_returned_are_read_ahead_and_leave_with_the_batch() {
+    let mut entries: Vec<_> = (1..=4)
+        .map(|at| {
+            let file = FileMedia::inline("application/pdf", Some(10_000));
+            tool_result(at, "fetch", "page text", vec![file])
+        })
+        .collect();
+    entries.push(answer(5));
+    let limits = MediaLimits::new().with_count(MediaCount::new(4, None));
+    let (mut session, client, settings) = session_with(Some(limits), entries);
+    let mut report = notice(&session, 1, session.index.cursor());
+    report.entries = session.index.entries()[3..].to_vec();
+    session.notice(&client, &settings, report).await;
+    let ask = media_ride(
+        &session,
+        vec![MediaOver::new(MediaLimit::Count, Some(4), Some(5))],
+    );
+    let view = session.ride(&settings, &ask).expect("a batch");
+    assert_eq!(emptied(&view), 3);
 }
 
 /// A ride that names a limit the runner never stated finds no text the first
