@@ -109,6 +109,8 @@ interface Operation {
 		anchorIndex: number;
 		entryIds: readonly string[];
 		messages: readonly LkgInputSnapshot[];
+		/** Messages before this index are compared by key and entry ID only. */
+		contentFrom: number;
 	};
 	// Byte identity of the first admitted full request of the latest pass, and
 	// of its first admitted chained continuation. Provider retries must repeat
@@ -282,59 +284,131 @@ function messageSnapshots(messages: unknown[]): LkgInputSnapshot[] | undefined {
 	return snapshots.length ? snapshots : undefined;
 }
 
+type BranchEntry = ReturnType<
+	ExtensionContext["sessionManager"]["getBranch"]
+>[number];
+
+/**
+ * The branch entries that become request messages, and the index of the first
+ * one the newest compaction keeps. The host sends nothing before that index,
+ * and Oh My Pi moves the bodies of those messages to disk: reading one loads it
+ * into memory for good, and the next compaction serializes it again. On a
+ * session of hundreds of megabytes that froze the process for seconds, so
+ * messages before `contentFrom` are compared without their bodies. A branch
+ * without a compaction, or whose kept entry is missing, has no such part.
+ */
+function readBranchMessages(ctx: ExtensionContext): {
+	entries: BranchEntry[];
+	contentFrom: number;
+} {
+	const branch = ctx.sessionManager.getBranch();
+	let keptIndex = 0;
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+		if (entry?.type !== "compaction") continue;
+		const kept = branch.findIndex(({ id }) => id === entry.firstKeptEntryId);
+		keptIndex = kept < 0 ? 0 : Math.min(kept, index);
+		break;
+	}
+	const entries: BranchEntry[] = [];
+	let contentFrom = 0;
+	branch.forEach((entry, index) => {
+		if (entry.type !== "message" && entry.type !== "custom_message") return;
+		entries.push(entry);
+		if (index < keptIndex) contentFrom = entries.length;
+	});
+	return { entries, contentFrom };
+}
+
+/**
+ * The context message a branch entry becomes, or undefined when it has none.
+ * Before `contentFrom` only its key is right: its content is never touched.
+ */
+function branchEntryMessage(
+	entry: BranchEntry,
+	index: number,
+	contentFrom: number,
+): unknown {
+	if (entry.type === "message") return entry.message;
+	if (entry.type !== "custom_message") return undefined;
+	// Oh My Pi restores custom entries as role/content/timestamp plus metadata.
+	// Compare their typed field values with the messages captured before
+	// context rewriting; dropping custom entries would hide changed history.
+	const attribution = (entry as { attribution?: unknown }).attribution;
+	const timestamp = new Date(entry.timestamp).getTime();
+	if (
+		!Number.isFinite(timestamp) ||
+		!entry.customType ||
+		(attribution !== undefined &&
+			attribution !== "agent" &&
+			attribution !== "user")
+	)
+		return undefined;
+	if (index < contentFrom) return { role: "custom", timestamp };
+	if (typeof entry.content !== "string" && !Array.isArray(entry.content))
+		return undefined;
+	return {
+		role: "custom",
+		customType: entry.customType,
+		content: entry.content,
+		display: entry.display,
+		details: entry.details,
+		attribution,
+		timestamp,
+	};
+}
+
+/**
+ * Whether `messages` starts `expected`: every key matches, and from
+ * `contentFrom` on the content too. Keys are checked first, so a different
+ * message is found before any body is read.
+ */
+function startsWithMessages(
+	expected: readonly LkgInputSnapshot[],
+	messages: readonly unknown[],
+	contentFrom: number,
+): boolean {
+	if (messages.length > expected.length) return false;
+	for (let index = 0; index < messages.length; index++) {
+		const key = messageKey(messages[index]);
+		if (!key || key !== expected[index]?.id) return false;
+	}
+	const compared = messages.slice(contentFrom);
+	if (!compared.length) return true;
+	const snapshots = messageSnapshots(compared);
+	return (
+		!!snapshots &&
+		exactReusablePrefix(snapshots, expected.slice(contentFrom)) ===
+			snapshots.length
+	);
+}
+
+/** Where a pass's input sits on the branch, if the branch starts that input. */
 function inputBranch(
 	ctx: ExtensionContext,
-	inputs?: readonly LkgInputSnapshot[],
+	inputs: readonly LkgInputSnapshot[],
 ): Operation["inputBranch"] {
 	try {
-		const branch = ctx.sessionManager.getBranch();
-		const entries = branch.filter(
-			(entry) => entry.type === "message" || entry.type === "custom_message",
-		);
+		const { entries, contentFrom } = readBranchMessages(ctx);
 		const anchorId = entries.at(-1)?.id;
-		const native = messageSnapshots(
-			entries.map((entry) => {
-				if (entry.type === "message") return entry.message;
-				// Oh My Pi restores custom entries as role/content/timestamp plus metadata.
-				// Compare their typed field values with the messages captured before
-				// context rewriting; dropping custom entries would hide changed history.
-				const attribution = (entry as { attribution?: unknown }).attribution;
-				const timestamp = new Date(entry.timestamp).getTime();
-				if (
-					!Number.isFinite(timestamp) ||
-					!entry.customType ||
-					(typeof entry.content !== "string" &&
-						!Array.isArray(entry.content)) ||
-					(attribution !== undefined &&
-						attribution !== "agent" &&
-						attribution !== "user")
-				)
-					return undefined;
-				return {
-					role: "custom",
-					customType: entry.customType,
-					content: entry.content,
-					display: entry.display,
-					details: entry.details,
-					attribution,
-					timestamp,
-				};
-			}),
-		);
-		inputs ??= native;
 		if (
 			!anchorId ||
-			!native ||
-			!inputs ||
-			native.length > inputs.length ||
-			exactReusablePrefix(native, inputs) !== native.length
+			entries.length > inputs.length ||
+			!startsWithMessages(
+				inputs,
+				entries.map((entry, index) =>
+					branchEntryMessage(entry, index, contentFrom),
+				),
+				contentFrom,
+			)
 		)
 			return undefined;
 		return {
 			anchorId,
-			anchorIndex: native.length - 1,
+			anchorIndex: entries.length - 1,
 			entryIds: entries.map((entry) => entry.id),
 			messages: inputs,
+			contentFrom,
 		};
 	} catch {
 		return undefined;
@@ -348,23 +422,20 @@ function inputBranch(
  */
 function endsWithFailedAttempt(
 	input: readonly LkgInputSnapshot[],
-	messages: unknown[],
-	ended: readonly LkgInputSnapshot[],
+	messages: readonly unknown[],
+	contentFrom: number,
 ): boolean {
-	if (
-		ended.length !== input.length + 1 ||
-		exactReusablePrefix(input, ended) !== input.length
-	)
-		return false;
+	if (messages.length !== input.length + 1) return false;
 	const last = messages.at(-1) as
 		| { role?: unknown; stopReason?: unknown }
 		| undefined;
-	const lastKey = ended.at(-1)?.id;
+	const lastKey = messageKey(last);
 	return (
 		last?.role === "assistant" &&
 		(last.stopReason === "error" || last.stopReason === "aborted") &&
 		!!lastKey &&
-		!input.some((message) => message.id === lastKey)
+		!input.some((message) => message.id === lastKey) &&
+		startsWithMessages(input, messages.slice(0, -1), contentFrom)
 	);
 }
 
@@ -396,22 +467,35 @@ function dispatchedEndBelongsToEarlierRun(
 		// input intact while a cancelled provider callback is still unwinding.
 		// Being busy does not prove identity; the entry ID and content must match.
 		if (ctx.isIdle() !== false) return false;
-		const current = inputBranch(ctx);
 		const prepared = operation.inputBranch;
-		if (
-			!current ||
-			current.entryIds[prepared.anchorIndex] !== prepared.anchorId ||
-			current.messages.length !== prepared.messages.length ||
-			exactReusablePrefix(current.messages, prepared.messages) !==
-				prepared.messages.length
-		)
-			return false;
+		const { entries, contentFrom } = readBranchMessages(ctx);
+		// A compaction since the pass was prepared can only move this forward. An
+		// entry the pass had no ID for is always compared by content.
+		const comparedFrom = Math.min(
+			Math.max(contentFrom, prepared.contentFrom),
+			prepared.entryIds.length,
+		);
 		const end = event as { messages?: unknown; willContinue?: unknown };
 		const messages = end?.messages;
-		const ended = Array.isArray(messages)
-			? messageSnapshots(messages)
-			: undefined;
-		if (!ended || !Array.isArray(messages)) return false;
+		if (
+			!Array.isArray(messages) ||
+			!messages.length ||
+			entries.length !== prepared.messages.length ||
+			entries[prepared.anchorIndex]?.id !== prepared.anchorId ||
+			// Without their content, older messages are the same only when the
+			// branch still holds the same entries.
+			prepared.entryIds.some(
+				(id, index) => index < comparedFrom && entries[index]?.id !== id,
+			) ||
+			!startsWithMessages(
+				prepared.messages,
+				entries.map((entry, index) =>
+					branchEntryMessage(entry, index, comparedFrom),
+				),
+				comparedFrom,
+			)
+		)
+			return false;
 		// The end of a failed attempt that Oh My Pi retries. Since Oh My Pi
 		// 18.18.2 an extension receives agent_start and agent_end in order, but
 		// context and before_provider_request at once. A slow handler can then
@@ -432,7 +516,7 @@ function dispatchedEndBelongsToEarlierRun(
 		// `willContinue` and still ends the operation.
 		if (
 			end.willContinue === true &&
-			endsWithFailedAttempt(prepared.messages, messages, ended)
+			endsWithFailedAttempt(prepared.messages, messages, comparedFrom)
 		)
 			return true;
 		if (!startOutstanding) return false;
@@ -445,9 +529,9 @@ function dispatchedEndBelongsToEarlierRun(
 		// its continuation; that preface entry ID proves the newer input stayed
 		// on the same branch while the final continuation entry arrived.
 		return (
-			ended.length <= prepared.anchorIndex &&
-			ended.length < prepared.messages.length &&
-			exactReusablePrefix(prepared.messages, ended) === ended.length
+			messages.length <= prepared.anchorIndex &&
+			messages.length < prepared.messages.length &&
+			startsWithMessages(prepared.messages, messages, comparedFrom)
 		);
 	} catch {
 		return false;

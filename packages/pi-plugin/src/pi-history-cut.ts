@@ -61,12 +61,14 @@ export interface PiCutMessage {
  * message up to and including the boundary except Pi system entries, the halves
  * of tool calls split by it, and not the prompt keptPromptIndex keeps.
  *
- * The sweep repeats in both directions across Pi's split tool-call shape. It is
- * scoped by the owning assistant message index, not by bare callId: Pi may reuse
- * callIds across turns, and a global callId match can delete a valid kept-tail
- * pair from a later turn. Pair ownership is inferred from the nearest assistant
- * carrying that callId (backward first, then forward for legacy shapes where a
- * result precedes its call).
+ * Both halves of a split call go, whichever side of the boundary each is on: a
+ * removed call takes its results, and a removed result takes its call, which
+ * takes that call's other results. Ownership is scoped by the owning assistant
+ * message index, not by bare callId: Pi may reuse callIds across turns, and a
+ * global callId match can delete a valid kept-tail pair from a later turn. Pair
+ * ownership is inferred from the nearest assistant carrying that callId
+ * (backward first, then forward for legacy shapes where a result precedes its
+ * call).
  *
  * `promptReachesBoundary` applies when the boundary was placed by branch
  * position rather than found among the messages (see keptPromptIndex).
@@ -81,65 +83,45 @@ export function planPiHistoryCut(
 		if (!isPiSystemEntry(messages[i])) remove.add(i);
 	}
 
-	let changed = true;
-	while (changed) {
-		changed = false;
-		const removedCallKeys = new Set<string>();
-		const removedResultKeys = new Set<string>();
-
-		for (const index of remove) {
-			const msg = messages[index] as PiCutMessage | undefined;
-			if (!msg) continue;
-			if (msg.role === "assistant") {
-				for (const callId of getPiToolCallIds(msg)) {
-					removedCallKeys.add(toolPairKey(callId, index));
-				}
-			} else if (msg.role === "toolResult") {
-				const callId = getPiToolResultCallId(msg);
-				const ownerIndex = callId
-					? findToolResultOwnerAssistantIndex(messages, index, callId)
-					: null;
-				if (callId && ownerIndex !== null) {
-					removedResultKeys.add(toolPairKey(callId, ownerIndex));
-				}
-			}
-		}
-
-		for (let i = 0; i < messages.length; i++) {
-			if (remove.has(i)) continue;
-			const msg = messages[i] as PiCutMessage | undefined;
-			if (!msg) continue;
-			if (msg.role === "toolResult") {
-				const callId = getPiToolResultCallId(msg);
-				const ownerIndex = callId
-					? findToolResultOwnerAssistantIndex(messages, i, callId)
-					: null;
-				if (
-					callId &&
-					ownerIndex !== null &&
-					removedCallKeys.has(toolPairKey(callId, ownerIndex))
-				) {
-					remove.add(i);
-					changed = true;
-				}
-				continue;
-			}
-			if (msg.role === "assistant") {
-				const callIds = getPiToolCallIds(msg);
-				if (
-					callIds.some((callId) =>
-						removedResultKeys.has(toolPairKey(callId, i)),
-					)
-				) {
-					remove.add(i);
-					changed = true;
-				}
-			}
-		}
+	// Every assistant up to the boundary is removed, so only pairs with one half
+	// after it are open. Reading a message's content can be expensive (Oh My Pi
+	// keeps old bodies on disk and loads one for good when it is read), so older
+	// calls are read only to place those pairs.
+	const removedResultIndex = new Map<string, number>();
+	for (const index of remove) {
+		const msg = messages[index] as PiCutMessage | undefined;
+		const callId = msg?.role === "toolResult" && getPiToolResultCallId(msg);
+		if (callId && !removedResultIndex.has(callId))
+			removedResultIndex.set(callId, index);
 	}
-	// The kept prompt is a user message, which the sweep never removes, so taking
-	// it out of the cut afterwards leaves the tool pairs as the sweep settled them.
-	// It is chosen from what remains after the cut, so a call the sweep removes
+	// A result up to the boundary belongs to a call after it only when no message
+	// before the result made that call. If that holds for any result with a call
+	// id, it holds for the first one, so only the first needs a lookup.
+	const keptCallIds = new Set<string>();
+	for (let i = cutoffIndex + 1; i < messages.length; i++) {
+		const msg = messages[i] as PiCutMessage | undefined;
+		if (msg?.role !== "assistant") continue;
+		for (const callId of getPiToolCallIds(msg)) keptCallIds.add(callId);
+	}
+	for (const callId of keptCallIds) {
+		const index = removedResultIndex.get(callId);
+		const ownerIndex =
+			index === undefined
+				? null
+				: findToolResultOwnerAssistantIndex(messages, index, callId);
+		if (ownerIndex !== null) remove.add(ownerIndex);
+	}
+	for (let i = cutoffIndex + 1; i < messages.length; i++) {
+		const msg = messages[i] as PiCutMessage | undefined;
+		const callId = msg?.role === "toolResult" && getPiToolResultCallId(msg);
+		const ownerIndex = callId
+			? findToolResultOwnerAssistantIndex(messages, i, callId)
+			: null;
+		if (ownerIndex !== null && remove.has(ownerIndex)) remove.add(i);
+	}
+	// The kept prompt is a user message, which tool pairing never removes, so taking
+	// it out of the cut afterwards leaves the tool pairs as settled above.
+	// It is chosen from what remains after the cut, so a call removed above
 	// after the boundary does not count as the turn going on.
 	const keptPrompt = keptPromptIndex(
 		messages,
@@ -273,10 +255,6 @@ function keptPromptIndex(
 	}
 	if (promptReachesBoundary && !promptReachesBoundary(promptIndex)) return -1;
 	return promptIndex;
-}
-
-function toolPairKey(callId: string, assistantIndex: number): string {
-	return `${callId}\0${assistantIndex}`;
 }
 
 function findToolResultOwnerAssistantIndex(

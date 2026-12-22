@@ -6,7 +6,7 @@ import {
 	readPiHistoryRetirement,
 } from "./pi-history-retirement";
 import {
-	convertEntriesToRawMessages,
+	outlineEntriesAsRawMessages,
 	SYNTH_USER_ID_PREFIX,
 } from "./read-session-pi";
 
@@ -132,7 +132,7 @@ export function repairPiHistoryBoundary(
 	}
 	if (leaf !== parent) return;
 	const targetOnBranch = (endIds: readonly string[]): string | null => {
-		const raw = convertEntriesToRawMessages(entries);
+		const raw = outlineEntriesAsRawMessages(entries);
 		const ordinalByEntry = new Map(
 			raw.map((message, index) => [realId(message.id), index]),
 		);

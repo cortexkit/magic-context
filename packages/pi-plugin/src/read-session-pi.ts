@@ -77,6 +77,7 @@
 
 import { createHash } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { RawMessageOutline } from "@magic-context/core/hooks/magic-context/read-session-chunk";
 import type { RawMessage } from "@magic-context/core/hooks/magic-context/read-session-raw";
 import { stableStringify } from "@magic-context/core/shared/stable-json";
 
@@ -299,6 +300,28 @@ export function readPiSessionMessages(
 	return readPiSessionSnapshot(ctx, ordinalOffset).rawMessages;
 }
 
+/** readPiSessionMessages for callers that need only ordinals, ids and roles. */
+export function readPiSessionMessageOutline(
+	ctx: ExtensionContext,
+	ordinalOffset: PiOrdinalOffsetSource = 0,
+): RawMessageOutline[] {
+	const sessionManager = ctx.sessionManager as
+		| { getBranch?: () => unknown[] }
+		| undefined;
+	if (typeof sessionManager?.getBranch !== "function") return [];
+	try {
+		const entries = sessionManager.getBranch();
+		return Array.isArray(entries)
+			? outlineEntriesAsRawMessages(
+					entries,
+					resolveOrdinalOffset(ordinalOffset, entries),
+				)
+			: [];
+	} catch {
+		return [];
+	}
+}
+
 export function readPiSessionMessagePage(
 	ctx: ExtensionContext,
 	afterOrdinal: number,
@@ -488,19 +511,36 @@ export function isUnreachablePiOrdinalSlot(message: RawMessage): boolean {
 const READ_ENTRY = Symbol("read Pi entry");
 const END_ENTRIES = Symbol("end Pi entries");
 
+export function iterateEntriesToRawMessageRange(
+	entries: Iterable<unknown>,
+	afterOrdinal: number,
+	limit: number,
+	finalWatermark: number,
+	ordinalOffset?: number,
+): Generator<RawMessage>;
+export function iterateEntriesToRawMessageRange(
+	entries: Iterable<unknown>,
+	afterOrdinal: number,
+	limit: number,
+	finalWatermark: number,
+	ordinalOffset: number,
+	form: "outline",
+): Generator<RawMessageOutline>;
 export function* iterateEntriesToRawMessageRange(
 	entries: Iterable<unknown>,
 	afterOrdinal: number,
 	limit: number,
 	finalWatermark: number,
 	ordinalOffset = 0,
-): Generator<RawMessage> {
+	form: "message" | "outline" = "message",
+): Generator<RawMessage | RawMessageOutline> {
 	const input = entries[Symbol.iterator]();
 	const converter = convertEntryStream(
 		afterOrdinal,
 		limit,
 		finalWatermark,
 		ordinalOffset,
+		form === "message",
 	);
 	let next: unknown;
 	try {
@@ -546,6 +586,7 @@ function* convertEntryStream(
 	limit: number,
 	finalWatermark: number,
 	ordinalOffset = 0,
+	bodies = true,
 ): Generator<RawMessage | typeof READ_ENTRY, void, unknown> {
 	let emitted = 0;
 	const normalizedAfter = Math.max(0, Math.floor(afterOrdinal));
@@ -595,7 +636,14 @@ function* convertEntryStream(
 				ordinal,
 				id,
 				role,
-				parts: parts(),
+				parts: bodies ? parts() : [],
+				...(!bodies && pendingToolResults.length > 0 && role === "user"
+					? {
+							resultCallIds: pendingToolResults.map(
+								({ msg }) => (msg as { toolCallId: string }).toolCallId,
+							),
+						}
+					: {}),
 				version,
 				...(createdAt === null ? {} : { createdAt }),
 			};
@@ -728,6 +776,28 @@ export function convertEntriesToRawMessages(
 			Number.MAX_SAFE_INTEGER,
 			Number.MAX_SAFE_INTEGER,
 			ordinalOffset,
+		),
+	];
+}
+
+/**
+ * Every raw message on the branch without its content, numbered and folded
+ * exactly as convertEntriesToRawMessages does it. Oh My Pi keeps old bodies on
+ * disk and loads one for good when it is read, so a caller that only needs
+ * positions must not ask for them.
+ */
+export function outlineEntriesAsRawMessages(
+	entries: readonly unknown[],
+	ordinalOffset = 0,
+): RawMessageOutline[] {
+	return [
+		...iterateEntriesToRawMessageRange(
+			entries,
+			0,
+			Number.MAX_SAFE_INTEGER,
+			Number.MAX_SAFE_INTEGER,
+			ordinalOffset,
+			"outline",
 		),
 	];
 }

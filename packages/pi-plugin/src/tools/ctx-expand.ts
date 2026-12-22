@@ -49,6 +49,8 @@ import {
 import {
 	convertEntriesToRawMessagePage,
 	isUnreachablePiOrdinalSlot,
+	readPiSessionMessageOutline,
+	readPiSessionMessagePage,
 	readPiSessionMessages,
 } from "../read-session-pi";
 import { piRecoveryAttachments } from "./expand-attachments";
@@ -142,13 +144,20 @@ export function createCtxExpandTool(
 			// releasing a replacement empties the slot, which would leave that
 			// background run reading the wrong store. Only when nothing is
 			// registered does this call install a live source of its own.
+			const offsetSource = piRawOrdinalOffsetSource(deps.db, sessionId);
 			const unregister = hasRawMessageProvider(sessionId)
 				? () => {}
 				: setRawMessageProvider(sessionId, {
-						readMessages: () =>
-							readPiSessionMessages(
+						readMessages: () => readPiSessionMessages(ctx, offsetSource),
+						readMessageOutline: () =>
+							readPiSessionMessageOutline(ctx, offsetSource),
+						readMessagePage: (afterOrdinal, limit, finalWatermark) =>
+							readPiSessionMessagePage(
 								ctx,
-								piRawOrdinalOffsetSource(deps.db, sessionId),
+								afterOrdinal,
+								limit,
+								finalWatermark,
+								offsetSource,
 							),
 					});
 

@@ -279,6 +279,7 @@ import {
 	snapshotRefusalHistory,
 } from "@magic-context/core/hooks/magic-context/provider-refusal-count";
 import {
+	type RawMessageProvider,
 	readRawSessionMessages,
 	setRawMessageProvider,
 } from "@magic-context/core/hooks/magic-context/read-session-chunk";
@@ -617,7 +618,9 @@ import {
 	findRestartModelSeedFromBranch,
 	isPiContentFallbackId,
 	isPiIndexFallbackId,
+	outlineEntriesAsRawMessages,
 	piContentFallbackIds,
+	readPiSessionMessageOutline,
 	readPiSessionMessagePage,
 	readPiSessionMessages,
 	resolvePiRealStableId,
@@ -1615,11 +1618,18 @@ function readPiSessionMessageById(
 	messageId: string,
 	ordinalOffset = 0,
 ): ReturnType<typeof readPiSessionMessages>[number] | null {
-	return (
-		readPiSessionMessages(ctx, ordinalOffset).find(
-			(message) => message.id === messageId,
-		) ?? null
+	const found = readPiSessionMessageOutline(ctx, ordinalOffset).find(
+		(message) => message.id === messageId,
 	);
+	return found
+		? (readPiSessionMessagePage(
+				ctx,
+				found.ordinal - 1,
+				1,
+				found.ordinal,
+				ordinalOffset,
+			)[0] ?? null)
+		: null;
 }
 
 function convertLocatedPiUserEntry(
@@ -5260,6 +5270,10 @@ export function registerPiContextHandler(
 					branchEntries !== null
 						? convertEntriesToRawMessages(branchEntries, ordinalOffset())
 						: readPiSessionMessages(ctx, ordinalOffset()),
+				readMessageOutline: () =>
+					branchEntries !== null
+						? outlineEntriesAsRawMessages(branchEntries, ordinalOffset())
+						: readPiSessionMessageOutline(ctx, ordinalOffset()),
 				readMessagePage: (
 					afterOrdinal: number,
 					limit: number,
@@ -9333,7 +9347,7 @@ function spawnPiHistorianRun(args: {
 	sessionId: string;
 	db: ContextDatabase;
 	historian: PiHistorianOptions;
-	provider: { readMessages: () => ReturnType<typeof readPiSessionMessages> };
+	provider: RawMessageProvider;
 	unregister: () => void;
 	boundarySnapshot:
 		| ProtectedTailBoundarySnapshot
@@ -9815,6 +9829,7 @@ function maybeFireHistorian(args: {
 	const offsetSource = piRawOrdinalOffsetSource(db, sessionId);
 	const provider = args.rawMessageProvider ?? {
 		readMessages: () => readPiSessionMessages(ctx, offsetSource),
+		readMessageOutline: () => readPiSessionMessageOutline(ctx, offsetSource),
 		readMessagePage: (
 			afterOrdinal: number,
 			limit: number,

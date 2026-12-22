@@ -59,6 +59,7 @@ import { piPressureEvidenceLimit } from "../pi-pressure";
 import { resolvePiProvenInputFloor } from "../pi-proven-floor";
 import { isPiRecompInFlight } from "../pi-recomp-runner";
 import {
+	readPiSessionMessageOutline,
 	readPiSessionMessagePage,
 	readPiSessionMessages,
 } from "../read-session-pi";
@@ -244,6 +245,7 @@ export async function runPiWrapup(
 	const offsetSource = piRawOrdinalOffsetSource(deps.db, sessionId);
 	const provider = {
 		readMessages: () => readPiSessionMessages(ctx, offsetSource),
+		readMessageOutline: () => readPiSessionMessageOutline(ctx, offsetSource),
 		readMessagePage: (
 			afterOrdinal: number,
 			limit: number,

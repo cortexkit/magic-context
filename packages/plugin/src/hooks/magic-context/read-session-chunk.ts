@@ -121,6 +121,13 @@ export interface RawMessageWorkerSource {
     historian?: V2HistorianReader;
 }
 
+/** Where a raw message sits, who sent it and when, without its content. */
+export interface RawMessageOutline extends Pick<RawMessage, "ordinal" | "id" | "role"> {
+    createdAt?: number | null;
+    /** Call ids of the tool results folded into this message. */
+    resultCallIds?: readonly string[];
+}
+
 /**
  * Per-session source override for raw message reading.
  *
@@ -146,6 +153,11 @@ export interface RawMessageProvider {
     /** Workers use only this explicitly supplied read-only source, never database discovery. */
     workerSource?: RawMessageWorkerSource;
     readMessages(): RawMessage[];
+    /**
+     * The same messages, in the same order, without their content. For hosts
+     * where reading content is expensive; falls back to readMessages().
+     */
+    readMessageOutline?: () => RawMessageOutline[];
     readMessagePage?: (
         afterOrdinal: number,
         limit: number,
@@ -591,6 +603,14 @@ export function readRawSessionMessages(sessionId: string): RawMessage[] {
     }
 
     return readRawSessionMessagesFromSource(sessionId);
+}
+
+/** readRawSessionMessages for callers that need only ids, roles and order. */
+export function readRawSessionMessageOutline(sessionId: string): readonly RawMessageOutline[] {
+    return (
+        sessionProviders.get(sessionId)?.provider.readMessageOutline?.() ??
+        readRawSessionMessages(sessionId)
+    );
 }
 
 export function readRawSessionMessagePage(
@@ -1116,7 +1136,12 @@ export function readRawSessionMessageIdOrdinalsForRange(
     }
     const all = provider?.readMessageIdOrdinals
         ? provider.readMessageIdOrdinals()
-        : new Map(provider.readMessages().map((message) => [message.id, message.ordinal]));
+        : new Map(
+              (provider.readMessageOutline?.() ?? provider.readMessages()).map((message) => [
+                  message.id,
+                  message.ordinal,
+              ]),
+          );
     return new Map([...all].filter(([, ordinal]) => ordinal >= from && ordinal <= to));
 }
 
@@ -1195,6 +1220,12 @@ export function readRawSessionMessageOrdinalById(
             if (!last || page.length < 500) return null;
             after = { timeCreated: last.timeCreated, id: last.id };
         }
+    }
+    if (provider?.readMessageOutline) {
+        return (
+            provider.readMessageOutline().find((message) => message.id === messageId)?.ordinal ??
+            null
+        );
     }
     if (provider?.readMessageById) {
         return provider.readMessageById(messageId)?.ordinal ?? null;
@@ -1364,6 +1395,12 @@ export interface RawSessionTagKeyReadOptions {
     pageSize?: number;
     /** First raw ordinal whose tags can become newly compartmentalized. */
     fromMessageIndex?: number;
+    /**
+     * Read the content of these ordinals only. `outline` lists every message of
+     * the walk in order, so tool owners are still placed by the times of the
+     * messages left out.
+     */
+    selection?: { outline: readonly RawMessageOutline[]; ordinals: ReadonlySet<number> };
     yieldToEventLoop?: () => Promise<void>;
     onMessage?: (message: RawMessage) => void;
 }
@@ -1428,69 +1465,91 @@ export async function getRawSessionTagKeysThrough(
     const firstOrdinal = Number.isFinite(options.fromMessageIndex)
         ? Math.max(1, Math.floor(options.fromMessageIndex ?? 1))
         : 1;
-    let afterOrdinal = firstOrdinal - 1;
-    let after: RawMessageOrdinalAnchor | undefined;
-    while (afterOrdinal < finalWatermark) {
-        const messages = readRawSessionMessages.readPage(
-            sessionId,
-            afterOrdinal,
-            pageSize,
-            finalWatermark,
-            after,
-        );
-        if (messages.length === 0) break;
-
-        let nextOrdinal = afterOrdinal;
-        for (const message of messages) {
-            if (message.ordinal <= afterOrdinal || message.ordinal > finalWatermark) continue;
-            nextOrdinal = Math.max(nextOrdinal, message.ordinal);
-            options.onMessage?.(message);
-            messageTimesById.set(
-                message.id,
-                typeof message.createdAt === "number" ? message.createdAt : null,
+    const walk = async (from: number, through: number): Promise<void> => {
+        let afterOrdinal = from - 1;
+        let after: RawMessageOrdinalAnchor | undefined;
+        while (afterOrdinal < through) {
+            const messages = readRawSessionMessages.readPage(
+                sessionId,
+                afterOrdinal,
+                pageSize,
+                through,
+                after,
             );
+            if (messages.length === 0) break;
 
-            for (const [partIndex, part] of message.parts.entries()) {
-                if (isTextPart(part)) {
-                    messageFileKeys.add(`${message.id}:p${partIndex}`);
-                    continue;
-                }
-                if (isFilePart(part)) {
-                    messageFileKeys.add(`${message.id}:file${partIndex}`);
-                    continue;
-                }
+            let nextOrdinal = afterOrdinal;
+            for (const message of messages) {
+                if (message.ordinal <= afterOrdinal || message.ordinal > through) continue;
+                nextOrdinal = Math.max(nextOrdinal, message.ordinal);
+                options.onMessage?.(message);
+                messageTimesById.set(
+                    message.id,
+                    typeof message.createdAt === "number" ? message.createdAt : null,
+                );
 
-                const observation = extractToolCallObservation(part);
-                if (!observation) continue;
+                for (const [partIndex, part] of message.parts.entries()) {
+                    if (isTextPart(part)) {
+                        messageFileKeys.add(`${message.id}:p${partIndex}`);
+                        continue;
+                    }
+                    if (isFilePart(part)) {
+                        messageFileKeys.add(`${message.id}:file${partIndex}`);
+                        continue;
+                    }
 
-                let ownerMessageId: string;
-                if (observation.kind === "invocation") {
-                    ownerMessageId = message.id;
-                    const queue = unpairedInvocations.get(observation.callId) ?? [];
-                    queue.push(message.id);
-                    unpairedInvocations.set(observation.callId, queue);
-                } else {
-                    const queue = unpairedInvocations.get(observation.callId);
-                    const pairedOwner = queue?.shift();
-                    if (queue?.length === 0) unpairedInvocations.delete(observation.callId);
-                    ownerMessageId =
-                        pairedOwner ??
-                        nearestPersistedOwner(observation.callId, message.id) ??
-                        message.id;
+                    const observation = extractToolCallObservation(part);
+                    if (!observation) continue;
+
+                    let ownerMessageId: string;
+                    if (observation.kind === "invocation") {
+                        ownerMessageId = message.id;
+                        const queue = unpairedInvocations.get(observation.callId) ?? [];
+                        queue.push(message.id);
+                        unpairedInvocations.set(observation.callId, queue);
+                    } else {
+                        const queue = unpairedInvocations.get(observation.callId);
+                        const pairedOwner = queue?.shift();
+                        if (queue?.length === 0) unpairedInvocations.delete(observation.callId);
+                        ownerMessageId =
+                            pairedOwner ??
+                            nearestPersistedOwner(observation.callId, message.id) ??
+                            message.id;
+                    }
+                    const owners = toolObservations.get(observation.callId) ?? new Set<string>();
+                    owners.add(ownerMessageId);
+                    toolObservations.set(observation.callId, owners);
                 }
-                const owners = toolObservations.get(observation.callId) ?? new Set<string>();
-                owners.add(ownerMessageId);
-                toolObservations.set(observation.callId, owners);
             }
+
+            if (nextOrdinal <= afterOrdinal) break;
+            afterOrdinal = nextOrdinal;
+            const last = messages.at(-1);
+            after = last ? { timeCreated: last.createdAt ?? 0, id: last.id } : undefined;
+            if (afterOrdinal < through) await yieldToEventLoop();
         }
+    };
 
-        if (nextOrdinal <= afterOrdinal) break;
-        afterOrdinal = nextOrdinal;
-        const last = messages.at(-1);
-        after = last ? { timeCreated: last.createdAt ?? 0, id: last.id } : undefined;
-        if (afterOrdinal < finalWatermark) await yieldToEventLoop();
+    if (!options.selection) {
+        await walk(firstOrdinal, finalWatermark);
+        return { messageFileKeys, toolObservations };
     }
-
+    const { outline, ordinals } = options.selection;
+    let run: { from: number; through: number } | undefined;
+    for (const row of outline) {
+        if (row.ordinal < firstOrdinal || row.ordinal > finalWatermark) continue;
+        if (ordinals.has(row.ordinal)) {
+            run = { from: run?.from ?? row.ordinal, through: row.ordinal };
+            continue;
+        }
+        if (run) {
+            await walk(run.from, run.through);
+            await yieldToEventLoop();
+            run = undefined;
+        }
+        messageTimesById.set(row.id, row.createdAt ?? null);
+    }
+    if (run) await walk(run.from, run.through);
     return { messageFileKeys, toolObservations };
 }
 

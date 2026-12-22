@@ -104,7 +104,7 @@ import {
 } from "@magic-context/core/hooks/magic-context/inject-compartments";
 import {
 	hasRawMessageProvider,
-	readRawSessionMessages,
+	readRawSessionMessageOutline,
 } from "@magic-context/core/hooks/magic-context/read-session-chunk";
 import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import { renderUserProfileContent } from "@magic-context/core/hooks/magic-context/user-profile-render";
@@ -347,7 +347,7 @@ function placeCutByBranchPosition(
 	cutoffMessageId: string,
 	sessionId: string,
 ): BranchCutPlacement {
-	const branch = readRawSessionMessages(sessionId);
+	const branch = readRawSessionMessageOutline(sessionId);
 	const positions = new Map(
 		branch.map((message, index) => [message.id, index]),
 	);
