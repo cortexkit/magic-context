@@ -523,6 +523,7 @@ const TEMPLATE_DATA = [
 "compartment trigger: force-firing at \x01% (projected post-drop \x01%) admittedBy=force_band trueRawTokens=\x01 formattedTokens=\x01",
 "transform: proceeding after bounded historian join; trusted final-wire \x01 fits context limit \x01 after emergency reclaim=\x01\x021m",
 "transform: proceeding after bounded historian join; trusted final-wire \x01 fits context limit \x01 after emergency reclaim=\x01",
+"ck-mc: session: this chat's harness takes no reminder during a turn; none of this kind is sent until the next Setup",
 "compaction-off transition could not verify complete marker cleanup; durable cleanup retry will run on the next pass",
 "prefix trim: boundary \x01; pass=priced; no in-pass trim applied (Hidden child first step requires a registered marker)",
 "Magic Context (\x01) storage unavailable at \x01: \x01. fail_closed_blocking=false — degrading silently (hooks not registered).",
