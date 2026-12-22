@@ -181,6 +181,15 @@ impl ContextRead {
 mod admission_tests;
 
 #[cfg(test)]
+mod byte_identity_tests;
+
+#[cfg(test)]
+mod generated_tests;
+
+#[cfg(test)]
+mod measurements;
+
+#[cfg(test)]
 mod recent_tests;
 
 #[cfg(test)]
@@ -252,6 +261,8 @@ impl Reader {
     }
 
     fn admit(&self, body: &[u8]) -> Result<Routed, Refusal> {
+        #[cfg(test)]
+        let admission = measurements::span("request admission");
         if body.len() > 64 * 1024 {
             return Err(invalid("request"));
         }
@@ -280,6 +291,8 @@ impl Reader {
         // rows by harness and session id, so any move of that session
         // refuses it.
         // A chat being deleted is answered as one the store has no record of.
+        #[cfg(test)]
+        let gate = measurements::span("session gate");
         self.gate
             .check_any_runner(harness, session)
             .map_err(|gated| {
@@ -289,6 +302,8 @@ impl Reader {
                     gated.refusal()
                 }
             })?;
+        #[cfg(test)]
+        drop(gate);
         let least = if method == "context.recent" {
             RECENT_MIN_BUDGET
         } else {
@@ -324,6 +339,8 @@ impl Reader {
         } else {
             None
         };
+        #[cfg(test)]
+        drop(admission);
         Ok(Routed::Reply(
             self.query(harness, session, purpose, budget, newest),
         ))
@@ -364,6 +381,8 @@ fn known(conn: &Connection, harness: &str, session: &str) -> rusqlite::Result<bo
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     for table in tables {
+        #[cfg(test)]
+        let started = Instant::now();
         let columns: i64 = conn.query_row(
             "SELECT count(*) FROM pragma_table_info(?1) WHERE name IN ('harness','session_id')",
             [&table],
@@ -372,12 +391,16 @@ fn known(conn: &Connection, harness: &str, session: &str) -> rusqlite::Result<bo
         if columns != 2 {
             continue;
         }
-        let table = table.replace('"', "\"\"");
+        let quoted = table.replace('"', "\"\"");
         let exists: bool = conn.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM \"{table}\" WHERE harness=?1 AND session_id=?2)"),
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM \"{quoted}\" WHERE harness=?1 AND session_id=?2)"
+            ),
             params![harness, session],
             |row| row.get(0),
         )?;
+        #[cfg(test)]
+        measurements::known_table(&table, started);
         if exists {
             return Ok(true);
         }
@@ -445,6 +468,10 @@ impl Reader {
         purpose: Option<&str>,
         newest: Option<u64>,
     ) -> Result<(Snapshot, Duration), Refusal> {
+        #[cfg(test)]
+        let _snapshot = measurements::span("snapshot total");
+        #[cfg(test)]
+        let project_lookup = measurements::span("live project lock / lookup");
         // Setup projects already live here. Copy under the lock, never across a database read.
         // After a restart, a session not yet set up has no live project and may return no memories.
         let live_project = self
@@ -454,15 +481,27 @@ impl Reader {
             .iter()
             .find(|(key, _)| key.harness == harness && key.session == session)
             .map(|(_, project)| project.clone());
+        #[cfg(test)]
+        drop(project_lookup);
+        #[cfg(test)]
+        let open_stage = measurements::span("open context.db / install functions");
         let mut conn = open(self.context.as_deref().ok_or_else(unavailable)?)?;
         if purpose == Some("bias") {
             crate::memory_profile::visibility::install_sql(&conn).map_err(|_| unavailable())?;
         }
+        #[cfg(test)]
+        drop(open_stage);
         let start = Instant::now();
+        #[cfg(test)]
+        let known_stage = measurements::span("known session");
         let tx = conn.transaction().map_err(|_| unavailable())?;
         if !known(&tx, harness, session).map_err(|_| unavailable())? {
             return Err(unknown_session());
         }
+        #[cfg(test)]
+        drop(known_stage);
+        #[cfg(test)]
+        let project_stage = measurements::span("session_projects query");
         let project: Option<String> = tx
             .query_row(
                 "SELECT project_path FROM session_projects WHERE harness=?1 AND session_id=?2",
@@ -478,16 +517,28 @@ impl Reader {
                 id,
             })
         });
+        #[cfg(test)]
+        drop(project_stage);
         let mut held = false;
         let mut memory_context: Option<crate::memory_profile::MemoryContext> = None;
         let mut shown_summaries = None;
         let mut stretched_through = None;
+        #[cfg(test)]
+        let meta_stage = measurements::span("session_meta query");
         let (mut model, mut usable): (Option<String>, u64) = tx.query_row(
             "SELECT COALESCE(NULLIF(last_observed_model_key,''),NULLIF(cached_m0_model_key,'')), MAX(0, CASE WHEN detected_context_limit > 0 THEN detected_context_limit ELSE last_usage_context_limit END) FROM session_meta WHERE harness=?1 AND session_id=?2",
             params![harness, session], |row| Ok((row.get(0)?, crate::store::read_unsigned(row, 1)?)),
         ).optional().map_err(|_| unavailable())?.unwrap_or((None, 0));
+        #[cfg(test)]
+        drop(meta_stage);
         if let Some(path) = &self.store {
+            #[cfg(test)]
+            let open_store = measurements::span("open sessions.db");
             let mut store = open(path)?;
+            #[cfg(test)]
+            drop(open_store);
+            #[cfg(test)]
+            let store_stage = measurements::span("saved-state query / JSON extract");
             let store_tx = store.transaction().map_err(|_| unavailable())?;
             // Read the attribution saved with the applied head. A pending view
             // has not replaced it, and the writer can change rows between folds.
@@ -519,6 +570,10 @@ impl Reader {
                 .map_err(|_| unavailable())?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| unavailable())?;
+            #[cfg(test)]
+            drop(store_stage);
+            #[cfg(test)]
+            let parse_stage = measurements::span("state JSON decode");
             if rows.len() > 1 {
                 return Err(unavailable());
             }
@@ -541,9 +596,13 @@ impl Reader {
             }
             held = !rows.is_empty();
             drop(statement);
+            #[cfg(test)]
+            drop(parse_stage);
             // The session's workspace is Entorhinal's, from the memory
             // context its Setup recorded; its workspace memories follow it.
             if purpose == Some("bias") {
+                #[cfg(test)]
+                let context_stage = measurements::span("memory context query / decode");
                 let contexts = store_tx
                     .prepare("SELECT context FROM memory_contexts WHERE harness=?1 AND session=?2")
                     .and_then(|mut statement| {
@@ -558,7 +617,11 @@ impl Reader {
                 memory_context = contexts
                     .first()
                     .and_then(|json| serde_json::from_str(json).ok());
+                #[cfg(test)]
+                drop(context_stage);
                 if let Some(context) = &mut memory_context {
+                    #[cfg(test)]
+                    let _attach = measurements::span("attach loaded memory context");
                     crate::memory_profile::project::attach_loaded(context, &self.packs);
                 }
             }
@@ -586,6 +649,8 @@ impl Reader {
         };
         match purpose {
             Some("bias") => {
+                #[cfg(test)]
+                let _rows = measurements::span("load memory rows");
                 if let Some((project, reader)) = snapshot.project.as_ref().zip(
                     crate::memory_profile::visibility::Reader::checked_for_session(
                         memory_context.as_ref(),
@@ -611,6 +676,8 @@ impl Reader {
             }
             Some("front") => {}
             None => {
+                #[cfg(test)]
+                let _rows = measurements::span("load summary rows");
                 snapshot.summaries = match newest {
                     Some(count) => {
                         newest_summaries(&tx, harness, session, count, stretched_through)
@@ -644,9 +711,17 @@ impl Reader {
         budget: u64,
         newest: Option<u64>,
     ) -> Reply {
+        #[cfg(test)]
+        let _query = measurements::span("query total");
         let (snapshot, _) = self.snapshot(harness, session, purpose, newest)?;
         // Tokenizer initialization and all rendering happen after releasing both read transactions.
+        #[cfg(test)]
+        let counter_stage = measurements::span("Counter::for_model");
         let counter = Counter::for_model(snapshot.model.as_deref());
+        #[cfg(test)]
+        drop(counter_stage);
+        #[cfg(test)]
+        let settings_stage = measurements::span("resolve settings");
         let settings = self.config.resolve_for_project(
             snapshot.config_root.as_deref(),
             snapshot.project.as_ref().map(|project| project.id.as_str()),
@@ -654,7 +729,11 @@ impl Reader {
             snapshot.usable,
         );
         let mut answer = counted_by(counter);
+        #[cfg(test)]
+        drop(settings_stage);
         if let Some(purpose) = purpose {
+            #[cfg(test)]
+            let choose_stage = measurements::span("choose memories");
             let memories = if purpose == "front" {
                 // A voice front may receive only persona-marked memories. No such mark exists yet.
                 Vec::new()
@@ -677,11 +756,22 @@ impl Reader {
             } else {
                 Vec::new()
             };
+            #[cfg(test)]
+            drop(choose_stage);
+            #[cfg(test)]
+            let _output = measurements::span("assemble memory answer");
             answer["memories"] = Value::Array(memories.into_iter().map(|row| {
-                json!({"id": row.id, "category": row.tag, "text": row.content, "tokens": counter.count(&row.content)})
+                #[cfg(test)]
+                let count_stage = measurements::span("count chosen memories");
+                let tokens = counter.count(&row.content);
+                #[cfg(test)]
+                drop(count_stage);
+                json!({"id": row.id, "category": row.tag, "text": row.content, "tokens": tokens})
             }).collect());
         } else {
             let folded = (newest.is_none() && snapshot.shown_summaries.is_none()).then(|| {
+                #[cfg(test)]
+                let _fold = measurements::span("fold history");
                 let history_budget =
                     (snapshot.usable as f64 * settings.execute_threshold_percentage / 100.0
                         * settings.history_budget_percentage) as u64;
@@ -704,6 +794,8 @@ impl Reader {
                 };
                 head::fold(&inputs, None)
             });
+            #[cfg(test)]
+            let _output = measurements::span("assemble summary answer");
             // Index the source rows once, and pair only the rendered items
             // reached before the requested budget is full.
             let items = snapshot.shown_summaries.as_deref().or_else(|| {
@@ -738,11 +830,19 @@ impl Reader {
                     } else {
                         (&snapshot.summaries[index], 1)
                     };
+                #[cfg(test)]
+                let render_stage = measurements::span("render summaries");
                 let text = render::render_compartment_at_tier(
                     &render::DecayRenderCompartment::from(summary),
                     tier,
                 );
+                #[cfg(test)]
+                drop(render_stage);
+                #[cfg(test)]
+                let count_stage = measurements::span("count summaries");
                 let tokens = counter.count(&text);
+                #[cfg(test)]
+                drop(count_stage);
                 if used + tokens > budget {
                     break;
                 }
