@@ -122,6 +122,31 @@ export function piWithoutCodexDateReminder(
 }
 
 /**
+ * The same reminder in the other place Oh My Pi puts it: when the request
+ * carries a new user turn, the injector makes the reminder the first text part
+ * of the newest one instead of appending an item. Returns the sent items with
+ * that part taken out of the last user row, or undefined when it is not there.
+ *
+ * A person's own message can begin with the same text, so the caller compares
+ * the items as sent first, and uses this result only when it equals the
+ * prepared tail exactly.
+ */
+export function piWithoutCodexUserDateReminder(
+	sent: readonly unknown[],
+	cwd: string | undefined,
+): readonly unknown[] | undefined {
+	const index = sent.findLastIndex((item) => object(item)?.role === "user");
+	const row = object(sent[index]);
+	if (!cwd || !row || !Array.isArray(row.content)) return undefined;
+	const [first, ...content] = row.content;
+	if (!piDateReminderText(singleText([first], "input_text"), cwd))
+		return undefined;
+	const items = [...sent];
+	items[index] = { ...row, content };
+	return items;
+}
+
+/**
  * pi-ai 17.1.7, 18.8.9, 18.11.3, 18.12.3, 18.12.6, 18.13.0 and
  * 18.13.2 serialize these developer controls as independent rows. Anthropic
  * alone needs a second alignment because the controls change neighbour roles.

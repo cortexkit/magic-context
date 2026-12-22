@@ -23,7 +23,10 @@ import {
 	piExpandChainedRequest,
 	piPreparedHistory,
 } from "./pi-dispatch-chain";
-import { piWithoutCodexDateReminder } from "./pi-dispatch-date-reminder";
+import {
+	piWithoutCodexDateReminder,
+	piWithoutCodexUserDateReminder,
+} from "./pi-dispatch-date-reminder";
 import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
 import { fakeContext, userMessage } from "./test-utils.test";
 
@@ -322,7 +325,7 @@ const reminder = (date: string, folder = cwd) => ({
 });
 
 /** One session whose first request went out on 2026-01-01. */
-async function started(host: Host = newest) {
+async function started(host: Host = newest, reply = call1) {
 	const omp = hostSide(host);
 	const mc = guard();
 	const step = async (
@@ -339,7 +342,7 @@ async function started(host: Host = newest) {
 		}
 		return body;
 	};
-	await step(first, "2026-01-01", { reply: call1 });
+	await step(first, "2026-01-01", { reply });
 	return { omp, mc, step };
 }
 
@@ -616,5 +619,353 @@ test("a reminder behind anything but a tool result is refused", async () => {
 			"delta differs from the prepared provider input tail",
 		);
 		clearPiContextReceipt(session);
+	}
+});
+
+// When the first request after midnight carries a new prompt, the host makes
+// the reminder the first text part of that prompt instead.
+const done1 = answer("resp_1", 3);
+const done2 = answer("resp_2", 5);
+const done3 = answer("resp_3", 7);
+const prompt = (text: string, timestamp: number) =>
+	userMessage([{ type: "text", text }], timestamp);
+const day2 = [...first, done1, prompt("§3§ second prompt", 4)];
+const day2Next = [...day2, done2, prompt("§5§ third prompt", 6)];
+const day3 = [...day2Next, done3, prompt("§7§ fourth prompt", 8)];
+const inputText = (text: string) => ({ type: "input_text", text });
+const line = (date: string, folder = cwd) =>
+	inputText(reminder(date, folder).content[0]?.text ?? "");
+const userRow = (...content: unknown[]) => ({ role: "user", content });
+
+const promptStarted = (host?: Host) => started(host, done1);
+
+for (const host of hosts) {
+	test(`Oh My Pi ${host.version}: a prompt past midnight and the requests after it are admitted`, async () => {
+		const { mc, step } = await promptStarted(host);
+		const midnight = await step(day2, "2026-01-02", { reply: done2 });
+		expect(midnight.previous_response_id).toBe("resp_1");
+		expect(midnight.input).toEqual([
+			userRow(line("2026-01-02"), inputText("§3§ second prompt")),
+		]);
+		const next = await step(day2Next, "2026-01-02", { reply: done3 });
+		expect(next.previous_response_id).toBe("resp_2");
+		expect(next.input).toEqual([userRow(inputText("§5§ third prompt"))]);
+		const later = await step(day3, "2026-01-03");
+		expect(later.previous_response_id).toBe("resp_3");
+		expect(later.input).toEqual([
+			userRow(line("2026-01-03"), inputText("§7§ fourth prompt")),
+		]);
+		expect(mc.refusals).toEqual([]);
+		expect(mc.stops).toBe(0);
+	});
+
+	test(`Oh My Pi ${host.version}: prompts sent beside a tool result past midnight carry one reminder, in the newest`, async () => {
+		const { mc, step } = await started(host);
+		const queued = [
+			...second,
+			prompt("§4§ first steer", 5),
+			prompt("§5§ second steer", 6),
+		];
+		const midnight = await step(queued, "2026-01-02");
+		expect(midnight.input).toEqual([
+			output("call_1", "§3§ file body"),
+			userRow(inputText("§4§ first steer")),
+			userRow(line("2026-01-02"), inputText("§5§ second steer")),
+		]);
+		expect(mc.refusals).toEqual([]);
+		expect(mc.stops).toBe(0);
+	});
+
+	test(`Oh My Pi ${host.version}: a tool result past one midnight and a prompt past the next are admitted`, async () => {
+		const { mc, step } = await started(host);
+		await step(second, "2026-01-02", { reply: done2 });
+		const later = await step([...second, done2, day2Next.at(-1)], "2026-01-03");
+		expect(later.previous_response_id).toBe("resp_2");
+		expect(later.input).toEqual([
+			userRow(line("2026-01-03"), inputText("§5§ third prompt")),
+		]);
+		expect(mc.refusals).toEqual([]);
+		expect(mc.stops).toBe(0);
+	});
+}
+
+test("a retry and a full resend of a prompt past midnight are admitted, now and in the next step", async () => {
+	const { omp, mc, step } = await promptStarted();
+	mc.send(await step(day2, "2026-01-02"));
+	const full = omp.request(day2, "2026-01-02", true);
+	expect(full.previous_response_id).toBeUndefined();
+	expect(full.input.at(-1)).toEqual(
+		userRow(line("2026-01-02"), inputText("§3§ second prompt")),
+	);
+	mc.send(full);
+	mc.respond(done2);
+	omp.responded(done2);
+	const resent = await step(day2Next, "2026-01-02", {
+		reply: done3,
+		reconnect: true,
+	});
+	expect(resent.previous_response_id).toBeUndefined();
+	expect(resent.input.slice(0, full.input.length)).toEqual(full.input);
+	const later = await step(day3, "2026-01-03");
+	expect(later.previous_response_id).toBe("resp_3");
+	expect(mc.refusals).toEqual([]);
+	expect(mc.stops).toBe(0);
+});
+
+test("a reminder in a prompt is found behind it, never in a developer row", async () => {
+	const notice = { role: "developer", content: "Continue.", timestamp: 5 };
+	// The host skips the notice and writes into the prompt before it.
+	const { mc, step } = await promptStarted();
+	const midnight = await step([...day2, notice], "2026-01-02");
+	expect(midnight.input).toEqual([
+		userRow(line("2026-01-02"), inputText("§3§ second prompt")),
+		withText("Continue."),
+	]);
+	expect(mc.refusals).toEqual([]);
+	clearPiContextReceipt(session);
+	const refusal = await sendPrompt(
+		[...first, done1, notice],
+		[
+			{
+				role: "developer",
+				content: [line("2026-01-02"), inputText("Continue.")],
+			},
+		],
+	);
+	expect(refusal.stops).toBe(1);
+	expect(refusal.refusals[0]).toContain(
+		"delta differs from the prepared provider input tail",
+	);
+});
+
+test("the recorded provider history holds the prompt with its reminder", () => {
+	const response = piChainResponse(done1);
+	const before = piPreparedHistory(first, model);
+	if (!response || !before) throw new Error("history was not prepared");
+	const row = userRow(line("2026-01-02"), inputText("§3§ second prompt"));
+	const expanded = piExpandChainedRequest(
+		{ previous_response_id: "resp_1" },
+		{ previousResponseId: "resp_1", delta: [row] },
+		{ input: ["opening"], prepared: before, ...response },
+		piPreparedHistory(day2, model),
+		{ current: undefined, resend: false, cwd },
+	);
+	if ("refusal" in expanded) throw new Error(expanded.refusal);
+	expect(expanded.input).toEqual([
+		"opening",
+		...done1.providerPayload.items,
+		row,
+	]);
+});
+
+test("a prompt and its image past midnight are admitted together", async () => {
+	const { mc, step } = await promptStarted();
+	const picture = [
+		...first,
+		done1,
+		userMessage(
+			[
+				{ type: "text", text: "§3§ look" },
+				{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" },
+			],
+			4,
+		),
+	];
+	model.input = ["text", "image"];
+	try {
+		const midnight = await step(picture, "2026-01-02");
+		expect(midnight.input).toEqual([
+			userRow(line("2026-01-02"), inputText("§3§ look"), {
+				type: "input_image",
+				detail: "auto",
+				image_url: "data:image/png;base64,aW1hZ2U=",
+			}),
+		]);
+		expect(mc.refusals).toEqual([]);
+	} finally {
+		model.input = ["text"];
+	}
+});
+
+/** Prepare `messages`, then send `input` as the continuation of the first response. */
+async function sendPrompt(messages: unknown[], input: unknown[]) {
+	const { mc } = await promptStarted();
+	await mc.pass(messages);
+	mc.send({
+		type: "response.create",
+		model: model.id,
+		instructions: "system",
+		stream: true,
+		input: structuredClone(input),
+		previous_response_id: "resp_1",
+	});
+	return mc;
+}
+
+test("a prompt that itself begins with the reminder's text is never shortened", async () => {
+	const own = line("2026-01-02");
+	const rest = inputText("what does this line mean?");
+	const spoken = (...texts: string[]) => [
+		...first,
+		done1,
+		userMessage(
+			texts.map((text) => ({ type: "text" as const, text })),
+			4,
+		),
+	];
+	const asked = spoken(own.text, rest.text);
+	const changed = "delta differs from the prepared provider input tail";
+	// As written, and with the host's own reminder in front of it.
+	for (const content of [
+		[own, rest],
+		[own, own, rest],
+		[line("2026-01-03"), own, rest],
+	]) {
+		const mc = await sendPrompt(asked, [userRow(...content)]);
+		expect(mc.refusals).toEqual([]);
+		clearPiContextReceipt(session);
+	}
+	// The person's line went missing, was replaced, or came twice.
+	for (const content of [
+		[rest],
+		[line("2026-01-03"), rest],
+		[own, own, own, rest],
+		[own, inputText("edited")],
+	]) {
+		const mc = await sendPrompt(asked, [userRow(...content)]);
+		expect(mc.stops).toBe(1);
+		expect(mc.refusals[0]).toContain(changed);
+		clearPiContextReceipt(session);
+	}
+	// A prompt that is nothing but the line.
+	const only = await sendPrompt(spoken(own.text), [userRow(own)]);
+	expect(only.refusals).toEqual([]);
+	clearPiContextReceipt(session);
+	const emptied = await sendPrompt(spoken(own.text), [userRow()]);
+	expect(emptied.refusals[0]).toContain(changed);
+});
+
+const asked = inputText("§3§ second prompt");
+const today = line("2026-01-02");
+const refusedPrompt: Record<string, unknown[]> = {
+	"changed text": [userRow(today, inputText("§3§ edited prompt"))],
+	"a changed number": [userRow(today, inputText("§4§ second prompt"))],
+	"missing text": [userRow(today)],
+	"another part behind the text": [userRow(today, asked, inputText("more"))],
+	"a part between the reminder and the text": [
+		userRow(today, inputText("more"), asked),
+	],
+	"the reminder behind the text": [userRow(asked, today)],
+	"the reminder and the text in one part": [
+		userRow(inputText(`${today.text}\n\n${asked.text}`)),
+	],
+	"the reminder twice": [userRow(today, today, asked)],
+	"the reminder in a row of its own": [userRow(today), userRow(asked)],
+	"the reminder in the row and as an item behind it": [
+		userRow(today, asked),
+		day,
+	],
+	"the reminder in the row and as an item before it": [
+		day,
+		userRow(today, asked),
+	],
+	"the reminder only as an item before the row": [day, userRow(asked)],
+	"another row behind it": [userRow(today, asked), userRow(asked)],
+	"other text in the reminder": [
+		userRow(inputText(`${today.text}\nAlso note.`), asked),
+	],
+	"another folder": [userRow(line("2026-01-02", "/work/other"), asked)],
+	"February 30": [userRow(line("2026-02-30"), asked)],
+	"another field on the reminder": [
+		userRow({ ...today, annotations: [] }, asked),
+	],
+	"another field on the text": [userRow(today, { ...asked, annotations: [] })],
+	"another part type for the reminder": [
+		userRow({ ...today, type: "text" }, asked),
+	],
+	"another field on the row": [{ ...userRow(today, asked), id: "msg_1" }],
+	"the developer role": [{ ...userRow(today, asked), role: "developer" }],
+};
+for (const [name, input] of Object.entries(refusedPrompt)) {
+	test(`refused with a new prompt: ${name}`, async () => {
+		const mc = await sendPrompt(day2, input);
+		expect(mc.stops).toBe(1);
+		expect(mc.refusals[0]).toContain(
+			"delta differs from the prepared provider input tail",
+		);
+	});
+}
+
+test("a tool result and a prompt together admit one reminder, in the newest prompt only", async () => {
+	const steer = [
+		...second,
+		prompt("§4§ first steer", 5),
+		prompt("§5§ second steer", 6),
+	];
+	const one = inputText("§4§ first steer");
+	const two = inputText("§5§ second steer");
+	for (const input of [
+		[sent, day, userRow(one), userRow(today, two)],
+		[sent, day, userRow(one), userRow(two)],
+		[sent, userRow(today, one), userRow(today, two)],
+		[sent, userRow(today, one), userRow(two)],
+		[sent, userRow(one), userRow(today, two), day],
+		[output("call_1", "§3§ edited"), userRow(one), userRow(today, two)],
+	]) {
+		const { mc } = await started();
+		await mc.pass(steer);
+		mc.send({
+			type: "response.create",
+			model: model.id,
+			instructions: "system",
+			stream: true,
+			input: structuredClone(input),
+			previous_response_id: "resp_1",
+		});
+		expect(mc.stops).toBe(1);
+		expect(mc.refusals[0]).toContain(
+			"delta differs from the prepared provider input tail",
+		);
+		clearPiContextReceipt(session);
+	}
+});
+
+test("without a session folder no reminder is taken out of a prompt", () => {
+	const row = [userRow(today, asked)];
+	expect(piWithoutCodexUserDateReminder(row, cwd)).toEqual([userRow(asked)]);
+	for (const folder of [undefined, "", "/elsewhere"])
+		expect(piWithoutCodexUserDateReminder(row, folder)).toBeUndefined();
+	// The sent row itself keeps the reminder.
+	expect(row).toEqual([userRow(today, asked)]);
+});
+
+test("a reminder in a prompt is accepted on the Codex API only", async () => {
+	for (const api of ["openai-codex-responses", "openai-responses"]) {
+		model.api = api;
+		try {
+			const reply = answer("resp_1", 3);
+			const messages = [...first, reply, day2.at(-1)];
+			for (const content of [[asked], [today, asked]]) {
+				const { mc } = await started(newest, reply);
+				await mc.pass(messages);
+				mc.send({
+					type: "response.create",
+					model: model.id,
+					instructions: "system",
+					stream: true,
+					input: [userRow(...content)],
+					previous_response_id: "resp_1",
+				});
+				if (content.length === 1 || api === "openai-codex-responses")
+					expect(mc.refusals).toEqual([]);
+				else
+					expect(mc.refusals[0]).toContain(
+						"delta differs from the prepared provider input tail",
+					);
+				clearPiContextReceipt(session);
+			}
+		} finally {
+			model.api = "openai-codex-responses";
+		}
 	}
 });

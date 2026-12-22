@@ -6,7 +6,10 @@ import {
 } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { piEncodeChainTail } from "./pi-dispatch-chain-tail";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
-import { piWithoutCodexDateReminder } from "./pi-dispatch-date-reminder";
+import {
+	piWithoutCodexDateReminder,
+	piWithoutCodexUserDateReminder,
+} from "./pi-dispatch-date-reminder";
 import { piOmpVoiceRows } from "./pi-dispatch-omp-voice";
 import {
 	piChainDeltaMismatch,
@@ -317,7 +320,7 @@ export function piExpandChainedRequest(
 	pass: {
 		current: object | undefined;
 		resend: boolean;
-		/** The session folder Oh My Pi names in its date reminder. */
+		/** The session folder Oh My Pi's date reminder must name; without it none is accepted. */
 		cwd?: string;
 	},
 ):
@@ -375,7 +378,11 @@ export function piExpandChainedRequest(
 		continuation.delta,
 		piWithoutCodexDateReminder(chained.delta, continuation.delta, pass.cwd),
 	);
-	if (mismatch) return { refusal: mismatch };
+	if (mismatch) {
+		const prompt = piWithoutCodexUserDateReminder(chained.delta, pass.cwd);
+		if (!prompt || piChainDeltaMismatch(continuation.delta, prompt))
+			return { refusal: mismatch };
+	}
 	const input = [...anchor.input, ...anchor.responseItems, ...chained.delta];
 	const { previous_response_id: _previous, ...rest } = payload;
 	return { payload: { ...rest, input }, input };
