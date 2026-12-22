@@ -1061,3 +1061,75 @@ fn generated_splits_and_merges_keep_the_source_rendered_parts() {
         }
     }
 }
+
+/// A replacement of a text that became two can't be carried over. It counts
+/// as restored only where the original text really shows again.
+#[test]
+fn a_lost_replacement_under_a_landed_drop_is_not_counted_as_restored() {
+    let pieces =
+        ["a", "b", "c", "d"].map(|id| text(id, "a piece").with_tag(id.as_bytes()[0].into()));
+    let chat = closed(
+        vec![row(
+            2,
+            "new",
+            Role::User,
+            pieces.to_vec(),
+            vec![source(
+                2,
+                "old",
+                &[("dropped", &["a", "b"]), ("shown", &["c", "d"])],
+            )],
+        )],
+        ["dropped", "shown"]
+            .map(|id| replace("old", &text(id, "both pieces"), "text", json!("short")))
+            .to_vec(),
+    );
+    let queued = [("old".into(), "dropped".into())].into();
+    let carried = carry(&chat, 1, &queued).unwrap();
+    assert_eq!(
+        carried.ops,
+        [&pieces[0], &pieces[1]].map(|piece| {
+            let placeholder = format!("[dropped §{}§]", piece.tag.unwrap());
+            replace("new", piece, "text", json!(placeholder))
+        })
+    );
+    assert_eq!((carried.queued_applied, carried.restored), (1, 1));
+}
+
+/// The first view of the new chat can hide a message behind a summary while
+/// a drop of it was still waiting. Nothing of that drop is left: it doesn't
+/// land, doesn't wait and isn't counted.
+#[test]
+fn a_queued_drop_between_the_border_and_the_new_cut_is_over() {
+    let row = |ordinal, mid: &str, from: &str| {
+        row(
+            ordinal,
+            mid,
+            Role::User,
+            vec![text("t", "words").with_tag(ordinal)],
+            vec![source(ordinal, from, &[("p", &["t"])])],
+        )
+    };
+    let chat = closed(
+        vec![
+            row(2, "new-covered", "covered"),
+            row(3, "new-shown", "shown"),
+        ],
+        vec![],
+    );
+    let queued = |mids: &[&str]| -> QueuedDrops {
+        mids.iter()
+            .map(|mid| ((*mid).to_owned(), "p".to_owned()))
+            .collect()
+    };
+    let shown = carry(&chat, 2, &queued(&["shown"])).unwrap();
+    assert_eq!(shown.queued_applied, 1);
+    assert_eq!(
+        carry(&chat, 2, &queued(&["covered", "shown"])).unwrap(),
+        shown
+    );
+    assert_eq!(
+        carry(&chat, 2, &queued(&["covered"])).unwrap(),
+        CarriedEdits::default()
+    );
+}

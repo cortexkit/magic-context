@@ -327,12 +327,47 @@ impl Transcript {
         attachments: Vec<Attachment>,
         delivered: Vec<Delivered>,
     ) -> Result<(), String> {
-        let entry = self.entries.last_mut().ok_or("empty transcript")?;
+        let newest = self.entries.len().saturating_sub(1);
+        self.complete_from(newest, call_id, status, output, attachments, delivered)
+            .map(|_| ())
+    }
+
+    /// Record the result of a call that was still running when newer
+    /// messages came. Returns the ordinal of its message.
+    pub(crate) fn finish_call(&mut self, call_id: &str, output: String) -> Result<u64, String> {
+        let (attachments, delivered) = (Vec::new(), Vec::new());
+        self.complete_from(
+            0,
+            call_id,
+            ToolStatus::Completed,
+            output,
+            attachments,
+            delivered,
+        )
+    }
+
+    /// Record the result of a running call on one of the messages from
+    /// position `from` on, and return the ordinal of its message.
+    fn complete_from(
+        &mut self,
+        from: usize,
+        call_id: &str,
+        status: ToolStatus,
+        output: String,
+        attachments: Vec<Attachment>,
+        delivered: Vec<Delivered>,
+    ) -> Result<u64, String> {
+        let is_call =
+            |part: &Part| matches!(&part.body, PartBody::Tool(tool) if tool.call_id == call_id);
+        let entry = self.entries[from..]
+            .iter_mut()
+            .find(|entry| entry.parts.iter().any(is_call))
+            .ok_or_else(|| format!("no tool call {call_id} on a message that may change"))?;
         let part = entry
             .parts
             .iter_mut()
-            .find(|part| matches!(&part.body, PartBody::Tool(tool) if tool.call_id == call_id))
-            .ok_or_else(|| format!("no tool call {call_id} on the newest message"))?;
+            .find(|part| is_call(part))
+            .expect("just found");
         let PartBody::Tool(mut tool) = part.body.clone() else {
             unreachable!("matched a tool part");
         };
@@ -351,7 +386,7 @@ impl Transcript {
             PartBody::Tool(tool),
         );
         entry.digest = entry_digest(entry.role.clone(), entry.notice.as_ref(), &entry.parts);
-        Ok(())
+        Ok(entry.ordinal)
     }
 
     /// Remove every entry from `ordinal` on. Their numbers become free, and

@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicU64;
 
 use cortexkit_compaction_view::render::{RenderedMessage, Source};
 use cortexkit_role_compaction::move_list::{self, EntryRef, MoveContext, MoveList, MoveProject};
-use cortexkit_role_compaction::part::{AttachmentItem, Part, Seal};
+use cortexkit_role_compaction::part::{AttachmentItem, Part, Seal, ToolStatus};
 use cortexkit_role_compaction::read::{Cursor, Entry, Role};
 use cortexkit_role_compaction::view::{EditOp, View};
 use cortexkit_role_compaction::wire::Refusal;
@@ -1653,4 +1653,83 @@ async fn closed_switch_right_after_an_undo_leaves_out_the_edits_of_undone_messag
     );
     target.play(&[user("On we go."), answer()]).await;
     assert_clean(&target);
+}
+
+/// The model asks to drop a call that is still running when the chat
+/// switches. The drop waits in the new chat until the call has ended.
+#[tokio::test]
+async fn closed_switch_a_drop_of_a_running_call_waits_in_the_new_chat() {
+    let dir = scratch_for("waiting-on");
+    let mut source = source_chat(&dir).await;
+    source
+        .play(&[say(
+            "Starting a long job.",
+            vec![ToolCall {
+                name: "bash".into(),
+                input: json!({"command": "SLOW-JOB"}),
+                output: String::new(),
+                status: ToolStatus::Running,
+                images: 0,
+            }],
+        )])
+        .await;
+    let slow = tag_of(source.host(), "SLOW-JOB");
+    source.play(&[reduce(&slow.to_string())]).await;
+    assert_clean(&source);
+
+    let switch = Switch::new(
+        "out",
+        &source,
+        chat(SECOND, "chat-moved"),
+        BORDER,
+        translate::split_replies,
+    );
+    let moved = switch.run(&source.provider().module()).await;
+    source.provider().restart();
+    let mut target = switch.start(&source, &moved).await;
+    let host = target.host().clone();
+    let shown = || {
+        let request = items(&host.rendered());
+        let item = request.into_iter().find(|item| item.tag == Some(slow));
+        item.expect("the call is in the request").seen
+    };
+    assert!(shown().contains(" Running "), "{}", shown());
+
+    let (key, call_id) = host
+        .entries()
+        .iter()
+        .flat_map(|entry| entry.parts.iter().map(move |part| (entry, part)))
+        .find_map(|(entry, part)| match &part.body {
+            PartBody::Tool(tool) if part.tag == Some(slow) => {
+                Some(((entry.mid.clone(), part.id.clone()), tool.call_id.clone()))
+            }
+            _ => None,
+        })
+        .unwrap();
+    target
+        .finish_call(&call_id, "SLOW-OUTPUT of the long job.")
+        .await;
+    target.provider().restart();
+    // A rebuild leaves the newest three calls and the newest large results
+    // alone, so enough of both follow.
+    target
+        .play(&[
+            user("Is it done?"),
+            shell(4_000),
+            shell(16_000),
+            say("It is done.", vec![]),
+        ])
+        .await;
+    assert_clean(&target);
+    assert!(shown().contains("SLOW-OUTPUT"), "{}", shown());
+
+    assert_eq!(marks(&target).await[&key]["state"], "stamped");
+
+    let before = host.applied_version();
+    target.play(&[other_model("fourth-model"), answer()]).await;
+    assert_clean(&target);
+    assert!(host.applied_version() > before, "no rebuild");
+    assert_eq!(marks(&target).await[&key]["state"], "dropped");
+    assert!(shown().contains(&placeholder(slow)), "{}", shown());
+    assert!(!shown().contains("SLOW-OUTPUT"), "{}", shown());
 }

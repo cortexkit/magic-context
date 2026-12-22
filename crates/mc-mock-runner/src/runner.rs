@@ -1322,6 +1322,20 @@ impl<P: Provider> Runner<P> {
         true
     }
 
+    /// A call that was left running ends with `output`, on whatever message
+    /// it stands, and the provider gets a notice of it.
+    pub async fn finish_call(&mut self, call_id: &str, output: &str) {
+        {
+            let mut state = self.host.lock();
+            let ordinal = state
+                .transcript
+                .finish_call(call_id, output.to_owned())
+                .expect("a stored call is running");
+            state.notice_from = Some(ordinal);
+        }
+        self.notice().await;
+    }
+
     async fn settle_omitted(&mut self, call_id: &str) -> bool {
         let result = {
             let mut state = self.host.lock();
