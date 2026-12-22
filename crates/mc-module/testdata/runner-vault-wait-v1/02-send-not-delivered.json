@@ -1,0 +1,6 @@
+{
+  "state": "not_delivered",
+  "run_id": "run-vault-1",
+  "submission_id": "sub-vault-1",
+  "reason": "credential_vault_unavailable"
+}

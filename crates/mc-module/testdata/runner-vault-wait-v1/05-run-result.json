@@ -1,0 +1,14 @@
+{
+  "run_id": "run-vault-1",
+  "state": "error",
+  "error": {
+    "class": "credential_vault_unavailable",
+    "message": "the credential vault was unreachable for 300 seconds before the run started",
+    "provider_code": "credential_vault_unavailable",
+    "cause": "module_reloading"
+  },
+  "awaits": {
+    "party": "caller",
+    "since_ms": 1700000300000
+  }
+}

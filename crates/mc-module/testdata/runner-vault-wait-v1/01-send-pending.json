@@ -1,0 +1,11 @@
+{
+  "state": "pending",
+  "run_id": "run-vault-1",
+  "submission_id": "sub-vault-1",
+  "send_awaits": {
+    "party": "runner",
+    "reason": "credential_vault_unavailable",
+    "since_ms": 1700000000000,
+    "deadline_ms": 1700000300000
+  }
+}

@@ -58,6 +58,8 @@ const TIMED_OUT: &str = "the run did not finish in time";
 /// The model list is no longer trusted: the runner sent nothing, or routing
 /// chose nothing.
 pub(crate) const CATALOG_WITHDRAWN: &str = "catalog_withdrawn";
+/// In the runner contract since 0.10.56.
+const CREDENTIAL_VAULT_UNAVAILABLE: &str = "credential_vault_unavailable";
 /// The runner could not read the newly trusted list yet.
 const MODEL_LIST_REFRESH_FAILED: &str = "model_list_refresh_failed";
 /// The run was prepared under a different list than the currently trusted one.
@@ -2736,11 +2738,7 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
                 _ => None,
             };
         }
-        if result.state == states::ERROR
-            && result.error.as_ref().is_some_and(|error| {
-                error.class == cortexkit_role_llm_runner::errors::run_error_classes::HANDOVER_FAILED
-            })
-        {
+        if let Some(class) = never_started(&result) {
             if let Some(observed) = reported.as_deref_mut() {
                 observed.never_delivered = true;
             }
@@ -2752,10 +2750,11 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
             tracing::info!(
                 session = %child.session.session,
                 operation = %send.name(),
+                class,
                 %cause,
-                "ck-mc: session: the request never ran: handover_failed"
+                "ck-mc: session: the request never ran"
             );
-            return Err(never_ran("handover_failed", send).into());
+            return Err(never_ran(class, send).into());
         }
         if let Some(error) = catalog_error(&result) {
             let wait = catalog_wait(error.cause.as_deref(), send);
@@ -3162,6 +3161,22 @@ async fn resolve_permanent_refusal<C: RunnerClient>(
         ))),
         _ => Err(SummaryError::Uncertain(reason)),
     }
+}
+
+/// The class of a run that ended before any model was asked: the host never
+/// took its prompt, or the runner couldn't reach the credential vault for five
+/// minutes. Such a run is no failed attempt.
+fn never_started(run: &RunResult) -> Option<&'static str> {
+    use cortexkit_role_llm_runner::errors::run_error_classes::HANDOVER_FAILED;
+
+    let class = &run.error.as_ref()?.class;
+    (run.state == states::ERROR)
+        .then(|| {
+            [HANDOVER_FAILED, CREDENTIAL_VAULT_UNAVAILABLE]
+                .into_iter()
+                .find(|known| known == class)
+        })
+        .flatten()
 }
 
 /// Reuse the session's wait scheduler, but not its failure accounting or

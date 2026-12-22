@@ -1338,3 +1338,51 @@ mod thalamus_send_answers_early {
         );
     }
 }
+
+/// A runner holds an accepted send while the credential vault is unreachable
+/// and gives up after five minutes. No model was asked, so the summary waits
+/// and tries again without counting a failure.
+mod vault_wait {
+    use super::*;
+    use cortexkit_role_llm_runner::send_status::SendStatusReply;
+
+    fn sample<T: serde::de::DeserializeOwned>(name: &str) -> T {
+        let path = format!(
+            "{}/testdata/runner-vault-wait-v1/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        serde_json::from_slice(&std::fs::read(&path).expect(&path)).expect(&path)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_without_a_credential_never_ran() {
+        let pending: SendReply = sample("01-send-pending");
+        let result: RunResult = sample("05-run-result");
+        assert_eq!(pending.run_id.as_deref(), Some(result.run_id.as_str()));
+        let client = Client::new(vec![pending], vec![result]);
+        let error = direct(&client, SendKind::TurnOne).await.err().unwrap();
+        let SummaryError::NeverRan(wait) = error else {
+            panic!("not a never-run wait: {error:?}")
+        };
+        assert_eq!(wait.code, "credential_vault_unavailable");
+        assert_eq!(client.sends.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_undelivered_send_goes_once_more_under_a_new_id() {
+        let client = Client::new(vec![sample("02-send-not-delivered"), active()], vec![]);
+        direct(&client, SendKind::TurnOne).await.unwrap();
+        let sends = client.sends.lock().unwrap();
+        assert_eq!(sends.len(), 2);
+        assert_ne!(sends[0].1.send_id, sends[1].1.send_id);
+    }
+
+    #[test]
+    fn status_replies_name_the_run_only_while_the_send_waits() {
+        let pending: SendStatusReply = sample("03-send-status-pending");
+        assert_eq!(named_send_run(&pending), Some("run-vault-1"));
+        let ended: SendStatusReply = sample("04-send-status-not-delivered");
+        assert_eq!(ended.state, send_states::NOT_DELIVERED);
+        assert_eq!(named_send_run(&ended), None);
+    }
+}
