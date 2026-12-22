@@ -4333,6 +4333,29 @@ describe("emergency fail-closed decision", () => {
         ).toEqual({ shouldAbort: true, reason: "provider-overflow-abort" });
     });
 
+    it("sends a refused request that a drop reduced to a trusted fit, without a fold", () => {
+        const reduced = {
+            usagePercentage: 95,
+            emergencyRecoveryArmed: true,
+            emergencyRecoveryOrigin: "provider_overflow",
+            foldMaterializedThisPass: false,
+            refusedRequestReducedToFit: true,
+        } as const;
+        expect(
+            evaluateEmergencyFailClosed({
+                ...reduced,
+                recoveryServedRequest: { tokens: 1_000, lineTokens: 159_600 },
+            }),
+        ).toEqual({ shouldAbort: false, reason: "proceed" });
+        // The 95% line still holds.
+        expect(
+            evaluateEmergencyFailClosed({
+                ...reduced,
+                recoveryServedRequest: { tokens: 160_000, lineTokens: 159_600 },
+            }),
+        ).toEqual({ shouldAbort: true, reason: "recovery-request-over-limit" });
+    });
+
     it("does not abort below the emergency band", () => {
         expect(
             evaluateEmergencyFailClosed({

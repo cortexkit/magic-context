@@ -61,6 +61,26 @@ export function resolveHistorianInlineJoinBudget(configuredTimeoutMs?: number): 
     return Math.max(0, Math.min(requested, HISTORIAN_INLINE_JOIN_BUDGET_MS));
 }
 
+/**
+ * Whether a pass that did not get the summary it wanted may still send its
+ * request: only on a trusted count of the finished request that is below the
+ * limit. An untrusted count (a part of the request was never measured) proves
+ * nothing, however small it is.
+ */
+export function trustedFinalRequestFits(
+    estimate: { tokens: number; trusted: boolean } | undefined,
+    contextLimitTokens: number,
+): boolean {
+    return (
+        estimate?.trusted === true &&
+        Number.isFinite(estimate.tokens) &&
+        estimate.tokens > 0 &&
+        Number.isFinite(contextLimitTokens) &&
+        contextLimitTokens > 0 &&
+        estimate.tokens < contextLimitTokens
+    );
+}
+
 export function historianJoinFailClosedMessage(input: {
     timedOut: boolean;
     budgetMs: number | null;
@@ -75,17 +95,7 @@ export function historianJoinFailClosedMessage(input: {
     now?: number;
 }): string | null {
     if (!input.timedOut) return null;
-    const estimate = input.finalWireEstimate;
-    if (
-        estimate?.trusted === true &&
-        Number.isFinite(estimate.tokens) &&
-        estimate.tokens > 0 &&
-        Number.isFinite(input.contextLimitTokens) &&
-        input.contextLimitTokens > 0 &&
-        estimate.tokens < input.contextLimitTokens
-    ) {
-        return null;
-    }
+    if (trustedFinalRequestFits(input.finalWireEstimate, input.contextLimitTokens)) return null;
     return describeHistorianJoinRefusal({
         waitedMs: input.budgetMs ?? HISTORIAN_INLINE_JOIN_BUDGET_MS,
         usagePercentage: input.usagePercentage,
@@ -184,6 +194,19 @@ interface RunCompartmentPhaseArgs {
      * fit (see chainRecoveryRuns).
      */
     projectRecoveryRequest?: () => RecoveryFitProjection | undefined;
+    /**
+     * Start the historian as usual but do not wait for it: the caller first
+     * checks whether the emergency drop alone makes the request fit. When it
+     * does not, the caller runs the pass again with the returned `deferredJoin`
+     * as `resumeJoin`.
+     */
+    deferJoin?: boolean;
+    /**
+     * The run an earlier attempt of this same pass started and did not wait
+     * for. It is joined even if it has ended since, so the pass counts its
+     * result instead of starting another run for the same history.
+     */
+    resumeJoin?: ActiveCompartmentRun;
     /** The host's protected-tail resolver, for the chunks a recovery chain reads. */
     resolveRecoveryBoundary?: (emergencyTailScale?: 0.5 | 0.25) => ProtectedTailBoundarySnapshot;
 }
@@ -206,6 +229,7 @@ export function runCompartmentPhase(
         args.historianRunnable !== false &&
         !args.compactionOff &&
         args.canRunCompartments &&
+        !args.resumeJoin &&
         !getActiveCompartmentRun(args.sessionId) &&
         (args.sessionMeta.compartmentInProgress ||
             args.contextUsage.percentage >= BLOCK_UNTIL_DONE_PERCENTAGE) &&
@@ -276,6 +300,8 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
     historianJoinBudgetMs: number | null;
     /** The run whose join timed out, if one did; its fields stay live after the pass. */
     historianJoinedRun: ActiveCompartmentRun | undefined;
+    /** The run this pass would have waited for, had `deferJoin` not been set. */
+    deferredJoin: ActiveCompartmentRun | undefined;
     /** Historian runs a recovery pass started after its first join (see chainRecoveryRuns). */
     chainedRecoveryRuns: number;
     /**
@@ -295,6 +321,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
     let historianJoinTimedOut = false;
     let historianJoinBudgetMs: number | null = null;
     let historianJoinedRun: ActiveCompartmentRun | undefined;
+    let deferredJoin: ActiveCompartmentRun | undefined;
     let chainedRecoveryRuns = 0;
     let recoveryChainExhausted = false;
     let recoveryHistoryExhausted = false;
@@ -323,6 +350,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
             historianJoinTimedOut,
             historianJoinBudgetMs,
             historianJoinedRun,
+            deferredJoin,
             chainedRecoveryRuns,
             recoveryHistoryRemains: false,
             recoveryChainExhausted,
@@ -688,6 +716,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
         historianRunnable &&
         args.canRunCompartments &&
         args.sessionMeta.compartmentInProgress &&
+        !args.resumeJoin &&
         !getActiveCompartmentRun(args.sessionId)
     ) {
         if (
@@ -768,7 +797,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
         args.canRunCompartments &&
         args.contextUsage.percentage >= BLOCK_UNTIL_DONE_PERCENTAGE
     ) {
-        let activeRun = getActiveCompartmentRun(args.sessionId);
+        let activeRun = getActiveCompartmentRun(args.sessionId) ?? args.resumeJoin;
         if (
             !activeRun &&
             hasEligibleHistoryForCompartment() &&
@@ -788,7 +817,16 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
                 "transform: cannot force-start compartment agent without client",
             );
         }
-        if (activeRun) {
+        // A run whose join already timed out is not waited for again (see
+        // awaitCompartmentRun), so there is no wait to put off.
+        if (activeRun && args.deferJoin && activeRun.inlineJoinTimedOutBudgetMs === undefined) {
+            deferredJoin = activeRun;
+            compartmentInProgress = true;
+            sessionLog(
+                args.sessionId,
+                "transform: the provider refused the last request for its size; running the emergency drop before waiting for the compartment agent",
+            );
+        } else if (activeRun) {
             // Notify user before blocking — the session will appear frozen at "Thinking"
             // while historian compacts. Without this, users have no idea what's happening.
             //
@@ -865,6 +903,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
         historianJoinTimedOut,
         historianJoinBudgetMs,
         historianJoinedRun,
+        deferredJoin,
         chainedRecoveryRuns,
         recoveryHistoryRemains,
         recoveryChainExhausted,

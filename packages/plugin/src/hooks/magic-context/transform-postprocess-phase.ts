@@ -2133,6 +2133,12 @@ export function evaluateEmergencyFailClosed(input: {
      * overflow or model-shrink recovery supplies it.
      */
     recoveryServedRequest?: { tokens: number; lineTokens: number };
+    /**
+     * This pass follows a provider size refusal, its emergency drop took tool
+     * output off the refused request, and a trusted count puts the result
+     * below the limit. That is the proof a history fold stands in for below.
+     */
+    refusedRequestReducedToFit?: boolean;
 }): EmergencyFailClosedDecision {
     const estimate = input.finalWireEstimate;
     const limit = input.providerProvenLimitTokens;
@@ -2167,7 +2173,11 @@ export function evaluateEmergencyFailClosed(input: {
     // the existing rule based on a provider-reported overflow. A conservative
     // estimate used to decide whether to send is not enough to refuse.
     const recoveryOrigin = input.emergencyRecoveryArmed ? input.emergencyRecoveryOrigin : null;
-    if (recoveryOrigin === "provider_overflow" && !input.foldMaterializedThisPass) {
+    if (
+        recoveryOrigin === "provider_overflow" &&
+        !input.foldMaterializedThisPass &&
+        input.refusedRequestReducedToFit !== true
+    ) {
         return { shouldAbort: true, reason: "provider-overflow-abort" };
     }
     // Recovery that summarized or folded part of the history is progress, not

@@ -271,6 +271,15 @@ describe("OpenCode 1: a request at the window whose fixed part is above the ceil
         expect(s.dropped()).toBe(0);
     });
 
+    test("another model's reading at 95% proves nothing about this model", async () => {
+        const s = await openSession();
+        await s.pass();
+        s.reading(58_000, OTHER_MODEL);
+        const { planner } = await s.pass();
+        expect(planner.join("\n")).toContain("already exceeds ceiling");
+        expect(s.dropped()).toBe(0);
+    });
+
     test("a refusal on one model does not count after a switch to another", async () => {
         const s = await openSession();
         s.reading(12_000, OTHER_MODEL);

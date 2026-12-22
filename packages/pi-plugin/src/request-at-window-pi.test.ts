@@ -5,6 +5,7 @@ import {
 	getOrCreateSessionMeta,
 	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage-meta";
+import { recordOverflowDetected } from "@magic-context/core/features/magic-context/storage-meta-persisted";
 import { getTagsBySession } from "@magic-context/core/features/magic-context/storage-tags";
 import { createTagger } from "@magic-context/core/features/magic-context/tagger";
 import { preloadTokenizer } from "@magic-context/core/hooks/magic-context/read-session-formatting";
@@ -16,6 +17,7 @@ import * as logger from "@magic-context/core/shared/logger";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import { createTestTempDirFromPath } from "@magic-context/core/shared/test-temp-dir";
 import {
+	__test,
 	clearContextHandlerSession,
 	registerPiContextHandler,
 } from "./context-handler";
@@ -49,7 +51,12 @@ afterEach(() => cleanup?.());
  */
 async function openSession(
 	harness: "pi" | "omp",
-	options: { reading?: number; live?: number; subagent?: boolean } = {},
+	options: {
+		reading?: number;
+		live?: number;
+		subagent?: boolean;
+		systemWords?: number;
+	} = {},
 ) {
 	await preloadTokenizer();
 	const dir = createTestTempDirFromPath(join(tmpdir(), "request-at-window-"));
@@ -69,7 +76,7 @@ async function openSession(
 		piStableIdScheme: 1,
 		isSubagent: options.subagent === true,
 	});
-	const system = " the".repeat(28_000);
+	const system = " the".repeat(options.systemWords ?? 28_000);
 	const { pi, handlers } = createFakePi();
 	Object.assign(pi, {
 		getAllTools: () => [
@@ -167,6 +174,8 @@ async function openSession(
 		};
 	};
 	return {
+		db,
+		sessionId,
 		pass,
 		refuse: (tokens: number) =>
 			counts.refusal(
@@ -227,6 +236,41 @@ describe.each([
 		expect(planner).toContain("provider size refusal");
 		expect(planner).toContain("drop at the window: all 2 tags");
 		expect(s.dropped()).toBe(2);
+	});
+
+	test("after a refusal, drops and sends without waiting for a running historian", async () => {
+		// With the fixed part above the ceiling and below it.
+		for (const systemWords of [28_000, 2_000]) {
+			const s = await openSession(harness, { systemWords });
+			await s.pass();
+			s.refuse(USABLE + 200);
+			recordOverflowDetected(
+				s.db,
+				s.sessionId,
+				undefined,
+				`${model.provider}/${model.id}`,
+				"provider_overflow",
+			);
+			s.say("Continue.");
+			let finish!: () => void;
+			const restore = __test.setInFlightHistorianForTests(
+				s.sessionId,
+				new Promise<void>((resolve) => {
+					finish = resolve;
+				}),
+			);
+			try {
+				// A pass that waited would use up its time budget and be refused.
+				const { planner, refused } = await s.pass();
+				expect(planner).toContain("provider size refusal");
+				expect(s.dropped()).toBe(2);
+				expect(refused).toBe(false);
+			} finally {
+				finish();
+				restore();
+				cleanup?.();
+			}
+		}
 	});
 
 	test("drops nothing after a refusal when the request would still not fit", async () => {
