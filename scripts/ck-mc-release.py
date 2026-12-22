@@ -25,7 +25,7 @@ NOTICES = "THIRD-PARTY-NOTICES.md"
 MANIFEST = "release-manifest.json"
 MODULE_PAGE = "module-magic-context.md"
 MODULE_PAGE_CHECKSUM = f"{MODULE_PAGE}.sha256"
-REQUIRES_CORE = "0.24.8"
+REQUIRES_CORE = "0.25.12"
 GLIBC_FLOOR = (2, 28)
 ROOT = Path(__file__).resolve().parents[1]
 
