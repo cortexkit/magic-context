@@ -5,12 +5,16 @@ import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ToolDefinition, tool } from "@opencode-ai/plugin";
+import { answer, EXAMPLE_CONFIG } from "../../../../crates/mc-module/gen/gen-tool-catalog";
+import fullFacade from "../../../../crates/mc-module/testdata/broca-facade-tools-full.json";
+import lightFacade from "../../../../crates/mc-module/testdata/broca-facade-tools-light.json";
+import { registerMagicContextTools } from "../../../pi-plugin/src/tools";
 import {
     measureAgentSurface,
     measurePromptSurfaceText,
 } from "../../scripts/prompt-surface-measurement";
 import { buildHiddenAgentRegistrations } from "../agents/hidden-agent-registrations";
-import type { MagicContextPluginConfig } from "../config";
+import { type MagicContextPluginConfig, parsePluginConfig } from "../config";
 import {
     buildCuratePrompt,
     CURATE_SYSTEM_PROMPT,
@@ -41,6 +45,9 @@ import {
     FULL_PARAMETER_DESCRIPTIONS,
     LIGHT_PARAMETER_DESCRIPTIONS,
 } from "../tools/parameter-descriptions";
+import { applyV2PromptSurfaceTools } from "../v2/hooks/context";
+import { registerTools } from "../v2/hooks/tools";
+import type { SessionContext, V2Context } from "../v2/hooks/types";
 import type { RustToolBackends } from "./rust-tool-backends";
 import { createToolRegistry, getCompactionOffRemovedToolIds } from "./tool-registry";
 import type { PluginContext } from "./types";
@@ -360,6 +367,131 @@ function providerParameters(definition: ToolDefinition): Record<string, unknown>
         }),
     );
 }
+
+it("keeps shipped tool text neutral across surfaces and presets", async () => {
+    isolateDb();
+    const db = openDatabase();
+    if (!db) throw new Error("Test database unavailable");
+    const runtime = createPromptSurfaceRuntime({
+        userConfigDirectory: tempDirs[0],
+        warn: () => undefined,
+    });
+    const violations: string[] = [];
+    const names =
+        /\b(?:OpenCode|Oh My Pi|OMP|Pi|Claude Code|Tauri|dreamer|historian|Broca|Thalamus)\b/gi;
+    // A forward-slash drive path cannot start with a second drive prefix.
+    const paths = /(?:~\/|\/Users\/|\/home\/|\b[A-Z]:(?:\\+|\/(?![A-Z]:)))[\w./\\-]*/gi;
+    const textFields = new Set([
+        "description",
+        "title",
+        "label",
+        "promptSnippet",
+        "promptGuidelines",
+    ]);
+    function scan(value: unknown, field: string, prose = false): void {
+        if (typeof value === "string" && prose) {
+            const matches = [...(value.match(names) ?? []), ...(value.match(paths) ?? [])];
+            if (matches.length) violations.push(`${field}: ${[...new Set(matches)].join(", ")}`);
+        } else if (value !== null && typeof value === "object") {
+            for (const [key, child] of Object.entries(value)) {
+                scan(child, `${field}.${key}`, prose || textFields.has(key));
+            }
+        }
+    }
+
+    for (const surface of ["full", "light"] as const) {
+        const promptSurface = { default: surface };
+        for (const smartNotesEnabled of [true, false]) {
+            const config = {
+                ...RUNNABLE_DREAMER,
+                smart_notes: { enabled: smartNotesEnabled },
+                prompt_surface: promptSurface,
+            };
+            const v1 = buildRegistry(config, undefined, runtime, undefined, true);
+            expect(Object.keys(v1)).toContain("ctx_memory_list");
+            for (const [id, definition] of Object.entries(v1)) {
+                const { args: _args, ...text } = definition;
+                scan(
+                    { ...text, parameters: providerParameters(definition) },
+                    `OC1/${surface}/${id}`,
+                );
+            }
+
+            const draft: SessionContext = {
+                sessionID: "test-session",
+                model: { providerID: "test-provider", id: "test-model" },
+                agent: "build",
+                messages: [],
+                system: [],
+                tools: {},
+                options: {},
+            };
+            const v2Host: Pick<V2Context, "tool"> = {
+                tool: {
+                    hook: async () => undefined,
+                    transform: async (register) =>
+                        register({
+                            update: () => undefined,
+                            add: (definition) => {
+                                draft.tools[definition.name] = definition;
+                            },
+                        }),
+                },
+            };
+            const registration = await registerTools(
+                v2Host as V2Context,
+                db,
+                parsePluginConfig(config),
+                undefined,
+                undefined,
+                async () => undefined,
+            );
+            registration.dispose();
+            applyV2PromptSurfaceTools(draft, runtime, promptSurface, smartNotesEnabled);
+            expect(Object.keys(draft.tools)).toContain("ctx_memory_list");
+            for (const [id, definition] of Object.entries(draft.tools)) {
+                scan(definition, `OC2/${surface}/${id}`);
+            }
+
+            const piTools: Array<{ name: string }> = [];
+            registerMagicContextTools(
+                {
+                    registerTool: (definition: { name: string }) => piTools.push(definition),
+                    registerCommand: () => undefined,
+                } as Parameters<typeof registerMagicContextTools>[0],
+                {
+                    db,
+                    smartNotesEnabled,
+                    promptSurface,
+                    promptSurfaceRuntime: runtime,
+                    allowDreamerActions: true,
+                    todowriteEnabled: true,
+                },
+            );
+            expect(piTools.map(({ name }) => name)).toContain("todowrite");
+            for (const definition of piTools) scan(definition, `Pi/${surface}/${definition.name}`);
+        }
+
+        // The Rust golden tests compare these arrays with the served manifest.
+        for (const definition of surface === "full" ? fullFacade : lightFacade) {
+            scan(definition, `manifest.get/${surface}/${definition.name}`);
+        }
+        for (const preset of ["head", "worker", "reader"]) {
+            for (const compaction of [undefined, { provider: "magic-context" }]) {
+                const composition = compaction ? { compaction } : undefined;
+                const params = { tool_descs: surface === "light" ? "concise" : "full" };
+                const { tools } = answer({ preset, params, composition }, EXAMPLE_CONFIG);
+                for (const definition of tools as Array<{ name: string }>) {
+                    scan(definition, `tool.catalog/${preset}/${surface}/${definition.name}`);
+                }
+            }
+        }
+    }
+
+    if (violations.length) {
+        throw new Error(`Non-neutral built-in tool text:\n${[...new Set(violations)].join("\n")}`);
+    }
+});
 
 describe("createToolRegistry — prompt-surface registration", () => {
     it("surface generators serialize the registered parameter descriptions", () => {

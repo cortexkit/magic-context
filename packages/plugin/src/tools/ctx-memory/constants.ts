@@ -17,5 +17,5 @@ Actions:
 - merge: collapse duplicates into one (ids: [two or more distinct ids of memories in the same category], content).
 - get: fetch by id (ids: 1–20), readable in every status.
 The call form that works on every host sends action, content, category and ids every time: argument-dropping providers only emit required fields. For get and archive pass content="" and any valid category; for write pass ids=[].
-Examples: category="CONFIG_VALUES", content="OpenCode source is at ~/Work/OSS/opencode" · category="CONSTRAINTS", content="Dashboard Tauri build needs RGBA PNGs, not grayscale"`;
+Examples: category="CONFIG_VALUES", content="The staging API listens on port 8443" · category="CONSTRAINTS", content="The mail provider rejects attachments over 10 MB, so large files go out as links"`;
 export const DEFAULT_SEARCH_LIMIT = 10;

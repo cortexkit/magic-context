@@ -88,12 +88,12 @@
         "tokens": 376
       },
       "ctx_memory": {
-        "chars": 1423,
-        "tokens": 343
+        "chars": 1446,
+        "tokens": 342
       },
       "ctx_search": {
-        "chars": 1413,
-        "tokens": 347
+        "chars": 1401,
+        "tokens": 341
       }
     },
     "serializedParameterSchemas": {
@@ -119,9 +119,9 @@
       },
       "totalTokens": 867
     },
-    "builtInProviderVisibleTotal": 4116
+    "builtInProviderVisibleTotal": 4109
   },
-  "mutableProseBaseline": 3249,
+  "mutableProseBaseline": 3242,
   "integerLightCeiling": 1917,
   "includedSurfaces": [
     "The primary built-in full guidance section for the exact feature variant above.",

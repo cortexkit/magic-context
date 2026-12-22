@@ -19006,16 +19006,16 @@ Actions:
 - merge: collapse duplicates into one (ids: [two or more distinct ids of memories in the same category], content).
 - get: fetch by id (ids: 1–20), readable in every status.
 The call form that works on every host sends action, content, category and ids every time: argument-dropping providers only emit required fields. For get and archive pass content="" and any valid category; for write pass ids=[].
-Examples: category="CONFIG_VALUES", content="OpenCode source is at ~/Work/OSS/opencode" · category="CONSTRAINTS", content="Dashboard Tauri build needs RGBA PNGs, not grayscale""#.to_string()
+Examples: category="CONFIG_VALUES", content="The staging API listens on port 8443" · category="CONSTRAINTS", content="The mail provider rejects attachments over 10 MB, so large files go out as links""#.to_string()
 }
 
 fn ctx_search_description() -> String {
     r#"Search the archive — everything that ever happened in this project, not just what is on your desk.
 
 Retrieval matches meaning and exact words and fuses them, so phrase `query` as a natural-language question that still carries the exact terms you expect in the answer (paths, symbols, config keys, error strings); a bare keyword stack finds less.
-- "where is the opencode source code path?"  (a location you once knew)
+- "where is the invoice template stored?"  (a location you once knew)
 - "why did we choose SQLite over postgres?"  (a decision and its reasons)
-- "how does the dreamer lease work?"  (a mechanism discussed or implemented earlier)
+- "how does the payment retry work?"  (a mechanism discussed or implemented earlier)
 - Not: "upload client retry backoff config"
 
 Results only contain what you CANNOT currently see — memories already in <project-memory> and the live tail are filtered out. A query that is just memory ids (`#7234`, `12, 34`) resolves them directly.
