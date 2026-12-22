@@ -135,7 +135,8 @@ export function piWithoutCodexUserDateReminder(
 	sent: readonly unknown[],
 	cwd: string | undefined,
 ): readonly unknown[] | undefined {
-	const index = sent.findLastIndex((item) => object(item)?.role === "user");
+	let index = sent.length - 1;
+	while (index >= 0 && object(sent[index])?.role !== "user") index--;
 	const row = object(sent[index]);
 	if (!cwd || !row || !Array.isArray(row.content)) return undefined;
 	const [first, ...content] = row.content;
