@@ -2279,7 +2279,7 @@ mod tests {
         let conn = crate::context_db::ContextDb::fresh_in_memory();
         for (session, kind) in [
             ("main", crate::preset::HistorySource::Primary),
-            ("worker", crate::preset::HistorySource::Subagent),
+            ("ordinary-worker", crate::preset::HistorySource::Subagent),
         ] {
             conn.execute("INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES (?1,'mock','p',1)", [session]).unwrap();
             conn.execute(
@@ -2291,8 +2291,18 @@ mod tests {
         for (session, number, role, content) in [
             ("main", 900, "user", "The release gate stays strict."),
             ("main", 901, "assistant", "The release gate is strict now."),
-            ("worker", 1, "user", "Check the release gate and report."),
-            ("worker", 2, "assistant", "The release gate has two holes."),
+            (
+                "ordinary-worker",
+                1,
+                "user",
+                "Check the release gate and report.",
+            ),
+            (
+                "ordinary-worker",
+                2,
+                "assistant",
+                "The release gate has two holes.",
+            ),
         ] {
             conn.execute("INSERT INTO message_history_fts(session_id,message_ordinal,message_id,role,content) VALUES (?1,?2,?3,?4,?5)", params![session, number, format!("{session}-{number}"), role, content]).unwrap();
             conn.execute("INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid,message_time_ms) VALUES (?1,?2,?3,1000)", params![session, number, conn.last_insert_rowid()]).unwrap();
@@ -2310,7 +2320,7 @@ mod tests {
         assert!(!found.contains("Check the release gate"), "{found}");
         assert!(!found.contains("has two holes"), "{found}");
         // A stored reference into a worker's chat still resolves.
-        assert!(history.scope.contains("worker"));
+        assert!(history.scope.contains("ordinary-worker"));
     }
 
     #[test]
