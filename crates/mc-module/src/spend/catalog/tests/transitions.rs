@@ -80,28 +80,21 @@ async fn probe_legacy(cache: &Catalog) -> Script {
     route
 }
 
-async fn assert_sends(reporter: &Reporter, expected: &[u64]) {
+async fn assert_sends(reporter: &Reporter, expected: &[Option<u64>]) {
     let mut budget = tracker(reporter, expected.iter().map(|_| Answer::Reply(ALLOW)));
     for (n, &amount) in expected.iter().enumerate() {
         voyage_rerank(reporter).await;
-        assert_eq!(
-            budget.try_recv().unwrap()["params"]["est_cost_nanos"],
-            amount,
-            "send {n}"
-        );
+        assert_eq!(estimate_of(&budget.try_recv().unwrap()), amount, "send {n}");
     }
 }
 
 async fn sends(
     reporter: &Reporter,
     budget: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
-    amount: u64,
+    amount: Option<u64>,
 ) {
     voyage_rerank(reporter).await;
-    assert_eq!(
-        budget.try_recv().unwrap()["params"]["est_cost_nanos"],
-        amount
-    );
+    assert_eq!(estimate_of(&budget.try_recv().unwrap()), amount);
 }
 
 async fn load(path: &Path, store: &impl LatchStore) -> Reporter {
@@ -160,12 +153,12 @@ async fn withdrawn_file_drops_held_prices_and_logs_once() {
             Answer::Reply(ALLOW),
         ],
     );
-    sends(&reporter, &mut budget, 150).await;
+    sends(&reporter, &mut budget, Some(150)).await;
     let capture = crate::test_log::capture();
     write(&path, &withdrawn());
     expire_check(cache).await;
-    sends(&reporter, &mut budget, 180).await;
-    sends(&reporter, &mut budget, 180).await;
+    sends(&reporter, &mut budget, None).await;
+    sends(&reporter, &mut budget, None).await;
     voyage_send(
         &reporter,
         Retrieval::Embedding {
@@ -176,7 +169,7 @@ async fn withdrawn_file_drops_held_prices_and_logs_once() {
     .await;
     let embedding = budget.try_recv().unwrap();
     assert_eq!(embedding["params"]["kind"], "embedding");
-    assert_eq!(embedding["params"]["est_cost_nanos"], 180);
+    assert_eq!(estimate_of(&embedding), None);
     assert!(cache.state().prices.is_none());
     assert_eq!(
         capture.count("stopped using Voyage prices because Model Catalog was withdrawn"),
@@ -206,15 +199,15 @@ async fn missing_file_and_silent_status_hide_but_keep_the_verified_price() {
             Answer::Reply(ALLOW),
         ],
     );
-    sends(&reporter, &mut budget, 150).await;
+    sends(&reporter, &mut budget, Some(150)).await;
     std::fs::remove_file(&path).unwrap();
     expire_check(cache).await;
     status_only(cache, None).await;
-    sends(&reporter, &mut budget, 180).await;
+    sends(&reporter, &mut budget, None).await;
     assert!(cache.state().prices.is_some());
     assert!(cache.state().withdrawal.is_none());
     status_only(cache, Some(status_with(1, &verified(OLD)))).await;
-    sends(&reporter, &mut budget, 150).await;
+    sends(&reporter, &mut budget, Some(150)).await;
 }
 
 #[tokio::test]
@@ -231,7 +224,7 @@ async fn readable_file_keeps_cached_prices_during_get_outage() {
     ]);
     cache.refresh(&route).await;
     route.assert_finished();
-    assert_sends(&reporter, &[150]).await;
+    assert_sends(&reporter, &[Some(150)]).await;
 }
 
 struct ChangeDuringGet {
@@ -271,7 +264,7 @@ async fn file_id_change_between_status_and_get_discards_data() {
     };
     cache.refresh(&route).await;
     route.route.assert_finished();
-    assert_sends(&reporter, &[180]).await;
+    assert_sends(&reporter, &[None]).await;
     assert!(cache.state().prices.is_none());
 }
 
@@ -286,7 +279,7 @@ async fn changed_verified_id_drops_copy_and_wakes_refresh_without_delaying_send(
     cache.0.refresh.notified().await; // Consume the startup wake.
     write(&path, &verified(NEW));
     expire_check(cache).await;
-    assert_sends(&reporter, &[180]).await;
+    assert_sends(&reporter, &[None]).await;
     assert!(cache.state().prices.is_none());
     tokio::time::timeout(Duration::from_millis(100), cache.0.refresh.notified())
         .await
@@ -308,7 +301,7 @@ async fn missing_file_and_get_refusal_stay_withdrawn_across_restart() {
     ]);
     cache.refresh(&route).await;
     route.assert_finished();
-    assert_sends(&reporter, &[180]).await;
+    assert_sends(&reporter, &[None]).await;
     until(|| cache.state().saved).await;
     assert!(
         store.load().await.unwrap().is_some(),
@@ -319,7 +312,7 @@ async fn missing_file_and_get_refusal_stay_withdrawn_across_restart() {
 
     let restarted = load(&path, &store).await;
     let route = probe_legacy(&restarted.0.catalog).await;
-    assert_sends(&restarted, &[180]).await;
+    assert_sends(&restarted, &[None]).await;
     assert_eq!(
         route.0.lock().unwrap().len(),
         1,
@@ -348,7 +341,7 @@ async fn get_refusal_after_file_vanishes_stays_withdrawn_across_restart() {
     };
     cache.refresh(&route).await;
     route.route.assert_finished();
-    assert_sends(&reporter, &[180]).await;
+    assert_sends(&reporter, &[None]).await;
     until(|| cache.state().saved).await;
     assert_eq!(
         store.load().await.unwrap().unwrap().held_id.as_deref(),
@@ -359,7 +352,7 @@ async fn get_refusal_after_file_vanishes_stays_withdrawn_across_restart() {
 
     let restarted = load(&path, &store).await;
     let route = probe_legacy(&restarted.0.catalog).await;
-    assert_sends(&restarted, &[180]).await;
+    assert_sends(&restarted, &[None]).await;
     assert_eq!(
         route.0.lock().unwrap().len(),
         1,
@@ -374,7 +367,7 @@ async fn withdrawn_status_is_persisted_even_without_a_trust_file() {
     let (reporter, persist) = start(&path, latch::McDb(store.0.clone())).await;
     let cache = &reporter.0.catalog;
     status_only(cache, Some(status_with(1, &withdrawn()))).await;
-    assert_sends(&reporter, &[180]).await;
+    assert_sends(&reporter, &[None]).await;
     until(|| cache.state().saved).await;
     assert_eq!(
         store.load().await.unwrap().unwrap().id.as_deref(),
@@ -394,18 +387,18 @@ async fn withdrawn_file_vanishing_between_reads_cannot_restore_prices_even_after
     let mut budget = tracker(&reporter, [Answer::Reply(ALLOW), Answer::Reply(ALLOW)]);
     write(&path, &withdrawn());
     expire_check(cache).await;
-    sends(&reporter, &mut budget, 180).await;
+    sends(&reporter, &mut budget, None).await;
     std::fs::remove_file(&path).unwrap();
     expire_check(cache).await;
     status_only(cache, Some(status(2, 2))).await;
-    sends(&reporter, &mut budget, 180).await;
+    sends(&reporter, &mut budget, None).await;
     until(|| cache.state().saved).await;
     stop(persist).await;
     drop(reporter);
 
     let restarted = load(&path, &store).await;
     let route = probe_legacy(&restarted.0.catalog).await;
-    assert_sends(&restarted, &[180]).await;
+    assert_sends(&restarted, &[None]).await;
     assert_eq!(
         route.0.lock().unwrap().len(),
         1,
@@ -469,16 +462,16 @@ async fn recovery_waits_for_the_save_and_requires_a_new_permitted_id() {
     let capture = crate::test_log::capture();
     write(&path, &withdrawn());
     expire_check(cache).await;
-    sends(&reporter, &mut budget, 180).await;
+    sends(&reporter, &mut budget, None).await;
     tokio::time::timeout(Duration::from_secs(2), entered.notified())
         .await
         .unwrap();
     std::fs::remove_file(&path).unwrap();
     expire_check(cache).await;
     status_only(cache, Some(status_with(1, &verified(OLD)))).await;
-    sends(&reporter, &mut budget, 180).await;
+    sends(&reporter, &mut budget, None).await;
     status_only(cache, Some(status_with(1, &verified(NEW)))).await;
-    sends(&reporter, &mut budget, 180).await;
+    sends(&reporter, &mut budget, None).await;
     assert!(
         cache.state().recovery.is_none(),
         "do not start recovery before the withdrawal is saved"
@@ -502,12 +495,12 @@ async fn recovery_waits_for_the_save_and_requires_a_new_permitted_id() {
             "the withdrawal's own id must not release the withdrawal"
         );
     }
-    sends(&reporter, &mut budget, 180).await;
+    sends(&reporter, &mut budget, None).await;
     status_only(cache, Some(status_with(1, &verified(NEW)))).await;
     until(|| cache.state().withdrawal.is_none()).await;
     assert!(db.load().await.unwrap().is_none());
     refresh(cache, 1, &verified(NEW), 70_000_000).await;
-    sends(&reporter, &mut budget, 210).await;
+    sends(&reporter, &mut budget, Some(210)).await;
     assert_eq!(
         capture.count("using Voyage prices again after Model Catalog recovery"),
         1
@@ -560,7 +553,7 @@ async fn a_withdrawal_during_the_recovery_write_is_stored_again() {
 
     let restarted = load(&path, &db).await;
     let route = probe_legacy(&restarted.0.catalog).await;
-    assert_sends(&restarted, &[180]).await;
+    assert_sends(&restarted, &[None]).await;
     assert_eq!(
         route.0.lock().unwrap().len(),
         1,
@@ -577,13 +570,13 @@ async fn a_vanished_file_hides_prices_until_status_answers_again() {
     let cache = &reporter.0.catalog;
     refresh(cache, 1, &verified(OLD), 50_000_000).await;
     let mut budget = tracker(&reporter, (0..3).map(|_| Answer::Reply(ALLOW)));
-    sends(&reporter, &mut budget, 150).await;
+    sends(&reporter, &mut budget, Some(150)).await;
     std::fs::remove_file(&path).unwrap();
     expire_check(cache).await;
     // The status answer from before the file changed must not vouch for it.
-    sends(&reporter, &mut budget, 180).await;
+    sends(&reporter, &mut budget, None).await;
     status_only(cache, Some(status_with(1, &verified(OLD)))).await;
-    sends(&reporter, &mut budget, 150).await;
+    sends(&reporter, &mut budget, Some(150)).await;
 }
 
 #[tokio::test]
@@ -601,7 +594,7 @@ async fn recovered_restart_accepts_the_legacy_status_and_data_wire() {
     let cache = &reporter.0.catalog;
     status_only(cache, Some(status_with(1, &verified(NEW)))).await;
     until(|| cache.state().withdrawal.is_none()).await;
-    assert_sends(&reporter, &[180]).await;
+    assert_sends(&reporter, &[None]).await;
     stop(persist).await;
     drop(reporter);
 
@@ -610,7 +603,7 @@ async fn recovered_restart_accepts_the_legacy_status_and_data_wire() {
     let restarted = load(&path, &db).await;
     let route = probe_legacy(&restarted.0.catalog).await;
     route.assert_finished();
-    assert_sends(&restarted, &[150]).await;
+    assert_sends(&restarted, &[Some(150)]).await;
 }
 
 #[tokio::test]
@@ -629,7 +622,7 @@ async fn idless_refusal_after_recovery_creates_a_new_durable_withdrawal() {
     status_only(cache, Some(status_with(1, &verified(NEW)))).await;
     until(|| cache.state().withdrawal.is_none()).await;
     status_only(cache, Some(json!({"code": CODE_CATALOG_WITHDRAWN}))).await;
-    assert_sends(&reporter, &[180]).await;
+    assert_sends(&reporter, &[None]).await;
     until(|| cache.state().saved).await;
     let saved = db
         .load()

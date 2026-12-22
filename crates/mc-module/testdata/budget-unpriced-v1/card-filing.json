@@ -1,0 +1,53 @@
+{
+  "method": "consent.request",
+  "params": {
+    "args_digest": "example-card",
+    "dedup_key": "example-card",
+    "default": "deny",
+    "expires_in_ms": 86400000,
+    "facts": [
+      {
+        "label": "Daily limit",
+        "value": "$5.00"
+      },
+      {
+        "label": "Spent today",
+        "value": "$5.00"
+      },
+      {
+        "label": "Price",
+        "value": "Not known"
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "no_answer": "The spend stays blocked while the limit is reached.",
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_once",
+        "label": "Allow once"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Your $5.00 daily limit is reached. The price of this request isn't known. Allow it once?",
+    "requester_ref": "example-card",
+    "require_presence": true,
+    "scope": {
+      "limit": "overall",
+      "spend_kind": "limit"
+    },
+    "target": {
+      "kind": "spend",
+      "label": "Spending Tracker"
+    },
+    "title": "Spending limit reached",
+    "urgency": "normal"
+  }
+}

@@ -100,7 +100,10 @@ fn all_tracker_samples_decode_with_the_wire_types() {
         // An established route returns these ErrorBody samples outside the reply envelope.
         let error: subc_protocol::ErrorBody =
             serde_json::from_value(sample["reply"].clone()).unwrap();
-        assert!(budget::malformed_card(&error.code, error.detail.as_ref()));
+        assert_eq!(
+            budget::too_old(&error.code, error.detail.as_ref()),
+            Some(budget::TooOld::Card)
+        );
     }
     assert_eq!(release["request"]["method"], contract::RELEASE);
     let req: contract::ReleaseRequest =
@@ -143,7 +146,7 @@ async fn allow_makes_both_calls_and_ingests_their_matching_request_ids() {
         [0.5]
     );
     let mut ids = Vec::new();
-    for (kind, estimate) in [("embedding", 120), ("search", 180)] {
+    for kind in ["embedding", "search"] {
         let request = budget.try_recv().expect("missing pre-call verdict");
         let params = &request["params"];
         assert_eq!(params["project_id"], PROJECT);
@@ -151,7 +154,7 @@ async fn allow_makes_both_calls_and_ingests_their_matching_request_ids() {
         assert!(params.get("agent_id").is_none());
         assert_eq!(params["card"], "never");
         assert_eq!(params["kind"], kind);
-        assert_eq!(params["est_cost_nanos"], estimate);
+        assert!(params.get("est_cost_nanos").is_none());
         let report = received(&mut spend).await;
         assert_eq!(report["params"]["budget_request_id"], params["request_id"]);
         ids.push(params["request_id"].clone());
@@ -244,6 +247,57 @@ async fn an_old_tracker_blocks_retrieval_and_logs_its_card_refusal_once() {
     }
     assert_eq!(capture.count("Spending Tracker rejected card=never"), 1);
     assert_eq!(endpoint.connections.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_tracker_that_needs_a_price_lets_retrieval_go_ahead_and_logs_once() {
+    const OLD: &str = r#"{"code":"malformed","message":"Malformed budget request","detail":{"field":"est_cost_nanos"}}"#;
+    let endpoint = Endpoint::hanging().await;
+    let reporter = Reporter::default();
+    let mut budget = tracker(&reporter, [Answer::Reply(OLD), Answer::Reply(OLD)]);
+    let (embedding, _) = configured(&endpoint, &reporter, true).await;
+    let capture = crate::test_log::capture();
+    for _ in 0..2 {
+        endpoint.respond(200, EMBED, false);
+        assert!(embedding.embed_search_query("query").await.is_some());
+        assert!(budget.try_recv().unwrap()["params"]
+            .get("est_cost_nanos")
+            .is_none());
+    }
+    assert_eq!(capture.count("too old for a request without a price"), 1);
+}
+
+#[test]
+fn unpriced_samples_read_as_the_tracker_and_this_module_mean_them() {
+    macro_rules! sample {
+        ($name:literal) => {
+            serde_json::from_str::<Value>(include_str!(concat!(
+                "../../../testdata/budget-unpriced-v1/",
+                $name,
+                ".json"
+            )))
+            .unwrap()
+        };
+    }
+    for (sample, decision) in [
+        (sample!("allow-with-hold"), "allow"),
+        (sample!("allow-repeat"), "allow"),
+        (sample!("refuse-at-limit"), "refuse"),
+        (sample!("pending-at-limit"), "pending"),
+    ] {
+        assert!(matches!(
+            contract::decode_verdict_ask(&sample["request"]["params"]).unwrap(),
+            contract::VerdictAsk::Unpriced(_)
+        ));
+        let verdict = budget::decode(sample["reply"].to_string().as_bytes()).unwrap();
+        assert_eq!(serde_json::to_value(verdict).unwrap()["decision"], decision);
+    }
+    let refused = sample!("malformed-null-estimate");
+    let error: subc_protocol::ErrorBody = serde_json::from_value(refused["reply"].clone()).unwrap();
+    assert_eq!(
+        budget::too_old(&error.code, error.detail.as_ref()),
+        Some(budget::TooOld::NoEstimate)
+    );
 }
 
 #[tokio::test(start_paused = true)]

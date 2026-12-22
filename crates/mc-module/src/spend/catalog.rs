@@ -214,7 +214,7 @@ impl Catalog {
                     tracing::warn!(
                         model,
                         reason = fallback.reason(),
-                        "ck-mc: using the fixed estimate for Voyage input tokens"
+                        "ck-mc: no Voyage price is known; spending checks go out without one"
                     );
                 }
                 None

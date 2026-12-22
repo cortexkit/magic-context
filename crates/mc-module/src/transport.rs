@@ -613,10 +613,11 @@ impl crate::spend::BudgetRoute for SharedConsumer {
                 && error.never_forwarded() == Some(true)
             {
                 RouteFailure::NotInstalled
-            } else if error.established_refusal().is_some_and(|body| {
-                crate::spend::malformed_card(&body.code, body.detail.as_ref())
-            }) {
-                RouteFailure::MalformedCard
+            } else if let Some(what) = error
+                .established_refusal()
+                .and_then(|body| crate::spend::too_old(&body.code, body.detail.as_ref()))
+            {
+                RouteFailure::TooOld(what)
             } else {
                 RouteFailure::Unavailable
             }

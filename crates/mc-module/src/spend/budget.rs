@@ -12,7 +12,6 @@ use tokio::time::Instant;
 use super::{catalog::Catalog, Report, PUSH_TIMEOUT, RETRY_FIRST, RETRY_MAX};
 
 const VERDICT_TIMEOUT: Duration = Duration::from_millis(300);
-const FALLBACK_NANODOLLARS_PER_INPUT_TOKEN: u64 = 60;
 
 pub(crate) const SKIPPED: &str = "spending_limit";
 pub(crate) const NOTICE: &str =
@@ -67,12 +66,28 @@ pub(crate) trait Route: Send + Sync + 'static {
 
 pub(crate) enum RouteFailure {
     NotInstalled,
-    MalformedCard,
+    TooOld(TooOld),
     Unavailable,
 }
 
-pub(crate) fn malformed_card(code: &str, detail: Option<&Value>) -> bool {
-    code == wire::MALFORMED && detail.and_then(|detail| detail["field"].as_str()) == Some("card")
+/// What a Spending Tracker older than this module can't read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TooOld {
+    /// `card: "never"`.
+    Card,
+    /// A request without `est_cost_nanos`.
+    NoEstimate,
+}
+
+pub(crate) fn too_old(code: &str, detail: Option<&Value>) -> Option<TooOld> {
+    if code != wire::MALFORMED {
+        return None;
+    }
+    match detail?["field"].as_str()? {
+        "card" => Some(TooOld::Card),
+        "est_cost_nanos" => Some(TooOld::NoEstimate),
+        _ => None,
+    }
 }
 
 pub(crate) fn decode(bytes: &[u8]) -> Result<Verdict, ReplyDecodeError> {
@@ -99,6 +114,7 @@ fn log_verdict(request_id: &str, verdict: &Verdict) {
 pub(super) struct Budget {
     route: Arc<dyn Route>,
     card_logged: AtomicBool,
+    no_estimate_logged: AtomicBool,
     background: Mutex<HashMap<Option<String>, Backoff>>,
 }
 
@@ -130,6 +146,7 @@ impl Budget {
         Self {
             route: Arc::new(route),
             card_logged: AtomicBool::new(false),
+            no_estimate_logged: AtomicBool::new(false),
             background: Mutex::default(),
         }
     }
@@ -158,41 +175,47 @@ impl Budget {
         let estimate = catalog
             .estimate(&report.provider, report.model.as_deref(), tokens)
             .await;
-        // The budget wire requires est_cost_nanos even without a catalog price.
-        let estimate = estimate.unwrap_or_else(|| {
-            tokens
-                .saturating_mul(FALLBACK_NANODOLLARS_PER_INPUT_TOKEN)
-                .min(wire::MAX_NANOS)
-        });
-        let mut request =
-            wire::VerdictRequest::new(report.producer_ref.clone(), work.kind(), estimate)
-                .with_card(CardPolicy::Never)
-                .with_credential_id(&report.account_ref);
-        request.project_id.clone_from(project);
-        let body = cortexkit_role_compaction::wire::encode(wire::VERDICT, &request);
+        let request_id = report.producer_ref.clone();
+        let body = match estimate {
+            Some(estimate) => {
+                let mut request = wire::VerdictRequest::new(&request_id, work.kind(), estimate)
+                    .with_card(CardPolicy::Never)
+                    .with_credential_id(&report.account_ref);
+                request.project_id.clone_from(project);
+                cortexkit_role_compaction::wire::encode(wire::VERDICT, &request)
+            }
+            // A guessed price would reserve an amount nobody can check. The
+            // tracker takes the request without one and still applies limits
+            // that are already reached.
+            None => {
+                let mut request = wire::UnpricedVerdictRequest::new(&request_id, work.kind())
+                    .with_card(CardPolicy::Never)
+                    .with_credential_id(&report.account_ref);
+                request.project_id.clone_from(project);
+                cortexkit_role_compaction::wire::encode(wire::VERDICT, &request)
+            }
+        };
         let result =
             tokio::time::timeout(VERDICT_TIMEOUT, self.route.call(body, VERDICT_TIMEOUT)).await;
         let verdict = match result {
             Ok(Ok(bytes)) => {
-                match decode(&bytes).inspect(|verdict| log_verdict(&request.request_id, verdict)) {
+                match decode(&bytes).inspect(|verdict| log_verdict(&request_id, verdict)) {
                     Ok(Verdict::Allow { hold_id, .. }) => Ok(Some(Allow {
-                        request_id: request.request_id,
+                        request_id,
                         hold: hold_id.map(|id| Hold {
                             route: self.route.clone(),
                             id: Some(id),
                         }),
                     })),
                     Ok(Verdict::Refuse { .. }) => Err(Blocked::Refused),
-                    Err(ReplyDecodeError::Refused { code, detail, .. })
-                        if malformed_card(&code, detail.as_ref()) =>
-                    {
-                        self.old_tracker()
+                    Err(ReplyDecodeError::Refused { code, detail, .. }) => {
+                        self.old_tracker(too_old(&code, detail.as_ref()))
                     }
                     _ => Err(Blocked::Unavailable),
                 }
             }
             Ok(Err(RouteFailure::NotInstalled)) => Ok(None),
-            Ok(Err(RouteFailure::MalformedCard)) => self.old_tracker(),
+            Ok(Err(RouteFailure::TooOld(what))) => self.old_tracker(Some(what)),
             _ => Err(Blocked::Unavailable),
         };
         if background {
@@ -227,11 +250,25 @@ impl Budget {
         verdict.map_err(|_| ())
     }
 
-    fn old_tracker(&self) -> Result<Option<Allow>, Blocked> {
-        if !self.card_logged.swap(true, Ordering::Relaxed) {
-            tracing::warn!("ck-mc: Spending Tracker rejected card=never; metered retrieval requires a compatible tracker");
+    /// What a refusal that names a member of our request means for the call.
+    fn old_tracker(&self, what: Option<TooOld>) -> Result<Option<Allow>, Blocked> {
+        match what {
+            Some(TooOld::Card) => {
+                if !self.card_logged.swap(true, Ordering::Relaxed) {
+                    tracing::warn!("ck-mc: Spending Tracker rejected card=never; metered retrieval requires a compatible tracker");
+                }
+                Err(Blocked::Unavailable)
+            }
+            // The contract treats a tracker that can't take a request without
+            // an estimate like a missing one: the call goes ahead.
+            Some(TooOld::NoEstimate) => {
+                if !self.no_estimate_logged.swap(true, Ordering::Relaxed) {
+                    tracing::warn!("ck-mc: Spending Tracker is too old for a request without a price; metered retrieval goes ahead unchecked");
+                }
+                Ok(None)
+            }
+            None => Err(Blocked::Unavailable),
         }
-        Err(Blocked::Unavailable)
     }
 }
 

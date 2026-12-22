@@ -199,6 +199,16 @@ async fn unusable_rates_fall_back_and_log_each_model_only_once() {
     }
 }
 
+/// The estimate a verdict request carries. A request without one leaves the
+/// member out; the tracker refuses `null`.
+fn estimate_of(request: &Value) -> Option<u64> {
+    let member = request["params"]
+        .as_object()
+        .unwrap()
+        .get("est_cost_nanos")?;
+    Some(member.as_u64().expect("an estimate is a number"))
+}
+
 async fn voyage_rerank(reporter: &Reporter) {
     voyage_send(
         reporter,
@@ -286,5 +296,5 @@ async fn voyage_rerank_does_not_wait_for_a_hanging_catalog() {
     tokio::time::timeout(Duration::from_secs(2), voyage_rerank(&reporter))
         .await
         .expect("a hanging catalog must not delay the paid call");
-    assert_eq!(budget.try_recv().unwrap()["params"]["est_cost_nanos"], 180);
+    assert_eq!(estimate_of(&budget.try_recv().unwrap()), None);
 }
