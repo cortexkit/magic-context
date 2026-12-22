@@ -24,6 +24,7 @@ use tokio::time::{timeout_at, Instant};
 
 use super::account_wait::{
     caller_next_ms, refusal_retry_after_secs, AccountWait, Reselect, SendKind, MAX_RETRY_HINT,
+    UNTRUSTED_LIST_WAIT,
 };
 use super::two_pass::turn_one;
 use super::{chunk, fit};
@@ -54,7 +55,8 @@ pub(super) const MAX_OUTPUT_TOKENS: u64 = 65_536;
 pub(crate) const RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const CLEANUP_GRACE: Duration = Duration::from_secs(5);
 const TIMED_OUT: &str = "the run did not finish in time";
-/// The runner did not send a request because its model list is no longer trusted.
+/// The model list is no longer trusted: the runner sent nothing, or routing
+/// chose nothing.
 pub(crate) const CATALOG_WITHDRAWN: &str = "catalog_withdrawn";
 /// The runner could not read the newly trusted list yet.
 const MODEL_LIST_REFRESH_FAILED: &str = "model_list_refresh_failed";
@@ -452,7 +454,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     // erase the route failure that made the fallback necessary.
                     if paid_failure.is_none() && failure.is_none() && person_ending.is_none() {
                         if let Some(wait) =
-                            AccountWait::of_routing_not_ready(&error, SendKind::TurnOne, now_ms())
+                            AccountWait::of_routing_unready(&error, SendKind::TurnOne, now_ms())
                         {
                             return Err(SummaryError::NeverRan(wait));
                         }
@@ -3187,7 +3189,7 @@ fn catalog_wait(cause: Option<&str>, send: SendKind) -> AccountWait {
     // list can stay untrusted for hours, including for a cause we don't recognize.
     let delay = match cause.unwrap_or(TRUST_RECORD_UNREADABLE) {
         MODEL_LIST_REFRESH_FAILED | MODEL_LIST_REPLACED => backoff(MAX_RETRIES - 1),
-        _ => Duration::from_secs(60),
+        _ => UNTRUSTED_LIST_WAIT,
     };
     runner_wait(CATALOG_WITHDRAWN, send, delay)
 }

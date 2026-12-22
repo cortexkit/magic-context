@@ -1427,6 +1427,54 @@ async fn check_catalog_withdrawn_nightly(paid: bool) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn routing_without_a_trusted_model_list_parks_a_nightly_task_without_a_failure() {
+    let (_dir, db) = store();
+    let engine = engine(1);
+    let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
+    client
+        .route_script
+        .lock()
+        .unwrap()
+        .push_back(Err(crate::routing::RouteError {
+            code: "catalog_withdrawn".into(),
+            message: "the model list is not trusted now".into(),
+            detail: Some(json!({"state": "withdrawn"})),
+        }));
+    let settings = Settings::default();
+    engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, 1);
+    make_due(&db);
+    db.with_connection(|conn| conn.execute("UPDATE dream_schedules SET failures = 2", []))
+        .unwrap();
+
+    let before = now_ms();
+    DispatchFence::tick(&engine, &db, &client, &settings, before)
+        .settled(&engine)
+        .await;
+    let after = now_ms();
+    let (outcome, failure_class, batches): (String, Option<String>, String) = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT outcome, failure_class, batches_json FROM dream_task_runs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!((outcome.as_str(), failure_class), ("waiting", None));
+    let batches: serde_json::Value = serde_json::from_str(&batches).unwrap();
+    assert_eq!(batches[0]["code"], "catalog_withdrawn");
+    let deadline = batches[0]["wait_until"].as_i64().unwrap();
+    assert!((before + 60_000..=after + 60_000).contains(&deadline));
+    let failures: i64 = db
+        .with_connection(|conn| {
+            conn.query_row("SELECT failures FROM dream_schedules", [], |row| row.get(0))
+        })
+        .unwrap();
+    assert_eq!(failures, 2, "the earlier failures stay as they were");
+    assert!(client.sends.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn routing_not_ready_parks_a_nightly_task_without_spending_an_attempt_or_budget() {
     let (_dir, db) = store();
     let engine = engine(1);

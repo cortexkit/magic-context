@@ -28,6 +28,7 @@ use cortexkit_role_routing::select::{SelectAnswer, SelectRequest};
 use serde_json::Value;
 use tokio::time::{timeout_at, Instant};
 
+use super::run::CATALOG_WITHDRAWN;
 use crate::routing::{self, Router};
 
 /// How long summaries wait when the runner names no time. The contract
@@ -45,6 +46,9 @@ pub const MAX_ROUTING_WAIT_MS: i64 = 60 * 60 * 1000;
 const MAX_RESELECT_WAIT_MS: i64 = 15 * 60 * 1000;
 pub(super) const MAX_RETRY_HINT: Duration = Duration::from_secs(30);
 pub(crate) const ROUTING_NOT_READY: &str = "routing_not_ready";
+/// How long to wait for a trusted model list when nothing says that a new
+/// one is already there. It can stay untrusted for hours.
+pub(super) const UNTRUSTED_LIST_WAIT: Duration = Duration::from_secs(60);
 const MAX_REFUSED_ROUTES: usize = 4;
 /// The shortest wait. A hint of zero, or a reset time already past (a
 /// runner with a stale clock or quota record), would otherwise let every
@@ -202,31 +206,40 @@ impl AccountWait {
         }
     }
 
-    /// Routing has not chosen a route, so the caller can retry without
-    /// counting a failure for the send that was never made.
-    pub(crate) fn of_routing_not_ready(
+    /// Routing chose nothing for a reason that no other model changes: it is
+    /// still starting, or the model list it chooses from is withdrawn. The
+    /// caller can wait without counting a failure for the send that was never
+    /// made.
+    pub(crate) fn of_routing_unready(
         error: &routing::RouteError,
         send: SendKind,
         now_ms: i64,
     ) -> Option<Self> {
-        if error.code != ROUTING_NOT_READY {
-            return None;
-        }
-        let retry_ms = error
-            .detail
-            .as_ref()
-            .and_then(|detail| detail.get("retry_after_ms"))
-            .and_then(Value::as_u64)
-            .unwrap_or(1_000)
-            .max(1_000);
-        let delay = Duration::from_millis(retry_ms).min(MAX_RETRY_HINT);
+        let (delay, cause) = match error.code.as_str() {
+            ROUTING_NOT_READY => {
+                let retry_ms = error
+                    .detail
+                    .as_ref()
+                    .and_then(|detail| detail.get("retry_after_ms"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1_000)
+                    .max(1_000);
+                (
+                    Duration::from_millis(retry_ms).min(MAX_RETRY_HINT),
+                    Cause::RoutingNotReady,
+                )
+            }
+            // Routing never names a time for this one.
+            CATALOG_WITHDRAWN => (UNTRUSTED_LIST_WAIT, Cause::RetryFloor),
+            _ => return None,
+        };
         Some(Self {
             code: error.code.clone(),
             until_ms: now_ms.saturating_add(delay.as_millis() as i64),
             at_ms: now_ms,
             send,
             refusal: None,
-            cause: Cause::RoutingNotReady,
+            cause,
             person_ending: None,
         })
     }

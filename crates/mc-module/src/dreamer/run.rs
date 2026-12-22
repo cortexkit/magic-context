@@ -420,7 +420,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     if paid_failure.is_none() && failure.is_none() {
                         let now = now_ms();
                         let wait =
-                            match AccountWait::of_routing_not_ready(&error, SendKind::Dream, now) {
+                            match AccountWait::of_routing_unready(&error, SendKind::Dream, now) {
                                 // The lab reports the refusal; it has no scheduled retry.
                                 Some(_) if lab.is_some() => None,
                                 Some(wait) => Some(wait),

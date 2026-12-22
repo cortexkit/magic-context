@@ -249,26 +249,31 @@ fn routing_still_starting(session: &Session, retry_after_ms: u64) -> SendClient 
 }
 
 async fn routing_refusal(detail: Option<serde_json::Value>, message: &str, wait_ms: i64) {
+    refused_by_routing(
+        RouteError {
+            code: NOT_READY.into(),
+            message: message.into(),
+            detail,
+        },
+        wait_ms,
+    )
+    .await;
+}
+
+async fn refused_by_routing(refusal: RouteError, wait_ms: i64) {
     let (mut session, client, settings) = turn();
     let first = start_lift(&mut session, &settings);
     assert!(session.drain.spent > 0);
     let routing = SendClient::new(Answer::Completed)
         .with_entries(session.index.entries().to_vec())
-        .with_route_refusal_after(
-            0,
-            RouteError {
-                code: NOT_READY.into(),
-                message: message.into(),
-                detail,
-            },
-        );
+        .with_route_refusal_after(0, refusal.clone());
     let result = run::run(&routing, None, &first).await;
     assert_eq!(*routing.sends.lock().unwrap(), 0);
     assert_eq!(routing.requests.lock().unwrap().len(), 1);
     let Err(run::SummaryError::NeverRan(wait)) = &result else {
         panic!("routing refused before a send, but the result was {result:?}");
     };
-    assert_eq!(wait.code, NOT_READY);
+    assert_eq!(wait.code, refusal.code);
     assert_eq!(wait.until_ms - wait.at_ms, wait_ms);
     assert_eq!(wait.send, SendKind::TurnOne);
 
@@ -321,6 +326,24 @@ async fn routing_not_ready_bounds_an_excessive_retry_hint() {
     .await;
 }
 
+/// Routing refuses by itself while the model list is withdrawn, before any
+/// runner is asked. It says `withdrawn` or `unknown` and never names a time.
+#[tokio::test]
+async fn routing_without_a_trusted_model_list_returns_the_lift_and_waits_a_minute() {
+    for detail in [
+        Some(json!({"state": "withdrawn"})),
+        Some(json!({"state": "unknown"})),
+        None,
+    ] {
+        let refusal = RouteError {
+            code: run::CATALOG_WITHDRAWN.into(),
+            message: "the model list is not trusted now".into(),
+            detail,
+        };
+        refused_by_routing(refusal, 60_000).await;
+    }
+}
+
 #[tokio::test]
 async fn another_routing_code_is_not_a_never_ran_outcome() {
     let (mut session, _, settings) = turn();
@@ -357,7 +380,7 @@ fn routing_not_ready_honors_only_bounded_integer_hints() {
             detail: Some(json!({"retry_after_ms": hint})),
             ..not_ready(0)
         };
-        let wait = AccountWait::of_routing_not_ready(&error, SendKind::TurnOne, 100).unwrap();
+        let wait = AccountWait::of_routing_unready(&error, SendKind::TurnOne, 100).unwrap();
         assert_eq!(wait.until_ms - wait.at_ms, delay, "hint: {hint}");
     }
 }

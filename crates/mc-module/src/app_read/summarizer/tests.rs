@@ -270,7 +270,7 @@ fn summarizer_distinguishes_account_limits_from_other_capacity_holds() {
         (routing("accounts_blocked"), "capacity"),
         (routing("concurrency_full"), "capacity"),
         (
-            AccountWait::of_routing_not_ready(&refusal(ROUTING_NOT_READY, json!({})), send, NOW)
+            AccountWait::of_routing_unready(&refusal(ROUTING_NOT_READY, json!({})), send, NOW)
                 .unwrap(),
             "capacity",
         ),
