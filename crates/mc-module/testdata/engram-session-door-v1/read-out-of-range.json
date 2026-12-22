@@ -1,0 +1,17 @@
+{
+  "reply": {
+    "code": "offset_out_of_range",
+    "detail": {
+      "streamEnd": 7
+    },
+    "message": "offset_out_of_range"
+  },
+  "request": {
+    "method": "session.read",
+    "params": {
+      "fromOffset": 8,
+      "limit": 3,
+      "sessionRef": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "reply": {
+    "result": {
+      "bytes": "636465",
+      "endOffset": 5,
+      "fromOffset": 2,
+      "streamEnd": 7
+    }
+  },
+  "request": {
+    "method": "session.read",
+    "params": {
+      "fromOffset": 2,
+      "limit": 3,
+      "sessionRef": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+    }
+  }
+}

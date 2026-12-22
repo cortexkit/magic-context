@@ -1,0 +1,13 @@
+{
+  "reply": {
+    "code": "digest_unindexed",
+    "message": "digest_unindexed"
+  },
+  "request": {
+    "method": "session.digest",
+    "params": {
+      "end": 2,
+      "sessionRef": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+    }
+  }
+}

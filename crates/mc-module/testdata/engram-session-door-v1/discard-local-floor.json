@@ -1,0 +1,13 @@
+{
+  "reply": {
+    "result": {
+      "floor": 7
+    }
+  },
+  "request": {
+    "method": "session.discard",
+    "params": {
+      "sessionRef": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "reply": {
+    "code": "cloud_backup_off",
+    "message": "cloud_backup_off"
+  },
+  "request": {
+    "method": "session.checkpoint",
+    "params": {
+      "end": 7,
+      "sessionRef": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+      "start": 3
+    }
+  }
+}

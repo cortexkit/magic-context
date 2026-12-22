@@ -997,9 +997,15 @@ async fn final_cut_refusal_legacy_not_found() {
     final_cut_refusal("not_found").await;
 }
 
+/// The door may not know a cut yet that it will serve in a moment.
 #[tokio::test]
-async fn final_cut_refusal_not_published() {
-    final_cut_refusal("cut_not_published").await;
+async fn an_unpublished_cut_is_not_ready_instead_of_stopping_the_move() {
+    let (_, b) = machines(&["s1"]);
+    b.shared.door.lock().unwrap().cut_read_refusal = Some("cut_not_published");
+    let import = b.op("import", CUT, &["s1"]).await.unwrap_err();
+    assert_eq!(code(&import), "cut_not_ready");
+    let diverged = b.diverged(CUT, &["s1"]).await.unwrap_err();
+    assert_eq!(code(&diverged), "cut_not_ready");
 }
 
 #[tokio::test]

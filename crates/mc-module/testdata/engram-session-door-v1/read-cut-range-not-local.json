@@ -1,0 +1,15 @@
+{
+  "reply": {
+    "code": "cut_range_not_local",
+    "message": "cut_range_not_local"
+  },
+  "request": {
+    "method": "session.read",
+    "params": {
+      "cutId": "13131313131313131313131313131313",
+      "fromOffset": 2,
+      "limit": 3,
+      "sessionRef": "23232323232323232323232323232323"
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "reply": {
+    "code": "cut_item_missing",
+    "message": "cut_item_missing"
+  },
+  "request": {
+    "method": "session.read",
+    "params": {
+      "cutId": "11111111111111111111111111111111",
+      "fromOffset": 2,
+      "limit": 3,
+      "sessionRef": "27272727272727272727272727272727"
+    }
+  }
+}

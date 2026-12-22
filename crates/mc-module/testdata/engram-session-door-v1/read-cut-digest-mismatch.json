@@ -1,0 +1,15 @@
+{
+  "reply": {
+    "code": "cut_digest_mismatch",
+    "message": "cut_digest_mismatch"
+  },
+  "request": {
+    "method": "session.read",
+    "params": {
+      "cutId": "12121212121212121212121212121212",
+      "fromOffset": 2,
+      "limit": 3,
+      "sessionRef": "22222222222222222222222222222222"
+    }
+  }
+}

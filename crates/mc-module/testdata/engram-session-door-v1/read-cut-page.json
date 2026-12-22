@@ -1,0 +1,25 @@
+{
+  "reply": {
+    "result": {
+      "bytes": "636465",
+      "digest": "7d1a54127b222502f5b79b5fb0803061152a44f92b37e23c6527baf665d4da9a",
+      "endOffset": 5,
+      "floor": 0,
+      "fromOffset": 2,
+      "midstate": {
+        "chaining": "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19",
+        "tail": ""
+      },
+      "streamEnd": 7
+    }
+  },
+  "request": {
+    "method": "session.read",
+    "params": {
+      "cutId": "11111111111111111111111111111111",
+      "fromOffset": 2,
+      "limit": 3,
+      "sessionRef": "21212121212121212121212121212121"
+    }
+  }
+}

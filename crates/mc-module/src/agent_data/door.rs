@@ -119,25 +119,23 @@ pub enum CutAnswer {
     Rejected(&'static str),
 }
 
-/// A cloud move reaches the receiver only after the cut is published. A
-/// missing manifest is not a propagation delay: cloud manifest reads are
-/// strongly consistent, and a verified manifest cannot gain a missing
-/// stream. Unlisted codes are answered `unavailable`, as on the source.
+/// The door answers `cut_not_published` while it doesn't know the cut or the
+/// cut isn't readable yet, and `cut_takeover_closed` once the cut is over, so
+/// only the second stops the move. A wrong cut id also answers the first: the
+/// driver of the move bounds how often it repeats a step. Unlisted codes are
+/// answered `unavailable`, as on the source.
 const CUT_ANSWERS: &[(&str, CutAnswer)] = &[
     // Older doors used `not_found` for the same missing cut.
     (
         "not_found",
         CutAnswer::Rejected("The cut is not published or its ID is wrong; start the move again"),
     ),
-    (
-        "cut_not_published",
-        CutAnswer::Rejected("The cut is not published or its ID is wrong; start the move again"),
-    ),
+    ("cut_not_published", CutAnswer::NotReady),
     ("cut_import_pending", CutAnswer::NotReady),
     (
         "cut_takeover_closed",
         CutAnswer::Rejected(
-            "The receiving computer's takeover failed before importing the stream; start a new move instead of retrying this cut",
+            "This move's cut is closed: it was released, aborted or could not be imported; start a new move instead of retrying this cut",
         ),
     ),
     (
@@ -160,6 +158,7 @@ const CUT_ANSWERS: &[(&str, CutAnswer)] = &[
     ),
     ("verify_failed", CutAnswer::Mismatch),
     ("stream_digest_mismatch", CutAnswer::Mismatch),
+    ("cut_digest_mismatch", CutAnswer::Mismatch),
     (
         "invalid_request",
         CutAnswer::Fault(

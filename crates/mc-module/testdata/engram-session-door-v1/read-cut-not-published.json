@@ -1,0 +1,15 @@
+{
+  "reply": {
+    "code": "cut_not_published",
+    "message": "cut_not_published"
+  },
+  "request": {
+    "method": "session.read",
+    "params": {
+      "cutId": "16161616161616161616161616161616",
+      "fromOffset": 2,
+      "limit": 3,
+      "sessionRef": "21212121212121212121212121212121"
+    }
+  }
+}

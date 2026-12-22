@@ -1,0 +1,17 @@
+{
+  "reply": {
+    "code": "record_too_large",
+    "detail": {
+      "cap": 1048576
+    },
+    "message": "record_too_large"
+  },
+  "request": {
+    "method": "session.read",
+    "params": {
+      "fromOffset": 0,
+      "limit": 1048577,
+      "sessionRef": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+    }
+  }
+}

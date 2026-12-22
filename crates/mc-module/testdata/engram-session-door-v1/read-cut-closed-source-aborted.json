@@ -1,0 +1,15 @@
+{
+  "reply": {
+    "code": "cut_takeover_closed",
+    "message": "cut_takeover_closed"
+  },
+  "request": {
+    "method": "session.read",
+    "params": {
+      "cutId": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+      "fromOffset": 2,
+      "limit": 3,
+      "sessionRef": "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"
+    }
+  }
+}

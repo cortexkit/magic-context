@@ -1,0 +1,16 @@
+{
+  "reply": {
+    "code": "below_floor",
+    "detail": {
+      "floor": 7
+    },
+    "message": "below_floor"
+  },
+  "request": {
+    "method": "session.digest",
+    "params": {
+      "end": 3,
+      "sessionRef": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+    }
+  }
+}

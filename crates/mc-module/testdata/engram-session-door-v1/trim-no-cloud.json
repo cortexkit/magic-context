@@ -1,0 +1,13 @@
+{
+  "reply": {
+    "code": "cloud_backup_off",
+    "message": "cloud_backup_off"
+  },
+  "request": {
+    "method": "session.trim",
+    "params": {
+      "floor": 3,
+      "sessionRef": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+    }
+  }
+}

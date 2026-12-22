@@ -1,0 +1,17 @@
+{
+  "reply": {
+    "code": "invalid_request",
+    "detail": {
+      "field": "sessionRef"
+    },
+    "message": "parameter sessionRef is missing or malformed"
+  },
+  "request": {
+    "method": "session.read",
+    "params": {
+      "fromOffset": 0,
+      "limit": 3,
+      "sessionRef": "invalid"
+    }
+  }
+}

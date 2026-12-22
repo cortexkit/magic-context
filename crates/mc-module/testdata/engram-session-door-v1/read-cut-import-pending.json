@@ -1,0 +1,15 @@
+{
+  "reply": {
+    "code": "cut_import_pending",
+    "message": "cut_import_pending"
+  },
+  "request": {
+    "method": "session.read",
+    "params": {
+      "cutId": "14141414141414141414141414141414",
+      "fromOffset": 2,
+      "limit": 3,
+      "sessionRef": "24242424242424242424242424242424"
+    }
+  }
+}

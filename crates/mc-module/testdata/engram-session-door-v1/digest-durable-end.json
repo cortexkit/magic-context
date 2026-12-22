@@ -1,0 +1,19 @@
+{
+  "reply": {
+    "result": {
+      "digest": "7d1a54127b222502f5b79b5fb0803061152a44f92b37e23c6527baf665d4da9a",
+      "end": 7,
+      "floor": 0,
+      "midstate": {
+        "chaining": "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19",
+        "tail": ""
+      }
+    }
+  },
+  "request": {
+    "method": "session.digest",
+    "params": {
+      "sessionRef": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+    }
+  }
+}
