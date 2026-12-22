@@ -356,6 +356,7 @@ pub struct Session {
     nudges: crate::nudges::State,
     reminder_records: ReminderRecords,
     reminder_status_log: reminders::StatusLog,
+    undeliverable_reminders: reminders::Undeliverable,
     reduce_reminder_plan: reminders::ReduceReminderPlan,
     /// When the session last got a clock note, and whether its plan refused
     /// one ([`crate::clock_note`]).

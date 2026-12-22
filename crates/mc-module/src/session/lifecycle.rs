@@ -47,6 +47,7 @@ impl Session {
             reminder_counter: 0,
             reminder_records: Default::default(),
             reminder_status_log: Default::default(),
+            undeliverable_reminders: Default::default(),
             render_failed: Default::default(),
             conditions: conditions_of(request),
             limits: crate::reads::Limits::from_setup(request.limits.as_ref()),
@@ -942,6 +943,7 @@ impl Session {
         self.prompt_views_untrusted = false;
         self.child_harness = request.child_harness.clone();
         self.view_anchor = request.view_anchor == Some(true);
+        self.undeliverable_reminders.clear();
         self.notice_keep = false;
         self.notice_keep = client.notice_keep(&self.key).await;
         self.project = route.project.clone();

@@ -20,12 +20,18 @@ const REMINDER_LIFETIME_MS: u64 = 30 * 60 * 1_000;
 const STATUS_BUDGET: Duration = Duration::from_millis(500);
 const MAX_UNKNOWN_CHECKS: u8 = 3;
 
-#[derive(Clone, Copy)]
-enum Kind {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) enum Kind {
     Ordinary,
     Ceiling,
     Keep,
 }
+
+/// The kinds the runner has no way to deliver on this chat's harness. Some
+/// harnesses take a message only between turns, and a reminder that arrives
+/// after the turn is of no use. Each kind is tried once per Setup, since a
+/// new Setup can follow a runner that delivers more.
+pub(super) type Undeliverable = BTreeSet<Kind>;
 
 impl Kind {
     const ALL: [Self; 3] = [Self::Ordinary, Self::Ceiling, Self::Keep];
@@ -609,6 +615,9 @@ impl Session {
         template: TemplateUse,
         cadence: Option<(nudges::Cadence, nudges::Cadence)>,
     ) -> Option<Result<(), ClientError>> {
+        if self.undeliverable_reminders.contains(&kind) {
+            return None;
+        }
         let send_id = self.reserve_reminder_id(kind.key())?;
         let (request, expires_at_ms) = self
             .reminder(client, send_id.clone(), template, kind.key())
@@ -649,6 +658,15 @@ impl Session {
                     *self.reminder_records.slot(kind) = previous;
                     self.set_reminder_latch(kind, previous_latch);
                     self.save_reminder_state();
+                }
+                if error.code.as_deref() == Some(errors::DELIVERY_UNSUPPORTED) {
+                    self.undeliverable_reminders.insert(kind);
+                    tracing::info!(
+                        session = %self.key.session,
+                        ?kind,
+                        "ck-mc: session: this chat's harness takes no reminder during a turn; none of this kind is sent until the next Setup"
+                    );
+                    return None;
                 }
                 Err(error)
             }

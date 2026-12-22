@@ -1829,8 +1829,9 @@ async fn a_part_named_by_our_own_check_costs_the_pass_only_that_part() {
     let unfit = EditOp::Replace {
         mid: at_fault.0.clone(),
         part: at_fault.1.clone(),
-        field: "attachments".into(),
-        value: serde_json::json!([]),
+        // A tool result has no such field.
+        field: "text".into(),
+        value: serde_json::json!("shorter"),
         expect: part.digest.clone(),
     };
     let covered: Vec<_> = queued_refusal_parts()
