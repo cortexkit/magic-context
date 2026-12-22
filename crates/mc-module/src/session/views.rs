@@ -120,16 +120,18 @@ impl Session {
         // A `ctx_keep` waiting for the next notice lands in this rewrite. On a
         // ride that answers nothing it stays waiting for that notice.
         let kept = self.ready_keep(false).cloned();
-        let view = self
-            .build_as(
-                settings,
-                over_limit,
-                prefix_changes,
-                kept.as_ref(),
-                false,
-                BuildCause::Ride(media_ride),
-            )
-            .0?;
+        let (view, _) = self.build_as(
+            settings,
+            over_limit,
+            prefix_changes,
+            kept.as_ref(),
+            false,
+            BuildCause::Ride(media_ride),
+        );
+        if view.is_none() && media_ride.is_some() {
+            self.media_texts = MediaTexts::Read;
+        }
+        let view = view?;
         // The size limit holds for a view in a ride's answer as for a pushed
         // one (compaction contract V5); an oversized one is answered as nothing.
         if self.refuse_oversized(&view) {

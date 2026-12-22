@@ -55,6 +55,20 @@ const IMPLICIT_FORGET_LIMIT: usize = 3;
 /// ck-mc stops forcing them (see `Session::lost_view_offers`).
 const LOST_VIEW_OFFERS: u32 = 2;
 
+/// When to read the output texts of tool results with images or files,
+/// which a view needs to remove those attachments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MediaTexts {
+    #[default]
+    Settled,
+    /// The transcript or the limits may have changed: read them if the media
+    /// the model sees come near a limit.
+    CheckLimits,
+    /// A media ride found nothing it could remove: read them whatever the
+    /// limits say, as the ride can report one the runner never stated.
+    Read,
+}
+
 #[derive(Clone)]
 pub struct Session {
     live_move_gate: Option<Arc<crate::agent_data::gate::Gate>>,
@@ -374,6 +388,9 @@ pub struct Session {
     /// once, so the answered-images lane can keep the text and mark each
     /// removed image ([`lanes::image_results`]).
     image_outputs: std::collections::BTreeMap<lanes::PartKey, cortexkit_role_compaction::Text>,
+    /// Whether those texts must be read before a media ride needs them
+    /// ([`Session::read_ahead_for_media`]).
+    media_texts: MediaTexts,
     /// The session's memory context, fixed once it has a final choice, and
     /// what its writes record from it.
     memory_context: Option<crate::memory_profile::MemoryContext>,

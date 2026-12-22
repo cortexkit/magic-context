@@ -326,11 +326,56 @@ impl Session {
         });
     }
 
+    /// Note that the media the model sees may have come nearer a limit.
+    pub(super) fn check_media_texts(&mut self) {
+        if self.media_texts == MediaTexts::Settled {
+            self.media_texts = MediaTexts::CheckLimits;
+        }
+    }
+
+    /// Once the media the model sees come near a limit of the provider, read
+    /// what a view needs to remove them. When a request holds too many, the
+    /// runner asks for such a view by a ride, which must be answered at once
+    /// and can't read. A chat may never rebuild before that ride: its usage
+    /// is low, or a turn with much signed thinking holds rebuilds back. An
+    /// unanswered ride is expensive: the runner then leaves out only as many
+    /// of the oldest images as it must, and with each new image one more, and
+    /// each time the provider writes everything after them into its cache
+    /// again.
+    pub(super) async fn read_ahead_for_media<C: RunnerClient>(&mut self, client: &C) {
+        if !self.index_ready {
+            return;
+        }
+        let due = match std::mem::take(&mut self.media_texts) {
+            MediaTexts::Settled => false,
+            MediaTexts::CheckLimits => self.media_nears_limit(),
+            MediaTexts::Read => true,
+        };
+        if due {
+            self.read_attachment_texts(client, true).await;
+        }
+    }
+
+    fn media_nears_limit(&self) -> bool {
+        let Some(limits) = self.conditions.rules.media.as_ref() else {
+            return false;
+        };
+        let served = self.rendered_view(self.latest.as_ref());
+        lanes::media::nears_limit(
+            &self.index,
+            limits,
+            served
+                .iter()
+                .flat_map(|view| &view.edits)
+                .map(|edit| &edit.op),
+        )
+    }
+
     /// Read in full the tool results with attachments a media lane may strip
     /// and whose original output ck-mc has not read yet, then build.
-    /// Only a pass on a notice reads, since it may wait on the runner; a ride
+    /// Only Setup and a notice read, since they may wait on the runner; a ride
     /// must answer before the runner's request, so it builds with what it
-    /// has, and a result whose text is missing waits for a later rebuild.
+    /// has ([`Session::read_ahead_for_media`]).
     pub(super) async fn build_now<C: RunnerClient>(
         &mut self,
         client: &C,
@@ -341,8 +386,16 @@ impl Session {
         if !self.index_ready {
             return (None, 0);
         }
+        let limited = lanes::media::has_limits(self.conditions.rules.media.as_ref());
+        self.read_attachment_texts(client, limited).await;
+        self.build(settings, None, false, None)
+    }
+
+    /// `documents`: also the results that carry documents and those that
+    /// failed, which only the media-limit lane removes.
+    async fn read_attachment_texts<C: RunnerClient>(&mut self, client: &C, documents: bool) {
         let edited = self.edited(None);
-        let results = if lanes::media::has_limits(self.conditions.rules.media.as_ref()) {
+        let results = if documents {
             lanes::attachment_results(&self.index, &edited, true)
         } else {
             lanes::image_results(&self.index, &edited)
@@ -396,6 +449,5 @@ impl Session {
                 ),
             }
         }
-        self.build(settings, None, false, None)
     }
 }

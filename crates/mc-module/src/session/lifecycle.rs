@@ -141,6 +141,7 @@ impl Session {
             drain: Default::default(),
             reservation: None,
             image_outputs: std::collections::BTreeMap::new(),
+            media_texts: Default::default(),
             memory_context: None,
             memory_context_agent: None,
             fleet_placement: Default::default(),
@@ -829,6 +830,8 @@ impl Session {
         self.read_wait.begin_setup();
         self.set_up(client, settings, route, request, features)
             .await;
+        self.check_media_texts();
+        self.read_ahead_for_media(client).await;
         self.read_wait.end_setup();
         if !self.summaries_unread {
             self.wrapup_timer_ready = true;

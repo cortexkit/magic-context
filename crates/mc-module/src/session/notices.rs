@@ -71,10 +71,19 @@ impl Session {
         }
         let version = self.latest.as_ref().map(|view| view.version);
         let cut = self.cut_ordinal();
+        if notice.entries.iter().any(lanes::media::in_tool_result) {
+            self.check_media_texts();
+        }
+        let read_to = notice.entries.is_empty().then(|| self.index.cursor());
         let mut keep_recovery = None;
         let summary = self
             .handle_notice(client, settings, notice, standing, &mut keep_recovery)
             .await;
+        // Entries too large for the notice were read from the runner instead.
+        if read_to.is_some_and(|before| before != self.index.cursor()) {
+            self.check_media_texts();
+        }
+        self.read_ahead_for_media(client).await;
         if self.index_ready || keep_recovery.is_some() {
             self.resolve_expired_reminders(client).await;
         }

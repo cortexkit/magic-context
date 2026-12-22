@@ -526,6 +526,117 @@ async fn tool_result_waits_for_a_notice_to_read_output_then_keeps_text_and_the_o
             && value == "§2§ original output\n[file stripped]\n[file stripped]")));
 }
 
+/// Screenshots a tool returned, each larger than the limit's long edge, with
+/// a reply after the last one.
+fn screenshots(count: u64) -> Vec<Entry> {
+    (1..=count)
+        .map(|at| {
+            let mut file = img(Some(10_000));
+            file.width = Some(3_200);
+            tool_result(at, "screenshot", "page text", vec![file])
+        })
+        .chain([answer(count + 1)])
+        .collect()
+}
+
+/// At most eight files once one has a long edge above 3,000 pixels.
+fn eight_large() -> MediaLimits {
+    MediaLimits::new().with_long_edge_above(vec![MediaLongEdge::new(8, 3_000)])
+}
+
+/// How many attachments the view leaves on each screenshot it edits.
+fn emptied(view: &View) -> usize {
+    view.edits
+        .iter()
+        .filter(|edit| {
+            matches!(&edit.op, EditOp::Replace { field, value, .. }
+                if field == "attachments" && value == &serde_json::json!([]))
+        })
+        .count()
+}
+
+/// A chat whose usage permits no rebuild gets its images' tool results read
+/// anyway, so the first request with too many images is answered with one
+/// batch instead of leaving the runner to drop one image per request.
+#[tokio::test]
+async fn a_chat_that_never_rebuilt_answers_its_first_media_ride_with_a_batch() {
+    let all = screenshots(9);
+    let (mut session, client, settings) = session_with(Some(eight_large()), all[..4].to_vec());
+    *client.entries.lock().unwrap() = all.clone();
+    let mut seq = 0;
+    // A notice leaves out entries that are too large, and the transcript read
+    // that fetches them counts here too.
+    for (new, omitted, reads) in [
+        (4, false, 0),
+        (5, false, 1),
+        (6, false, 2),
+        (7, true, 4),
+        (8, false, 5),
+    ] {
+        seq += 1;
+        let entry = all[new].clone();
+        let mut report = notice(&session, seq, None);
+        report.newest = Some(cursor(&entry));
+        report.entries = if omitted { vec![] } else { vec![entry] };
+        session.notice(&client, &settings, report).await;
+        assert_eq!(client.reads.lock().unwrap().len(), reads, "result {new}");
+    }
+    assert!(client.offered.lock().unwrap().is_empty(), "nothing rebuilt");
+
+    // A quiet notice and one without media read nothing more.
+    for entries in [vec![], vec![answer(10)]] {
+        seq += 1;
+        let mut report = notice(&session, seq, session.index.cursor());
+        if let Some(entry) = entries.first() {
+            report.newest = Some(cursor(entry));
+        }
+        report.entries = entries;
+        session.notice(&client, &settings, report).await;
+    }
+    assert_eq!(client.reads.lock().unwrap().len(), 5);
+
+    let ask = media_ride(
+        &session,
+        vec![MediaOver::new(MediaLimit::LongEdgeAbove, Some(8), Some(9))],
+    );
+    let view = session.ride(&settings, &ask).expect("a batch");
+    assert_eq!(emptied(&view), 5, "down to half of the limit");
+}
+
+/// Setup reads them too: after a restart the request that follows can be the
+/// one with too many images.
+#[tokio::test]
+async fn setup_reads_the_texts_a_media_ride_may_need() {
+    for (count, reads) in [(5, false), (6, true)] {
+        let entries = screenshots(count);
+        let (mut session, client, settings) = session_with(None, entries.clone());
+        let (_, _, route, mut setup, _) = fixture();
+        setup.rules.media = Some(eight_large());
+        setup.newest = entries.last().map(cursor);
+        let features = session.features;
+        session
+            .setup(&client, &settings, &route, &setup, features)
+            .await;
+        assert_eq!(!session.image_outputs.is_empty(), reads, "{count} images");
+    }
+}
+
+/// A ride that names a limit the runner never stated finds no text the first
+/// time. The next notice reads it, whatever it carries.
+#[tokio::test]
+async fn an_unanswered_media_ride_has_the_next_notice_read_the_texts() {
+    let entries = screenshots(3);
+    let (mut session, client, settings) = session_with(None, entries);
+    let over = || vec![MediaOver::new(MediaLimit::Count, Some(2), Some(3))];
+    let ask = media_ride(&session, over());
+    assert!(session.ride(&settings, &ask).is_none());
+    let report = notice(&session, 1, session.index.cursor());
+    session.notice(&client, &settings, report).await;
+    let ask = media_ride(&session, over());
+    let view = session.ride(&settings, &ask).expect("a batch");
+    assert_eq!(emptied(&view), 2);
+}
+
 #[test]
 fn media_batch_keeps_a_protected_tool_result() {
     let entries = vec![

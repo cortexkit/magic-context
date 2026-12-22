@@ -319,6 +319,50 @@ pub(crate) fn has_limits(media: Option<&MediaLimits>) -> bool {
     })
 }
 
+/// Whether an entry carries a tool result with images or other files.
+pub(crate) fn in_tool_result(entry: &Entry) -> bool {
+    carried_parts(entry)
+        .any(|part| matches!(&part.body, PartBody::Tool(tool) if !tool.attachments().is_empty()))
+}
+
+/// Whether the media that `served` leaves in the request have reached the
+/// point from which a rebuild removes a batch of them.
+pub(crate) fn nears_limit<'edit>(
+    index: &super::Index,
+    limits: &MediaLimits,
+    served: impl IntoIterator<Item = &'edit EditOp>,
+) -> bool {
+    if !has_limits(Some(limits)) {
+        return false;
+    }
+    let context = Context {
+        index,
+        edited: &super::Edited::default(),
+        protected_tools: &Default::default(),
+        keep_first_message: false,
+        signed_floor: None,
+    };
+    let images = Images {
+        outputs: &Default::default(),
+        watermark: 0,
+        cutoff: None,
+        over_limit: false,
+        skip: &[],
+    };
+    let nothing = std::iter::empty();
+    !plan(
+        &context,
+        &images,
+        Some(limits),
+        None,
+        served,
+        nothing,
+        |_, _| true,
+    )
+    .bounds
+    .is_empty()
+}
+
 pub(crate) fn can_plan(limits: Option<&MediaLimits>, ride: Option<&[MediaOver]>) -> bool {
     has_limits(limits) || ride.is_some_and(|reports| reports.iter().any(|r| r.value.is_some()))
 }
