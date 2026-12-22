@@ -247,8 +247,7 @@ impl Engine {
             Ok(reader) => reader,
             Err(reason) => {
                 close_pass(work.db, &active.run)?;
-                end.outcome = "skipped".into();
-                end.error = Some(reason);
+                end.skip(SkipReason::new(SkipKind::NoCodeReader, reason));
                 return Ok(());
             }
         };
@@ -276,8 +275,7 @@ impl Engine {
             }
             if let Some(reason) = self.carrier_refused(&work.due.owner, work.project) {
                 close_pass(work.db, &active.run)?;
-                end.outcome = "skipped".into();
-                end.error = Some(reason);
+                end.skip(reason);
                 break;
             }
             let lock_ms = session::DEADLINE.as_millis() as i64 + 5 * 60_000;
@@ -390,8 +388,10 @@ impl Engine {
             }
             Err(TaskError::PackChanged(usage)) => {
                 record_usage(end, usage.as_ref());
-                end.outcome = "skipped".into();
-                end.error = Some("the project's memory pack changed".into());
+                end.skip(SkipReason::new(
+                    SkipKind::PackChanged,
+                    "the project's memory pack changed",
+                ));
                 return true;
             }
             Err(TaskError::Skipped(skipped)) => record_batch(end, &skipped.reply),

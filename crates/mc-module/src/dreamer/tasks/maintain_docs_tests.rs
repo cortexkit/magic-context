@@ -309,13 +309,11 @@ fn the_engine_records_why_a_run_sent_nothing() {
         id: PROJECT.into(),
         root: String::new(),
     };
-    assert!(fixture
-        .task
-        .skip_reason(&owner)
-        .unwrap()
-        .1
-        .starts_with("first run:"));
-    assert_eq!(fixture.task.skip_reason(&owner), None, "taking clears it");
+    use crate::dreamer::task::WithoutBatch;
+    assert!(
+        matches!(fixture.task.without_batch(&owner), Some(WithoutBatch::NoWork(reason)) if reason.starts_with("first run:"))
+    );
+    assert_eq!(fixture.task.without_batch(&owner), None, "taking clears it");
 }
 
 // --- The request ---

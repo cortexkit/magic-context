@@ -729,7 +729,10 @@ async fn another_writers_lock_skips_the_run_without_a_record() {
     assert!(runs(&db).is_empty());
     let (_, status, error, _) = schedule(&db);
     assert_eq!(status.as_deref(), Some("skipped"));
-    assert!(error.unwrap().contains("another writer"));
+    assert_eq!(
+        error.as_deref(),
+        Some("Skipped because another task was changing this project's memories.")
+    );
     // The other writer's lock stays.
     assert_eq!(locks(&db), 1);
 }
@@ -1695,9 +1698,11 @@ fn a_task_reading_files_or_git_needs_them_on_this_machine() {
     assert_eq!(missing_evidence(&files, root), None);
     assert!(missing_evidence(&files, "/no/such/folder")
         .unwrap()
+        .technical
         .contains("not on this machine"));
     assert!(missing_evidence(&git, root)
         .unwrap()
+        .technical
         .contains("no git history"));
     std::fs::create_dir(dir.path().join(".git")).unwrap();
     assert_eq!(missing_evidence(&git, root), None);
@@ -1709,8 +1714,8 @@ fn a_task_reading_files_or_git_needs_them_on_this_machine() {
 
 /// A project whose folder is gone runs nothing, not even a task that reads
 /// no files: a runner refuses to create a child session in a folder that
-/// doesn't exist. The task is skipped naming the folder, and a run the
-/// person starts is refused the same way.
+/// doesn't exist. The stored skip omits the path; a run the person starts
+/// before a run record exists still names the missing folder.
 #[tokio::test]
 async fn a_project_whose_folder_is_gone_skips_every_task_and_sends_nothing() {
     let (_dir, db) = store();
@@ -1730,8 +1735,8 @@ async fn a_project_whose_folder_is_gone_skips_every_task_and_sends_nothing() {
     assert_eq!(task, "swe:classify-memories");
     assert_eq!(status.as_deref(), Some("skipped"));
     assert_eq!(
-        error,
-        Some(format!("the project folder {root} is not on this machine"))
+        error.as_deref(),
+        Some("Skipped because the project's folder isn't on this computer.")
     );
     assert!(matches!(
         engine.run_now(
@@ -1831,7 +1836,7 @@ fn schedules(db: &ContextDb) -> Vec<(String, Option<String>, Option<String>, i64
     .unwrap()
 }
 
-const NO_READER: &str = "no code-reading tools: no module provides tool-provider/v1";
+const NO_READER: &str = "Skipped because this computer could not read the project's code.";
 
 #[tokio::test]
 async fn without_a_tool_provider_that_reads_code_map_and_verify_are_skipped_and_classify_runs() {
@@ -2122,11 +2127,10 @@ async fn tick_settled(
         .await;
 }
 
-/// A task whose profile no longer declares it is settled as skipped either
-/// way, but logged only once: two consecutive skips log one WARN line, and
-/// the pair logs again after the task has run for its owner.
+/// Each stored skip has one diagnostic even when consecutive slots skip
+/// for the same reason. A successful slot has no skip diagnostic.
 #[tokio::test]
-async fn a_missing_declaration_logs_its_skip_once_until_the_task_runs_again() {
+async fn each_missing_declaration_skip_logs_the_technical_reason_once() {
     let (_dir, db) = store();
     let engine = engine(1);
     let settings = Settings::default();
@@ -2160,7 +2164,7 @@ async fn a_missing_declaration_logs_its_skip_once_until_the_task_runs_again() {
     assert_eq!(runs(&db)[0].1.as_deref(), Some("applied"));
     assert_eq!(capture.count("no longer declares"), 0);
 
-    // Two slots skip without the declaration: one WARN line.
+    // Two slots skip without the declaration: one WARN line for each slot.
     see(&bare);
     make_due(&db);
     tick_settled(
@@ -2180,8 +2184,12 @@ async fn a_missing_declaration_logs_its_skip_once_until_the_task_runs_again() {
     .await;
     let (_, status, error, _) = schedule(&db);
     assert_eq!(status.as_deref(), Some("skipped"));
-    assert!(error.unwrap().contains("no longer declares"));
-    assert_eq!(capture.count("no longer declares"), 1);
+    let technical = "the project's profile no longer declares swe:classify-memories";
+    assert_eq!(capture.count(technical), 2);
+    assert_eq!(
+        error.as_deref(),
+        Some("Skipped because the project's memory pack no longer includes this task.")
+    );
     let line = capture
         .text()
         .lines()
@@ -2192,7 +2200,7 @@ async fn a_missing_declaration_logs_its_skip_once_until_the_task_runs_again() {
     assert!(line.contains(PROJECT), "{line}");
     assert!(line.contains("swe:classify-memories"), "{line}");
 
-    // The task runs again for its owner: the pair is forgotten.
+    // Restoring the declaration lets the task run without a skip diagnostic.
     see(&profile());
     make_due(&db);
     tick_settled(
@@ -2204,6 +2212,7 @@ async fn a_missing_declaration_logs_its_skip_once_until_the_task_runs_again() {
     .await;
     assert_eq!(runs(&db).len(), 2);
     assert_eq!(runs(&db)[1].1.as_deref(), Some("applied"));
+    assert_eq!(capture.count(technical), 2);
 
     // The declaration is gone again: the skip logs again.
     see(&bare);
@@ -2215,5 +2224,5 @@ async fn a_missing_declaration_logs_its_skip_once_until_the_task_runs_again() {
         &settings,
     )
     .await;
-    assert_eq!(capture.count("no longer declares"), 2);
+    assert_eq!(capture.count(technical), 3);
 }

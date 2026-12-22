@@ -1,0 +1,53 @@
+{
+  "name": "memories-fit-empty",
+  "request": {
+    "method": "memories.fit",
+    "params": {
+      "project": "pj-empty"
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "candidates": [],
+      "counts": {
+        "hidden": 0,
+        "left_out": 0,
+        "on_mural": 0,
+        "shown": 0
+      },
+      "current": null,
+      "limit": {
+        "source": "setting_without_project_folder",
+        "tokens": 500
+      },
+      "memory": "on",
+      "mural": "model_unknown",
+      "next": null,
+      "op": "memories.fit",
+      "pool": {
+        "minimum_tokens": {
+          "global": 1406,
+          "project": 1687,
+          "workspace": 562
+        },
+        "profile_fixed_tokens": 4000,
+        "total_tokens": 4500,
+        "updates_allowance_tokens": 1125
+      },
+      "project": "pj-empty",
+      "schema": 1,
+      "session": null,
+      "tokenizer": {
+        "kind": "estimate",
+        "model": null
+      },
+      "used_tokens": {
+        "global": 0,
+        "project": 0,
+        "total": 0,
+        "workspace": 0
+      }
+    }
+  }
+}

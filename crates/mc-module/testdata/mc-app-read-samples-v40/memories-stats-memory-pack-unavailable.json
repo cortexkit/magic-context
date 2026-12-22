@@ -1,0 +1,34 @@
+{
+  "name": "memories-stats-memory-pack-unavailable",
+  "request": {
+    "method": "memories.stats",
+    "params": {
+      "level": "project",
+      "owner": "pj-pack-report"
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "by_category": {},
+      "level": "project",
+      "memory_packs": {
+        "project": {
+          "name": "example-pack",
+          "reason": "This session's memory pack is not on this computer",
+          "state": "unavailable",
+          "version": "2.0.0"
+        }
+      },
+      "memory_sharing": {
+        "reason": "disabled",
+        "state": "off",
+        "waiting_changes": 0
+      },
+      "op": "memories.stats",
+      "owner": "pj-pack-report",
+      "schema": 1,
+      "total": 0
+    }
+  }
+}

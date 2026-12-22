@@ -266,7 +266,7 @@ impl DocsPlan {
 /// task at a time, so a project's entry is its own run's.
 #[derive(Default)]
 pub(crate) struct MaintainDocs {
-    skipped: Mutex<HashMap<String, (&'static str, String)>>,
+    skipped: Mutex<HashMap<String, crate::dreamer::task::WithoutBatch>>,
 }
 
 impl MaintainDocs {
@@ -453,21 +453,27 @@ impl MaintainDocs {
         let batches = match plan.planned {
             Planned::Batch(batch) => vec![batch as Box<dyn Batch>],
             skip => {
-                let (outcome, reason) = match skip {
-                    Planned::Skip(reason) => ("nothing_to_do", reason),
-                    Planned::Blocked(reason) => ("skipped", reason),
+                use crate::dreamer::{skip, task::WithoutBatch};
+                let result = match skip {
+                    Planned::Skip(reason) => {
+                        tracing::info!(
+                            task = %KIND,
+                            %key,
+                            %reason,
+                            "ck-mc: dreamer: a task reported an issue for a key"
+                        );
+                        WithoutBatch::NoWork(reason)
+                    }
+                    Planned::Blocked(reason) => WithoutBatch::Skipped(skip::Reason::new(
+                        skip::Kind::DocsProposalPending,
+                        reason,
+                    )),
                     Planned::Batch(_) => unreachable!(),
                 };
-                tracing::info!(
-                    task = %KIND,
-                    %key,
-                    %reason,
-                    "ck-mc: dreamer: a task reported an issue for a key"
-                );
                 self.skipped
                     .lock()
                     .expect("skip reasons")
-                    .insert(key, (outcome, reason));
+                    .insert(key, result);
                 Vec::new()
             }
         };
@@ -512,7 +518,7 @@ impl Task for MaintainDocs {
         Box::pin(std::future::ready(self.run_plan(context)))
     }
 
-    fn skip_reason(&self, owner: &Owner) -> Option<(&'static str, String)> {
+    fn without_batch(&self, owner: &Owner) -> Option<crate::dreamer::task::WithoutBatch> {
         let Owner::Project { id, .. } = owner else {
             return None;
         };

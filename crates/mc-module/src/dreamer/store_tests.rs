@@ -222,7 +222,10 @@ fn settling_moves_the_due_time_and_counts_only_failures() {
         &owner,
         task,
         &Settled::Skipped {
-            reason: "locked".into(),
+            reason: crate::dreamer::skip::Reason::new(
+                crate::dreamer::skip::Kind::MemoriesBusy,
+                "locked",
+            ),
         },
         None,
         later,

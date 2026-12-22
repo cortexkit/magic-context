@@ -3,7 +3,6 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Registry {
     answer: Option<Result<RegisteredRoots, String>>,
-    reported: HashMap<(String, String), String>,
     #[cfg(test)]
     pub(super) fixture: bool,
 }
@@ -23,7 +22,7 @@ pub(super) struct RootProgress {
 }
 
 impl TaskRoots {
-    pub(super) fn check_evidence(&self, declaration: &Value) -> Result<(), String> {
+    pub(super) fn check_evidence(&self, declaration: &Value) -> Result<(), SkipReason> {
         match self {
             Self::One(root) => check_folder(root, declaration),
             Self::Docs(_) => Ok(()),
@@ -35,7 +34,7 @@ impl TaskRoots {
         client: &C,
         kind: &str,
         declaration: &Value,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, SkipReason> {
         self.check_evidence(declaration)?;
         match self {
             Self::One(root) => reader_for(client, kind, root).await,
@@ -44,7 +43,7 @@ impl TaskRoots {
     }
 }
 
-fn check_folder(root: &str, declaration: &Value) -> Result<(), String> {
+fn check_folder(root: &str, declaration: &Value) -> Result<(), SkipReason> {
     folder_missing(root)
         .or_else(|| missing_evidence(declaration, root))
         .map_or(Ok(()), Err)
@@ -52,9 +51,6 @@ fn check_folder(root: &str, declaration: &Value) -> Result<(), String> {
 
 impl Registry {
     pub(super) fn replace(&mut self, answer: Result<RegisteredRoots, String>) {
-        self.reported.retain(|(project, kind), previous| {
-            Self::approved(&answer, project, kind).is_err_and(|reason| reason == *previous)
-        });
         self.answer = Some(answer);
     }
 
@@ -63,7 +59,7 @@ impl Registry {
         project: &str,
         kind: &str,
         runner_folder: &str,
-    ) -> Result<TaskRoots, String> {
+    ) -> Result<TaskRoots, SkipReason> {
         if !demand(kind).is_some_and(|demand| demand.reads_code) {
             return Ok(TaskRoots::One(runner_folder.to_owned()));
         }
@@ -71,7 +67,10 @@ impl Registry {
             Some(answer) => Self::approved(answer, project, kind),
             #[cfg(test)]
             None if self.fixture => Ok(TaskRoots::One(runner_folder.to_owned())),
-            None => Err("Agents and Projects has not listed registered folders yet".into()),
+            None => Err(SkipReason::new(
+                SkipKind::FolderListUnavailable,
+                "Agents and Projects has not listed registered folders yet",
+            )),
         }
     }
 
@@ -79,26 +78,22 @@ impl Registry {
         answer: &Result<RegisteredRoots, String>,
         project: &str,
         kind: &str,
-    ) -> Result<TaskRoots, String> {
-        let roots = answer.as_ref().map_err(Clone::clone)?.for_project(project);
+    ) -> Result<TaskRoots, SkipReason> {
+        let roots = answer
+            .as_ref()
+            .map_err(|why| SkipReason::new(SkipKind::FolderListUnavailable, why.clone()))?
+            .for_project(project);
         if kind == tasks::maintain_docs::KIND && !roots.is_empty() {
             return Ok(TaskRoots::Docs(roots.to_vec()));
         }
         match roots {
             [root] => Ok(TaskRoots::One(root.clone())),
-            [] => Err("this project has no approved folders".into()),
-            _ => Err(format!(
+            [] => Err(SkipReason::new(SkipKind::NoApprovedFolder, "this project has no approved folders")),
+            _ => Err(SkipReason::new(SkipKind::MultipleFolders { count: roots.len(), task: kind.into() }, format!(
                 "this project has {} approved folders; {kind} runs only for projects with one approved folder",
                 roots.len()
-            )),
+            ))),
         }
-    }
-
-    pub(super) fn first_skip(&mut self, project: &str, kind: &str, reason: &str) -> bool {
-        let previous = self
-            .reported
-            .insert((project.into(), kind.into()), reason.into());
-        previous.as_deref() != Some(reason)
     }
 }
 
@@ -123,7 +118,7 @@ impl Engine {
     ) -> RunEnd {
         let folders = match roots {
             TaskRoots::One(root) => {
-                return self
+                let end = self
                     .run_task(
                         db,
                         client,
@@ -142,6 +137,8 @@ impl Engine {
                         &RootProgress::default(),
                     )
                     .await;
+                log_run_skip(run_id, due, &end);
+                return end;
             }
             TaskRoots::Docs(folders) => folders,
         };
@@ -154,7 +151,10 @@ impl Engine {
                 batches: end.batches.len(),
             };
             let evidence = match &stopped {
-                Some(reason) => Err(format!("the run stopped before this folder: {reason}")),
+                Some(reason) => Err(SkipReason::new(
+                    SkipKind::FolderRunStopped,
+                    format!("the run stopped before this folder: {reason}"),
+                )),
                 None => match check_folder(root, declaration) {
                     Ok(()) => reader_for(client, kind, root).await,
                     Err(reason) => Err(reason),
@@ -181,11 +181,11 @@ impl Engine {
                     )
                     .await
                 }
-                Err(reason) => RunEnd {
-                    outcome: "skipped".into(),
-                    error: Some(reason),
-                    ..RunEnd::default()
-                },
+                Err(reason) => {
+                    let mut folder = RunEnd::default();
+                    folder.skip(reason);
+                    folder
+                }
             };
             if matches!(
                 folder_end.outcome.as_str(),
@@ -213,21 +213,11 @@ impl Engine {
         project: &str,
         kind: &str,
         runner_folder: &str,
-        log_skip: bool,
-    ) -> Result<TaskRoots, String> {
-        let mut registry = self.roots.lock().expect("dreamer roots");
-        let selected = registry.select(project, kind, runner_folder);
-        if let Err(reason) = &selected {
-            if log_skip && registry.first_skip(project, kind, reason) {
-                tracing::info!(
-                    %project,
-                    task = %kind,
-                    %reason,
-                    "ck-mc: dreamer: skipped checkout work for a project"
-                );
-            }
-        }
-        selected
+    ) -> Result<TaskRoots, SkipReason> {
+        self.roots
+            .lock()
+            .expect("dreamer roots")
+            .select(project, kind, runner_folder)
     }
 }
 
@@ -243,7 +233,7 @@ fn record_folder_end(
         project = %due.owner.owner_id,
         %root,
         outcome = %folder.outcome,
-        reason = %folder.error.as_deref().unwrap_or_default(),
+        reason = %folder.skip_reason.as_ref().map(|reason| reason.technical.as_str()).or(folder.error.as_deref()).unwrap_or_default(),
         "ck-mc: dreamer: docs maintenance ended for a registered folder"
     );
     let has_wait_time = folder
@@ -254,7 +244,7 @@ fn record_folder_end(
     end.batches.push(json!({
         "root": root,
         "outcome": folder.outcome,
-        "error": folder.error,
+        "error": folder.recorded_error().as_deref(),
     }));
     end.input_tokens += folder.input_tokens;
     end.output_tokens += folder.output_tokens;
@@ -279,6 +269,7 @@ fn record_folder_end(
         end.outcome = folder.outcome;
         end.failure_class = folder.failure_class;
         end.error = folder.error;
+        end.skip_reason = folder.skip_reason;
     } else if folder_priority == run_priority || has_wait_time {
         // The retry time comes from the last wait in the journal. Do not use
         // the winning outcome's provenance if another folder supplied the time.

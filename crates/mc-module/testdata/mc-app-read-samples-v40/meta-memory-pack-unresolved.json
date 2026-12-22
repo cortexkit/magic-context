@@ -1,0 +1,51 @@
+{
+  "name": "meta-memory-pack-unresolved",
+  "request": {
+    "method": "session_data.read",
+    "params": {
+      "section": "meta",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "op": "session_data.read",
+      "row": {
+        "cache_ttl": null,
+        "compartment_count": 1,
+        "compartment_in_progress": false,
+        "execute_threshold": {
+          "percentage": 65.0,
+          "source": "default",
+          "tokens": 64350
+        },
+        "historian_failure_count": 0,
+        "historian_failures_since_success": 0,
+        "historian_last_error": null,
+        "historian_last_error_at_ms": null,
+        "is_subagent": false,
+        "last_input_tokens": 80,
+        "last_response_time_ms": 30,
+        "memory_block_count": 0,
+        "memory_packs": {
+          "project": {
+            "reason": "This project's category has no memory pack on this computer",
+            "state": "unresolved"
+          }
+        },
+        "newest_compartment_at_ms": 40,
+        "queued_stamp_count": 1,
+        "session_id": "s"
+      },
+      "schema": 1,
+      "section": "meta",
+      "state": "ready",
+      "version": "mca1:fe7aedd73ba323dd11bf0c05911e4d4c647520def90ec4c8f5c437ac2a6ba19b"
+    }
+  }
+}
