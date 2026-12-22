@@ -1,0 +1,36 @@
+# Move lists of version 2
+
+The lists a switch between harnesses writes when the chat's closed messages stay in sealed files (compaction contract W5.9). Each file is the list's bytes as `harness_move.list_page` serves them. All chats are synthetic: test text, a one-pixel picture, made-up ids and times.
+
+| File | The chat moves |
+|---|---|
+| `opencode2-to-claude-code.json` | from OpenCode 2 to Claude Code |
+| `claude-code-to-opencode2.json` | from Claude Code to OpenCode 2 |
+| `opencode2-to-antigravity.json` | from OpenCode 2 to Antigravity |
+| `claude-code-to-antigravity.json` | from Claude Code to Antigravity |
+
+Every chat has two closed turns, then the same turn in the form its harness stores, then one more turn after the applied view's cut. The turn between shows:
+
+- **Two texts in one message** (Claude Code stores them as one message, OpenCode 2 as two). At OpenCode 2 and Antigravity each text is a row of its own; the first one has the picture. Each row names its source entry and only its own part.
+- **Two prompts that become one message** at Claude Code, with a part for each.
+- **A tool result with two pictures.** OpenCode 2 and Claude Code keep them. Antigravity stores results as text, so there each picture has an empty `to`.
+- **Results in a row of their own**: a row without parts that lists the entry the results came from with empty `parts`. OpenCode 2 stores results with their calls, so there the call's row lists both source entries.
+- **A part without a counterpart**: signed reasoning on the way to Antigravity, and a system note that only OpenCode 2 has. The note's entry stands in the row before it.
+- **A reply with two texts** at Antigravity: one text part, and both source texts have an empty `to`. Antigravity can't send two replies in a row, and an edit of one text must not change the other.
+
+## The numbers
+
+The destination numbers its rows in order, from the border's `tag_checkpoint` on. The chat's next new part starts above the highest of three numbers: the border's `tag_checkpoint`, `tag_floor` and the highest `tag` of any row. The provider computes the same number for the first view's `tag_checkpoint`, and the destination refuses a first view that names another one.
+
+- **A message that was split keeps its numbers.** In `claude-code-to-opencode2.json` source entry 13 has two texts, numbers 13 and 14. They are in entries 13 and 14, still with the numbers 13 and 14. The rows end at 26 and `tag_floor` is 26, so the next new part gets 27.
+- **After texts that were joined, the numbers are lower.** In `opencode2-to-antigravity.json` source entry 14 has two texts, numbers 19 and 20. They are one part in entry 15, number 19, and each row after it has a number one lower than at the source. The rows end at 25, but `tag_floor` is 26, so the next new part gets 27 here too. No later part gets 26, which the chat had already given to its newest message at the source.
+
+## The harness's marker
+
+At Claude Code and OpenCode 2 the harness's own compaction marker stands after the last row for which both hold: every row up to and including it lists only source entries that the source's view covers, and no call up to it has its result in a later row. A provider that cuts there needs no second marker. In all four files that row is the last one before the newest turn. When there is no such row, there is no marker, and a view that cuts at the border's own `mid` leaves everything in use. Antigravity's history holds no marker.
+
+## The rest
+
+The model and its limits are the test's, the same in all four files. At Claude Code a message that isn't a reply has the time of the last message on its side of the marker, because the session file dates such messages by the request that first carried them.
+
+`harness_move_lists_match_the_published_samples` checks the files. `SHA256SUMS` pins them. A change of the format gets a new folder.

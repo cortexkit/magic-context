@@ -259,6 +259,89 @@ fn closed_move_reads_the_contracts_samples() {
     assert_eq!((good, bad), (13, 22));
 }
 
+/// Lists as Thalamus writes them, one per pair of harnesses. The source chat
+/// is made here from what a list says about it. The README beside them
+/// explains their numbers.
+#[test]
+fn closed_move_runs_thalamus_recorded_lists() {
+    let folder =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/thalamus-move-list-v2");
+    for (name, destination_cut) in [
+        (
+            "opencode2-to-claude-code",
+            "95fd115b06c3f9b2edbacbd007a46bf209a0d5f4ef1774fcf4e3ea7fb229b867",
+        ),
+        (
+            "claude-code-to-opencode2",
+            "msg_a46bdbab8825b90b0347a4762d79872c26c065ba226f0adf2597d4a7a19e8b0f",
+        ),
+        ("opencode2-to-antigravity", "step-6"),
+        ("claude-code-to-antigravity", "step-6"),
+    ] {
+        let mut value: Value =
+            serde_json::from_slice(&std::fs::read(folder.join(format!("{name}.json"))).unwrap())
+                .unwrap();
+        value["source_harness"] = json!(FROM);
+        value["source_session"] = json!(SOURCE);
+        let border = value["sealed_through"].clone();
+        let mut sources = BTreeMap::from([(
+            border["ordinal"].as_u64().unwrap(),
+            border["mid"].as_str().unwrap().to_owned(),
+        )]);
+        for row in value["messages"].as_array().unwrap() {
+            for source in row["source"].as_array().into_iter().flatten() {
+                sources.insert(
+                    source["ordinal"].as_u64().unwrap(),
+                    source["mid"].as_str().unwrap().to_owned(),
+                );
+            }
+        }
+        let applied = value["view"]["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|edit| edit["through"].as_str())
+            .unwrap()
+            .to_owned();
+        let applied = *sources.iter().find(|(_, mid)| **mid == applied).unwrap().0;
+        let border = border["ordinal"].as_u64().unwrap();
+        let total = *sources.keys().next_back().unwrap();
+        let fixture = ClosedFixture::new(total, border, applied, applied);
+        let conn = fixture.context();
+        for (ordinal, mid) in &sources {
+            for (table, column) in [
+                ("message_history_fts", "message_id"),
+                ("message_history_source", "message_id"),
+                ("tags", "message_id"),
+                ("compartments", "start_message_id"),
+                ("compartments", "end_message_id"),
+            ] {
+                conn.execute(
+                    &format!("UPDATE {table} SET {column}=?1 WHERE {column}=?2"),
+                    params![mid, format!("m{ordinal}")],
+                )
+                .unwrap();
+            }
+        }
+        drop(conn);
+        let key = SessionRef::new(RUNNER, FROM, SOURCE);
+        let mut state = fixture.store.load(&key).unwrap();
+        state.newest_applied = value["view"]["version"].as_u64().unwrap();
+        fixture.store.save(&key, &state).unwrap();
+
+        let list = parse(&value);
+        let checked = fixture.check(&list, RUNNER);
+        assert!(checked.details.is_empty(), "{name}: {:?}", checked.details);
+        let moved = fixture
+            .run(&list, RUNNER)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(moved.closed, checked.closed, "{name}");
+        assert_eq!(moved.tag_checkpoint, 26, "{name}");
+        assert_eq!(moved.view.version, 1, "{name}");
+        assert_eq!(cut(&moved.view), destination_cut, "{name}");
+    }
+}
+
 fn service_read(value: &Value) -> Result<MoveList, cortexkit_role_compaction::wire::Refusal> {
     let source = crate::harness_switch::Chat {
         runner: RUNNER.into(),
