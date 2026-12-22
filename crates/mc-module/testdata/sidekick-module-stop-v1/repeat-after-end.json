@@ -1,0 +1,26 @@
+{
+  "result": {
+    "caller_session": "module-sidekick-session",
+    "request_id": "sk_fixture_request",
+    "started_at_ms": 1000,
+    "tasks": [
+      {
+        "cached_input_tokens": 0,
+        "input_tokens": 13,
+        "kind": "review",
+        "last_progress_at_ms": 2000,
+        "model": "openai/fixture-model",
+        "state": "answered",
+        "steps": 1,
+        "task": 1
+      },
+      {
+        "kind": "review",
+        "model": "openai/fixture-model",
+        "state": "stopped",
+        "task": 2
+      }
+    ],
+    "title": "Synthetic stop request"
+  }
+}

@@ -23,6 +23,7 @@ mod round10_tests;
 mod second_look_tests;
 mod service_tier_tests;
 mod sidekick_catalog_tests;
+mod sidekick_reader_tests;
 
 const SYSTEM: &str = include_str!("fixtures/PERSONA.md");
 const MESSAGE: &str = include_str!("fixtures/first-message.md");

@@ -47,6 +47,8 @@ pub(super) struct Spec {
     pub facts_from: Vec<PathBuf>,
     pub second_look: Option<SecondLook>,
     pub tools: BTreeSet<Tool>,
+    #[serde(default = "default_reader_input_tokens_max")]
+    pub reader_input_tokens_max: u64,
     #[serde(default)]
     pub confirm_record_removals: bool,
     #[serde(default = "rerank_by_default")]
@@ -83,6 +85,10 @@ fn no_step_limit() -> u64 {
 
 fn rerank_by_default() -> bool {
     true
+}
+
+fn default_reader_input_tokens_max() -> u64 {
+    2_000_000
 }
 
 fn default_history_excerpt_chars() -> usize {

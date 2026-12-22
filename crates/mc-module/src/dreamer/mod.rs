@@ -22,6 +22,7 @@ pub mod plan;
 mod restart;
 pub mod run;
 pub(crate) mod runtime;
+mod sidekick;
 pub(crate) mod skip;
 pub mod store;
 pub mod task;
