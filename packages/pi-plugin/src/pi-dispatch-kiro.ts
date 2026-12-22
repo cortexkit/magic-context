@@ -254,7 +254,14 @@ export function piKiroHasManagedSignature(
 	return head.role === "user" && head.content.includes(signature);
 }
 
-interface PlannedUser {
+/**
+ * A message the host sends or leaves out by a rule that depends on its model
+ * catalogue. The value is what the models' names and the version suggest.
+ */
+interface Uncertain {
+	uncertain?: "sent" | "left out";
+}
+interface PlannedUser extends Uncertain {
 	role: "user";
 	tokens: PiKiroToken[];
 	images: number;
@@ -265,17 +272,16 @@ interface PlannedUser {
 		real: boolean;
 	}[];
 }
-interface PlannedAssistant {
+interface PlannedAssistant extends Uncertain {
 	role: "assistant";
 	tokens: PiKiroToken[];
 	calls: { id: string | undefined; name: string }[];
-	/** Only another model's thinking: the host sends it as text or not at all. */
-	thinkingOnly?: boolean;
 }
 
 /** What this pass expects of the Kiro request, or why it cannot say. */
 export type PiKiroPlan =
 	| {
+			/** One entry for each message; alternating() joins them. */
 			entries: readonly (PlannedUser | PlannedAssistant)[];
 			layoutFree: boolean;
 	  }
@@ -538,20 +544,20 @@ function userTokens(
 			images: blocks.images,
 		};
 	}
-	const userCustom = origin.role === "custom" && origin.attribution === "user";
+	// piAgentHistory turned the role of these messages into "user" already.
+	const userCustom =
+		typeof origin.customType === "string" && origin.attribution === "user";
 	const body = contentTokens(userCustom ? origin.content : content);
-	const optionalNotice: PiKiroToken = { any: [[], [SYSTEM_NOTICE]] };
-	const tokens = userCustom ? [optionalNotice, ...body.tokens] : body.tokens;
 	return {
-		// Interrupted reasoning is quoted only for models that may read it.
-		tokens:
-			origin.customType === "interrupted-thinking"
-				? [{ any: [tokens, []] }]
-				: tokens,
+		// The host wraps some of these in a notice when they interrupt work.
+		tokens: userCustom
+			? [{ any: [[], [SYSTEM_NOTICE]] }, ...body.tokens]
+			: body.tokens,
 		images: body.images,
 	};
 }
 
+const CLAUDE = /claude/i;
 const THINKING_OPEN = /<think(?:ing)?>|```thinking/y;
 const THINKING_CLOSE = /<\/think(?:ing)?>|```/y;
 
@@ -606,18 +612,15 @@ export function piKiroPlan(
 	isStaleResult: (message: object) => boolean,
 ): PiKiroPlan {
 	const entries: (PlannedUser | PlannedAssistant)[] = [];
-	const userEntry = (): PlannedUser => {
-		const last = entries.at(-1);
-		if (last?.role === "user") return last;
-		const entry: PlannedUser = {
-			role: "user",
-			tokens: [{ hostRows: true }],
-			images: 0,
-			results: [],
-		};
-		entries.push(entry);
-		return entry;
-	};
+	const claude = CLAUDE.test(model.id ?? "");
+	const thinkingRow = (message: Fields, index: number) =>
+		// transform-messages.ts:1417: Claude's thinking is not sent to Claude.
+		// session/messages.ts convertMessageAt: thinking that a quote of it
+		// follows is not sent either.
+		(claude && CLAUDE.test(String(message.model))) ||
+		object(messages[index + 1])?.customType === "interrupted-thinking"
+			? "left out"
+			: "sent";
 	try {
 		for (const [index, value] of messages.entries()) {
 			const message = object(value);
@@ -629,20 +632,24 @@ export function piKiroPlan(
 					.flatMap((part) => (part?.type === "text" ? [part.text] : []))
 					.join("")
 					.trim();
-				const entry = userEntry();
-				entry.results.push({
-					id: ids(index)?.result,
-					// A collapsed result is left out by the host, which then answers
-					// the call with its own stand-in.
-					...(message.collapsedAt === undefined
-						? { status: message.isError ? "error" : "success" }
-						: {}),
-					real:
-						message.collapsedAt === undefined && !HOST_STAND_INS.has(joined),
+				// A collapsed result is left out by the host, which then answers
+				// the call with its own stand-in.
+				const kept = message.collapsedAt === undefined;
+				entries.push({
+					role: "user",
+					tokens: [],
+					images: content.filter((part) => object(part)?.type === "image")
+						.length,
+					results: [
+						{
+							id: ids(index)?.result,
+							...(kept
+								? { status: message.isError ? "error" : "success" }
+								: {}),
+							real: kept && !HOST_STAND_INS.has(joined),
+						},
+					],
 				});
-				entry.images += content.filter(
-					(part) => object(part)?.type === "image",
-				).length;
 				continue;
 			}
 			if (message.role !== "assistant") {
@@ -654,14 +661,21 @@ export function piKiroPlan(
 					continue;
 				if (message.role === "system" || typeof message.role !== "string")
 					throw new Unmodeled("message role");
-				const entry = userEntry();
-				const user = userTokens(
-					message,
-					isStaleResult(message),
-					ompHostVersion,
-				);
-				entry.tokens.push(...user.tokens, { hostRows: true });
-				entry.images += user.images;
+				entries.push({
+					role: "user",
+					...userTokens(message, isStaleResult(message), ompHostVersion),
+					results: [],
+					// session/messages.ts convertMessageAt, from 19.2.0: a quote of
+					// interrupted thinking goes only to models that may read it.
+					...(message.customType === "interrupted-thinking"
+						? {
+								uncertain:
+									claude && !ompVersionBefore(ompHostVersion, [19, 2, 0])
+										? "left out"
+										: "sent",
+							}
+						: {}),
+				});
 				continue;
 			}
 			// filterProviderReplayMessages (agent-core src/replay-policy.ts) drops
@@ -704,12 +718,11 @@ export function piKiroPlan(
 			}));
 			const sent = visible || calls.length > 0;
 			if (!sent && !thinking) continue;
-			if (!entries.length) userEntry();
 			entries.push({
 				role: "assistant",
 				tokens,
 				calls,
-				...(sent ? {} : { thinkingOnly: true }),
+				...(sent ? {} : { uncertain: thinkingRow(message, index) }),
 			});
 		}
 	} catch (error) {
@@ -727,45 +740,40 @@ export function piKiroPlan(
 /** transform-messages.ts writes these for a call that has no result. */
 const HOST_STAND_INS = new Set(["No result provided", "aborted"]);
 
-/** Join what the converter joins, with or without thinking-only assistants. */
+/** Join what the converter joins, with the uncertain messages to `keep`. */
 function alternating(
 	planned: readonly (PlannedUser | PlannedAssistant)[],
-	keepThinkingOnly: boolean,
+	keep: (uncertain: "sent" | "left out") => boolean,
 ): (PlannedUser | PlannedAssistant)[] {
-	const entries: (PlannedUser | PlannedAssistant)[] = [];
-	const add = (entry: PlannedUser | PlannedAssistant) => {
-		const last = entries.at(-1);
-		if (entry.role === "user" && last?.role === "user") {
-			last.tokens.push(...entry.tokens);
-			last.images += entry.images;
-			last.results.push(...entry.results);
-		} else if (entry.role === "assistant" && last?.role === "assistant") {
-			last.tokens.push(...entry.tokens);
-			last.calls.push(...entry.calls);
-		} else if (entry.role === "user")
-			entries.push({
-				...entry,
-				tokens: [...entry.tokens],
-				results: [...entry.results],
-			});
-		else
-			entries.push({
-				...entry,
-				tokens: [...entry.tokens],
-				calls: [...entry.calls],
-			});
-	};
-	const empty = (): PlannedUser => ({
+	const user = (): PlannedUser => ({
 		role: "user",
 		tokens: [{ hostRows: true }],
 		images: 0,
 		results: [],
 	});
-	for (const entry of planned)
-		if (entry.role === "user" || !entry.thinkingOnly || keepThinkingOnly)
-			add(entry);
-	if (entries[0]?.role !== "user") entries.unshift(empty());
-	if (entries.at(-1)?.role !== "user") entries.push(empty());
+	// The converter always opens and closes on a user entry.
+	const entries: (PlannedUser | PlannedAssistant)[] = [user()];
+	for (const entry of planned) {
+		if (entry.uncertain && !keep(entry.uncertain)) continue;
+		let last = entries[entries.length - 1];
+		if (last.role !== entry.role) {
+			last =
+				entry.role === "user"
+					? user()
+					: { role: "assistant", tokens: [], calls: [] };
+			entries.push(last);
+		}
+		if (entry.role === "assistant") {
+			last.tokens.push(...entry.tokens);
+			(last as PlannedAssistant).calls.push(...entry.calls);
+		} else {
+			if (entry.tokens.length)
+				last.tokens.push(...entry.tokens, { hostRows: true });
+			(last as PlannedUser).images += entry.images;
+			(last as PlannedUser).results.push(...entry.results);
+		}
+	}
+	if (entries[entries.length - 1].role !== "user") entries.push(user());
 	return entries;
 }
 
@@ -929,16 +937,13 @@ export function piKiroMismatch(
 		return `comparison=exception; Kiro request: ${request.unreadable}`;
 	if ("unmodeled" in plan)
 		return `comparison=exception; Kiro prepared history: unknown ${plan.unmodeled}`;
-	const refusal = compare(
-		alternating(plan.entries, true),
-		request.entries,
-		plan.layoutFree,
-	);
-	return refusal &&
-		plan.entries.some(
-			(entry) => entry.role === "assistant" && entry.thinkingOnly,
-		) &&
-		!compare(alternating(plan.entries, false), request.entries, plan.layoutFree)
-		? undefined
-		: refusal;
+	const { entries, layoutFree } = plan;
+	const against = (keep: Parameters<typeof alternating>[1]) =>
+		compare(alternating(entries, keep), request.entries, layoutFree);
+	const refusal = against((uncertain) => uncertain === "sent");
+	if (refusal && entries.some((entry) => entry.uncertain)) {
+		// The names may be wrong about all of them at once.
+		if (!against(() => true) || !against(() => false)) return undefined;
+	}
+	return refusal;
 }
