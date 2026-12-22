@@ -31,11 +31,11 @@ function hash(value: string): string {
 const TOOL_BYTES_SHA256 = {
 	omp: "76a6eb5bf46e2fc43a9ab84640ed7257bc5d1c63b2242f3f464cf3cec8a8280b",
 	pi: new Map([
-		["0.87.1", "c906d88b8b3876c4b50614e3681cd3d1970a21b40e967dc332e13d15f407b4dc"],
-		["1.8.0", "a64dc29712974c5ce96bc7b0e6c55ab70799aaf73178d0475ec24b4613137cae"],
-		["1.9.0", "a64dc29712974c5ce96bc7b0e6c55ab70799aaf73178d0475ec24b4613137cae"],
-		["1.9.1", "a64dc29712974c5ce96bc7b0e6c55ab70799aaf73178d0475ec24b4613137cae"],
-		["1.10.0", "a64dc29712974c5ce96bc7b0e6c55ab70799aaf73178d0475ec24b4613137cae"],
+		["0.87.1", "57bd3fc09aa792bdcd8b84d55d834d03919b1d4c53710fb46ab19d51bca24907"],
+		["1.8.0", "530a052dd9a562dd31d5f3c50dd1d2755844bfa530bb5dcbbefb2bf2c7dfddf7"],
+		["1.9.0", "530a052dd9a562dd31d5f3c50dd1d2755844bfa530bb5dcbbefb2bf2c7dfddf7"],
+		["1.9.1", "530a052dd9a562dd31d5f3c50dd1d2755844bfa530bb5dcbbefb2bf2c7dfddf7"],
+		["1.10.0", "530a052dd9a562dd31d5f3c50dd1d2755844bfa530bb5dcbbefb2bf2c7dfddf7"],
 	]),
 } as const;
 
