@@ -3,6 +3,7 @@ import * as childProcess from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { isolatedTestGitEnv } from "../../../shared/test-git-env";
 import { createTestTempDirFromPath } from "../../../shared/test-temp-dir";
 import {
@@ -541,7 +542,7 @@ describe("docs proposals", () => {
         expect(() => docsChangeSet(dir, "a".repeat(40))).toThrow(/not a git repository/i);
     });
 
-    test("pipes git stderr so a non-repository probe does not leak fatal output into the editor (#1159)", () => {
+    test("pipes git stderr so a non-repository probe does not leak fatal output into the editor", () => {
         const dir = fixture();
         const commands = spyOn(childProcess, "execFileSync");
         try {
@@ -558,6 +559,47 @@ describe("docs proposals", () => {
         } finally {
             commands.mockRestore();
         }
+    });
+
+    test("pipes stderr for the no-index diff so a normal file difference cannot leak diagnostics", () => {
+        const dir = liveFixture();
+        const change = liveChange("## Live", "## Live\n\n### A\nNew text.\n\n### B\nOther text.\n");
+        const commands = spyOn(childProcess, "execFileSync");
+        try {
+            const result = validateLive(dir, change);
+            expect(result.diffs).toContain("+New text.");
+            const diffCalls = commands.mock.calls.filter(
+                ([command, args]) =>
+                    command === "git" && args?.[0] === "diff" && args?.[1] === "--no-index",
+            );
+            expect(diffCalls.length).toBeGreaterThan(0);
+            const options = diffCalls[0]?.[2] as { stdio?: unknown } | undefined;
+            expect(options?.stdio).toBe("pipe");
+        } finally {
+            commands.mockRestore();
+        }
+    });
+
+    test("runs docsChangeSet in a child process outside a repository with empty stderr and a null result", () => {
+        const dir = createTestTempDirFromPath(join(tmpdir(), "mc-child-non-repo-"));
+        dirs.push(dir);
+        const sourcePath = fileURLToPath(new URL("./docs-proposals.ts", import.meta.url));
+        const entryPath = join(dir, "child-entry.ts");
+        writeFileSync(
+            entryPath,
+            [
+                `import { docsChangeSet } from ${JSON.stringify(sourcePath)};`,
+                `process.stdout.write(JSON.stringify(docsChangeSet(process.argv[2])));`,
+                "",
+            ].join("\n"),
+        );
+        const run = childProcess.spawnSync(process.execPath, [entryPath, dir], {
+            encoding: "utf8",
+            env: { ...process.env, GIT_CEILING_DIRECTORIES: dir },
+        });
+        expect(run.status).toBe(0);
+        expect(run.stderr ?? "").toBe("");
+        expect(JSON.parse(run.stdout ?? "null")).toBeNull();
     });
 
     test("a healthy checkpoint at HEAD still uses the same git commands and result", () => {
