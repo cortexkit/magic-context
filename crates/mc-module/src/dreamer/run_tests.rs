@@ -34,6 +34,7 @@ mod run_reformat_tests;
 #[derive(Clone)]
 pub(crate) enum Ends {
     Reply(&'static str),
+    DelayedReply(Duration),
     /// A reply whose run reports this many input tokens used.
     Spent(&'static str, u64),
     Capped,
@@ -85,6 +86,12 @@ pub(crate) type Catalog = Result<Vec<(&'static str, &'static [&'static str])>, &
 type BeforeChildTemperature = Box<dyn Fn(&Child) + Send + Sync>;
 type BeforeChildSend =
     for<'a> fn(&'a Child, &'a SendRequest) -> futures_util::future::BoxFuture<'a, ()>;
+type CoreReply = Result<serde_json::Value, crate::client::CoreRefusal>;
+type CoreHandler = Box<
+    dyn Fn(&str, &serde_json::Value) -> futures_util::future::BoxFuture<'static, CoreReply>
+        + Send
+        + Sync,
+>;
 pub(crate) type LabCatalogs = BTreeMap<
     (&'static str, Option<&'static str>),
     Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, &'static str>,
@@ -122,6 +129,7 @@ pub(crate) struct Client {
     pub(crate) tool_calls_pages: Mutex<VecDeque<Result<ToolCallsPage, ClientError>>>,
     pub(crate) status: Option<RunStatus>,
     pub(crate) cancels: Mutex<Vec<(String, String, tokio::time::Instant)>>,
+    pub(crate) cancel_delay: Option<Duration>,
     withdrawals: Mutex<Vec<String>>,
     cache_policy: bool,
     pub(crate) route_script: Mutex<VecDeque<Result<&'static str, routing::RouteError>>>,
@@ -155,7 +163,8 @@ pub(crate) struct Client {
     pub(crate) entorhinal: Option<serde_json::Value>,
     /// What core answers every call with; `None` for a core that is not
     /// installed.
-    pub(crate) core: Option<Result<serde_json::Value, crate::client::CoreRefusal>>,
+    pub(crate) core: Option<CoreReply>,
+    pub(crate) core_handler: Option<CoreHandler>,
     /// Each call to core: its method and params.
     pub(crate) core_calls: Mutex<Vec<(String, serde_json::Value)>>,
     pub(crate) lab: Option<std::sync::Arc<super::super::lab::Registry>>,
@@ -197,6 +206,7 @@ impl Client {
             tool_calls_pages: Mutex::default(),
             status: None,
             cancels: Mutex::default(),
+            cancel_delay: None,
             withdrawals: Mutex::default(),
             cache_policy: false,
             route_script: Mutex::default(),
@@ -218,6 +228,7 @@ impl Client {
             lab_scopes: None,
             entorhinal: None,
             core: None,
+            core_handler: None,
             core_calls: Mutex::default(),
             lab: None,
             lab_tool_results: Mutex::default(),
@@ -290,10 +301,17 @@ impl RunnerClient for Client {
         params: serde_json::Value,
         _: std::time::Duration,
     ) -> Result<serde_json::Value, crate::client::CoreRefusal> {
+        let reply = self
+            .core_handler
+            .as_ref()
+            .map(|handle| handle(method, &params));
         self.core_calls
             .lock()
             .unwrap()
             .push((method.to_owned(), params));
+        if let Some(reply) = reply {
+            return reply.await;
+        }
         self.core
             .clone()
             .unwrap_or_else(|| Err(crate::client::CoreRefusal::not_installed()))
@@ -554,6 +572,10 @@ impl RunnerClient for Client {
             }
             Ends::Result(result) => *result,
             Ends::Reply(text) => completed(text, None),
+            Ends::DelayedReply(delay) => {
+                tokio::time::sleep(delay).await;
+                completed("review finished", None)
+            }
             Ends::Spent(text, tokens) => {
                 let mut result = completed(text, None);
                 let mut usage = cortexkit_role_llm_runner::usage::RunUsage::default();
@@ -671,6 +693,9 @@ impl RunnerClient for Client {
     }
 
     async fn cancel_child_run(&self, child: &Child, run_id: &str) -> Result<bool, ClientError> {
+        if let Some(delay) = self.cancel_delay {
+            tokio::time::sleep(delay).await;
+        }
         if self.status.is_none() {
             return Ok(false);
         }

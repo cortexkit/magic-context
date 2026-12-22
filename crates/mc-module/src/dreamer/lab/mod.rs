@@ -413,6 +413,10 @@ impl Start {
                 Err(run::LabEnd::Error(e)) => ("error", Some(e)),
             },
         };
+        // Reader cleanup has its own budget after the review's deadline.
+        let cleanup_started = tokio::time::Instant::now();
+        observed.readers.finish(client.as_ref()).await;
+        let deadline = deadline + cleanup_started.elapsed();
         let write_permit = permit.clone();
         let finished = tokio::task::spawn_blocking(move || {
             let _permit = write_permit;
@@ -851,6 +855,10 @@ impl Lab {
         self.called_tool.load(Ordering::Acquire)
     }
 
+    pub(super) fn reader_input_tokens_max(&self) -> u64 {
+        self.spec.reader_input_tokens_max
+    }
+
     fn active_merge(&self, conn: &rusqlite::Connection, id: i64) -> Result<bool, String> {
         conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM memories WHERE id=?1 AND level='project' AND owner_id=?2
@@ -1280,6 +1288,7 @@ pub(super) struct Observed {
     pub child: Option<Child>,
     pub send: ObservedSend,
     pub account_limit_detail: Option<&'static str>,
+    pub readers: super::sidekick::Readers,
     sidekick_catalog: Option<SidekickCatalog>,
     worker_scope: Option<WorkerScopeGuard>,
     request: Option<Value>,
@@ -1309,6 +1318,9 @@ impl Observed {
         self.child = Some(child.clone());
         self.send = ObservedSend::for_dreamer_lab(prepared.service_tier);
         self.sidekick_catalog.clone_from(&prepared.sidekick_catalog);
+        if self.sidekick_catalog.is_some() {
+            self.readers.offered(&child.session.session);
+        }
         let mut request = json!({"system_text":prepared.system, "first_message":prepared.prompt,
             "lab_tools":lab_tools, "reader_tools_at_preflight":prepared.reader_tools});
         if let Some(digests) = &prepared.tool_guidance_digests {
@@ -1377,6 +1389,9 @@ impl Observed {
         if let Some(sidekick) = self.sidekick_catalog {
             result["sidekick_catalog_digest"] = json!(sidekick.digest);
             result["sidekick_guidance_bytes"] = json!(sidekick.guidance_bytes);
+        }
+        if self.readers.was_offered() {
+            result["sidekick_readers"] = json!(self.readers);
         }
         if let Some(tier) = self.send.lab_service_tier_applied() {
             result["service_tier_applied"] = json!(tier);

@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "invalid_request",
+    "message": "The request doesn't fit this operation. Task numbers must exist in the Sidekick request, and each may appear only once."
+  }
+}

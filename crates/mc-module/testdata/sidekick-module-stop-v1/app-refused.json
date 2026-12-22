@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "not_permitted",
+    "message": "Only the module that started a Sidekick request can list or stop it."
+  }
+}

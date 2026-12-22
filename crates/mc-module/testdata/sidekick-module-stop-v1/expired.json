@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "not_found",
+    "message": "This module has no such Sidekick request, or it ended more than 10 minutes ago."
+  }
+}

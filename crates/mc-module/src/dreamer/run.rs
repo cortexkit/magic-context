@@ -854,7 +854,7 @@ async fn run_inner<C: RunnerClient + Router>(
             lab.observed.model = Some(model.clone());
             lab.observed.route = Some(answer.route.route_key());
             let mut spent = None;
-            let sent = send_and_wait_recorded(
+            let send = send_and_wait_recorded(
                 client,
                 &first_child,
                 &child_id,
@@ -862,8 +862,12 @@ async fn run_inner<C: RunnerClient + Router>(
                 &how,
                 &mut spent,
                 &mut lab.observed.send,
-            )
-            .await;
+            );
+            let sent = lab
+                .observed
+                .readers
+                .during(client, &child_id, lab.lab.reader_input_tokens_max(), send)
+                .await;
             retain_usage(&mut usage, &mut reports, child_id.clone(), spent);
             let used = batch_usage(usage);
             // A lab records one child that ran, not several paid transcripts.
